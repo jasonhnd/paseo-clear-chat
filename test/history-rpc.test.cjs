@@ -390,6 +390,89 @@ test("the local day bounds follow the zone, including a daylight-saving day", ()
   assert.equal(autumn.until - autumn.from, 25 * 60 * 60 * 1000, "the autumn day is 25 hours long");
 });
 
+test("a valid shard envelope with a bad record is a failed shard, not a complete answer", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const marchAt = Date.UTC(2026, 2, 31, 16, 0, 0); // 2026-04-01 01:00 in Tokyo
+  fs.writeFileSync(join(directory, "messages-2026-03.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: marchAt, text: "march text" }],
+  }));
+  // The envelope parses and names itself version 2, but one record has no usable instant.
+  fs.writeFileSync(join(directory, "messages-2026-04.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "bad0000000000000", sessionId: "session-gone", agentId: "agent-a", at: "not an instant" }],
+  }));
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-04-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["march text"],
+    "the readable shard's text is kept");
+  assert.equal(detail.cacheError, true, "a shard with a bad record is not a complete answer");
+});
+
+test("a shard that vanishes after the listing is reported, not read as empty", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const marchAt = Date.UTC(2026, 2, 31, 16, 0, 0);
+  fs.writeFileSync(join(directory, "messages-2026-03.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: marchAt, text: "march text" }],
+  }));
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    {
+      root: hermes,
+      home,
+      // The April shard is listed, then gone before it can be read: a read that promises the
+      // whole day cannot call that an empty shard.
+      files: {
+        readdir: async path => [
+          ...await fs.promises.readdir(path, { withFileTypes: true }),
+          { name: "messages-2026-04.json", isFile: () => true, isDirectory: () => false },
+        ],
+      },
+    },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-04-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["march text"]);
+  assert.equal(detail.cacheError, true, "a shard that vanished after the listing is a failed shard");
+});
+
+test("a local day that does not exist opens no archive shard", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  // Samoa skipped 30 December 2011, and the shape-valid 2026-13-01 is not a date. Both would
+  // have opened a shard that cannot hold anything for them; a damaged shard then marked a day
+  // that has nothing on it.
+  fs.writeFileSync(join(directory, "messages-2011-12.json"), "{ this is not json");
+  fs.writeFileSync(join(directory, "messages-1969-12.json"), "{ this is not json");
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const skipped = await handlers.get("history.day")({ day: "2011-12-30", timeZone: "Pacific/Apia" }, { paseo });
+  assert.deepEqual(skipped.rows, []);
+  assert.equal(skipped.cacheError, undefined, "the skipped day opened no shard");
+  const malformed = await handlers.get("history.day")({ day: "2026-13-01", timeZone: "UTC" }, { paseo });
+  assert.deepEqual(malformed.rows, []);
+  assert.equal(malformed.cacheError, undefined, "a shape-valid day that is not a date opened no shard");
+});
+
 test("a partial directory reaches both RPC results", async t => {
   const hermes = createRoot(t);
   const handlers = new Map();

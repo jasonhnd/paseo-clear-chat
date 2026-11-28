@@ -98,7 +98,11 @@ export const historyDayResultSchema = z.object({
   directoryPartial: z.boolean(),
   /** Rows from sessions this fast read did not complete (Hermes deleted or could not read them). */
   fromCache: z.number().int().nonnegative(),
-  /** The archive could not be read or written; the answer is the fast read alone. */
+  /**
+   * An archive shard this day needed could not be read, or held a record that is not a
+   * record. The readable shards' rows and counts are still in the answer; the day is
+   * possibly incomplete and is not cached.
+   */
   cacheError: z.boolean().optional(),
   /** UTC months where the size cap made new records count-only. */
   cacheFull: z.array(z.string()).optional(),

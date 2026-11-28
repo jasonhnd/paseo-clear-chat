@@ -113,8 +113,6 @@ export interface ArchiveMerge {
 export interface ArchiveRead {
   messages: ArchivedMessage[];
   cacheError: boolean;
-  /** UTC months whose file could not be read; the rest of the answer is still usable. */
-  failedMonths: string[];
 }
 
 /** `<Paseo home>/plugin-data/clear-chat/history`, resolved when called. */
@@ -237,12 +235,7 @@ export class HistoryArchive {
       const messages = [...store.records.values()];
       // A failed shard must not take the readable shards' text with it: the caller keeps these
       // records and only reports that the answer may be incomplete.
-      return {
-        messages,
-        cacheError: store.cacheError,
-        failedMonths: store.failedFiles.filter(name => MONTH_FILE.test(name))
-          .map(name => MONTH_FILE.exec(name)![1]!),
-      };
+      return { messages, cacheError: store.cacheError };
     });
   }
 
@@ -390,7 +383,15 @@ export class HistoryArchive {
         failedFiles.push(entry.name);
         continue;
       }
-      if (parsed === null) continue;
+      if (parsed === null) {
+        // The entry was listed a moment ago and is gone now. A read that promises a whole
+        // day cannot take that as an empty shard.
+        if (mode.corruptIsError) {
+          cacheError = true;
+          failedFiles.push(entry.name);
+        }
+        continue;
+      }
       const corrupt = parsed === CORRUPT || (isMeta ? !isMetaFile(parsed) : !isMonthFile(parsed));
       if (corrupt) {
         if (mode.repair) {
@@ -408,8 +409,18 @@ export class HistoryArchive {
         meta = { version: ARCHIVE_VERSION, months: (parsed as { months: Record<string, number> }).months };
         continue;
       }
+      let defective = false;
       for (const record of (parsed as { messages: unknown[] }).messages) {
-        if (!isArchivedMessage(record)) continue;
+        if (!isArchivedMessage(record)) {
+          // A valid envelope with a record that is not one is a defective shard, not a
+          // complete answer. The records around it stay usable, and the file is reported.
+          if (mode.corruptIsError && !defective) {
+            cacheError = true;
+            failedFiles.push(entry.name);
+            defective = true;
+          }
+          continue;
+        }
         if (!records.has(record.key)) records.set(record.key, record);
       }
     }

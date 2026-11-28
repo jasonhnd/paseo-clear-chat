@@ -4,6 +4,7 @@ import {
   HistoryArchive,
   rowsOnDay,
   utcMonthOf,
+  type ArchiveFileHooks,
   type ArchiveMerge,
 } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
@@ -41,6 +42,8 @@ export interface HistoryHandlerOptions {
   /** Month size cap for the archive; injected small by tests. */
   maxMonthBytes?: number;
   now?: () => number;
+  /** Injected file hooks, for tests that need a shard to vanish between listing and reading. */
+  files?: ArchiveFileHooks;
 }
 
 export function registerHistoryHandlers(
@@ -54,6 +57,7 @@ export function registerHistoryHandlers(
     home: options.home,
     maxMonthBytes: options.maxMonthBytes,
     now: options.now,
+    files: options.files,
   });
   try {
     server.handle(historyDaysRpc, async (input, context) => {
@@ -100,8 +104,12 @@ export function registerHistoryHandlers(
       const fastDay = fast.messages.filter(row => zoneDayKey(row.at, input.timeZone) === input.day);
       // Only the UTC shards that truly overlap the local day are opened: its own first and last
       // instants give the two months, so a day wholly inside March never opens the April shard.
+      // A day that does not exist in the zone (a skipped date, or a shape-valid day that is not
+      // a date at all) has no instants, so it opens no shard at all.
       const bounds = zoneDayBounds(input.day, input.timeZone);
-      const months = [...new Set([utcMonthOf(bounds.from), utcMonthOf(bounds.until - 1)])];
+      const months = bounds.until > bounds.from
+        ? [...new Set([utcMonthOf(bounds.from), utcMonthOf(bounds.until - 1)])]
+        : [];
       const store = await archive.read(months);
       // Use the same authoritative set as history.days: a partial directory cannot prove
       // that an unlisted session was dropped, so its archive rows stay visible.
