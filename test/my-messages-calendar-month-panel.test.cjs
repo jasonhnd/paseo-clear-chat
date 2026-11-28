@@ -61,10 +61,11 @@ function timelineMessage(text, time, seq) {
   return { timestamp: new Date(time).toISOString(), seqStart: seq, item: { type: "user_message", text } };
 }
 
-function fakePaseo(directory, histories) {
+function fakePaseo(directory, histories, options = {}) {
   return {
     agents: {
       async list() {
+        if (options.directoryFails) throw new Error("the conversation directory is unavailable");
         return { entries: directory.map(entry => ({ agent: entry })), pageInfo: { hasMore: false, nextCursor: null } };
       },
       ref(id) {
@@ -86,9 +87,9 @@ const screenProps = {
 };
 
 function fixture(t, options = {}) {
-  const { historyRpc, locale = "en", compact = false, directory = [], histories = new Map() } = options;
+  const { historyRpc, locale = "en", compact = false, directory = [], histories = new Map(), directoryFails = false } = options;
   const h = createToolHarness("web", {
-    paseo: fakePaseo(directory, histories),
+    paseo: fakePaseo(directory, histories, { directoryFails }),
     ui: { SidebarRow: "Host.SidebarRow" },
     historyRpc,
     locale,
@@ -1171,6 +1172,212 @@ test("another conversation's day-wide number does not appear on a filtered conve
     "the list still says it may be incomplete");
   assert.doesNotMatch(h.text(filtered), /No messages from this conversation on this day/,
     "a host that cannot name its records does not prove the conversation empty");
+});
+
+test("one body row does not cancel two count-only records at the same instant", async t => {
+  const shared = at(0, 9);
+  // The answer returned three separate records at one instant: one with text and two kept as
+  // counts. Neither count-only record has a row on screen, so both are named; the body row is
+  // a third record and takes neither away.
+  const history = historyFor(daysResult({ [dayKey(0)]: 3 }, {
+    conversationMonths: [
+      { month: "2026-03", agentId: "gone", title: "Gone chat", count: 3, lastAt: shared },
+    ],
+  }), {
+    [dayKey(0)]: dayResult([{ agentId: "gone", at: shared, text: "body row" }], {
+      counted: [{ agentId: "gone", at: shared }, { agentId: "gone", at: shared }],
+    }),
+  });
+  const { draw, all, one, h } = fixture(t, { historyRpc: history, directory: [] });
+  draw();
+  await flush();
+  const view = draw();
+  assert.equal(h.text(one(view, "my-messages-calendar-count-only")),
+    "2 messages from this day were counted but their text was not kept",
+    "the body row is a third record and takes neither count-only record away");
+  assert.equal(h.text(one(view, "my-messages-calendar-month-total")), "3");
+
+  all(view, "my-messages-calendar-top-conversation")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Gone")).props.onPress();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-count-only")),
+    "2 messages from this day were counted but their text was not kept",
+    "filtering to that conversation keeps both of its records");
+});
+
+test("a filtered conversation shows its own ambiguous instant and not another's", async t => {
+  const shared = at(0, 9);
+  const directory = [agent("alpha", "Alpha chat", at(0, 9)), agent("beta", "Beta chat", at(0, 10))];
+  const history = historyFor(daysResult({ [dayKey(0)]: 2 }, {
+    conversationMonths: [
+      monthCount("alpha", "Alpha chat", 1, 0),
+      monthCount("beta", "Beta chat", 1, 0),
+    ],
+    slowConversationIds: ["alpha", "beta"],
+  }), {
+    [dayKey(0)]: dayResult([{ agentId: "alpha", at: shared, text: "alpha stored" }], {
+      counted: [{ agentId: "alpha", at: shared }],
+    }),
+  });
+  // Alpha's timeline row at the same instant does not match the stored text, so it may be the
+  // record or a second message. Beta has no such instant.
+  const histories = new Map([
+    ["alpha", [timelineMessage("alpha edited", shared, 3)]],
+    ["beta", [timelineMessage("beta row", at(0, 10), 4)]],
+  ]);
+  const { draw, all, one } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-unreconciled"),
+    "the day says its count and its rows were not matched");
+
+  all(draw(), "my-messages-calendar-top-conversation")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Alpha")).props.onPress();
+  assert.ok(one(draw(), "my-messages-calendar-unreconciled"),
+    "the conversation that holds the ambiguous instant keeps the warning");
+
+  all(draw(), "my-messages-calendar-top-conversation")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Beta")).props.onPress();
+  assert.equal(all(draw(), "my-messages-calendar-unreconciled").length, 0,
+    "an unrelated conversation does not inherit alpha's warning");
+});
+
+test("a filtered conversation does not inherit another conversation's unread history", async t => {
+  const directory = [agent("alpha", "Alpha chat", at(0, 9)), agent("beta", "Beta chat", at(0, 10))];
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }, {
+    conversationMonths: [
+      monthCount("alpha", "Alpha chat", 1, 0),
+      monthCount("beta", "Beta chat", 1, 0),
+    ],
+    slowConversationIds: ["alpha", "beta"],
+  }), {
+    [dayKey(0)]: dayResult([{ agentId: "alpha", at: at(0, 9), text: "alpha row" }]),
+  });
+  // Beta's page holds no user message, though the directory puts its last message on that day:
+  // its timeline is readable but empty, which the reader reports as unavailable.
+  const histories = new Map([
+    ["alpha", [timelineMessage("alpha row", at(0, 9), 3)]],
+    ["beta", [{ timestamp: new Date(at(0, 10)).toISOString(), seqStart: 4, item: { type: "assistant_message", text: "machine line" } }]],
+  ]);
+  const { draw, all, one, h } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  assert.equal(h.text(one(draw(), "my-messages-screen-unavailable")),
+    "Conversations without readable history on this day: 1");
+
+  all(draw(), "my-messages-calendar-top-conversation")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Alpha")).props.onPress();
+  assert.equal(all(draw(), "my-messages-calendar-unreconciled").length, 0);
+  assert.equal(all(draw(), "my-messages-screen-unavailable").length, 0,
+    "beta's unread history is not part of alpha's list");
+
+  all(draw(), "my-messages-calendar-top-conversation")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Beta")).props.onPress();
+  const beta = draw();
+  assert.equal(all(beta, "my-messages-screen-unavailable").length, 1,
+    "beta's own unread history is still reported");
+  assert.doesNotMatch(h.text(beta), /No messages from this conversation on this day/,
+    "an unread timeline is not proof that the conversation is empty");
+});
+
+test("a short directory and a zero-row answer is not a settled empty day", async t => {
+  let dayCalls = 0;
+  const history = {
+    days: async () => daysResult({ [dayKey(0)]: 1, [dayKey(-1)]: 1 }, {
+      conversationMonths: [
+        monthCount("alpha", "Alpha chat", 1, 0),
+        monthCount("beta", "Beta chat", 1, -1),
+      ],
+    }),
+    day: async () => {
+      dayCalls += 1;
+      return dayResult([], { directoryPartial: true });
+    },
+  };
+  const directory = [agent("alpha", "Alpha chat", at(0, 9))];
+  const histories = new Map([["alpha", [timelineMessage("alpha late", at(0, 9), 3)]]]);
+  const { draw, all, one, h } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  const view = draw();
+  assert.equal(all(view, "my-messages-screen-row").length, 1,
+    "a zero-row answer does not stop the day from reading a conversation it can see");
+  assert.doesNotMatch(h.text(view), /Nothing from you on this day/,
+    "a short directory cannot prove the day empty");
+  assert.ok(one(view, "my-messages-screen-incomplete"), "the day says it may be incomplete");
+
+  const before = dayCalls;
+  all(view, "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 15")).props.onPress();
+  await flush();
+  assert.ok(dayCalls > before, "the day is read again instead of cached as empty");
+});
+
+test("a failed day keeps its month marked while another day of that month is opened", async t => {
+  const history = {
+    days: async () => daysResult({ [dayKey(0)]: 1, [dayKey(-1)]: 1 }, {
+      conversationMonths: [
+        monthCount("alpha", "Alpha chat", 1, 0),
+        monthCount("beta", "Beta chat", 1, -1),
+      ],
+    }),
+    day: async input => {
+      if (input.day === dayKey(0)) throw new Error("the day read failed");
+      return dayResult([]);
+    },
+  };
+  const { draw, all, one } = fixture(t, { historyRpc: history, directory: [] });
+  draw();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "the month of the failed day says it may be incomplete");
+
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "opening another day of the same month does not clear the failed day's mark");
+});
+
+test("a day's shard error marks its month and not another month", async t => {
+  const history = {
+    days: async () => daysResult({ "2026-02-10": 1, [dayKey(0)]: 1 }, {
+      firstDay: "2026-02-10",
+      conversationMonths: [
+        { month: "2026-02", agentId: "alpha", title: "Alpha chat", count: 1, lastAt: at(-33, 9) },
+        monthCount("alpha", "Alpha chat", 1, 0),
+      ],
+    }),
+    day: async input => input.day === dayKey(0)
+      ? dayResult([], { cacheError: true })
+      : dayResult([]),
+  };
+  const { draw, one } = fixture(t, { historyRpc: history, directory: [] });
+  draw();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "the day whose shard failed marks its month");
+
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  await flush();
+  assert.equal(one(draw(), "my-messages-calendar-month-partial"), undefined,
+    "a shard error on one day is not carried into another month");
+});
+
+test("a day whose own read and the directory both fail still marks its month", async t => {
+  const history = {
+    days: async () => daysResult({ [dayKey(0)]: 3 }, {
+      conversationMonths: [monthCount("alpha", "Alpha chat", 3, 0)],
+    }),
+    day: async () => { throw new Error("the day read failed"); },
+  };
+  const { draw, one } = fixture(t, { historyRpc: history, directory: [], directoryFails: true });
+  draw();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "a failed day read with no directory is still not a settled month");
 });
 
 test("monthSummary counts only its own month and divides by elapsed days", () => {
