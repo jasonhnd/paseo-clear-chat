@@ -87,9 +87,12 @@ const screenProps = {
 };
 
 function fixture(t, options = {}) {
-  const { historyRpc, locale = "en", compact = false, directory = [], histories = new Map(), directoryFails = false } = options;
+  const {
+    historyRpc, locale = "en", compact = false, directory = [], histories = new Map(),
+    directoryFails = false, paseo = null,
+  } = options;
   const h = createToolHarness("web", {
-    paseo: fakePaseo(directory, histories, { directoryFails }),
+    paseo: paseo ?? fakePaseo(directory, histories, { directoryFails }),
     ui: { SidebarRow: "Host.SidebarRow" },
     historyRpc,
     locale,
@@ -1313,6 +1316,118 @@ test("a short directory and a zero-row answer is not a settled empty day", async
     .find(node => String(node.props.accessibilityLabel).startsWith("Mar 15")).props.onPress();
   await flush();
   assert.ok(dayCalls > before, "the day is read again instead of cached as empty");
+});
+
+test("a short directory does not add a row the host already counted", async t => {
+  // The days read already counted Alpha's one message. The day answers zero rows and names a
+  // short directory, and the timeline returns that same message. Its text is worth showing,
+  // but nothing in the answer proves the row is not the message the count already holds.
+  const shared = at(0, 9);
+  let dayCalls = 0;
+  const history = {
+    days: async () => daysResult({ [dayKey(-1)]: 1, [dayKey(0)]: 1 }, {
+      conversationMonths: [
+        monthCount("beta", "Beta chat", 1, -1),
+        monthCount("alpha", "Alpha chat", 1, 0),
+      ],
+    }),
+    day: async input => {
+      dayCalls += 1;
+      return input.day === dayKey(0)
+        ? dayResult([], { directoryPartial: true })
+        : dayResult([]);
+    },
+  };
+  const directory = [agent("alpha", "Alpha chat", shared)];
+  const histories = new Map([["alpha", [timelineMessage("alpha late", shared, 3)]]]);
+  const { draw, all, one, h } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  const view = draw();
+  const cell = all(view, "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 15"));
+  assert.equal(cell.props.accessibilityLabel, "Mar 15 Sun, 1 message",
+    "the cell keeps the count the host reported");
+  assert.equal(h.text(one(view, "my-messages-calendar-month-total")), "2",
+    "the summary adds nothing to the two messages the host counted");
+  assert.deepEqual(
+    all(view, "my-messages-calendar-top-conversation").map(node => node.props.accessibilityLabel),
+    ["Alpha chat, 1 message", "Beta chat, 1 message"],
+    "the ranking keeps the count the host reported",
+  );
+  assert.equal(all(view, "my-messages-screen-row").length, 1, "the row is still listed");
+  assert.ok(one(view, "my-messages-calendar-unreconciled"),
+    "the day says its count and its rows were not matched");
+  assert.ok(one(view, "my-messages-screen-incomplete"), "the day says it may be incomplete");
+
+  const before = dayCalls;
+  all(view, "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 15")).props.onPress();
+  await flush();
+  assert.ok(dayCalls > before, "the day is read again instead of cached");
+});
+
+test("a reread that has not finished leaves its month's warning in place", async t => {
+  // Day 15 fails once and the directory fails with it, so March is marked. The reread of 15
+  // returns rows without the count-only list and the directory never answers: nothing is
+  // settled yet, so the mark must survive while another day of the month is opened.
+  let dayCalls = 0;
+  let directoryCalls = 0;
+  const history = {
+    days: async () => daysResult({ [dayKey(-1)]: 1, [dayKey(0)]: 1 }, {
+      conversationMonths: [
+        monthCount("beta", "Beta chat", 1, -1),
+        monthCount("alpha", "Alpha chat", 1, 0),
+      ],
+    }),
+    day: async input => {
+      dayCalls += 1;
+      if (input.day !== dayKey(0)) return dayResult([]);
+      if (dayCalls === 1) throw new Error("the day read failed");
+      const reread = dayResult([{ agentId: "alpha", at: at(0, 9), text: "alpha today" }]);
+      delete reread.counted;
+      return reread;
+    },
+  };
+  // First listing fails with the day; every later one stays pending, so the reread of day 15
+  // is still waiting on the directory when day 14 is opened.
+  const paseo = {
+    agents: {
+      async list() {
+        directoryCalls += 1;
+        if (directoryCalls === 1) throw new Error("the conversation directory is unavailable");
+        return new Promise(() => {});
+      },
+      ref() {
+        return { timeline: { async refetch() {
+          return { entries: [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null };
+        } } };
+      },
+    },
+  };
+  const { draw, all, one } = fixture(t, { historyRpc: history, paseo });
+  draw();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "the failed day marks March");
+
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 15")).props.onPress();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "the reread has not settled, so its month stays marked");
+
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "opening another day does not clear a mark the unfinished reread must keep");
 });
 
 test("a failed day keeps its month marked while another day of that month is opened", async t => {

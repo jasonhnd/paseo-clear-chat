@@ -379,6 +379,13 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     if (!detail.fromRpc || !detail.countedKnown) {
       return { extras, unreconciled: true, unreconciledIds: [], countedOnly: [] };
     }
+    // A short directory cannot prove which conversations the host's count already includes:
+    // the days read may have counted a message from a conversation this answer never listed,
+    // so a timeline row it did not return is not necessarily new. The rows, the warning and
+    // the reread stay; every number stays on the host's count.
+    if (detail.directoryPartial) {
+      return { extras, unreconciled: true, unreconciledIds: [], countedOnly: [] };
+    }
     // Both lists are multisets. A timeline row is already counted when it matches an RPC row
     // on conversation, instant and text. A count-only record has no text, so it can only be
     // matched by conversation and instant: an instant that holds one record and an unmatched
@@ -482,7 +489,10 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
           directoryPartial, archiveError,
         },
       });
-      markDay(directoryPartial || archiveError);
+      // Only a read that reaches its end may clear an earlier mark. An answer that still lacks
+      // the count-only list, or a reread abandoned when another day is opened, proves nothing
+      // yet; clearing here would drop the month's warning for good.
+      if (directoryPartial || archiveError) markDay(true);
       // A short directory has not seen every conversation, so zero rows here cannot be
       // proven to be a settled empty day: it takes the slow path and stays uncached.
       if (!rpcRows.length && !session.snapshot.slowConversationIds.length

@@ -256,7 +256,7 @@ export class HistoryArchive {
     // messages, so the key includes the occurrence index; without it the Map kept one.
     const occurrences = new Map<string, number>();
     for (const row of fast) {
-      if (!Number.isFinite(row.at) || Number.isNaN(new Date(row.at).getTime())) continue;
+      if (!isArchiveInstant(row.at)) continue;
       const base = `${row.sessionId}\u0000${row.at}\u0000${row.text}`;
       const ordinal = occurrences.get(base) ?? 0;
       occurrences.set(base, ordinal + 1);
@@ -731,13 +731,21 @@ function isMetaFile(value: Record<string, unknown>): value is { version: 2; mont
   return Object.values(value.months).every(count => Number.isInteger(count) && count >= 0);
 }
 
+/**
+ * An instant a `Date` can hold. `Number.isFinite` alone lets 1e20 through, and every
+ * formatter then throws `RangeError: Invalid time value`; such a record is defective.
+ */
+function isArchiveInstant(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && !Number.isNaN(new Date(value).getTime());
+}
+
 function isArchivedMessage(value: unknown): value is ArchivedMessage {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   return typeof record.key === "string" && record.key.length > 0
     && typeof record.sessionId === "string" && record.sessionId.length > 0
     && typeof record.agentId === "string"
-    && typeof record.at === "number" && Number.isFinite(record.at)
+    && isArchiveInstant(record.at)
     && (record.text === undefined || typeof record.text === "string");
 }
 

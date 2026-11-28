@@ -417,6 +417,38 @@ test("a valid shard envelope with a bad record is a failed shard, not a complete
   assert.equal(detail.cacheError, true, "a shard with a bad record is not a complete answer");
 });
 
+test("a finite instant no date can hold is a defective record, not a failed day", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const marchAt = Date.UTC(2026, 2, 31, 16, 0, 0); // 2026-04-01 01:00 in Tokyo
+  fs.writeFileSync(join(directory, "messages-2026-03.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: marchAt, text: "march text" }],
+  }));
+  // 1e20 passes Number.isFinite, but `new Date(1e20)` is an invalid date and formatting the
+  // local day throws RangeError, which used to fail the whole answer. The record is skipped
+  // like any other defective one; the good record beside it and the neighbour shard stay.
+  fs.writeFileSync(join(directory, "messages-2026-04.json"), JSON.stringify({
+    version: 2,
+    messages: [
+      { key: "bad0000000000000", sessionId: "session-gone", agentId: "agent-a", at: 1e20, text: "out of range" },
+      { key: "beef000000000000", sessionId: "session-gone", agentId: "agent-b", at: Date.UTC(2026, 3, 1, 3, 0, 0), text: "april text" },
+    ],
+  }));
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-04-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["april text", "march text"],
+    "the records that can be dated keep their text");
+  assert.equal(detail.cacheError, true, "the day is still marked as possibly incomplete");
+});
+
 test("a shard that vanishes after the listing is reported, not read as empty", async t => {
   const hermes = createRoot(t);
   const home = createHome(t);
