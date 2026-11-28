@@ -1283,7 +1283,7 @@ test("a filtered conversation does not inherit another conversation's unread his
 });
 
 test("a short directory and a zero-row answer is not a settled empty day", async t => {
-  let dayCalls = 0;
+  const dayCalls = new Map();
   const history = {
     days: async () => daysResult({ [dayKey(0)]: 1, [dayKey(-1)]: 1 }, {
       conversationMonths: [
@@ -1291,8 +1291,8 @@ test("a short directory and a zero-row answer is not a settled empty day", async
         monthCount("beta", "Beta chat", 1, -1),
       ],
     }),
-    day: async () => {
-      dayCalls += 1;
+    day: async input => {
+      dayCalls.set(input.day, (dayCalls.get(input.day) ?? 0) + 1);
       return dayResult([], { directoryPartial: true });
     },
   };
@@ -1308,14 +1308,15 @@ test("a short directory and a zero-row answer is not a settled empty day", async
     "a short directory cannot prove the day empty");
   assert.ok(one(view, "my-messages-screen-incomplete"), "the day says it may be incomplete");
 
-  const before = dayCalls;
+  const before = dayCalls.get(dayKey(0)) ?? 0;
   all(view, "my-messages-calendar-cell")
     .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
   await flush();
   all(draw(), "my-messages-calendar-cell")
     .find(node => String(node.props.accessibilityLabel).startsWith("Mar 15")).props.onPress();
   await flush();
-  assert.ok(dayCalls > before, "the day is read again instead of cached as empty");
+  assert.ok((dayCalls.get(dayKey(0)) ?? 0) > before,
+    "the day is read again instead of cached as empty");
 });
 
 test("a short directory does not add a row the host already counted", async t => {
@@ -1323,7 +1324,7 @@ test("a short directory does not add a row the host already counted", async t =>
   // short directory, and the timeline returns that same message. Its text is worth showing,
   // but nothing in the answer proves the row is not the message the count already holds.
   const shared = at(0, 9);
-  let dayCalls = 0;
+  const dayCalls = new Map();
   const history = {
     days: async () => daysResult({ [dayKey(-1)]: 1, [dayKey(0)]: 1 }, {
       conversationMonths: [
@@ -1332,7 +1333,7 @@ test("a short directory does not add a row the host already counted", async t =>
       ],
     }),
     day: async input => {
-      dayCalls += 1;
+      dayCalls.set(input.day, (dayCalls.get(input.day) ?? 0) + 1);
       return input.day === dayKey(0)
         ? dayResult([], { directoryPartial: true })
         : dayResult([]);
@@ -1360,14 +1361,14 @@ test("a short directory does not add a row the host already counted", async t =>
     "the day says its count and its rows were not matched");
   assert.ok(one(view, "my-messages-screen-incomplete"), "the day says it may be incomplete");
 
-  const before = dayCalls;
+  const before = dayCalls.get(dayKey(0)) ?? 0;
   all(view, "my-messages-calendar-cell")
     .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
   await flush();
   all(draw(), "my-messages-calendar-cell")
     .find(node => String(node.props.accessibilityLabel).startsWith("Mar 15")).props.onPress();
   await flush();
-  assert.ok(dayCalls > before, "the day is read again instead of cached");
+  assert.ok((dayCalls.get(dayKey(0)) ?? 0) > before, "the day is read again instead of cached");
 });
 
 test("a reread that has not finished leaves its month's warning in place", async t => {
@@ -1493,6 +1494,344 @@ test("a day whose own read and the directory both fail still marks its month", a
   await flush();
   assert.ok(one(draw(), "my-messages-calendar-month-partial"),
     "a failed day read with no directory is still not a settled month");
+});
+
+test("a day that fails before the directory answers still marks its month", async t => {
+  // Day 15's own read fails and the directory it would fall back on never answers. The
+  // reader opens day 14 before anything settles. The failure was known when it happened, so
+  // March must already say it may be incomplete; opening another day must not lose it.
+  const history = {
+    days: async () => daysResult({ [dayKey(-1)]: 1, [dayKey(0)]: 1 }, {
+      conversationMonths: [
+        monthCount("alpha", "Alpha chat", 1, 0),
+        monthCount("beta", "Beta chat", 1, -1),
+      ],
+    }),
+    day: async input => {
+      if (input.day === dayKey(0)) throw new Error("the day read failed");
+      return dayResult([]);
+    },
+  };
+  const paseo = {
+    agents: {
+      list: () => new Promise(() => {}),
+      ref() {
+        return { timeline: { async refetch() {
+          return { entries: [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null };
+        } } };
+      },
+    },
+  };
+  const { draw, all, one } = fixture(t, { historyRpc: history, paseo });
+  draw();
+  await flush();
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "the failed day marks March even though its own read never finished");
+});
+
+test("a day answer without the count-only list marks its month before the directory answers", async t => {
+  // The day answered, but an earlier host left the count-only records out, so the day can
+  // never be settled. The directory hangs, the reader opens another day: the mark has to be
+  // there already.
+  const history = {
+    days: async () => daysResult({ [dayKey(-1)]: 1, [dayKey(0)]: 2 }, {
+      conversationMonths: [
+        monthCount("alpha", "Alpha chat", 2, 0),
+        monthCount("beta", "Beta chat", 1, -1),
+      ],
+    }),
+    day: async input => {
+      if (input.day !== dayKey(0)) return dayResult([]);
+      const answer = dayResult([{ agentId: "alpha", at: at(0, 9), text: "alpha today" }]);
+      delete answer.counted;
+      return answer;
+    },
+  };
+  const paseo = {
+    agents: {
+      list: () => new Promise(() => {}),
+      ref() {
+        return { timeline: { async refetch() {
+          return { entries: [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null };
+        } } };
+      },
+    },
+  };
+  const { draw, all, one } = fixture(t, { historyRpc: history, paseo });
+  draw();
+  await flush();
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  assert.ok(one(draw(), "my-messages-calendar-month-partial"),
+    "a day that cannot be settled marks March before its fallback read finishes");
+});
+
+test("opening another day while the directory is paging still reads the rest of it", async t => {
+  // The first page lists Alpha and says there is another; Beta is on the second page. The
+  // reader opens day 14 while the first page is still arriving. Day 14's answer must not be
+  // built from the first page alone: Beta's history is only reachable through the rest of
+  // the listing, and the day would otherwise call itself complete while missing it.
+  let listCalls = 0;
+  let releaseFirstPage;
+  const firstPage = new Promise(resolve => { releaseFirstPage = resolve; });
+  const paseo = {
+    agents: {
+      async list(input) {
+        listCalls += 1;
+        if (listCalls === 1) {
+          await firstPage;
+          return { entries: [{ agent: agent("alpha", "Alpha chat", at(-1, 9)) }], pageInfo: { hasMore: true, nextCursor: "page-2" } };
+        }
+        if (input.page?.cursor === "page-2") {
+          return { entries: [{ agent: agent("beta", "Beta chat", at(-1, 8)) }], pageInfo: { hasMore: false, nextCursor: null } };
+        }
+        return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref(id) {
+        return { timeline: { async refetch() {
+          const entries = id === "beta" ? [timelineMessage("beta late", at(-1, 8), 2)] : [];
+          return { entries, hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null };
+        } } };
+      },
+    },
+  };
+  const history = {
+    days: async () => daysResult({ [dayKey(-1)]: 1, [dayKey(0)]: 1 }, {
+      conversationMonths: [
+        monthCount("beta", "Beta chat", 1, -1),
+        monthCount("alpha", "Alpha chat", 1, 0),
+      ],
+      slowConversationIds: ["beta"],
+    }),
+    day: async input => input.day === dayKey(0)
+      ? dayResult([{ agentId: "alpha", at: at(0, 9), text: "alpha today" }])
+      : dayResult([]),
+  };
+  const { draw, all, one, h } = fixture(t, { historyRpc: history, paseo });
+  draw();
+  await flush();
+  // The first page is still in flight; the reader moves to the day before.
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  releaseFirstPage();
+  await flush();
+  assert.ok(listCalls >= 2, `the second page was read (${listCalls} calls)`);
+  const view = draw();
+  const day14 = all(view, "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14"));
+  assert.equal(day14.props.accessibilityLabel, "Mar 14 Sat, 2 messages",
+    "the day 14 read sees the conversation the second page listed");
+  assert.equal(all(view, "my-messages-screen-row").length, 1,
+    "its row is listed instead of the day settling complete without it");
+});
+
+test("a directory that stopped at its page limit is listed again on the next open", async t => {
+  // Twenty-five pages and no last page: the listing is short and the day is never settled.
+  // The host recovers before the reader comes back. The next open has to list again rather
+  // than replay the short listing it kept.
+  let listCalls = 0;
+  let directoryComplete = false;
+  const paseo = {
+    agents: {
+      async list() {
+        listCalls += 1;
+        if (directoryComplete) {
+          return { entries: [
+            { agent: agent("alpha", "Alpha chat", at(0, 9)) },
+            { agent: agent("beta", "Beta chat", at(0, 8)) },
+          ], pageInfo: { hasMore: false, nextCursor: null } };
+        }
+        return {
+          entries: [{ agent: agent("alpha", "Alpha chat", at(0, 9)) }],
+          pageInfo: { hasMore: true, nextCursor: `page-${listCalls}` },
+        };
+      },
+      ref(id) {
+        return { timeline: { async refetch() {
+          const entries = id === "beta" ? [timelineMessage("beta early", at(0, 7, 30), 2)] : [];
+          return { entries, hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null };
+        } } };
+      },
+    },
+  };
+  const history = {
+    days: async () => daysResult({ [dayKey(-1)]: 1, [dayKey(0)]: 1 }, {
+      conversationMonths: [
+        monthCount("beta", "Beta chat", 1, -1),
+        monthCount("alpha", "Alpha chat", 1, 0),
+      ],
+      slowConversationIds: ["beta"],
+    }),
+    day: async input => dayResult(input.day === dayKey(0)
+      ? [{ agentId: "alpha", at: at(0, 9), text: "alpha today" }]
+      : [{ agentId: "beta", at: at(-1, 8), text: "beta late" }]),
+  };
+  const { draw, all, one } = fixture(t, { historyRpc: history, paseo });
+  draw();
+  await flush();
+  assert.ok(one(draw(), "my-messages-screen-incomplete"),
+    "a listing short of its last page leaves the day possibly incomplete");
+  const before = listCalls;
+
+  directoryComplete = true;
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  assert.ok(listCalls > before, `the next open lists the directory again (${listCalls} calls)`);
+});
+
+test("a retry that fails takes back the rows an earlier read had added", async t => {
+  // The first read lists one extra row and stops at its page budget, so the day is marked
+  // and not kept. Retrying with both the day and the directory failing must put the cell,
+  // the summary and the ranking back on the host's count; a later try that answers adds the
+  // same row once, never once per attempt.
+  let phase = 0;
+  let pagesInRead = 0;
+  let completeRead = false;
+  const dayCalls = new Map();
+  const directory = [agent("hermes", "Hermes chat", at(0, 9))];
+  const paseo = {
+    agents: {
+      async list() {
+        if (phase === 1 || phase === 2) throw new Error("the conversation directory is unavailable");
+        return { entries: directory.map(entry => ({ agent: entry })), pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref() {
+        return { timeline: { async refetch() {
+          pagesInRead += 1;
+          if (pagesInRead === 1) {
+            return {
+              entries: [timelineMessage("hermes early", at(0, 8), 2)],
+              hasOlder: !completeRead, error: null, gap: false, staleCursor: false,
+              startCursor: { epoch: 1, seq: 2 },
+            };
+          }
+          // Pages of machine prompts: real pages, no user message, so the read spends its
+          // whole budget without reaching the start of the day.
+          return {
+            entries: [{ item: { type: "assistant_message", text: "prompt" }, timestamp: new Date(at(0, 9)).toISOString(), seqStart: 100 + pagesInRead }],
+            hasOlder: true, error: null, gap: false, staleCursor: false,
+            // A fresh epoch per page: the cursor advances, as an older page's must.
+            startCursor: { epoch: 100 + pagesInRead, seq: 1 },
+          };
+        } } };
+      },
+    },
+  };
+  const history = {
+    days: async () => daysResult({ [dayKey(0)]: 1 }, {
+      conversationMonths: [monthCount("hermes", "Hermes chat", 1, 0)],
+      slowConversationIds: ["hermes"],
+    }),
+    day: async input => {
+      dayCalls.set(input.day, (dayCalls.get(input.day) ?? 0) + 1);
+      pagesInRead = 0;
+      if (phase === 1 || phase === 2) throw new Error("the day read failed");
+      return dayResult([{ agentId: "hermes", at: at(0, 9), text: "hermes today" }]);
+    },
+  };
+  const { draw, all, one, h } = fixture(t, { historyRpc: history, paseo });
+  draw();
+  await flush();
+  const first = draw();
+  assert.equal(h.text(one(first, "my-messages-calendar-month-total")), "2",
+    "the row the timeline found is counted once");
+  assert.deepEqual(
+    all(first, "my-messages-calendar-top-conversation").map(node => node.props.accessibilityLabel),
+    ["Hermes chat, 2 messages"],
+  );
+  assert.ok(one(first, "my-messages-screen-incomplete"),
+    "a read that stopped at its page budget marks the day");
+
+  for (const attempt of [1, 2]) {
+    phase = attempt;
+    one(draw(), "my-messages-screen-retry").props.onPress();
+    await flush();
+    const failed = draw();
+    const cell = all(failed, "my-messages-calendar-cell")
+      .find(node => String(node.props.accessibilityLabel).startsWith("Mar 15"));
+    assert.equal(cell.props.accessibilityLabel, "Mar 15 Sun, 1 message",
+      `attempt ${attempt} that failed returns the cell to the host's count`);
+    assert.equal(h.text(one(failed, "my-messages-calendar-month-total")), "1",
+      `attempt ${attempt} that failed returns the summary to the host's count`);
+    assert.deepEqual(
+      all(failed, "my-messages-calendar-top-conversation").map(node => node.props.accessibilityLabel),
+      ["Hermes chat, 1 message"],
+      `attempt ${attempt} that failed takes back the ranking row the earlier read added`,
+    );
+  }
+
+  phase = 3;
+  completeRead = true;
+  one(draw(), "my-messages-screen-retry").props.onPress();
+  await flush();
+  const third = draw();
+  assert.equal(h.text(one(third, "my-messages-calendar-month-total")), "2",
+    "the read that answers adds the row once, not once per attempt");
+  assert.ok((dayCalls.get(dayKey(0)) ?? 0) >= 4,
+    `every retry asked the day again (${dayCalls.get(dayKey(0))} calls)`);
+});
+
+test("reopening the page on a new count does not add the old day's rows again", async t => {
+  // The first page load cannot read the Hermes library, so day 14 has no count at all and
+  // the timeline supplies one row. The page is closed; the library recovers and the next
+  // load counts that row itself. Opening day 14 again must show one message, not two, and
+  // must ask the day again instead of replaying the read taken against the old count.
+  let countedBaseline = false;
+  const dayCalls = new Map();
+  const history = {
+    days: async () => countedBaseline
+      ? daysResult({ [dayKey(-1)]: 1, [dayKey(0)]: 1 }, {
+          conversationMonths: [
+            monthCount("beta", "Beta chat", 1, -1),
+            monthCount("alpha", "Alpha chat", 1, 0),
+          ],
+        })
+      : daysResult({ [dayKey(-1)]: 0, [dayKey(0)]: 1 }, {
+          conversationMonths: [monthCount("alpha", "Alpha chat", 1, 0)],
+          slowConversationIds: ["beta"],
+        }),
+    day: async input => {
+      dayCalls.set(input.day, (dayCalls.get(input.day) ?? 0) + 1);
+      if (input.day !== dayKey(-1)) return dayResult([{ agentId: "alpha", at: at(0, 9), text: "alpha today" }]);
+      // Before the fix the archive holds no text for the row; after it, the count owns it.
+      return countedBaseline
+        ? dayResult([{ agentId: "beta", at: at(-1, 8), text: "beta late" }])
+        : dayResult([]);
+    },
+  };
+  const directory = [agent("alpha", "Alpha chat", at(0, 9)), agent("beta", "Beta chat", at(-1, 8))];
+  const histories = new Map([["beta", [timelineMessage("beta late", at(-1, 8), 2)]]]);
+  const { draw, all, one, h } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-month-total")), "2",
+    "the first load counts the row the timeline supplied");
+
+  const before = dayCalls.get(dayKey(-1)) ?? 0;
+  countedBaseline = true;
+  h.unmount();
+  draw();
+  await flush();
+  all(draw(), "my-messages-calendar-cell")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Mar 14")).props.onPress();
+  await flush();
+  const second = draw();
+  assert.ok((dayCalls.get(dayKey(-1)) ?? 0) > before,
+    "the day is read again against the new count instead of replayed from the old one");
+  assert.equal(h.text(one(second, "my-messages-calendar-month-total")), "2",
+    "the row the new count already holds is not added a second time");
+  assert.equal(all(second, "my-messages-calendar-top-conversation")
+    .find(node => String(node.props.accessibilityLabel).startsWith("Beta")).props.accessibilityLabel,
+  "Beta chat, 1 message", "the ranking counts the row once");
 });
 
 test("monthSummary counts only its own month and divides by elapsed days", () => {

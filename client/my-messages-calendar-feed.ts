@@ -21,6 +21,11 @@ import {
  * merged by the message's own identity, and only the rows that were not already counted are
  * added to that day's cell.
  *
+ * What a day adds is a whole value, not a running total: the host's count for that day plus
+ * the last read of that day that reached a complete and certain answer. A read that failed,
+ * stopped early or could not be matched replaces that value with nothing and marks the day
+ * as possibly incomplete; a read taken against an older count for the day is never reused.
+ *
  * A host that cannot answer `days` at all reports `mode: "fallback"`: the page then keeps its
  * previous today-only shape instead of drawing a calendar with no data.
  */
@@ -104,12 +109,14 @@ export interface MyMessagesCalendarSnapshot {
   daysStatus: CalendarDaysStatus;
   /** Local day key -> messages the fast path counted. */
   days: Readonly<Record<DayKey, number>>;
-  /** Extra rows the timeline fallback found, per day; overwritten, never accumulated. */
+  /**
+   * Extra rows the timeline fallback found, per day. Derived, never accumulated: a day's
+   * entry is the whole of its last complete and certain read against the count above.
+   */
   extraDays: Readonly<Record<DayKey, number>>;
   /**
-   * The same extra rows split by conversation, per day; replaced on every read of that
-   * day. The ranking adds them, so a cell, the summary and the ranking agree on what the
-   * reader has actually seen.
+   * The same extra rows split by conversation, per day; derived from the same record as
+   * `extraDays`, so the ranking adds exactly what the cell and the summary do.
    */
   extraConversations: Readonly<Record<DayKey, CalendarConversationExtra>>;
   /**
@@ -122,8 +129,9 @@ export interface MyMessagesCalendarSnapshot {
   conversationMonthsKnown: boolean;
   /**
    * Days whose count or list may be incomplete: a failed read, a short directory, a
-   * defective shard, an unmatched count or an ambiguous instant. The month panel marks a
-   * month when any of its days is here, and only that month.
+   * defective shard, a read that stopped early, an unmatched count or an ambiguous instant.
+   * The month panel marks a month when any of its days is here, and only that month; the
+   * mark is read off this set, so it survives a day change and a month change.
    */
   uncertainDays: Readonly<Record<DayKey, true>>;
   firstDay: DayKey | null;
@@ -141,6 +149,33 @@ const READ_RETRY_DELAY_MS = 250;
 
 type Agents = PaseoApi["agents"];
 
+/**
+ * One day's read. `baseline` is the host's own count for the day when the read settled, and
+ * the record is only ever used against that same count: a new count for the day is a new
+ * version of the day, and the old read cannot say what the extra rows are under it.
+ *
+ * `reusable` is true only for a read that was complete and certain. A short read still sets
+ * the day's value, because the rows it did read are what the reader has seen and none of
+ * them can be counted twice, but it is never replayed: opening the day asks again.
+ */
+interface DayRecord {
+  hostId: string;
+  baseline: number;
+  detail: CalendarDetailSnapshot;
+  conversations: CalendarConversationExtra;
+  reusable: boolean;
+}
+
+/** The cache key the rules ask for: one host, one day, one version of that day's count. */
+function recordKey(hostId: string, day: DayKey, baseline: number): string {
+  return `${hostId}\u0000${day}\u0000${baseline}`;
+}
+
+/** The host's own count for a day. A day it did not count is a baseline of zero. */
+function baselineOf(days: Readonly<Record<DayKey, number>>, day: DayKey): number {
+  return days[day] ?? 0;
+}
+
 interface CalendarMount {
   hostId: string;
   agents: Agents;
@@ -153,12 +188,24 @@ interface CalendarSession extends CalendarMount {
   snapshot: MyMessagesCalendarSnapshot;
   daysToken: number;
   detailToken: number;
+  /** The latest read of each day; only that read may settle the day. */
+  dayReads: Map<DayKey, number>;
   directory: Promise<{ conversations: Conversation[]; directoryPartial: boolean }> | null;
   stopped: boolean;
   /** The day RPC answered at least once; a later total failure keeps the calendar. */
   dayRpcSucceeded: boolean;
   /** The first both-methods failure already spent its one automatic retry. */
   errorAutoRetried: boolean;
+}
+
+/** What one read of a day settles: its whole value, its mark, and the open list. */
+interface DaySettlement {
+  /** The read's value, or `null` when the day may not contribute anything. */
+  record: { detail: CalendarDetailSnapshot; conversations: CalendarConversationExtra; reusable: boolean } | null;
+  /** The day may be incomplete: a failed, short, unmatched or unfinished read. */
+  uncertain: boolean;
+  /** What the open list shows, when this read is still the selected day's latest. */
+  detail?: CalendarDetailSnapshot;
 }
 
 function emptyDetail(day: DayKey): CalendarDetailSnapshot {
@@ -286,7 +333,8 @@ export function displayedDayCount(
 }
 
 export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
-  const detailCache = new Map<DayKey, { detail: CalendarDetailSnapshot; extras: CalendarConversationExtra }>();
+  /** One record per day per host, keyed by the count the read was taken against. */
+  const dayRecords = new Map<string, DayRecord>();
   let cacheHost: string | null = null;
   let active: CalendarSession | null = null;
   let cancelDelay: (() => void) | null = null;
@@ -299,8 +347,28 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     return active === session && session.detailToken === token && !session.stopped;
   }
 
-  function publish(session: CalendarSession, patch: Partial<MyMessagesCalendarSnapshot>): void {
-    session.snapshot = { ...session.snapshot, ...patch };
+  /**
+   * The one place a snapshot is published.
+   *
+   * The extra rows are read off the records here, every time, from the host's counts and
+   * the records taken against them. The cells, the month summary and the ranking all read
+   * the same pair, so they cannot disagree, and a day whose record no longer belongs to the
+   * count in force adds nothing without anyone having to remember to clear it.
+   */
+  function commit(session: CalendarSession, patch: Partial<MyMessagesCalendarSnapshot>): void {
+    const next = { ...session.snapshot, ...patch };
+    const extraDays: Record<DayKey, number> = {};
+    const extraConversations: Record<DayKey, CalendarConversationExtra> = {};
+    for (const record of dayRecords.values()) {
+      if (record.hostId !== session.hostId) continue;
+      if (record.baseline !== baselineOf(next.days, record.detail.day)) continue;
+      let delta = 0;
+      for (const entry of Object.values(record.conversations)) delta += entry.count;
+      if (delta <= 0) continue;
+      extraDays[record.detail.day] = delta;
+      extraConversations[record.detail.day] = record.conversations;
+    }
+    session.snapshot = { ...next, extraDays, extraConversations };
     session.publish(session.snapshot);
   }
 
@@ -319,43 +387,86 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     });
   }
 
-  function directory(session: CalendarSession, isOpen: () => boolean) {
-    session.directory ??= listAllConversations(session.agents, isOpen).catch(error => {
+  /**
+   * The whole conversation directory, read once per session.
+   *
+   * The read belongs to the session, not to the day that happened to start it: opening
+   * another day while it is paging must not cut it in half and leave the next day's answer
+   * looking complete. A listing that stopped at its page limit is not kept either, so
+   * opening a day again lists again instead of settling on the same short list.
+   */
+  function directory(session: CalendarSession) {
+    const isLive = () => active === session && !session.stopped;
+    session.directory ??= listAllConversations(session.agents, isLive).then(listing => {
+      if (listing.directoryPartial) session.directory = null;
+      return listing;
+    }, error => {
       session.directory = null;
       throw error;
     });
     return session.directory;
   }
 
-  /** The fallback's contribution to one day, per conversation and in total.
-   *
-   * The rows are overwritten on every read of the day, never added to themselves. Only a day
-   * whose answer named the count-only records and left no same-instant ambiguity contributes
-   * anything: `conversationExtras` returns no rows otherwise, so the cells, the summary and
-   * the ranking keep the server's counts. Records the archive kept as a count only are in
-   * `countedRows`; a day that could not be matched adds nothing at all.
-   */
-  function extraState(
-    session: CalendarSession,
-    detail: CalendarDetailSnapshot,
-    extras: CalendarConversationExtra,
-  ): Pick<MyMessagesCalendarSnapshot, "extraDays" | "extraConversations"> {
-    if (detail.status !== "ready") {
-      return { extraDays: { ...session.snapshot.extraDays }, extraConversations: { ...session.snapshot.extraConversations } };
+  /** Forgets every record this host may hold for a day, whatever count it was read against. */
+  function forgetDay(session: CalendarSession, day: DayKey): void {
+    for (const [key, record] of dayRecords) {
+      if (record.hostId === session.hostId && record.detail.day === day) dayRecords.delete(key);
     }
-    const attributed = Object.values(extras).reduce((sum, entry) => sum + entry.count, 0);
-    return {
-      extraDays: { ...session.snapshot.extraDays, [detail.day]: attributed },
-      extraConversations: { ...session.snapshot.extraConversations, [detail.day]: extras },
-    };
+  }
+
+  /** Drops records for another host, or for a count the host no longer reports. */
+  function pruneRecords(session: CalendarSession, days: Readonly<Record<DayKey, number>>): void {
+    for (const [key, record] of dayRecords) {
+      if (record.hostId !== session.hostId || record.baseline !== baselineOf(days, record.detail.day)) {
+        dayRecords.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Replaces one day's value as a whole, and says whether the day may be incomplete.
+   *
+   * A read that failed, stopped early or could not be matched passes no record, so the day
+   * falls back to the host's count; nothing here adds to what an earlier read left behind.
+   * The month panel reads its warning off `uncertainDays`, so a day that learns it is
+   * incomplete keeps that mark even after the reader opens another day.
+   *
+   * Only the latest read of a day may settle it: a read that comes back after a retry took
+   * the day over must not put its rows back.
+   */
+  function settleDay(
+    session: CalendarSession, day: DayKey, token: number,
+    settlement: DaySettlement, patch: Partial<MyMessagesCalendarSnapshot> = {},
+  ): void {
+    if (active !== session || session.stopped) return;
+    if ((session.dayReads.get(day) ?? 0) !== token) return;
+    forgetDay(session, day);
+    if (settlement.record !== null) {
+      const baseline = baselineOf(session.snapshot.days, day);
+      dayRecords.set(recordKey(session.hostId, day, baseline), {
+        hostId: session.hostId, baseline,
+        detail: settlement.record.detail, conversations: settlement.record.conversations,
+        reusable: settlement.record.reusable,
+      });
+      if (dayRecords.size > DETAIL_CACHE_LIMIT) {
+        const oldest = dayRecords.keys().next().value;
+        if (oldest !== undefined) dayRecords.delete(oldest);
+      }
+    }
+    commit(session, {
+      ...patch,
+      uncertainDays: uncertainState(session.snapshot.uncertainDays, day, settlement.uncertain),
+      ...(settlement.detail && isDetailCurrent(session, token) ? { detail: settlement.detail } : {}),
+    });
   }
 
   /**
    * Rows in a settled day that the fast path did not count, split by conversation.
    *
-   * A merge needs all three: the day RPC answered, its answer named the count-only records,
-   * and no instant holds both a record and an unmatched row. Anything less leaves the day on
-   * the server's count and says the two could not be matched.
+   * A merge needs all four: the day RPC answered, its answer named the count-only records,
+   * the conversation directory it read was not short, and no instant holds both a record
+   * and an unmatched row. Anything less leaves the day on the server's count and says the
+   * two could not be matched.
    *
    * `countedOnly` is separate from the merge: the answer named a record with no text, and no
    * row read from the timeline sits at that same instant, so its text is certainly not on
@@ -428,15 +539,46 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     return { extras, unreconciled: false, unreconciledIds, countedOnly };
   }
 
+  /**
+   * A read may add rows only when its reconciliation is certain: the day answered, named
+   * the count-only records, saw the whole directory, read every shard it needed, and left
+   * no instant holding both a record and an unmatched row. Anything less leaves the day on
+   * the host's count: the rows it did read keep the count they were counted under.
+   */
+  function mayAdd(detail: CalendarDetailSnapshot, unreconciled: boolean): boolean {
+    return detail.fromRpc && detail.countedKnown
+      && !detail.directoryFailed && !detail.directoryPartial && !detail.archiveError
+      && !unreconciled;
+  }
+
+  /**
+   * A read is complete when it may add and nothing in it stopped short: every conversation
+   * listed, every candidate read to its end, no unreadable history left in the day. Only a
+   * complete read is kept for the next open; a short one still sets the day's value, because
+   * those rows are what the reader has seen, and the day is marked as possibly incomplete.
+   */
+  function isComplete(detail: CalendarDetailSnapshot, unreconciled: boolean): boolean {
+    return mayAdd(detail, unreconciled)
+      && detail.partial.length === 0 && detail.failed.length === 0 && detail.unavailable.length === 0;
+  }
+
   async function loadDetail(session: CalendarSession, day: DayKey, token: number): Promise<CalendarDetailSnapshot | null> {
     const isOpen = () => isDetailCurrent(session, token);
     if (session.snapshot.mode !== "calendar") return null;
-    const cached = detailCache.get(day);
-    if (cached) {
-      publish(session, { selectedDay: day, detail: cached.detail, ...extraState(session, cached.detail, cached.extras) });
+    // This read owns the day from here on; a read that started earlier can no longer settle it.
+    session.dayReads.set(day, token);
+
+    // The record is looked up under the host, the day and the count in force: a day already
+    // read cleanly against today's number is not read again, and a record from an older
+    // count of that day is never used.
+    const cached = session.snapshot.daysStatus === "ready"
+      ? dayRecords.get(recordKey(session.hostId, day, baselineOf(session.snapshot.days, day)))
+      : undefined;
+    if (cached?.reusable) {
+      commit(session, { selectedDay: day, detail: cached.detail });
       return cached.detail;
     }
-    publish(session, { selectedDay: day, detail: emptyDetail(day) });
+    commit(session, { selectedDay: day, detail: emptyDetail(day) });
 
     const parts = parseDayKey(day);
     const fromMs = new Date(parts.year, parts.month - 1, parts.day).getTime();
@@ -451,17 +593,12 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     let mode: "slow" | "all" = "all";
     let directoryPartial = false;
     let archiveError = false;
-    /** Marks the day in or out of its month's "may be incomplete" line. */
-    const markDay = (uncertain: boolean) => publish(session, {
-      uncertainDays: uncertainState(session.snapshot.uncertainDays, day, uncertain),
-    });
     let dayState;
     try {
       dayState = await session.history.day(day);
     } catch {
       dayState = { status: "error" as const };
     }
-    if (!isOpen()) return null;
     if (dayState.status === "ready") {
       session.dayRpcSucceeded = true;
       const result: HistoryDayResult = dayState.snapshot;
@@ -481,7 +618,16 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       rpcRows = result.rows
         .map(row => ({ agentId: row.agentId, at: row.at, seq: 0, text: row.text, title: null }))
         .sort(compareRows);
-      publish(session, {
+    }
+    // A read that already knows it is short of its answer says so before it waits on anything
+    // else: the reader may open another day before this one finishes, and the month's warning
+    // must not go with it.
+    if (!fromRpc || directoryPartial || archiveError || !countedKnown) {
+      settleDay(session, day, token, { record: null, uncertain: true });
+    }
+    if (!isOpen()) return null;
+    if (fromRpc) {
+      commit(session, {
         notices,
         detail: {
           ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown,
@@ -489,10 +635,6 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
           directoryPartial, archiveError,
         },
       });
-      // Only a read that reaches its end may clear an earlier mark. An answer that still lacks
-      // the count-only list, or a reread abandoned when another day is opened, proves nothing
-      // yet; clearing here would drop the month's warning for good.
-      if (directoryPartial || archiveError) markDay(true);
       // A short directory has not seen every conversation, so zero rows here cannot be
       // proven to be a settled empty day: it takes the slow path and stays uncached.
       if (!rpcRows.length && !session.snapshot.slowConversationIds.length
@@ -504,9 +646,9 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
           // read at all, so each of them is certainly without text on screen.
           countedRows, countedOnly: countedRows,
         };
-        cacheDetail(day, ready, {});
-        markDay(false);
-        publish(session, { detail: ready, ...extraState(session, ready, {}) });
+        settleDay(session, day, token, {
+          record: { detail: ready, conversations: {}, reusable: true }, uncertain: false, detail: ready,
+        });
         return ready;
       }
       // A short directory may have missed conversations the answer never named, so the
@@ -516,17 +658,15 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
 
     let listing;
     try {
-      listing = await directory(session, isOpen);
+      listing = await directory(session);
     } catch {
-      if (!isOpen()) return null;
       const failed: CalendarDetailSnapshot = {
         ...emptyDetail(day), status: rpcRows.length ? "ready" : "error", rows: rpcRows,
         countedRows, countedKnown, conversations: countConversations(rpcRows), fromTimeline, fromRpc,
         rpcRows: rpcRows.length, directoryFailed: true, directoryPartial, archiveError,
         unreconciled: fromRpc && !countedKnown,
       };
-      markDay(true);
-      publish(session, { detail: failed, notices, ...extraState(session, failed, {}) });
+      settleDay(session, day, token, { record: null, uncertain: true, detail: failed }, { notices });
       return failed;
     }
     if (!isOpen()) return null;
@@ -544,7 +684,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       progress: candidates.length ? { done: 0, total: candidates.length } : null,
       fromTimeline, fromRpc, rpcRows: rpcRows.length, directoryPartial, archiveError,
     };
-    publish(session, { notices, detail });
+    commit(session, { notices, detail });
 
     const timelineRows: MyMessagesScreenRow[] = [];
     const partial: string[] = [];
@@ -575,13 +715,14 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         progress: { done: index + 1, total: candidates.length },
         partial, failed, unavailable, fromTimeline,
       };
-      publish(session, { notices, detail: next });
+      commit(session, { notices, detail: next });
     }
 
     const merged = mergeCalendarRows(rpcRows, timelineRows);
-    // Only a day RPC answer that named its count-only records can be merged into the cell,
-    // the summary and the ranking; a failed read keeps the server's count untouched, says the
-    // two could not be matched, and is not cached so that reopening the day re-reads it.
+    // Only a complete and certain read may add rows to the cell, the summary and the ranking.
+    // A failed read, a directory that stopped short, an unfinished conversation read, an
+    // unknown count-only list or an unmatched instant leaves the day on the server's count,
+    // says the two could not be matched, and is not kept, so reopening the day reads again.
     const settled = detail.fromRpc
       ? conversationExtras(detail, rpcRows, timelineRows)
       : {
@@ -599,30 +740,24 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       unreconciledIds: settled.unreconciledIds,
       countedOnly: settled.countedOnly,
     };
-    cacheDetail(day, ready, settled.extras);
-    markDay(partial.length > 0 || failed.length > 0 || unavailable.length > 0
-      || directoryPartial || archiveError || !countedKnown || settled.unreconciled);
-    publish(session, { notices, detail: ready, ...extraState(session, ready, settled.extras) });
+    // Only a read whose reconciliation is certain may add rows to the cell, the summary and
+    // the ranking; a failed read, a short directory, an unknown count-only list or an
+    // unmatched instant leaves the day on the server's count. A read that stopped short of
+    // its list still shows what it read, keeps the day marked, and is opened again next time.
+    const adds = mayAdd(ready, settled.unreconciled);
+    const complete = isComplete(ready, settled.unreconciled);
+    settleDay(session, day, token, {
+      record: adds ? { detail: ready, conversations: settled.extras, reusable: complete } : null,
+      uncertain: !complete,
+      detail: ready,
+    }, { notices });
     return ready;
-  }
-
-  function cacheDetail(day: DayKey, detail: CalendarDetailSnapshot, extras: CalendarConversationExtra): void {
-    // A partial read, a short directory, a failed day RPC, a day whose count-only records
-    // are unknown, a defective shard, or an unmatched day is retried when the day is opened
-    // again, never replayed from cache: the day RPC may answer the next time.
-    if (detail.partial.length > 0 || detail.failed.length > 0 || detail.unavailable.length > 0
-      || detail.directoryFailed || detail.directoryPartial || detail.archiveError
-      || detail.unreconciled
-      || !detail.fromRpc || !detail.countedKnown) return;
-    detailCache.delete(day);
-    detailCache.set(day, { detail, extras });
-    if (detailCache.size > DETAIL_CACHE_LIMIT) detailCache.delete(detailCache.keys().next().value!);
   }
 
   async function loadDays(session: CalendarSession): Promise<void> {
     const token = ++session.daysToken;
     const isOpen = () => isDaysCurrent(session, token);
-    publish(session, { daysStatus: "reading" });
+    commit(session, { daysStatus: "reading" });
     let state;
     try {
       state = await session.history.days();
@@ -632,7 +767,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     if (!isOpen()) return;
     if (state.status === "unsupported") {
       // The host has no history RPC at all: keep the previous today-only page.
-      publish(session, {
+      dayRecords.clear();
+      commit(session, {
         mode: "fallback", daysStatus: "unsupported", conversationMonths: {}, conversationMonthsKnown: false,
         uncertainDays: {},
         detail: emptyDetail(session.snapshot.selectedDay),
@@ -642,9 +778,9 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     if (state.status === "error") {
       // A failed read is not an old host. Keep the calendar shape while the day still reads,
       // and give both methods one automatic second try before deciding the host is unusable.
-      publish(session, {
-        mode: "calendar", daysStatus: "error", days: {}, extraDays: {}, extraConversations: {},
-        conversationMonths: {}, conversationMonthsKnown: false, uncertainDays: {},
+      commit(session, {
+        mode: "calendar", daysStatus: "error", days: {},
+        conversationMonths: {}, conversationMonthsKnown: false,
         firstDay: null, lastDay: null,
         slowConversationIds: [],
         notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
@@ -656,13 +792,14 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       if (!session.errorAutoRetried) {
         session.errorAutoRetried = true;
         session.directory = null;
-        detailCache.delete(session.snapshot.selectedDay);
+        forgetDay(session, session.snapshot.selectedDay);
         await loadDays(session);
         return;
       }
       // Neither method ever answered: the previous today-only page still reads the timeline.
-      publish(session, {
-        mode: "fallback", daysStatus: "error", days: {}, extraDays: {}, extraConversations: {},
+      dayRecords.clear();
+      commit(session, {
+        mode: "fallback", daysStatus: "error", days: {},
         conversationMonths: {}, conversationMonthsKnown: false, uncertainDays: {},
         firstDay: null, lastDay: null,
         slowConversationIds: [], detail: emptyDetail(session.snapshot.selectedDay),
@@ -683,28 +820,29 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         lastAt: entry.lastAt,
       });
     }
-    publish(session, {
-      mode: "calendar", daysStatus: "ready", days, extraDays: {}, extraConversations: {},
+    // A new count for a day is a new version of that day: the record read against the old
+    // one can say nothing about it. The selected day is read again rather than replayed.
+    pruneRecords(session, days);
+    forgetDay(session, session.snapshot.selectedDay);
+    commit(session, {
+      mode: "calendar", daysStatus: "ready", days,
       conversationMonths, conversationMonthsKnown: result.conversationMonths !== undefined,
-      uncertainDays: {},
       firstDay: result.firstDay, lastDay: result.lastDay,
       slowConversationIds: result.slowConversationIds, notices: noticesFromDays(result),
       timeZone: session.history.timeZone,
     });
-    // A detail read that started before these ids were known may have missed the slow path.
-    detailCache.delete(session.snapshot.selectedDay);
     await loadDetail(session, session.snapshot.selectedDay, ++session.detailToken);
   }
 
   return {
     mount(input: CalendarMount) {
       if (cacheHost !== input.hostId) {
-        detailCache.clear();
+        dayRecords.clear();
         cacheHost = input.hostId;
       }
       const selected = input.initialDay ?? localDateKey(now());
       const session: CalendarSession = {
-        ...input, daysToken: 0, detailToken: 0, directory: null, stopped: false,
+        ...input, daysToken: 0, detailToken: 0, dayReads: new Map(), directory: null, stopped: false,
         dayRpcSucceeded: false, errorAutoRetried: false,
         snapshot: emptyCalendarSnapshot(selected, input.history.timeZone),
       };
@@ -722,7 +860,6 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         },
         refresh() {
           if (active !== session) return;
-          detailCache.clear();
           session.directory = null;
           session.detailToken += 1;
           void loadDays(session);
@@ -742,7 +879,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     stop() {
       active = null;
       cancelDelay?.();
-      detailCache.clear();
+      dayRecords.clear();
     },
   };
 }
