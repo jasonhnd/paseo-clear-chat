@@ -70,9 +70,9 @@ On a screen that is already narrow, the calendar is the week of the selected day
 
 <img width="520" alt="What I said in the dark theme: one week, Nov 23–29, under the title November 2026" src="docs/images/what-i-said-narrow-week.png">
 
-<img width="520" alt="What I said in the dark theme: November 2026, with a solid card under the pointer that reads Nov 27 Fri · 7 messages" src="docs/images/what-i-said-bubble-dark.png">
+<img width="520" alt="What I said in the dark theme: November 2026, with a solid dark card above Nov 10 that reads Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-dark.png">
 
-<img width="520" alt="What I said in the light theme: November 2026, with a white card under the pointer that reads Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-light.png">
+<img width="520" alt="What I said in the light theme: November 2026, with a white card pointing down at Nov 10 that reads Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-light.png">
 
 ### This month
 
@@ -84,11 +84,11 @@ On a wide screen the left column is 320 px wide, the calendar and its legend sta
 
 The summary and the ranking say `Some conversations could not be read, so these totals and this list may be incomplete.` when the history read did not return some conversations, when the conversation list itself was short, when the host sent no per-conversation counts at all, or when the cells count more messages than the ranking lists. That line, the numbers and the list are three different states, and the panel keeps them apart: reconciled (the ranking and the cells were read from the same records), partial (what it shows is what has been read, and the may-be-incomplete line says so), or unavailable (the host sent no per-conversation counts, and the panel says the ranking is not available). A month with nothing in it says `No messages in this month` only in the first state; a month with no rows yet but an unread conversation says the ranking holds only what has been read. A conversation read by opening a day counts in the ranking as well as in the cell and the summary, so those rows are not left out of the ranking. The list shows five conversations, so its five rows can add up to less than the month. The day's rows are merged into the cell, the summary and the ranking only when all three hold: its own read answered, the answer named the count-only records, and no instant holds both a record and an unmatched row. A failed read, a host that omits that list, and a same-millisecond ambiguity each leave the day on the host's count without adding or subtracting; the day then says `This day's count and the messages it can list were not matched`, its month carries the may-be-incomplete line too, and the day was not cached, so opening it again reads it again. The day's own difference is not turned into a claim that text was not kept. The count-only line under the list names only records the answer itself returned. A row the answer returned with text is a separate record and costs none of them; a row read from the timeline at the same conversation and instant may be one of them, so only the records beyond that row are named. While a conversation is filtered it counts that conversation's own records, so another conversation's record does not stand in for its empty answer. Most conversations on a real machine are not in the Hermes databases, so the may-be-incomplete line can stay on.
 
-<img width="520" alt="What I said in the dark theme: the month summary under the calendar, reading 16 messages, 4 days with messages, busiest Nov 27 · 7, 0.6 a day, and the four conversations typed in most, with the may-be-incomplete note" src="docs/images/what-i-said-month-panel.png">
+<img width="520" alt="What I said in the dark theme: the month summary under the calendar, reading 16 messages, 4 days with messages, busiest day Nov 27 · 7 and 0.6 a day, the may-be-incomplete note, and five conversations ranked from 6 down to 1" src="docs/images/what-i-said-month-panel.png">
 
-<img width="720" alt="What I said in the dark theme: January 2026 filtered to Project log, with the row outlined in the panel and Showing only Project log · Clear above the list" src="docs/images/what-i-said-filter.png">
+<img width="720" alt="What I said in the dark theme: January 2026 filtered to Project log, with that row outlined in the ranking and Showing only Project log · Clear above the list" src="docs/images/what-i-said-filter.png">
 
-<img width="340" alt="What I said at 390 wide: the week strip, the month summary in two rows of two, one row of conversation chips, and the day's list below" src="docs/images/what-i-said-narrow-panel.png">
+<img width="340" alt="What I said at 390 wide: the week strip, the month summary that happens to wrap into two rows of two in this shot, one scrolling row of conversation chips, and the day's list below" src="docs/images/what-i-said-narrow-panel.png">
 
 ### The selected day
 

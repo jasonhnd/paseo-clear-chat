@@ -70,9 +70,9 @@ Clear Chat 0.18.1.2 跟上 Paseo 0.18.1：版本号前三段就是这一版对�
 
 <img width="520" alt="深色的「我说的话」：标题 November 2026 下面的一周，范围是 Nov 23–29" src="docs/images/what-i-said-narrow-week.png">
 
-<img width="520" alt="深色的「我说的话」：2026 年 11 月，指针停在 11 月 27 日，实心气泡卡片写着 Nov 27 Fri · 7 messages" src="docs/images/what-i-said-bubble-dark.png">
+<img width="520" alt="深色的「我说的话」：2026 年 11 月，11 月 10 日上方一张实心深色卡片，写着 Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-dark.png">
 
-<img width="520" alt="浅色的「我说的话」：2026 年 11 月，指针停在 11 月 10 日，白色气泡卡片写着 Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-light.png">
+<img width="520" alt="浅色的「我说的话」：2026 年 11 月，一张白色卡片指向 11 月 10 日，写着 Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-light.png">
 
 ### 本月小结
 
@@ -84,11 +84,11 @@ Clear Chat 0.18.1.2 跟上 Paseo 0.18.1：版本号前三段就是这一版对�
 
 读不到部分对话、对话目录本身不全、宿主根本没给按对话的条数，或格子合计比排行多时，小结和排行都会显示 `有些对话没读全，这些数字和排行可能不全。` 点开某天补进来的对话也算进本月排行，这些行不会在排行里漏掉；排行只列五个对话，所以这五行的合计可能小于本月总数。某一天自己的读取失败、宿主没给只保留数目的记录清单，或同一毫秒既有记录又有没对上的行时，这一天的条数都照服务端的来，不加也不减，写「这一天的条数和能列出的消息没能对上」，这个月也标「可能不全」，而且这一天不缓存，重开那天会重读；不会把差额说成「原文没有保留」。只有三件事都成立才把补读的行并进格子、小结和排行：这一天的读取成功、宿主给了只保留数目的记录清单、同一毫秒没有歧义。排行、格子和列表是三种状态，界面分开写：对上了、只读到部分（配「可能不全」那一行）、宿主没有给按对话的条数（排行不可用）。只有第一种状态才会说「这个月没有消息」；一条都没有但还有对话没读时，写的是「只排了已经读到的部分」。列表下面那条「只保留了数目」只数宿主点名、且没有对应行的记录。宿主自己带正文返回的行是另一条记录，不抵其中任何一条；时间线上同一毫秒读到的行可能就是这条记录，所以只数超出那一行的部分。筛到某个对话时只数这个对话自己的记录，宿主没给这份清单时不说这个对话是空的。真机上大多数对话不在 Hermes 库里，所以这一行会常驻。
 
-<img width="520" alt="深色的「我说的话」：日历下面本月小结，写着消息数 16、有消息的天数 4、最多的一天 Nov 27 · 7、日均 0.6，下面是常聊的四个对话和「可能不全」的提示" src="docs/images/what-i-said-month-panel.png">
+<img width="520" alt="深色的「我说的话」：日历下面的本月小结，写着消息数 16、有消息的天数 4、最多的一天 Nov 27 · 7、日均 0.6，下面是「可能不全」的提示和按条数排的五个对话（6 到 1）" src="docs/images/what-i-said-month-panel.png">
 
-<img width="720" alt="深色的「我说的话」：2026 年 1 月只看 Project log，面板里那一行有描边，列表上方写着 Showing only Project log · Clear" src="docs/images/what-i-said-filter.png">
+<img width="720" alt="深色的「我说的话」：2026 年 1 月只看 Project log，排行里那一行有描边，列表上方写着 Showing only Project log · Clear" src="docs/images/what-i-said-filter.png">
 
-<img width="340" alt="390 宽的「我说的话」：周条、截图里恰好排成两行两列的本月小结、一行对话标签，下面是当天的消息列表" src="docs/images/what-i-said-narrow-panel.png">
+<img width="340" alt="390 宽的「我说的话」：周条、这张截图里恰好排成两行两列的本月小结、一行可横滑的对话标签，下面是当天的消息列表" src="docs/images/what-i-said-narrow-panel.png">
 
 ### 选中的那一天
 
