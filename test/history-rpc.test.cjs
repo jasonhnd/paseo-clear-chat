@@ -272,6 +272,239 @@ test("the handlers answer days and one day from the real reader against a tempor
   assert.equal(detail.fromCache, 0);
 });
 
+test("a count-only archive record is named so the client can drop the timeline's copy", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  // 2026-11-20 01:00 in Tokyo; the day already counts it, but the record has no text to list.
+  const countedAt = Date.UTC(2026, 10, 19, 16, 0, 0);
+  fs.writeFileSync(join(directory, "messages-2026-11.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: countedAt }],
+  }));
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(days.days, [{ day: "2026-11-20", count: 2 }]);
+  const detail = await handlers.get("history.day")({ day: "2026-11-20", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["a message from the person"],
+    "a record without text is not a row");
+  assert.deepEqual(detail.counted, [{ agentId: "agent-a", at: countedAt }],
+    "the day names the message it counted without listing");
+});
+
+test("a day answer reads only the UTC shards its own day can touch", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const countedAt = Date.UTC(2026, 10, 19, 16, 0, 0); // 2026-11-20 01:00 in Tokyo
+  fs.writeFileSync(join(directory, "messages-2026-11.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: countedAt }],
+  }));
+  // A shard no local day in November can reach. It is unreadable, and reading it would make
+  // the whole day answer report a cache error; a scoped read never opens it.
+  fs.writeFileSync(join(directory, "messages-2025-01.json"), "{ this is not json");
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-11-20", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.equal(detail.cacheError, undefined, "the day did not read the unreachable shard");
+  assert.deepEqual(detail.counted, [{ agentId: "agent-a", at: countedAt }]);
+  assert.deepEqual(detail.rows.map(row => row.text), ["a message from the person"]);
+
+  // A day whose local midnight falls in the previous UTC month reads both shards it can touch.
+  const tokyo = await handlers.get("history.day")({ day: "2026-12-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.equal(tokyo.cacheError, undefined);
+  assert.deepEqual(tokyo.rows, [], "the December day has nothing on it");
+});
+
+test("a day wholly inside one UTC month does not open its neighbour's shard", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const marchAt = Date.UTC(2026, 2, 31, 12, 0, 0); // 2026-03-31 noon UTC
+  fs.writeFileSync(join(directory, "messages-2026-03.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: marchAt, text: "march text" }],
+  }));
+  // The April shard is damaged. A 31 March day in UTC never reaches it, so its text must come
+  // back; the old fixed window opened it and dropped the March row with it.
+  fs.writeFileSync(join(directory, "messages-2026-04.json"), "{ this is not json");
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-03-31", timeZone: "UTC" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["march text"]);
+  assert.equal(detail.cacheError, undefined, "the April shard was not opened for a March day");
+});
+
+test("a failed neighbouring shard keeps the readable shard's text and marks the day", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  // 2026-04-01 in Tokyo runs from 31 March 15:00Z to 1 April 15:00Z, so the local day really
+  // does touch both shards. March is readable and April is damaged.
+  const marchAt = Date.UTC(2026, 2, 31, 16, 0, 0); // 2026-04-01 01:00 in Tokyo
+  fs.writeFileSync(join(directory, "messages-2026-03.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: marchAt, text: "march text" }],
+  }));
+  fs.writeFileSync(join(directory, "messages-2026-04.json"), "{ this is not json");
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-04-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["march text"],
+    "a damaged neighbouring shard does not take the readable shard's text with it");
+  assert.equal(detail.cacheError, true, "the day is still marked as possibly incomplete");
+});
+
+test("the local day bounds follow the zone, including a daylight-saving day", () => {
+  const reader = tsModules.load(join(repositoryRoot, "server/history-reader.ts"));
+  const tokyo = reader.zoneDayBounds("2026-12-01", "Asia/Tokyo");
+  assert.equal(tokyo.from, Date.UTC(2026, 10, 30, 15, 0, 0));
+  assert.equal(tokyo.until, Date.UTC(2026, 11, 1, 15, 0, 0));
+  const spring = reader.zoneDayBounds("2026-03-08", "America/New_York");
+  assert.equal(spring.from, Date.UTC(2026, 2, 8, 5, 0, 0));
+  assert.equal(spring.until - spring.from, 23 * 60 * 60 * 1000, "the spring day is 23 hours long");
+  const autumn = reader.zoneDayBounds("2026-11-01", "America/New_York");
+  assert.equal(autumn.from, Date.UTC(2026, 10, 1, 4, 0, 0));
+  assert.equal(autumn.until - autumn.from, 25 * 60 * 60 * 1000, "the autumn day is 25 hours long");
+});
+
+test("a valid shard envelope with a bad record is a failed shard, not a complete answer", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const marchAt = Date.UTC(2026, 2, 31, 16, 0, 0); // 2026-04-01 01:00 in Tokyo
+  fs.writeFileSync(join(directory, "messages-2026-03.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: marchAt, text: "march text" }],
+  }));
+  // The envelope parses and names itself version 2, but one record has no usable instant.
+  fs.writeFileSync(join(directory, "messages-2026-04.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "bad0000000000000", sessionId: "session-gone", agentId: "agent-a", at: "not an instant" }],
+  }));
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-04-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["march text"],
+    "the readable shard's text is kept");
+  assert.equal(detail.cacheError, true, "a shard with a bad record is not a complete answer");
+});
+
+test("a finite instant no date can hold is a defective record, not a failed day", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const marchAt = Date.UTC(2026, 2, 31, 16, 0, 0); // 2026-04-01 01:00 in Tokyo
+  fs.writeFileSync(join(directory, "messages-2026-03.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: marchAt, text: "march text" }],
+  }));
+  // 1e20 passes Number.isFinite, but `new Date(1e20)` is an invalid date and formatting the
+  // local day throws RangeError, which used to fail the whole answer. The record is skipped
+  // like any other defective one; the good record beside it and the neighbour shard stay.
+  fs.writeFileSync(join(directory, "messages-2026-04.json"), JSON.stringify({
+    version: 2,
+    messages: [
+      { key: "bad0000000000000", sessionId: "session-gone", agentId: "agent-a", at: 1e20, text: "out of range" },
+      { key: "beef000000000000", sessionId: "session-gone", agentId: "agent-b", at: Date.UTC(2026, 3, 1, 3, 0, 0), text: "april text" },
+    ],
+  }));
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-04-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["april text", "march text"],
+    "the records that can be dated keep their text");
+  assert.equal(detail.cacheError, true, "the day is still marked as possibly incomplete");
+});
+
+test("a shard that vanishes after the listing is reported, not read as empty", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const marchAt = Date.UTC(2026, 2, 31, 16, 0, 0);
+  fs.writeFileSync(join(directory, "messages-2026-03.json"), JSON.stringify({
+    version: 2,
+    messages: [{ key: "c0ffee0000000000", sessionId: "session-gone", agentId: "agent-a", at: marchAt, text: "march text" }],
+  }));
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    {
+      root: hermes,
+      home,
+      // The April shard is listed, then gone before it can be read: a read that promises the
+      // whole day cannot call that an empty shard.
+      files: {
+        readdir: async path => [
+          ...await fs.promises.readdir(path, { withFileTypes: true }),
+          { name: "messages-2026-04.json", isFile: () => true, isDirectory: () => false },
+        ],
+      },
+    },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const detail = await handlers.get("history.day")({ day: "2026-04-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.rows.map(row => row.text), ["march text"]);
+  assert.equal(detail.cacheError, true, "a shard that vanished after the listing is a failed shard");
+});
+
+test("a local day that does not exist opens no archive shard", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  // Samoa skipped 30 December 2011, and the shape-valid 2026-13-01 is not a date. Both would
+  // have opened a shard that cannot hold anything for them; a damaged shard then marked a day
+  // that has nothing on it.
+  fs.writeFileSync(join(directory, "messages-2011-12.json"), "{ this is not json");
+  fs.writeFileSync(join(directory, "messages-1969-12.json"), "{ this is not json");
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home },
+  );
+  const paseo = fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+  const skipped = await handlers.get("history.day")({ day: "2011-12-30", timeZone: "Pacific/Apia" }, { paseo });
+  assert.deepEqual(skipped.rows, []);
+  assert.equal(skipped.cacheError, undefined, "the skipped day opened no shard");
+  const malformed = await handlers.get("history.day")({ day: "2026-13-01", timeZone: "UTC" }, { paseo });
+  assert.deepEqual(malformed.rows, []);
+  assert.equal(malformed.cacheError, undefined, "a shape-valid day that is not a date opened no shard");
+});
+
 test("a partial directory reaches both RPC results", async t => {
   const hermes = createRoot(t);
   const handlers = new Map();

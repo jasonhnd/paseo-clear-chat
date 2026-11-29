@@ -12,6 +12,8 @@ import { z } from "zod";
 
 /** `YYYY-MM-DD`. The reader still filters rows by the zone day, so shape is all this checks. */
 const daySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+/** `YYYY-MM`, a local month. */
+const monthSchema = z.string().regex(/^\d{4}-\d{2}$/);
 
 export const historyDaysInputSchema = z.object({
   timeZone: z.string().min(1).max(64),
@@ -22,11 +24,29 @@ export const historyDayCountSchema = z.object({
   count: z.number().int().nonnegative(),
 });
 
+/**
+ * One conversation's messages in one local month, counted from the same merged records
+ * the day cells are drawn from. `lastAt` only breaks count ties in the "most talked-to"
+ * list: the conversation that spoke more recently comes first.
+ */
+export const historyConversationMonthSchema = z.object({
+  month: monthSchema,
+  agentId: z.string(),
+  title: z.string().nullable(),
+  count: z.number().int().nonnegative(),
+  lastAt: z.number().finite(),
+});
+
 export const historyDaysResultSchema = z.object({
   /** Only days with at least one message, oldest first. */
   days: z.array(historyDayCountSchema),
   firstDay: daySchema.nullable(),
   lastDay: daySchema.nullable(),
+  /**
+   * Per conversation, per month counts for the left panel. Optional so a host that
+   * predates the left panel still answers; the client then marks the ranking incomplete.
+   */
+  conversationMonths: z.array(historyConversationMonthSchema).optional(),
   /** Conversations the fast path could read, and the ones it could not. */
   fastConversations: z.number().int().nonnegative(),
   slowConversationIds: z.array(z.string()),
@@ -55,14 +75,34 @@ export const historyDayRowSchema = z.object({
   text: z.string(),
 });
 
+/** One message this answer counted but cannot list: the archive kept only its count. */
+const historyDayCountedSchema = z.object({
+  agentId: z.string(),
+  /** Milliseconds since the epoch. */
+  at: z.number().finite(),
+});
+
 export const historyDayResultSchema = z.object({
   /** Newest first. */
   rows: z.array(historyDayRowSchema),
+  /**
+   * Records whose count is already in `history.days` but that have no text to list. On disk
+   * the archive keeps the whole record, `{ key, sessionId, agentId, at }`, and drops only its
+   * text; this answer names the conversation and the instant alone. A timeline row at the
+   * same conversation and instant may be that record or a different message written in the
+   * same millisecond, so a match is ambiguous rather than proof of the same message. Optional
+   * so a host that predates it still answers.
+   */
+  counted: z.array(historyDayCountedSchema).optional(),
   /** True when the conversation directory hit its page limit before the last page. */
   directoryPartial: z.boolean(),
   /** Rows from sessions this fast read did not complete (Hermes deleted or could not read them). */
   fromCache: z.number().int().nonnegative(),
-  /** The archive could not be read or written; the answer is the fast read alone. */
+  /**
+   * An archive shard this day needed could not be read, or held a record that is not a
+   * record. The readable shards' rows and counts are still in the answer; the day is
+   * possibly incomplete and is not cached.
+   */
   cacheError: z.boolean().optional(),
   /** UTC months where the size cap made new records count-only. */
   cacheFull: z.array(z.string()).optional(),
@@ -83,6 +123,7 @@ export const historyDayRpc = defineRpc({
 export type HistoryDaysInput = z.output<typeof historyDaysInputSchema>;
 export type HistoryDayInput = z.output<typeof historyDayInputSchema>;
 export type HistoryDayCount = z.output<typeof historyDayCountSchema>;
+export type HistoryConversationMonth = z.output<typeof historyConversationMonthSchema>;
 export type HistoryDaysResult = z.output<typeof historyDaysResultSchema>;
 export type HistoryDayRow = z.output<typeof historyDayRowSchema>;
 export type HistoryDayResult = z.output<typeof historyDayResultSchema>;

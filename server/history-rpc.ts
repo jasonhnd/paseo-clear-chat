@@ -2,12 +2,14 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { historyDayRpc, historyDaysRpc } from "../shared/history-rpc";
 import {
   HistoryArchive,
-  countByDay,
   rowsOnDay,
+  utcMonthOf,
+  type ArchiveFileHooks,
   type ArchiveMerge,
 } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
-import { readHistoryData, zoneDayKey } from "./history-reader";
+import { countDaysAndConversationMonths } from "./history-conversation-months";
+import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
 
 /**
  * The two history RPCs, registered only when the host accepts them.
@@ -40,6 +42,8 @@ export interface HistoryHandlerOptions {
   /** Month size cap for the archive; injected small by tests. */
   maxMonthBytes?: number;
   now?: () => number;
+  /** Injected file hooks, for tests that need a shard to vanish between listing and reading. */
+  files?: ArchiveFileHooks;
 }
 
 export function registerHistoryHandlers(
@@ -53,6 +57,7 @@ export function registerHistoryHandlers(
     home: options.home,
     maxMonthBytes: options.maxMonthBytes,
     now: options.now,
+    files: options.files,
   });
   try {
     server.handle(historyDaysRpc, async (input, context) => {
@@ -64,8 +69,18 @@ export function registerHistoryHandlers(
       const authoritative = directoryPartial ? fast.readSessions : fast.presentSessions;
       const merged = await archive.merge(fast.messages, fast.readSessions, authoritative);
       const presentSessions = new Set(authoritative);
+      // One pass over the merged records answers both the day cells and the month ranking:
+      // each message's local day is converted once and its month comes from that day key.
+      const counts = countDaysAndConversationMonths(
+        merged.messages,
+        input.timeZone,
+        new Map(conversations.map(conversation => [conversation.id, conversation.title ?? null])),
+      );
       return {
-        ...countByDay(merged.messages, input.timeZone),
+        days: counts.days,
+        firstDay: counts.firstDay,
+        lastDay: counts.lastDay,
+        conversationMonths: counts.conversationMonths,
         fastConversations: fast.fastConversations,
         slowConversationIds: fast.slowConversationIds,
         skippedDatabases: fast.skippedDatabases,
@@ -87,34 +102,45 @@ export function registerHistoryHandlers(
       // The reader's day window reaches into the neighbouring days on purpose; only rows on
       // the requested local day belong in that day's answer.
       const fastDay = fast.messages.filter(row => zoneDayKey(row.at, input.timeZone) === input.day);
-      const store = await archive.read();
-      if (store.cacheError) {
-        return {
-          rows: rowsOnDay(fastDay, input.day, input.timeZone),
-          directoryPartial,
-          fromCache: 0,
-          cacheError: true,
-        };
-      }
+      // Only the UTC shards that truly overlap the local day are opened: its own first and last
+      // instants give the two months, so a day wholly inside March never opens the April shard.
+      // A day that does not exist in the zone (a skipped date, or a shape-valid day that is not
+      // a date at all) has no instants, so it opens no shard at all.
+      const bounds = zoneDayBounds(input.day, input.timeZone);
+      const months = bounds.until > bounds.from
+        ? [...new Set([utcMonthOf(bounds.from), utcMonthOf(bounds.until - 1)])]
+        : [];
+      const store = await archive.read(months);
       // Use the same authoritative set as history.days: a partial directory cannot prove
       // that an unlisted session was dropped, so its archive rows stay visible.
       const presentSessions = new Set(directoryPartial ? fast.readSessions : fast.presentSessions);
-      // A session still in a complete database is Hermes's (whether or not a conversation
-      // points at it), so only sessions missing from every readable database come from the
-      // archive: Hermes deleted them, or their database is unreadable now.
-      const archived = store.messages.filter(record => !presentSessions.has(record.sessionId)
-        && typeof record.text === "string" && record.text.length > 0
-        && zoneDayKey(record.at, input.timeZone) === input.day);
+      // A shard that failed to read leaves the others' text usable; the answer then carries
+      // `cacheError` and the day is treated as possibly incomplete, not emptied.
+      const archivedRows: Array<{ agentId: string; at: number; text: string }> = [];
+      const counted: Array<{ agentId: string; at: number }> = [];
+      for (const record of store.messages) {
+        if (presentSessions.has(record.sessionId)) continue;
+        if (zoneDayKey(record.at, input.timeZone) !== input.day) continue;
+        // A count-only record has no row to show but its message is already in `history.days`.
+        // Naming it lets the client see that the count holds it.
+        if (typeof record.text === "string" && record.text.length > 0) {
+          archivedRows.push({ agentId: record.agentId, at: record.at, text: record.text });
+        } else {
+          counted.push({ agentId: record.agentId, at: record.at });
+        }
+      }
       const rows = [
         ...rowsOnDay(fastDay, input.day, input.timeZone),
-        ...rowsOnDay(archived, input.day, input.timeZone),
+        ...archivedRows,
       ].sort((left, right) => right.at - left.at
         || (left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0)
         || (left.text < right.text ? -1 : left.text > right.text ? 1 : 0));
       return {
         rows,
+        counted,
         directoryPartial,
-        fromCache: archived.length,
+        fromCache: archivedRows.length,
+        ...(store.cacheError ? { cacheError: true as const } : {}),
       };
     });
     registration.complete = true;

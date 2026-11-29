@@ -45,7 +45,9 @@ function daysResult(entries, extras = {}) {
 }
 
 function dayResult(rows, extras = {}) {
-  return { rows, directoryPartial: false, fromCache: 0, ...extras };
+  // The current host names the count-only records even when there are none; a test that wants
+  // an earlier host deletes the field.
+  return { rows, counted: [], directoryPartial: false, fromCache: 0, ...extras };
 }
 
 function fakePaseo(directory, histories) {
@@ -150,10 +152,11 @@ function assertTooltipInside(style, column, columns, gridWidth) {
   const { rowLeft, width } = tooltipFrame(style, column, columns, gridWidth);
   assert.ok(rowLeft >= -0.51, `column ${column} starts at ${rowLeft} on a ${gridWidth} grid`);
   assert.ok(rowLeft + width <= gridWidth + 0.51, `column ${column} ends at ${rowLeft + width} on a ${gridWidth} grid`);
+  // The card is sized to its label, so read that width back: a centred card is
+  // only allowed to slide where the row would otherwise be crossed.
   const cell = gridWidth / columns;
-  const tip = Math.min(170, gridWidth);
-  const ideal = column * cell + cell / 2 - tip / 2;
-  const expected = Math.max(0, Math.min(ideal, Math.max(0, gridWidth - tip)));
+  const ideal = column * cell + cell / 2 - width / 2;
+  const expected = Math.max(0, Math.min(ideal, Math.max(0, gridWidth - width)));
   assert.ok(Math.abs(rowLeft - expected) < 0.51, `column ${column} at ${rowLeft}, expected ${expected}`);
 }
 
@@ -687,8 +690,16 @@ test("an incomplete slow read offers Retry and is not cached as finished", async
 });
 
 test("a count-only day explains missing text and never claims zero conversations", async t => {
-  const history = historyFor(daysResult({ [dayKey(-1)]: 3 }, { cacheFull: ["2026-03"] }), {
-    [dayKey(-1)]: dayResult([], { cacheFull: ["2026-03"] }),
+  const day = dayKey(-1);
+  // The archive kept three messages as counts only and this answer names them; without the
+  // names the day would make no claim about their text.
+  const counted = [
+    { agentId: "gone", at: at(-1, 8) },
+    { agentId: "gone", at: at(-1, 9) },
+    { agentId: "gone", at: at(-1, 10) },
+  ];
+  const history = historyFor(daysResult({ [day]: 3 }, { cacheFull: ["2026-03"] }), {
+    [day]: dayResult([], { cacheFull: ["2026-03"], counted }),
   });
   const { draw, one, cell, h } = fixture(t, { historyRpc: history });
   draw();
@@ -815,15 +826,59 @@ test("the notice line covers partial, cache and skipped database fields", async 
   assert.equal(h.text(notice), "Some conversations could not be read, so some counts may be incomplete.");
 });
 
-test("the compact strip expands by month, collapses by week and greys at the edges", async t => {
+test("compact opens the six-row current month and keeps it open through navigation", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }), {
+    [dayKey(0)]: dayResult([]), "2026-03-07": dayResult([]), "2026-01-02": dayResult([]),
+  });
+  const { draw, one, all, cell, monthCell, h } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  const assertMonthOpen = () => {
+    assert.equal(one(draw(), "my-messages-calendar-week"), undefined);
+    assert.ok(one(draw(), "my-messages-calendar-grid"));
+  };
+  assertMonthOpen();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "March 2026");
+  assert.equal(all(draw(), "my-messages-calendar-row").length, 6);
+  assert.equal(all(draw(), "my-messages-calendar-cell").length, 31);
+  assert.ok(cell(draw(), "Mar 1 Sun"));
+  assert.ok(cell(draw(), "Mar 31 Tue"));
+  cell(draw(), "Mar 7 Sat").props.onPress();
+  await flush();
+  assertMonthOpen();
+  assert.equal(history.calls.at(-1)[1].day, "2026-03-07");
+  cell(draw(), "Mar 7 Sat").props.onPress();
+  assertMonthOpen();
+  one(draw(), "my-messages-calendar-today").props.onPress();
+  await flush();
+  assertMonthOpen();
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  assertMonthOpen();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "February 2026");
+  one(draw(), "my-messages-calendar-next").props.onPress();
+  assertMonthOpen();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "March 2026");
+  one(draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(one(draw(), "my-messages-calendar-week"));
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  monthCell(draw(), "January 2026").props.onPress();
+  await flush();
+  assertMonthOpen();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "January 2026");
+  assert.equal(all(draw(), "my-messages-calendar-cell").length, 31);
+  for (let day = 1; day <= 31; day++) {
+    assert.ok(cell(draw(), `Jan ${day} `), `January ${day} is rendered`);
+  }
+});
+
+test("the compact month folds to a week and reopens, with arrows bounded by month", async t => {
   const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }), {
     [dayKey(0)]: dayResult([]), "2026-03-08": dayResult([]),
+    "2026-03-01": dayResult([]), "2026-02-22": dayResult([]),
   });
   const { draw, one, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
   await flush();
-  assert.ok(one(draw(), "my-messages-calendar-week"));
-  one(draw(), "my-messages-calendar-expand").props.onPress();
   assert.equal(one(draw(), "my-messages-calendar-week"), undefined);
   assert.equal(one(draw(), "my-messages-calendar-next").props.accessibilityState.disabled, true);
   one(draw(), "my-messages-calendar-prev").props.onPress();
@@ -835,6 +890,16 @@ test("the compact strip expands by month, collapses by week and greys at the edg
   one(draw(), "my-messages-calendar-prev").props.onPress();
   await flush();
   assert.equal(history.calls.at(-1)[1].day, "2026-03-08");
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  await flush();
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  await flush();
+  assert.equal(history.calls.at(-1)[1].day, "2026-02-22");
+  assert.ok(one(draw(), "my-messages-calendar-week"));
+  one(draw(), "my-messages-calendar-expand").props.onPress();
+  assert.equal(one(draw(), "my-messages-calendar-week"), undefined);
+  assert.ok(one(draw(), "my-messages-calendar-grid"));
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "February 2026");
 });
 
 test("the compact week arrows clamp to the first record and to today", async t => {
@@ -843,6 +908,7 @@ test("the compact week arrows clamp to the first record and to today", async t =
   const { draw, one, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
   await flush();
+  one(draw(), "my-messages-calendar-expand").props.onPress();
   assert.equal(one(draw(), "my-messages-calendar-prev").props.accessibilityState.disabled, false);
   assert.equal(one(draw(), "my-messages-calendar-next").props.accessibilityState.disabled, true);
   one(draw(), "my-messages-calendar-prev").props.onPress();
@@ -864,9 +930,9 @@ test("the compact week arrows move one week at a time instead of stopping six da
   const { draw, one, cell, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
   await flush();
-  one(draw(), "my-messages-calendar-expand").props.onPress();
   cell(draw(), "Mar 7 Sat").props.onPress();
   await flush();
+  one(draw(), "my-messages-calendar-expand").props.onPress();
   assert.equal(one(draw(), "my-messages-calendar-next").props.accessibilityState.disabled, false,
     "a selected day in the previous week can still reach today");
   one(draw(), "my-messages-calendar-next").props.onPress();
@@ -1599,6 +1665,8 @@ test("a selected heat fill stays within six pixels of the neighbouring cell", as
   const week = fixture(t, { historyRpc: history, compact: true });
   week.draw();
   await flush();
+  week.one(week.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(week.one(week.draw(), "my-messages-calendar-week"));
   assert.equal(week.cell(week.draw(), "Mar 15 Sun").props.style.outlineWidth, 0);
   week.one(week.draw(), "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowLeft"));
   const weekTree = week.draw();
@@ -1679,6 +1747,8 @@ test("hover tooltips stay inside the grid on every column", async t => {
   const compact = fixture(t, { historyRpc: history, compact: true });
   compact.draw();
   await flush();
+  compact.one(compact.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(compact.one(compact.draw(), "my-messages-calendar-week"));
   compact.cell(compact.draw(), "Mar 10 Tue").props.onHoverIn();
   const weekTip = compact.h.nodes(compact.draw(), node => node.props.testID === "my-messages-calendar-tooltip")[0];
   for (const width of widths) assertUnmeasuredTooltip(weekTip.props.style, 1, 7, width);
@@ -1724,6 +1794,106 @@ test("hover tooltips stay inside the grid on every column", async t => {
       assertTooltipInside(measured.props.style, column, 2, width);
     }
   }
+});
+
+test("a measured narrow row shortens the bubble label instead of clipping it", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 30 }, { firstDay: "2026-03-09" }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, cell, h } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  const views = h.load("client/components/my-messages-calendar-views.tsx");
+  cell(draw(), "Mar 15 Sun").props.onHoverIn();
+  const bubbleAt = width => {
+    const placed = layoutBox(draw, h, "my-messages-calendar-row", width);
+    const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    assert.ok(tip, `no bubble on a ${width}px row`);
+    const text = h.nodes(tip, node => node.type === "Text")[0];
+    const label = h.text(tip);
+    const needed = views.bubbleTextWidth(label, text.props.style.fontSize) + 22;
+    assert.ok(needed <= tip.props.style.width + 0.5,
+      `"${label}" needs ${needed}px but the card on a ${width}px row is ${tip.props.style.width}px`);
+    return label;
+  };
+
+  // A card the width of the row cannot hold the weekday and the word; the label drops them
+  // rather than being cut off by numberOfLines={1}.
+  assert.equal(bubbleAt(160), "Mar 15 · 30");
+  assert.equal(bubbleAt(170), "Mar 15 · 30 messages");
+  assert.equal(bubbleAt(520), "Mar 15 Sun · 30 messages");
+  // The cell still reads the whole date and count aloud.
+  assert.match(String(cell(draw(), "Mar 15 Sun").props.accessibilityLabel), /Mar 15 Sun, 30 messages/);
+});
+
+test("a measured narrow year row shortens the month bubble instead of clipping it", async t => {
+  const history = historyFor(daysResult({ "2026-03-02": 3 }, { firstDay: "2026-03-02" }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one, monthCell, h } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  const views = h.load("client/components/my-messages-calendar-views.tsx");
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  monthCell(draw(), "March 2026").props.onHoverIn();
+  const bubbleAt = width => {
+    const placed = layoutBox(draw, h, "my-messages-calendar-year", width);
+    const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    assert.ok(tip, `no month bubble on a ${width}px row`);
+    const text = h.nodes(tip, node => node.type === "Text")[0];
+    const label = h.text(tip);
+    const needed = views.bubbleTextWidth(label, text.props.style.fontSize) + 22;
+    assert.ok(needed <= tip.props.style.width + 0.5,
+      `"${label}" needs ${needed}px but the card on a ${width}px row is ${tip.props.style.width}px`);
+    return label;
+  };
+
+  // The whole month name fits a wide row and is dropped for the short one on a narrow row.
+  assert.equal(bubbleAt(900), "March 2026 · 3 messages");
+  assert.equal(bubbleAt(160), "Mar · 3 messages");
+  // The cell still reads the whole month and count aloud.
+  assert.match(String(monthCell(draw(), "March 2026").props.accessibilityLabel), /March 2026 · 3 messages/);
+});
+
+test("the narrow column opens a first-row bubble downward so its own scroll cannot clip it", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 2 }, { firstDay: "2026-03-09" }),
+    { [dayKey(0)]: dayResult([]) });
+  const narrow = fixture(t, { historyRpc: history, compact: true });
+  narrow.draw();
+  await flush();
+  const bubble = (tree) => ({
+    card: narrow.h.nodes(tree, node => node.props.testID === "my-messages-calendar-tooltip")[0],
+    arrow: narrow.h.nodes(tree, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0],
+  });
+
+  // March's first row is 23 February – 1 March.
+  narrow.cell(narrow.draw(), "Mar 1 Sun").props.onHoverIn();
+  const first = bubble(layoutBox(narrow.draw, narrow.h, "my-messages-calendar-row", 282));
+  assert.ok(first.card, "the first row draws its card");
+  assert.equal(first.card.props.style.top, "100%", "the card opens below the cell");
+  assert.equal(first.card.props.style.bottom, undefined);
+  assert.equal(first.card.props.style.marginTop, 6);
+  assert.equal(first.arrow.props.style.top, "100%");
+  assert.equal(first.arrow.props.style.marginTop, 2);
+  assert.equal(first.arrow.props.style.borderLeftWidth, 1, "the point closes on the side facing the reader");
+  assert.equal(first.arrow.props.style.borderTopWidth, 1);
+  assert.equal(first.arrow.props.style.borderRightWidth, undefined);
+  assert.equal(first.arrow.props.style.bottom, undefined);
+
+  // A middle row still opens above its cell, as the page was measured.
+  narrow.cell(narrow.draw(), "Mar 15 Sun").props.onHoverIn();
+  const middle = bubble(layoutBox(narrow.draw, narrow.h, "my-messages-calendar-row", 282));
+  assert.equal(middle.card.props.style.bottom, "100%");
+  assert.equal(middle.card.props.style.top, undefined);
+  assert.equal(middle.arrow.props.style.borderRightWidth, 1);
+  assert.equal(middle.arrow.props.style.borderBottomWidth, 1);
+
+  // The wide layout has no bounded column around the grid, so its first row keeps the card above.
+  const wide = fixture(t, { historyRpc: history, compact: false });
+  wide.draw();
+  await flush();
+  wide.cell(wide.draw(), "Mar 1 Sun").props.onHoverIn();
+  const widePlaced = layoutBox(wide.draw, wide.h, "my-messages-calendar-row", 288);
+  const wideCard = wide.h.nodes(widePlaced, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+  assert.equal(wideCard.props.style.bottom, "100%", "the wide grid keeps the card above the cell");
 });
 
 test("rendered marks use the measured dot, outline, page seam and today weight", async t => {
@@ -1840,6 +2010,8 @@ test("a pointer press does not flash the focus outline", async t => {
   const week = fixture(t, { historyRpc: history, compact: true });
   week.draw();
   await flush();
+  week.one(week.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(week.one(week.draw(), "my-messages-calendar-week"));
   const weekGrid = () => week.one(week.draw(), "my-messages-calendar-grid");
   weekGrid().props.onPointerDown();
   weekGrid().props.onFocus();
@@ -2075,6 +2247,8 @@ test("day numbers stay on one fixed line whether or not the cell shows a count",
   const week = fixture(t, { historyRpc: history, compact: true });
   week.draw();
   await flush();
+  week.one(week.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(week.one(week.draw(), "my-messages-calendar-week"));
   const weekTree = week.draw();
   const weekBoxes = assertSameLine(week.h, week.cell, weekTree, sameRow, 44);
   assert.deepEqual(weekBoxes.map(box => box.countText), ["2", "", "4"]);
@@ -2109,4 +2283,194 @@ test("the date line grows with the text scale", async t => {
     assert.equal(text.props.style.fontSize, tokens.fs(11));
     assert.equal(text.props.style.lineHeight, tokens.fs(14));
   }
+});
+
+const LIGHT_THEME = {
+  surface0: "#ffffff", foreground: "#101418", foregroundMuted: "#57606a",
+  accent: "#2563eb", accentForeground: "#ffffff", statusDanger: "#b42318",
+};
+
+/** Read a colour the themes write: hex, rgb() or rgba(). */
+function readCssColor(color) {
+  const text = String(color ?? "").trim();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text);
+  if (hex) {
+    const body = hex[1].length === 3 ? [...hex[1]].map(char => char + char).join("") : hex[1];
+    return {
+      r: parseInt(body.slice(0, 2), 16), g: parseInt(body.slice(2, 4), 16), b: parseInt(body.slice(4, 6), 16), a: 1,
+    };
+  }
+  const parts = /^rgba?\(([^)]+)\)$/i.exec(text);
+  if (!parts) return null;
+  const channels = parts[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+  if (channels.length < 3 || channels.slice(0, 3).some(Number.isNaN)) return null;
+  return { r: channels[0], g: channels[1], b: channels[2], a: channels[3] ?? 1 };
+}
+
+function relativeLuminance(color) {
+  const rgba = readCssColor(color);
+  assert.ok(rgba, `unreadable colour ${color}`);
+  const linear = value => {
+    const channel = value / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b);
+}
+
+function contrastRatio(first, second) {
+  const a = relativeLuminance(first), b = relativeLuminance(second);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+/** A translucent fill would show the grid through the card, so alpha must be one. */
+function alphaOf(color) {
+  const rgba = readCssColor(color);
+  assert.ok(rgba, `unreadable colour ${color}`);
+  return rgba.a;
+}
+
+test("the bubble is an opaque card a full step darker than the page, in both themes", t => {
+  const web = createToolHarness("web", { themeTokens: true });
+  t.after(() => web.dispose());
+  const { buildThemeTokens } = web.load("client/components/theme-tokens.ts");
+  const dark = buildThemeTokens(DARK_THEME, BASE_PREFERENCES);
+  const light = buildThemeTokens(LIGHT_THEME, BASE_PREFERENCES);
+  const midtone = buildThemeTokens({ ...DARK_THEME, surface0: "#6f6f6f" }, BASE_PREFERENCES);
+
+  for (const [name, tokens] of [["dark", dark], ["light", light], ["midtone", midtone]]) {
+    assert.equal(alphaOf(tokens.bubbleSurface), 1, `${name} bubble fill is opaque`);
+    assert.ok(contrastRatio(tokens.bubbleText, tokens.bubbleSurface) >= 4.5,
+      `${name} ink on the bubble reads at ${contrastRatio(tokens.bubbleText, tokens.bubbleSurface).toFixed(2)} to 1`);
+    const border = readCssColor(tokens.bubbleBorder);
+    assert.ok(border && border.a > 0 && border.a < 1, `${name} bubble border is a hairline, not a block`);
+    assert.ok(contrastRatio(tokens.bubbleBorder, tokens.bubbleSurface) > 1.1,
+      `${name} bubble border is visible on the card`);
+  }
+  // Dark: the card sits below the page it covers. Light: plain white with dark ink.
+  assert.ok(relativeLuminance(dark.bubbleSurface) < relativeLuminance(dark.surface0),
+    "dark bubble is darker than the page");
+  assert.ok(relativeLuminance(dark.surface0) - relativeLuminance(dark.bubbleSurface) > 0.002,
+    "dark bubble is a visible step, not a rounding difference");
+  assert.equal(light.bubbleSurface, "#ffffff");
+  assert.ok(relativeLuminance(light.bubbleText) < 0.1, "light bubble uses dark ink");
+  // Web gets the single box-shadow property; native keeps the four-part form.
+  assert.match(String(dark.bubbleShadow.boxShadow), /^0 6px 16px rgba\(0, 0, 0, 0\.\d+\)$/);
+  const native = createToolHarness("ios", { themeTokens: true });
+  t.after(() => native.dispose());
+  const nativeDark = native.load("client/components/theme-tokens.ts").buildThemeTokens(DARK_THEME, BASE_PREFERENCES);
+  assert.equal(nativeDark.bubbleShadow.boxShadow, undefined);
+  assert.ok(nativeDark.bubbleShadow.shadowOpacity > 0 && nativeDark.bubbleShadow.shadowRadius > 0);
+  assert.ok(nativeDark.bubbleShadow.elevation > 0);
+});
+
+test("the bubble is sized to its label so the date stays on one line", async t => {
+  const history = historyFor(daysResult({ [dayKey(-1)]: 128, [dayKey(0)]: 1 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, cell, h } = fixture(t, { historyRpc: history, realTheme: true, themeColors: DARK_THEME });
+  draw();
+  await flush();
+  const { bubbleTextWidth } = h.load("client/components/my-messages-calendar-views.tsx");
+  const tokens = h.load("client/components/theme-tokens.ts").buildThemeTokens(DARK_THEME, BASE_PREFERENCES);
+  const chrome = 2 * (10 + 1);
+  const tipOf = tree => h.nodes(tree, node => node.props?.testID === "my-messages-calendar-tooltip")[0];
+
+  cell(draw(), "Mar 14 Sat").props.onHoverIn();
+  const wide = layoutBox(draw, h, "my-messages-calendar-row", 900);
+  const tip = tipOf(wide);
+  const label = h.text(tip);
+  assert.equal(label, "Mar 14 Sat · 128 messages");
+  const text = h.nodes(tip, node => node.type === "Text")[0];
+  const wanted = Math.max(96, bubbleTextWidth(label, tokens.fs(12)) + chrome);
+  assert.equal(tip.props.style.width, wanted, "the card is exactly its label plus its padding");
+  assert.ok(tip.props.style.width > 170, "the old fixed 170 would have wrapped this date");
+  assert.ok(tip.props.style.width <= 420, "the card stays under the guard width");
+  assert.equal(text.props.style.fontSize, tokens.fs(12), "the bubble is one size larger than before");
+  assert.equal(text.props.numberOfLines, 1, "the bubble never wraps");
+  assert.ok(bubbleTextWidth(label, tokens.fs(12)) >= 155,
+    "the measured label is at least as wide as the browser paints this date");
+
+  // On a narrow row the label shortens to what fits instead of being clamped and clipped.
+  const narrow = layoutBox(draw, h, "my-messages-calendar-row", 160);
+  const small = tipOf(narrow);
+  const smallLabel = h.text(small);
+  assert.equal(smallLabel, "Mar 14 · 128");
+  assert.ok(bubbleTextWidth(smallLabel, tokens.fs(12)) + chrome <= small.props.style.width,
+    "the whole label fits the card");
+  assert.ok(small.props.style.width < 160, "the card is its label, not the whole row");
+  assertTooltipInside(small.props.style, 5, 7, 160);
+
+  // A larger text scale grows the card with the text instead of wrapping it.
+  const scaled = { ...BASE_PREFERENCES, textScale: 1.35 };
+  const zoom = fixture(t, {
+    historyRpc: history, realTheme: true, themeColors: DARK_THEME, preferences: scaled,
+  });
+  zoom.draw();
+  await flush();
+  const zoomTokens = zoom.h.load("client/components/theme-tokens.ts").buildThemeTokens(DARK_THEME, scaled);
+  zoom.cell(zoom.draw(), "Mar 14 Sat").props.onHoverIn();
+  const zoomTip = zoom.h.nodes(layoutBox(zoom.draw, zoom.h, "my-messages-calendar-row", 900),
+    node => node.props?.testID === "my-messages-calendar-tooltip")[0];
+  assert.equal(zoom.h.text(zoomTip), label);
+  assert.equal(zoomTip.props.style.width, Math.max(96, bubbleTextWidth(label, zoomTokens.fs(12)) + chrome));
+  assert.ok(zoomTip.props.style.width > tip.props.style.width, "the card follows the text scale");
+});
+
+test("the bubble's point stays on its own cell after the card is clamped at an edge", async t => {
+  const history = historyFor(daysResult({ [dayKey(-6)]: 128, [dayKey(0)]: 1 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, cell, h } = fixture(t, { historyRpc: history, realTheme: true, themeColors: DARK_THEME });
+  draw();
+  await flush();
+  const tipOf = tree => h.nodes(tree, node => node.props?.testID === "my-messages-calendar-tooltip")[0];
+  const arrowOf = tree => h.nodes(tree, node => node.props?.testID === "my-messages-calendar-tooltip-arrow")[0];
+  const cellWidth = 320 / 7;
+
+  for (const [label, column] of [["Mar 9 Mon", 0], ["Mar 15 Sun", 6]]) {
+    cell(draw(), label).props.onHoverIn();
+    const placed = layoutBox(draw, h, "my-messages-calendar-row", 320);
+    const tip = tipOf(placed);
+    const arrow = arrowOf(placed);
+    assert.ok(arrow, `${label} draws a point under the card`);
+    const style = arrow.props.style;
+    assert.equal(style.position, "absolute");
+    assert.equal(style.bottom, "100%");
+    assert.equal(style.left, "50%", "the point is centred on the cell, not on the card");
+    assert.equal(style.marginLeft, -4);
+    assert.equal(style.marginBottom, 2, "the point hangs in the gap under the card");
+    assert.equal(style.width, 8);
+    assert.equal(style.height, 8);
+    assert.deepEqual(style.transform, [{ rotate: "45deg" }]);
+    assert.equal(style.borderRightWidth, 1, "the point closes on the side that faces the reader");
+    assert.equal(style.borderBottomWidth, 1);
+    assert.equal(style.borderLeftWidth, undefined);
+    assert.equal(style.borderTopWidth, undefined);
+    assert.equal(style.backgroundColor, tip.props.style.backgroundColor);
+    assert.equal(style.borderColor, tip.props.style.borderColor);
+    // Sibling of the card, in the same cell wrapper: the point follows the cell, not the card.
+    const wrapper = pathTo(placed, arrow).find(node => node.props?.testID === "my-messages-calendar-cell-wrap");
+    assert.ok(wrapper);
+    assert.ok(pathTo(placed, tip).includes(wrapper), `${label} card and point share the cell wrapper`);
+
+    // The card is clamped inward at the edge; its own span still covers the cell centre,
+    // which is where the point sits, so the point stays attached to the card.
+    const { rowLeft, width } = tooltipFrame(tip.props.style, column, 7, 320);
+    const centre = (column + 0.5) * cellWidth;
+    assert.ok(Math.abs(rowLeft - 0) < 0.51 || Math.abs(rowLeft + width - 320) < 0.51,
+      `${label} card is clamped at the edge`);
+    assert.ok(rowLeft <= centre + 0.51 && centre <= rowLeft + width + 0.51,
+      `${label} point at ${centre} touches the card from ${rowLeft} to ${rowLeft + width}`);
+  }
+
+  // The year view draws the same card and point over a month cell.
+  const year = fixture(t, { historyRpc: history, realTheme: true, themeColors: DARK_THEME });
+  year.draw();
+  await flush();
+  year.one(year.draw(), "my-messages-calendar-title").props.onPress();
+  year.monthCell(year.draw(), "March 2026").props.onHoverIn();
+  const yearPlaced = layoutBox(year.draw, year.h, "my-messages-calendar-year", 320);
+  const yearTip = year.h.nodes(yearPlaced, node => node.props?.testID === "my-messages-calendar-tooltip")[0];
+  const yearArrow = year.h.nodes(yearPlaced, node => node.props?.testID === "my-messages-calendar-tooltip-arrow")[0];
+  assert.ok(yearArrow, "the year bubble has a point too");
+  assert.equal(yearArrow.props.style.left, "50%");
+  const yearFrame = tooltipFrame(yearTip.props.style, 2, 4, 320);
+  const yearCentre = 2.5 * (320 / 4);
+  assert.ok(yearFrame.rowLeft <= yearCentre + 0.51 && yearCentre <= yearFrame.rowLeft + yearFrame.width + 0.51);
 });

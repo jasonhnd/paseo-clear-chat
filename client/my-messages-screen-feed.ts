@@ -89,7 +89,13 @@ async function listDirectory(agents: Agents, from: number | undefined, isOpen: (
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   let directoryPartial = false;
-  for (let page = 0; page < DIRECTORY_PAGE_LIMIT && isOpen(); page += 1) {
+  for (let page = 0; page < DIRECTORY_PAGE_LIMIT; page += 1) {
+    // A listing its reader abandoned is short by construction: the pages it never asked for
+    // are conversations it never saw, so the answer is never a complete directory.
+    if (!isOpen()) {
+      directoryPartial = true;
+      break;
+    }
     const result = await agents.list({
       filter: { includeArchived: true },
       sort: [{ key: "updated_at", direction: "desc" }],

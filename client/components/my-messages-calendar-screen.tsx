@@ -1,5 +1,5 @@
 import React from "react";
-import { FlatList, Pressable, Text, View } from "react-native";
+import { FlatList, Pressable, ScrollView, Text, View } from "react-native";
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { formatClock, localDateKey } from "../../shared/local-day";
 import { messages } from "../messages";
@@ -9,11 +9,15 @@ import {
   addMonths,
   buildWeek,
   buildYear,
+  mergeConversationMonths,
   monthKeyOfDay,
   monthNumberOfKey,
+  monthSummary,
   monthTotals,
   quartileThresholds,
   selectableDay,
+  topConversations,
+  type ConversationMonthExtra,
   type DayKey,
   type MonthKey,
 } from "../my-messages-calendar";
@@ -23,6 +27,7 @@ import { nowMs } from "../my-messages-clock";
 import { useEnhancerPreferences } from "../preferences";
 import { isEmptyMessageText, messagePreview } from "../../shared/user-message-kind";
 import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill } from "./my-messages-calendar-views";
+import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
 import { buildThemeTokens } from "./theme-tokens";
 
@@ -57,7 +62,8 @@ export function MyMessagesCalendarScreen({
   const [visibleMonth, setVisibleMonth] = React.useState<MonthKey>(monthKeyOfDay(selectedDay));
   const [year, setYear] = React.useState(() => Number(monthKeyOfDay(selectedDay).slice(0, 4)));
   const [view, setView] = React.useState<CalendarView>("month");
-  const [expanded, setExpanded] = React.useState(!layout.compact);
+  const [expanded, setExpanded] = React.useState(true);
+  const [filterAgentId, setFilterAgentId] = React.useState<string | null>(null);
 
   React.useEffect(() => { setVisibleMonth(monthKeyOfDay(selectedDay)); }, [selectedDay]);
 
@@ -94,6 +100,60 @@ export function MyMessagesCalendarScreen({
     [year, totalsByMonth, snapshot.firstDay, today],
   );
   const monthThresholds = React.useMemo(() => quartileThresholds(Object.values(totalsByMonth)), [totalsByMonth]);
+  /** The rows the reader filled in by opening a day, for the month on screen. */
+  const monthExtras = React.useMemo(() => {
+    const extras: ConversationMonthExtra[] = [];
+    for (const [day, perConversation] of Object.entries(snapshot.extraConversations)) {
+      if (monthKeyOfDay(day) !== visibleMonth) continue;
+      for (const [agentId, extra] of Object.entries(perConversation)) {
+        extras.push({ agentId, title: extra.title, count: extra.count, lastAt: extra.lastAt });
+      }
+    }
+    return extras;
+  }, [snapshot.extraConversations, visibleMonth]);
+  // The ranking and the totals share the cells' records. The days RPC supplies the month's
+  // per-conversation counts; a day the reader opened can add rows from conversations the
+  // fast read never reached, and those rows are in the cell and the summary, so they are in
+  // the ranking too. A conversation's day is replaced when the day is re-read, never added
+  // twice.
+  const monthEntries = React.useMemo(
+    () => mergeConversationMonths(snapshot.conversationMonths[visibleMonth] ?? [], monthExtras),
+    [snapshot.conversationMonths, visibleMonth, monthExtras],
+  );
+  const panelSummary = React.useMemo(
+    () => monthSummary(displayedDays, visibleMonth, today),
+    [displayedDays, visibleMonth, today],
+  );
+  const topConversationsThisMonth = React.useMemo(() => topConversations(monthEntries), [monthEntries]);
+  const filterEntry = filterAgentId === null
+    ? undefined
+    : monthEntries.find(entry => entry.agentId === filterAgentId);
+  const filterTitle = filterEntry?.title?.trim() ? filterEntry.title : t("myMessages.screenUntitled");
+  // Whatever the cells and the summary count but the ranking does not list makes the
+  // ranking short: a conversation the reader could not reach, a partial directory, or a
+  // day whose fast count arrived without its split. The panel says so rather than
+  // presenting the list as exact.
+  const monthRankedTotal = monthEntries.reduce((sum, entry) => sum + entry.count, 0);
+  const monthIncomplete = snapshot.notices.directoryPartial
+    || snapshot.notices.cacheError
+    || snapshot.notices.skippedDatabases.length > 0
+    || snapshot.slowConversationIds.length > 0
+    // A host that sent no per-conversation field at all cannot have ranked the month; a list
+    // built from the days the reader opened is a partial ranking, not a complete one.
+    || !snapshot.conversationMonthsKnown
+    || panelSummary.total > monthRankedTotal
+    // Any day of this month whose own read is uncertain marks the month, and only that
+    // month; a day's failure is not carried into the all-history notice or another month.
+    || Object.keys(snapshot.uncertainDays).some(day => monthKeyOfDay(day) === visibleMonth);
+  const showMonthPanel = view === "month" && snapshot.daysStatus === "ready";
+  // Three states, not two: the host never ranked the month, the month is ranked from a
+  // partial read, or the ranking is complete. An empty list reads differently in each.
+  const rankingState: RankingState = snapshot.daysStatus !== "ready" || !snapshot.conversationMonthsKnown
+    ? "unavailable"
+    : monthIncomplete ? "partial" : "complete";
+  const panelTitle = visibleMonth === monthKeyOfDay(today)
+    ? t("myMessages.calendar.monthPanelTitle")
+    : formatMonthTitle(locale, visibleMonth);
 
   const minMonth = monthKeyOfDay(snapshot.firstDay ?? today);
   const maxMonth = monthKeyOfDay(today);
@@ -113,25 +173,41 @@ export function MyMessagesCalendarScreen({
 
   function selectDay(day: DayKey) {
     if (!selectableDay(day, snapshot.firstDay, today)) return;
-    if (day === selectedDay) {
-      if (layout.compact) setExpanded(false);
-      return;
-    }
+    if (day === selectedDay) return;
+    if (monthKeyOfDay(day) !== visibleMonth) setFilterAgentId(null);
     actions.select(day);
     setVisibleMonth(monthKeyOfDay(day));
-    if (layout.compact) setExpanded(false);
+  }
+
+  /** The left panel belongs to one month, so every month change drops the filter with it. */
+  function showMonth(month: MonthKey) {
+    setVisibleMonth(month);
+    setFilterAgentId(null);
+  }
+
+  /**
+   * Collapsing returns the panel to the month the week strip shows. A filter chosen in that
+   * same month still applies, so it is dropped only when the month actually changes.
+   */
+  function collapseMonth() {
+    const month = monthKeyOfDay(selectedDay);
+    if (month !== visibleMonth) showMonth(month);
+    setExpanded(false);
+  }
+
+  function toggleFilter(agentId: string) {
+    setFilterAgentId(current => (current === agentId ? null : agentId));
   }
 
   function goToday() {
-    setVisibleMonth(monthKeyOfDay(today));
+    showMonth(monthKeyOfDay(today));
     setView("month");
-    if (layout.compact) setExpanded(false);
     actions.select(today);
   }
 
   function enterMonth(month: MonthKey) {
     setView("month");
-    setVisibleMonth(month);
+    showMonth(month);
     if (layout.compact) setExpanded(true);
     const firstOfMonth = `${month}-01`;
     const firstCandidate = snapshot.firstDay && monthKeyOfDay(snapshot.firstDay) === month
@@ -166,7 +242,7 @@ export function MyMessagesCalendarScreen({
     }
     const next = addMonths(visibleMonth, delta);
     if (next < minMonth || next > maxMonth) return;
-    setVisibleMonth(next);
+    showMonth(next);
   }
 
   const summary = selectedDay === today
@@ -184,11 +260,272 @@ export function MyMessagesCalendarScreen({
       : t("myMessages.calendar.daySummaryMessages", {
           date: formatDayLabel(locale, selectedDay), messages: selectedCount,
         });
-  const countedOnly = detail.status === "ready" ? Math.max(0, selectedCount - detail.rows.length) : 0;
+  // Records the answer named as count-only whose text is certainly not on screen. The feed
+  // has already taken off the one timeline row that may be the record; a row the answer
+  // itself returned is a different record and never takes one of these away, so one body
+  // row and two named records still report two. With a conversation filtered, only that
+  // conversation's own records are counted.
+  const countOnlyRecords = filterAgentId === null
+    ? detail.countedOnly
+    : detail.countedOnly.filter(row => row.agentId === filterAgentId);
+  const countOnly = countOnlyRecords.length;
+  const listRows = filterAgentId === null
+    ? detail.rows
+    : detail.rows.filter(row => row.agentId === filterAgentId);
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;
-  const incomplete = detail.partial.length > 0 || detail.failed.length > 0 || detail.directoryFailed;
+  // Each warning is scoped to what the reader can see. A filtered conversation answers only
+  // for itself: another conversation's unread timeline or unmatched instant is not part of
+  // its empty state. A directory or archive problem is about the whole day, so it stays.
+  const scope = filterAgentId;
+  const scopedPartial = scope === null ? detail.partial.length > 0 : detail.partial.includes(scope);
+  const scopedFailed = scope === null ? detail.failed.length > 0 : detail.failed.includes(scope);
+  const scopedUnavailable = scope === null ? detail.unavailable.length : detail.unavailable.includes(scope) ? 1 : 0;
+  // An ambiguous instant is attributed to the conversation that holds it, so a filtered
+  // conversation shows the line only when the ambiguity is its own. When the answer could
+  // not attribute its records at all, the day-wide line stays off a filtered list — the
+  // list's "may be incomplete" line still says the read was not complete.
+  const ambiguityHere = detail.unreconciled
+    && (scope === null || detail.unreconciledIds.includes(scope));
+  const incomplete = scopedPartial || scopedFailed || detail.directoryFailed || detail.directoryPartial
+    || detail.archiveError || (detail.status === "ready" && !detail.countedKnown);
   const daysFailed = snapshot.daysStatus === "error";
+  const emptyAnswer = detail.status === "ready" && detail.fromRpc && detail.countedKnown
+    && !detail.directoryPartial && !detail.archiveError
+    && listRows.length === 0 && countOnly === 0
+    && !incomplete && scopedUnavailable === 0 && !ambiguityHere;
+
+  // The calendar, its legend and expansion control travel together; the panels below
+  // are per layout so the wide screen can keep only the panel scrolling.
+  const calendarBlock = (
+    <>
+      {daysFailed ? (
+        <View testID="my-messages-calendar-days-failed" accessibilityRole="alert" style={{ gap: 6 }}>
+          <Text style={warning}>{t("myMessages.calendar.readFailed")}</Text>
+          <Pressable testID="my-messages-calendar-days-retry" accessibilityRole="button" style={button}
+            onPress={actions.refresh}>
+            <Text style={body}>{t("myMessages.retry")}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {view === "year" ? (
+        <CalendarYearView
+          year={year}
+          months={months}
+          startMonth={monthNumberOfKey(visibleMonth) - 1}
+          visibleMonth={visibleMonth}
+          thresholds={monthThresholds}
+          palette={palette}
+          tokens={tokens}
+          locale={locale}
+          t={t}
+          compact={layout.compact}
+          platform={layout.platform}
+          onEnterMonth={enterMonth}
+          onToday={goToday}
+          today={today}
+        />
+      ) : layout.compact && !expanded ? (
+        <View testID="my-messages-calendar-week" style={{ gap: 4 }}>
+          <Text style={small}>{formatWeekRange(locale, buildWeek(selectedDay))}</Text>
+          <CalendarMonthView
+            month={visibleMonth}
+            selectedDay={selectedDay}
+            today={today}
+            firstDay={snapshot.firstDay}
+            days={snapshot.days}
+            extraDays={snapshot.extraDays}
+            countsKnown={countsKnown}
+            thresholds={dayThresholds}
+            palette={palette}
+            tokens={tokens}
+            locale={locale}
+            t={t}
+            compact={layout.compact}
+            platform={layout.platform}
+            weekMode
+            onSelect={selectDay}
+            onMonthChange={showMonth}
+            onToday={goToday}
+          />
+        </View>
+      ) : (
+        <CalendarMonthView
+          month={visibleMonth}
+          selectedDay={selectedDay}
+          today={today}
+          firstDay={snapshot.firstDay}
+          days={snapshot.days}
+          extraDays={snapshot.extraDays}
+          countsKnown={countsKnown}
+          thresholds={dayThresholds}
+          palette={palette}
+          tokens={tokens}
+          locale={locale}
+          t={t}
+          compact={layout.compact}
+          platform={layout.platform}
+          onSelect={selectDay}
+          onMonthChange={showMonth}
+          onToday={goToday}
+        />
+      )}
+      <View testID="my-messages-calendar-legend" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <Text style={small}>{t("myMessages.calendar.less")}</Text>
+        {palette.backgrounds.map((background, level) => (
+          <View key={level} style={{
+            width: LEGEND_SIZE, height: LEGEND_SIZE, borderRadius: 4, overflow: "hidden",
+            backgroundColor: level === 0 ? emptyFill : background ?? tokens.surface0,
+            borderWidth: 1, borderColor: tokens.borderSubtle,
+          }}>
+            {palette.washes[level] !== null ? (
+              <View style={{ flex: 1, backgroundColor: tokens.accent, opacity: palette.washes[level] ?? 0 }} />
+            ) : null}
+          </View>
+        ))}
+        <Text style={small}>{t("myMessages.calendar.more")}</Text>
+      </View>
+      {view === "month" && layout.compact ? (
+        <Pressable testID="my-messages-calendar-expand" accessibilityRole="button" style={{ ...button, alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}
+          accessibilityLabel={expanded ? t("myMessages.calendar.hideMonth") : t("myMessages.calendar.showMonth")}
+          onPress={() => {
+            if (expanded) collapseMonth();
+            else setExpanded(true);
+          }}>
+          <Text style={body}>{expanded ? "▴ " : "▾ "}{expanded ? t("myMessages.calendar.hideMonth") : t("myMessages.calendar.showMonth")}</Text>
+        </Pressable>
+      ) : null}
+    </>
+  );
+
+  const renderRow = (row: (typeof listRows)[number]) => {
+    const title = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
+    const { preview, truncated } = messagePreview(row.text);
+    const label = isEmptyMessageText(row.text) ? t("myMessages.imageOnly") : preview + (truncated ? "…" : "");
+    const time = formatClock(row.at);
+    const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
+    return (
+      <View style={{ paddingVertical: 8, paddingHorizontal: layout.compact ? 8 : 10, borderRadius: 8, backgroundColor: tokens.surface1, gap: 4 }}>
+        <Pressable
+          testID="my-messages-screen-row"
+          accessibilityRole="button"
+          accessibilityLabel={`${title}, ${time}, ${label}`}
+          accessibilityHint={openConversation ? t("myMessages.screenOpenHint") : undefined}
+          onPress={() => {
+            if (openConversation) openConversation();
+            else void copy(row.text, isEmptyMessageText(row.text));
+          }}
+          style={{ gap: 3 }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+            <Text style={{ ...muted, flex: 1 }}>{title}</Text>
+            <Text style={muted}>{time}</Text>
+          </View>
+          <Text style={body} numberOfLines={3}>{label}</Text>
+        </Pressable>
+        <MyMessagesRowActions
+          copyLabel={t("myMessages.copy")}
+          quoteLabel={t("myMessages.quote")}
+          onCopy={() => { void copy(row.text, isEmptyMessageText(row.text)); }}
+          onQuote={() => { void quote(row.text, row.agentId, openConversation); }}
+          labelStyle={muted}
+          borderColor={tokens.border}
+        />
+      </View>
+    );
+  };
+
+  const listColumn = (
+    <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
+      {filterAgentId !== null ? (
+        <Pressable
+          testID="my-messages-calendar-filter"
+          accessibilityRole="button"
+          accessibilityLabel={t("myMessages.calendar.monthPanelFilterClear")}
+          onPress={() => setFilterAgentId(null)}
+          style={{
+            flexDirection: "row", alignItems: "center", gap: 6,
+            paddingVertical: 5, paddingHorizontal: 8,
+            borderRadius: 8, borderWidth: 1,
+            borderColor: tokens.accent, backgroundColor: tokens.accentBg,
+          }}
+        >
+          <Text style={{ ...body, fontSize: tokens.fs(12), flex: 1 }} numberOfLines={1}>
+            {t("myMessages.calendar.monthPanelFilter", { title: filterTitle })}
+          </Text>
+          <Text style={{ ...body, fontSize: tokens.fs(12) }}>×</Text>
+        </Pressable>
+      ) : null}
+      <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
+      {detail.status === "reading" ? (
+        <Text testID="my-messages-screen-progress" style={muted}>
+          {detail.progress
+            ? t("myMessages.screenProgress", { done: detail.progress.done, total: detail.progress.total })
+            : t("myMessages.calendar.dayLoading")}
+        </Text>
+      ) : null}
+      {detail.status === "error" ? (
+        <Text testID="my-messages-calendar-day-failed" accessibilityRole="alert" style={warning}>
+          {t("myMessages.calendar.dayFailed")}
+        </Text>
+      ) : null}
+      {incomplete ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <Text testID="my-messages-screen-incomplete" style={warning}>{t("myMessages.screenIncomplete")}</Text>
+          <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
+            <Text style={body}>{t("myMessages.retry")}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {scopedUnavailable > 0 ? (
+        <Text testID="my-messages-screen-unavailable" accessibilityRole="alert" style={warning}>
+          {t("myMessages.calendar.unavailable", { count: scopedUnavailable })}
+        </Text>
+      ) : null}
+      {detail.status === "error" ? (
+        <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
+          <Text style={body}>{t("myMessages.retry")}</Text>
+        </Pressable>
+      ) : null}
+      {ambiguityHere ? (
+        <Text testID="my-messages-calendar-unreconciled" accessibilityRole="alert" style={warning}>
+          {t("myMessages.calendar.dayUnreconciled")}
+        </Text>
+      ) : null}
+      {countOnly > 0 ? (
+        <Text testID="my-messages-calendar-count-only" style={muted}>
+          {countOnly === 1
+            ? t("myMessages.calendar.countOnlyOne")
+            : t("myMessages.calendar.countOnly", { count: countOnly })}
+        </Text>
+      ) : null}
+      {emptyAnswer ? (
+        <Text style={muted}>
+          {filterAgentId === null
+            ? t("myMessages.calendar.dayEmpty")
+            : t("myMessages.calendar.monthPanelFilterEmpty")}
+        </Text>
+      ) : null}
+      {layout.compact ? (
+        <View testID="my-messages-screen-list" style={{ gap: 8, paddingBottom: padding }}>
+          {listRows.map((row, index) => (
+            <React.Fragment key={`${row.agentId}:${row.at}:${row.seq}:${index}`}>
+              {renderRow(row)}
+            </React.Fragment>
+          ))}
+        </View>
+      ) : (
+        <FlatList
+          testID="my-messages-screen-list"
+          style={{ flex: 1 }}
+          contentContainerStyle={{ paddingBottom: padding, gap: 8 }}
+          data={listRows}
+          keyExtractor={(row, index) => `${row.agentId}:${row.at}:${row.seq}:${index}`}
+          renderItem={({ item }) => renderRow(item)}
+        />
+      )}
+    </View>
+  );
 
   return (
     <View style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}>
@@ -235,189 +572,63 @@ export function MyMessagesCalendarScreen({
         </Text>
       ) : null}
 
-      <View style={{ flex: 1, flexDirection: layout.compact ? "column" : "row", gap: 12 }}>
-        <View style={{ width: layout.compact ? undefined : 320, gap: 6 }}>
-          {daysFailed ? (
-            <View testID="my-messages-calendar-days-failed" accessibilityRole="alert" style={{ gap: 6 }}>
-              <Text style={warning}>{t("myMessages.calendar.readFailed")}</Text>
-              <Pressable testID="my-messages-calendar-days-retry" accessibilityRole="button" style={button}
-                onPress={actions.refresh}>
-                <Text style={body}>{t("myMessages.retry")}</Text>
-              </Pressable>
-            </View>
-          ) : null}
-          {view === "year" ? (
-            <CalendarYearView
-              year={year}
-              months={months}
-              startMonth={monthNumberOfKey(visibleMonth) - 1}
-              visibleMonth={visibleMonth}
-              thresholds={monthThresholds}
-              palette={palette}
-              tokens={tokens}
-              locale={locale}
-              t={t}
-              compact={layout.compact}
-              platform={layout.platform}
-              onEnterMonth={enterMonth}
-              onToday={goToday}
-              today={today}
-            />
-          ) : layout.compact && !expanded ? (
-            <View testID="my-messages-calendar-week" style={{ gap: 4 }}>
-              <Text style={small}>{formatWeekRange(locale, buildWeek(selectedDay))}</Text>
-              <CalendarMonthView
-                month={visibleMonth}
-                selectedDay={selectedDay}
-                today={today}
-                firstDay={snapshot.firstDay}
-                days={snapshot.days}
-                extraDays={snapshot.extraDays}
-                countsKnown={countsKnown}
-                thresholds={dayThresholds}
-                palette={palette}
-                tokens={tokens}
-                locale={locale}
-                t={t}
-                compact={layout.compact}
-                platform={layout.platform}
-                weekMode
-                onSelect={selectDay}
-                onMonthChange={setVisibleMonth}
-                onToday={goToday}
-              />
-            </View>
-          ) : (
-            <CalendarMonthView
-              month={visibleMonth}
-              selectedDay={selectedDay}
-              today={today}
-              firstDay={snapshot.firstDay}
-              days={snapshot.days}
-              extraDays={snapshot.extraDays}
-              countsKnown={countsKnown}
-              thresholds={dayThresholds}
-              palette={palette}
-              tokens={tokens}
-              locale={locale}
-              t={t}
-              compact={layout.compact}
-              platform={layout.platform}
-              onSelect={selectDay}
-              onMonthChange={setVisibleMonth}
-              onToday={goToday}
-            />
-          )}
-          {view === "month" && layout.compact ? (
-            <Pressable testID="my-messages-calendar-expand" accessibilityRole="button" style={button}
-              accessibilityLabel={expanded ? t("myMessages.calendar.hideMonth") : t("myMessages.calendar.showMonth")}
-              onPress={() => setExpanded(value => !value)}>
-              <Text style={body}>{expanded ? "▴" : "▾"}</Text>
-            </Pressable>
-          ) : null}
-          <View testID="my-messages-calendar-legend" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <Text style={small}>{t("myMessages.calendar.less")}</Text>
-            {palette.backgrounds.map((background, level) => (
-              <View key={level} style={{
-                width: LEGEND_SIZE, height: LEGEND_SIZE, borderRadius: 4, overflow: "hidden",
-                backgroundColor: level === 0 ? emptyFill : background ?? tokens.surface0,
-                borderWidth: 1, borderColor: tokens.borderSubtle,
-              }}>
-                {palette.washes[level] !== null ? (
-                  <View style={{ flex: 1, backgroundColor: tokens.accent, opacity: palette.washes[level] ?? 0 }} />
-                ) : null}
-              </View>
-            ))}
-            <Text style={small}>{t("myMessages.calendar.more")}</Text>
-          </View>
-        </View>
-
-        <View style={{ flex: 1, gap: 6 }}>
-          <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
-          {detail.status === "reading" ? (
-            <Text testID="my-messages-screen-progress" style={muted}>
-              {detail.progress
-                ? t("myMessages.screenProgress", { done: detail.progress.done, total: detail.progress.total })
-                : t("myMessages.calendar.dayLoading")}
-            </Text>
-          ) : null}
-          {detail.status === "error" ? (
-            <Text testID="my-messages-calendar-day-failed" accessibilityRole="alert" style={warning}>
-              {t("myMessages.calendar.dayFailed")}
-            </Text>
-          ) : null}
-          {incomplete ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-              <Text testID="my-messages-screen-incomplete" style={warning}>{t("myMessages.screenIncomplete")}</Text>
-              <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
-                <Text style={body}>{t("myMessages.retry")}</Text>
-              </Pressable>
-            </View>
-          ) : null}
-          {detail.unavailable.length > 0 ? (
-            <Text testID="my-messages-screen-unavailable" accessibilityRole="alert" style={warning}>
-              {t("myMessages.calendar.unavailable", { count: detail.unavailable.length })}
-            </Text>
-          ) : null}
-          {detail.status === "error" ? (
-            <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
-              <Text style={body}>{t("myMessages.retry")}</Text>
-            </Pressable>
-          ) : null}
-          {countedOnly > 0 ? (
-            <Text testID="my-messages-calendar-count-only" style={muted}>
-              {countedOnly === 1
-                ? t("myMessages.calendar.countOnlyOne")
-                : t("myMessages.calendar.countOnly", { count: countedOnly })}
-            </Text>
-          ) : null}
-          {detail.status === "ready" && detail.rows.length === 0 && countedOnly === 0 ? (
-            <Text style={muted}>{t("myMessages.calendar.dayEmpty")}</Text>
-          ) : null}
-          <FlatList
-            testID="my-messages-screen-list"
+      <View
+        testID="my-messages-calendar-body"
+        style={{ flex: 1, flexDirection: layout.compact ? "column" : "row", gap: 12, minHeight: 0 }}
+      >
+        {layout.compact ? (
+          <ScrollView
+            testID="my-messages-calendar-page-scroll"
             style={{ flex: 1 }}
-            contentContainerStyle={{ paddingBottom: padding, gap: 8 }}
-            data={detail.rows}
-            keyExtractor={(row, index) => `${row.agentId}:${row.at}:${row.seq}:${index}`}
-            renderItem={({ item: row }) => {
-              const title = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
-              const { preview, truncated } = messagePreview(row.text);
-              const label = isEmptyMessageText(row.text) ? t("myMessages.imageOnly") : preview + (truncated ? "…" : "");
-              const time = formatClock(row.at);
-              const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
-              return (
-                <View style={{ paddingVertical: 8, paddingHorizontal: layout.compact ? 8 : 10, borderRadius: 8, backgroundColor: tokens.surface1, gap: 4 }}>
-                  <Pressable
-                    testID="my-messages-screen-row"
-                    accessibilityRole="button"
-                    accessibilityLabel={`${title}, ${time}, ${label}`}
-                    accessibilityHint={openConversation ? t("myMessages.screenOpenHint") : undefined}
-                    onPress={() => {
-                      if (openConversation) openConversation();
-                      else void copy(row.text, isEmptyMessageText(row.text));
-                    }}
-                    style={{ gap: 3 }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                      <Text style={{ ...muted, flex: 1 }}>{title}</Text>
-                      <Text style={muted}>{time}</Text>
-                    </View>
-                    <Text style={body} numberOfLines={3}>{label}</Text>
-                  </Pressable>
-                  <MyMessagesRowActions
-                    copyLabel={t("myMessages.copy")}
-                    quoteLabel={t("myMessages.quote")}
-                    onCopy={() => { void copy(row.text, isEmptyMessageText(row.text)); }}
-                    onQuote={() => { void quote(row.text, row.agentId, openConversation); }}
-                    labelStyle={muted}
-                    borderColor={tokens.border}
+            contentContainerStyle={{ gap: 6 }}
+          >
+            {calendarBlock}
+            {showMonthPanel && layout.compact ? (
+              <MonthPanel
+                title={panelTitle}
+                summary={panelSummary}
+                conversations={topConversationsThisMonth}
+                filterAgentId={filterAgentId}
+                onToggleFilter={toggleFilter}
+                incomplete={monthIncomplete}
+                rankingState={rankingState}
+                compact
+                locale={locale}
+                tokens={tokens}
+                t={t}
+              />
+            ) : null}
+            {listColumn}
+          </ScrollView>
+        ) : (
+          <>
+            <View style={{ width: 320, gap: 6, alignSelf: "stretch", minHeight: 0 }}>
+              {calendarBlock}
+              {showMonthPanel && !layout.compact ? (
+                <ScrollView
+                  testID="my-messages-calendar-left-scroll"
+                  style={{ flex: 1, minHeight: 0 }}
+                  contentContainerStyle={{ gap: 8, paddingBottom: padding }}
+                >
+                  <MonthPanel
+                    title={panelTitle}
+                    summary={panelSummary}
+                    conversations={topConversationsThisMonth}
+                    filterAgentId={filterAgentId}
+                    onToggleFilter={toggleFilter}
+                    incomplete={monthIncomplete}
+                    rankingState={rankingState}
+                    compact={false}
+                    locale={locale}
+                    tokens={tokens}
+                    t={t}
                   />
-                </View>
-              );
-            }}
-          />
-        </View>
+                </ScrollView>
+              ) : null}
+            </View>
+            {listColumn}
+          </>
+        )}
       </View>
     </View>
   );

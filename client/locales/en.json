@@ -105,13 +105,29 @@
       "notice": "Some conversations could not be read, so some counts may be incomplete.",
       "dayCellLabelOne": "{{date}}, 1 message",
       "dayTooltipOne": "{{date}} · 1 message",
+      "dayTooltipShort": "{{date}} · {{count}}",
       "yearMonthLabelOne": "{{month}} · 1 message",
       "monthTotalOne": "1 message",
       "countOnly": "{{count}} messages from this day were counted but their text was not kept",
       "countOnlyOne": "1 message from this day was counted but its text was not kept",
       "readFailed": "The calendar could not be read right now. Some days may be missing.",
       "noticeCacheFull": "Some old days are stored as counts only; their message text is no longer available.",
-      "daySummarySingle": "{{date}} · 1 message · 1 conversation"
+      "daySummarySingle": "{{date}} · 1 message · 1 conversation",
+      "monthPanelTitle": "This month",
+      "monthPanelTotal": "Messages",
+      "monthPanelDays": "Days with messages",
+      "monthPanelBusiest": "Busiest day",
+      "monthPanelAverage": "Average per day",
+      "monthPanelTop": "Most talked-to conversations",
+      "monthPanelEmpty": "No messages in this month",
+      "monthPanelNoRanking": "The ranking for this month is not available from this host.",
+      "monthPanelPartial": "Some conversations could not be read, so these totals and this list may be incomplete.",
+      "monthPanelFilter": "Showing only {{title}} · Clear",
+      "monthPanelFilterClear": "Show all conversations",
+      "monthPanelFilterHint": "Shows only this conversation. Press again to show every conversation.",
+      "monthPanelFilterEmpty": "No messages from this conversation on this day",
+      "dayUnreconciled": "This day’s count and the messages it can list were not matched, so the list may be short and the total may include messages it cannot show.",
+      "monthPanelPartialRanking": "Only what has been read is ranked. This month may have more conversations."
     }
   }
 }

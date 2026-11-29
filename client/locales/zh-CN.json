@@ -105,13 +105,29 @@
       "notice": "有对话没能读全，部分条数可能不准。",
       "dayCellLabelOne": "{{date}}，1 条",
       "dayTooltipOne": "{{date}} · 1 条",
+      "dayTooltipShort": "{{date}} · {{count}}",
       "yearMonthLabelOne": "{{month}} · 1 条",
       "monthTotalOne": "1 条",
       "countOnly": "这天有 {{count}} 条只保留了数目，原文没有保留",
       "countOnlyOne": "这天有 1 条只保留了数目，原文没有保留",
       "readFailed": "日历暂时读不到，可能有日子缺失。",
       "noticeCacheFull": "有些旧日子只保留了条数，原文已经不在了。",
-      "daySummarySingle": "{{date}} · 1 条 · 1 个对话"
+      "daySummarySingle": "{{date}} · 1 条 · 1 个对话",
+      "monthPanelTitle": "本月小结",
+      "monthPanelTotal": "消息数",
+      "monthPanelDays": "有消息的天数",
+      "monthPanelBusiest": "最多的一天",
+      "monthPanelAverage": "日均",
+      "monthPanelTop": "消息最多的对话",
+      "monthPanelEmpty": "这个月没有消息",
+      "monthPanelNoRanking": "这个宿主没有提供这个月的对话排行。",
+      "monthPanelPartial": "有些对话没读全，这些数字和排行可能不全。",
+      "monthPanelFilter": "只看：{{title}} · 清除",
+      "monthPanelFilterClear": "显示全部对话",
+      "monthPanelFilterHint": "只显示这个对话；再点一次显示全部对话。",
+      "monthPanelFilterEmpty": "这一天这个对话没有你的消息",
+      "dayUnreconciled": "这一天的条数和能列出的消息没能对上，列表可能不全，总数里也可能有列不出来的消息。",
+      "monthPanelPartialRanking": "只排了已经读到的部分，这个月的对话可能不止这些。"
     }
   }
 }

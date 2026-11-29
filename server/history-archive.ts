@@ -179,6 +179,8 @@ interface StoreRead {
   records: Map<string, ArchivedMessage>;
   meta: { version: number; months: Record<string, number> } | null;
   cacheError: boolean;
+  /** UTC months (or the meta file) that could not be read; the other files still answered. */
+  failedFiles: string[];
 }
 
 interface AppliedSessions {
@@ -217,12 +219,23 @@ export class HistoryArchive {
     return this.enqueue(() => this.mergeNow(fast, readSessions, presentSessions));
   }
 
-  /** Read every stored record without writing anything (the day RPC is read-only). */
-  read(): Promise<ArchiveRead> {
+  /**
+   * Read stored records without writing anything (the day RPC is read-only).
+   *
+   * `months` limits the read to those UTC shards, which is what a day answer needs: a local
+   * day can only touch the shard of its first and last UTC instants. Without it every shard
+   * in the archive is parsed, which a long history makes expensive.
+   */
+  read(months?: readonly string[]): Promise<ArchiveRead> {
     return this.enqueue(async () => {
       const directory = historyArchiveDirectory(this.options.home);
-      const store = await this.readStore(directory, { repair: false, corruptIsError: true });
-      return { messages: [...store.records.values()], cacheError: store.cacheError };
+      const store = await this.readStore(
+        directory, { repair: false, corruptIsError: true }, months ? new Set(months) : undefined,
+      );
+      const messages = [...store.records.values()];
+      // A failed shard must not take the readable shards' text with it: the caller keeps these
+      // records and only reports that the answer may be incomplete.
+      return { messages, cacheError: store.cacheError };
     });
   }
 
@@ -243,7 +256,7 @@ export class HistoryArchive {
     // messages, so the key includes the occurrence index; without it the Map kept one.
     const occurrences = new Map<string, number>();
     for (const row of fast) {
-      if (!Number.isFinite(row.at) || Number.isNaN(new Date(row.at).getTime())) continue;
+      if (!isArchiveInstant(row.at)) continue;
       const base = `${row.sessionId}\u0000${row.at}\u0000${row.text}`;
       const ordinal = occurrences.get(base) ?? 0;
       occurrences.set(base, ordinal + 1);
@@ -296,7 +309,9 @@ export class HistoryArchive {
       if (Buffer.byteLength(json, "utf8") > limit) {
         // Stop adding text to this month for rows new to the archive and for rows whose
         // stored copy was count-only (a previous cap). Text already stored stays, even
-        // when the file is already over the limit.
+        // when the file is already over the limit. Only `text` is dropped: the record keeps
+        // its `key`, `sessionId`, `agentId` and `at`, so this on-disk shape is not the RPC's
+        // `{ agentId, at }` pair and a matching RPC answer still names less, not the same.
         for (const key of applied.cappable.get(month) ?? []) {
           const record = applied.records.get(key);
           if (record?.text !== undefined) {
@@ -335,24 +350,29 @@ export class HistoryArchive {
   }
 
   private async readStore(
-    directory: string, mode: { repair: boolean; corruptIsError: boolean },
+    directory: string, mode: { repair: boolean; corruptIsError: boolean }, months?: ReadonlySet<string>,
   ): Promise<StoreRead> {
     let entries;
     try {
       entries = await this.readDirectory(directory);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return { records: new Map(), meta: null, cacheError: false };
+        return { records: new Map(), meta: null, cacheError: false, failedFiles: [] };
       }
-      return { records: new Map(), meta: null, cacheError: true };
+      return { records: new Map(), meta: null, cacheError: true, failedFiles: [] };
     }
     const records = new Map<string, ArchivedMessage>();
     let meta: StoreRead["meta"] = null;
     let cacheError = false;
+    const failedFiles: string[] = [];
     for (const entry of entries) {
       if (!entry.isFile() && !entry.isDirectory()) continue;
       const isMeta = entry.name === META_FILE;
-      if (!isMeta && !MONTH_FILE.test(entry.name)) continue;
+      if (!isMeta) {
+        const month = MONTH_FILE.exec(entry.name)?.[1];
+        if (!month) continue;
+        if (months && !months.has(month)) continue;
+      }
       // A read that does not write does not need meta; a corrupt meta must not make the
       // day RPC drop the month files. The merge repairs it under the lock.
       if (isMeta && !mode.repair) continue;
@@ -360,15 +380,28 @@ export class HistoryArchive {
       if (parsed === READ_ERROR) {
         // A file that cannot be read is not corrupt; keep it and write nothing this call.
         cacheError = true;
+        failedFiles.push(entry.name);
         continue;
       }
-      if (parsed === null) continue;
+      if (parsed === null) {
+        // The entry was listed a moment ago and is gone now. A read that promises a whole
+        // day cannot take that as an empty shard.
+        if (mode.corruptIsError) {
+          cacheError = true;
+          failedFiles.push(entry.name);
+        }
+        continue;
+      }
       const corrupt = parsed === CORRUPT || (isMeta ? !isMetaFile(parsed) : !isMonthFile(parsed));
       if (corrupt) {
         if (mode.repair) {
-          if (!(await renameBad(directory, entry.name))) cacheError = true;
+          if (!(await renameBad(directory, entry.name))) {
+            cacheError = true;
+            failedFiles.push(entry.name);
+          }
         } else if (mode.corruptIsError) {
           cacheError = true;
+          failedFiles.push(entry.name);
         }
         continue;
       }
@@ -376,12 +409,22 @@ export class HistoryArchive {
         meta = { version: ARCHIVE_VERSION, months: (parsed as { months: Record<string, number> }).months };
         continue;
       }
+      let defective = false;
       for (const record of (parsed as { messages: unknown[] }).messages) {
-        if (!isArchivedMessage(record)) continue;
+        if (!isArchivedMessage(record)) {
+          // A valid envelope with a record that is not one is a defective shard, not a
+          // complete answer. The records around it stay usable, and the file is reported.
+          if (mode.corruptIsError && !defective) {
+            cacheError = true;
+            failedFiles.push(entry.name);
+            defective = true;
+          }
+          continue;
+        }
         if (!records.has(record.key)) records.set(record.key, record);
       }
     }
-    return { records, meta, cacheError };
+    return { records, meta, cacheError, failedFiles };
   }
 
   private async readJsonFile(
@@ -688,13 +731,21 @@ function isMetaFile(value: Record<string, unknown>): value is { version: 2; mont
   return Object.values(value.months).every(count => Number.isInteger(count) && count >= 0);
 }
 
+/**
+ * An instant a `Date` can hold. `Number.isFinite` alone lets 1e20 through, and every
+ * formatter then throws `RangeError: Invalid time value`; such a record is defective.
+ */
+function isArchiveInstant(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && !Number.isNaN(new Date(value).getTime());
+}
+
 function isArchivedMessage(value: unknown): value is ArchivedMessage {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   return typeof record.key === "string" && record.key.length > 0
     && typeof record.sessionId === "string" && record.sessionId.length > 0
     && typeof record.agentId === "string"
-    && typeof record.at === "number" && Number.isFinite(record.at)
+    && isArchiveInstant(record.at)
     && (record.text === undefined || typeof record.text === "string");
 }
 

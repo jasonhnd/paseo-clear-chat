@@ -171,6 +171,119 @@ export function monthTotals(days: readonly { day: DayKey; count: number }[]): Re
   return totals;
 }
 
+/** One conversation's messages in one month, as the days RPC reports them. */
+export interface ConversationMonthCount {
+  agentId: string;
+  title: string | null;
+  count: number;
+  /** Milliseconds since the epoch of its newest counted message that month. */
+  lastAt: number;
+}
+
+/** Rows a day's fallback read added, for one conversation, in one month. */
+export interface ConversationMonthExtra {
+  agentId: string;
+  title: string | null;
+  count: number;
+  lastAt: number;
+}
+
+/**
+ * The month's ranking plus the rows the reader filled in by opening a day.
+ *
+ * The days RPC only counts what the fast reader reached; opening a day can read another
+ * conversation's messages on it. Those rows already reach the cell and the summary, so they
+ * reach the ranking here too: counts add up and the newest message wins. A conversation the
+ * RPC never listed appears with the title its row carried. The caller replaces one day's
+ * contribution when it re-reads that day, so nothing is counted twice.
+ */
+export function mergeConversationMonths(
+  base: readonly ConversationMonthCount[],
+  extras: readonly ConversationMonthExtra[],
+): ConversationMonthCount[] {
+  const merged = new Map<string, ConversationMonthCount>();
+  for (const entry of base) merged.set(entry.agentId, { ...entry });
+  for (const extra of extras) {
+    const entry = merged.get(extra.agentId);
+    if (entry) {
+      entry.count += extra.count;
+      if (extra.lastAt > entry.lastAt) entry.lastAt = extra.lastAt;
+      entry.title ??= extra.title;
+    } else {
+      merged.set(extra.agentId, { ...extra });
+    }
+  }
+  return [...merged.values()];
+}
+
+/**
+ * The four numbers the left panel shows for one month.
+ *
+ * `total`, `daysWithMessages`, `busiestDay` and `busiestCount` are read from the same merged
+ * day map the cells are drawn from, so the panel can never disagree with the grid. A tie for
+ * the busiest day goes to the earlier date. The daily average divides by the days that have
+ * happened: today's date-of-month for the current month, the month's full length for a past
+ * month, and 0 for a future one (which cannot be opened).
+ */
+export interface MonthSummary {
+  month: MonthKey;
+  total: number;
+  daysWithMessages: number;
+  busiestDay: DayKey | null;
+  busiestCount: number;
+  elapsedDays: number;
+  dailyAverage: number;
+}
+
+export function monthSummary(
+  days: Readonly<Record<DayKey, number>>,
+  month: MonthKey,
+  today: DayKey,
+): MonthSummary {
+  const { year, month: monthNumber } = parseDayKey(`${month}-01`);
+  const todayMonth = monthKeyOfDay(today);
+  const elapsedDays = month > todayMonth ? 0
+    : month === todayMonth ? parseDayKey(today).day
+    : daysInMonth(year, monthNumber);
+  let total = 0;
+  let daysWithMessages = 0;
+  let busiestDay: DayKey | null = null;
+  let busiestCount = 0;
+  for (const [day, count] of Object.entries(days)) {
+    if (!day.startsWith(`${month}-`) || count <= 0) continue;
+    total += count;
+    daysWithMessages += 1;
+    if (count > busiestCount || (count === busiestCount && (busiestDay === null || day < busiestDay))) {
+      busiestDay = day;
+      busiestCount = count;
+    }
+  }
+  return {
+    month,
+    total,
+    daysWithMessages,
+    busiestDay,
+    busiestCount,
+    elapsedDays,
+    dailyAverage: elapsedDays > 0 ? total / elapsedDays : 0,
+  };
+}
+
+/**
+ * The five most talked-to conversations of a month: most messages first, then the one that
+ * spoke more recently, then the id so a full tie is still deterministic.
+ */
+export function topConversations(
+  entries: readonly ConversationMonthCount[],
+  limit = 5,
+): ConversationMonthCount[] {
+  return [...entries]
+    .sort((left, right) => right.count - left.count
+      || right.lastAt - left.lastAt
+      || (left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0))
+    .slice(0, Math.max(0, limit));
+}
+
 /**
  * The twelve cells of a year view. Months before the first recorded day and months
  * after the current one are not selectable; without a first day only the future is.
