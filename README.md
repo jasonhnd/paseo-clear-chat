@@ -68,7 +68,7 @@ On a narrow screen, the whole month opens by default and stays open when you cho
 
 <img width="520" alt="What I said in the dark theme: the month title reads December 2025, with the later days of that month shaded green" src="docs/images/what-i-said-cross-year.png">
 
-<img width="520" alt="What I said in the dark theme: one week, Nov 23–29, under the title November 2026" src="docs/images/what-i-said-narrow-week.png">
+<img width="520" alt="What I said in the dark theme on a phone: the whole month, November 2026, with its six week rows and the Less-to-More legend" src="docs/images/what-i-said-narrow-month.png">
 
 <img width="520" alt="What I said in the dark theme: November 2026, with a solid dark card above Nov 10 that reads Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-dark.png">
 
@@ -88,7 +88,7 @@ The summary and the ranking say `Some conversations could not be read, so these 
 
 <img width="720" alt="What I said in the dark theme: January 2026 filtered to Project log, with that row outlined in the ranking and Showing only Project log · Clear above the list" src="docs/images/what-i-said-filter.png">
 
-<img width="340" alt="What I said at 390 wide: the week strip, the month summary that happens to wrap into two rows of two in this shot, one scrolling row of conversation chips, and the day's list below" src="docs/images/what-i-said-narrow-panel.png">
+<img width="340" alt="What I said at 390 wide: the whole month at the top, the month summary and its conversation chips scrolling below it, and the selected day's list with its first row on screen" src="docs/images/what-i-said-narrow-panel.png">
 
 ### The selected day
 

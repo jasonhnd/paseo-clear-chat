@@ -68,7 +68,7 @@ Clear Chat 0.18.1.2 跟上 Paseo 0.18.1：版本号前三段就是这一版对�
 
 <img width="520" alt="深色的「我说的话」：月份标题是 2025 年 12 月，这个月后半的日子着了绿色" src="docs/images/what-i-said-cross-year.png">
 
-<img width="520" alt="深色的「我说的话」：标题 November 2026 下面的一周，范围是 Nov 23–29" src="docs/images/what-i-said-narrow-week.png">
+<img width="520" alt="深色的「我说的话」手机界面：November 2026 整月，六行周格，下面是「少」到「多」的图例" src="docs/images/what-i-said-narrow-month.png">
 
 <img width="520" alt="深色的「我说的话」：2026 年 11 月，11 月 10 日上方一张实心深色卡片，写着 Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-dark.png">
 
@@ -88,7 +88,7 @@ Clear Chat 0.18.1.2 跟上 Paseo 0.18.1：版本号前三段就是这一版对�
 
 <img width="720" alt="深色的「我说的话」：2026 年 1 月只看 Project log，排行里那一行有描边，列表上方写着 Showing only Project log · Clear" src="docs/images/what-i-said-filter.png">
 
-<img width="340" alt="390 宽的「我说的话」：周条、这张截图里恰好排成两行两列的本月小结、一行可横滑的对话标签，下面是当天的消息列表" src="docs/images/what-i-said-narrow-panel.png">
+<img width="340" alt="390 宽的「我说的话」：整月在上，本月小结和一行对话标签在它下面滚动，当天消息列表的第一行也在屏幕上" src="docs/images/what-i-said-narrow-panel.png">
 
 ### 选中的那一天
 
