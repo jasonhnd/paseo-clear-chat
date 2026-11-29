@@ -466,8 +466,8 @@ test("compact: the calendar, panel and day list share one uncapped page scroll",
     assert.ok(styles.every(style => style.maxHeight === undefined && style.height === undefined),
       "the month panel has no height-capped ancestor inside the page");
   }
-  // The list column and every ancestor between it and the page may not cap its height either.
-  const listPath = pathTo(page, "my-messages-calendar-list-column");
+  // The day's list, its column and every wrapper between them and the page may not cap its height either.
+  const listPath = pathTo(page, "my-messages-screen-list");
   assert.ok(listPath);
   for (const ancestor of listPath) {
     const styles = stylesOf(ancestor);
