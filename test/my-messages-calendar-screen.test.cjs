@@ -857,16 +857,24 @@ test("compact opens the six-row current month and keeps it open through navigati
   assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "February 2026");
   one(draw(), "my-messages-calendar-next").props.onPress();
   assertMonthOpen();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "March 2026");
+  one(draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(one(draw(), "my-messages-calendar-week"));
   one(draw(), "my-messages-calendar-title").props.onPress();
   monthCell(draw(), "January 2026").props.onPress();
   await flush();
   assertMonthOpen();
   assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "January 2026");
+  assert.equal(all(draw(), "my-messages-calendar-cell").length, 31);
+  for (let day = 1; day <= 31; day++) {
+    assert.ok(cell(draw(), `Jan ${day} `), `January ${day} is rendered`);
+  }
 });
 
 test("the compact month folds to a week and reopens, with arrows bounded by month", async t => {
   const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }), {
     [dayKey(0)]: dayResult([]), "2026-03-08": dayResult([]),
+    "2026-03-01": dayResult([]), "2026-02-22": dayResult([]),
   });
   const { draw, one, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
@@ -882,8 +890,16 @@ test("the compact month folds to a week and reopens, with arrows bounded by mont
   one(draw(), "my-messages-calendar-prev").props.onPress();
   await flush();
   assert.equal(history.calls.at(-1)[1].day, "2026-03-08");
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  await flush();
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  await flush();
+  assert.equal(history.calls.at(-1)[1].day, "2026-02-22");
+  assert.ok(one(draw(), "my-messages-calendar-week"));
   one(draw(), "my-messages-calendar-expand").props.onPress();
   assert.equal(one(draw(), "my-messages-calendar-week"), undefined);
+  assert.ok(one(draw(), "my-messages-calendar-grid"));
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "February 2026");
 });
 
 test("the compact week arrows clamp to the first record and to today", async t => {
@@ -1649,6 +1665,8 @@ test("a selected heat fill stays within six pixels of the neighbouring cell", as
   const week = fixture(t, { historyRpc: history, compact: true });
   week.draw();
   await flush();
+  week.one(week.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(week.one(week.draw(), "my-messages-calendar-week"));
   assert.equal(week.cell(week.draw(), "Mar 15 Sun").props.style.outlineWidth, 0);
   week.one(week.draw(), "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowLeft"));
   const weekTree = week.draw();
@@ -1729,6 +1747,8 @@ test("hover tooltips stay inside the grid on every column", async t => {
   const compact = fixture(t, { historyRpc: history, compact: true });
   compact.draw();
   await flush();
+  compact.one(compact.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(compact.one(compact.draw(), "my-messages-calendar-week"));
   compact.cell(compact.draw(), "Mar 10 Tue").props.onHoverIn();
   const weekTip = compact.h.nodes(compact.draw(), node => node.props.testID === "my-messages-calendar-tooltip")[0];
   for (const width of widths) assertUnmeasuredTooltip(weekTip.props.style, 1, 7, width);
@@ -1990,6 +2010,8 @@ test("a pointer press does not flash the focus outline", async t => {
   const week = fixture(t, { historyRpc: history, compact: true });
   week.draw();
   await flush();
+  week.one(week.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(week.one(week.draw(), "my-messages-calendar-week"));
   const weekGrid = () => week.one(week.draw(), "my-messages-calendar-grid");
   weekGrid().props.onPointerDown();
   weekGrid().props.onFocus();
@@ -2225,6 +2247,8 @@ test("day numbers stay on one fixed line whether or not the cell shows a count",
   const week = fixture(t, { historyRpc: history, compact: true });
   week.draw();
   await flush();
+  week.one(week.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(week.one(week.draw(), "my-messages-calendar-week"));
   const weekTree = week.draw();
   const weekBoxes = assertSameLine(week.h, week.cell, weekTree, sameRow, 44);
   assert.deepEqual(weekBoxes.map(box => box.countText), ["2", "", "4"]);

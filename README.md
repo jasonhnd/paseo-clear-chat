@@ -206,7 +206,7 @@ Clear Chat's own text follows the Paseo app language: English, Simplified Chines
 - Leaving the calendar open across local midnight was not checked.
 - The browser checks ran on Paseo 0.18.1, in a headless browser, at 1280×800 and 390×844. The Paseo 0.18.1 desktop app was checked on an isolated instance on the candidate at a19ee127: the settings page read `Clear Chat version 0.18.1.2`, the sidebar row opened the screen, the month summary, the cells and the ranking all read 16 messages (4 days, busiest Nov 27 · 7, 0.6 a day), choosing a ranking row showed only that conversation and choosing it again cleared the filter, and a bubble and the console were read. The console showed no plugin error. It was not checked on a physical iOS or Android device, on Paseo 0.16.x, 0.17.1–0.17.4 or 0.17.5, on a second connected host, or with a history of several thousand days.
 - If you open the calendar on a wide screen and then make the window narrow, the month stays open until you press **▴**.
-- When the view changes, the keyboard highlight does not follow. That includes pressing Enter to open a month from the year view, choosing a day on the narrow screen, and pressing **T** to jump to the current month.
+- When the view changes, the keyboard highlight does not follow. That includes pressing Enter to open a month from the year view and pressing **T** to jump to the current month.
 - Reading a conversation that is not loaded makes the daemon load it from storage, which takes time and memory until the daemon's idle cleanup.
 - **Quote** does not replace an existing draft.
 - On a host without client navigation, a screen row press copies the message instead of opening the conversation.

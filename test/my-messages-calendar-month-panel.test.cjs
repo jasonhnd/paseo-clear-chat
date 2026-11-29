@@ -390,6 +390,7 @@ test("compact: the panel sits between the month and the message list", async t =
   assert.equal(one(draw(), "my-messages-calendar-week"), undefined, "the narrow screen opens on the month");
   const view = draw();
   const order = testIds(view);
+  assert.ok(one(view, "my-messages-calendar-grid"));
   assert.ok(order.indexOf("my-messages-calendar-grid") < order.indexOf("my-messages-calendar-month-panel"));
   assert.ok(order.indexOf("my-messages-calendar-month-panel") < order.indexOf("my-messages-screen-list"));
   assert.ok(one(view, "my-messages-calendar-month-panel"));
@@ -413,6 +414,9 @@ test("compact: an expanded month leaves the day's list a visible first screen", 
   await flush();
   const screen = h.load("client/components/my-messages-calendar-screen.tsx");
   const expanded = draw();
+  assert.ok(one(expanded, "my-messages-calendar-grid"));
+  assert.equal(one(expanded, "my-messages-calendar-week"), undefined);
+  assert.equal(all(expanded, "my-messages-calendar-cell").length, 31);
 
   // The calendar column is bounded and scrolls inside its share of the page. The page measures
   // the body and caps the column in pixels, so the list's room is fixed arithmetic: the same
@@ -469,6 +473,9 @@ test("narrow: the filter bar and two notices sit above a list that still keeps i
   all(draw(), "my-messages-calendar-top-conversation")[0].props.onPress();
   const view = draw();
   const screen = h.load("client/components/my-messages-calendar-screen.tsx");
+  assert.ok(one(view, "my-messages-calendar-grid"));
+  assert.equal(one(view, "my-messages-calendar-week"), undefined);
+  assert.equal(all(view, "my-messages-calendar-cell").length, 31);
   assert.ok(one(view, "my-messages-calendar-filter"), "the filter bar is on screen with the list");
   assert.ok(one(view, "my-messages-calendar-notice"), "the unread-conversation line is on screen");
   assert.ok(one(view, "my-messages-calendar-notice-full"), "the count-only archive line is on screen");
