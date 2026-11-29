@@ -140,6 +140,24 @@ function contains(node, testID) {
   return testIds(node).includes(testID);
 }
 
+/** The chain from the tree's root to the first node with this testID, or null. */
+function pathTo(node, testID, ancestors = []) {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const path = pathTo(child, testID, ancestors);
+      if (path) return path;
+    }
+    return null;
+  }
+  if (!node || typeof node !== "object") return null;
+  const path = [...ancestors, node];
+  return node.props?.testID === testID ? path : pathTo(node.props?.children, testID, path);
+}
+
+function stylesOf(node) {
+  return [node?.props?.style].flat(Infinity).filter(Boolean);
+}
+
 test("the month summary reads the four numbers from the same day counts the grid draws", async t => {
   const history = historyFor(daysResult({
     "2026-02-27": 9,
@@ -370,6 +388,18 @@ test("wide: the calendar stays above a scrolling left column, so it cannot scrol
   assert.equal(contains(scroll, "my-messages-calendar-cell"), false,
     "the grid is a sibling above the scroll area, not inside it");
 
+  // The left column keeps its 320 px width, and the legend stays outside the scroll.
+  const scrollPath = pathTo(view, "my-messages-calendar-left-scroll");
+  assert.ok(scrollPath);
+  const leftColumn = scrollPath[scrollPath.length - 2];
+  assert.ok(stylesOf(leftColumn).some(style => style.width === 320),
+    "the left column is 320 px wide");
+  assert.ok(one(view, "my-messages-calendar-legend"));
+  assert.equal(contains(scroll, "my-messages-calendar-legend"), false,
+    "the legend sits outside the scrolling area");
+  // The day list keeps its 200 px floor beside the column.
+  assert.equal(one(view, "my-messages-calendar-list-column").props.style.minHeight, 200);
+
   // Document order: header, grid, panel inside the scroll, then the message list.
   const order = testIds(view);
   assert.ok(order.indexOf("my-messages-calendar-left-scroll") < order.indexOf("my-messages-calendar-month-panel"));
@@ -424,25 +454,25 @@ test("compact: the calendar, panel and day list share one uncapped page scroll",
   }
   const verticalScrolls = h.nodes(view, node => node.type === "ScrollView" && !node.props.horizontal);
   assert.deepEqual(verticalScrolls, [page]);
+  // The page's own content box carries no height cap.
+  const contentStyles = [page.props?.contentContainerStyle].flat(Infinity).filter(Boolean);
+  assert.ok(contentStyles.every(style => style.maxHeight === undefined && style.height === undefined),
+    "the page's content container has no height cap");
   // No descendant wrapper between the page's content and the panel may cap its height.
-  function pathTo(node, id, ancestors = []) {
-    if (Array.isArray(node)) {
-      for (const child of node) {
-        const path = pathTo(child, id, ancestors);
-        if (path) return path;
-      }
-      return null;
-    }
-    if (!node || typeof node !== "object") return null;
-    const path = [...ancestors, node];
-    return node.props?.testID === id ? path : pathTo(node.props?.children, id, path);
-  }
   const panelPath = pathTo(page, "my-messages-calendar-month-panel");
   assert.ok(panelPath);
   for (const ancestor of panelPath) {
-    const styles = [ancestor.props?.style].flat(Infinity).filter(Boolean);
+    const styles = stylesOf(ancestor);
     assert.ok(styles.every(style => style.maxHeight === undefined && style.height === undefined),
       "the month panel has no height-capped ancestor inside the page");
+  }
+  // The list column and every ancestor between it and the page may not cap its height either.
+  const listPath = pathTo(page, "my-messages-calendar-list-column");
+  assert.ok(listPath);
+  for (const ancestor of listPath) {
+    const styles = stylesOf(ancestor);
+    assert.ok(styles.every(style => style.maxHeight === undefined),
+      "the list column has no maxHeight-capped ancestor inside the page");
   }
   assert.equal(one(view, "my-messages-calendar-list-column").props.style.minHeight, undefined);
   assert.equal(one(view, "my-messages-screen-list").type, "View");
@@ -468,6 +498,7 @@ test("compact: the month toggle shows localized words and keeps a 44 px target",
     assert.equal(toggle.props.accessibilityLabel, hide);
     assert.equal(toggle.props.style.minHeight, 44);
     assert.equal(toggle.props.style.alignSelf, "flex-start");
+    assert.equal(toggle.props.style.width, undefined, "the toggle's width follows its text");
     toggle.props.onPress();
     toggle = one(draw(), "my-messages-calendar-expand");
     assert.equal(h.text(toggle).replaceAll("\n", ""), `▾ ${show}`);
