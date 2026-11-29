@@ -16,7 +16,39 @@
 
 ## This version
 
-Clear Chat 0.18.1.2 follows Paseo 0.18.1: the first three parts of the version are the Paseo version this release is for, and the fourth counts Clear Chat's releases for it. This is the second Clear Chat release for that host. **What I said** is a calendar, opened from the same sidebar row (the calendar arrived in the previous release; this release adds the month summary, the ranking and the narrow-screen column). It opens on today. Days with messages are shaded in four steps of the theme colour, with a **Less** / **More** legend, and a bubble such as `Nov 25 Wed · 41 messages`. The bubble is a solid card: one step darker than the page on a dark theme, white with dark text on a light theme, with a thin border, a soft shadow, and a small point under the card that stays on the cell. Its label is one size larger than the cell's text and stays on one line. The card is about as wide as that label: a conservative character-width estimate plus its padding and border, held between 96 and 420 px until the row is measured and then capped at the row's width; on a row narrower than 96 px the floor gives way and the label can be clipped. On a row too narrow for the whole label the card drops the weekday first, then the word for `messages`, and the cell still reads the whole date aloud. Arrow keys move the highlight, Enter selects that day, and **T** selects today. The selected day keeps its own step colour, with a thin ring inside the cell and a thin gap. Today is a bold date with a small dot under it. The highlight is a dashed box just outside the cell, and it shows only while you use the keyboard, not after a mouse or touch press. The month title opens twelve months. Each month shows a short name and does not repeat the year; the bubble and the name a screen reader reads still use the full month and year. A bubble stays inside the left and right edges of the grid. December continues into January of the next year. On a narrow screen, the whole month opens by default. **▴** folds it to the selected week, and **▾** opens it again. Choosing a day lists what you typed that day, with **Copy**, **Quote**, and a row press. Under the calendar, **This month** counts the month's messages, the days with messages, the busiest day and the average per day, and lists the five conversations you typed in most; choosing one filters that day's list to it, choosing it again clears the filter, and a bar above the list names the conversation it is showing. On a wide screen the calendar stays at the top of the left column and only the summary and the ranking scroll; on a narrow screen the panel sits between the week strip or the month and the list. **Quote** keeps the draft and adds the quote after the whole draft, with one blank line between them. Two releases ago the quote sat against the draft with no line break; the previous release fixed that. This was checked on Paseo 0.18.1. A day or month with no messages is a neutral cell, at the quiet end of the scale. Each number uses whichever text colour reads more clearly on its cell. At 390 wide the header arrows are 44×44. Messages already read are kept in a local archive, so a day can remain after Hermes has deleted the conversation. This version reads Hermes directly. Opening a day also reads another provider's conversation; its rows join the cell, the summary and the ranking only when the day's answer and the timeline can be matched, and the day says so when they cannot. A host that cannot answer the history calls keeps the previous today-only page. The answer card is unchanged, and there are no new settings. The minimum host stays Paseo 0.16.0. The limits are in [Known limitations](#known-limitations).
+Clear Chat 0.18.1.2 follows Paseo 0.18.1: the first three parts of the version are the Paseo version this release is for, and the fourth counts Clear Chat's releases for it. This is the second Clear Chat release for that host. **What I said** is a calendar, opened from the same sidebar row; the calendar arrived in the previous release, and the changes below are new in this one. The minimum host stays Paseo 0.16.0. The answer card is unchanged, and there are no new settings.
+
+### A solid card when you point at a day
+
+Point at a day, or move the keyboard highlight onto it, and the card above it is now solid instead of tinted. On a dark theme it is one step darker than the page; on a light theme it is white with dark text. It keeps a thin border, a soft shadow and a small point on the day you are pointing at, and it stays inside the month grid.
+
+<img width="520" alt="What I said in the dark theme: November 2026, with a solid dark card above Nov 10 that reads Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-dark.png">
+
+<img width="520" alt="What I said in the light theme: November 2026, with a white card above Nov 10 that reads Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-light.png">
+
+### A summary of the month under the calendar
+
+Under the month grid, **This month** now tells you how many messages you sent, how many days had messages, your busiest day with its count, and the average per day. Move to another month and the title and the numbers change with it.
+
+<img width="520" alt="What I said in the dark theme: the month summary reading 16 messages, 4 days with messages, busiest day Nov 27 · 7 and 0.6 a day, with the may-be-incomplete note and five ranked conversations below" src="docs/images/what-i-said-month-panel.png">
+
+### The conversations you wrote in most
+
+Below the summary, up to five conversations are ranked by how much you wrote in them this month. Choose one and the day's list shows only that conversation, with a bar above the list reading `Showing only <title> · Clear`. Choose the row or the bar again to see every conversation, or change the month to clear it.
+
+<img width="720" alt="What I said in the dark theme: January 2026, with the Project log row outlined in the ranking and the bar Showing only Project log · Clear above the day's list" src="docs/images/what-i-said-filter.png">
+
+### The calendar stays in place on a wide screen
+
+On a wide screen the calendar and its legend stay at the top of the left column, and only the month summary and the ranking scroll under them. The day's list on the right keeps its place while you read the numbers; the screenshot above is a wide window, with the calendar at the top of the left column and the panel below it.
+
+### On a phone, the whole month on one page
+
+On a phone the calendar now opens on the whole month, and choosing a day, pressing **Today** or changing the month keeps it open. The month grid, the legend, the month button, the summary and the day's list follow one another and scroll as one page. The button reads `▴ Hide the month` when the month is open and `▾ Show the month` when it is folded.
+
+<img width="340" alt="What I said on a phone: November 2026 with all six week rows, the Less to More legend, and a button reading ▴ Hide the month" src="docs/images/what-i-said-narrow-month.png">
+
+<img width="340" alt="What I said on a phone, scrolled down: This month reading 15 messages, 4 days with messages, busiest day Nov 27 · 6 and 0.5 a day, the may-be-incomplete note, one row of conversation chips, and the Today · Nov 28 Sat heading below" src="docs/images/what-i-said-narrow-month-summary.png">
 
 The full list of changes is in the [changelog](CHANGELOG.md).
 
