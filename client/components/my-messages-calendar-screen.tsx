@@ -115,7 +115,7 @@ export function MyMessagesCalendarScreen({
   const [visibleMonth, setVisibleMonth] = React.useState<MonthKey>(monthKeyOfDay(selectedDay));
   const [year, setYear] = React.useState(() => Number(monthKeyOfDay(selectedDay).slice(0, 4)));
   const [view, setView] = React.useState<CalendarView>("month");
-  const [expanded, setExpanded] = React.useState(!layout.compact);
+  const [expanded, setExpanded] = React.useState(true);
   const [filterAgentId, setFilterAgentId] = React.useState<string | null>(null);
 
   React.useEffect(() => { setVisibleMonth(monthKeyOfDay(selectedDay)); }, [selectedDay]);
@@ -230,14 +230,10 @@ export function MyMessagesCalendarScreen({
 
   function selectDay(day: DayKey) {
     if (!selectableDay(day, snapshot.firstDay, today)) return;
-    if (day === selectedDay) {
-      if (layout.compact) setExpanded(false);
-      return;
-    }
+    if (day === selectedDay) return;
     if (monthKeyOfDay(day) !== visibleMonth) setFilterAgentId(null);
     actions.select(day);
     setVisibleMonth(monthKeyOfDay(day));
-    if (layout.compact) setExpanded(false);
   }
 
   /** The left panel belongs to one month, so every month change drops the filter with it. */
@@ -263,7 +259,6 @@ export function MyMessagesCalendarScreen({
   function goToday() {
     showMonth(monthKeyOfDay(today));
     setView("month");
-    if (layout.compact) setExpanded(false);
     actions.select(today);
   }
 

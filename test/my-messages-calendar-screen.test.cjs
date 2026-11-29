@@ -826,15 +826,51 @@ test("the notice line covers partial, cache and skipped database fields", async 
   assert.equal(h.text(notice), "Some conversations could not be read, so some counts may be incomplete.");
 });
 
-test("the compact strip expands by month, collapses by week and greys at the edges", async t => {
+test("compact opens the six-row current month and keeps it open through navigation", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }), {
+    [dayKey(0)]: dayResult([]), "2026-03-07": dayResult([]), "2026-01-02": dayResult([]),
+  });
+  const { draw, one, all, cell, monthCell, h } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  const assertMonthOpen = () => {
+    assert.equal(one(draw(), "my-messages-calendar-week"), undefined);
+    assert.ok(one(draw(), "my-messages-calendar-grid"));
+  };
+  assertMonthOpen();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "March 2026");
+  assert.equal(all(draw(), "my-messages-calendar-row").length, 6);
+  assert.equal(all(draw(), "my-messages-calendar-cell").length, 31);
+  assert.ok(cell(draw(), "Mar 1 Sun"));
+  assert.ok(cell(draw(), "Mar 31 Tue"));
+  cell(draw(), "Mar 7 Sat").props.onPress();
+  await flush();
+  assertMonthOpen();
+  assert.equal(history.calls.at(-1)[1].day, "2026-03-07");
+  cell(draw(), "Mar 7 Sat").props.onPress();
+  assertMonthOpen();
+  one(draw(), "my-messages-calendar-today").props.onPress();
+  await flush();
+  assertMonthOpen();
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  assertMonthOpen();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "February 2026");
+  one(draw(), "my-messages-calendar-next").props.onPress();
+  assertMonthOpen();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  monthCell(draw(), "January 2026").props.onPress();
+  await flush();
+  assertMonthOpen();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "January 2026");
+});
+
+test("the compact month folds to a week and reopens, with arrows bounded by month", async t => {
   const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }), {
     [dayKey(0)]: dayResult([]), "2026-03-08": dayResult([]),
   });
   const { draw, one, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
   await flush();
-  assert.ok(one(draw(), "my-messages-calendar-week"));
-  one(draw(), "my-messages-calendar-expand").props.onPress();
   assert.equal(one(draw(), "my-messages-calendar-week"), undefined);
   assert.equal(one(draw(), "my-messages-calendar-next").props.accessibilityState.disabled, true);
   one(draw(), "my-messages-calendar-prev").props.onPress();
@@ -846,6 +882,8 @@ test("the compact strip expands by month, collapses by week and greys at the edg
   one(draw(), "my-messages-calendar-prev").props.onPress();
   await flush();
   assert.equal(history.calls.at(-1)[1].day, "2026-03-08");
+  one(draw(), "my-messages-calendar-expand").props.onPress();
+  assert.equal(one(draw(), "my-messages-calendar-week"), undefined);
 });
 
 test("the compact week arrows clamp to the first record and to today", async t => {
@@ -854,6 +892,7 @@ test("the compact week arrows clamp to the first record and to today", async t =
   const { draw, one, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
   await flush();
+  one(draw(), "my-messages-calendar-expand").props.onPress();
   assert.equal(one(draw(), "my-messages-calendar-prev").props.accessibilityState.disabled, false);
   assert.equal(one(draw(), "my-messages-calendar-next").props.accessibilityState.disabled, true);
   one(draw(), "my-messages-calendar-prev").props.onPress();
@@ -875,9 +914,9 @@ test("the compact week arrows move one week at a time instead of stopping six da
   const { draw, one, cell, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
   await flush();
-  one(draw(), "my-messages-calendar-expand").props.onPress();
   cell(draw(), "Mar 7 Sat").props.onPress();
   await flush();
+  one(draw(), "my-messages-calendar-expand").props.onPress();
   assert.equal(one(draw(), "my-messages-calendar-next").props.accessibilityState.disabled, false,
     "a selected day in the previous week can still reach today");
   one(draw(), "my-messages-calendar-next").props.onPress();
@@ -1800,7 +1839,6 @@ test("the narrow column opens a first-row bubble downward so its own scroll cann
   const narrow = fixture(t, { historyRpc: history, compact: true });
   narrow.draw();
   await flush();
-  narrow.one(narrow.draw(), "my-messages-calendar-expand").props.onPress();
   const bubble = (tree) => ({
     card: narrow.h.nodes(tree, node => node.props.testID === "my-messages-calendar-tooltip")[0],
     arrow: narrow.h.nodes(tree, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0],

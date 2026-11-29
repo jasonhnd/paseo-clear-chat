@@ -377,7 +377,7 @@ test("wide: the calendar stays above a scrolling left column, so it cannot scrol
   assert.equal(h.nodes(view, node => node.props.testID === "my-messages-calendar-week").length, 0);
 });
 
-test("compact: the panel sits between the week strip and the message list", async t => {
+test("compact: the panel sits between the month and the message list", async t => {
   const history = historyFor(daysResult({ [dayKey(0)]: 2 }, {
     conversationMonths: [monthCount("alpha", "Alpha conversation", 2, 0)],
   }), { [dayKey(0)]: dayResult([
@@ -387,10 +387,10 @@ test("compact: the panel sits between the week strip and the message list", asyn
   const { draw, one, all, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
   await flush();
-  assert.ok(one(draw(), "my-messages-calendar-week"), "the narrow screen opens on the week");
+  assert.equal(one(draw(), "my-messages-calendar-week"), undefined, "the narrow screen opens on the month");
   const view = draw();
   const order = testIds(view);
-  assert.ok(order.indexOf("my-messages-calendar-week") < order.indexOf("my-messages-calendar-month-panel"));
+  assert.ok(order.indexOf("my-messages-calendar-grid") < order.indexOf("my-messages-calendar-month-panel"));
   assert.ok(order.indexOf("my-messages-calendar-month-panel") < order.indexOf("my-messages-screen-list"));
   assert.ok(one(view, "my-messages-calendar-month-panel"));
   assert.equal(one(view, "my-messages-calendar-left-scroll"), undefined,
@@ -412,7 +412,6 @@ test("compact: an expanded month leaves the day's list a visible first screen", 
   draw();
   await flush();
   const screen = h.load("client/components/my-messages-calendar-screen.tsx");
-  one(draw(), "my-messages-calendar-expand").props.onPress();
   const expanded = draw();
 
   // The calendar column is bounded and scrolls inside its share of the page. The page measures
@@ -466,7 +465,6 @@ test("narrow: the filter bar and two notices sit above a list that still keeps i
   const { draw, one, all, h } = fixture(t, { historyRpc: history, compact: true, directory });
   draw();
   await flush();
-  one(draw(), "my-messages-calendar-expand").props.onPress();
   one(draw(), "my-messages-calendar-body").props.onLayout({ nativeEvent: { layout: { width: 390, height: 704 } } });
   all(draw(), "my-messages-calendar-top-conversation")[0].props.onPress();
   const view = draw();
@@ -590,7 +588,6 @@ test("collapsing the compact month returns the panel to the week's month and dro
   const { draw, all, one, h } = fixture(t, { historyRpc: history, compact: true, directory });
   draw();
   await flush();
-  one(draw(), "my-messages-calendar-expand").props.onPress();
 
   // Browse February while the week strip stays on March's selected day, and filter there.
   one(draw(), "my-messages-calendar-prev").props.onPress();
@@ -655,7 +652,6 @@ test("collapsing the month keeps a filter chosen in the month the week strip sho
   const { draw, all, one, h } = fixture(t, { historyRpc: history, compact: true, directory });
   draw();
   await flush();
-  one(draw(), "my-messages-calendar-expand").props.onPress();
   all(draw(), "my-messages-calendar-top-conversation")[0].props.onPress();
   assert.equal(all(draw(), "my-messages-calendar-filter").length, 1);
   assert.equal(all(draw(), "my-messages-screen-row").length, 1);
