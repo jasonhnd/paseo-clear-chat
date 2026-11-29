@@ -395,13 +395,13 @@ test("compact: the panel sits between the month and the message list", async t =
   assert.ok(order.indexOf("my-messages-calendar-month-panel") < order.indexOf("my-messages-screen-list"));
   assert.ok(one(view, "my-messages-calendar-month-panel"));
   assert.equal(one(view, "my-messages-calendar-left-scroll"), undefined,
-    "the compact panel scrolls sideways with the page, not inside a nested vertical scroll");
+    "the compact panel is not in the wide-screen scroller");
   // Both of the day's rows are in the list: a zero-row layout would pass a `<= 1` check too.
   assert.equal(all(view, "my-messages-screen-row").length, 2);
   assert.match(h.text(all(view, "my-messages-screen-row")[0]), /alpha today/);
 });
 
-test("compact: an expanded month leaves the day's list a visible first screen", async t => {
+test("compact: the calendar, panel and day list share one uncapped page scroll", async t => {
   const history = historyFor(daysResult({ [dayKey(0)]: 2 }, {
     conversationMonths: [monthCount("alpha", "Alpha conversation", 2, 0)],
     slowConversationIds: ["alpha"],
@@ -412,49 +412,73 @@ test("compact: an expanded month leaves the day's list a visible first screen", 
   const { draw, one, all, h } = fixture(t, { historyRpc: history, compact: true });
   draw();
   await flush();
-  const screen = h.load("client/components/my-messages-calendar-screen.tsx");
-  const expanded = draw();
-  assert.ok(one(expanded, "my-messages-calendar-grid"));
-  assert.equal(one(expanded, "my-messages-calendar-week"), undefined);
-  assert.equal(all(expanded, "my-messages-calendar-cell").length, 31);
+  const view = draw();
+  const page = one(view, "my-messages-calendar-page-scroll");
+  assert.ok(page);
+  const order = testIds(page);
+  const expected = ["my-messages-calendar-grid", "my-messages-calendar-legend",
+    "my-messages-calendar-expand", "my-messages-calendar-month-panel", "my-messages-screen-list"];
+  for (let i = 1; i < expected.length; i++) {
+    assert.ok(order.indexOf(expected[i - 1]) >= 0 && order.indexOf(expected[i - 1]) < order.indexOf(expected[i]),
+      `${expected[i - 1]} precedes ${expected[i]}`);
+  }
+  const verticalScrolls = h.nodes(view, node => node.type === "ScrollView" && !node.props.horizontal);
+  assert.deepEqual(verticalScrolls, [page]);
+  // No descendant wrapper between the page's content and the panel may cap its height.
+  function pathTo(node, id, ancestors = []) {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const path = pathTo(child, id, ancestors);
+        if (path) return path;
+      }
+      return null;
+    }
+    if (!node || typeof node !== "object") return null;
+    const path = [...ancestors, node];
+    return node.props?.testID === id ? path : pathTo(node.props?.children, id, path);
+  }
+  const panelPath = pathTo(page, "my-messages-calendar-month-panel");
+  assert.ok(panelPath);
+  for (const ancestor of panelPath) {
+    const styles = [ancestor.props?.style].flat(Infinity).filter(Boolean);
+    assert.ok(styles.every(style => style.maxHeight === undefined && style.height === undefined),
+      "the month panel has no height-capped ancestor inside the page");
+  }
+  assert.equal(one(view, "my-messages-calendar-list-column").props.style.minHeight, undefined);
+  assert.equal(one(view, "my-messages-screen-list").type, "View");
+  assert.equal(all(view, "my-messages-screen-row").length, 2);
+  assert.ok(one(view, "my-messages-calendar-month-partial"));
+  assert.equal(all(view, "my-messages-calendar-cell").length, 31);
+  assert.equal(one(view, "my-messages-calendar-week"), undefined);
+});
 
-  // The calendar column is bounded and scrolls inside its share of the page. The page measures
-  // the body and caps the column in pixels, so the list's room is fixed arithmetic: the same
-  // number the test reads is the number the page draws with.
-  const scrollBefore = one(expanded, "my-messages-calendar-compact-scroll");
-  assert.ok(scrollBefore, "the expanded compact month scrolls inside its share of the page");
-  assert.equal(scrollBefore.props.style.maxHeight, "58%", "the share stands in before the first measure");
-  const body = one(expanded, "my-messages-calendar-body");
-  const bodyHeight = 704; // 844 - 2*12 - 104: the room under the toolbar at 390x844
-  body.props.onLayout({ nativeEvent: { layout: { width: 390, height: bodyHeight } } });
-  const measured = draw();
-  const scroll = one(measured, "my-messages-calendar-compact-scroll");
-  assert.equal(scroll.props.style.maxHeight, screen.compactCalendarMaxHeight(bodyHeight));
-  assert.ok(scroll.props.style.maxHeight < bodyHeight, "the bound leaves the list most of the page");
-  assert.equal(one(measured, "my-messages-screen-list").props.style.flex, 1);
-  assert.equal(all(measured, "my-messages-screen-row").length, 2,
-    "expanding the month does not drop the day's rows");
-  assert.ok(one(measured, "my-messages-calendar-month-partial"),
-    "the may-be-incomplete note is on screen with the month open");
-
-  // The list column carries its floor in production: the summary, the filter bar, the gaps
-  // and one whole row, using the row's real height rather than its text alone.
-  const column = one(measured, "my-messages-calendar-list-column");
-  assert.equal(column.props.style.minHeight, screen.compactListFloor());
-  assert.equal(screen.compactListFloor(), screen.COMPACT_LIST_ROW + 56);
-  assert.ok(screen.COMPACT_LIST_ROW >= 144,
-    "one row holds 16 px padding, a title line, three text lines and the 44 px actions");
-  for (const viewport of [844, 667]) {
-    const room = screen.compactBodyHeight(viewport);
-    const used = screen.compactCalendarMaxHeight(room) + screen.compactListFloor();
-    assert.ok(used <= room, `the cap and the list floor fit a ${viewport}px page (${used} of ${room})`);
+test("compact: the month toggle shows localized words and keeps a 44 px target", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, one, h } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  for (const [locale, hide, show] of [
+    ["en", "Hide the month", "Show the month"],
+    ["zh-CN", "收起整月", "展开整月"],
+    ["ja", "月を閉じる", "月を開く"],
+  ]) {
+    h.setLocale(locale);
+    let toggle = one(draw(), "my-messages-calendar-expand");
+    assert.equal(h.text(toggle).replaceAll("\n", ""), `▴ ${hide}`);
+    assert.equal(toggle.props.accessibilityLabel, hide);
+    assert.equal(toggle.props.style.minHeight, 44);
+    assert.equal(toggle.props.style.alignSelf, "flex-start");
+    toggle.props.onPress();
+    toggle = one(draw(), "my-messages-calendar-expand");
+    assert.equal(h.text(toggle).replaceAll("\n", ""), `▾ ${show}`);
+    assert.equal(toggle.props.accessibilityLabel, show);
+    toggle.props.onPress();
   }
 });
 
-test("narrow: the filter bar and two notices sit above a list that still keeps its floor", async t => {
+test("narrow: the filter bar and two notices accompany the filtered list", async t => {
   const directory = [agent("alpha", "Alpha conversation"), agent("beta", "Beta conversation")];
-  // A partial directory and a count-only month put both alert lines on screen at once; the
-  // day's rows still have to start inside the page.
+  // A partial directory and a count-only month put both alert lines on the page.
   const history = historyFor(daysResult({ [dayKey(0)]: 2 }, {
     conversationMonths: [monthCount("alpha", "Alpha conversation", 2, 0)],
     slowConversationIds: ["alpha"],
@@ -469,18 +493,15 @@ test("narrow: the filter bar and two notices sit above a list that still keeps i
   const { draw, one, all, h } = fixture(t, { historyRpc: history, compact: true, directory });
   draw();
   await flush();
-  one(draw(), "my-messages-calendar-body").props.onLayout({ nativeEvent: { layout: { width: 390, height: 704 } } });
   all(draw(), "my-messages-calendar-top-conversation")[0].props.onPress();
   const view = draw();
-  const screen = h.load("client/components/my-messages-calendar-screen.tsx");
   assert.ok(one(view, "my-messages-calendar-grid"));
   assert.equal(one(view, "my-messages-calendar-week"), undefined);
   assert.equal(all(view, "my-messages-calendar-cell").length, 31);
   assert.ok(one(view, "my-messages-calendar-filter"), "the filter bar is on screen with the list");
   assert.ok(one(view, "my-messages-calendar-notice"), "the unread-conversation line is on screen");
   assert.ok(one(view, "my-messages-calendar-notice-full"), "the count-only archive line is on screen");
-  assert.equal(one(view, "my-messages-calendar-list-column").props.style.minHeight, screen.compactListFloor(),
-    "the notices and the filter bar do not take the list's floor");
+  assert.ok(contains(one(view, "my-messages-calendar-page-scroll"), "my-messages-calendar-filter"));
   assert.equal(all(view, "my-messages-screen-row").length, 1, "the filtered list keeps its row");
 });
 

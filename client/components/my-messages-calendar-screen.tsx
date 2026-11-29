@@ -47,59 +47,6 @@ type CalendarView = "month" | "year";
 
 const LEGEND_SIZE = 12;
 
-/**
- * Share of a compact page the calendar column may take. The six-row month, its legend and
- * the panel are about 470 px tall at 390 wide; unbounded, they push the day's list off the
- * first screen on a short window. The column scrolls inside this share instead, so the list
- * below keeps the rest of the page.
- */
-const COMPACT_CALENDAR_SHARE = 0.58;
-/** Stands in for the cap until the page has measured its body. */
-const COMPACT_CALENDAR_MAX_HEIGHT = `${Math.round(COMPACT_CALENDAR_SHARE * 100)}%` as const;
-/** Page padding above and below the column, outside its share. */
-const COMPACT_PAGE_PADDING = 12;
-/** The wrapped toolbar: the two 44 px arrow targets and the row with the month title. */
-const COMPACT_TOOLBAR_MAX = 104;
-/**
- * One list row, from the parts the row itself draws: 8 px of padding above and below, the
- * 12 px title line, a 3 px gap, three 14 px lines of message text, another 3 px gap and the
- * 44 px copy/quote buttons. A row is never shorter than this, so a floor in rows has to use
- * the whole height rather than the text alone.
- */
-export const COMPACT_LIST_ROW = 144;
-/** The summary line, the filter bar and the gaps above the list. */
-const COMPACT_LIST_CHROME = 56;
-/** Rows the narrow page keeps on screen before it shrinks the calendar column instead. */
-const COMPACT_LIST_MIN_ROWS = 1;
-
-/**
- * The room a page of `viewportHeight` leaves the calendar column and the list together.
- * This is measured from the page, not assumed: a pane shorter than the window only has as
- * much room as the pane itself gives.
- */
-export function compactBodyHeight(viewportHeight: number): number {
-  return Math.max(0, viewportHeight - COMPACT_PAGE_PADDING * 2 - COMPACT_TOOLBAR_MAX);
-}
-
-/**
- * Pixels the compact calendar column may take out of a body of `bodyHeight`.
- * The page measures the body and caps the column here, so the list's room is fixed
- * arithmetic rather than whatever the flex layout happens to leave.
- */
-export function compactCalendarMaxHeight(bodyHeight: number): number {
-  return Math.round(bodyHeight * COMPACT_CALENDAR_SHARE * 100) / 100;
-}
-
-/**
- * Pixels the compact page keeps for the list column: its summary line, its filter bar, its
- * gaps and one whole row. The column carries this as a `minHeight`, so the calendar column
- * above it shrinks rather than the list's first row leaving the screen. This is the
- * arithmetic the styles ask for, not a measurement of a laid-out page.
- */
-export function compactListFloor(): number {
-  return COMPACT_LIST_ROW * COMPACT_LIST_MIN_ROWS + COMPACT_LIST_CHROME;
-}
-
 export function MyMessagesCalendarScreen({
   theme, layout, host, navigation, composerHost, snapshot, actions,
 }: CalendarProps) {
@@ -121,10 +68,6 @@ export function MyMessagesCalendarScreen({
   React.useEffect(() => { setVisibleMonth(monthKeyOfDay(selectedDay)); }, [selectedDay]);
 
   const padding = layout.compact ? 12 : 16;
-  // The narrow column is capped in pixels from the measured body, so the list's room is fixed
-  // arithmetic the tests can read back. Before the first measurement the share stands in.
-  const [compactBody, setCompactBody] = React.useState<number | null>(null);
-  const compactCalendarHeight = compactBody === null ? COMPACT_CALENDAR_MAX_HEIGHT : compactCalendarMaxHeight(compactBody);
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
   const small = { ...muted, fontSize: tokens.fs(11) };
@@ -352,7 +295,7 @@ export function MyMessagesCalendarScreen({
     && listRows.length === 0 && countOnly === 0
     && !incomplete && scopedUnavailable === 0 && !ambiguityHere;
 
-  // The calendar, its expansion control and the legend travel together; the panels below
+  // The calendar, its legend and expansion control travel together; the panels below
   // are per layout so the wide screen can keep only the panel scrolling.
   const calendarBlock = (
     <>
@@ -427,16 +370,6 @@ export function MyMessagesCalendarScreen({
           onToday={goToday}
         />
       )}
-      {view === "month" && layout.compact ? (
-        <Pressable testID="my-messages-calendar-expand" accessibilityRole="button" style={button}
-          accessibilityLabel={expanded ? t("myMessages.calendar.hideMonth") : t("myMessages.calendar.showMonth")}
-          onPress={() => {
-            if (expanded) collapseMonth();
-            else setExpanded(true);
-          }}>
-          <Text style={body}>{expanded ? "▴" : "▾"}</Text>
-        </Pressable>
-      ) : null}
       <View testID="my-messages-calendar-legend" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
         <Text style={small}>{t("myMessages.calendar.less")}</Text>
         {palette.backgrounds.map((background, level) => (
@@ -452,7 +385,146 @@ export function MyMessagesCalendarScreen({
         ))}
         <Text style={small}>{t("myMessages.calendar.more")}</Text>
       </View>
+      {view === "month" && layout.compact ? (
+        <Pressable testID="my-messages-calendar-expand" accessibilityRole="button" style={{ ...button, alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}
+          accessibilityLabel={expanded ? t("myMessages.calendar.hideMonth") : t("myMessages.calendar.showMonth")}
+          onPress={() => {
+            if (expanded) collapseMonth();
+            else setExpanded(true);
+          }}>
+          <Text style={body}>{expanded ? "▴ " : "▾ "}{expanded ? t("myMessages.calendar.hideMonth") : t("myMessages.calendar.showMonth")}</Text>
+        </Pressable>
+      ) : null}
     </>
+  );
+
+  const renderRow = (row: (typeof listRows)[number]) => {
+    const title = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
+    const { preview, truncated } = messagePreview(row.text);
+    const label = isEmptyMessageText(row.text) ? t("myMessages.imageOnly") : preview + (truncated ? "…" : "");
+    const time = formatClock(row.at);
+    const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
+    return (
+      <View style={{ paddingVertical: 8, paddingHorizontal: layout.compact ? 8 : 10, borderRadius: 8, backgroundColor: tokens.surface1, gap: 4 }}>
+        <Pressable
+          testID="my-messages-screen-row"
+          accessibilityRole="button"
+          accessibilityLabel={`${title}, ${time}, ${label}`}
+          accessibilityHint={openConversation ? t("myMessages.screenOpenHint") : undefined}
+          onPress={() => {
+            if (openConversation) openConversation();
+            else void copy(row.text, isEmptyMessageText(row.text));
+          }}
+          style={{ gap: 3 }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+            <Text style={{ ...muted, flex: 1 }}>{title}</Text>
+            <Text style={muted}>{time}</Text>
+          </View>
+          <Text style={body} numberOfLines={3}>{label}</Text>
+        </Pressable>
+        <MyMessagesRowActions
+          copyLabel={t("myMessages.copy")}
+          quoteLabel={t("myMessages.quote")}
+          onCopy={() => { void copy(row.text, isEmptyMessageText(row.text)); }}
+          onQuote={() => { void quote(row.text, row.agentId, openConversation); }}
+          labelStyle={muted}
+          borderColor={tokens.border}
+        />
+      </View>
+    );
+  };
+
+  const listColumn = (
+    <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
+      {filterAgentId !== null ? (
+        <Pressable
+          testID="my-messages-calendar-filter"
+          accessibilityRole="button"
+          accessibilityLabel={t("myMessages.calendar.monthPanelFilterClear")}
+          onPress={() => setFilterAgentId(null)}
+          style={{
+            flexDirection: "row", alignItems: "center", gap: 6,
+            paddingVertical: 5, paddingHorizontal: 8,
+            borderRadius: 8, borderWidth: 1,
+            borderColor: tokens.accent, backgroundColor: tokens.accentBg,
+          }}
+        >
+          <Text style={{ ...body, fontSize: tokens.fs(12), flex: 1 }} numberOfLines={1}>
+            {t("myMessages.calendar.monthPanelFilter", { title: filterTitle })}
+          </Text>
+          <Text style={{ ...body, fontSize: tokens.fs(12) }}>×</Text>
+        </Pressable>
+      ) : null}
+      <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
+      {detail.status === "reading" ? (
+        <Text testID="my-messages-screen-progress" style={muted}>
+          {detail.progress
+            ? t("myMessages.screenProgress", { done: detail.progress.done, total: detail.progress.total })
+            : t("myMessages.calendar.dayLoading")}
+        </Text>
+      ) : null}
+      {detail.status === "error" ? (
+        <Text testID="my-messages-calendar-day-failed" accessibilityRole="alert" style={warning}>
+          {t("myMessages.calendar.dayFailed")}
+        </Text>
+      ) : null}
+      {incomplete ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <Text testID="my-messages-screen-incomplete" style={warning}>{t("myMessages.screenIncomplete")}</Text>
+          <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
+            <Text style={body}>{t("myMessages.retry")}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {scopedUnavailable > 0 ? (
+        <Text testID="my-messages-screen-unavailable" accessibilityRole="alert" style={warning}>
+          {t("myMessages.calendar.unavailable", { count: scopedUnavailable })}
+        </Text>
+      ) : null}
+      {detail.status === "error" ? (
+        <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
+          <Text style={body}>{t("myMessages.retry")}</Text>
+        </Pressable>
+      ) : null}
+      {ambiguityHere ? (
+        <Text testID="my-messages-calendar-unreconciled" accessibilityRole="alert" style={warning}>
+          {t("myMessages.calendar.dayUnreconciled")}
+        </Text>
+      ) : null}
+      {countOnly > 0 ? (
+        <Text testID="my-messages-calendar-count-only" style={muted}>
+          {countOnly === 1
+            ? t("myMessages.calendar.countOnlyOne")
+            : t("myMessages.calendar.countOnly", { count: countOnly })}
+        </Text>
+      ) : null}
+      {emptyAnswer ? (
+        <Text style={muted}>
+          {filterAgentId === null
+            ? t("myMessages.calendar.dayEmpty")
+            : t("myMessages.calendar.monthPanelFilterEmpty")}
+        </Text>
+      ) : null}
+      {layout.compact ? (
+        <View testID="my-messages-screen-list" style={{ gap: 8, paddingBottom: padding }}>
+          {listRows.map((row, index) => (
+            <React.Fragment key={`${row.agentId}:${row.at}:${row.seq}:${index}`}>
+              {renderRow(row)}
+            </React.Fragment>
+          ))}
+        </View>
+      ) : (
+        <FlatList
+          testID="my-messages-screen-list"
+          style={{ flex: 1 }}
+          contentContainerStyle={{ paddingBottom: padding, gap: 8 }}
+          data={listRows}
+          keyExtractor={(row, index) => `${row.agentId}:${row.at}:${row.seq}:${index}`}
+          renderItem={({ item }) => renderRow(item)}
+        />
+      )}
+    </View>
   );
 
   return (
@@ -502,18 +574,12 @@ export function MyMessagesCalendarScreen({
 
       <View
         testID="my-messages-calendar-body"
-        onLayout={event => {
-          const height = event.nativeEvent.layout.height;
-          if (height > 0) setCompactBody(current => current === height ? current : height);
-        }}
         style={{ flex: 1, flexDirection: layout.compact ? "column" : "row", gap: 12, minHeight: 0 }}
       >
-        {/* The month, its legend and the panel scroll inside a bounded share of the page;
-            the day's list keeps the rest, so its first row stays on the first screen. */}
         {layout.compact ? (
           <ScrollView
-            testID="my-messages-calendar-compact-scroll"
-            style={{ flexGrow: 0, flexShrink: 1, maxHeight: compactCalendarHeight }}
+            testID="my-messages-calendar-page-scroll"
+            style={{ flex: 1 }}
             contentContainerStyle={{ gap: 6 }}
           >
             {calendarBlock}
@@ -532,148 +598,37 @@ export function MyMessagesCalendarScreen({
                 t={t}
               />
             ) : null}
+            {listColumn}
           </ScrollView>
         ) : (
-          <View style={{ width: 320, gap: 6, alignSelf: "stretch", minHeight: 0 }}>
-            {calendarBlock}
-            {showMonthPanel && !layout.compact ? (
-              <ScrollView
-                testID="my-messages-calendar-left-scroll"
-                style={{ flex: 1, minHeight: 0 }}
-                contentContainerStyle={{ gap: 8, paddingBottom: padding }}
-              >
-                <MonthPanel
-                  title={panelTitle}
-                  summary={panelSummary}
-                  conversations={topConversationsThisMonth}
-                  filterAgentId={filterAgentId}
-                  onToggleFilter={toggleFilter}
-                  incomplete={monthIncomplete}
-                  rankingState={rankingState}
-                  compact={false}
-                  locale={locale}
-                  tokens={tokens}
-                  t={t}
-                />
-              </ScrollView>
-            ) : null}
-          </View>
-        )}
-
-        <View testID="my-messages-calendar-list-column" style={{ flex: 1, gap: 6, minHeight: compactListFloor() }}>
-          {filterAgentId !== null ? (
-            <Pressable
-              testID="my-messages-calendar-filter"
-              accessibilityRole="button"
-              accessibilityLabel={t("myMessages.calendar.monthPanelFilterClear")}
-              onPress={() => setFilterAgentId(null)}
-              style={{
-                flexDirection: "row", alignItems: "center", gap: 6,
-                paddingVertical: 5, paddingHorizontal: 8,
-                borderRadius: 8, borderWidth: 1,
-                borderColor: tokens.accent, backgroundColor: tokens.accentBg,
-              }}
-            >
-              <Text style={{ ...body, fontSize: tokens.fs(12), flex: 1 }} numberOfLines={1}>
-                {t("myMessages.calendar.monthPanelFilter", { title: filterTitle })}
-              </Text>
-              <Text style={{ ...body, fontSize: tokens.fs(12) }}>×</Text>
-            </Pressable>
-          ) : null}
-          <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
-          {detail.status === "reading" ? (
-            <Text testID="my-messages-screen-progress" style={muted}>
-              {detail.progress
-                ? t("myMessages.screenProgress", { done: detail.progress.done, total: detail.progress.total })
-                : t("myMessages.calendar.dayLoading")}
-            </Text>
-          ) : null}
-          {detail.status === "error" ? (
-            <Text testID="my-messages-calendar-day-failed" accessibilityRole="alert" style={warning}>
-              {t("myMessages.calendar.dayFailed")}
-            </Text>
-          ) : null}
-          {incomplete ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-              <Text testID="my-messages-screen-incomplete" style={warning}>{t("myMessages.screenIncomplete")}</Text>
-              <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
-                <Text style={body}>{t("myMessages.retry")}</Text>
-              </Pressable>
-            </View>
-          ) : null}
-          {scopedUnavailable > 0 ? (
-            <Text testID="my-messages-screen-unavailable" accessibilityRole="alert" style={warning}>
-              {t("myMessages.calendar.unavailable", { count: scopedUnavailable })}
-            </Text>
-          ) : null}
-          {detail.status === "error" ? (
-            <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
-              <Text style={body}>{t("myMessages.retry")}</Text>
-            </Pressable>
-          ) : null}
-          {ambiguityHere ? (
-            <Text testID="my-messages-calendar-unreconciled" accessibilityRole="alert" style={warning}>
-              {t("myMessages.calendar.dayUnreconciled")}
-            </Text>
-          ) : null}
-          {countOnly > 0 ? (
-            <Text testID="my-messages-calendar-count-only" style={muted}>
-              {countOnly === 1
-                ? t("myMessages.calendar.countOnlyOne")
-                : t("myMessages.calendar.countOnly", { count: countOnly })}
-            </Text>
-          ) : null}
-          {emptyAnswer ? (
-            <Text style={muted}>
-              {filterAgentId === null
-                ? t("myMessages.calendar.dayEmpty")
-                : t("myMessages.calendar.monthPanelFilterEmpty")}
-            </Text>
-          ) : null}
-          <FlatList
-            testID="my-messages-screen-list"
-            style={{ flex: 1 }}
-            contentContainerStyle={{ paddingBottom: padding, gap: 8 }}
-            data={listRows}
-            keyExtractor={(row, index) => `${row.agentId}:${row.at}:${row.seq}:${index}`}
-            renderItem={({ item: row }) => {
-              const title = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
-              const { preview, truncated } = messagePreview(row.text);
-              const label = isEmptyMessageText(row.text) ? t("myMessages.imageOnly") : preview + (truncated ? "…" : "");
-              const time = formatClock(row.at);
-              const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
-              return (
-                <View style={{ paddingVertical: 8, paddingHorizontal: layout.compact ? 8 : 10, borderRadius: 8, backgroundColor: tokens.surface1, gap: 4 }}>
-                  <Pressable
-                    testID="my-messages-screen-row"
-                    accessibilityRole="button"
-                    accessibilityLabel={`${title}, ${time}, ${label}`}
-                    accessibilityHint={openConversation ? t("myMessages.screenOpenHint") : undefined}
-                    onPress={() => {
-                      if (openConversation) openConversation();
-                      else void copy(row.text, isEmptyMessageText(row.text));
-                    }}
-                    style={{ gap: 3 }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                      <Text style={{ ...muted, flex: 1 }}>{title}</Text>
-                      <Text style={muted}>{time}</Text>
-                    </View>
-                    <Text style={body} numberOfLines={3}>{label}</Text>
-                  </Pressable>
-                  <MyMessagesRowActions
-                    copyLabel={t("myMessages.copy")}
-                    quoteLabel={t("myMessages.quote")}
-                    onCopy={() => { void copy(row.text, isEmptyMessageText(row.text)); }}
-                    onQuote={() => { void quote(row.text, row.agentId, openConversation); }}
-                    labelStyle={muted}
-                    borderColor={tokens.border}
+          <>
+            <View style={{ width: 320, gap: 6, alignSelf: "stretch", minHeight: 0 }}>
+              {calendarBlock}
+              {showMonthPanel && !layout.compact ? (
+                <ScrollView
+                  testID="my-messages-calendar-left-scroll"
+                  style={{ flex: 1, minHeight: 0 }}
+                  contentContainerStyle={{ gap: 8, paddingBottom: padding }}
+                >
+                  <MonthPanel
+                    title={panelTitle}
+                    summary={panelSummary}
+                    conversations={topConversationsThisMonth}
+                    filterAgentId={filterAgentId}
+                    onToggleFilter={toggleFilter}
+                    incomplete={monthIncomplete}
+                    rankingState={rankingState}
+                    compact={false}
+                    locale={locale}
+                    tokens={tokens}
+                    t={t}
                   />
-                </View>
-              );
-            }}
-          />
-        </View>
+                </ScrollView>
+              ) : null}
+            </View>
+            {listColumn}
+          </>
+        )}
       </View>
     </View>
   );
