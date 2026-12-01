@@ -152,6 +152,30 @@ test("S14: Not options is disabled during the countdown and the send; Undo stays
   assert.equal(byId(f.h, draw(), "option-dismiss"), undefined, "a sent card has no Not options");
 });
 
+test("S17: after the confirmation timeout a different answer typed in the chat is adopted", async t => {
+  const drafts = {};
+  const first = createToolHarness("web", { agents: { a: { status: "idle" } } });
+  const s1 = first.load("client/option-session.ts");
+  s1.setAnswerDraftStore({ read: key => drafts[key], write: (key, value) => { drafts[key] = value; }, clear: key => { delete drafts[key]; } });
+  s1.setOptionSender(async () => { await sleep(300); });
+  s1.publishAssistantReply("a", { at: 10, text: reply });
+  s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
+  assert.equal(s1.startSendHold("a", 10, 20), true);
+  await sleep(60);
+  first.unmount(); first.dispose();
+
+  const second = reloadFixture(t, drafts, "en", 200);
+  await sleep(260);
+  assert.equal(second.s.getOptionSessionAt("a", 10).sendUnconfirmed, true);
+  second.s.publishUserMessage("a", 12, "2A 1B");
+  const after = second.s.getOptionSessionAt("a", 10);
+  assert.equal(after.answeredText, "2A 1B", "the typed answer wins after the timeout");
+  assert.deepEqual(after.choices, { 0: "B", 1: "A" });
+  assert.equal(after.readOnly, true);
+  assert.equal(after.sendUnconfirmed, false);
+  assert.equal(after.interruptedSend, false);
+});
+
 function reloadFixture(t, drafts, locale = "en", restoreTimeoutMs) {
   const h = createToolHarness("web", { locale, agents: { a: { status: "idle" } } });
   t.after(() => { h.unmount(); h.dispose(); });
@@ -215,6 +239,10 @@ test("S9: a reload while sending waits for the timeline instead of warning early
   assert.equal(byId(second.h, tree, "option-dismiss"), undefined, "checking has no Not options");
   second.s.dismiss("a", 10);
   assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending", "dismiss is a no-op while checking");
+  second.s.choose("a", 0, "B");
+  assert.equal(second.s.getOptionSessionAt("a", 10).choices[0], "A", "programmatic choose is blocked while checking");
+  await second.s.sendAnswer("a", 10);
+  assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending", "programmatic send is blocked while checking");
   assert.equal(second.s.startSendHold("a", 10, 20), false, "sending is disabled while checking");
 
   await sleep(600);

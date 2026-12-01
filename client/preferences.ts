@@ -274,6 +274,8 @@ function applySavedPreferences(values: PresentationSettings, version: number, re
 }
 
 const DRAFT_LIMIT = 40;
+/** Sent records are long-lived and must not evict an unfinished draft. */
+const SENT_DRAFT_LIMIT = 200;
 let answerDrafts: Record<string, unknown> = {};
 let draftCacheReliable = false;
 let pendingDraftOperations = 0;
@@ -290,7 +292,24 @@ export function storeAnswerDraft(key: string, draft: AnswerDraft): Promise<void>
     const previous = values.answerDrafts?.[key];
     const nextDraft = previous?.block === undefined ? draft : { ...draft, block: previous.block };
     const entries = Object.entries({ ...(values.answerDrafts ?? {}), [key]: nextDraft });
-    const kept = entries.length <= DRAFT_LIMIT ? entries : entries.slice(entries.length - DRAFT_LIMIT);
+    // Count the two kinds separately. A run of sent cards must never push out a draft
+    // the reader is still working on; each kind keeps its own newest entries.
+    const kept: typeof entries = [];
+    let pending = 0;
+    let sent = 0;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      if (entry[1].sentAnswer) {
+        if (sent < SENT_DRAFT_LIMIT) {
+          kept.push(entry);
+          sent += 1;
+        }
+      } else if (pending < DRAFT_LIMIT) {
+        kept.push(entry);
+        pending += 1;
+      }
+    }
+    kept.reverse();
     return { ...values, answerDrafts: Object.fromEntries(kept) };
   }, true);
 }
