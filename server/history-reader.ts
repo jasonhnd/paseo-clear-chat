@@ -46,6 +46,13 @@ export interface HistoryConversation {
   title?: string | null;
   /** Milliseconds since the epoch. Picks one conversation when several share a session. */
   lastActiveAt: number;
+  /**
+   * The directory's latest user message instant, or null when the directory has none.
+   * Unlike `lastActiveAt` it never falls back to `updatedAt`: an agent-only conversation
+   * (a scheduled task, an agent-started chat) has no user message to account for. The
+   * search coverage check uses this field, not `lastActiveAt`.
+   */
+  lastUserMessageAt?: number | null;
 }
 
 export interface HistoryReaderOptions {

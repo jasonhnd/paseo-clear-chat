@@ -913,6 +913,47 @@ test("a decision instant older than the timeline also exposes missing history", 
   assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
 });
 
+test("a conversation with no user message is not named as incomplete", async t => {
+  const at = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Schedule runner", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(at).toISOString(),
+    lastUserMessageAt: null,
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 0);
+  assert.equal(result.timelinePartial, false, "the updatedAt fallback is not a user message");
+  assert.deepEqual(result.timelinePartialConversations, []);
+});
+
+test("a newer updatedAt than the last user message is not a coverage gap", async t => {
+  const userAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const updatedAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Agent chat", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(updatedAt).toISOString(),
+    lastUserMessageAt: null,
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle user turn", userAt, 1, "m1")], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 1);
+  assert.equal(result.timelinePartial, false, "updatedAt must not stand in for a user message");
+  assert.deepEqual(result.timelinePartialConversations, []);
+});
+
 test("the timeline cache evicts by conversation count and total messages", async t => {
   const at = Date.UTC(2026, 2, 10, 1, 0, 0);
   const makePaseo = index => ({

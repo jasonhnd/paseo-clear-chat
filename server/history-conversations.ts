@@ -48,6 +48,7 @@ export async function listHistoryConversations(paseo: PaseoApi): Promise<History
         sessionId: agent.runtimeInfo?.sessionId ?? null,
         title: agent.title ?? null,
         lastActiveAt: lastActiveAt(agent),
+        lastUserMessageAt: lastUserMessageAt(agent),
       });
     }
     if (!result.pageInfo?.hasMore) break;
@@ -70,4 +71,10 @@ function lastActiveAt(agent: { lastUserMessageAt?: string | null; updatedAt?: st
   if (Number.isFinite(lastMessage)) return lastMessage;
   const updated = Date.parse(agent.updatedAt ?? "");
   return Number.isFinite(updated) ? updated : 0;
+}
+
+/** The directory's latest user message only, never the `updatedAt` fallback. */
+function lastUserMessageAt(agent: { lastUserMessageAt?: string | null }): number | null {
+  const at = Date.parse(agent.lastUserMessageAt ?? "");
+  return Number.isFinite(at) ? at : null;
 }

@@ -165,7 +165,7 @@ export function registerHistorySearch(
         for (const conversation of conversations) {
           if (!slowIds.has(conversation.id)) continue;
           if (timelineCoverageGap(
-            conversation.lastActiveAt,
+            conversation.lastUserMessageAt ?? null,
             byAgent.get(conversation.id) ?? [],
             archiveEarliest.get(conversation.id),
             input.timeZone,
@@ -232,7 +232,7 @@ export function emptyAnswer(matchMs = 0): HistorySearchResult {
  * earlier than the earliest timeline turn.
  */
 function timelineCoverageGap(
-  lastActiveAt: number,
+  lastUserMessageAt: number | null,
   messages: readonly { at: number }[],
   evidenceAt: number | undefined,
   timeZone: string,
@@ -240,15 +240,18 @@ function timelineCoverageGap(
   const earliest = messages.length ? Math.min(...messages.map(message => message.at)) : null;
   const latest = messages.length ? Math.max(...messages.map(message => message.at)) : null;
   if (evidenceAt !== undefined && (earliest === null || evidenceAt < earliest)) return true;
-  if (lastActiveAt <= 0) return false;
+  // Only the directory's latest user message speaks for a person's utterance. A missing
+  // lastUserMessageAt (an agent-only or scheduled conversation) is not a gap by itself;
+  // lastActiveAt's updatedAt fallback is deliberately not used here.
+  if (lastUserMessageAt === null || lastUserMessageAt <= 0) return false;
   if (earliest === null) return true;
   // The directory's latest user message lies before every turn the timeline returned, or
   // after them: either way the timeline does not contain the message the directory knows.
-  if (lastActiveAt < earliest) return true;
-  if (lastActiveAt > latest! + 1000) return true;
+  if (lastUserMessageAt < earliest) return true;
+  if (lastUserMessageAt > latest! + 1000) return true;
   // A day the directory names as the last user-message day but the timeline has no user
   // message for is the calendar's "unavailable" case, applied without a selected day.
-  const lastDay = dayKey(lastActiveAt, timeZone);
+  const lastDay = dayKey(lastUserMessageAt, timeZone);
   return !messages.some(message => dayKey(message.at, timeZone) === lastDay);
 }
 
