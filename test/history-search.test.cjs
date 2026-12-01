@@ -1107,6 +1107,43 @@ test("an archived older message the answer does not show still names the convers
   assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
 });
 
+test("archived evidence is matched per conversation at the same instant", async t => {
+  const sharedAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const agentAAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const agentBAt = Date.UTC(2026, 2, 12, 4, 0, 0);
+  const hermes = createRoot(t, []);
+  const home = createHome(t);
+  writeMonth(home, "2026-03", [
+    // Conversation A's archived turn is older than its timeline and does not match the
+    // query, so the answer does not show it: a real coverage gap.
+    { key: "a000000000000021", sessionId: "old-a", agentId: "agent-a", at: sharedAt, text: "an unrelated older note" },
+    // Conversation B archived the same instant, and that turn is in the answer. It proves
+    // B is covered; it must not clear A's evidence just because the instants are equal.
+    { key: "a000000000000022", sessionId: "old-b", agentId: "agent-b", at: sharedAt, text: "needle at the shared instant" },
+  ]);
+  const entries = [
+    agentEntry({
+      id: "agent-a", title: "Agent A", provider: "claude",
+      runtimeInfo: { sessionId: null },
+      updatedAt: new Date(agentAAt).toISOString(), lastUserMessageAt: new Date(agentAAt).toISOString(),
+    }),
+    agentEntry({
+      id: "agent-b", title: "Agent B", provider: "claude",
+      runtimeInfo: { sessionId: null },
+      updatedAt: new Date(agentBAt).toISOString(), lastUserMessageAt: new Date(agentBAt).toISOString(),
+    }),
+  ];
+  const timelines = new Map([
+    ["agent-a", [{ entries: [timelineEntry("needle latest a", agentAAt, 1, "a1")], hasOlder: false }]],
+    ["agent-b", [{ entries: [timelineEntry("needle latest b", agentBAt, 1, "b1")], hasOlder: false }]],
+  ]);
+  const handlers = register(t, { root: hermes, home });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 3);
+  assert.equal(result.timelinePartial, true, "the other conversation's hit does not clear this gap");
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "agent-a", title: "Agent A" }]);
+});
+
 test("a directory user message newer than the timeline is a coverage gap", async t => {
   // Same day on purpose: the day check further down finds a user row for the directory's
   // day, so only the `lastUserMessageAt > latest + 1000` comparison can see this gap.
