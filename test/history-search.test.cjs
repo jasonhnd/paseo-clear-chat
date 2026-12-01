@@ -649,11 +649,14 @@ function pagedTimeline(state, pageSize = 2) {
     agents: {
       async list() {
         const at = state.rows.length ? state.rows[state.rows.length - 1].at : Date.UTC(2026, 2, 10);
+        // A test may pin the directory's last user message to a row older than the tail.
+        const lastUserMessageAt = state.lastUserMessageAt ?? at;
         return {
           entries: [agentEntry({
             id: "claude-agent", title: "Claude build", provider: "claude",
             runtimeInfo: { sessionId: null },
-            updatedAt: new Date(at).toISOString(), lastUserMessageAt: new Date(at).toISOString(),
+            updatedAt: new Date(at).toISOString(),
+            lastUserMessageAt: new Date(lastUserMessageAt).toISOString(),
           })],
           pageInfo: { hasMore: false, nextCursor: null },
         };
@@ -722,6 +725,65 @@ test("the cache fingerprint reuses, appends and drops a rewind even with lastAct
   assert.equal(rewound.total, 1, "a rewound message is not served from cache");
   assert.deepEqual(rewound.results.map(hit => hit.text), ["needle one"]);
   assert.equal(counter.reads, 4, "the fingerprint mismatch forced a fresh read");
+});
+
+test("a cached append still covers the directory's older user message", async t => {
+  const firstAt = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const at = index => firstAt + index * 60_000;
+  const state = {
+    reads: 0,
+    epoch: "e1",
+    // The directory's last user message is the oldest row, so only the instants the first
+    // read cached can cover it once the appended page is read on its own.
+    lastUserMessageAt: at(0),
+    rows: [
+      { seq: 1, text: "needle one", at: at(0), id: "m1" },
+      { seq: 2, text: "needle two", at: at(1), id: "m2" },
+      { seq: 3, text: "needle three", at: at(2), id: "m3" },
+      { seq: 4, text: "needle four", at: at(3), id: "m4" },
+    ],
+  };
+  const paseo = pagedTimeline(state);
+  const handlers = register(t, { root: createRoot(t, []), home: createHome(t) });
+  const first = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(first.total, 4);
+  assert.equal(first.timelinePartial, false);
+
+  state.rows.push({ seq: 5, text: "【automation】run the task", at: at(4), id: "m5" });
+  const appended = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(appended.total, 4, "the appended machine envelope is not a hit");
+  assert.equal(appended.timelinePartial, false,
+    "the cached instants still cover the directory's older user message after the append");
+});
+
+test("a cached partial read keeps its earlier instants when it extends older", async () => {
+  const firstAt = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const at = index => firstAt + index * 60_000;
+  const state = {
+    reads: 0,
+    epoch: "e1",
+    rows: [
+      { seq: 1, text: "needle one", at: at(0), id: "m1" },
+      { seq: 2, text: "needle two", at: at(1), id: "m2" },
+      { seq: 3, text: "needle three", at: at(2), id: "m3" },
+      { seq: 4, text: "needle four", at: at(3), id: "m4" },
+      { seq: 5, text: "needle five", at: at(4), id: "m5" },
+      { seq: 6, text: "needle six", at: at(5), id: "m6" },
+    ],
+  };
+  const paseo = pagedTimeline(state);
+  const conversation = {
+    id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at(5),
+  };
+  const first = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 2 });
+  assert.equal(first.partial, true);
+  assert.deepEqual(first.userMessages.map(item => item.at), [at(2), at(3), at(4), at(5)]);
+
+  const second = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 6 });
+  assert.equal(second.partial, false);
+  assert.deepEqual(second.userMessages.map(item => item.at),
+    [at(0), at(1), at(2), at(3), at(4), at(5)],
+    "the instants read before the extension are not dropped");
 });
 
 test("two concurrent searches share one timeline read", async t => {
