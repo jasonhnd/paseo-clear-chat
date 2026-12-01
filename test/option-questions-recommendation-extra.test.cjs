@@ -10,17 +10,22 @@ function single(line) {
   return parse(`1) Pick one?\nA One\nB Two\n\n${line}\nReply: A`);
 }
 const recommendedLetters = set => set.questions[0].options.filter(option => option.recommended).map(option => option.letter);
+const marks = set => set.questions.map(question => question.options.map(option => option.recommended));
 
-test("Chinese, English and Japanese recommendation markers name the option", () => {
+test("the explicit recommendation markers name the option", () => {
   const forms = [
     ["zh 推荐", "推荐：B"],
-    ["zh 队长推荐", "队长推荐：B"],
+    ["zh parenthesised prefix", "（团队）推荐：B"],
+    ["zh bare prefix", "队长推荐：B"],
+    ["zh short Latin prefix", "AI 推荐：B"],
     ["zh 建议", "建议：B"],
     ["zh 我推荐", "我推荐 B"],
+    ["zh 我推荐 colon", "我推荐：B"],
     ["en Recommended", "Recommended: B"],
     ["en Recommendation", "Recommendation: B"],
     ["en I recommend", "I recommend B"],
     ["ja おすすめ", "おすすめ：B"],
+    ["ja オススメ", "オススメ：B"],
     ["ja 推奨", "推奨：B"],
   ];
   for (const [label, line] of forms) {
@@ -28,6 +33,20 @@ test("Chinese, English and Japanese recommendation markers name the option", () 
     assert.ok(set, `${label}: the card is parsed`);
     assert.deepEqual(recommendedLetters(set), ["B"], `${label}: only B is recommended`);
     assert.equal(set.recommendedFound, true, label);
+  }
+});
+
+test("a marker may end in punctuation or one parenthetical note", () => {
+  for (const [label, line] of [
+    ["zh period", "推荐：B。"],
+    ["zh note", "推荐：B（更稳）"],
+    ["en period", "Recommended: B."],
+    ["en note", "Recommended: B (because it ships today)"],
+    ["ja note", "推奨：B（速い）"],
+  ]) {
+    const set = single(line);
+    assert.ok(set, label);
+    assert.deepEqual(recommendedLetters(set), ["B"], label);
   }
 });
 
@@ -43,46 +62,92 @@ test("an option's own marker works in all three languages", () => {
   }
 });
 
-test("numbered recommendations outside the questions match their own question", () => {
-  const set = parse(`1) Storage?\nA Server\nB File\n\n2) Ship now?\nA Yes\nB No\n\n1）队长推荐：A\n2）建议：B\nReply: A`);
+test("a numbered marker matches its own question and never reorders options", () => {
+  const set = parse(`1) Storage?\nA Server\nB File\n\n2) Ship now?\nA Yes\nB No\n\n推荐：1B\n建议：2A\nReply: A`);
   assert.ok(set);
   assert.deepEqual(set.questions.map(question => question.options.map(option => option.letter)), [["A", "B"], ["A", "B"]], "option order never changes");
-  assert.deepEqual(set.questions.map(question => question.options.map(option => option.recommended)), [[true, false], [false, true]]);
-  assert.equal(set.questions.length, 2, "a numbered marker line is not read as a third question");
+  assert.deepEqual(marks(set), [[false, true], [true, false]]);
+  assert.equal(set.questions.length, 2, "a marker line is not read as a third question");
 });
 
-test("a numbered recommendation may name the number on either side of the marker", () => {
-  const set = parse(`1) Storage?\nA Server\nB File\n\n2) Ship now?\nA Yes\nB No\n\nRecommendation: 2A\nReply: A`);
+test("English and Japanese numbered markers use the same mapping", () => {
+  const set = parse(`1) Storage?\nA Server\nB File\n\n2) Ship now?\nA Yes\nB No\n\nRecommended: 2B\n推奨：1A\nReply: A`);
   assert.ok(set);
-  assert.deepEqual(set.questions.map(question => question.options.map(option => option.recommended)), [[false, false], [true, false]]);
-});
-
-test("a numbered recommendation on a question line applies only to that question", () => {
-  const set = parse(`1) Storage? 队长推荐：A\nA Server\nB File\n\n2) Ship now?\nA Yes\nB No\n\nReply: A`);
-  assert.ok(set);
-  assert.deepEqual(set.questions[0].options.map(option => option.recommended), [true, false]);
-  assert.deepEqual(set.questions[1].options.map(option => option.recommended), [false, false], "question 2 keeps its own options unmarked");
+  assert.deepEqual(marks(set), [[true, false], [false, true]]);
 });
 
 test("a number or letter that does not match marks nothing", () => {
   for (const [label, line] of [
-    ["no such question", "3）推荐：A"],
-    ["letter not in that question", "1）推荐：D"],
-    ["zero question", "0）推荐：A"],
+    ["no such question", "推荐：3A"],
+    ["letter not in that question", "推荐：1D"],
+    ["zero question", "推荐：0A"],
+    ["letter slash letter", "推荐：A/B"],
+    ["letter prose", "推荐：A方案"],
+    ["letter or letter", "推荐：A or B"],
   ]) {
     const set = parse(`1) Storage?\nA Server\nB File\n\n2) Ship now?\nA Yes\nB No\n\n${line}\nReply: A`);
     assert.ok(set, label);
-    assert.deepEqual(set.questions.map(question => question.options.map(option => option.recommended)), [[false, false], [false, false]], label);
+    assert.deepEqual(marks(set), [[false, false], [false, false]], label);
     assert.equal(set.recommendedFound, false, label);
   }
 });
 
-test("negated markers still name no recommendation", () => {
-  for (const line of ["不建议：A", "不建议选 A", "not recommended: A", "推奨しない：A"]) {
-    const set = parse(`1) Pick one?\nA One\nB Two\n\n${line}\nReply: A`);
-    if (set) {
-      assert.equal(set.recommendedFound, false, line);
-      assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, false], line);
-    }
+test("a marker in the question line or in a sentence is not a recommendation", () => {
+  const questionLine = parse("1) Storage? （团队）推荐：A\nA Server\nB File\n\nReply: A");
+  assert.ok(questionLine);
+  assert.deepEqual(recommendedLetters(questionLine), [], "only a line-start marker counts");
+
+  for (const body of [
+    "我不太建议A，更建议B。",
+    "我不太建议A方案。",
+    "不太建议A，建议B。",
+    "你建议A还是B？",
+    "建议A/B 测试。",
+    "推荐系统很好用。",
+    "推荐A方案。",
+    "建议B先做，A后做。",
+    "A和B都行，我更建议B。",
+    "First try A, then B. I recommend B.",
+    "I don't recommend A.",
+    "I recommend A/B testing.",
+    "I recommend 2A.",
+    "我推荐：2A",
+    "Recommendation: A/B test first.",
+    "1）不推荐：A",
+    "1）不建议：A",
+  ]) {
+    const set = parse(`1) Pick one?\nA One\nB Two\n\n${body}\nReply: A`);
+    assert.ok(set, body);
+    assert.equal(set.recommendedFound, false, `${body}: no recommendation`);
+    assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, false], body);
   }
+});
+
+test("recommendation vocabulary inside the question text is not a marker", () => {
+  for (const question of [
+    "1) 你建议A还是B？",
+    "1) 你推荐A还是B？",
+    "1) Which do you recommend A or B?",
+    "1) Which is recommended: A or B?",
+    "1) おすすめはAですかBですか？",
+  ]) {
+    const set = parse(`${question}\nA One\nB Two`);
+    assert.equal(set, null, `${question}: without a hint or marker this is not a card`);
+  }
+});
+
+test("an option's prose containing 建议 is not a recommendation", () => {
+  const set = parse("1) Pick one?\nA One\nB Two 我们建议这样做\n\nReply: A");
+  assert.ok(set);
+  assert.equal(set.recommendedFound, false);
+  assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, false]);
+});
+
+test("a long reply with prose stays linear", () => {
+  const started = Date.now();
+  const prose = "Recommendation systems are common in ordinary prose.\n".repeat(20000);
+  const set = parse(`1) Pick one?\nA One\nB Two\n${prose}\n推荐：B`);
+  assert.ok(set);
+  assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, true]);
+  assert.ok(Date.now() - started < 2000, `parse took ${Date.now() - started} ms`);
 });

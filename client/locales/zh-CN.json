@@ -68,6 +68,7 @@
     "holdCountdown": "{{seconds}} 秒后发送",
     "holdUndo": "撤销",
     "holdSendNow": "立即发送",
+    "sendInterrupted": "上次的发送被中断，答案没有发出。",
     "waitingForReply": "回复还在生成，结束后才能作答。"
   },
   "answerStyle": {

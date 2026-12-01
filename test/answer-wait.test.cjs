@@ -92,6 +92,39 @@ test("the waited line is muted before 30 minutes and prominent after", t => {
   assert.equal(byId(longFixture.h, longFixture.drawAt(now - 31 * 60_000), "option-waited").props.style.color, "#ff0000");
 });
 
+test("an answered card hides the waited line and starts no wait timer", async t => {
+  const h = createToolHarness("web", { locale: "en", agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true, sendHold: false } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const Card = h.load("client/components/option-card.tsx").OptionCard;
+  s.setOptionSender(async () => {});
+  const at = Date.now() - 10 * 60_000;
+  s.publishAssistantReply("a", { at, text: reply });
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  const intervals = [];
+  const cleared = [];
+  const realSetInterval = global.setInterval;
+  const realClearInterval = global.clearInterval;
+  global.setInterval = (fn, ms) => { const timer = realSetInterval(fn, ms); intervals.push({ ms, timer }); return timer; };
+  global.clearInterval = timer => { cleared.push(timer); return realClearInterval(timer); };
+  try {
+    let tree = h.draw({ type: Card, props: { agentId: "a", at, tokens: h.tokens } });
+    assert.ok(byId(h, tree, "option-waited"), "precondition: an unanswered card shows the wait");
+    assert.deepEqual(intervals.map(entry => entry.ms), [60_000]);
+    byId(h, tree, "option-send").props.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    tree = h.draw({ type: Card, props: { agentId: "a", at, tokens: h.tokens } });
+    assert.ok(byId(h, tree, "option-answered"));
+    assert.equal(byId(h, tree, "option-waited"), undefined, "an answered card shows no wait");
+    assert.equal(intervals.length, 1, "no new wait timer starts for the answered card");
+    assert.ok(cleared.includes(intervals[0].timer), "the unanswered card's timer is cleared");
+  } finally {
+    global.setInterval = realSetInterval;
+    global.clearInterval = realClearInterval;
+  }
+});
+
 test("a card whose reply time cannot be read shows no waited line", t => {
   const f = fixture(t, "en");
   f.s.publishAssistantReply("a", { at: 10, text: reply });

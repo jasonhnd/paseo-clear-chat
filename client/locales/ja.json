@@ -68,6 +68,7 @@
     "holdCountdown": "{{seconds}} 秒後に送信",
     "holdUndo": "取り消す",
     "holdSendNow": "今すぐ送信",
+    "sendInterrupted": "前回の送信は中断され、回答は送信されていません。",
     "waitingForReply": "返信を生成中です。完了後に回答できます。"
   },
   "answerStyle": {

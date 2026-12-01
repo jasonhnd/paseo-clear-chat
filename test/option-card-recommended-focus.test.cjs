@@ -34,6 +34,24 @@ test("the default focus leaves when no option is recommended", async t => {
   assert.deepEqual(focused, [], "without a recommendation the card does not steal focus");
 });
 
+test("the default focus scrolls the recommended row into the popover viewport", async t => {
+  const { h, Card } = fixture(t, "1) Pick one?\nA One\nB Two\nC Three\nD Four\nE Five\nF Six (recommended)\n\nReply: A");
+  const scroller = {
+    style: {}, scrollTop: 0, clientHeight: 200, scrollHeight: 600,
+    getBoundingClientRect: () => ({ top: 0, bottom: 200, left: 0, right: 320 }),
+  };
+  const row = {
+    focus() {},
+    closest: selector => selector === '[data-testid="option-question-scroll"]' ? scroller : null,
+    getBoundingClientRect: () => ({ top: 250, bottom: 300, left: 0, right: 100 }),
+  };
+  const card = { querySelector: selector => selector === '[data-testid="option-row-F"]' ? row : null };
+  const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface: "popover" } });
+  byId(h, tree, "option-card").props.ref(card);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(scroller.scrollTop > 0, `the focused row must be revealed, scrollTop=${scroller.scrollTop}`);
+});
+
 test("the inline card does not take focus on mount", async t => {
   const { h, Card } = fixture(t, "1) Pick one?\nA One\nB Two (recommended)\n\nReply: A");
   const focused = [];

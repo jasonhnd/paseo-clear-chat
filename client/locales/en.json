@@ -68,6 +68,7 @@
     "holdCountdown": "Sending in {{seconds}}s",
     "holdUndo": "Undo",
     "holdSendNow": "Send now",
+    "sendInterrupted": "The last send was interrupted; your answer was not sent.",
     "waitingForReply": "The reply is still running. Answer the card when it finishes."
   },
   "answerStyle": {

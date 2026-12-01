@@ -4,7 +4,7 @@ import { initializeClientTranslations, translate as t } from "./client/translati
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 import { ClearChatSettingsPage } from "./client/settings-page";
-import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher } from "./client/option-session";
+import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds } from "./client/option-session";
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { createAnswerPill, type AnswerPillFocus } from "./client/answer-pill";
@@ -115,6 +115,7 @@ function registerClient(client: PluginClientContext) {
 
   return () => {
     stopAnswerPill();
+    abortSendHolds();
     setOptionSender(null);
     return stopMyMessagesScreen();
   };

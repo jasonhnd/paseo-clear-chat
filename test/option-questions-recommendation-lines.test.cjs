@@ -107,12 +107,12 @@ test("a Japanese marker needs a separator, so prose does not become a card", () 
   assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, false]);
 });
 
-test("a Japanese marker accepts a full-width space as its separator", () => {
+test("a Japanese marker accepts a full-width space around its colon", () => {
   for (const [label, line] of [
-    ["space after the word", "おすすめ　C"],
     ["space before the colon", "おすすめ　：C"],
     ["space after the colon", "おすすめ：　C"],
-    ["synonym with a space", "オススメ　C"],
+    ["synonym with a space", "オススメ　：C"],
+    ["推奨 with a space", "推奨　：C"],
   ]) {
     const set = parse(`1) Which rollout?\nA Soft launch\nB Full rollout\nC Wait\n${line}\n\nReply: A`);
     assert.ok(set, label);
@@ -120,6 +120,8 @@ test("a Japanese marker accepts a full-width space as its separator", () => {
     assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, false, true], `${label}: the marker picks C`);
   }
   assert.equal(parse("変更点:\nA API追加\nB バグ修正\nおすすめAプランを参照"), null, "a full-width space separator must not let おすすめAプラン match");
+  // Without a colon the word alone is prose, not a marker.
+  assert.equal(parse("1) Which rollout?\nA Soft launch\nB Full rollout\nC Wait\nおすすめ　C"), null);
 });
 
 test("a negated marker never marks an option", () => {

@@ -56,56 +56,65 @@ function optionLine(line: string): { letter: string; text: string } | null {
   return { letter: String.fromCharCode(code >= 0xff21 ? code - 0xff21 + 65 : code), text };
 }
 
-// The marker vocabulary: Chinese 推荐/推荐选/建议, Japanese おすすめ/オススメ/推奨, and the
-// English recommended/recommendation/recommend/I recommend. The letter must be an uppercase
-// option letter. Japanese needs a colon or a space (ASCII or ideographic) before the letter, so
-// ordinary prose such as `おすすめAプラン` cannot match. A negated marker (`不推荐`, `不建议`,
-// `not recommended`) names no recommendation.
-const RECOMMENDATION = /(?:(?<!不)(?:推荐(?:选)?|建议)[ \t]*(?:[:：][ \t]*)?|(?:おすすめ|オススメ|推奨)(?:[ \t　]*[:：][ \t　]*|[ \t　]+)|(?<![Nn][Oo][Tt][ \t]+)(?:[Rr][Ee][Cc][Oo][Mm][Mm][Ee][Nn][Dd][Ee][Dd][ \t]*[:：][ \t]*|(?:\b[Rr][Ee][Cc][Oo][Mm][Mm][Ee][Nn][Dd][Aa][Tt][Ii][Oo][Nn](?:[ \t]*[:：][ \t]*|[ \t]+)|\b[Ii][ \t]+[Rr][Ee][Cc][Oo][Mm][Mm][Ee][Nn][Dd](?:[ \t]*[:：][ \t]*|[ \t]+))|\b[Rr][Ee][Cc][Oo][Mm][Mm][Ee][Nn][Dd][ \t]+))([A-HＡ-Ｈ])(?![A-Za-zＡ-Ｚａ-ｚ])/;
-
-function recommendationLetter(match: RegExpExecArray): string {
-  const code = match[1]!.toUpperCase().charCodeAt(0);
-  return String.fromCharCode(code >= 0xff21 ? code - 0xff21 + 65 : code);
+interface RecommendationTarget {
+  number?: number;
+  letter: string;
 }
 
-function recommendation(line: string): string | null {
-  const match = RECOMMENDATION.exec(line);
-  return match ? recommendationLetter(match) : null;
-}
+const BOLD_TAIL = /\*\*\s*$/;
 
 /**
- * A line that carries nothing but the marker, such as `Recommended: A`, `推荐：A` or
- * `おすすめ：A`, optionally bolded, bulleted or closed with punctuation. Agents write it on
- * its own line after the option list, so it names an option without being part of any
- * option's text. A mention inside a sentence, or prose that keeps going after the letter
- * (`Recommended: A because …`), stays ordinary text.
+ * The part after a marker must name one option: a single letter, or a question
+ * number and a letter. A following parenthetical note or punctuation is allowed;
+ * continuing prose (`A because …`, `A/B test`) is not.
  */
-function standaloneRecommendation(line: string): string | null {
-  const value = stripPrefix(line, false);
-  const match = RECOMMENDATION.exec(value);
-  if (!match || match.index !== 0) return null;
-  return /^[^\p{L}\p{N}]*$/u.test(value.slice(match[0].length)) ? recommendationLetter(match) : null;
-}
-
-/**
- * A numbered recommendation written outside the question, such as
- * `1）队长推荐：A` or `推荐：2B`. In a reply with several questions the number
- * says which question the letter belongs to; without a number the line is only
- * read by the section it sits in. A line that carries anything besides the
- * number, the marker and the letter is ordinary text.
- */
-function numberedRecommendation(line: string): { number: number; letter: string } | null {
-  let value = stripPrefix(line, false).trim().replace(/\*\*\s*$/, "").trim();
-  const marker = "(?:(?:队长|我|PM)[ \\t]*)?(?:推荐(?:选)?|建议|おすすめ|オススメ|推奨|[Rr]ecommend(?:ed|ation)?|[Ii][ \\t]+[Rr]ecommend)[ \\t]*(?:[:：][ \\t]*)?";
-  const numberFirst = new RegExp(`^(?:[Qq][ \\t]*)?([0-9０-９]+)[ \\t]*[)）.、:：]?[ \\t]*${marker}([A-HＡ-Ｈ])(?![A-Za-zＡ-Ｚａ-ｚ])[.。]?$`).exec(value);
-  const numberLast = numberFirst ? null : new RegExp(`^${marker}(?:[Qq][ \\t]*)?([0-9０-９]+)[ \\t]*([A-HＡ-Ｈ])(?![A-Za-zＡ-Ｚａ-ｚ])[.。]?$`).exec(value);
-  const match = numberFirst ?? numberLast;
+function recommendationTarget(rest: string, numbered: boolean): RecommendationTarget | null {
+  const match = numbered
+    ? /^(?:([0-9０-９]+)[ \t]*[)）.、:：]?[ \t]*)?([A-HＡ-Ｈ])(?=$|[ \t.,;:!?，。；：！？、)\]】（(])/.exec(rest)
+    : /^([A-HＡ-Ｈ])(?=$|[ \t.,;:!?，。；：！？、)\]】（(])/.exec(rest);
   if (!match) return null;
-  const digits = match[1]!.replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10));
-  const number = Number(digits);
-  if (!Number.isSafeInteger(number) || number <= 0) return null;
-  const code = match[2]!.toUpperCase().charCodeAt(0);
-  return { number, letter: String.fromCharCode(code >= 0xff21 ? code - 0xff21 + 65 : code) };
+  const letterText = numbered ? match[2]! : match[1]!;
+  const numberText = numbered ? match[1] : undefined;
+  const tail = rest.slice(match[0].length).trim();
+  if (tail && !/^[.,;:!?，。；：！？、)\]】]*$/.test(tail)
+    && !/^[（(][^（）()]*[）)][.,;:!?，。；：！？、)\]】]*$/.test(tail)) return null;
+  let number: number | undefined;
+  if (numberText !== undefined) {
+    const digits = numberText.replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10));
+    number = Number(digits);
+    if (!Number.isSafeInteger(number) || number <= 0) return null;
+  }
+  const code = letterText.toUpperCase().charCodeAt(0);
+  return {
+    ...(number !== undefined ? { number } : {}),
+    letter: String.fromCharCode(code >= 0xff21 ? code - 0xff21 + 65 : code),
+  };
+}
+
+/**
+ * A line that carries nothing but a recommendation marker, such as
+ * `Recommended: A`, `推荐：2A` or `おすすめ：A`, optionally bolded or bulleted.
+ * The marker must start the line, and the line may end with punctuation or one
+ * parenthetical note. A marker inside a sentence, or prose that keeps going
+ * after the letter, stays ordinary text. `我推荐 A` and `I recommend A` name a
+ * bare letter only, never a question number.
+ */
+function standaloneRecommendation(line: string): RecommendationTarget | null {
+  const value = stripPrefix(line, false).trim().replace(BOLD_TAIL, "").trim();
+  if (!value) return null;
+  let match = /^(?:我|我们|本人)(?:推荐|建议)[ \t]*[:：][ \t]*(.*)$/.exec(value);
+  if (match) return recommendationTarget(match[1]!, false);
+  match = /^(?:（[^）]{1,8}）|\([^)]{1,8}\))?(?:(?:队长)[ \t]*|[A-Z]{2,4}[ \t]*)?(?:推荐|建议)[ \t]*[:：][ \t]*(.*)$/.exec(value);
+  if (match) return recommendationTarget(match[1]!, true);
+  match = /^(?:我推荐|我们推荐|本人推荐)(?:[ \t]*[:：][ \t　]*|[ \t　]+)(.*)$/.exec(value);
+  if (match) return recommendationTarget(match[1]!, false);
+  match = /^(?:Recommended|Recommendation)[ \t]*[:：][ \t]*(.*)$/i.exec(value);
+  if (match) return recommendationTarget(match[1]!, true);
+  match = /^I[ \t]+recommend(?:[ \t]*[:：][ \t]*|[ \t]+)(.*)$/i.exec(value);
+  if (match) return recommendationTarget(match[1]!, false);
+  match = /^(?:おすすめ|オススメ|推奨)[ \t　]*[:：][ \t　]*(.*)$/.exec(value);
+  if (match) return recommendationTarget(match[1]!, true);
+  return null;
 }
 
 function firstSentence(text: string): string {
@@ -134,15 +143,9 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
   }
 
   const sections: Section[] = [];
-  const numbered: { number: number; letter: string }[] = [];
   let current: Section = { number: null, lines: [] };
   let hasNumbered = false;
   for (const line of lines) {
-    const stated = numberedRecommendation(line.text);
-    if (stated) {
-      numbered.push(stated);
-      continue;
-    }
     const question = questionLine(line.text);
     if (question) {
       if (hasNumbered) sections.push(current);
@@ -196,12 +199,15 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
     };
     let recommended = options.find((_, index) => optionLines[index]!.some(line => /(?:(?<!不)推荐|推奨|(?<!\bnot[ \t]+)(?<![\w-])recommended\b)(?=[ \t]*(?:[)）,，.。!！]|$))/i.test(line)));
     if (!recommended) {
+      // A marker line without a number belongs to the question it sits in. A numbered
+      // marker is applied after all questions are known, so it can name another question.
+      const sectionNumber = typeof section.number === "number" ? section.number : questions.length + 1;
       for (const line of section.lines) {
-        const letter = recommendation(line.text);
-        if (letter) {
-          recommended = options.find(option => option.letter === letter);
-          if (recommended) break;
-        }
+        const target = standaloneRecommendation(line.text);
+        if (!target) continue;
+        if (target.number !== undefined && target.number !== sectionNumber) continue;
+        recommended = options.find(option => option.letter === target.letter);
+        if (recommended) break;
       }
     }
     if (recommended) {
@@ -211,18 +217,33 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
     questions.push(question);
     if (firstQuestionIndex === undefined) firstQuestionIndex = section.lines[0]?.index;
   }
-  // A recommendation stated outside the questions names its question by number. If that
-  // number matches no question, or the letter is not that question's, nothing is marked.
-  for (const entry of numbered) {
+  // A numbered marker names its question explicitly; a marker with no number was applied
+  // to the section it sits in above. If the number matches no question, or the letter is
+  // not that question's, nothing is marked.
+  for (const line of lines) {
+    const target = standaloneRecommendation(line.text);
+    if (!target || target.number === undefined) continue;
     const matches = questions.filter((question, index) =>
-      typeof question.number === "number" ? question.number === entry.number : index + 1 === entry.number);
+      (typeof question.number === "number" ? question.number : index + 1) === target.number);
     if (matches.length !== 1) continue;
-    const target = matches[0]!;
-    if (target.options.some(option => option.recommended)) continue;
-    const option = target.options.find(candidate => candidate.letter === entry.letter);
+    const question = matches[0]!;
+    if (question.options.some(option => option.recommended)) continue;
+    const option = question.options.find(candidate => candidate.letter === target.letter);
     if (!option) continue;
     option.recommended = true;
     recommendedFound = true;
+  }
+  // A single-question card may carry its marker before the question or after the options.
+  if (questions.length === 1 && !questions[0]!.options.some(option => option.recommended)) {
+    for (const line of lines) {
+      const target = standaloneRecommendation(line.text);
+      if (!target || target.number !== undefined) continue;
+      const option = questions[0]!.options.find(candidate => candidate.letter === target.letter);
+      if (!option) continue;
+      option.recommended = true;
+      recommendedFound = true;
+      break;
+    }
   }
   if (!questions.length) return null;
   const hint = lines.some(line => line.index > (firstQuestionIndex ?? -1) && /回法|回复|回一个字母|reply with|reply:|answer with|respond with/i.test(line.text));
