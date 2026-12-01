@@ -1045,6 +1045,77 @@ test("an archived older message the answer does not show still names the convers
   assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
 });
 
+test("a directory user message newer than the timeline is a coverage gap", async t => {
+  const timelineAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const userAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(userAt).toISOString(),
+    lastUserMessageAt: new Date(userAt).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle latest turn", timelineAt, 1, "m1")], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 1, "the turns that were read still answer");
+  assert.equal(result.timelinePartial, true, "the directory's newer message is outside the read range");
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+});
+
+test("a directory day with no timeline user message is a coverage gap", async t => {
+  const beforeAt = Date.UTC(2026, 2, 10, 12, 0, 0);
+  const afterAt = Date.UTC(2026, 2, 12, 0, 10, 0);
+  const userAt = Date.UTC(2026, 2, 11, 23, 50, 0);
+  const hermes = createRoot(t, []);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(afterAt).toISOString(),
+    lastUserMessageAt: new Date(userAt).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{
+      entries: [
+        timelineEntry("needle before", beforeAt, 1, "m1"),
+        timelineEntry("needle after", afterAt, 2, "m2"),
+      ],
+      hasOlder: false,
+    }],
+  ]]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 2);
+  assert.equal(result.timelinePartial, true, "the directory's day is missing from the timeline");
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+});
+
+test("a conversation already named partial is named once", async t => {
+  const earlyAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const lateAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(lateAt).toISOString(),
+    lastUserMessageAt: new Date(earlyAt).toISOString(),
+  })];
+  // The page budget already named this conversation, and the directory adds a second
+  // reason: the same name must not appear twice in the notice.
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle latest turn", lateAt, 2, "m2")], hasOlder: true }],
+  ]]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.timelinePartial, true);
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+});
+
 test("the timeline cache evicts by conversation count and total messages", async t => {
   const at = Date.UTC(2026, 2, 10, 1, 0, 0);
   const makePaseo = index => ({
