@@ -571,15 +571,26 @@ const answerCardTimes = new Map<string, Set<number>>();
 const snapshots = new Map<string, Map<number, OptionSession>>();
 const listeners = new Set<() => void>();
 let sender: Sender | null = null;
+let sessionVersion = 0;
 
 export function hasNewerAnswerCard(agentId: string, at: number): boolean {
   return [...(answerCardTimes.get(agentId) ?? [])].some(time => time > at);
 }
 
 function notify(): void {
+  sessionVersion += 1;
   for (const listener of listeners) {
     try { listener(); } catch { /* One subscriber must not block the rest. */ }
   }
+}
+
+/**
+ * A value that changes on every card-session notification. `useSyncExternalStore` compares it
+ * by identity; a consumer that calls `subscribeOptionSession` re-renders when any card's
+ * draft, dismissal, countdown or send state changes.
+ */
+export function optionSessionVersion(): number {
+  return sessionVersion;
 }
 
 export function subscribeOptionSession(listener: () => void): () => void {

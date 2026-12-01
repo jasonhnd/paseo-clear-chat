@@ -59,6 +59,8 @@ interface Fingerprint {
   count: number;
   /** Host timeline epoch when the host provides one; a change invalidates the entry. */
   epoch: string | null;
+  /** Hash of the last agent reply's text; an in-place rewrite invalidates the entry. */
+  replyHash: string | null;
 }
 
 interface CacheEntry {
@@ -103,14 +105,41 @@ function entryAt(entry: PageEntry): number {
 function pageFingerprint(page: Page): Fingerprint {
   const epoch = typeof page.epoch === "string" && page.epoch.length > 0 ? page.epoch : null;
   const last = page.entries[page.entries.length - 1];
-  if (!last) return { id: null, seq: 0, at: 0, count: 0, epoch };
+  const replyText = lastAssistantText(page);
+  const replyHash = replyText === null ? null : textHash(replyText);
+  if (!last) return { id: null, seq: 0, at: 0, count: 0, epoch, replyHash };
   return {
     id: itemMessageId(last.item),
     seq: Number.isFinite(last.seqStart) ? last.seqStart : 0,
     at: entryAt(last),
     count: page.entries.length,
     epoch,
+    replyHash,
   };
+}
+
+/** The last assistant text on the page, ignoring host system envelopes. */
+function lastAssistantText(page: Page): string | null {
+  for (let index = page.entries.length - 1; index >= 0; index -= 1) {
+    const item = page.entries[index]!.item;
+    if (item.type !== "assistant_message" || typeof item.text !== "string") continue;
+    if (isSystemEnvelope(item.text)) continue;
+    return item.text;
+  }
+  return null;
+}
+
+/**
+ * A cheap stable hash for the cache key. It is not a security hash: it only needs to change
+ * when the reply text does, so an in-place rewrite is parsed again.
+ */
+function textHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
 }
 
 function sameFingerprint(left: Fingerprint, right: Fingerprint): boolean {
@@ -118,7 +147,8 @@ function sameFingerprint(left: Fingerprint, right: Fingerprint): boolean {
     && left.seq === right.seq
     && left.at === right.at
     && left.count === right.count
-    && left.epoch === right.epoch;
+    && left.epoch === right.epoch
+    && left.replyHash === right.replyHash;
 }
 
 /**
@@ -180,10 +210,16 @@ async function loadConversation(
   } catch {
     return { reply: null, checked: false };
   }
-  if (!page || page.error || page.gap || page.staleCursor) {
+  if (!page || !Array.isArray(page.entries) || page.error || page.gap || page.staleCursor) {
     return { reply: null, checked: false };
   }
-  const fingerprint = pageFingerprint(page);
+  let fingerprint: Fingerprint;
+  try {
+    fingerprint = pageFingerprint(page);
+  } catch {
+    // A malformed page costs this conversation, not the whole answer.
+    return { reply: null, checked: false };
+  }
   if (useCache) {
     const cached = cache.get(conversation.id);
     if (cached && sameFingerprint(cached.fingerprint, fingerprint)) {
@@ -194,7 +230,13 @@ async function loadConversation(
     }
   }
   computed += 1;
-  const reply = unansweredQuestionIn(pageEntries(page));
+  let reply: ReturnType<typeof unansweredQuestionIn>;
+  try {
+    reply = unansweredQuestionIn(pageEntries(page));
+  } catch {
+    // A malformed page or a parser failure costs this conversation, not the whole answer.
+    return { reply: null, checked: false };
+  }
   if (useCache) cachePut(conversation.id, { fingerprint, reply });
   return { reply, checked: true };
 }
@@ -208,6 +250,37 @@ function sharedLoad(agents: Agents, conversation: HistoryConversation, useCache:
     .finally(() => inflight.delete(conversation.id));
   inflight.set(conversation.id, started);
   return started;
+}
+
+/**
+ * Race one read against the answer's deadline. `null` means the deadline won; the read keeps
+ * running in the background and may still settle (or fill the cache), but this answer does
+ * not wait for it.
+ */
+function withinDeadline<T>(promise: Promise<T>, deadline: number, now: () => number): Promise<T | null> {
+  const remaining = Math.max(0, deadline - now());
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, remaining);
+    promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**
@@ -232,7 +305,19 @@ export function registerUnansweredQuestions(
       const started = now();
       const budgetMs = options.budgetMs ?? UNANSWERED_BUDGET_MS;
       const deadline = started + budgetMs;
-      const { conversations, directoryPartial } = await listHistoryConversations(context.paseo);
+      // The directory listing is part of the answer's ceiling too. If it loses the race, the
+      // candidate list is unknown, which the screen already reports as a partial directory.
+      const listed = await withinDeadline(listHistoryConversations(context.paseo), deadline, now);
+      if (listed === null) {
+        return {
+          rows: [],
+          unchecked: [],
+          directoryPartial: true,
+          unsupported: false,
+          readMs: Math.max(0, now() - started),
+        };
+      }
+      const { conversations, directoryPartial } = listed;
       const candidates = conversations
         .filter(conversation => unansweredDirectoryCandidate({
           activityAt: conversation.activityAt ?? conversation.lastActiveAt,
@@ -245,15 +330,19 @@ export function registerUnansweredQuestions(
       const unchecked: UnansweredConversation[] = [];
       for (let index = 0; index < candidates.length; index += 1) {
         const conversation = candidates[index]!;
-        // The budget is checked before a read starts; a read already under way is not cut off.
         if (now() >= deadline) {
           for (const rest of candidates.slice(index)) {
             unchecked.push({ agentId: rest.id, title: rest.title ?? null });
           }
           break;
         }
-        const loaded = await sharedLoad(agents, conversation, useCache);
-        if (!loaded.checked) {
+        let loaded: Loaded | null;
+        try {
+          loaded = await withinDeadline(sharedLoad(agents, conversation, useCache), deadline, now);
+        } catch {
+          loaded = null;
+        }
+        if (loaded === null || !loaded.checked) {
           unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });
           continue;
         }

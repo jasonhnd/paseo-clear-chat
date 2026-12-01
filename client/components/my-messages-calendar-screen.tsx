@@ -794,7 +794,6 @@ export function MyMessagesCalendarScreen({
           tokens={tokens}
           t={t}
           compact={layout.compact}
-          now={nowMs()}
           openAgent={openAgent
             ? agentId => openAgent({ agentId, serverId: host.id })
             : undefined}

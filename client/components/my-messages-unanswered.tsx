@@ -7,13 +7,17 @@ import {
   type UnansweredCardKey,
 } from "../../shared/unanswered-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
-import { nowMs } from "../my-messages-clock";
+import { currentTimers, nowMs } from "../my-messages-clock";
 import {
   createMyMessagesUnansweredFeed,
   emptyUnansweredSnapshot,
   type UnansweredSnapshot,
 } from "../my-messages-unanswered-feed";
-import { listOptionSessions } from "../option-session";
+import {
+  listOptionSessions,
+  optionSessionVersion,
+  subscribeOptionSession,
+} from "../option-session";
 import { getEnhancerPreferences } from "../preferences";
 import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -22,17 +26,21 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
  * "Unanswered questions": the conversations whose latest agent reply asked lettered
  * questions and has not been answered since.
  *
- * The block sits at the top of "What I said", under the search box, and hides itself when
- * there are no rows. The rules that decide a row are in `shared/unanswered-questions.ts`;
- * this module applies the two states only the client knows - a card dismissed with "Not
- * options" and a card still counting down before its answer leaves - and draws the rows.
+ * The block sits at the top of "What I said", under the search box. The rules that decide a
+ * row are in `shared/unanswered-questions.ts`; this module applies the two states only the
+ * client knows - a card dismissed with "Not options" and a card still counting down before
+ * its answer leaves - and draws the rows. It subscribes to the answer-card sessions so a
+ * countdown or dismissal is reflected at once, and runs its own one-minute clock so the
+ * wait label and its thirty-minute emphasis move while the page stays open.
  *
- * Default is expanded with at most five rows; "N more" opens the rest. The header folds the
- * whole block. Waiting time uses the answer card's own clock and copy, including its
- * thirty-minute emphasis.
+ * Visibility follows rule 5: rows, an unchecked conversation, a partial directory, a failed
+ * read or a stale refresh draw the block. With no rows and nothing unfinished it is absent;
+ * with no rows but something unfinished it is one sentence. Default is expanded with at most
+ * five rows; "N more" opens the rest. The header folds the whole block.
  */
 
 export const UNANSWERED_VISIBLE_ROWS = 5;
+const WAIT_TICK_MS = 60_000;
 
 /** The send lifecycle states that mean a card's answer is already on its way. */
 function cardIsSending(row: UnansweredQuestionRow): boolean {
@@ -66,46 +74,97 @@ export interface MyMessagesUnansweredProps {
   tokens: ExtendedThemeTokens;
   t: Translate;
   compact: boolean;
-  now?: number;
   /** Opens the conversation; the caller supplies the same opener the day rows use. */
   openAgent?: (agentId: string) => void;
-  /** Fallback when the host has no navigation: copy the first question's title. */
+  /** Fallback when the host has no navigation: copy the first question's full title. */
   onCopyFallback?: (text: string) => void;
 }
 
-export function MyMessagesUnanswered({ feed, tokens, t, compact, now, openAgent, onCopyFallback }: MyMessagesUnansweredProps) {
+export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCopyFallback }: MyMessagesUnansweredProps) {
   const [snapshot, setSnapshot] = React.useState<UnansweredSnapshot>(() => emptyUnansweredSnapshot());
   const [open, setOpen] = React.useState(true);
   const [showAll, setShowAll] = React.useState(false);
+  const [now, setNow] = React.useState(() => nowMs());
+  // Any answer-card change (draft, dismissal, countdown, send) re-renders the block at once;
+  // the version is the cached snapshot `useSyncExternalStore` compares.
+  React.useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
 
   React.useEffect(() => {
     const session = feed.mount({ publish: setSnapshot });
     return () => session.stop();
   }, [feed]);
 
+  const rows = snapshot.status === "unsupported" ? [] : excludedRows(snapshot.rows);
+  const uncheckedCount = snapshot.unchecked.length;
+  const partial = snapshot.directoryPartial;
+  const failed = snapshot.status === "error";
+  const unfinished = uncheckedCount > 0 || partial || failed;
+  const visible = snapshot.status !== "unsupported" && (rows.length > 0 || unfinished);
+  const stale = snapshot.stale;
+
+  // One slow tick keeps the waited time and its thirty-minute emphasis moving. It runs only
+  // while the block is visible, so a hidden block schedules nothing.
+  React.useEffect(() => {
+    if (!visible) return;
+    const timers = currentTimers();
+    let handle: unknown = null;
+    let stopped = false;
+    const tick = () => {
+      if (stopped) return;
+      setNow(nowMs());
+      handle = timers.set(tick, WAIT_TICK_MS);
+    };
+    handle = timers.set(tick, WAIT_TICK_MS);
+    return () => {
+      stopped = true;
+      if (handle !== null) timers.clear(handle);
+    };
+  }, [visible]);
+
   // A new answer can shrink the list below the "show all" threshold; the extra state must not
   // survive into a different set of rows.
   React.useEffect(() => { setShowAll(false); }, [snapshot.rows.length]);
 
-  if (snapshot.status === "unsupported") return null;
-  const rows = excludedRows(snapshot.rows);
-  if (rows.length === 0) return null;
+  if (!visible) return null;
 
-  const shown = showAll ? rows : rows.slice(0, UNANSWERED_VISIBLE_ROWS);
-  const hiddenCount = rows.length - shown.length;
-  const incomplete = snapshot.unchecked.length > 0 || snapshot.directoryPartial;
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
   const small = { ...muted, fontSize: tokens.fs(11) };
   const warning = { ...muted, color: tokens.warning };
+  const danger = { ...muted, color: tokens.danger };
   const button = { paddingVertical: compact ? 10 : 6, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: tokens.border };
-  const clock = now ?? nowMs();
+  const blockStyle = {
+    gap: 6, paddingVertical: 6, paddingHorizontal: 8, borderRadius: 8,
+    backgroundColor: tokens.surface1, borderWidth: 1, borderColor: tokens.borderSubtle,
+  };
+
+  if (rows.length === 0) {
+    // No rows and something unfinished: one sentence, no header and no list. The count is
+    // named when the answer knows it; a partial directory or a failed read is generic.
+    const notice = failed
+      ? t("myMessages.unanswered.failed")
+      : uncheckedCount > 0
+        ? uncheckedCount === 1
+          ? t("myMessages.unanswered.incompleteOne")
+          : t("myMessages.unanswered.incomplete", { count: uncheckedCount })
+        : t("myMessages.unanswered.partial");
+    return (
+      <View testID="my-messages-unanswered" style={blockStyle}>
+        <Text testID="my-messages-unanswered-incomplete" accessibilityRole="alert" style={stale ? danger : warning}>
+          {notice}
+        </Text>
+      </View>
+    );
+  }
+
+  const shown = showAll ? rows : rows.slice(0, UNANSWERED_VISIBLE_ROWS);
+  const hiddenCount = rows.length - shown.length;
   const title = rows.length === 1
     ? t("myMessages.unanswered.titleOne")
     : t("myMessages.unanswered.title", { count: rows.length });
 
   return (
-    <View testID="my-messages-unanswered" style={{ gap: 6, paddingVertical: 6, paddingHorizontal: 8, borderRadius: 8, backgroundColor: tokens.surface1, borderWidth: 1, borderColor: tokens.borderSubtle }}>
+    <View testID="my-messages-unanswered" style={blockStyle}>
       <Pressable
         testID="my-messages-unanswered-toggle"
         accessibilityRole="button"
@@ -124,13 +183,13 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, now, openAgent,
           <View style={{ gap: 6 }}>
             {shown.map(row => {
               const conversation = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
-              const firstQuestion = unansweredTitlePreview(row.firstQuestionTitle)
-                || t("myMessages.unanswered.untitledQuestion");
+              const firstQuestionFull = row.firstQuestionTitle.trim() || t("myMessages.unanswered.untitledQuestion");
+              const firstQuestion = unansweredTitlePreview(firstQuestionFull);
               const countText = row.questionCount === 1
                 ? t("myMessages.unanswered.questionsOne")
                 : t("myMessages.unanswered.questions", { count: row.questionCount });
-              const waitText = formatWaitText(t, row.askedAt, clock);
-              const waitLong = waitIsLong(row.askedAt, clock);
+              const waitText = formatWaitText(t, row.askedAt, now);
+              const waitLong = waitIsLong(row.askedAt, now);
               const openConversation = openAgent && (() => openAgent(row.agentId));
               return (
                 <Pressable
@@ -141,7 +200,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, now, openAgent,
                   accessibilityHint={openConversation ? t("myMessages.screenOpenHint") : undefined}
                   onPress={() => {
                     if (openConversation) openConversation();
-                    else onCopyFallback?.(firstQuestion);
+                    else onCopyFallback?.(firstQuestionFull);
                   }}
                   style={{ paddingVertical: 7, paddingHorizontal: 8, borderRadius: 8, backgroundColor: tokens.surface0, gap: 3 }}
                 >
@@ -150,7 +209,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, now, openAgent,
                     {waitText ? (
                       <Text
                         testID="my-messages-unanswered-wait"
-                        style={waitLong ? { ...warning, fontWeight: "600" } : small}
+                        style={waitLong ? { ...danger, fontWeight: "600" } : small}
                       >
                         {waitText}
                       </Text>
@@ -184,9 +243,21 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, now, openAgent,
               <Text style={body}>{t("myMessages.unanswered.showLess")}</Text>
             </Pressable>
           ) : null}
-          {incomplete ? (
+          {stale ? (
+            <Text testID="my-messages-unanswered-stale" accessibilityRole="alert" style={warning}>
+              {t("myMessages.unanswered.stale")}
+            </Text>
+          ) : null}
+          {uncheckedCount > 0 ? (
             <Text testID="my-messages-unanswered-incomplete" accessibilityRole="alert" style={warning}>
-              {t("myMessages.unanswered.incomplete")}
+              {uncheckedCount === 1
+                ? t("myMessages.unanswered.incompleteOne")
+                : t("myMessages.unanswered.incomplete", { count: uncheckedCount })}
+            </Text>
+          ) : null}
+          {uncheckedCount === 0 && partial ? (
+            <Text testID="my-messages-unanswered-incomplete" accessibilityRole="alert" style={warning}>
+              {t("myMessages.unanswered.partial")}
             </Text>
           ) : null}
         </>

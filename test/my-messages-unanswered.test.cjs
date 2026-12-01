@@ -226,6 +226,15 @@ function conversation(id, overrides = {}) {
   };
 }
 
+/** The same shape, but active on the real wall clock a hard-budget test runs against. */
+function recentConversation(id, overrides = {}) {
+  return conversation(id, {
+    updatedAt: new Date(Date.now() - MINUTE).toISOString(),
+    lastUserMessageAt: new Date(Date.now() - MINUTE).toISOString(),
+    ...overrides,
+  });
+}
+
 function fakePaseo(entries, pages) {
   const reads = [];
   const paseo = {
@@ -322,20 +331,56 @@ test("a read that fails is named as unchecked, never guessed as answered", async
   assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a", "agent-b"]);
 });
 
-test("the budget stops before the next read and names what was left", async () => {
-  let clock = NOW;
+test("a read past the deadline is cut off and named unchecked", async () => {
+  const pages = new Map([["agent-a", () => new Promise(() => {})]]);
+  const paseo = fakePaseo([recentConversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 40 });
+  const started = Date.now();
+  const answer = await handler({}, { paseo });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1_000, `the answer must not wait for the slow read (${elapsed} ms)`);
+  assert.deepEqual(answer.rows, []);
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a"]);
+});
+
+test("a read slower than the deadline is cut off", async () => {
+  const pages = new Map([["agent-a", () => new Promise(resolve => {
+    setTimeout(() => resolve(tail([assistantRow(TWO, NOW - HOUR)])), 150);
+  })]]);
+  const paseo = fakePaseo([recentConversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 40 });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows, [], "a read that finishes after the deadline is not used");
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a"]);
+});
+
+test("the directory listing is held to the same deadline", async () => {
+  const paseo = {
+    agents: {
+      async list() { return new Promise(() => {}); },
+      ref() { return { timeline: { async refetch() { return tail([]); } } }; },
+    },
+  };
+  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 40 });
+  const started = Date.now();
+  const answer = await handler({}, { paseo });
+  assert.ok(Date.now() - started < 1_000);
+  assert.deepEqual(answer.rows, []);
+  assert.equal(answer.directoryPartial, true);
+  assert.deepEqual(answer.unchecked, []);
+});
+
+test("a slow read leaves the later candidates unchecked", async () => {
   const pages = new Map([
-    ["agent-a", () => { clock += 2_000; return tail([assistantRow(TWO, NOW - HOUR)]); }],
-    ["agent-b", tail([assistantRow(SINGLE, NOW - HOUR)])],
+    ["agent-a", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-b", () => new Promise(() => {})],
     ["agent-c", tail([assistantRow(THREE, NOW - HOUR)])],
   ]);
-  const paseo = fakePaseo([conversation("agent-a"), conversation("agent-b"), conversation("agent-c")], pages);
-  const handler = unansweredHandler({ now: () => clock, cache: false, budgetMs: 1_500 });
+  const paseo = fakePaseo([recentConversation("agent-a"), recentConversation("agent-b"), recentConversation("agent-c")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 50 });
   const answer = await handler({}, { paseo });
   assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
   assert.deepEqual(answer.unchecked.map(row => row.agentId).sort(), ["agent-b", "agent-c"]);
-  assert.ok(answer.readMs >= 2_000);
-  assert.equal(paseo.reads.length, 1);
 });
 
 test("an unchanged page fingerprint reuses the answer without parsing it again", async () => {
@@ -358,6 +403,22 @@ test("an unchanged page fingerprint reuses the answer without parsing it again",
   const third = await handler({}, { paseo });
   assert.deepEqual(third.rows, []);
   assert.equal(serverModule.unansweredCacheStats().computed, 2, "a changed page is parsed again");
+});
+
+test("an in-place rewrite of the same page is parsed again", async () => {
+  const entry = assistantRow("Done. Anything else?", NOW - HOUR);
+  const page = tail([entry]);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([["agent-a", page]]));
+  const handler = unansweredHandler({ now: () => NOW });
+  const first = await handler({}, { paseo });
+  assert.deepEqual(first.rows, []);
+  assert.equal(serverModule.unansweredCacheStats().computed, 1);
+
+  entry.item.text = TWO;
+  const second = await handler({}, { paseo });
+  assert.deepEqual(second.rows.map(row => row.questionCount), [2]);
+  assert.equal(serverModule.unansweredCacheStats().computed, 2,
+    "a reply hash change must invalidate the cached answer");
 });
 
 test("a host without timeline access answers unsupported instead of empty", async () => {
@@ -490,14 +551,14 @@ test("a host without the method publishes unsupported and schedules nothing", as
   const published = [];
   const session = feed.mount({ publish: snapshot => published.push(snapshot) });
   await session.ready;
-  assert.deepEqual(published, [{ status: "unsupported", rows: [], unchecked: [], directoryPartial: false }]);
+  assert.deepEqual(published, [{ status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false }]);
   assert.equal(timers.scheduled.length, 0);
   session.stop();
 });
 
-test("a failed refresh keeps the last good rows, and unchecked is carried through", async t => {
+test("a failed refresh keeps the last good rows and marks them stale", async t => {
   t.after(() => clockModule.setMyMessagesTimers(null));
-  fakeTimers();
+  const timers = fakeTimers();
   let call = 0;
   const feed = feedModule.createMyMessagesUnansweredFeed(async () => {
     call += 1;
@@ -510,6 +571,50 @@ test("a failed refresh keeps the last good rows, and unchecked is carried throug
   assert.deepEqual(published.at(-1).rows, [ROW]);
   assert.deepEqual(published.at(-1).unchecked, [{ agentId: "agent-b", title: "Slow" }]);
   assert.equal(published.at(-1).directoryPartial, true);
+  assert.equal(published.at(-1).stale, false);
+
+  timers.scheduled[0].callback();
+  await flush();
+  assert.equal(published.at(-1).stale, true, "a failed refresh is marked stale");
+  assert.deepEqual(published.at(-1).rows, [ROW], "the last good rows stay");
+  assert.deepEqual(published.at(-1).unchecked, [{ agentId: "agent-b", title: "Slow" }]);
+});
+
+test("a malformed page is unchecked, not a failed answer", async () => {
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", { entries: [null], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null, epoch: "e" }],
+  ]));
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows, []);
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a"]);
+});
+
+test("a ready answer that says unsupported is treated as unsupported", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  const feed = feedModule.createMyMessagesUnansweredFeed(async () => ({
+    status: "ready",
+    snapshot: { rows: [], unchecked: [], directoryPartial: false, unsupported: true, readMs: 0 },
+  }));
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  await session.ready;
+  assert.equal(published.at(-1).status, "unsupported");
+  assert.equal(timers.scheduled.length, 1);
+});
+
+test("a slow read shortens the next wait so the cadence stays sixty seconds", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  const feed = feedModule.createMyMessagesUnansweredFeed(async () => {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    return { status: "ready", snapshot: { rows: [ROW], unchecked: [], directoryPartial: false } };
+  });
+  const session = feed.mount({ publish: () => {} });
+  await session.ready;
+  assert.ok(timers.scheduled[0].ms < 60_000, `next wait ${timers.scheduled[0].ms} ms`);
+  assert.ok(timers.scheduled[0].ms > 59_000, `next wait ${timers.scheduled[0].ms} ms`);
 });
 
 // ---------------------------------------------------------------------------
@@ -565,6 +670,17 @@ function screenRow(index, askedAt = NOW - (index + 1) * HOUR) {
   };
 }
 
+/** A feed that publishes one fixed snapshot, for direct component tests. */
+function staticFeed(snapshot) {
+  return {
+    mount({ publish }) {
+      publish(snapshot);
+      return { ready: Promise.resolve(), stop() {} };
+    },
+    stop() {},
+  };
+}
+
 function screenFixture(t, options = {}) {
   const {
     locale = "en", compact = false, unanswered = async () => unansweredResult([]),
@@ -594,7 +710,8 @@ function screenFixture(t, options = {}) {
   }
   const h = createToolHarness("web", harnessOptions);
   const clock = h.load("client/my-messages-clock.ts");
-  clock.setMyMessagesClock(() => FROZEN);
+  let clockNow = FROZEN;
+  clock.setMyMessagesClock(() => clockNow);
   const timers = { scheduled: [], cleared: [] };
   clock.setMyMessagesTimers({
     set(callback, ms) { timers.scheduled.push({ callback, ms }); return timers.scheduled.length; },
@@ -627,7 +744,7 @@ function screenFixture(t, options = {}) {
   const realTokens = realTheme
     ? h.load("client/components/theme-tokens.ts").buildThemeTokens(DARK_THEME, { ...BASE_PREFERENCES, ...preferences })
     : h.tokens;
-  return { h, draw, all, one, timers, realTokens };
+  return { h, draw, all, one, timers, realTokens, setClock: value => { clockNow = value; } };
 }
 
 async function readyScreen(fixture) {
@@ -700,10 +817,45 @@ test("typing in the search box hides the block", async t => {
   assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
 });
 
-test("no rows hide the whole block, even with a partial read", async t => {
+test("no rows with unchecked conversations shows one sentence and nothing else", async t => {
   const fixture = screenFixture(t, {
-    unanswered: async () => unansweredResult([], { unchecked: [{ agentId: "agent-x", title: "Slow" }], directoryPartial: true }),
+    unanswered: async () => unansweredResult([], {
+      unchecked: [{ agentId: "agent-x", title: "Slow" }, { agentId: "agent-y", title: "Slower" }],
+      directoryPartial: false,
+    }),
   });
+  const tree = await readyScreen(fixture);
+  const block = fixture.one(tree, "my-messages-unanswered");
+  assert.ok(block, "the block must say it is incomplete");
+  const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+  assert.ok(notice);
+  assert.ok(fixture.h.text(notice).includes("2 conversations were not checked"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-toggle"), undefined);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-row"), undefined);
+});
+
+test("no rows with a partial directory shows the generic sentence", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([], { directoryPartial: true }),
+  });
+  const tree = await readyScreen(fixture);
+  const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+  assert.ok(notice);
+  assert.ok(fixture.h.text(notice).includes("Some conversations were not checked"));
+});
+
+test("a first read failure shows the failed sentence", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => { throw new Error("daemon down"); },
+  });
+  const tree = await readyScreen(fixture);
+  const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+  assert.ok(notice);
+  assert.ok(fixture.h.text(notice).includes("could not be read"));
+});
+
+test("no rows and everything checked hides the whole block", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([]) });
   const tree = await readyScreen(fixture);
   assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
 });
@@ -715,10 +867,10 @@ test("an unchecked conversation is named instead of pretending the list is compl
   const tree = await readyScreen(fixture);
   const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
   assert.ok(notice);
-  assert.ok(fixture.h.text(notice).includes("not checked"));
+  assert.ok(fixture.h.text(notice).includes("1 conversation was not checked"));
 });
 
-test("a wait of thirty minutes or more uses the warning colour", async t => {
+test("a wait of thirty minutes or more uses the answer card's danger colour", async t => {
   const fixture = screenFixture(t, {
     realTheme: true,
     unanswered: async () => unansweredResult([
@@ -729,8 +881,45 @@ test("a wait of thirty minutes or more uses the warning colour", async t => {
   const tree = await readyScreen(fixture);
   const waits = fixture.all(tree, "my-messages-unanswered-wait");
   assert.equal(waits.length, 2);
-  assert.equal(waits[0].props.style.color, fixture.realTokens.warning);
+  assert.equal(waits[0].props.style.color, fixture.realTokens.danger);
   assert.equal(waits[1].props.style.color, fixture.realTokens.foregroundMuted);
+});
+
+test("the wait label and its emphasis advance with the block's own clock", async t => {
+  const fixture = screenFixture(t, {
+    realTheme: true,
+    unanswered: async () => unansweredResult([screenRow(0, FROZEN - 20 * MINUTE)]),
+  });
+  let tree = await readyScreen(fixture);
+  assert.ok(fixture.h.text(fixture.one(tree, "my-messages-unanswered-wait")).includes("20 min"));
+  fixture.setClock(FROZEN + 20 * MINUTE);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  tree = fixture.draw();
+  const wait = fixture.one(tree, "my-messages-unanswered-wait");
+  assert.ok(fixture.h.text(wait).includes("40 min"), fixture.h.text(wait));
+  assert.equal(wait.props.style.color, fixture.realTokens.danger);
+});
+
+test("a failed refresh keeps the rows and says they may not be current", async t => {
+  let calls = 0;
+  const fixture = screenFixture(t, {
+    unanswered: async () => {
+      calls += 1;
+      if (calls === 1) return unansweredResult([screenRow(0)]);
+      throw new Error("daemon down");
+    },
+  });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  await flush();
+  tree = fixture.draw();
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1, "the last good rows stay");
+  const stale = fixture.one(tree, "my-messages-unanswered-stale");
+  assert.ok(stale);
+  assert.ok(fixture.h.text(stale).includes("may not be current"));
 });
 
 test("a dismissed card is hidden even before the next poll", async t => {
@@ -743,15 +932,20 @@ test("a dismissed card is hidden even before the next poll", async t => {
   assert.ok(fixture.h.text(tree).includes("Conversation 1"));
 });
 
-test("a live countdown hides the row, and undoing it brings the row back", async t => {
+test("a countdown started after mount hides the row without a feed poll", async t => {
   const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
   const session = fixture.h.load("client/option-session.ts");
   t.after(() => session.abortSendHolds());
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1);
   const at = NOW - HOUR;
   session.publishAssistantReply("agent-0", { at, text: SINGLE });
   session.choose("agent-0", 0, "B", at);
+  const beforeHold = session.optionSessionVersion();
   assert.equal(session.startSendHold("agent-0", at), true);
-  let tree = await readyScreen(fixture);
+  assert.ok(session.optionSessionVersion() > beforeHold, "starting a hold notifies the subscribed block");
+  // No feed publish happened: this redraw is the subscription's re-render.
+  tree = fixture.draw();
   assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined, "a card counting down is not waiting");
   assert.equal(session.cancelSendHold("agent-0", at), true);
   tree = fixture.draw();
@@ -763,7 +957,7 @@ for (const [locale, title, hours] of [
   ["zh-CN", "还没答的题（1）", "2 小时"],
   ["ja", "未回答の質問（1）", "2 時間"],
 ]) {
-  test(`${locale}: the block's own copy is translated`, async t => {
+  test(`${locale}: the block's row copy is translated`, async t => {
     const resources = require(`../client/locales/${locale}.json`);
     const fixture = screenFixture(t, {
       locale,
@@ -776,6 +970,58 @@ for (const [locale, title, hours] of [
     assert.ok(text.includes(hours), hours);
   });
 }
+
+for (const [locale, expected] of [
+  ["en", "2 conversations were not checked"],
+  ["zh-CN", "还有 2 个对话没查完"],
+  ["ja", "2 会話を確認できていません"],
+]) {
+  test(`${locale}: the zero-row incomplete sentence is translated`, async t => {
+    const fixture = screenFixture(t, {
+      locale,
+      unanswered: async () => unansweredResult([], {
+        unchecked: [{ agentId: "agent-x", title: "Slow" }, { agentId: "agent-y", title: "Slower" }],
+      }),
+    });
+    const tree = await readyScreen(fixture);
+    const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+    assert.ok(notice);
+    assert.ok(fixture.h.text(notice).includes(expected), expected);
+    assert.equal(fixture.one(tree, "my-messages-unanswered-toggle"), undefined);
+  });
+}
+
+test("without navigation a row copies the full first-question title", async t => {
+  const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] } });
+  const clock = h.load("client/my-messages-clock.ts");
+  clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
+  t.after(() => {
+    h.unmount();
+    h.dispose();
+    clock.setMyMessagesTimers(null);
+  });
+  const long = "Which deployment plan should the first version use, and on which day?";
+  const copied = [];
+  const Component = h.load("client/components/my-messages-unanswered.tsx").MyMessagesUnanswered;
+  const props = {
+    feed: staticFeed({
+      status: "ready",
+      rows: [{ ...screenRow(0), firstQuestionTitle: long }],
+      unchecked: [],
+      directoryPartial: false,
+      stale: false,
+    }),
+    tokens: h.tokens,
+    t: key => key,
+    compact: false,
+    onCopyFallback: text => copied.push(text),
+  };
+  h.draw({ type: Component, props });
+  const tree = h.draw({ type: Component, props });
+  const row = h.nodes(tree, node => node.props.testID === "my-messages-unanswered-row")[0];
+  row.props.onPress();
+  assert.deepEqual(copied, [long], "the copy holds the whole title, not the shortened row preview");
+});
 
 test("the narrow layout keeps the block at the top without changing the page mode", async t => {
   const fixture = screenFixture(t, {

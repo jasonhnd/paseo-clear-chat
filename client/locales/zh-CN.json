@@ -107,7 +107,11 @@
       "untitledQuestion": "未命名的问题",
       "more": "还有 {{count}} 个",
       "showLess": "收起",
-      "incomplete": "还有对话没查完。",
+      "incomplete": "还有 {{count}} 个对话没查完",
+      "incompleteOne": "还有 1 个对话没查完",
+      "partial": "还有对话没查完",
+      "failed": "这次没能读取，稍后再试",
+      "stale": "刚才没刷新成功，可能不是最新",
       "collapse": "收起还没答的题",
       "expand": "展开还没答的题"
     },

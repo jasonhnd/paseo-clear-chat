@@ -107,7 +107,11 @@
       "untitledQuestion": "Untitled question",
       "more": "{{count}} more",
       "showLess": "Show less",
-      "incomplete": "Some conversations were not checked.",
+      "incomplete": "{{count}} conversations were not checked",
+      "incompleteOne": "1 conversation was not checked",
+      "partial": "Some conversations were not checked",
+      "failed": "The list could not be read. Try again in a moment.",
+      "stale": "The last refresh failed; this may not be current.",
       "collapse": "Collapse unanswered questions",
       "expand": "Expand unanswered questions"
     },

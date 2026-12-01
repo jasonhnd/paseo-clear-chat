@@ -7,13 +7,14 @@ import { currentTimers } from "./my-messages-clock";
  *
  * The page asks once when the block mounts and again every sixty seconds while it stays
  * open; leaving the page stops the timer. There is no background schedule: a daemon that
- * nobody is looking at does no work.
+ * nobody is looking at does no work. The next poll is anchored to the start of the current
+ * one, so a slow read does not stretch the cadence.
  *
  * A refresh keeps the last good rows visible until the new answer arrives, so the block does
- * not blink empty every minute; a failed refresh keeps them too and the next tick retries. A
- * first read that fails, or a host without the method, leaves no rows, and the block hides:
- * `N = 0` hides the whole block. `unchecked` and `directoryPartial` are carried through so
- * the block can say the list is not complete.
+ * not blink empty every minute. A failed refresh keeps them too but marks the snapshot
+ * `stale`, and the block says it may not be current; the next tick retries. A first read
+ * that fails leaves no rows and an error snapshot, which the block reports as a failed read
+ * rather than hiding: an unfinished answer must never look like an empty one.
  */
 
 export const UNANSWERED_REFRESH_MS = 60_000;
@@ -23,10 +24,12 @@ export interface UnansweredSnapshot {
   rows: readonly UnansweredQuestionRow[];
   unchecked: readonly UnansweredConversation[];
   directoryPartial: boolean;
+  /** The last refresh failed; the rows below are the last good answer, not fresh. */
+  stale: boolean;
 }
 
 export function emptyUnansweredSnapshot(): UnansweredSnapshot {
-  return { status: "reading", rows: [], unchecked: [], directoryPartial: false };
+  return { status: "reading", rows: [], unchecked: [], directoryPartial: false, stale: false };
 }
 
 export interface UnansweredFeedMount {
@@ -63,7 +66,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       const session: Session = { stopped: false, timer: null };
       active = session;
       if (!request) {
-        input.publish({ status: "unsupported", rows: [], unchecked: [], directoryPartial: false });
+        input.publish({ status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false });
         return {
           ready: Promise.resolve(),
           stop() {
@@ -77,40 +80,52 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       let settleReady: () => void = () => {};
       const ready = new Promise<void>(resolve => { settleReady = resolve; });
 
-      const schedule = (): void => {
+      const schedule = (elapsedMs: number): void => {
         if (session.stopped) return;
+        // Anchor the next poll to the start of this one, so a slow read does not stretch the
+        // sixty-second cadence into sixty seconds plus that read.
+        const wait = Math.max(0, UNANSWERED_REFRESH_MS - elapsedMs);
         session.timer = currentTimers().set(() => {
           session.timer = null;
           void run();
-        }, UNANSWERED_REFRESH_MS);
+        }, wait);
       };
 
       const run = async (): Promise<void> => {
         if (session.stopped) return;
+        const startedAt = Date.now();
         let next: UnansweredSnapshot;
         try {
           const answer = await request();
-          if (answer.status === "ready") {
+          if (answer.status === "ready" && answer.snapshot.unsupported) {
+            next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
+          } else if (answer.status === "ready") {
             next = {
               status: "ready",
               rows: answer.snapshot.rows,
               unchecked: answer.snapshot.unchecked,
               directoryPartial: answer.snapshot.directoryPartial,
+              stale: false,
             };
             lastReady = next;
           } else if (answer.status === "unsupported") {
-            next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false };
+            next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
           } else {
-            next = { status: "error", rows: [], unchecked: [], directoryPartial: false };
+            next = { status: "error", rows: [], unchecked: [], directoryPartial: false, stale: false };
           }
         } catch {
-          next = { status: "error", rows: [], unchecked: [], directoryPartial: false };
+          next = { status: "error", rows: [], unchecked: [], directoryPartial: false, stale: false };
         }
         if (session.stopped) return;
-        // A failed refresh must not empty a block that already had rows; the next tick retries.
-        input.publish(next.status === "error" && lastReady ? lastReady : next);
+        // A failed refresh keeps the last good rows but marks them stale, so the block can say
+        // it may not be current; the next tick retries.
+        if (next.status === "error" && lastReady) {
+          input.publish({ ...lastReady, stale: true });
+        } else {
+          input.publish(next);
+        }
         settleReady();
-        schedule();
+        schedule(Date.now() - startedAt);
       };
 
       // The block is hidden while this empty reading snapshot is published.

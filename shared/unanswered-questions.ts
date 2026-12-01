@@ -4,7 +4,7 @@ import { questionTitles } from "./decision-ledger";
 import { parseOptionQuestions } from "./option-questions";
 
 /**
- * "Unanswered questions" rules (v1).
+ * "Unanswered questions" rules (v2).
  *
  * Scope: the conversations the "What I said" page already lists.
  *
@@ -12,12 +12,15 @@ import { parseOptionQuestions } from "./option-questions";
  *    carrying `paseo.parent-agent-id` is a child and never a candidate), and archived
  *    conversations are out of scope. A conversation is a candidate only when its latest
  *    activity - its last user message or the host's own update stamp, whichever is later -
- *    is within the last seven days.
+ *    is within the last seven days. A host that touches `updatedAt` for a model or mode
+ *    change can therefore re-enter an old conversation; the activity stamp is accepted as
+ *    the host reports it.
  * 2. A conversation has an unanswered question set when all of these hold:
  *    - its latest agent reply (the last assistant row on the latest timeline page; system
  *      envelopes are not the model's words) is recognized by the shared option-card reader
  *      (`parseOptionQuestions`), and
- *    - that reply's turn has ended: the directory says the agent is not `running`, and
+ *    - that reply's turn has ended: the directory says the agent is not `running`. `error`,
+ *      `closed`, `idle` and `initializing` all count as not running, and
  *    - no user message follows that reply on the page. Any user message after it counts as
  *      a response, whether or not it answers a question; machine envelopes are not the
  *      person's messages and do not count.
@@ -25,18 +28,31 @@ import { parseOptionQuestions } from "./option-questions";
  *    listed, even when an earlier reply carried some.
  * 3. A question set whose card the person dismissed with "Not options" is not listed. That
  *    state lives in the client's preferences, so the client removes those rows after the
- *    answer arrives; the server never guesses it.
+ *    answer arrives; the server never guesses it. The client also subscribes to the
+ *    answer-card sessions, so a dismissal is reflected without waiting for the next poll.
+ *    The stored dismissal list keeps the newest 100 entries (the existing settings cap), so
+ *    a dismissal older than that can reappear.
  * 4. A card whose send is still counting down (or is being sent) is not listed either.
- *    That state lives in the client's answer-card sessions.
- * 5. Presentation: one row per conversation with the conversation title, the number of
+ *    That state lives in the client's answer-card sessions, which the block subscribes to.
+ *    A countdown a reload stopped has no deadline and sends nothing, so that card is
+ *    waiting again.
+ * 5. Display: one row per conversation with the conversation title, the number of
  *    questions, the first question's title (shortened for display) and how long it has
- *    waited, measured from the reply that asked. Rows sort longest wait first. The client
- *    uses the answer card's own wait copy and its thirty-minute emphasis.
- * 6. Budget: one latest-page read per candidate, 1.5 seconds for the whole answer. A
- *    conversation the budget or a failed read leaves unread is named in `unchecked`; the
- *    screen says the list is not complete instead of pretending it is. The page fingerprint
- *    (last row's host identity, timestamp, page count and host epoch) is the cache key: an
- *    unchanged fingerprint reuses the previous answer without parsing the reply again.
+ *    waited, measured from the reply that asked. Rows sort longest wait first. N in the
+ *    title counts conversations, not questions. The wait label follows the answer card's
+ *    own one-minute clock and its thirty-minute danger emphasis while the page stays open.
+ *    The block is drawn when it has a row, an unchecked conversation, a partial directory,
+ *    a failed read, or a stale refresh. With no rows and nothing unfinished it is absent.
+ *    With no rows but something unfinished it is one sentence: the count of unchecked
+ *    conversations when it is known, otherwise a generic partial or failed sentence.
+ * 6. Budget: one latest-page read per candidate and 1.5 seconds is a hard ceiling for the
+ *    whole answer. The directory listing and every timeline read are raced against the
+ *    deadline; a timeline read that loses is named in `unchecked`, and a directory listing
+ *    that loses leaves `directoryPartial` true. The cache key is the page fingerprint
+ *    (last row's host identity, timestamp, page count and host epoch) plus a hash of the
+ *    last agent reply's text, so an unchanged page is not parsed again but an in-place
+ *    rewrite is. A refresh that fails keeps the last rows and marks them stale instead of
+ *    presenting them as current.
  * 7. Not in this feature: an ignore control, notifications, sidebar counts, or answering
  *    from this list.
  */
