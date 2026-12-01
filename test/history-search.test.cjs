@@ -1046,8 +1046,13 @@ test("an archived older message the answer does not show still names the convers
 });
 
 test("a directory user message newer than the timeline is a coverage gap", async t => {
-  const timelineAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  // Same day on purpose: the day check further down finds a user row for the directory's
+  // day, so only the `lastUserMessageAt > latest + 1000` comparison can see this gap.
+  const timelineAt = Date.UTC(2026, 2, 12, 1, 0, 0);
   const userAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  assert.equal(new Date(timelineAt).toISOString().slice(0, 10),
+    new Date(userAt).toISOString().slice(0, 10),
+    "the fixture must stay inside one day, or the day check would catch this gap instead");
   const hermes = createRoot(t, []);
   const entries = [agentEntry({
     id: "claude-agent", title: "Claude build", provider: "claude",
