@@ -6,15 +6,17 @@ import type { HistoryConversation } from "./history-reader";
  * Timeline search cache rules:
  *
  * 1. A cache entry records the user messages read so far, a fingerprint of the latest page
- *    (the last turn's host id/sequence, its timestamp and the page's entry count), and the
- *    cursor for reading further back.
+ *    (the last turn's host id/sequence, its timestamp, the page's entry count and the host
+ *    timeline epoch when one is supplied), and the cursor for reading further back.
  * 2. Every search reads each cached conversation's latest page once and compares the
- *    fingerprint. Equal means reuse; a pure append means read only the new turns; anything
- *    else (rewind, retraction, rewrite) drops that conversation's cache and reads it again.
- *    `lastActiveAt` alone is not the invalidation key.
+ *    fingerprint. Equal means reuse; a pure append means read only the new turns; a changed
+ *    epoch or anything else (rewind, retraction, rewrite) drops that conversation's cache
+ *    and reads it again. `lastActiveAt` alone is not the invalidation key.
  * 3. A conversation cut short by the page budget or deadline keeps its older cursor. Later
  *    searches continue reading backwards within that search's budget until the conversation
- *    is complete, and its name leaves the partial notice.
+ *    is complete, and its name leaves the partial notice. A cursor the host rejects as
+ *    stale is discarded with the entry and the conversation is read again from its latest
+ *    page; a stale answer is never cached as a permanent partial state.
  * 4. Memory is bounded twice: the total cached message count (20,000) and the conversation
  *    count (64), both evicted least-recently-used first. The partial notice names at most
  *    five conversations on screen and counts the rest.
@@ -83,6 +85,8 @@ interface Fingerprint {
   at: number;
   /** Entry count of the page the fingerprint came from. */
   count: number;
+  /** Host timeline epoch when the host provides one; a change invalidates the entry. */
+  epoch: string | null;
 }
 
 interface CacheEntry {
@@ -98,6 +102,12 @@ interface Loaded {
   partial: boolean;
   /** The live timeline answered at least its tail page. */
   authoritative: boolean;
+}
+
+interface PageRead {
+  page: Page | null;
+  /** The host rejected the cursor because its timeline epoch changed. */
+  staleCursor: boolean;
 }
 
 const cache = new Map<string, CacheEntry>();
@@ -174,15 +184,16 @@ function cachePut(
   evict(limitConversations, limitMessages);
 }
 
-async function readPage(timeline: Timeline, cursor?: Cursor): Promise<Page | null> {
+async function readPage(timeline: Timeline, cursor?: Cursor): Promise<PageRead> {
   try {
     const page = await timeline.refetch(cursor
       ? { direction: "before", cursor, projection: "projected" }
       : { direction: "tail", projection: "projected" });
-    if (page.error || page.gap || page.staleCursor) return null;
-    return page;
+    if (page.staleCursor) return { page: null, staleCursor: true };
+    if (page.error || page.gap) return { page: null, staleCursor: false };
+    return { page, staleCursor: false };
   } catch {
-    return null;
+    return { page: null, staleCursor: false };
   }
 }
 
@@ -198,18 +209,29 @@ function entryAt(entry: PageEntry): number {
 }
 
 function pageFingerprint(page: Page): Fingerprint {
+  const epoch = typeof page.epoch === "string" && page.epoch.length > 0 ? page.epoch : null;
   const last = page.entries[page.entries.length - 1];
-  if (!last) return { id: null, seq: 0, at: 0, count: 0 };
+  if (!last) return { id: null, seq: 0, at: 0, count: 0, epoch };
   return {
     id: itemMessageId(last.item),
     seq: Number.isFinite(last.seqStart) ? last.seqStart : 0,
     at: entryAt(last),
     count: page.entries.length,
+    epoch,
   };
 }
 
 function sameFingerprint(left: Fingerprint, right: Fingerprint): boolean {
-  return left.id === right.id && left.seq === right.seq && left.at === right.at && left.count === right.count;
+  return left.id === right.id
+    && left.seq === right.seq
+    && left.at === right.at
+    && left.count === right.count
+    && left.epoch === right.epoch;
+}
+
+/** A host that provides epochs must be read whole when the epoch changes. */
+function epochChanged(left: Fingerprint, right: Fingerprint): boolean {
+  return left.epoch !== null && right.epoch !== null && left.epoch !== right.epoch;
 }
 
 function pageMessages(agentId: string, page: Pick<Page, "entries">): TimelineSearchMessage[] {
@@ -274,21 +296,38 @@ async function readFull(
   maxPages: number,
   deadline: number,
   now: () => number,
-): Promise<{ messages: TimelineSearchMessage[]; olderCursor: Cursor | null; complete: boolean; pages: number }> {
+): Promise<{
+  messages: TimelineSearchMessage[];
+  olderCursor: Cursor | null;
+  complete: boolean;
+  pages: number;
+  staleCursor: boolean;
+}> {
   let messages = pageMessages(agentId, tail);
   let cursor = tail.startCursor;
   let complete = !tail.hasOlder;
   let pages = 1;
+  let staleCursor = false;
   while (!complete && cursor && pages < maxPages && now() < deadline) {
-    const page = await readPage(timeline, cursor);
-    if (!page) break;
+    const read = await readPage(timeline, cursor);
+    if (!read.page) {
+      if (read.staleCursor) staleCursor = true;
+      break;
+    }
+    const page = read.page;
     pages += 1;
     messages = mergeMessages(messages, pageMessages(agentId, page));
     cursor = page.startCursor;
     complete = !page.hasOlder;
     if (page.hasOlder && !cursor) break;
   }
-  return { messages, olderCursor: complete ? null : cursor, complete, pages };
+  return {
+    messages,
+    olderCursor: complete || staleCursor ? null : cursor,
+    complete,
+    pages,
+    staleCursor,
+  };
 }
 
 /**
@@ -317,7 +356,9 @@ async function readAppend(
       if (newerThan(message, cached.fingerprint)) collected.push(message);
     }
     if (!page.hasOlder || !page.startCursor) break;
-    page = await readPage(timeline, page.startCursor);
+    const read = await readPage(timeline, page.startCursor);
+    if (!read.page) return null;
+    page = read.page;
     pages += 1;
   }
   return null;
@@ -330,21 +371,36 @@ async function extendOlder(
   pagesLeft: number,
   deadline: number,
   now: () => number,
-): Promise<{ messages: TimelineSearchMessage[]; olderCursor: Cursor | null; complete: boolean }> {
+): Promise<{
+  messages: TimelineSearchMessage[];
+  olderCursor: Cursor | null;
+  complete: boolean;
+  staleCursor: boolean;
+}> {
   let messages = entry.messages;
   let cursor = entry.olderCursor;
   let complete = entry.complete;
   let pages = 0;
+  let staleCursor = false;
   while (!complete && cursor && pages < pagesLeft && now() < deadline) {
-    const page = await readPage(timeline, cursor);
-    if (!page) break;
+    const read = await readPage(timeline, cursor);
+    if (!read.page) {
+      if (read.staleCursor) staleCursor = true;
+      break;
+    }
+    const page = read.page;
     pages += 1;
     messages = mergeMessages(messages, pageMessages(agentId, page));
     cursor = page.startCursor;
     complete = !page.hasOlder;
     if (page.hasOlder && !cursor) break;
   }
-  return { messages, olderCursor: complete ? null : cursor, complete };
+  return {
+    messages,
+    olderCursor: complete || staleCursor ? null : cursor,
+    complete,
+    staleCursor,
+  };
 }
 
 async function loadConversation(
@@ -364,24 +420,46 @@ async function loadConversation(
   } catch {
     return { messages: [], partial: true, authoritative: false };
   }
-  const tail = await readPage(timeline);
-  if (!tail) {
+  const tailRead = await readPage(timeline);
+  if (!tailRead.page) {
     // The latest page could not be read: do not return a cache that may have outlived a
     // rewind. The conversation is named as partial instead.
     return { messages: [], partial: true, authoritative: false };
   }
+  const tail = tailRead.page;
   const cached = useCache ? cacheGet(conversation.id) : undefined;
   let messages: TimelineSearchMessage[];
   let olderCursor: Cursor | null;
   let complete: boolean;
   let fingerprint = pageFingerprint(tail);
   let pagesUsed = 1;
+  let cacheable = true;
+
+  // A cursor rejected as stale belongs to an earlier timeline epoch. Drop the entry and
+  // read the conversation again from its latest page instead of reporting it partial
+  // forever. A second stale answer from a fresh tail is a host failure, not a cache state;
+  // it is returned as partial without being cached.
+  const rereadFromTail = async (): Promise<boolean> => {
+    const read = await readPage(timeline);
+    if (!read.page) return false;
+    const full = await readFull(timeline, read.page, conversation.id, maxPages, deadline, now);
+    fingerprint = pageFingerprint(read.page);
+    messages = full.messages;
+    olderCursor = full.olderCursor;
+    complete = full.complete;
+    pagesUsed = full.pages;
+    if (full.staleCursor) {
+      cacheable = false;
+      return false;
+    }
+    return true;
+  };
 
   if (cached && sameFingerprint(fingerprint, cached.fingerprint)) {
     messages = cached.messages;
     olderCursor = cached.olderCursor;
     complete = cached.complete;
-  } else if (cached) {
+  } else if (cached && !epochChanged(fingerprint, cached.fingerprint)) {
     const appended = await readAppend(timeline, tail, cached, conversation.id, now, deadline);
     if (appended) {
       messages = appended.messages;
@@ -396,13 +474,22 @@ async function loadConversation(
       olderCursor = full.olderCursor;
       complete = full.complete;
       pagesUsed = full.pages;
+      if (full.staleCursor) {
+        cache.delete(conversation.id);
+        if (!(await rereadFromTail())) cacheable = false;
+      }
     }
   } else {
+    // No entry, or the host rebuilt the timeline under a new epoch: read it whole.
     const full = await readFull(timeline, tail, conversation.id, maxPages, deadline, now);
     messages = full.messages;
     olderCursor = full.olderCursor;
     complete = full.complete;
     pagesUsed = full.pages;
+    if (full.staleCursor) {
+      cache.delete(conversation.id);
+      if (!(await rereadFromTail())) cacheable = false;
+    }
   }
   if (!complete && olderCursor && pagesUsed < maxPages && now() < deadline) {
     const extended = await extendOlder(
@@ -412,8 +499,12 @@ async function loadConversation(
     messages = extended.messages;
     olderCursor = extended.olderCursor;
     complete = extended.complete;
+    if (extended.staleCursor) {
+      cache.delete(conversation.id);
+      if (!(await rereadFromTail())) cacheable = false;
+    }
   }
-  if (useCache) {
+  if (useCache && cacheable) {
     cachePut(conversation.id, { fingerprint, messages, olderCursor, complete }, conversationLimit, messageLimit);
   }
   return { messages, partial: !complete, authoritative: true };

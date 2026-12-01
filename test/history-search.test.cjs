@@ -631,6 +631,65 @@ function statefulTimeline(rows, counter, delay = 0) {
   };
 }
 
+/** A paged timeline with an epoch, where a cursor can be rejected once as stale. */
+function pagedTimeline(state, pageSize = 2) {
+  const page = (rows, epoch) => {
+    const hasOlder = rows.length > 0 && rows[0].seq > 1;
+    return {
+      entries: rows.map(row => timelineEntry(row.text, row.at, row.seq, row.id)),
+      hasOlder,
+      error: null,
+      gap: false,
+      staleCursor: false,
+      startCursor: hasOlder ? { epoch, seq: rows[0].seq } : null,
+      epoch,
+    };
+  };
+  return {
+    agents: {
+      async list() {
+        const at = state.rows.length ? state.rows[state.rows.length - 1].at : Date.UTC(2026, 2, 10);
+        return {
+          entries: [agentEntry({
+            id: "claude-agent", title: "Claude build", provider: "claude",
+            runtimeInfo: { sessionId: null },
+            updatedAt: new Date(at).toISOString(), lastUserMessageAt: new Date(at).toISOString(),
+          })],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch(options) {
+              state.reads += 1;
+              const epoch = state.epoch;
+              if (!options || options.direction === "tail") {
+                return page(state.rows.slice(-pageSize), epoch);
+              }
+              const cursor = options.cursor;
+              if (cursor.epoch !== epoch) {
+                return {
+                  entries: [], hasOlder: false, error: null, gap: false,
+                  staleCursor: true, startCursor: null, epoch,
+                };
+              }
+              if (state.staleOnce?.has(cursor.seq)) {
+                state.staleOnce.delete(cursor.seq);
+                return {
+                  entries: [], hasOlder: false, error: null, gap: false,
+                  staleCursor: true, startCursor: null, epoch,
+                };
+              }
+              return page(state.rows.filter(row => row.seq < cursor.seq).slice(-pageSize), epoch);
+            },
+          },
+        };
+      },
+    },
+  };
+}
+
 test("the cache fingerprint reuses, appends and drops a rewind even with lastActiveAt unchanged", async t => {
   const hermes = createRoot(t, []);
   const firstAt = Date.UTC(2026, 2, 10, 1, 0, 0);
@@ -723,6 +782,90 @@ test("a partial timeline keeps its cursor and completes on a later search", asyn
   assert.deepEqual(second.partialConversations, []);
 });
 
+test("a timeline epoch change re-reads the conversation even when the tail is unchanged", async () => {
+  const at = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const state = {
+    reads: 0,
+    epoch: "e1",
+    rows: [
+      { seq: 1, text: "needle one", at, id: "m1" },
+      { seq: 2, text: "needle two", at: at + 1, id: "m2" },
+      { seq: 3, text: "needle old middle", at: at + 2, id: "m3" },
+      { seq: 4, text: "needle four", at: at + 3, id: "m4" },
+      { seq: 5, text: "needle five", at: at + 4, id: "m5" },
+      { seq: 6, text: "needle six", at: at + 5, id: "m6" },
+    ],
+  };
+  const paseo = pagedTimeline(state);
+  const conversation = {
+    id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at + 5,
+  };
+  const first = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 6 });
+  assert.equal(first.messages.length, 6);
+
+  // A reload rebuilds the timeline under a new epoch; the tail rows are byte-for-byte
+  // unchanged, but a middle turn was rewritten. The epoch must force a whole re-read.
+  state.rows[2].text = "needle fresh middle";
+  state.epoch = "e2";
+  const second = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 6 });
+  assert.equal(second.messages.length, 6);
+  assert.ok(second.messages.some(message => message.text === "needle fresh middle"));
+  assert.ok(!second.messages.some(message => message.text === "needle old middle"),
+    "the cached middle turn did not survive the epoch change");
+});
+
+test("a stale older cursor is dropped and the conversation is read again from its tail", async () => {
+  const at = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const state = {
+    reads: 0,
+    epoch: "e1",
+    staleOnce: new Set([5]),
+    rows: [
+      { seq: 1, text: "needle one", at, id: "m1" },
+      { seq: 2, text: "needle two", at: at + 1, id: "m2" },
+      { seq: 3, text: "needle three", at: at + 2, id: "m3" },
+      { seq: 4, text: "needle four", at: at + 3, id: "m4" },
+      { seq: 5, text: "needle five", at: at + 4, id: "m5" },
+      { seq: 6, text: "needle six", at: at + 5, id: "m6" },
+    ],
+  };
+  const paseo = pagedTimeline(state);
+  const conversation = {
+    id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at + 5,
+  };
+  const first = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 1 });
+  assert.equal(first.messages.length, 2);
+  assert.equal(first.partial, true);
+
+  // The stored cursor is invalid once. A stale cursor is not a host failure: drop the
+  // entry, read the latest page again and finish within this search.
+  const second = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 6 });
+  assert.equal(second.messages.length, 6);
+  assert.equal(second.partial, false, "a stale cursor does not leave the entry partial forever");
+  assert.deepEqual(second.partialConversations, []);
+});
+
+test("a conversation that disappears from the directory is not served from its cache", async () => {
+  const at = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const state = {
+    reads: 0,
+    epoch: "e1",
+    rows: [
+      { seq: 1, text: "needle one", at, id: "m1" },
+      { seq: 2, text: "needle two", at: at + 1, id: "m2" },
+    ],
+  };
+  const paseo = pagedTimeline(state);
+  const conversation = {
+    id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at + 1,
+  };
+  const first = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 2 });
+  assert.equal(first.messages.length, 2);
+  const gone = await timelineModule.collectTimelineSearchMessages(paseo, [], { maxPages: 2 });
+  assert.deepEqual(gone.messages, []);
+  assert.equal(gone.partial, false);
+});
+
 test("the timeline cache evicts by conversation count and total messages", async t => {
   const at = Date.UTC(2026, 2, 10, 1, 0, 0);
   const makePaseo = index => ({
@@ -808,6 +951,26 @@ test("two different messages in the same millisecond stay two rows", async t => 
     { agentId: "a", at: 1, text: "needle beta" },
   ], [], new Map(), "needle");
   assert.equal(idless.total, 2);
+});
+
+test("two identical messages in the same millisecond with different ids stay two rows", async t => {
+  const at = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const hermes = createRoot(t, [
+    { sessionId: "s1", text: "needle same", at },
+    { sessionId: "s1", text: "needle same", at },
+  ]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle");
+  assert.equal(result.total, 2, "the host ids, not the identical text, decide identity");
+  assert.equal(result.results.length, 2);
+
+  // Same rule through the collector: two different ids never collapse on content.
+  const ided = collect([
+    { agentId: "a", at, text: "needle same", id: "m1" },
+    { agentId: "a", at, text: "needle same", id: "m2" },
+  ], [], new Map(), "needle");
+  assert.equal(ided.total, 2);
+  assert.equal(ided.results.length, 2);
 });
 
 test("the decision ledger's old wording is not returned when the live message changed", async t => {

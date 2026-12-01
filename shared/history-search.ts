@@ -440,10 +440,12 @@ export function createSearchCollector(
         if (idKey !== null && decisionIds.has(idKey)) return;
         if (decisionTexts.has(textKey)) return;
         const contentKey = `${message.agentId}\u0000${message.at}\u0000${message.text}`;
+        const hasId = idKey !== null;
         const prior = contentKeys.get(contentKey);
-        // A stored copy without a host id and the live copy with one are the same message;
-        // two id-less copies at the same instant keep separate ordinals above.
-        if (prior && (message.id || prior.hasId)) return;
+        // Exactly one stored copy without a host id and one live copy with an id are the
+        // same message. Two messages that both carry ids keep their own identities even
+        // when their text and instant are equal; two id-less copies keep their ordinals.
+        if (prior && hasId !== prior.hasId) return;
         // Ordinal counts every message at this instant, whether or not it matches, so the
         // identity does not depend on the query.
         const instant = `${message.agentId}\u0000${message.at}`;
