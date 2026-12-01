@@ -145,6 +145,9 @@ export function registerHistorySearch(
       }
 
       const found = collector.finish();
+      // The answer's own hits: an archived instant the answer carries cannot support "older
+      // messages may not have been found", because that message is on screen.
+      const hitInstants = new Set(found.results.map(hit => `${hit.agentId}\u0000${hit.at}`));
       const matchMs = found.matchMs;
       // The calendar's day read calls a conversation unavailable when the directory says
       // the person spoke in a day, but the timeline returned no user message for it. Search
@@ -173,11 +176,17 @@ export function registerHistorySearch(
       if (!timeline.unsupported) {
         for (const conversation of conversations) {
           if (!slowIds.has(conversation.id)) continue;
+          const archived = archiveEarliest.get(conversation.id);
+          // Only an archived instant the answer does not show still speaks for an older turn
+          // the search could not return; an archived message already in the results does not.
+          const evidence = archived !== undefined && hitInstants.has(`${conversation.id}\u0000${archived}`)
+            ? undefined
+            : archived;
           if (timelineCoverageGap(
             conversation.lastUserMessageAt ?? null,
             byAgent.get(conversation.id) ?? [],
             userInstantsByAgent.get(conversation.id) ?? [],
-            archiveEarliest.get(conversation.id),
+            evidence,
             input.timeZone,
           )) {
             coverageGaps.push({ agentId: conversation.id, title: conversation.title ?? null });

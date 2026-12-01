@@ -993,6 +993,58 @@ test("a machine envelope as the last user message is not a coverage gap", async 
   assert.equal(read.unavailable, false, "the day page reads the day as answered");
 });
 
+test("an archived older message the answer shows is not a coverage gap", async t => {
+  const earlyAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const lateAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const home = createHome(t);
+  writeMonth(home, "2026-03", [
+    { key: "a000000000000011", sessionId: "old-session", agentId: "claude-agent", at: earlyAt, text: "needle old" },
+    { key: "a000000000000012", sessionId: "old-session", agentId: "claude-agent", at: lateAt, text: "needle latest" },
+  ]);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(lateAt).toISOString(),
+    lastUserMessageAt: new Date(lateAt).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle latest", lateAt, 1, "m1")], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: hermes, home });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 2, "both the timeline turn and the archived one are hits");
+  assert.deepEqual(result.results.map(hit => hit.text).sort(), ["needle latest", "needle old"]);
+  assert.equal(result.timelinePartial, false, "the answer already shows the older archived message");
+  assert.deepEqual(result.timelinePartialConversations, []);
+});
+
+test("an archived older message the answer does not show still names the conversation", async t => {
+  const earlyAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const lateAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const home = createHome(t);
+  writeMonth(home, "2026-03", [
+    { key: "a000000000000013", sessionId: "old-session", agentId: "claude-agent", at: earlyAt, text: "unrelated old note" },
+  ]);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(lateAt).toISOString(),
+    lastUserMessageAt: new Date(lateAt).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle latest", lateAt, 1, "m1")], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: hermes, home });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 1);
+  assert.equal(result.timelinePartial, true, "the archived turn is not in the answer");
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+});
+
 test("the timeline cache evicts by conversation count and total messages", async t => {
   const at = Date.UTC(2026, 2, 10, 1, 0, 0);
   const makePaseo = index => ({
