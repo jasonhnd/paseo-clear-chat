@@ -38,6 +38,7 @@ export const preferenceOverridesSchema = z.object({
   savedReplies: z.array(z.string()).optional(),
   autoFillAnswer: z.boolean().optional(),
   showAnswerCard: z.boolean().optional(),
+  sendHold: z.boolean().optional(),
   showJumpChips: z.boolean().optional(),
   keepItemLineBreaks: z.boolean().optional(),
   dismissedOptionReplies: z.array(z.object({ agentId: z.string(), at: z.number().finite() })).max(100).optional(),
@@ -57,6 +58,19 @@ export const answerDraftSchema = z.object({
   activeQuestion: z.number().int().min(0).default(0),
   block: z.string().optional(),
   resumed: z.literal(true).optional(),
+  interruptedSend: z.literal(true).optional(),
+  pendingSendText: z.string().optional(),
+  pendingSendPhase: z.enum(["holding", "sending"]).optional(),
+  pendingSendAt: z.number().finite().optional(),
+  pendingSendChoices: z.record(z.string(), z.string()).optional(),
+  ignoredAnswerTimes: z.array(z.number().finite()).optional(),
+  sentAnswer: z.object({
+    text: z.string(),
+    sentAt: z.number().finite(),
+    choices: z.record(z.string(), z.string()).default({}),
+    answerAt: z.number().finite().optional(),
+  }).optional(),
+  sendUnconfirmed: z.literal(true).optional(),
 });
 
 export type AnswerDraft = z.output<typeof answerDraftSchema>;

@@ -131,15 +131,17 @@ function ToggleRow({
   value,
   onChange,
   tokens,
+  first = true,
 }: {
   title: string;
   description: string;
   value: boolean;
   onChange(next: boolean): void;
   tokens: ExtendedThemeTokens;
+  first?: boolean;
 }) {
   return (
-    <View style={[styles.row, styles.toggleRow, styles.firstRow, { borderTopColor: tokens.borderSubtle }]}>
+    <View style={[styles.row, styles.toggleRow, first ? styles.firstRow : null, { borderTopColor: tokens.borderSubtle }]}>
       <View style={styles.toggleText}>
         <Text style={[styles.rowTitle, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
           {title}
@@ -209,6 +211,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           value={preferences.showAnswerCard}
           onChange={(showAnswerCard) => updateEnhancerPreferences({ showAnswerCard })}
           tokens={tokens}
+        />
+        <ToggleRow
+          title={t("settings.sendHold.label")}
+          description={t("settings.sendHold.description")}
+          value={preferences.sendHold !== false}
+          onChange={(sendHold) => updateEnhancerPreferences({ sendHold })}
+          tokens={tokens}
+          first={false}
         />
         <SavedRepliesEditor value={preferences.savedReplies} tokens={tokens} />
       </View>

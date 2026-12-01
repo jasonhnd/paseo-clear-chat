@@ -9,6 +9,10 @@
     "answerCard": {
       "label": "Show an answer card under replies that ask lettered questions",
       "description": "Reload the chat to update existing replies."
+    },
+    "sendHold": {
+      "label": "Hold sends for 5 seconds so you can undo",
+      "description": "The answer leaves after the countdown, or right away when you choose Send now."
     }
   },
   "startup": {
@@ -29,6 +33,10 @@
     "otherEmpty": "Write your answer first",
     "readOnlyStatus": "Answered · read-only",
     "recommended": "Recommended",
+    "waitedLessThanMinute": "Waited <1 min",
+    "waitedMinutes": "Waited {{minutes}} min",
+    "waitedHours": "Waited {{hours}} h",
+    "waitedDays": "Waited {{days}} d",
     "next": "Next",
     "notOptions": "Not options",
     "error": "Could not send: {{reason}}",
@@ -49,6 +57,20 @@
     "currentQuestion": "Q{{question}} · Current question",
     "pillLabel": "Answer {{chosen}}/{{total}}",
     "pillTitle": "Answer card · {{chosen}}/{{total}} answered",
+    "pillLabelWaitUnderMinute": "{{chosen}}/{{total}} · <1m",
+    "pillLabelWaitMinutes": "{{chosen}}/{{total}} · {{minutes}}m",
+    "pillLabelWaitHours": "{{chosen}}/{{total}} · {{hours}}h",
+    "pillLabelWaitDays": "{{chosen}}/{{total}} · {{days}}d",
+    "pillTitleWaitUnderMinute": "Answer card · {{chosen}}/{{total}} answered · waiting <1 min",
+    "pillTitleWaitMinutes": "Answer card · {{chosen}}/{{total}} answered · waiting {{minutes}} min",
+    "pillTitleWaitHours": "Answer card · {{chosen}}/{{total}} answered · waiting {{hours}} h",
+    "pillTitleWaitDays": "Answer card · {{chosen}}/{{total}} answered · waiting {{days}} d",
+    "holdCountdown": "Sending in {{seconds}}s",
+    "holdUndo": "Undo",
+    "holdSendNow": "Send now",
+    "sendInterrupted": "The last send was interrupted; your answer was not sent.",
+    "sendChecking": "Checking whether the answer was sent…",
+    "sendUnconfirmed": "The last send may not have gone through. You can send again.",
     "waitingForReply": "The reply is still running. Answer the card when it finishes."
   },
   "answerStyle": {

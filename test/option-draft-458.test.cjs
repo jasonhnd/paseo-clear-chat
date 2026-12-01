@@ -87,7 +87,7 @@ test("a foreign or malformed draft is dropped without throwing", async t => {
   }
 });
 
-test("drafts are written for their own card only, and cleared once sent", async t => {
+test("drafts are written for their own card only, and a sent card keeps its record", async t => {
   const { s } = fixture(t);
   const store = memoryStore();
   s.setAnswerDraftStore(store);
@@ -105,7 +105,10 @@ test("drafts are written for their own card only, and cleared once sent", async 
   s.choose("a", 1, "A");
   await s.sendAnswer("a");
   await sleep(700);
-  assert.ok(store.clears.includes(s.answerDraftKey("a", 10)), "a sent card clears its draft");
+  const sent = store.writes.filter(([key]) => key === s.answerDraftKey("a", 10)).at(-1)[1];
+  assert.equal(sent.sentAnswer.text, "1B 2A", "the sent record keeps the snapshot");
+  assert.deepEqual(sent.sentAnswer.choices, { 0: "B", 1: "A" }, "the sent record keeps every choice");
+  assert.equal(store.clears.includes(s.answerDraftKey("a", 10)), false, "a sent card keeps its record instead of clearing it");
   s.setAnswerDraftStore(null);
 });
 
