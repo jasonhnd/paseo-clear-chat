@@ -144,6 +144,11 @@ test("the toggle swaps the day's messages for its decisions and back", async t =
   tree = draw();
   assert.equal(all(tree, "my-messages-screen-list").length, 0, "the message list is gone");
   assert.equal(all(tree, "my-messages-decision-card").length, 1);
+  const onToggle = one(tree, "my-messages-decisions-toggle");
+  assert.equal(String(onToggle.props.accessibilityLabel), "Only decisions",
+    "the switch keeps one label when it is on");
+  assert.equal(onToggle.props.accessibilityState.checked, true, "the switch reports itself as on");
+  assert.ok(h.text(onToggle).startsWith("✓ "), `the visible label carries the check mark: ${h.text(onToggle)}`);
   const text = h.text(one(tree, "my-messages-decision-card"));
   for (const expected of ["09:05", "Plan talk", "Which plan?", "You chose A: Basic"]) {
     assert.ok(text.includes(expected), `${expected} missing from ${text}`);
@@ -152,6 +157,10 @@ test("the toggle swaps the day's messages for its decisions and back", async t =
   one(tree, "my-messages-decisions-toggle").props.onPress();
   tree = draw();
   assert.ok(one(tree, "my-messages-screen-list"), "turning the toggle off brings the message list back");
+  const offToggle = one(tree, "my-messages-decisions-toggle");
+  assert.equal(String(offToggle.props.accessibilityLabel), "Only decisions", "the label is the same off");
+  assert.equal(offToggle.props.accessibilityState.checked, false, "the switch reports itself as off");
+  assert.equal(h.text(offToggle), "Only decisions", "the check mark leaves with the switch");
 });
 
 test("the copy control copies the dated line with the conversation and the choice", async t => {
