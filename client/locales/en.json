@@ -85,6 +85,7 @@
       "partial": "Some conversations could not be read, so some decisions may be missing.",
       "choice": "You chose {{letter}}: {{text}}",
       "unmatched": "Answered {{answer}} (question not matched)",
+      "ambiguous": "Answered {{answer}} ({{count}} questions, cannot tell which one)",
       "note": "Added: {{note}}",
       "expand": "Show more",
       "collapse": "Show less",

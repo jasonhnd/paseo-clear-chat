@@ -85,6 +85,7 @@
       "partial": "一部の会話を読めず、決定が欠けている可能性があります。",
       "choice": "選択：{{letter}}：{{text}}",
       "unmatched": "{{answer}} と回答（設問と一致しません）",
+      "ambiguous": "{{answer}} と回答（{{count}} 問あり、どれか特定できません）",
       "note": "補足：{{note}}",
       "expand": "もっと見る",
       "collapse": "閉じる",

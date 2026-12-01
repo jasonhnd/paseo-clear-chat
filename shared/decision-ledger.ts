@@ -16,18 +16,27 @@ import {
  * same option-card reader the card uses, so a question title, a letter and an option's own text
  * mean the same thing here as on screen.
  *
- * What counts as an answer, in one place:
- * - a question number, then any run of spaces and the list punctuation people use
- *   (`. 。 ) ） 、 - : ：`), then a letter: `1A`, `1 A`, `1. A`, `1）A`, `1) A`, `1、A`, `1-A`, `1：A`;
- * - the letter must be one the question really offers, or the card's own "write my own" slot in
- *   the card's own block layout (`1I` then a blank line then `1I：` and the text);
- * - after the letter: end of message, whitespace, punctuation, or another number+letter. A
- *   letter that runs straight into more letters is the start of a word, not an answer;
- * - a letter no question offers, with a space after the number (`1 I think …`) or with no
- *   number at all (a bare `i`), is ordinary prose. Written tight (`1H`) it is kept unmatched,
- *   because it is unmistakably an answer to something;
- * - a bare letter counts only when the whole message is that letter (punctuation allowed) and
- *   the reply asked exactly one question.
+ * What counts as answering a card (rule v2):
+ * 1. The message starts (leading whitespace allowed) with one or more answers. An answer is a
+ *    question number (half or full width), an optional gap, and one Latin letter. The gap is
+ *    whitespace and any of `. 。 ) ） 、 - : ： , ， ; ；`.
+ * 2. The character right after the letter must not be a Latin letter; anything else - space,
+ *    any punctuation including `! ！ ? ？ … （ (`, a CJK character, the end - is fine. One
+ *    exception: when the number and the letter were separated by spaces only, and the letter
+ *    is followed by a space and a Latin word, the whole message is an English sentence and not
+ *    an answer (`1 I think`, `1 a lot`).
+ * 3. Between answers: whitespace, newlines and those same separators. Everything after the
+ *    last answer, once its leading punctuation and whitespace are dropped, is the person's own
+ *    words and belongs to the last question they answered.
+ * 4. The letter must be an option the question really offers, or the card's own "write my own"
+ *    slot in the card's own block layout (`1I` then a blank line then `1I：` and the text). An
+ *    answer written tight whose letter no question offers (`1H`) is kept unmatched.
+ * 5. A bare letter counts only when the whole message is that letter, with nothing but
+ *    whitespace and punctuation around it (`a`, `a.`, `a！`); `a bit.`, `a, because …`, `a b.`
+ *    are prose. With one question it answers that question; with several it is kept as one
+ *    unmatched record that says how many questions it could have meant.
+ * 6. Anything before the answer is not an answer: `选 A` and `就 B 吧` are not read. (Known
+ *    limitation; the release notes must say so.)
  * A letter is never guessed: a numbered answer that names no question is kept as `unmatched`
  * with the person's own words and the letter alone.
  *
@@ -58,6 +67,8 @@ export interface ParsedAnswer {
   parts: AnswerPart[];
   /** Everything after the answers, in the person's own words. */
   prose: string | null;
+  /** The whole message was one letter (rule 5), so the question is not named. */
+  bare: boolean;
 }
 
 /** A decision as the archive stores it, before its key is computed. */
@@ -69,8 +80,11 @@ export interface DecisionRow {
   title: string | null;
   /** The host's message identity when the timeline carried one. */
   messageId: string | null;
-  /** 1-based question number; the number the person wrote when it matched no question. */
+  /** 1-based question number; the number the person wrote when it matched no question; 0 when
+   * a bare letter could belong to any of several. */
   question: number;
+  /** Set when a bare letter answered a card with several questions and none can be chosen. */
+  ambiguousQuestions?: number | null;
   questionTitle: string | null;
   letter: string;
   /** The option's own text, or a custom answer's body. Null when unmatched. */
@@ -99,12 +113,19 @@ export interface ExchangeInput {
   messageId: string | null;
 }
 
-// Newlines and colons separate answers too: people write `1A\n2B` and `1A: 2B`.
-const SEPARATORS = /[ \t\u3000\r\n,，、;；.。:：|/\-()（）]+/;
+/**
+ * Between two answers: whitespace, newlines, and every punctuation people put between them.
+ * `1A！2B` and `1A, 2B` are one message with two answers, so a closing mark cannot end the run.
+ */
+const SEPARATORS = /[ \t\u3000\r\n,，、;；.。:：|/\-()（）!！?？…]+/;
 /** What may sit between a question number and its letter: spaces and list punctuation. */
-const NUMBER_GAP = /[ \t\u3000.。、:：\-()）]+/;
-const TERMINAL = /[.。!！?？]+/;
+const NUMBER_GAP = /[ \t\u3000.。、:：\-()）,，;；]+/;
+const TERMINAL = /[.。!！?？…]+/;
 const DIGIT = /[0-9０-９]/;
+/** A Latin letter, which after an answer letter means that letter started a word. */
+const LATIN = /^[A-Za-z]$/;
+/** The whole message is one letter, with only spaces and punctuation around it. */
+const BARE_LETTER = /^[\s\p{P}]*([A-Za-zＡ-Ｚａ-ｚ])[\s\p{P}]*$/u;
 // A-Z, because a card's "write my own" slot is the letter after its last option: a question
 // with A-H options answers I. Options themselves stay A-H; anything else is unmatched.
 const LETTER = /^[A-Za-zＡ-Ｚａ-ｚ]$/;
@@ -209,53 +230,87 @@ function customBlocksOf(value: string): Map<string, string> | null {
  * (`a`, `a.`, `a (note)`); a letter inside a sentence stays ordinary prose. A numbered answer
  * (`1A`, `2b`) counts with text after it, which becomes the note.
  */
+/**
+ * The token scanner behind rule 1 and 2: numbers followed by a letter, back to back.
+ * Returns where the run of answers ends so the rest of the message can be read as the
+ * person's own words.
+ */
+function scanAnswers(value: string, blocks: Map<string, string> | null): { parts: AnswerPart[]; end: number } | null {
+  const parts: AnswerPart[] = [];
+  let index = 0;
+  let end = 0;
+  while (index < value.length) {
+    const cursor = skipSeparators(value, index);
+    end = cursor;
+    const number = numberAt(value, cursor);
+    if (!number) break;
+    const gapStart = number.next;
+    const letterStart = skipNumberGap(value, gapStart);
+    const letter = letterAt(value, letterStart);
+    if (!letter) break;
+    const after = letterStart + 1;
+    // Rule 2: the letter may not run into another Latin letter - that is the start of a word.
+    const nextChar = value[after];
+    if (nextChar !== undefined && LATIN.test(nextChar)) break;
+    const gap = value.slice(gapStart, letterStart);
+    const spaced = gap.length > 0 && /^[ \t\u3000]*$/.test(gap);
+    // Rule 2's exception: a number and a letter separated only by a space, followed by a
+    // space and a Latin word, is an English sentence (`1 I think`, `1 a lot`), not an answer.
+    if (spaced && latinWordAfterSpace(value, after)) {
+      if (parts.length === 0) return null;
+      break;
+    }
+    let note: string | null = null;
+    let next = after;
+    const parenthetical = parenthesized(value, after);
+    if (parenthetical) {
+      // The card writes `1A (a note)`; that note belongs to this answer, not to the message.
+      note = parenthetical.note;
+      next = parenthetical.next;
+    }
+    const key = `${number.number}${letter}`;
+    parts.push({ number: number.number, letter, spaced, note, custom: blocks?.get(key) ?? null });
+    index = next;
+    end = next;
+  }
+  return parts.length > 0 ? { parts, end } : null;
+}
+
+/** A space, then a word of Latin letters: what makes `1 a lot` an English sentence. */
+function latinWordAfterSpace(value: string, index: number): boolean {
+  let cursor = index;
+  const first = value[cursor];
+  if (first !== " " && first !== "\t" && first !== "\u3000") return false;
+  while (cursor < value.length && (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\u3000")) cursor += 1;
+  return LATIN.test(value[cursor] ?? "");
+}
+
+/**
+ * Read a message as one or more answers.
+ *
+ * Rule 3: whatever follows the last answer, once its leading punctuation and whitespace are
+ * dropped, is the person's own words and belongs to the last question they answered. `1A`,
+ * `1A！`, `1A（预算有限）`, `1A 的话我就不去了`, `1A 2B吧` all record their answers, and the
+ * words after them stay readable on the card.
+ */
 export function parseAnswerText(text: string): ParsedAnswer | null {
   const value = text.trim();
   if (!value) return null;
   const blocks = customBlocksOf(value);
   const head = blocks ? value.slice(0, value.indexOf("\n\n")) : value;
-  const parts: AnswerPart[] = [];
-  let index = 0;
-  while (index < head.length) {
-    let cursor = skipSeparators(head, index);
-    const number = numberAt(head, cursor);
-    if (number) cursor = skipNumberGap(head, number.next);
-    const letter = letterAt(head, cursor);
-    if (!letter) break;
-    // `1 I think …` and `1I` are the same token to the eye but not to a reader: the card and a
-    // typed answer never put a space there, so a spaced number+letter that names no option is
-    // an ordinary sentence.
-    const spaced = number !== null && cursor > number.next;
-    const after = cursor + 1;
-    if (!isTokenEnd(head[after])) break;
-    if (number === null) {
-      // A bare letter is only an answer when the whole message is that letter, with at most
-      // closing punctuation after it.
-      const tail = head.slice(after).trim();
-      const bare = tail === "" || TERMINAL.test(tail);
-      if (!bare) break;
-    }
-    let note: string | null = null;
-    let next = after;
-    const parenthetical = parenthesized(head, after);
-    if (parenthetical) {
-      note = parenthetical.note;
-      next = parenthetical.next;
-    }
-    const key = number ? `${number.number}${letter}` : null;
-    parts.push({
-      number: number?.number ?? null,
-      letter,
-      spaced,
-      note,
-      custom: key === null ? null : blocks?.get(key) ?? null,
-    });
-    index = next;
+  const scanned = scanAnswers(head, blocks);
+  if (scanned) {
+    const prose = head.slice(scanned.end).replace(/^[\s\p{P}]+/u, "").trim();
+    return { parts: scanned.parts, prose: prose.length > 0 ? prose : null, bare: false };
   }
-  if (parts.length === 0) return null;
-  if (blocks) return { parts, prose: null };
-  const prose = head.slice(index).replace(/^[\s,，、;；.。:：|/]+/, "").trim();
-  return { parts, prose: prose.length > 0 ? prose : null };
+  // Rule 5: a bare letter counts only when the whole message is that letter and nothing else.
+  const bare = BARE_LETTER.exec(value)?.[1];
+  if (!bare) return null;
+  return {
+    parts: [{ number: null, letter: normalizedLetter(bare), spaced: false, note: null, custom: null }],
+    prose: null,
+    bare: true,
+  };
 }
 
 /** The letter a card adds after the last option for a custom answer. */
@@ -339,6 +394,8 @@ interface ResolvedPart {
   /** The question's index in the parsed set, or -1 when no question matched. */
   index: number;
   custom: boolean;
+  /** How many questions a bare letter could have meant, when none can be chosen. */
+  ambiguous?: number;
 }
 
 function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPart[] {
@@ -348,7 +405,23 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
     let index = -1;
     if (part.number === null) {
       if (set.questions.length === 1) index = 0;
-      else continue;
+      else {
+        // Rule 5: a bare letter on a card with several questions cannot be placed. Keep it as
+        // one unmatched record and say how many questions it could have meant.
+        if (!set.questions.some(question => question.options.some(option => option.letter === part.letter))) continue;
+        resolved.push({
+          question: 0,
+          questionTitle: null,
+          letter: part.letter,
+          optionText: null,
+          note: null,
+          unmatched: true,
+          index: -1,
+          custom: false,
+          ambiguous: set.questions.length,
+        });
+        continue;
+      }
     } else {
       index = set.questions.findIndex((_, candidate) => questionNumber(set, candidate) === part.number);
     }
@@ -462,6 +535,7 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
     title: input.title,
     messageId: input.messageId,
     question: part.question,
+    ...(part.ambiguous === undefined ? {} : { ambiguousQuestions: part.ambiguous }),
     questionTitle: part.index >= 0 ? titles[part.index] ?? set.questions[part.index]!.title : null,
     letter: part.letter,
     optionText: part.optionText,
@@ -480,12 +554,14 @@ export interface DecisionCopyWords {
   chose(letter: string, text: string): string;
   /** "回了 1A（题目没对上）" and its translations. */
   unmatched(answer: string): string;
+  /** "回了 a（有 3 题，没法确定对哪题）" and its translations. */
+  ambiguous?(answer: string, questions: number): string;
   /** "补充：…" and its translations. */
   note(note: string): string;
 }
 
 export function formatDecisionCopy(
-  decision: Pick<DecisionRow, "letter" | "optionText" | "note" | "questionTitle" | "unmatched" | "question">,
+  decision: Pick<DecisionRow, "letter" | "optionText" | "note" | "questionTitle" | "unmatched" | "question" | "ambiguousQuestions">,
   day: string,
   clock: string,
   conversationTitle: string,
@@ -493,7 +569,11 @@ export function formatDecisionCopy(
 ): string {
   const head = `${day} ${clock} 〈${conversationTitle}〉`;
   if (decision.unmatched) {
-    const unmatched = `${head} ${words.unmatched(`${decision.question}${decision.letter}`)}`;
+    const answer = decision.question === 0 ? decision.letter : `${decision.question}${decision.letter}`;
+    const said = decision.ambiguousQuestions && words.ambiguous
+      ? words.ambiguous(answer, decision.ambiguousQuestions)
+      : words.unmatched(answer);
+    const unmatched = `${head} ${said}`;
     return decision.note?.trim() ? `${unmatched} ${words.note(decision.note.trim())}` : unmatched;
   }
   const title = decision.questionTitle?.trim();

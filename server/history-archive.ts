@@ -153,6 +153,8 @@ export interface BackfillProgress {
   recentDay?: string | null;
   /** The local day the gap reset was last applied, so it happens once a day, not every run. */
   gapResetDay?: string | null;
+  /** The conversation the last batch ended on; the next batch starts after it. */
+  rotation?: string | null;
   /** Conversation id -> the window start its sweep covered. */
   covered: Record<string, number>;
   /** Conversations whose read stopped early, and where the next run must resume. */
@@ -347,6 +349,8 @@ export class HistoryArchive {
         for (const [id, at] of Object.entries(record.covered as Record<string, unknown>)) {
           if (typeof at === "number" && Number.isFinite(at)) covered[id] = at;
         }
+        const day = (field: unknown) => typeof field === "string" && /^\d{4}-\d{2}-\d{2}$/.test(field)
+          ? field : null;
         const resume: Record<string, { epoch: string; seq: number }> = {};
         if (record.resume && typeof record.resume === "object") {
           for (const [id, cursor] of Object.entries(record.resume as Record<string, unknown>)) {
@@ -362,8 +366,9 @@ export class HistoryArchive {
             version: BACKFILL_PROGRESS_VERSION,
             windowDays: record.windowDays,
             lastRunAt: record.lastRunAt,
-            recentDay: typeof record.recentDay === "string" ? record.recentDay : null,
-            gapResetDay: typeof record.gapResetDay === "string" ? record.gapResetDay : null,
+            recentDay: day(record.recentDay),
+            gapResetDay: day(record.gapResetDay),
+            rotation: typeof record.rotation === "string" ? record.rotation : null,
             covered,
             resume,
           },
@@ -969,6 +974,7 @@ function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
     && left.messageId === right.messageId
     && left.title === right.title
     && left.question === right.question
+    && (left.ambiguousQuestions ?? null) === (right.ambiguousQuestions ?? null)
     && left.questionTitle === right.questionTitle
     && left.letter === right.letter
     && left.optionText === right.optionText
@@ -1082,7 +1088,9 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
     && isArchiveInstant(record.at)
     && nullableString(record.messageId)
     && nullableString(record.title)
-    && Number.isInteger(record.question) && (record.question as number) >= 1
+    && Number.isInteger(record.question) && (record.question as number) >= 0
+    && (record.ambiguousQuestions === undefined || record.ambiguousQuestions === null
+      || (Number.isInteger(record.ambiguousQuestions) && (record.ambiguousQuestions as number) >= 2))
     && nullableString(record.questionTitle)
     && typeof record.letter === "string" && /^[A-Z]$/.test(record.letter)
     && nullableString(record.optionText)

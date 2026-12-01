@@ -712,3 +712,67 @@ test("a broken recent pass resets the sweep once a day, so every conversation is
   }
   assert.equal(seen.size, 25, "the reset happens once, so the batch moves on instead of repeating");
 });
+
+test("one run a day still reaches every conversation and keeps a long read's place", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = Array.from({ length: 25 }, (_, index) => conversation(index));
+  const paseo = fakePaseo(conversations);
+  const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
+  fs.mkdirSync(dirname(path), { recursive: true });
+  fs.writeFileSync(path, JSON.stringify({ version: 1, windowDays: 31, lastRunAt: NOW, recentDay: "2026-11-27", gapResetDay: "2026-11-27", covered: {}, resume: {} }));
+
+  const seen = new Set();
+  for (let day = 0; day < 3; day += 1) {
+    const before = paseo.reads.length;
+    await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, {
+      batchSize: 20, recentComplete: false, now: NOW + day * 24 * 60 * 60 * 1000,
+    }));
+    for (const id of paseo.reads.slice(before)) seen.add(id);
+  }
+  assert.equal(seen.size, 25, "the batch rotates from where it stopped, one run a day");
+
+  // A conversation longer than one batch keeps its place across the nightly reset.
+  const longHome = createHome(t);
+  const longArchive = new archiveModule.HistoryArchive({ home: longHome });
+  const longPath = join(longHome, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
+  fs.mkdirSync(dirname(longPath), { recursive: true });
+  fs.writeFileSync(longPath, JSON.stringify({ version: 1, windowDays: 31, lastRunAt: NOW, recentDay: "2026-11-27", gapResetDay: "2026-11-27", covered: {}, resume: {} }));
+  let seq = 20000;
+  const longPaseo = {
+    agents: {
+      async list() {
+        return {
+          entries: [{ agent: { id: "agent-00", title: "Talk", updatedAt: new Date(ANSWER_AT).toISOString(), lastUserMessageAt: new Date(ANSWER_AT).toISOString(), labels: {}, runtimeInfo: { sessionId: "s1" } } }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch(options) {
+              const start = options.cursor?.seq ?? seq;
+              if (start <= 16000) {
+                return { entries: [{ timestamp: new Date(ANSWER_AT).toISOString(), seqStart: 999, item: { type: "user_message", text: "1A", messageId: "answer" } }, { timestamp: new Date(CARD_AT).toISOString(), seqStart: 998, item: { type: "assistant_message", text: REPLY, messageId: "card" } }], hasOlder: false, startCursor: null, error: null, gap: false, staleCursor: false };
+              }
+              return { entries: [{ timestamp: new Date(CARD_AT).toISOString(), seqStart: start, item: { type: "assistant_message", text: "filler", messageId: `f-${start}` } }], hasOlder: true, startCursor: { epoch: "e1", seq: start - 60 }, error: null, gap: false, staleCursor: false };
+            },
+          },
+        };
+      },
+    },
+  };
+  await backfillModule.runDecisionBackfill(options(longArchive, longPaseo, [conversation(0)], {
+    batchSize: 5, recentComplete: false, now: NOW,
+  }));
+  const afterDayOne = JSON.parse(fs.readFileSync(longPath, "utf8"));
+  assert.equal(typeof afterDayOne.resume["agent-00"].seq, "number", "the first batch keeps its place");
+  for (let day = 1; day < 3; day += 1) {
+    await backfillModule.runDecisionBackfill(options(longArchive, longPaseo, [conversation(0)], {
+      batchSize: 5, recentComplete: false, now: NOW + day * 24 * 60 * 60 * 1000,
+    }));
+  }
+  const progress = JSON.parse(fs.readFileSync(longPath, "utf8"));
+  assert.equal(typeof progress.resume["agent-00"]?.seq, "number", "the nightly reset does not send the read back to its tail");
+
+});

@@ -270,6 +270,9 @@ function decisionsOnDay(
       agentId: record.agentId,
       title: record.title,
       question: record.question,
+      ...(record.ambiguousQuestions === undefined || record.ambiguousQuestions === null
+        ? {}
+        : { ambiguousQuestions: record.ambiguousQuestions }),
       questionTitle: record.questionTitle,
       letter: record.letter,
       optionText: record.optionText,

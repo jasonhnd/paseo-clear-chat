@@ -119,6 +119,16 @@ function pendingConversations(
       || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
 }
 
+/** The list from just after `afterId` (wrapping), so repeated runs walk every conversation. */
+function rotateAfter(
+  conversations: readonly HistoryConversation[], afterId: string | null,
+): HistoryConversation[] {
+  if (afterId === null) return [...conversations];
+  const index = conversations.findIndex(conversation => conversation.id === afterId);
+  if (index < 0) return [...conversations];
+  return [...conversations.slice(index + 1), ...conversations.slice(0, index + 1)];
+}
+
 /** The latest day any waiting conversation was active on, never past the sweep's own end. */
 function pendingThroughDay(
   pending: readonly HistoryConversation[], lastDay: string, timeZone: string | null | undefined,
@@ -181,13 +191,18 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
   if (gap && !resetDoneToday) {
     // A day at or before the day before yesterday was never read by a complete recent pass, so
     // every conversation inside the sweep has to be read again, including the ones already
-    // marked covered. The reset happens once per day: repeating it every half hour would keep
-    // the batch on the same newest conversations and starve the rest.
+    // marked covered. Only the "covered" claim is withdrawn: the place an unfinished read had
+    // reached stays, so a conversation longer than one batch is not sent back to its tail
+    // every day and never finishes. The reset happens once per day, and the batch keeps
+    // rotating from where it stopped, so a single run a day still reaches every conversation.
     covered = {};
-    resume = {};
   }
 
-  const batch = pendingConversations(options.conversations, covered, window.from).slice(0, Math.max(1, batchSize));
+  // The batch turns: it starts after the conversation the last run ended on, so the same first
+  // twenty are not read again and again when a day has only one run.
+  const pendingList = pendingConversations(options.conversations, covered, window.from);
+  const rotated = rotateAfter(pendingList, previous?.rotation ?? null);
+  const batch = rotated.slice(0, Math.max(1, batchSize));
   const decisions: DecisionRecord[] = [];
   let scanned = 0;
   for (const conversation of batch) {
@@ -251,6 +266,7 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
     gapResetDay: gap && !resetDoneToday ? today : previous?.gapResetDay ?? null,
     covered,
     resume,
+    rotation: batch.length > 0 ? batch[batch.length - 1]!.id : previous?.rotation ?? null,
   });
   if (!written) log("could not write the decision backfill progress");
   const waiting = pendingConversations(options.conversations, covered, window.from);

@@ -55,10 +55,12 @@ const EIGHT_OPTIONS = [
 ].join("\n");
 
 /**
- * What counts as answering the card, one row per case: the card, the person's message, and the
- * answers it must produce (question number + letter), or none at all.
+ * Rule v2, one row per real message: the card, the person's text, the answers it must produce
+ * (question number + letter; 0 means a bare letter that named no question), and the words that
+ * must stay as the last answer's note.
  */
 const ANSWER_TABLE = [
+  // Rule 1: every separator people type between the number and the letter.
   { card: "two", text: "1A 2B", answers: [[1, "A"], [2, "B"]] },
   { card: "two", text: "1 A 2 B", answers: [[1, "A"], [2, "B"]] },
   { card: "two", text: "1. A 2. B", answers: [[1, "A"], [2, "B"]] },
@@ -67,6 +69,10 @@ const ANSWER_TABLE = [
   { card: "two", text: "1、A 2、B", answers: [[1, "A"], [2, "B"]] },
   { card: "two", text: "1-A 2-B", answers: [[1, "A"], [2, "B"]] },
   { card: "two", text: "1：A 2：B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1，A 2，B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1,A 2,B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1;A 2;B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1；A", answers: [[1, "A"]] },
   { card: "two", text: "1：A", answers: [[1, "A"]] },
   { card: "two", text: "1 ) A", answers: [[1, "A"]] },
   { card: "two", text: "1A2B", answers: [[1, "A"], [2, "B"]] },
@@ -74,26 +80,56 @@ const ANSWER_TABLE = [
   { card: "two", text: "1a 2b", answers: [[1, "A"], [2, "B"]] },
   { card: "two", text: "1A, 2B", answers: [[1, "A"], [2, "B"]] },
   { card: "two", text: "1A。2B。", answers: [[1, "A"], [2, "B"]] },
-  { card: "two", text: "1A and keep it simple", answers: [[1, "A"]] },
-  { card: "two", text: "1A 2B and keep it simple", answers: [[1, "A"], [2, "B"]] },
-  { card: "two", text: "1A 另外……", answers: [[1, "A"]] },
-  { card: "two", text: "1-A 2-B please", answers: [[1, "A"], [2, "B"]] },
-  { card: "one", text: "a", answers: [[1, "A"]] },
-  { card: "one", text: "A.", answers: [[1, "A"]] },
-  { card: "one", text: "a bit about it", answers: [] },
-  { card: "one", text: "a (careful)", answers: [] },
-  { card: "two", text: "a", answers: [] },
-  { card: "two", text: "a 2B", answers: [] },
+  // Rule 2: any punctuation may close an answer.
+  { card: "two", text: "1A!", answers: [[1, "A"]] },
+  { card: "two", text: "1A！", answers: [[1, "A"]] },
+  { card: "two", text: "1A?", answers: [[1, "A"]] },
+  { card: "two", text: "1A？", answers: [[1, "A"]] },
+  { card: "two", text: "1A…", answers: [[1, "A"]] },
+  { card: "two", text: "1A！2B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1A！ 2B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1A 2B！", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1A（预算有限）", answers: [[1, "A"]], note: "预算有限" },
+  { card: "two", text: "1A（保留旧方案）", answers: [[1, "A"]], note: "保留旧方案" },
+  { card: "two", text: "1A 2B（补充）", answers: [[1, "A"], [2, "B"]], note: "补充" },
+  // Rule 3: the words after the last answer belong to the last question.
+  { card: "two", text: "1A and keep it simple", answers: [[1, "A"]], note: "and keep it simple" },
+  { card: "two", text: "1A 2B and keep it simple", answers: [[1, "A"], [2, "B"]], note: "and keep it simple" },
+  { card: "two", text: "1A 另外……", answers: [[1, "A"]], note: "另外……" },
+  { card: "two", text: "1-A 2-B please", answers: [[1, "A"], [2, "B"]], note: "please" },
+  { card: "two", text: "1A吧", answers: [[1, "A"]], note: "吧" },
+  { card: "two", text: "1A 2B吧", answers: [[1, "A"], [2, "B"]], note: "吧" },
+  { card: "two", text: "1A 的话我就不去了", answers: [[1, "A"]], note: "的话我就不去了" },
+  // Rule 2's exception: an English sentence starting with a number and a letter.
   { card: "eight", text: "1 I think we should wait", answers: [] },
   { card: "eight", text: "1 i am not sure yet", answers: [] },
-  { card: "eight", text: "i", answers: [] },
-  { card: "eight", text: "I", answers: [] },
+  { card: "eight", text: "1 a lot better", answers: [] },
+  // Rule 4: a letter the card does not offer.
   { card: "two", text: "1 Z", answers: [] },
   { card: "two", text: "1H", answers: [[1, "H"]] },
-  { card: "two", text: "1H (because budget)", answers: [[1, "H"]] },
+  { card: "two", text: "1H (because budget)", answers: [[1, "H"]], note: "because budget" },
   { card: "eight", text: "1I\n\n1I：\nmy own plan", answers: [[1, "I"]] },
   { card: "eight", text: "1I", answers: [[1, "I"]] },
   { card: "eight", text: "1 C", answers: [[1, "C"]] },
+  // Rule 5: a bare letter, and only when the whole message is that letter.
+  { card: "one", text: "a", answers: [[1, "A"]] },
+  { card: "one", text: "A.", answers: [[1, "A"]] },
+  { card: "one", text: "a!", answers: [[1, "A"]] },
+  { card: "one", text: "a?", answers: [[1, "A"]] },
+  { card: "one", text: "a bit about it", answers: [] },
+  { card: "one", text: "a bit. Actually no.", answers: [] },
+  { card: "one", text: "a lot. Go ahead.", answers: [] },
+  { card: "one", text: "a, because it's better.", answers: [] },
+  { card: "one", text: "a b.", answers: [] },
+  { card: "one", text: "a (careful)", answers: [] },
+  { card: "two", text: "a", answers: [[0, "A"]] },
+  { card: "two", text: "a 2B", answers: [] },
+  { card: "eight", text: "i", answers: [] },
+  { card: "eight", text: "I", answers: [] },
+  // Rule 6: words before the answer are not an answer.
+  { card: "two", text: "选 A", answers: [] },
+  { card: "two", text: "就 B 吧", answers: [] },
+  // Things that look like answers and are not.
   { card: "one", text: "1.5 kg", answers: [] },
   { card: "one", text: "2026 plans", answers: [] },
   { card: "two", text: "1A 1B", answers: [[1, "A"]] },
@@ -112,7 +148,19 @@ test("the answer grammar reads the table of accepted and rejected messages", () 
       row.answers,
       `${JSON.stringify(row.text)} on the ${row.card} card`,
     );
+    if ("note" in row) {
+      assert.equal(decisions.at(-1)?.note ?? null, row.note, `note of ${JSON.stringify(row.text)}`);
+    }
   }
+});
+
+test("a bare letter on a card with several questions is kept, not guessed", () => {
+  const decisions = exchange(TWO_QUESTIONS, "a");
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].unmatched, true);
+  assert.equal(decisions[0].ambiguousQuestions, 2);
+  assert.equal(decisions[0].question, 0);
+  assert.equal(decisions[0].letter, "A");
 });
 
 test("a message in the card's own layout maps every letter to its question", () => {
@@ -179,10 +227,6 @@ test("a letter the question does not offer stays unmatched and names the questio
   assert.equal(decisions[0].question, 1);
   assert.equal(decisions[0].questionTitle, "Which plan?");
   assert.equal(decisions[0].optionText, null);
-});
-
-test("a bare letter with more than one question is not a decision", () => {
-  assert.deepEqual(exchange(TWO_QUESTIONS, "a"), []);
 });
 
 test("an answer-shaped message with no card before it is not a decision", () => {
@@ -252,6 +296,7 @@ test("answers on separate lines and after a colon are all read", () => {
       { number: 2, letter: "B", spaced: false, note: null, custom: null },
     ],
     prose: null,
+    bare: false,
   });
   const lines = exchange(TWO_QUESTIONS, "1A\n2B\nplease keep it simple");
   assert.deepEqual(lines.map(decision => [decision.letter, decision.note]), [["A", null], ["B", "please keep it simple"]]);

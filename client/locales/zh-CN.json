@@ -85,6 +85,7 @@
       "partial": "有些对话没读全，部分决定可能没记上。",
       "choice": "你选的：{{letter}}：{{text}}",
       "unmatched": "回了 {{answer}}（题目没对上）",
+      "ambiguous": "回了 {{answer}}（有 {{count}} 题，没法确定对哪题）",
       "note": "补充：{{note}}",
       "expand": "展开",
       "collapse": "收起",

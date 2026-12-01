@@ -47,6 +47,7 @@ export function DecisionCard({
   const copyText = formatDecisionCopy(decision, day, time, title, {
     chose: (letter, text) => t("myMessages.decisions.copyChoice", { letter, text }),
     unmatched: value => t("myMessages.decisions.copyUnmatched", { answer: value }),
+    ambiguous: (value, count) => t("myMessages.decisions.ambiguous", { answer: value, count }),
     note: value => t("myMessages.decisions.copyNote", { note: value }),
   });
   return (
@@ -85,7 +86,9 @@ export function DecisionCard({
         ) : null}
         {decision.unmatched ? (
           <Text testID="my-messages-decision-unmatched" style={body}>
-            {t("myMessages.decisions.unmatched", { answer })}
+            {decision.ambiguousQuestions
+              ? t("myMessages.decisions.ambiguous", { answer: decision.letter, count: decision.ambiguousQuestions })
+              : t("myMessages.decisions.unmatched", { answer })}
           </Text>
         ) : (
           <Text testID="my-messages-decision-choice" style={body} numberOfLines={expanded ? undefined : 2}>

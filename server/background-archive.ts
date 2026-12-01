@@ -63,7 +63,7 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   const batchSize = options.backfillBatchSize;
   if (active.length === 0) {
     const backfill = await runDecisionBackfill({
-      archive, paseo, conversations, now, batchSize, timeZone, log, recentComplete: true,
+      archive, paseo, conversations, now, batchSize, timeZone, log, recentComplete: !directoryPartial,
     });
     return { messages: 0, decisions: 0, skipped: "nothing-active", backfill };
   }

@@ -115,7 +115,9 @@ export const historyDecisionSchema = z.object({
   at: z.number().finite(),
   agentId: z.string(),
   title: z.string().nullable(),
-  question: z.number().int().positive(),
+  question: z.number().int().nonnegative(),
+  /** Set when a bare letter answered a card with several questions; the count of them. */
+  ambiguousQuestions: z.number().int().positive().nullable().optional(),
   questionTitle: z.string().nullable(),
   letter: z.string().min(1).max(1),
   optionText: z.string().nullable(),
