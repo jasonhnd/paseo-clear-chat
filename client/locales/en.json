@@ -69,6 +69,8 @@
     "holdUndo": "Undo",
     "holdSendNow": "Send now",
     "sendInterrupted": "The last send was interrupted; your answer was not sent.",
+    "sendChecking": "Checking whether the answer was sent…",
+    "sendUnconfirmed": "The last send may not have gone through. You can send again.",
     "waitingForReply": "The reply is still running. Answer the card when it finishes."
   },
   "answerStyle": {

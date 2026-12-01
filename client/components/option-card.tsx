@@ -595,7 +595,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const waitedColor = waitedLong ? tokens.danger : tokens.foregroundMuted;
   const holdSeconds = holding ? Math.min(SEND_HOLD_MS / 1000, Math.max(0, sendHoldRemaining(agentId, at, now) ?? 0)) : 0;
   const sendHoldEnabled = preferences.sendHold !== false;
-  const showInterrupted = session.interruptedSend && !holding && !readOnly && !session.sending && session.sendState !== "sending";
+  const showChecking = session.sendState === "sending" && session.restoredSendCheck === true;
+  const showUnconfirmed = session.sendUnconfirmed === true && !holding && !readOnly && !session.sending && session.sendState !== "sending";
+  const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
   const answer = answerText(agentId, at);
   const answeredCount = session.set.questions.filter((_, i) => session.choices[i] !== undefined || session.customConfirmed[i] !== undefined).length;
@@ -953,7 +955,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }).catch(() => setResumeRetry(true)); }} style={{ minHeight: 44, justifyContent: "center" }}><Text>{t("answerCard.continueAnswering")}</Text></Pressable> : null}
           {resumeRetry ? <Text testID="option-resume-retry" accessibilityRole="alert">{t("answerCard.tryAgain")}</Text> : null}
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
-          {!readOnly && !session.sending ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
+          {!readOnly && !session.sending && session.sendState !== "sending" && !holding ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
           </>;
           if (!pinnedPopover) return <View testID="option-tabs" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>{tabs}</View>;
           // A long card can name twelve questions; wrapped tabs would eat the whole card, so in
@@ -963,6 +965,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
         {pinnedPopover ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}
         {waitedLabel ? <Text testID="option-waited" style={{ ...muted, color: waitedColor }}>{waitedLabel}</Text> : null}
+        {showChecking ? <Text testID="option-send-checking" accessibilityRole="alert" style={{ ...muted, color: tokens.foregroundMuted }}>{t("answerCard.sendChecking")}</Text> : null}
+        {showUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendUnconfirmed")}</Text> : null}
         {showInterrupted ? <Text testID="option-send-interrupted" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendInterrupted")}</Text> : null}
         {(() => {
           const body = readOnly && Platform.OS === "web" ? <View style={{ backgroundColor: tokens.surface1 }} ref={(node: View | null) => {

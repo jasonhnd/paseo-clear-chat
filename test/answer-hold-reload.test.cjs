@@ -118,3 +118,132 @@ test("an old draft without the marker restores without the interruption notice",
   const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens } });
   assert.equal(byId(h, tree, "option-send-interrupted"), undefined);
 });
+
+for (const [label, skew] of [
+  ["own message timestamp earlier than local time", -60_000],
+  ["own message timestamp later than local time", 5_000],
+]) {
+  test(`M3: a confirmed send restores its snapshot and choices after a reload (${label})`, async t => {
+    const drafts = {};
+    const first = reloadFixture(t, drafts);
+    first.s.setOptionSender(async (agentId, text) => {
+      first.s.publishUserMessage(agentId, Date.now() + skew, text);
+      await sleep(20);
+    });
+    first.s.choose("a", 0, "A");
+    first.s.choose("a", 1, "B");
+    assert.equal(first.s.startSendHold("a", 10, 20), true);
+    first.s.publishUserMessage("a", 11, "hold on, one more thing");
+    await sleep(220);
+    const sentState = first.s.getOptionSessionAt("a", 10);
+    assert.equal(sentState.sendState, "sent");
+    const stored = drafts[first.s.answerDraftKey("a", 10)];
+    assert.equal(stored.sentAnswer.text, "1A 2B", "the sent record carries the snapshot");
+    assert.deepEqual(stored.sentAnswer.choices, { 0: "A", 1: "B" }, "the sent record carries every choice");
+    first.h.dispose();
+    first.h.unmount();
+
+    const second = reloadFixture(t, drafts);
+    // The timeline replays out of order around the card: an assistant reply, the
+    // hold-window message, then the card's own answer.
+    second.s.publishAssistantReply("a", { at: 11, text: "Still working on it." });
+    second.s.publishUserMessage("a", 11, "hold on, one more thing");
+    second.s.publishUserMessage("a", Date.now() + skew, "1A 2B");
+    const restored = second.s.getOptionSessionAt("a", 10);
+    assert.equal(restored.sendState, "sent", "the persisted record wins over the timeline");
+    assert.equal(restored.readOnly, true);
+    assert.equal(restored.answeredText, "1A 2B");
+    assert.deepEqual(restored.choices, { 0: "A", 1: "B" });
+    assert.equal(restored.followupStatus, undefined);
+    const tree = second.h.draw({ type: second.Card, props: { agentId: "a", at: 10, tokens: second.h.tokens } });
+    assert.equal(second.h.text(byId(second.h, tree, "option-answered")), "Answered in the chat: 1A 2B");
+  });
+}
+
+test("S13: a restored countdown accepts a different answer typed in the chat", async t => {
+  const drafts = {};
+  const first = reloadFixture(t, drafts);
+  first.s.setOptionSender(async () => {});
+  first.s.choose("a", 0, "A");
+  first.s.choose("a", 1, "B");
+  assert.equal(first.s.startSendHold("a", 10, 60_000), true);
+  await sleep(30);
+  first.h.dispose();
+  first.h.unmount();
+
+  const second = reloadFixture(t, drafts);
+  second.s.publishUserMessage("a", 11, "hold on, one more thing");
+  second.s.publishUserMessage("a", 12, "2A 1B");
+  const session = second.s.getOptionSessionAt("a", 10);
+  assert.equal(session.answeredText, "2A 1B", "the typed answer is the answer");
+  assert.deepEqual(session.choices, { 0: "B", 1: "A" });
+  assert.equal(session.readOnly, true);
+  assert.equal(session.interruptedSend, false, "the old countdown's snapshot is no longer pending");
+  const tree = second.h.draw({ type: second.Card, props: { agentId: "a", at: 10, tokens: second.h.tokens } });
+  assert.equal(second.h.text(byId(second.h, tree, "option-answered")), "Answered in the chat: 2A 1B");
+});
+
+test("abortSendHolds during a countdown leaves a restorable interrupted draft", async t => {
+  const drafts = {};
+  const first = reloadFixture(t, drafts);
+  first.s.setOptionSender(async () => {});
+  first.s.choose("a", 0, "A");
+  first.s.choose("a", 1, "B");
+  assert.equal(first.s.startSendHold("a", 10, 60_000), true);
+  await sleep(30);
+  first.s.abortSendHolds();
+  first.h.dispose();
+  first.h.unmount();
+
+  const second = reloadFixture(t, drafts);
+  const session = second.s.getOptionSessionAt("a", 10);
+  assert.equal(session.sendState, "idle");
+  assert.equal(session.interruptedSend, true);
+  assert.equal(session.readOnly, false);
+  assert.deepEqual(session.choices, { 0: "A", 1: "B" });
+  assert.equal(session.holdUntil, null);
+});
+
+test("abortSendHolds during a send restores the checking state", async t => {
+  const drafts = {};
+  const first = reloadFixture(t, drafts);
+  first.s.setOptionSender(async () => { await sleep(60_000); });
+  first.s.choose("a", 0, "A");
+  first.s.choose("a", 1, "B");
+  assert.equal(first.s.startSendHold("a", 10, 20), true);
+  await sleep(60);
+  assert.equal(first.s.getOptionSessionAt("a", 10).sendState, "sending");
+  first.s.abortSendHolds();
+  first.h.dispose();
+  first.h.unmount();
+
+  const second = reloadFixture(t, drafts);
+  const session = second.s.getOptionSessionAt("a", 10);
+  assert.equal(session.sendState, "sending");
+  assert.equal(session.restoredSendCheck, true);
+  assert.equal(second.s.startSendHold("a", 10, 20), false);
+});
+
+test("a real in-flight send that resolves after dispose leaves a sent record", async t => {
+  const drafts = {};
+  const first = reloadFixture(t, drafts);
+  let release;
+  first.s.setOptionSender(() => new Promise(resolve => { release = resolve; }));
+  first.s.choose("a", 0, "A");
+  first.s.choose("a", 1, "B");
+  assert.equal(first.s.startSendHold("a", 10, 20), true);
+  await sleep(150);
+  assert.equal(first.s.getOptionSessionAt("a", 10).sendState, "sending");
+  first.h.dispose();
+  first.h.unmount();
+  release();
+  await sleep(40);
+  const stored = drafts[first.s.answerDraftKey("a", 10)];
+  assert.equal(stored.sentAnswer.text, "1A 2B", "the late success is persisted");
+
+  const second = reloadFixture(t, drafts);
+  const restored = second.s.getOptionSessionAt("a", 10);
+  assert.equal(restored.sendState, "sent");
+  assert.equal(restored.answeredText, "1A 2B");
+  assert.deepEqual(restored.choices, { 0: "A", 1: "B" });
+});

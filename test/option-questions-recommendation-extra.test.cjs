@@ -16,7 +16,10 @@ test("the explicit recommendation markers name the option", () => {
   const forms = [
     ["zh 推荐", "推荐：B"],
     ["zh 推荐 space", "推荐 B"],
+    ["zh 推荐 no separator", "推荐B"],
     ["zh 推荐选", "推荐选 B"],
+    ["zh 推荐选 no separator", "推荐选B"],
+    ["zh 推荐 selection no separator", "推荐选B。"],
     ["zh parenthesised prefix", "（团队）推荐：B"],
     ["zh bare prefix", "团队推荐：B"],
     ["zh short Latin prefix", "AI 推荐：B"],
@@ -28,6 +31,8 @@ test("the explicit recommendation markers name the option", () => {
     ["en Recommended", "Recommended: B"],
     ["en Recommended space", "Recommended B"],
     ["en Recommendation", "Recommendation: B"],
+    ["en Recommend no colon", "Recommend B"],
+    ["en Recommend no colon period", "Recommend B."],
     ["en I recommend", "I recommend B"],
     ["ja おすすめ", "おすすめ：B"],
     ["ja おすすめ space", "おすすめ B"],
@@ -46,8 +51,10 @@ test("the explicit recommendation markers name the option", () => {
 test("a marker may end in punctuation or one parenthetical note", () => {
   for (const [label, line] of [
     ["zh period", "推荐：B。"],
+    ["zh bare period", "推荐B。"],
     ["zh note", "推荐：B（更稳）"],
     ["en period", "Recommended: B."],
+    ["en bare period", "Recommend B."],
     ["en note", "Recommended: B (because it ships today)"],
     ["ja note", "推奨：B（速い）"],
   ]) {
@@ -55,6 +62,9 @@ test("a marker may end in punctuation or one parenthetical note", () => {
     assert.ok(set, label);
     assert.deepEqual(recommendedLetters(set), ["B"], label);
   }
+  const first = single("推荐A。");
+  assert.ok(first);
+  assert.deepEqual(recommendedLetters(first), ["A"], "a separator-free marker can name the first option");
 });
 
 test("an option's own marker works in all three languages", () => {
