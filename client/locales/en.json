@@ -81,6 +81,8 @@
       "only": "Only decisions",
       "showAll": "Show every message",
       "monthCount": "Decisions this month: {{count}}",
+      "monthCountPending": "Decisions this month: {{count}}+",
+      "partial": "Some conversations could not be read, so some decisions may be missing.",
       "choice": "You chose {{letter}}: {{text}}",
       "unmatched": "Answered {{answer}} (question not matched)",
       "note": "Added: {{note}}",

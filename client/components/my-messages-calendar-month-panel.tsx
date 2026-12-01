@@ -35,6 +35,8 @@ export interface MonthPanelProps {
   /** Questions the person answered this month; `decisionsKnown` says whether it is real. */
   decisions: number;
   decisionsKnown: boolean;
+  /** The sweep still covers some of this month's days, so the number is a lower bound. */
+  decisionsPending: boolean;
   compact: boolean;
   locale: string;
   tokens: ExtendedThemeTokens;
@@ -60,7 +62,7 @@ function formatCount(locale: string, value: number): string {
 
 export function MonthPanel({
   title, summary, conversations, filterAgentId, onToggleFilter, incomplete, rankingState,
-  decisions, decisionsKnown, compact, locale, tokens, t,
+  decisions, decisionsKnown, decisionsPending, compact, locale, tokens, t,
 }: MonthPanelProps) {
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
@@ -156,7 +158,9 @@ export function MonthPanel({
       </View>
       {decisionsKnown ? (
         <Text testID="my-messages-calendar-month-decisions" style={muted}>
-          {t("myMessages.decisions.monthCount", { count: decisions })}
+          {decisionsPending
+            ? t("myMessages.decisions.monthCountPending", { count: decisions })
+            : t("myMessages.decisions.monthCount", { count: decisions })}
         </Text>
       ) : null}
       {incomplete ? (

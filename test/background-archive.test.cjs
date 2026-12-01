@@ -30,7 +30,8 @@ function createHome(t) {
   return home;
 }
 
-function createRoot(t) {
+/** A Hermes database holding the person's rows at the given instants. */
+function createRoot(t, instants = [ANSWER_AT]) {
   const root = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-background-hermes-"));
   assert.equal(resolve(root).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Hermes root must live outside the repository");
@@ -53,10 +54,12 @@ function createRoot(t) {
     );
   `);
   db.prepare("INSERT INTO sessions (id) VALUES (?)").run("s1");
-  db.prepare(`
-    INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_metadata)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run("s1", "user", "1A", ANSWER_AT / 1000, 1, 0, null);
+  for (const [index, at] of instants.entries()) {
+    db.prepare(`
+      INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_metadata)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run("s1", "user", index === 0 ? "1A" : `message ${index}`, at / 1000, 1, 0, null);
+  }
   db.close();
   return hermes;
 }
@@ -159,4 +162,38 @@ test("a pass with nothing active since yesterday reads nothing", async t => {
   // The sweep still walks the past even when the last two days are quiet, and records its place.
   assert.equal(result.backfill.scanned, 1);
   assert.equal(fs.existsSync(stored(home, "decisions-backfill.json")), true);
+});
+
+test("the pass reads yesterday as well as today, so the last minutes before midnight are kept", async t => {
+  const home = createHome(t);
+  // 2026-11-30 12:00 and 2026-12-01 09:00 in Tokyo; the run happens at 20:00 on the 1st.
+  const yesterdayNoon = Date.UTC(2026, 10, 30, 3, 0);
+  const todayMorning = Date.UTC(2026, 11, 1, 0, 0);
+  const hermes = createRoot(t, [yesterdayNoon, todayMorning]);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const result = await background.archiveRecent({
+    archive, paseo: fakePaseo(todayMorning), root: hermes, now: () => NOW, timeZone: "Asia/Tokyo", log: () => {},
+  });
+  assert.equal(result.messages, 2, "both days were read");
+  const texts = [
+    ...JSON.parse(fs.readFileSync(stored(home, "messages-2026-11.json"), "utf8")).messages,
+    ...JSON.parse(fs.readFileSync(stored(home, "messages-2026-12.json"), "utf8")).messages,
+  ].map(message => message.text).sort();
+  assert.deepEqual(texts, ["1A", "message 1"]);
+});
+
+test("a message written just before midnight is kept by the run just after it", async t => {
+  const home = createHome(t);
+  // 2026-11-30 23:50 in Tokyo, archived by a run at 2026-12-01 00:10 in Tokyo.
+  const lateAt = Date.UTC(2026, 10, 30, 14, 50);
+  const justAfterMidnight = Date.UTC(2026, 10, 30, 15, 10);
+  const hermes = createRoot(t, [lateAt]);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const result = await background.archiveRecent({
+    archive, paseo: fakePaseo(justAfterMidnight), root: hermes, now: () => justAfterMidnight,
+    timeZone: "Asia/Tokyo", log: () => {},
+  });
+  assert.equal(result.messages, 1);
+  const storedRows = JSON.parse(fs.readFileSync(stored(home, "messages-2026-11.json"), "utf8")).messages;
+  assert.deepEqual(storedRows.map(message => message.text), ["1A"]);
 });

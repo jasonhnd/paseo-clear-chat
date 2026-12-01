@@ -129,6 +129,69 @@ test("a note in parentheses stays with its own answer", () => {
   assert.deepEqual(decisions.map(decision => [decision.letter, decision.note]), [["A", "careful"], ["B", null]]);
 });
 
+test("a card answer with eight options keeps the custom 'write my own' answer", () => {
+  const reply = [
+    "**1）Which plan?**",
+    "A. One",
+    "B. Two",
+    "C. Three",
+    "D. Four",
+    "E. Five",
+    "F. Six",
+    "G. Seven",
+    "H. Eight",
+    "",
+    "Reply with 1A, or 1I for your own.",
+  ].join("\n");
+  // The exact message the card's "write my own" layout sends.
+  const decisions = exchange(reply, "1I\n\n1I：\nmy own plan");
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].letter, "I");
+  assert.equal(decisions[0].optionText, "my own plan");
+  assert.equal(decisions[0].source, "card");
+  assert.equal(decisions[0].unmatched, false);
+});
+
+test("an unmatched answer keeps the words in its brackets, and the copy carries them", () => {
+  const decisions = exchange(TWO_QUESTIONS, "1H (because budget)");
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].unmatched, true);
+  assert.equal(decisions[0].note, "because budget");
+  const copy = ledger.formatDecisionCopy(decisions[0], "2026-12-01", "12:30", "Plan talk", {
+    chose: (letter, text) => `chose ${letter}: ${text}`,
+    unmatched: answer => `answered ${answer} (question not matched)`,
+    note: note => `added: ${note}`,
+  });
+  assert.equal(copy, "2026-12-01 12:30 〈Plan talk〉 answered 1H (question not matched) added: because budget");
+});
+
+test("words typed after several answers belong to the last one only", () => {
+  const decisions = exchange(TWO_QUESTIONS, "1A 2B and keep it simple");
+  assert.deepEqual(decisions.map(decision => [decision.letter, decision.note]), [["A", null], ["B", "and keep it simple"]]);
+});
+
+test("answers on separate lines and after a colon are all read", () => {
+  assert.deepEqual(ledger.parseAnswerText("1A\n2B"), {
+    parts: [
+      { number: 1, letter: "A", note: null, custom: null },
+      { number: 2, letter: "B", note: null, custom: null },
+    ],
+    prose: null,
+  });
+  const lines = exchange(TWO_QUESTIONS, "1A\n2B\nplease keep it simple");
+  assert.deepEqual(lines.map(decision => [decision.letter, decision.note]), [["A", null], ["B", "please keep it simple"]]);
+  const colon = exchange(TWO_QUESTIONS, "1A: 2B");
+  assert.deepEqual(colon.map(decision => [decision.question, decision.letter]), [[1, "A"], [2, "B"]]);
+  const afterLine = exchange(ONE_QUESTION, "1A\nand one more thing");
+  assert.equal(afterLine.length, 1);
+  assert.equal(afterLine[0].note, "and one more thing");
+});
+
+test("a note with brackets of its own keeps the whole note", () => {
+  const decisions = exchange(ONE_QUESTION, "1A (keep (old) plan)");
+  assert.equal(decisions[0].note, "keep (old) plan");
+});
+
 test("the copy text names the day, the conversation, the question and the choice", () => {
   const decisions = exchange(TWO_QUESTIONS, "1A 2B");
   const copy = ledger.formatDecisionCopy(decisions[0], "2026-12-01", "12:30", "Plan talk", {

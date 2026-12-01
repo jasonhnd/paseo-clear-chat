@@ -68,13 +68,13 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
     return { messages: 0, decisions: 0, skipped: "nothing-active", backfill };
   }
 
-  // One day-scoped pass covers both days: the reader's window reaches a day back, and the
-  // rows are filtered to the two local days before they reach the archive.
-  const fast = readHistoryData({ conversations, root: options.root, timeZone }, today);
-  const rows = fast.messages.filter(message => {
-    const day = zoneDayKey(message.at, timeZone);
-    return day === today || day === yesterday;
-  });
+  // A day-scoped read returns only that day's rows, so the two days are read separately: one
+  // read for "today" alone would lose every message written before midnight, and the first
+  // run after an install would never pick up yesterday.
+  const rows = [
+    ...readHistoryData({ conversations, root: options.root, timeZone }, yesterday).messages,
+    ...readHistoryData({ conversations, root: options.root, timeZone }, today).messages,
+  ];
   if (rows.length > 0) await archive.mergeRecent(rows);
 
   const scan = await collectDecisions(paseo, { from, until, conversations, log });

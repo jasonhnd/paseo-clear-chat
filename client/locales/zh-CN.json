@@ -81,6 +81,8 @@
       "only": "只看决定",
       "showAll": "看全部消息",
       "monthCount": "本月拍板 {{count}} 次",
+      "monthCountPending": "本月拍板 {{count}}+ 次",
+      "partial": "有些对话没读全，部分决定可能没记上。",
       "choice": "你选的：{{letter}}：{{text}}",
       "unmatched": "回了 {{answer}}（题目没对上）",
       "note": "补充：{{note}}",

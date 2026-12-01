@@ -127,9 +127,9 @@ function directorySnapshot(home) {
   }));
 }
 
-function register(t, home, hermes) {
+function register(t, home, hermes, files) {
   const handlers = new Map();
-  const archive = new archiveModule.HistoryArchive({ home });
+  const archive = new archiveModule.HistoryArchive({ home, files });
   const registered = rpcModule.registerHistoryHandlers(
     { handle(contract, handler) { handlers.set(contract.name, handler); } },
     { root: hermes, home, archive, now: () => NOW, log: () => {} },
@@ -217,6 +217,45 @@ test("the days answer names the past the sweep still covers", async t => {
   const second = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
   assert.deepEqual(second.decisionBackfill, { fromDay: "2026-11-01", pendingThroughDay: null },
     "a finished sweep leaves no pending day");
+});
+
+test("a shard that cannot be read costs its own months, not every decision mark", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const november = Date.UTC(2026, 10, 20, 3, 30); // 2026-11-20 12:30 in Tokyo
+  const record = {
+    key: archiveModule.decisionKey("agent-a", "m-nov", november, 1),
+    agentId: "agent-a", title: "Plan talk", at: november, messageId: "m-nov",
+    question: 1, questionTitle: "Which plan?", letter: "A", optionText: "Basic",
+    note: null, source: "card", unmatched: false, text: "1A",
+  };
+  fs.writeFileSync(join(directory, "decisions-2026-11.json"), JSON.stringify({ version: 1, decisions: [record] }));
+  fs.writeFileSync(join(directory, "decisions-2026-12.json"), JSON.stringify({ version: 1, decisions: [] }));
+  const handlers = register(t, home, hermes, {
+    readFile: async path => {
+      if (path.endsWith("decisions-2026-12.json")) {
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      }
+      return fs.promises.readFile(path, "utf8");
+    },
+  });
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  assert.deepEqual(days.decisionDays, [{ day: "2026-11-20", count: 1 }],
+    "the readable month keeps its mark");
+  assert.equal(days.decisionPartial, true, "the answer says the picture may be short");
+});
+
+test("a conversation whose timeline cannot be read marks the decisions as partial", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const handlers = register(t, home, hermes);
+  const paseo = fakePaseo();
+  paseo.agents.ref = () => ({ timeline: { async refetch() { throw new Error("timeline down"); } } });
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo });
+  assert.equal(days.decisionPartial, true);
+  assert.deepEqual(days.days, [{ day: "2026-12-01", count: 1 }], "the message counts still answer");
 });
 
 test("a host without a timeline keeps answering, with no decision marks", async t => {

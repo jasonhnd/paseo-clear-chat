@@ -32,8 +32,8 @@ export const BACKFILL_WINDOW_DAYS = 31;
 export const BACKFILL_BATCH_SIZE = 20;
 /** Timeline pages one conversation may take in one sweep. */
 const BACKFILL_PAGES = 60;
-/** Longer than the recent pass's two days without a run means those days were never read. */
-const GAP_MS = 2 * 24 * 60 * 60 * 1000;
+/** Runs on two consecutive days leave no hole; a run older than that leaves the days between. */
+const GAP_DAYS = 2;
 
 export interface BackfillWindow {
   /** The first local day the sweep covers. */
@@ -156,33 +156,48 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
   let covered: Record<string, number> = previous && previous.windowDays === windowDays
     ? { ...previous.covered }
     : {};
-  if (previous && previous.lastRunAt > 0 && options.now - previous.lastRunAt > GAP_MS) {
-    // The plugin was off longer than the recent pass reaches: those days were never read.
-    covered = {};
+  if (previous && previous.lastRunAt > 0) {
+    // The recent pass reads yesterday and today. Comparing days, not hours, is what catches a
+    // stop that crosses midnight: a run yesterday at 09:00 and one today at 11:00 still cover
+    // every day, while a last run two days back leaves a day that no pass ever read.
+    const lastRunDay = zoneDayKey(previous.lastRunAt, options.timeZone);
+    if (lastRunDay < dayBefore(zoneDayKey(options.now, options.timeZone), GAP_DAYS)) covered = {};
   }
 
   const batch = pendingConversations(options.conversations, covered, window.from).slice(0, Math.max(1, batchSize));
   const decisions: DecisionRecord[] = [];
   let scanned = 0;
   for (const conversation of batch) {
-    let turns;
+    let read;
     try {
-      turns = await readTurns(paseo.agents, conversation.id, window.from, BACKFILL_PAGES);
+      read = await readTurns(paseo.agents, conversation.id, window.from, BACKFILL_PAGES);
     } catch (error) {
       log(`could not read the timeline of ${conversation.id} for the backfill`, error);
-      turns = null;
+      read = null;
     }
-    if (!turns) continue;
+    // A failed read, and a read that stopped at its page budget, both leave the conversation
+    // open: marking it covered is what would make a missing decision permanent.
+    if (!read || !read.complete) continue;
+    let found: DecisionRecord[];
     try {
-      decisions.push(...decisionsOfConversation(conversation, turns, window.from, window.until));
+      found = decisionsOfConversation(conversation, read.turns, window.from, window.until);
     } catch (error) {
       log(`could not pair answers in ${conversation.id} for the backfill`, error);
       continue;
     }
+    // Per conversation, so a shard that cannot be read leaves exactly the conversations its
+    // decisions belong to unmarked instead of the whole batch.
+    if (found.length > 0) {
+      const merged = await options.archive.mergeDecisions(found);
+      if (merged.cacheError) {
+        log(`could not store the decisions of ${conversation.id}; it stays open`);
+        continue;
+      }
+    }
+    decisions.push(...found);
     covered[conversation.id] = window.from;
     scanned += 1;
   }
-  if (decisions.length > 0) await options.archive.mergeDecisions(decisions);
   const written = await options.archive.writeBackfillProgress({
     version: 1,
     windowDays,

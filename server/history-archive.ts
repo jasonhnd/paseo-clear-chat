@@ -431,12 +431,12 @@ export class HistoryArchive {
     if (!(await this.ensureDirectory(directory))) {
       return { messages: fastRecords, cacheError: true, cacheFull: [] };
     }
-    const initial = await this.readStore(directory, { repair: false, corruptIsError: false });
-    if (initial.cacheError) return { messages: fastRecords, cacheError: true, cacheFull: [] };
-    const memory = applyRecent(initial.records, fastRecords);
+    // No pre-lock read: this merge only ever adds or updates, so an answer built from a
+    // partial view would be no better than the incoming rows, and parsing every shard twice
+    // every half hour is the cost a long history cannot carry.
     const lock = await this.acquireLock(directory);
     if (lock === "busy" || lock === "error") {
-      return { messages: [...memory.records.values()], cacheError: true, cacheFull: [] };
+      return { messages: fastRecords, cacheError: true, cacheFull: [] };
     }
     try {
       const current = await this.readStore(directory, { repair: true, corruptIsError: false });
@@ -1064,7 +1064,7 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
     && nullableString(record.title)
     && Number.isInteger(record.question) && (record.question as number) >= 1
     && nullableString(record.questionTitle)
-    && typeof record.letter === "string" && /^[A-H]$/.test(record.letter)
+    && typeof record.letter === "string" && /^[A-Z]$/.test(record.letter)
     && nullableString(record.optionText)
     && nullableString(record.note)
     && (record.source === "card" || record.source === "typed")

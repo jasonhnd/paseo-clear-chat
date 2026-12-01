@@ -161,9 +161,9 @@ test("a conversation whose last activity is older than the window is not opened"
 
 test("a host without the timeline API answers with nothing instead of throwing", async () => {
   const result = await scanModule.collectDecisions({ agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } }, { from: FROM, until: UNTIL });
-  assert.deepEqual(result, { decisions: [], skipped: 0, scanned: 0, directoryError: false });
+  assert.deepEqual(result, { decisions: [], skipped: 0, partial: 0, deferred: 0, scanned: 0, directoryError: false });
   assert.deepEqual(await scanModule.collectDecisions(null, { from: FROM, until: UNTIL }), {
-    decisions: [], skipped: 0, scanned: 0, directoryError: false,
+    decisions: [], skipped: 0, partial: 0, deferred: 0, scanned: 0, directoryError: false,
   });
 });
 
@@ -174,4 +174,48 @@ test("a failed conversation directory is reported so the caller can answer witho
   assert.equal(result.directoryError, true);
   assert.deepEqual(result.decisions, []);
   assert.equal(logged.length, 1);
+});
+
+test("a read that stops at its page budget is reported as partial, not settled", async () => {
+  const paseo = {
+    agents: {
+      async list() {
+        return { entries: [{ agent: agent("a") }], pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref() {
+        return {
+          timeline: {
+            // Always one more older page, so the read can never reach the start of the window.
+            async refetch(options) {
+              const seq = options.cursor?.seq ?? 100;
+              return {
+                entries: [entry("assistant", REPLY, CARD_AT, seq)],
+                hasOlder: true,
+                startCursor: { epoch: "e1", seq: seq - 1 },
+                error: null,
+                gap: false,
+                staleCursor: false,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL, maxPages: 3 });
+  assert.equal(result.partial, 1, "the day is not settled");
+  assert.equal(result.skipped, 0);
+});
+
+test("a deadline stops the scan and names what it did not open", async () => {
+  const conversations = [agent("a"), agent("b"), agent("c")];
+  const paseo = fakePaseo(conversations, {
+    a: [[entry("assistant", REPLY, CARD_AT, 1), entry("user", "1A 2B", ANSWER_AT, 2)]],
+    b: [[entry("assistant", REPLY, CARD_AT, 1), entry("user", "1A 2B", ANSWER_AT, 2)]],
+    c: [[entry("assistant", REPLY, CARD_AT, 1), entry("user", "1A 2B", ANSWER_AT, 2)]],
+  });
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL, deadline: Date.now() - 1 });
+  assert.equal(result.deferred, 3);
+  assert.equal(result.scanned, 3);
+  assert.deepEqual(paseo.calls, [], "no timeline was opened after the deadline");
 });

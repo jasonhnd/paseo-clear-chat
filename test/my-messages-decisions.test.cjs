@@ -84,7 +84,7 @@ const BASE_PREFERENCES = {
 function fixture(t, options = {}) {
   const {
     decisions = [decision()], decisionsKnown = true, dayDecisionsKnown = true, locale = "en", compact = false,
-    decisionBackfill,
+    decisionBackfill, decisionPartial = false,
   } = options;
   const opened = [];
   const paseo = {
@@ -101,6 +101,7 @@ function fixture(t, options = {}) {
     days: async () => daysResult({
       ...(decisionsKnown ? { decisionDays: decisions.length > 0 ? [{ day: DAY, count: decisions.length }] : [] } : {}),
       ...(decisionBackfill === undefined ? {} : { decisionBackfill }),
+      ...(decisionPartial ? { decisionPartial: true } : {}),
     }),
     day: async () => dayResult(decisions, dayDecisionsKnown ? {} : { decisions: undefined }),
   };
@@ -281,6 +282,27 @@ test("a day outside the sweep's range shows no hint", async t => {
   one(tree, "my-messages-decisions-toggle").props.onPress();
   tree = draw();
   assert.equal(one(tree, "my-messages-decisions-backfill"), undefined);
+});
+
+test("a month the sweep still covers shows its decision count as a lower bound", async t => {
+  const { h, draw, one } = fixture(t, {
+    decisionBackfill: { fromDay: "2026-03-01", pendingThroughDay: "2026-03-20" },
+  });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-calendar-month-decisions")).includes("Decisions this month: 1+"),
+    h.text(one(tree, "my-messages-calendar-month-decisions")));
+});
+
+test("unread conversations say the decision list may be short", async t => {
+  const { h, draw, one } = fixture(t, { decisionPartial: true });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decisions-partial")).includes("some decisions may be missing"));
 });
 
 test("the new sentences are in every locale", () => {

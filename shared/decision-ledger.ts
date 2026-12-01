@@ -86,13 +86,16 @@ export interface ExchangeInput {
   messageId: string | null;
 }
 
-const SEPARATORS = /[ \t\u3000,，、;；.。|/]+/;
+// Newlines and colons separate answers too: people write `1A\n2B` and `1A: 2B`.
+const SEPARATORS = /[ \t\u3000\r\n,，、;；.。:：|/]+/;
 const TERMINAL = /[.。!！?？]+/;
 const DIGIT = /[0-9０-９]/;
-const LETTER = /^[A-Ha-hＡ-Ｈａ-ｈ]$/;
+// A-Z, because a card's "write my own" slot is the letter after its last option: a question
+// with A-H options answers I. Options themselves stay A-H; anything else is unmatched.
+const LETTER = /^[A-Za-zＡ-Ｚａ-ｚ]$/;
 const MAX_ANSWER_NUMBER = 99;
 
-/** `A`-`H`, full-width included, always upper case. */
+/** `A`-`Z`, full-width included, always upper case. */
 function normalizedLetter(raw: string): string {
   const code = raw.charCodeAt(0);
   if (code >= 0xff21 && code <= 0xff3a) return String.fromCharCode(code - 0xff21 + 65);
@@ -141,7 +144,7 @@ function letterAt(value: string, index: number): string | null {
 /** What may follow a letter for it to be a token rather than the start of a word. */
 function isTokenEnd(char: string | undefined): boolean {
   if (char === undefined) return true;
-  return " \t\u3000,，、;；:：.。|/()）".includes(char) || DIGIT.test(char);
+  return " \t\u3000\r\n,，、;；:：.。|/()）".includes(char) || DIGIT.test(char);
 }
 
 /** The note in parentheses directly after a letter, and where it ends. */
@@ -151,9 +154,18 @@ function parenthesized(value: string, index: number): { note: string; next: numb
   const open = value[cursor];
   if (open !== "(" && open !== "（") return null;
   const close = open === "(" ? ")" : "）";
-  const end = value.indexOf(close, cursor + 1);
-  if (end < 0) return null;
-  return { note: value.slice(cursor + 1, end).trim(), next: end + 1 };
+  // The note may hold brackets of its own (`(keep (old) plan)`); the one that closes the
+  // note is the one that takes the depth back to zero, not the first one after the letter.
+  let depth = 0;
+  for (let end = cursor; end < value.length; end += 1) {
+    const char = value[end];
+    if (char === "(" || char === "（") depth += 1;
+    else if (char === ")" || char === "）") {
+      depth -= 1;
+      if (depth === 0) return { note: value.slice(cursor + 1, end).trim(), next: end + 1 };
+    }
+  }
+  return null;
 }
 
 /**
@@ -165,7 +177,7 @@ function customBlocksOf(value: string): Map<string, string> | null {
   const split = value.indexOf("\n\n");
   if (split < 0) return null;
   const body = value.slice(split + 2);
-  const pattern = /(?:^|\n\n)([0-9０-９]{1,2})([A-HＡ-Ｈ])：\n([\s\S]*?)(?=\n\n[0-9０-９]{1,2}[A-HＡ-Ｈ]：\n|$)/g;
+  const pattern = /(?:^|\n\n)([0-9０-９]{1,2})([A-ZＡ-Ｚ])：\n([\s\S]*?)(?=\n\n[0-9０-９]{1,2}[A-ZＡ-Ｚ]：\n|$)/g;
   const blocks = new Map<string, string>();
   for (const match of body.matchAll(pattern)) {
     const number = match[1]!.replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10));
@@ -323,7 +335,8 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
         questionTitle: null,
         letter: part.letter,
         optionText: null,
-        note: null,
+        // The person's own words stay with an unmatched answer too: a bracket note is theirs.
+        note: part.note,
         unmatched: true,
         index: -1,
         custom: false,
@@ -367,7 +380,7 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
       questionTitle: null,
       letter: part.letter,
       optionText: null,
-      note: null,
+      note: part.note,
       unmatched: true,
       index,
       custom: false,
@@ -411,7 +424,8 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
   const titles = questionTitles(reply, set);
   const source: DecisionSource = cardLayout(set, resolved, input.messageText) ? "card" : "typed";
   const prose = parsed.prose;
-  return resolved.map(part => ({
+  const last = resolved.length - 1;
+  return resolved.map((part, index) => ({
     at: input.at,
     agentId: input.agentId,
     title: input.title,
@@ -420,8 +434,9 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
     questionTitle: part.index >= 0 ? titles[part.index] ?? set.questions[part.index]!.title : null,
     letter: part.letter,
     optionText: part.optionText,
-    // The person's own words after the answers are the note; a note in parentheses wins.
-    note: part.note ?? prose,
+    // A note in parentheses belongs to its own answer; words typed after the whole run of
+    // answers belong to the last one, not to every answer of the message.
+    note: part.note ?? (index === last ? prose : null),
     source,
     unmatched: part.unmatched,
     text: input.messageText,
@@ -446,7 +461,10 @@ export function formatDecisionCopy(
   words: DecisionCopyWords,
 ): string {
   const head = `${day} ${clock} 〈${conversationTitle}〉`;
-  if (decision.unmatched) return `${head} ${words.unmatched(`${decision.question}${decision.letter}`)}`;
+  if (decision.unmatched) {
+    const unmatched = `${head} ${words.unmatched(`${decision.question}${decision.letter}`)}`;
+    return decision.note?.trim() ? `${unmatched} ${words.note(decision.note.trim())}` : unmatched;
+  }
   const title = decision.questionTitle?.trim();
   const choice = words.chose(decision.letter, decision.optionText ?? "");
   const parts = [head, title ? `${title} ${choice}` : choice];

@@ -294,6 +294,12 @@ export function MyMessagesCalendarScreen({
   const backfill = snapshot.decisionBackfill;
   const backfillPending = backfill !== null && backfill.pendingThroughDay !== null
     && detail.day >= backfill.fromDay && detail.day <= backfill.pendingThroughDay;
+  // The month's number is short while the sweep still covers any of its days, so it is shown
+  // with a plus rather than as a settled total.
+  const monthBackfillPending = backfill !== null && backfill.pendingThroughDay !== null
+    && visibleMonth >= backfill.fromDay.slice(0, 7)
+    && visibleMonth <= monthKeyOfDay(backfill.pendingThroughDay);
+  const decisionPartial = snapshot.decisionPartial && detail.decisionsKnown;
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;
   // Each warning is scoped to what the reader can see. A filtered conversation answers only
@@ -553,6 +559,9 @@ export function MyMessagesCalendarScreen({
           {backfillPending ? (
             <Text testID="my-messages-decisions-backfill" style={warning}>{t("myMessages.decisions.backfill")}</Text>
           ) : null}
+          {decisionPartial ? (
+            <Text testID="my-messages-decisions-partial" style={warning}>{t("myMessages.decisions.partial")}</Text>
+          ) : null}
           {!detail.decisionsKnown && detail.status === "ready" ? (
             <Text testID="my-messages-decisions-unknown" style={muted}>{t("myMessages.decisions.unknown")}</Text>
           ) : null}
@@ -668,6 +677,7 @@ export function MyMessagesCalendarScreen({
                 rankingState={rankingState}
                 decisions={monthDecisionCount}
                 decisionsKnown={snapshot.decisionsKnown}
+                decisionsPending={monthBackfillPending}
                 compact
                 locale={locale}
                 tokens={tokens}
@@ -696,6 +706,7 @@ export function MyMessagesCalendarScreen({
                     rankingState={rankingState}
                     decisions={monthDecisionCount}
                     decisionsKnown={snapshot.decisionsKnown}
+                    decisionsPending={monthBackfillPending}
                     compact={false}
                     locale={locale}
                     tokens={tokens}

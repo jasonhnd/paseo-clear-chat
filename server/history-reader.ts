@@ -177,8 +177,10 @@ export function readHistoryDays(options: HistoryReaderOptions): HistoryDaysSnaps
 
 /**
  * The raw fast-path rows, for the archive. Passing a day narrows the SQL window the same way
- * the day RPC does; the caller still filters by the exact zone day before merging, because
- * the window intentionally reaches into the neighbouring days.
+ * the day RPC does, and the rows that come back are already filtered to that exact zone day:
+ * the SQL window reaches into the neighbouring days only so a daylight-saving shift cannot
+ * drop a row, never to return those neighbours. A caller that needs two days reads twice; a
+ * caller that merges the result must not treat one day's rows as a whole session.
  */
 export function readHistoryData(options: HistoryReaderOptions, day?: string): HistoryDataSnapshot {
   const read = readHistory(options, day === undefined ? undefined : dayScope(day));

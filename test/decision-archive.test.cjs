@@ -209,3 +209,25 @@ test("a recent merge writes only the month it changed", async t => {
   assert.deepEqual(monthWrites.map(path => path.split(".json")[0].split("messages-")[1]), ["2026-12"],
     "the October shard was not rewritten");
 });
+
+test("a recent merge under another process's lock reads no shard", async t => {
+  const home = createHome(t);
+  const reads = [];
+  const files = {
+    readFile: async path => {
+      reads.push(path);
+      return fs.promises.readFile(path, "utf8");
+    },
+  };
+  const archive = new archiveModule.HistoryArchive({ home, files });
+  await archive.merge([{ sessionId: "s1", agentId: "agent-a", at: AT, text: "today" }], ["s1"], []);
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  // A fresh lock, as another plugin process would hold it.
+  fs.writeFileSync(join(directory, ".lock"), JSON.stringify({ pid: 1, token: "other", at: Date.now() }));
+  reads.length = 0;
+  const merged = await archive.mergeRecent([{ sessionId: "s1", agentId: "agent-a", at: AT + 1000, text: "new" }]);
+  assert.equal(merged.cacheError, true, "the merge could not take the lock");
+  assert.deepEqual(reads.filter(path => path.includes("messages-")), [],
+    "no shard was parsed before or after the lock");
+  fs.rmSync(join(directory, ".lock"), { force: true });
+});

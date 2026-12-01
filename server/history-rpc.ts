@@ -112,6 +112,7 @@ export function registerHistoryHandlers(
         lastDay: counts.lastDay,
         conversationMonths: counts.conversationMonths,
         ...(decisions.failed ? {} : { decisionDays: decisions.days }),
+        ...(decisions.partial ? { decisionPartial: true as const } : {}),
         decisionBackfill: backfill,
         fastConversations: fast.fastConversations,
         slowConversationIds: fast.slowConversationIds,
@@ -191,6 +192,12 @@ export function registerHistoryHandlers(
   }
 }
 
+/**
+ * How long a page open may spend reading two days of timelines. A conversation that is slow
+ * to load is reported as unread rather than holding the calendar; the next open tries again.
+ */
+const DECISION_SCAN_BUDGET_MS = 1500;
+
 /** The two days a page open keeps current: today and the day before, in the reader's zone. */
 export function recentDecisionWindow(timeZone: string | null | undefined, nowMs: number): { from: number; until: number } {
   const today = zoneDayKey(nowMs, timeZone);
@@ -206,13 +213,23 @@ async function keepDecisionsCurrent(
   timeZone: string,
   nowMs: number,
   log: (message: string, error?: unknown) => void,
-): Promise<{ days: Array<{ day: string; count: number }>; failed: boolean }> {
+): Promise<{ days: Array<{ day: string; count: number }>; failed: boolean; partial: boolean }> {
   try {
     const window = recentDecisionWindow(timeZone, nowMs);
-    const scan = await collectDecisions(paseo, { from: window.from, until: window.until, conversations, log });
+    // A page open must not wait on every conversation's timeline: the scan gets a short
+    // budget and reports what it did not read instead of pretending the day is settled.
+    const scan = await collectDecisions(paseo, {
+      from: window.from,
+      until: window.until,
+      conversations,
+      deadline: nowMs + DECISION_SCAN_BUDGET_MS,
+      log,
+    });
     if (scan.decisions.length > 0) await archive.mergeDecisions(scan.decisions);
     const store = await archive.readDecisions();
-    if (store.cacheError) return { days: [], failed: true };
+    const unread = scan.directoryError || scan.skipped + scan.partial + scan.deferred > 0;
+    // Nothing readable at all: the answer cannot say a day holds no decisions.
+    if (store.cacheError && store.decisions.length === 0) return { days: [], failed: true, partial: true };
     const counts = new Map<string, number>();
     for (const record of store.decisions) {
       const day = zoneDayKey(record.at, timeZone);
@@ -223,10 +240,12 @@ async function keepDecisionsCurrent(
         .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
         .map(([day, count]) => ({ day, count })),
       failed: false,
+      // One unreadable shard costs its own months, not every mark; the picture is still partial.
+      partial: unread || store.cacheError,
     };
   } catch (error) {
     log("could not keep the decision ledger current", error);
-    return { days: [], failed: true };
+    return { days: [], failed: true, partial: true };
   }
 }
 

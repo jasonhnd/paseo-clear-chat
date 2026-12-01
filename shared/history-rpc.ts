@@ -65,6 +65,11 @@ export const historyDaysResultSchema = z.object({
    * without it the screen shows no hint rather than claiming a day is complete.
    */
   decisionBackfill: historyDecisionBackfillSchema.optional(),
+  /**
+   * Some conversations of the last two days could not be read, or one decision shard could
+   * not be read, so the decision list and its counts may be short. Optional.
+   */
+  decisionPartial: z.boolean().optional(),
   /** Conversations the fast path could read, and the ones it could not. */
   fastConversations: z.number().int().nonnegative(),
   slowConversationIds: z.array(z.string()),

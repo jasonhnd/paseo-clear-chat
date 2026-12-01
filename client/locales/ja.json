@@ -81,6 +81,8 @@
       "only": "決定だけ",
       "showAll": "すべての発言",
       "monthCount": "今月の決定 {{count}} 件",
+      "monthCountPending": "今月の決定 {{count}}+ 件",
+      "partial": "一部の会話を読めず、決定が欠けている可能性があります。",
       "choice": "選択：{{letter}}：{{text}}",
       "unmatched": "{{answer}} と回答（設問と一致しません）",
       "note": "補足：{{note}}",

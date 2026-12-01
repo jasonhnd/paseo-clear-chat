@@ -5,7 +5,7 @@ import { archiveRecent } from "./server/background-archive";
 import { startArchiveScheduler } from "./server/archive-scheduler";
 import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
-import { currentPaseo, rememberPaseo } from "./server/paseo-handle";
+import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 
 export default function contribute(server: PluginServerContext) {
@@ -29,8 +29,9 @@ function registerServer(server: PluginServerContext) {
   // A turn is the other place the host hands the plugin its API. Remembering it lets the
   // background run archive without a screen having been opened; a host without lifecycle
   // hooks simply starts the background run after the first history call instead.
+  let removeHook: (() => void) | null = null;
   try {
-    server.addHook("agent.turn.after", async (_event, context) => {
+    removeHook = server.addHook("agent.turn.after", async (_event, context) => {
       rememberPaseo(context.paseo);
     });
   } catch {
@@ -41,6 +42,18 @@ function registerServer(server: PluginServerContext) {
   const scheduler = startArchiveScheduler({
     run: () => archiveRecent({ archive, paseo: currentPaseo() }).then(() => undefined),
   });
-  // The host calls this when it stops the plugin; the pending timer must not survive it.
-  return () => scheduler.stop();
+  // The host calls this when it stops the plugin: the pending timer must not survive it, the
+  // hook must not keep a stopped plugin's handle, and the handle itself must not outlive the
+  // plugin it belongs to.
+  return () => {
+    scheduler.stop();
+    if (typeof removeHook === "function") {
+      try {
+        removeHook();
+      } catch {
+        // A host that already dropped the hook has nothing left to remove.
+      }
+    }
+    forgetPaseo();
+  };
 }

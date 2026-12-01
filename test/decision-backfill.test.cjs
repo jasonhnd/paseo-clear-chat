@@ -259,3 +259,99 @@ test("a corrupt progress file starts the sweep over instead of failing", async t
   assert.equal(stored.version, 1);
   assert.equal(stored.covered["agent-00"] > 0, true);
 });
+
+test("a decision shard that cannot be written leaves the conversation open", async t => {
+  const home = createHome(t);
+  const directory = dirname(decisionsFile(home));
+  fs.mkdirSync(directory, { recursive: true });
+  // A readable file whose store cannot be updated: the merge answers cacheError and writes
+  // nothing, so the conversation must not be marked as swept.
+  fs.writeFileSync(decisionsFile(home), JSON.stringify({ version: 1, decisions: [] }));
+  const archive = new archiveModule.HistoryArchive({
+    home,
+    files: {
+      readFile: async path => {
+        if (path.endsWith("decisions-2026-11.json")) {
+          throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+        }
+        return fs.promises.readFile(path, "utf8");
+      },
+    },
+  });
+  const conversations = [conversation(0)];
+  const first = await backfillModule.runDecisionBackfill(options(archive, fakePaseo(conversations), conversations));
+  assert.equal(first.scanned, 0, "nothing was stored, so nothing counts as swept");
+  assert.equal(first.remaining, 1);
+  assert.equal(first.complete, false);
+  const progress = JSON.parse(fs.readFileSync(join(directory, "decisions-backfill.json"), "utf8"));
+  assert.deepEqual(progress.covered, {}, "a failed store must not record the conversation as covered");
+  const status = await backfillModule.backfillStatus(archive, conversations, NOW, "Asia/Tokyo");
+  assert.equal(status.pendingThroughDay, "2026-11-20", "the day still reads as being filled in");
+});
+
+test("a stop across midnight does not drop the place, a longer one does", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [conversation(0)];
+  const paseo = fakePaseo(conversations);
+  await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
+  const setLastRun = value => {
+    const stored = JSON.parse(fs.readFileSync(path, "utf8"));
+    stored.lastRunAt = value;
+    fs.writeFileSync(path, JSON.stringify(stored));
+  };
+
+  // 26 hours, crossing midnight: runs on both days still cover every day.
+  setLastRun(NOW - 26 * 60 * 60 * 1000);
+  paseo.reads.length = 0;
+  const short = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  assert.equal(short.scanned, 0, "a stop under two days is not a hole");
+  assert.deepEqual(paseo.reads, []);
+
+  // Four days: the days between were never read, so the sweep starts over.
+  setLastRun(NOW - 4 * 24 * 60 * 60 * 1000);
+  const long = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  assert.equal(long.scanned, 1, "a longer stop sweeps again");
+  assert.equal(JSON.parse(fs.readFileSync(decisionsFile(home), "utf8")).decisions.length, 1);
+});
+
+test("a timeline read that stops at its page budget is not marked covered", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [conversation(0)];
+  const paseo = {
+    agents: {
+      async list() {
+        return {
+          entries: [{ agent: { id: "agent-00", title: "Talk", updatedAt: new Date(ANSWER_AT).toISOString(), lastUserMessageAt: new Date(ANSWER_AT).toISOString(), labels: {}, runtimeInfo: { sessionId: "s1" } } }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            // Always another older page: the read never reaches the start of the window.
+            async refetch(options) {
+              const seq = options.cursor?.seq ?? 100;
+              return {
+                entries: [{ timestamp: new Date(CARD_AT).toISOString(), seqStart: seq, item: { type: "assistant_message", text: REPLY, messageId: `m-${seq}` } }],
+                hasOlder: true,
+                startCursor: { epoch: "e1", seq: seq - 1 },
+                error: null,
+                gap: false,
+                staleCursor: false,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+  const run = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
+  assert.equal(run.scanned, 0, "an unfinished read is not a sweep");
+  assert.equal(run.remaining, 1);
+  assert.equal(run.complete, false);
+  const progress = JSON.parse(fs.readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json"), "utf8"));
+  assert.deepEqual(progress.covered, {});
+});

@@ -30,6 +30,11 @@ export interface DecisionScanOptions {
   until: number;
   /** Timeline pages read per conversation; 12 pages covers a long day of chat. */
   maxPages?: number;
+  /**
+   * The instant this scan must be done by. A page open passes a short one so a slow
+   * conversation cannot hold the calendar; whatever was not read is reported, not assumed.
+   */
+  deadline?: number;
   log?: (message: string, error?: unknown) => void;
 }
 
@@ -37,6 +42,10 @@ export interface DecisionScanResult {
   decisions: DecisionRecord[];
   /** Conversations whose timeline could not be read. */
   skipped: number;
+  /** Conversations whose timeline was read only in part (page budget or deadline). */
+  partial: number;
+  /** Conversations the deadline left unopened. */
+  deferred: number;
   /** Conversations the window made this scan open. */
   scanned: number;
   /** The conversation directory itself could not be read. */
@@ -63,15 +72,27 @@ function warn(message: string, error?: unknown): void {
   }
 }
 
-/** One conversation's turns, oldest first, back to at least the first turn before `from`. */
+/**
+ * One conversation's turns, oldest first, back to at least the first turn before `from`.
+ * `complete` says the read reached that instant; a page budget or a deadline that stopped it
+ * early leaves it false, and a caller that needs the whole window must not treat the turns it
+ * got as the whole answer.
+ */
+export interface TurnRead {
+  turns: Turn[];
+  complete: boolean;
+}
+
 export async function readTurns(
-  agents: Agents, agentId: string, from: number, maxPages: number,
-): Promise<Turn[] | null> {
+  agents: Agents, agentId: string, from: number, maxPages: number, deadline?: number,
+): Promise<TurnRead | null> {
   const { timeline } = agents.ref(agentId);
   const turns: Turn[] = [];
   let cursor: Cursor | undefined;
   let oldest = Number.POSITIVE_INFINITY;
+  let complete = false;
   for (let page = 0; page < maxPages; page += 1) {
+    if (deadline !== undefined && Date.now() >= deadline) break;
     let result;
     try {
       result = await timeline.refetch(cursor
@@ -100,13 +121,16 @@ export async function readTurns(
     }
     // Stop once the read has crossed into the day before the window: the answer's reply is
     // then in hand, and older pages cannot change a decision inside the window.
-    if (!result.hasOlder || oldest < from) break;
+    if (!result.hasOlder || oldest < from) {
+      complete = true;
+      break;
+    }
     const next = result.startCursor;
     if (!next || (cursor && next.epoch === cursor.epoch && next.seq >= cursor.seq)) break;
     cursor = next;
   }
   turns.sort((left, right) => left.at - right.at || left.seq - right.seq);
-  return turns;
+  return { turns, complete };
 }
 
 /** Every decision one conversation made inside the window. */
@@ -152,7 +176,7 @@ export async function collectDecisions(
   const log = options.log ?? warn;
   const agents = paseo?.agents;
   if (!agents || typeof agents.ref !== "function") {
-    return { decisions: [], skipped: 0, scanned: 0, directoryError: false };
+    return { decisions: [], skipped: 0, partial: 0, deferred: 0, scanned: 0, directoryError: false };
   }
   let conversations: readonly HistoryConversation[];
   if (options.conversations) {
@@ -162,30 +186,39 @@ export async function collectDecisions(
       conversations = (await listHistoryConversations(paseo!)).conversations;
     } catch (error) {
       log("could not read the conversation directory for decisions", error);
-      return { decisions: [], skipped: 0, scanned: 0, directoryError: true };
+      return { decisions: [], skipped: 0, partial: 0, deferred: 0, scanned: 0, directoryError: true };
     }
   }
   const active = conversations.filter(conversation => conversation.lastActiveAt >= options.from);
   const decisions: DecisionRecord[] = [];
   let skipped = 0;
-  for (const conversation of active) {
-    let turns: Turn[] | null;
+  let partial = 0;
+  let deferred = 0;
+  for (const [index, conversation] of active.entries()) {
+    if (options.deadline !== undefined && Date.now() >= options.deadline) {
+      deferred = active.length - index;
+      break;
+    }
+    let read: TurnRead | null;
     try {
-      turns = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12);
+      read = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12, options.deadline);
     } catch (error) {
       log(`could not read the timeline of ${conversation.id} for decisions`, error);
-      turns = null;
+      read = null;
     }
-    if (!turns) {
+    if (!read) {
       skipped += 1;
       continue;
     }
+    // A read that stopped at its page budget may be missing an answer, so the day it covers
+    // is reported as possibly incomplete instead of being called settled.
+    if (!read.complete) partial += 1;
     try {
-      decisions.push(...decisionsOfConversation(conversation, turns, options.from, options.until));
+      decisions.push(...decisionsOfConversation(conversation, read.turns, options.from, options.until));
     } catch (error) {
       log(`could not pair answers in ${conversation.id}`, error);
       skipped += 1;
     }
   }
-  return { decisions, skipped, scanned: active.length, directoryError: false };
+  return { decisions, skipped, partial, deferred, scanned: active.length, directoryError: false };
 }
