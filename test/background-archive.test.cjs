@@ -114,7 +114,9 @@ test("a background pass stores the day's messages and decisions without a screen
   const result = await background.archiveRecent({
     archive, paseo: fakePaseo(), root: hermes, now: () => NOW, timeZone: "Asia/Tokyo", log: () => {},
   });
-  assert.deepEqual(result, { messages: 1, decisions: 1, skipped: null });
+  assert.deepEqual({ ...result, backfill: undefined }, { messages: 1, decisions: 1, skipped: null, backfill: undefined });
+  assert.equal(result.backfill.scanned, 1, "the sweep covered the conversation active in the window");
+  assert.equal(result.backfill.complete, true);
   const messages = JSON.parse(fs.readFileSync(stored(home, "messages-2026-12.json"), "utf8"));
   assert.deepEqual(messages.messages.map(message => message.text), ["1A"]);
   const decisions = JSON.parse(fs.readFileSync(stored(home, "decisions-2026-12.json"), "utf8"));
@@ -137,7 +139,7 @@ test("a pass with no host handle reads nothing", async t => {
   const home = createHome(t);
   const archive = new archiveModule.HistoryArchive({ home });
   const result = await background.archiveRecent({ archive, paseo: null, now: () => NOW, log: () => {} });
-  assert.deepEqual(result, { messages: 0, decisions: 0, skipped: "no-handle" });
+  assert.deepEqual(result, { messages: 0, decisions: 0, skipped: "no-handle", backfill: null });
   assert.equal(fs.existsSync(join(home, "plugin-data")), false);
 });
 
@@ -151,6 +153,10 @@ test("a pass with nothing active since yesterday reads nothing", async t => {
     timeZone: "Asia/Tokyo",
     log: () => {},
   });
-  assert.deepEqual(result, { messages: 0, decisions: 0, skipped: "nothing-active" });
-  assert.equal(fs.existsSync(join(home, "plugin-data")), false);
+  assert.equal(result.messages, 0);
+  assert.equal(result.skipped, "nothing-active", "the two-day pass read nothing");
+  assert.equal(fs.existsSync(stored(home, "messages-2026-12.json")), false, "no message was archived");
+  // The sweep still walks the past even when the last two days are quiet, and records its place.
+  assert.equal(result.backfill.scanned, 1);
+  assert.equal(fs.existsSync(stored(home, "decisions-backfill.json")), true);
 });

@@ -86,6 +86,7 @@
       "note": "Added: {{note}}",
       "expand": "Show more",
       "collapse": "Show less",
+      "backfill": "Still recording the decisions from these days…",
       "empty": "No decisions on this day",
       "unknown": "Decisions are not available right now.",
       "copyChoice": "chose {{letter}}: {{text}}",

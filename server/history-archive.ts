@@ -56,6 +56,9 @@ export const DECISION_ARCHIVE_VERSION = 1;
 export const DEFAULT_MAX_MONTH_BYTES = 20 * 1024 * 1024;
 const MONTH_FILE = /^messages-(\d{4}-\d{2})\.json$/;
 const DECISION_MONTH_FILE = /^decisions-(\d{4}-\d{2})\.json$/;
+/** Where the slow sweep keeps its place: which conversations it already covered, and when. */
+export const BACKFILL_FILE = "decisions-backfill.json";
+export const BACKFILL_PROGRESS_VERSION = 1;
 const META_FILE = "meta.json";
 const LOCK_FILE = ".lock";
 const LOCK_STALE_MS = 30_000;
@@ -138,6 +141,15 @@ export interface DecisionMerge {
 export interface DecisionRead {
   decisions: DecisionRecord[];
   cacheError: boolean;
+}
+
+/** The backfill's place: one entry per conversation it swept, and the last time it ran. */
+export interface BackfillProgress {
+  version: number;
+  windowDays: number;
+  lastRunAt: number;
+  /** Conversation id -> the window start its sweep covered. */
+  covered: Record<string, number>;
 }
 
 /** `<Paseo home>/plugin-data/clear-chat/history`, resolved when called. */
@@ -295,6 +307,67 @@ export class HistoryArchive {
    */
   mergeDecisions(records: readonly DecisionRecord[]): Promise<DecisionMerge> {
     return this.enqueue(() => this.mergeDecisionsNow(records));
+  }
+
+  /**
+   * The sweep's place, or null when none was written yet. Corrupt content is an empty place:
+   * the sweep then starts over, which the decision key makes idempotent. A file that cannot be
+   * read at all is reported, and the caller then leaves the hint on rather than claim it done.
+   */
+  readBackfillProgress(): Promise<{ progress: BackfillProgress | null; cacheError: boolean }> {
+    return this.enqueue(async () => {
+      const directory = historyArchiveDirectory(this.options.home);
+      let raw: string;
+      try {
+        raw = await this.readText(join(directory, BACKFILL_FILE));
+      } catch (error) {
+        return {
+          progress: null,
+          cacheError: (error as NodeJS.ErrnoException).code !== "ENOENT",
+        };
+      }
+      try {
+        const value: unknown = JSON.parse(raw);
+        if (!value || typeof value !== "object") return { progress: null, cacheError: false };
+        const record = value as Record<string, unknown>;
+        if (record.version !== BACKFILL_PROGRESS_VERSION
+          || typeof record.windowDays !== "number"
+          || typeof record.lastRunAt !== "number"
+          || !record.covered || typeof record.covered !== "object") {
+          return { progress: null, cacheError: false };
+        }
+        const covered: Record<string, number> = {};
+        for (const [id, at] of Object.entries(record.covered as Record<string, unknown>)) {
+          if (typeof at === "number" && Number.isFinite(at)) covered[id] = at;
+        }
+        return {
+          progress: {
+            version: BACKFILL_PROGRESS_VERSION,
+            windowDays: record.windowDays,
+            lastRunAt: record.lastRunAt,
+            covered,
+          },
+          cacheError: false,
+        };
+      } catch {
+        return { progress: null, cacheError: false };
+      }
+    });
+  }
+
+  /** Replace the sweep's place; false when it could not be written (the run then just retries). */
+  writeBackfillProgress(progress: BackfillProgress): Promise<boolean> {
+    return this.enqueue(async () => {
+      const directory = historyArchiveDirectory(this.options.home);
+      if (!(await this.ensureDirectory(directory))) return false;
+      const lock = await this.acquireLock(directory);
+      if (lock === "busy" || lock === "error") return false;
+      try {
+        return await writeAtomic(this.writeText, directory, BACKFILL_FILE, JSON.stringify(progress));
+      } finally {
+        await this.releaseLock(directory, lock.token);
+      }
+    });
   }
 
   /** Stored decisions, optionally limited to those UTC months (a day answer needs one or two). */

@@ -86,6 +86,7 @@
       "note": "补充：{{note}}",
       "expand": "展开",
       "collapse": "收起",
+      "backfill": "还在补记这几天的决定……",
       "empty": "这天没有拍板",
       "unknown": "暂时读不到决定记录。",
       "copyChoice": "选了 {{letter}}：{{text}}",

@@ -288,6 +288,12 @@ export function MyMessagesCalendarScreen({
   const decisionRows = filterAgentId === null
     ? detail.decisions
     : detail.decisions.filter(decision => decision.agentId === filterAgentId);
+  // The slow sweep fills the past in newest-first. A day it still covers is not a day without
+  // decisions, and saying so is the whole point of the line; a day outside the sweep's own
+  // range is never claimed.
+  const backfill = snapshot.decisionBackfill;
+  const backfillPending = backfill !== null && backfill.pendingThroughDay !== null
+    && detail.day >= backfill.fromDay && detail.day <= backfill.pendingThroughDay;
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;
   // Each warning is scoped to what the reader can see. A filtered conversation answers only
@@ -544,10 +550,13 @@ export function MyMessagesCalendarScreen({
       ) : null}
       {onlyDecisions ? (
         <View testID="my-messages-decision-list" style={{ gap: 8, paddingBottom: padding }}>
+          {backfillPending ? (
+            <Text testID="my-messages-decisions-backfill" style={warning}>{t("myMessages.decisions.backfill")}</Text>
+          ) : null}
           {!detail.decisionsKnown && detail.status === "ready" ? (
             <Text testID="my-messages-decisions-unknown" style={muted}>{t("myMessages.decisions.unknown")}</Text>
           ) : null}
-          {detail.decisionsKnown && decisionRows.length === 0 && detail.status === "ready" ? (
+          {detail.decisionsKnown && decisionRows.length === 0 && detail.status === "ready" && !backfillPending ? (
             <Text testID="my-messages-decisions-empty" style={muted}>
               {filterAgentId === null
                 ? t("myMessages.decisions.empty")

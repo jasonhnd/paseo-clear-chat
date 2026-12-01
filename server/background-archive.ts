@@ -1,5 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { previousDayKey } from "../shared/local-day";
+import { runDecisionBackfill, type BackfillRun } from "./decision-backfill";
 import { collectDecisions } from "./decision-scan";
 import type { HistoryArchive } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
@@ -28,6 +29,8 @@ export interface BackgroundArchiveOptions {
   now?: () => number;
   /** The daemon's zone; null uses the daemon's own clock. */
   timeZone?: string | null;
+  /** Conversations one sweep may read; injected small by tests. */
+  backfillBatchSize?: number;
   log?: (message: string, error?: unknown) => void;
 }
 
@@ -38,12 +41,14 @@ export interface BackgroundArchiveResult {
   decisions: number;
   /** Why the pass did nothing, when it did nothing. */
   skipped: "no-handle" | "nothing-active" | null;
+  /** What the slow sweep did this run; null when the host handle was missing. */
+  backfill: BackfillRun | null;
 }
 
 export async function archiveRecent(options: BackgroundArchiveOptions): Promise<BackgroundArchiveResult> {
   const log = options.log ?? defaultLog;
   const { archive, paseo } = options;
-  if (!paseo) return { messages: 0, decisions: 0, skipped: "no-handle" };
+  if (!paseo) return { messages: 0, decisions: 0, skipped: "no-handle", backfill: null };
   const now = (options.now ?? Date.now)();
   const timeZone = options.timeZone ?? null;
   const today = zoneDayKey(now, timeZone);
@@ -53,7 +58,15 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
 
   const { conversations } = await listHistoryConversations(paseo);
   const active = conversations.filter(conversation => conversation.lastActiveAt >= from);
-  if (active.length === 0) return { messages: 0, decisions: 0, skipped: "nothing-active" };
+  // The slow sweep runs even when nothing was active in the last two days: the past it is
+  // filling in does not depend on today.
+  const batchSize = options.backfillBatchSize;
+  if (active.length === 0) {
+    const backfill = await runDecisionBackfill({
+      archive, paseo, conversations, now, batchSize, timeZone, log,
+    });
+    return { messages: 0, decisions: 0, skipped: "nothing-active", backfill };
+  }
 
   // One day-scoped pass covers both days: the reader's window reaches a day back, and the
   // rows are filtered to the two local days before they reach the archive.
@@ -66,7 +79,10 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
 
   const scan = await collectDecisions(paseo, { from, until, conversations, log });
   if (scan.decisions.length > 0) await archive.mergeDecisions(scan.decisions);
-  return { messages: rows.length, decisions: scan.decisions.length, skipped: null };
+  const backfill = await runDecisionBackfill({
+    archive, paseo, conversations, now, batchSize: options.backfillBatchSize, timeZone, log,
+  });
+  return { messages: rows.length, decisions: scan.decisions.length, skipped: null, backfill };
 }
 
 function defaultLog(message: string, error?: unknown): void {

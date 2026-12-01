@@ -1,5 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
-import type { HistoryDayResult, HistoryDaysResult, HistoryDecision } from "../shared/history-rpc";
+import type {
+  HistoryDayResult, HistoryDaysResult, HistoryDecision, HistoryDecisionBackfill,
+} from "../shared/history-rpc";
 import type { HistorySource } from "./history-source";
 import { startOfNextLocalDay, localDateKey } from "../shared/local-day";
 import { DayKey, parseDayKey, type ConversationMonthCount, type MonthKey } from "./my-messages-calendar";
@@ -120,6 +122,8 @@ export interface MyMessagesCalendarSnapshot {
   decisionDays: Readonly<Record<DayKey, number>>;
   /** The days answer carried a per-day decision count at all. */
   decisionsKnown: boolean;
+  /** How far the slow sweep still has to go; null when the host did not say. */
+  decisionBackfill: HistoryDecisionBackfill | null;
   /**
    * Extra rows the timeline fallback found, per day. Derived, never accumulated: a day's
    * entry is the whole of its last complete and certain read against the count above.
@@ -233,7 +237,7 @@ function emptyDetail(day: DayKey): CalendarDetailSnapshot {
 export function emptyCalendarSnapshot(day: DayKey, timeZone = "UTC"): MyMessagesCalendarSnapshot {
   return {
     mode: "calendar", daysStatus: "reading", days: {}, decisionDays: {}, decisionsKnown: false,
-    extraDays: {}, extraConversations: {},
+    decisionBackfill: null, extraDays: {}, extraConversations: {},
     conversationMonths: {}, conversationMonthsKnown: false, uncertainDays: {},
     firstDay: null, lastDay: null,
     selectedDay: day, detail: emptyDetail(day), notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
@@ -790,7 +794,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       dayRecords.clear();
       commit(session, {
         mode: "fallback", daysStatus: "unsupported", conversationMonths: {}, conversationMonthsKnown: false,
-        uncertainDays: {}, decisionDays: {}, decisionsKnown: false,
+        uncertainDays: {}, decisionDays: {}, decisionsKnown: false, decisionBackfill: null,
         detail: emptyDetail(session.snapshot.selectedDay),
       });
       return;
@@ -801,7 +805,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       commit(session, {
         mode: "calendar", daysStatus: "error", days: {},
         conversationMonths: {}, conversationMonthsKnown: false,
-        decisionDays: {}, decisionsKnown: false,
+        decisionDays: {}, decisionsKnown: false, decisionBackfill: null,
         firstDay: null, lastDay: null,
         slowConversationIds: [],
         notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
@@ -822,7 +826,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       commit(session, {
         mode: "fallback", daysStatus: "error", days: {},
         conversationMonths: {}, conversationMonthsKnown: false, uncertainDays: {},
-        decisionDays: {}, decisionsKnown: false,
+        decisionDays: {}, decisionsKnown: false, decisionBackfill: null,
         firstDay: null, lastDay: null,
         slowConversationIds: [], detail: emptyDetail(session.snapshot.selectedDay),
         notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
@@ -850,6 +854,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     forgetDay(session, session.snapshot.selectedDay);
     commit(session, {
       mode: "calendar", daysStatus: "ready", days, decisionDays, decisionsKnown: result.decisionDays !== undefined,
+      decisionBackfill: result.decisionBackfill ?? null,
       conversationMonths, conversationMonthsKnown: result.conversationMonths !== undefined,
       firstDay: result.firstDay, lastDay: result.lastDay,
       slowConversationIds: result.slowConversationIds, notices: noticesFromDays(result),

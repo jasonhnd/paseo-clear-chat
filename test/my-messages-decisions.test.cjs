@@ -82,7 +82,10 @@ const BASE_PREFERENCES = {
 };
 
 function fixture(t, options = {}) {
-  const { decisions = [decision()], decisionsKnown = true, dayDecisionsKnown = true, locale = "en", compact = false } = options;
+  const {
+    decisions = [decision()], decisionsKnown = true, dayDecisionsKnown = true, locale = "en", compact = false,
+    decisionBackfill,
+  } = options;
   const opened = [];
   const paseo = {
     agents: {
@@ -95,9 +98,10 @@ function fixture(t, options = {}) {
     },
   };
   const historyRpc = {
-    days: async () => daysResult(decisionsKnown
-      ? { decisionDays: decisions.length > 0 ? [{ day: DAY, count: decisions.length }] : [] }
-      : {}),
+    days: async () => daysResult({
+      ...(decisionsKnown ? { decisionDays: decisions.length > 0 ? [{ day: DAY, count: decisions.length }] : [] } : {}),
+      ...(decisionBackfill === undefined ? {} : { decisionBackfill }),
+    }),
     day: async () => dayResult(decisions, dayDecisionsKnown ? {} : { decisions: undefined }),
   };
   const h = createToolHarness("web", { paseo, ui: { SidebarRow: "Host.SidebarRow" }, historyRpc, locale, preferences: { ...BASE_PREFERENCES } });
@@ -236,6 +240,47 @@ test("a host that does not report decisions says so instead of calling the day e
   const text = h.text(one(tree, "my-messages-decision-list"));
   assert.ok(text.includes("Decisions are not available right now."), text);
   assert.equal(text.includes("No decisions on this day"), false);
+});
+
+test("a day the sweep still covers says so instead of looking empty", async t => {
+  const { h, draw, one } = fixture(t, {
+    decisions: [],
+    decisionBackfill: { fromDay: "2026-03-01", pendingThroughDay: "2026-03-20" },
+  });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(one(tree, "my-messages-decisions-backfill"), undefined, "the hint is only for the decisions view");
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decisions-backfill")).includes("Still recording the decisions from these days"));
+  assert.equal(one(tree, "my-messages-decisions-empty"), undefined, "the day is not called empty while it is being filled");
+});
+
+test("a finished sweep shows no hint", async t => {
+  const { draw, one } = fixture(t, {
+    decisions: [],
+    decisionBackfill: { fromDay: "2026-03-01", pendingThroughDay: null },
+  });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  assert.equal(one(tree, "my-messages-decisions-backfill"), undefined);
+});
+
+test("a day outside the sweep's range shows no hint", async t => {
+  const { draw, one } = fixture(t, {
+    decisions: [],
+    decisionBackfill: { fromDay: "2026-03-20", pendingThroughDay: "2026-03-30" },
+  });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  assert.equal(one(tree, "my-messages-decisions-backfill"), undefined);
 });
 
 test("the new sentences are in every locale", () => {

@@ -10,6 +10,7 @@ import {
   type ArchiveFileHooks,
   type ArchiveMerge,
 } from "./history-archive";
+import { backfillStatus } from "./decision-backfill";
 import { collectDecisions } from "./decision-scan";
 import { rememberPaseo } from "./paseo-handle";
 import { listHistoryConversations } from "./history-conversations";
@@ -100,13 +101,18 @@ export function registerHistoryHandlers(
       // Decisions are read from the conversations that were active since yesterday. A page
       // open is the second place that keeps them current, so an answer sent a moment ago is
       // there without waiting for the background run; the scan never fails this call.
-      const decisions = await keepDecisionsCurrent(archive, context.paseo, conversations, input.timeZone, now(), log);
+      const nowMs = now();
+      const decisions = await keepDecisionsCurrent(archive, context.paseo, conversations, input.timeZone, nowMs, log);
+      // What the slow sweep still covers, read without sweeping: the day view turns it into a
+      // hint so an unswept day does not read as a day without decisions.
+      const backfill = await backfillStatus(archive, conversations, nowMs, input.timeZone);
       return {
         days: counts.days,
         firstDay: counts.firstDay,
         lastDay: counts.lastDay,
         conversationMonths: counts.conversationMonths,
         ...(decisions.failed ? {} : { decisionDays: decisions.days }),
+        decisionBackfill: backfill,
         fastConversations: fast.fastConversations,
         slowConversationIds: fast.slowConversationIds,
         skippedDatabases: fast.skippedDatabases,

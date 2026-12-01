@@ -86,6 +86,7 @@
       "note": "補足：{{note}}",
       "expand": "もっと見る",
       "collapse": "閉じる",
+      "backfill": "この数日の決定をまだ記録しています…",
       "empty": "この日に決定はありません",
       "unknown": "決定を今は読み取れません。",
       "copyChoice": "{{letter}}：{{text}} を選択",

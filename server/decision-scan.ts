@@ -64,7 +64,7 @@ function warn(message: string, error?: unknown): void {
 }
 
 /** One conversation's turns, oldest first, back to at least the first turn before `from`. */
-async function readTurns(
+export async function readTurns(
   agents: Agents, agentId: string, from: number, maxPages: number,
 ): Promise<Turn[] | null> {
   const { timeline } = agents.ref(agentId);
@@ -110,7 +110,7 @@ async function readTurns(
 }
 
 /** Every decision one conversation made inside the window. */
-function decisionsOfConversation(
+export function decisionsOfConversation(
   conversation: { id: string; title?: string | null },
   turns: readonly Turn[],
   from: number,

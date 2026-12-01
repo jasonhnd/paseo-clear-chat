@@ -10,6 +10,7 @@ const { createTsModules } = require("./helpers/ts-modules.cjs");
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
 const rpcModule = tsModules.load(join(repositoryRoot, "server/history-rpc.ts"));
+const backfillModule = tsModules.load(join(repositoryRoot, "server/decision-backfill.ts"));
 const archiveModule = tsModules.load(join(repositoryRoot, "server/history-archive.ts"));
 
 const REPLY = [
@@ -197,6 +198,25 @@ test("two page opens of the same exchange store one decision", async t => {
   assert.equal(stored.decisions.length, 1);
   const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
   assert.deepEqual(days.decisionDays, [{ day: "2026-12-01", count: 1 }]);
+});
+
+test("the days answer names the past the sweep still covers", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const handlers = register(t, home, hermes);
+  const first = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  assert.deepEqual(first.decisionBackfill, { fromDay: "2026-11-01", pendingThroughDay: "2026-11-29" },
+    "nothing has been swept yet, so the last day before yesterday is still open");
+
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [{ id: "agent-a", sessionId: "s1", title: "Plan talk", lastActiveAt: ANSWER_AT }];
+  const run = await backfillModule.runDecisionBackfill({
+    archive, paseo: fakePaseo(), conversations, now: NOW, timeZone: "Asia/Tokyo", log: () => {},
+  });
+  assert.equal(run.complete, true);
+  const second = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  assert.deepEqual(second.decisionBackfill, { fromDay: "2026-11-01", pendingThroughDay: null },
+    "a finished sweep leaves no pending day");
 });
 
 test("a host without a timeline keeps answering, with no decision marks", async t => {
