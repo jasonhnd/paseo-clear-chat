@@ -281,11 +281,22 @@ function timelineCoverageGap(
   return !userInstants.some(at => dayKey(at, timeZone) === lastDay);
 }
 
+/**
+ * One formatter per zone. The coverage check asks for a day key per message, and building an
+ * `Intl.DateTimeFormat` each time costs far more than formatting with a cached one.
+ */
+const dayKeyFormatters = new Map<string, Intl.DateTimeFormat>();
+
 function dayKey(at: number, timeZone: string): string {
   try {
-    return new Intl.DateTimeFormat("en-CA", {
-      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    }).format(new Date(at));
+    let formatter = dayKeyFormatters.get(timeZone);
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat("en-CA", {
+        timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+      });
+      dayKeyFormatters.set(timeZone, formatter);
+    }
+    return formatter.format(new Date(at));
   } catch {
     return localDateKey(at);
   }
