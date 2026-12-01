@@ -238,11 +238,13 @@ function createToolHarness(platform = "ios", options = {}) {
           saving: false, saveError: null, save: async () => true, reload: async () => {}, reset: async () => true,
         },
         useRpc: contract => {
-          if (contract.name === "history.days" || contract.name === "history.day" || contract.name === "history.search") {
+          if (contract.name === "history.days" || contract.name === "history.day" || contract.name === "history.search" || contract.name === "history.unanswered") {
             // No option models a host whose client has no history RPC at all.
             const impl = contract.name === "history.days"
               ? options.historyRpc?.days
-              : contract.name === "history.day" ? options.historyRpc?.day : options.historyRpc?.search;
+              : contract.name === "history.day" ? options.historyRpc?.day
+                : contract.name === "history.search" ? options.historyRpc?.search
+                  : options.historyRpc?.unanswered;
             if (typeof impl !== "function") return undefined;
             if (!rpcFunctions.has(contract.name)) rpcFunctions.set(contract.name, impl);
             return rpcFunctions.get(contract.name);

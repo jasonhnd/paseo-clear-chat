@@ -99,6 +99,18 @@
     "screenRefresh": "Refresh",
     "screenUntitled": "Untitled conversation",
     "screenOpenHint": "Opens the conversation",
+    "unanswered": {
+      "title": "Unanswered questions ({{count}})",
+      "titleOne": "Unanswered question (1)",
+      "questions": "{{count}} questions",
+      "questionsOne": "1 question",
+      "untitledQuestion": "Untitled question",
+      "more": "{{count}} more",
+      "showLess": "Show less",
+      "incomplete": "Some conversations were not checked.",
+      "collapse": "Collapse unanswered questions",
+      "expand": "Expand unanswered questions"
+    },
     "search": {
       "placeholder": "Search what I said",
       "escapeHint": "Type at least 2 characters. Press Escape to go back to the calendar.",

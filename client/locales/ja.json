@@ -99,6 +99,18 @@
     "screenRefresh": "更新",
     "screenUntitled": "無題の会話",
     "screenOpenHint": "会話を開きます",
+    "unanswered": {
+      "title": "未回答の質問（{{count}}）",
+      "titleOne": "未回答の質問（1）",
+      "questions": "{{count}}件の質問",
+      "questionsOne": "1件の質問",
+      "untitledQuestion": "無題の質問",
+      "more": "残り{{count}}件を表示",
+      "showLess": "折りたたむ",
+      "incomplete": "確認できていない会話があります。",
+      "collapse": "未回答の質問を閉じる",
+      "expand": "未回答の質問を開く"
+    },
     "search": {
       "placeholder": "自分の発言を検索",
       "escapeHint": "2 文字以上入力してください。Esc でカレンダーに戻ります。",

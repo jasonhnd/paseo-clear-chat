@@ -46,6 +46,16 @@ export interface HistoryConversation {
   title?: string | null;
   /** Milliseconds since the epoch. Picks one conversation when several share a session. */
   lastActiveAt: number;
+  /**
+   * Milliseconds of the latest activity the directory can prove: the last user message or
+   * the host's own update stamp, whichever is later. Optional so callers that only need the
+   * reader's ordering can keep building the older shape.
+   */
+  activityAt?: number;
+  /** Milliseconds the host archived this conversation; null when it is not archived. */
+  archivedAt?: number | null;
+  /** The host's agent status at directory time (`idle`, `running`, ...); null when absent. */
+  status?: string | null;
 }
 
 export interface HistoryReaderOptions {

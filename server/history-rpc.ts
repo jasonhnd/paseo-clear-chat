@@ -13,6 +13,7 @@ import {
 import { backfillStatus } from "./decision-backfill";
 import { collectDecisions } from "./decision-scan";
 import { registerHistorySearch } from "./history-search";
+import { registerUnansweredQuestions } from "./unanswered-questions";
 import { rememberPaseo } from "./paseo-handle";
 import { listHistoryConversations } from "./history-conversations";
 import { countDaysAndConversationMonths } from "./history-conversation-months";
@@ -37,6 +38,8 @@ import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
  * `history.search` is registered after those two, and its refusal costs only the search box:
  * the calendar keeps working. It reuses the same archive instance and the same source read,
  * so it queues behind the background archive rather than opening a second writer.
+ * `history.unanswered` is registered last: it reads one latest timeline page per candidate
+ * and its refusal costs only the top block, not the calendar.
  *
  * The days RPC reads Hermes, aligns the archive with every session that read completed,
  * collects the decisions of the last two days from the conversation timelines, and answers
@@ -204,6 +207,13 @@ export function registerHistoryHandlers(
     now: options.now,
     files: options.files,
     archive,
+    log,
+  });
+  // The unanswered-questions block is another additive read: it needs only the conversation
+  // directory and one latest timeline page per candidate, and a host that refuses it keeps
+  // the calendar and search working.
+  registerUnansweredQuestions(server, {
+    now: options.now,
     log,
   });
   return true;

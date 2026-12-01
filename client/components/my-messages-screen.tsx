@@ -9,6 +9,7 @@ import {
   type MyMessagesCalendarSnapshot,
 } from "../my-messages-calendar-feed";
 import type { createMyMessagesScreenFeed } from "../my-messages-screen-feed";
+import { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
 import type { MyMessagesComposerHost } from "../my-messages-actions";
 import { createMyMessagesSearch } from "../my-messages-search";
 import { MyMessagesCalendarScreen } from "./my-messages-calendar-screen";
@@ -54,6 +55,13 @@ export function MyMessagesScreen(props: Props) {
     [history],
   );
   React.useEffect(() => () => search.stop(), [search]);
+  // The unanswered block asks once when the page opens and every minute while it stays open;
+  // a host without the method gets a feed that publishes `unsupported` and schedules nothing.
+  const unansweredFeed = React.useMemo(
+    () => createMyMessagesUnansweredFeed(history.unansweredAvailable ? () => history.unanswered() : null),
+    [history],
+  );
+  React.useEffect(() => () => unansweredFeed.stop(), [unansweredFeed]);
 
   React.useEffect(() => {
     if (!history.available) return;
@@ -86,6 +94,7 @@ export function MyMessagesScreen(props: Props) {
       actions={actions}
       search={search}
       searchAvailable={history.searchAvailable}
+      unansweredFeed={unansweredFeed}
     />
   );
 }

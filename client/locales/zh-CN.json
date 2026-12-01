@@ -99,6 +99,18 @@
     "screenRefresh": "刷新",
     "screenUntitled": "未命名对话",
     "screenOpenHint": "打开对话",
+    "unanswered": {
+      "title": "还没答的题（{{count}}）",
+      "titleOne": "还没答的题（1）",
+      "questions": "{{count}} 道题",
+      "questionsOne": "1 道题",
+      "untitledQuestion": "未命名的问题",
+      "more": "还有 {{count}} 个",
+      "showLess": "收起",
+      "incomplete": "还有对话没查完。",
+      "collapse": "收起还没答的题",
+      "expand": "展开还没答的题"
+    },
     "search": {
       "placeholder": "搜索我说过的话",
       "escapeHint": "输入至少 2 个字符；按 Esc 回到日历。",

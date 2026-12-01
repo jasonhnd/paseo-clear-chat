@@ -34,6 +34,8 @@ import { MonthPanel, type RankingState } from "./my-messages-calendar-month-pane
 import { DecisionCard } from "./my-messages-decision-card";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
+import { MyMessagesUnanswered } from "./my-messages-unanswered";
+import type { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
 import { buildThemeTokens } from "./theme-tokens";
 
 export interface CalendarScreenActions {
@@ -48,6 +50,7 @@ type CalendarProps = PluginScreenProps & {
   composerHost?: MyMessagesComposerHost;
   search: MyMessagesSearch;
   searchAvailable: boolean;
+  unansweredFeed: ReturnType<typeof createMyMessagesUnansweredFeed>;
 };
 
 type CalendarView = "month" | "year";
@@ -55,7 +58,7 @@ type CalendarView = "month" | "year";
 const LEGEND_SIZE = 12;
 
 export function MyMessagesCalendarScreen({
-  theme, layout, host, navigation, composerHost, snapshot, actions, search, searchAvailable,
+  theme, layout, host, navigation, composerHost, snapshot, actions, search, searchAvailable, unansweredFeed,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
   const { copy, quote } = useMyMessageActions(t, composerHost);
@@ -783,6 +786,19 @@ export function MyMessagesCalendarScreen({
           tokens={tokens}
           t={t}
           compact={layout.compact}
+        />
+      ) : null}
+      {searchDraft.trim().length === 0 ? (
+        <MyMessagesUnanswered
+          feed={unansweredFeed}
+          tokens={tokens}
+          t={t}
+          compact={layout.compact}
+          now={nowMs()}
+          openAgent={openAgent
+            ? agentId => openAgent({ agentId, serverId: host.id })
+            : undefined}
+          onCopyFallback={text => { void copy(text, isEmptyMessageText(text)); }}
         />
       ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
