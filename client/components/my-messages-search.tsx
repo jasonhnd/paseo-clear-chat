@@ -122,9 +122,11 @@ export function MyMessagesSearchResults({
     <View testID="my-messages-search-results" style={{ gap: 8 }}>
       <Text testID="my-messages-search-summary" style={body}>
         {state.status === "ready"
-          ? state.total === 1
-            ? t("myMessages.search.foundOne")
-            : t("myMessages.search.found", { count: state.total })
+          ? state.total === 0
+            ? ""
+            : state.total === 1
+              ? t("myMessages.search.foundOne")
+              : t("myMessages.search.found", { count: state.total })
           : searching
             ? t("myMessages.search.searching")
             : state.status === "error"
@@ -138,7 +140,9 @@ export function MyMessagesSearchResults({
       ) : null}
       {state.status === "ready" && (state.unreadableMonths.length > 0 || state.archiveError) ? (
         <Text testID="my-messages-search-unreadable" style={warning}>
-          {t("myMessages.search.monthsUnreadable", { months: state.unreadableMonths.join(", ") })}
+          {state.unreadableMonths.length > 0
+            ? t("myMessages.search.monthsUnreadable", { months: state.unreadableMonths.join(", ") })
+            : t("myMessages.search.archiveUnreadable")}
         </Text>
       ) : null}
       {state.status === "ready" && state.countOnlyMonths.length > 0 ? (
@@ -148,7 +152,13 @@ export function MyMessagesSearchResults({
       ) : null}
       {state.status === "ready" && state.timelinePartial ? (
         <Text testID="my-messages-search-timeline-partial" style={warning}>
-          {t("myMessages.search.timelinePartial")}
+          {state.timelinePartialConversations.length > 0
+            ? t("myMessages.search.timelinePartialNames", {
+                names: state.timelinePartialConversations
+                  .map(conversation => conversation.title?.trim() ? conversation.title : untitled)
+                  .join(", "),
+              })
+            : t("myMessages.search.timelinePartial")}
         </Text>
       ) : null}
       {state.status === "ready" && state.decisionBackfillPending ? (

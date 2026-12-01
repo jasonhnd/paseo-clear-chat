@@ -75,6 +75,11 @@ export const historySearchResultSchema = z.object({
    * were read are still in the answer, and the screen says the search was not complete.
    */
   timelinePartial: z.boolean().default(false),
+  /** The conversations whose older messages may be missing, newest activity first. */
+  timelinePartialConversations: z.array(z.object({
+    agentId: z.string(),
+    title: z.string().nullable(),
+  })).default([]),
   /** Archive months whose messages were stored as counts without text. */
   countOnlyMonths: z.array(monthSchema).default([]),
   /** The decision sweep still has older days to record; decision hits may be short. */
@@ -121,7 +126,10 @@ const MARK = /\p{M}/u;
 const LETTER = /\p{L}/u;
 const KANA = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9d]/u;
 const HANGUL_JAMO = /[\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u;
+const HANGUL_SYLLABLE = /[\uac00-\ud7a3]/u;
 const HALF_WIDTH_VOICED = new Set(["\uff9e", "\uff9f"]);
+/** Text whose fold needs composition-aware clusters; everything else folds per code point. */
+const NEEDS_CLUSTER = /[\p{M}\uff9e\uff9f\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff\u03a3]/u;
 
 function isMark(char: string): boolean {
   return char.length > 0 && MARK.test(char);
@@ -131,14 +139,36 @@ function isLetter(char: string | undefined): boolean {
   return char !== undefined && char.length > 0 && LETTER.test(char);
 }
 
+/** Fold one code point at a time. Equal to whole-string NFKC when no cluster rule applies. */
+function foldCodePoints(text: string): FoldedSearchText {
+  let value = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let index = 0;
+  while (index < text.length) {
+    const code = text.codePointAt(index) ?? 0;
+    const width = code > 0xffff ? 2 : 1;
+    const folded = text.slice(index, index + width).normalize("NFKC").toLowerCase();
+    for (let unit = 0; unit < folded.length; unit += 1) {
+      value += folded[unit];
+      starts.push(index);
+      ends.push(index + width);
+    }
+    index += width;
+  }
+  return { value, starts, ends };
+}
+
 /**
  * Split text into the clusters NFKC may compose: a base character plus every following
- * combining mark, a half-width kana plus its voiced sound mark, and a run of Hangul jamo.
- * A cluster is the smallest range that can be folded as a whole, so folding cluster by
- * cluster equals folding the whole string while still keeping a map to the original text.
+ * combining mark, a half-width kana plus its voiced sound mark, and a run of Hangul jamo
+ * (including a trailing consonant after a composed syllable). A cluster is the smallest
+ * range that can be folded as a whole, so folding cluster by cluster equals folding the
+ * whole string while still keeping a map to the original text.
  */
 function foldSearch(text: string, keepMap: boolean): FoldedSearchText {
-  const clusters: Array<{ start: number; end: number; folded: string }> = [];
+  if (!NEEDS_CLUSTER.test(text)) return foldCodePoints(text);
+  const clusters: Array<{ start: number; end: number; normalized: string; folded: string }> = [];
   let index = 0;
   let previous = "";
   while (index < text.length) {
@@ -148,24 +178,26 @@ function foldSearch(text: string, keepMap: boolean): FoldedSearchText {
     const attaches = clusters.length > 0 && (
       isMark(char)
       || (HALF_WIDTH_VOICED.has(char) && previous !== "" && KANA.test(previous))
-      || (HANGUL_JAMO.test(char) && previous !== "" && HANGUL_JAMO.test(previous))
+      || (HANGUL_JAMO.test(char) && previous !== ""
+        && (HANGUL_JAMO.test(previous) || HANGUL_SYLLABLE.test(previous)))
     );
     if (attaches) {
       clusters[clusters.length - 1]!.end = index + width;
     } else {
-      clusters.push({ start: index, end: index + width, folded: "" });
+      clusters.push({ start: index, end: index + width, normalized: "", folded: "" });
     }
     previous = char;
     index += width;
   }
   for (const cluster of clusters) {
-    cluster.folded = text.slice(cluster.start, cluster.end).normalize("NFKC").toLowerCase();
+    cluster.normalized = text.slice(cluster.start, cluster.end).normalize("NFKC");
+    cluster.folded = cluster.normalized.toLowerCase();
   }
-  // Lowercasing a word-final Σ gives ς, but a cluster cannot see the character after it.
-  // Apply that one contextual rule across clusters so both sides of a comparison agree.
+  // A capital Σ at the end of a word lowercases to ς; a lowercase σ stays σ. Only the
+  // original capital gets that contextual rule.
   for (let position = 0; position < clusters.length; position += 1) {
     const cluster = clusters[position]!;
-    if (cluster.folded !== "σ") continue;
+    if (cluster.normalized !== "Σ") continue;
     const next = clusters[position + 1]?.folded[0];
     if (!isLetter(next)) cluster.folded = "ς";
   }
@@ -195,7 +227,8 @@ export function foldSearchText(text: string): FoldedSearchText {
  * rules (such as a word-final sigma). No index arrays are allocated.
  */
 export function foldSearchValue(text: string): string {
-  return text.normalize("NFKC").toLowerCase();
+  if (!NEEDS_CLUSTER.test(text)) return text.normalize("NFKC").toLowerCase();
+  return foldSearch(text, false).value;
 }
 
 /** The original range of the first literal occurrence, or null. */
@@ -297,10 +330,11 @@ export function createSearchCollector(
   let total = 0;
   let matchTime = 0;
   const top: RankedHit[] = [];
-  // A decision and its message are the same utterance. When the decision matched, the
-  // decision card is the richer hit, so the plain message row is left out.
+  // One utterance can arrive as a message and as its decision, in either order. Both are
+  // keyed by conversation, instant and text; a matched decision wins and the message row is
+  // removed or suppressed, whichever the collector saw first.
   const decisionUtterances = new Set<string>();
-  const seenMessages = new Set<string>();
+  const messageUtterances = new Set<string>();
 
   /** Keeps the newest `limit` hits, sorted; a hit beyond that is counted, not stored. */
   function offer(entry: RankedHit): void {
@@ -316,6 +350,15 @@ export function createSearchCollector(
     if (low >= limit) return;
     top.splice(low, 0, entry);
     if (top.length > limit) top.pop();
+  }
+
+  /** The decision arrived after its message: take back the message hit and its count. */
+  function withdrawMessage(key: string): void {
+    if (!messageUtterances.delete(key)) return;
+    const index = top.findIndex(entry => entry.kind === "message"
+      && utteranceKey(entry.agentId, entry.at) === key);
+    if (index >= 0) top.splice(index, 1);
+    total -= 1;
   }
 
   return {
@@ -335,7 +378,9 @@ export function createSearchCollector(
           break;
         }
         if (matchedField === null) return;
-        decisionUtterances.add(utteranceKey(decision.agentId, decision.at, decision.text));
+        const key = utteranceKey(decision.agentId, decision.at);
+        withdrawMessage(key);
+        decisionUtterances.add(key);
         offer({
           kind: "decision",
           agentId: decision.agentId,
@@ -355,10 +400,10 @@ export function createSearchCollector(
       if (!usable || !message.text) return;
       const started = performance.now();
       try {
-        const key = utteranceKey(message.agentId, message.at, message.text);
-        if (decisionUtterances.has(key) || seenMessages.has(key)) return;
+        const key = utteranceKey(message.agentId, message.at);
+        if (decisionUtterances.has(key) || messageUtterances.has(key)) return;
         if (!textMatches(message.text, foldedQuery)) return;
-        seenMessages.add(key);
+        messageUtterances.add(key);
         offer({
           kind: "message",
           agentId: message.agentId,
@@ -378,7 +423,15 @@ export function createSearchCollector(
       const started = performance.now();
       const results: HistorySearchHit[] = [];
       for (const entry of top) {
-        const matched = searchSnippet(entry.matchedText, foldedQuery);
+        let matched = searchSnippet(entry.matchedText, foldedQuery);
+        if (!matched) {
+          // A counted hit must always have a row. If the snippet fold cannot place the
+          // match, show the beginning of the text with the whole shown range highlighted.
+          const snippet = entry.matchedText.slice(0, 120);
+          matched = snippet.length > 0
+            ? { snippet, matchStart: 0, matchLength: snippet.length }
+            : null;
+        }
         if (!matched) continue;
         results.push({
           kind: entry.kind,
@@ -405,29 +458,13 @@ export function createSearchCollector(
 }
 
 /**
- * Match every message and decision against the query, newest first, and cut the answer at
- * `limit`. The count stays the full one, so the screen can say how many were found.
- *
- * Snippets are built only for the rows that fit the answer. Building one needs a per-cluster
- * fold that maps back to the original text; doing it for every match on a large history made
- * a search with tens of thousands of hits cost seconds. Matching itself uses the cheap
- * whole-string fold, so a miss costs one native normalize call.
+ * The person's one message in one conversation. The archive's message identity is the
+ * conversation and instant; its text can be edited between stores, so text is not part of
+ * this key. Two distinct messages in the same conversation and millisecond would collapse,
+ * which is rarer than the edited-text duplicate this prevents.
  */
-export function searchHistoryRecords(
-  messages: readonly SearchMessageSource[],
-  decisions: readonly SearchDecisionSource[],
-  titles: ReadonlyMap<string, string | null>,
-  query: string,
-  limit: number = SEARCH_RESULT_LIMIT,
-): { total: number; results: HistorySearchHit[]; truncated: boolean; matchMs: number } {
-  const collector = createSearchCollector(query, titles, limit);
-  for (const decision of decisions) collector.addDecision(decision);
-  for (const message of messages) collector.addMessage(message);
-  return collector.finish();
-}
-
-function utteranceKey(agentId: string, at: number, text: string): string {
-  return `${agentId}\u0000${at}\u0000${text}`;
+function utteranceKey(agentId: string, at: number): string {
+  return `${agentId}\u0000${at}`;
 }
 
 function compareHits(left: RankedHit, right: RankedHit): number {

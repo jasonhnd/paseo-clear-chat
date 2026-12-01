@@ -9,7 +9,23 @@ const { createTsModules } = require("./helpers/ts-modules.cjs");
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
 const contracts = tsModules.load(join(repositoryRoot, "shared/history-search.ts"));
+const timelineModule = tsModules.load(join(repositoryRoot, "server/search-timeline.ts"));
 const rpcModule = tsModules.load(join(repositoryRoot, "server/history-rpc.ts"));
+
+// The timeline cache lives for the plugin process; tests start each case with none.
+test.beforeEach(() => timelineModule.clearTimelineSearchCache());
+
+/**
+ * The production engine: messages are fed first (source, archive, timeline) and decisions
+ * last, exactly as `server/history-search.ts` does. Tests must not use a wrapper with a
+ * different order; that is how a decision/message duplicate hid once.
+ */
+function collect(messages, decisions, titles, query, limit) {
+  const collector = contracts.createSearchCollector(query, titles, limit);
+  for (const message of messages) collector.addMessage(message);
+  for (const decision of decisions) collector.addDecision(decision);
+  return collector.finish();
+}
 
 function createHome(t) {
   const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-search-home-"));
@@ -178,7 +194,7 @@ test("matching is a literal substring, case-folded and NFKC-folded, in every scr
     { agentId: "a", at: 0, text: "the ﬁle is here" },
   ];
   const titles = new Map([["a", "Log"]]);
-  const find = query => contracts.searchHistoryRecords(messages, [], titles, query);
+  const find = query => collect(messages, [], titles, query);
 
   assert.equal(find("world").total, 1, "case is ignored");
   assert.equal(find("発言").total, 1, "Japanese is a substring match");
@@ -206,7 +222,7 @@ test("the answer is newest first and a hit carries a snippet with the match insi
     { agentId: "a", at: 30, text: "newer needle here" },
     { agentId: "a", at: 20, text: "middle needle here" },
   ];
-  const result = contracts.searchHistoryRecords(messages, [], new Map(), "needle");
+  const result = collect(messages, [], new Map(), "needle");
   assert.equal(result.total, 3);
   assert.deepEqual(result.results.map(hit => hit.at), [30, 20, 10]);
   for (const hit of result.results) {
@@ -270,7 +286,8 @@ test("a decision hit comes back as a decision with its own fields", async t => {
   assert.equal(byOption.results[0].kind, "decision");
 
   const byPlainText = await search(handlers, "1B");
-  assert.equal(byPlainText.total, 0, "a decision is not matched by its letter-only message");
+  assert.equal(byPlainText.total, 1, "the answer message itself is searchable as a message");
+  assert.equal(byPlainText.results[0].kind, "message");
 });
 
 test("more than 200 matches are counted in full and cut at the newest 200", async t => {
@@ -363,6 +380,7 @@ test("a timeline read that stops short is reported instead of called complete", 
   assert.equal(partial.total, 1, "the page that was read still answers");
   assert.equal(partial.timelinePartial, true, "the unread pages are reported");
 
+  timelineModule.clearTimelineSearchCache();
   const failing = await search(
     handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], new Map(), new Set(["claude-agent"])),
   );
@@ -378,7 +396,7 @@ test("NFKC composes across code points and the highlight maps back to the origin
     { text: "ΟΣ", query: "ος", highlight: "ΟΣ", label: "word-final sigma" },
   ];
   for (const item of cases) {
-    const result = contracts.searchHistoryRecords(
+    const result = collect(
       [{ agentId: "a", at: 1, text: item.text }], [], new Map(), item.query,
     );
     assert.equal(result.total, 1, item.label);
@@ -396,11 +414,11 @@ test("NFKC composes across code points and the highlight maps back to the origin
 
 test("emoji clusters keep their exact highlight range", () => {
   const text = "family 👨‍👩‍👧 and 👩🏽 here";
-  const woman = contracts.searchHistoryRecords([{ agentId: "a", at: 1, text }], [], new Map(), "👩🏽");
+  const woman = collect([{ agentId: "a", at: 1, text }], [], new Map(), "👩🏽");
   assert.equal(woman.total, 1);
   let hit = woman.results[0];
   assert.equal(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength), "👩🏽");
-  const family = contracts.searchHistoryRecords([{ agentId: "a", at: 1, text }], [], new Map(), "👨‍👩‍👧");
+  const family = collect([{ agentId: "a", at: 1, text }], [], new Map(), "👨‍👩‍👧");
   assert.equal(family.total, 1);
   hit = family.results[0];
   assert.equal(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength), "👨‍👩‍👧");
@@ -467,4 +485,204 @@ test("a partial directory still keeps the source copy and the archive-only one",
   };
   const result = await search(handlers, "duplicate", "UTC", paseo);
   assert.equal(result.total, 1, "a partial directory does not resurrect the archived copy");
+});
+
+/** One message that is also the utterance of one decision. */
+function decisionAndMessage() {
+  const at = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const text = "1B Friday works for me";
+  return {
+    message: { agentId: "agent-a", at, text },
+    // The decision was recorded from an earlier wording of the same message.
+    decision: decisionRecord({
+      at, agentId: "agent-a", text: "1B Friday is fine",
+      questionTitle: "Choose the deployment plan", optionText: "Roll out on Friday",
+    }),
+    titles: new Map([["agent-a", "Deploy log"]]),
+  };
+}
+
+test("a decision and its message collapse to one hit in either feed order", () => {
+  const { message, decision, titles } = decisionAndMessage();
+  for (const messageFirst of [true, false]) {
+    const collector = contracts.createSearchCollector("friday", titles, 200);
+    if (messageFirst) {
+      collector.addMessage(message);
+      collector.addDecision(decision);
+    } else {
+      collector.addDecision(decision);
+      collector.addMessage(message);
+    }
+    const result = collector.finish();
+    assert.equal(result.total, 1, messageFirst ? "message first" : "decision first");
+    assert.equal(result.results.length, 1);
+    assert.equal(result.results[0].kind, "decision");
+  }
+});
+
+test("the production RPC returns one decision row when the message and decision both match", async t => {
+  const at = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const hermes = createRoot(t, [{ sessionId: "s1", text: "1B Friday works for me", at }]);
+  const home = createHome(t);
+  writeDecisions(home, "2026-03", [decisionRecord({
+    at, agentId: "agent-a", text: "1B Friday works for me",
+    questionTitle: "Choose the deployment plan", optionText: "Roll out on Friday",
+  })]);
+  const handlers = register(t, { root: hermes, home });
+  const result = await search(handlers, "friday");
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.results.map(hit => hit.kind), ["decision"]);
+});
+
+test("lowercase sigma and Hangul syllable plus jamo match and keep their rows", () => {
+  const cases = [
+    { text: "標準偏差は ασ=0.05 でした", query: "σ=0", highlight: "σ=0" },
+    { text: "각이 있다", query: "각이", highlight: "각이" },
+  ];
+  for (const item of cases) {
+    const result = collect([{ agentId: "a", at: 1, text: item.text }], [], new Map(), item.query);
+    assert.equal(result.total, 1, item.text);
+    assert.equal(result.results.length, 1);
+    const hit = result.results[0];
+    assert.equal(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength), item.highlight);
+    assert.equal(contracts.foldSearchValue(item.text), contracts.foldSearchText(item.text).value);
+  }
+});
+
+test("20,000 random strings never count a hit without drawing its row", () => {
+  let seed = 0x2f6e2b1;
+  const random = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const alphabet = [
+    "a", "b", "c", "e", "σ", "Σ", "α", "가", "ᆨ", "각", "\u0301",
+    "か", "\u3099", "ｶ", "ﾞ", "👩", "🏽", " ", "1", "日", "本", "語", "。",
+  ];
+  let checked = 0;
+  for (let round = 0; round < 20_000; round += 1) {
+    const length = 4 + Math.floor(random() * 14);
+    let text = "";
+    for (let index = 0; index < length; index += 1) {
+      text += alphabet[Math.floor(random() * alphabet.length)];
+    }
+    const chars = [...text];
+    const start = Math.floor(random() * Math.max(1, chars.length - 2));
+    const size = 2 + Math.floor(random() * 3);
+    const query = chars.slice(start, start + size).join("");
+    if ([...query].length < 2) continue;
+    assert.equal(contracts.foldSearchValue(text), contracts.foldSearchText(text).value,
+      `fold mismatch for ${JSON.stringify(text)}`);
+    const result = collect([{ agentId: "a", at: 1, text }], [], new Map(), query);
+    if (result.total === 0) continue;
+    checked += 1;
+    assert.equal(result.results.length, Math.min(result.total, 200),
+      `counted ${result.total} but drew ${result.results.length} for ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
+    for (const hit of result.results) {
+      assert.ok(hit.matchLength > 0);
+      assert.ok(hit.matchStart + hit.matchLength <= hit.snippet.length);
+    }
+  }
+  assert.ok(checked > 15_000, `only ${checked} random queries matched`);
+});
+
+test("the timeline cache reuses an unchanged conversation and reads only new turns", async t => {
+  const hermes = createRoot(t, []);
+  const firstAt = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const secondAt = Date.UTC(2026, 2, 12, 1, 0, 0);
+  const thirdAt = Date.UTC(2026, 2, 15, 1, 0, 0);
+  let lastActiveAt = secondAt;
+  let refetches = 0;
+  const conversation = () => agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(lastActiveAt).toISOString(),
+    lastUserMessageAt: new Date(lastActiveAt).toISOString(),
+  });
+  const paseo = {
+    agents: {
+      async list() {
+        return { entries: [conversation()], pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              refetches += 1;
+              if (refetches === 1) {
+                return {
+                  entries: [
+                    timelineEntry("needle one", firstAt, 1),
+                    timelineEntry("needle two", secondAt, 2),
+                  ],
+                  hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
+                };
+              }
+              return {
+                entries: [timelineEntry("needle three", thirdAt, 3)],
+                hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+
+  const first = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(first.total, 2);
+  assert.equal(refetches, 1);
+  const second = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(second.total, 2);
+  assert.equal(refetches, 1, "an unchanged conversation is served from cache");
+
+  lastActiveAt = thirdAt;
+  const third = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(third.total, 3, "the new turn is added");
+  assert.equal(refetches, 2, "only one more timeline read happened");
+  assert.equal(third.results.some(hit => hit.snippet.includes("needle three")), true);
+});
+
+test("a partial timeline names the conversations whose older messages are missing", async t => {
+  const hermes = createRoot(t, []);
+  const at = Date.UTC(2026, 2, 15, 0, 30, 0);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(at).toISOString(), lastUserMessageAt: new Date(at).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle from claude", at)], hasOlder: true }],
+  ]]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.timelinePartial, true);
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+});
+
+test("messages already in the decision ledger are searched before the timeline", async t => {
+  const hermes = createRoot(t, []);
+  const home = createHome(t);
+  const at = Date.UTC(2026, 2, 15, 0, 30, 0);
+  writeDecisions(home, "2026-03", [decisionRecord({
+    at, agentId: "claude-agent", text: "ledger saved words", title: "Claude build",
+    questionTitle: "Unrelated question", optionText: "Unrelated option",
+  })]);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(at).toISOString(), lastUserMessageAt: new Date(at).toISOString(),
+  })];
+  const handlers = register(t, { root: hermes, home });
+  // The timeline itself fails; the ledger's copy of the message still answers.
+  const result = await search(
+    handlers, "ledger saved", "UTC",
+    fakePaseo([directoryPage(entries)], new Map(), new Set(["claude-agent"])),
+  );
+  assert.equal(result.total, 1);
+  assert.equal(result.results[0].kind, "message");
+  assert.equal(result.results[0].snippet.includes("ledger saved"), true);
+  assert.equal(result.timelinePartial, true);
 });

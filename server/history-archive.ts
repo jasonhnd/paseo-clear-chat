@@ -135,8 +135,6 @@ export interface ArchiveRead {
    * shards' records are still in `messages`; this names what a search could not look at.
    */
   failedMonths: string[];
-  /** UTC months that hold count-only records: those messages' text is no longer searchable. */
-  countOnlyMonths: string[];
 }
 
 /** What a month-by-month scan saw, without keeping the records. */
@@ -317,11 +315,6 @@ export class HistoryArchive {
         failedMonths: store.failedFiles
           .map(name => MONTH_FILE.exec(name)?.[1])
           .filter((month): month is string => month !== undefined),
-        countOnlyMonths: [...new Set(
-          messages
-            .filter(message => message.text === undefined)
-            .map(message => utcMonthOf(message.at)),
-        )].sort(),
       };
     });
   }

@@ -59,6 +59,7 @@ function readySnapshot(overrides = {}) {
     unreadableMonths: [],
     archiveError: false,
     timelinePartial: false,
+    timelinePartialConversations: [],
     countOnlyMonths: [],
     decisionBackfillPending: false,
     matchMs: 3,
@@ -199,6 +200,29 @@ test("a failed or unsupported call is reported, not thrown", async () => {
   missing.input("query");
   assert.equal(missing.getState().status, "unsupported");
   assert.equal(timers.pending(), 0, "nothing is scheduled when the host cannot search");
+});
+
+test("every new query resets the notices from the previous answer", async () => {
+  const timers = fakeTimers();
+  const controller = searchModule.createMyMessagesSearch(async () => status(readySnapshot({
+    timelinePartial: true,
+    timelinePartialConversations: [{ agentId: "claude-agent", title: "Claude build" }],
+    countOnlyMonths: ["2026-05"],
+    decisionBackfillPending: true,
+  })), { timers });
+  controller.input("first");
+  timers.runAll();
+  await flush();
+  assert.equal(controller.getState().timelinePartial, true);
+
+  controller.input("second");
+  const waiting = controller.getState();
+  assert.equal(waiting.status, "waiting");
+  assert.equal(waiting.timelinePartial, false);
+  assert.deepEqual(waiting.timelinePartialConversations, []);
+  assert.deepEqual(waiting.countOnlyMonths, []);
+  assert.equal(waiting.decisionBackfillPending, false);
+  assert.equal(controller.getState().results.length, 0);
 });
 
 function dayKey(offset) {
@@ -522,6 +546,7 @@ test("the top notices cover timeline, count-only and pending decisions", async t
       total: 1,
       results: manyHits(1),
       timelinePartial: true,
+      timelinePartialConversations: [{ agentId: "claude-agent", title: "Claude build" }],
       countOnlyMonths: ["2026-05"],
       decisionBackfillPending: true,
     }),
@@ -532,9 +557,10 @@ test("the top notices cover timeline, count-only and pending decisions", async t
   timers.runAll();
   await flush();
   const tree = draw();
-  assert.equal(h.text(one(tree, "my-messages-search-timeline-partial")), "Some conversations were not fully searched.");
+  assert.equal(h.text(one(tree, "my-messages-search-timeline-partial")),
+    "Some conversations were not fully searched: Claude build. Their older messages may be missing.");
   assert.equal(h.text(one(tree, "my-messages-search-count-only")),
-    "Messages in 2026-05 were stored as counts only and cannot be searched.");
+    "Some messages in 2026-05 are stored as counts only; other messages in those months can still be searched.");
   assert.equal(h.text(one(tree, "my-messages-search-decisions-pending")),
     "Some older decisions are still being recorded.");
 });

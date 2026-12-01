@@ -102,6 +102,11 @@ export function registerHistorySearch(
         archiveError = true;
         log("could not read the decision archive for search", error);
       }
+      for (const record of archiveDecisions?.decisions ?? []) {
+        // The decision ledger already holds the person's message; use it before reading a
+        // slow conversation's timeline again.
+        collector.addMessage({ agentId: record.agentId, at: record.at, text: record.text });
+      }
       // Conversations the fast path did not cover are read through their timelines, the same
       // way the day page reads them. Without this, a message the page shows from another
       // provider (or a skipped database) would answer "no matches".
@@ -109,7 +114,7 @@ export function registerHistorySearch(
       const timeline = await collectTimelineSearchMessages(
         context.paseo,
         conversations.filter(conversation => slowIds.has(conversation.id)),
-        { now, log },
+        { now },
       );
       for (const row of timeline.messages) {
         collector.addMessage({ agentId: row.agentId, at: row.at, text: row.text });
@@ -138,6 +143,7 @@ export function registerHistorySearch(
           || archiveScan?.cacheError === true
           || archiveDecisions?.cacheError === true,
         timelinePartial: timeline.partial,
+        timelinePartialConversations: timeline.partialConversations,
         countOnlyMonths: archiveScan?.countOnlyMonths ?? [],
         decisionBackfillPending: backfill.pendingThroughDay !== null,
         matchMs,
@@ -158,6 +164,7 @@ export function emptyAnswer(matchMs = 0): HistorySearchResult {
     unreadableMonths: [],
     archiveError: false,
     timelinePartial: false,
+    timelinePartialConversations: [],
     countOnlyMonths: [],
     decisionBackfillPending: false,
     matchMs,

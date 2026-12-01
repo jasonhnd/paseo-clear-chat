@@ -32,8 +32,10 @@ export interface MyMessagesSearchState {
   truncated: boolean;
   unreadableMonths: readonly string[];
   archiveError: boolean;
-  /** Some conversations the calendar reaches through their timeline were not fully read. */
+  /** Some conversations the calendar reaches through its timeline were not fully read. */
   timelinePartial: boolean;
+  /** The conversations whose older messages may be missing. */
+  timelinePartialConversations: readonly { agentId: string; title: string | null }[];
   /** Months whose messages are stored as counts only; their text cannot be searched. */
   countOnlyMonths: readonly string[];
   /** The decision sweep still covers older days, so decision hits may be short. */
@@ -65,6 +67,7 @@ const IDLE: MyMessagesSearchState = {
   unreadableMonths: [],
   archiveError: false,
   timelinePartial: false,
+  timelinePartialConversations: [],
   countOnlyMonths: [],
   decisionBackfillPending: false,
 };
@@ -123,6 +126,7 @@ export function createMyMessagesSearch(
         unreadableMonths: answer.snapshot.unreadableMonths,
         archiveError: answer.snapshot.archiveError,
         timelinePartial: answer.snapshot.timelinePartial,
+        timelinePartialConversations: answer.snapshot.timelinePartialConversations,
         countOnlyMonths: answer.snapshot.countOnlyMonths,
         decisionBackfillPending: answer.snapshot.decisionBackfillPending,
       });
@@ -137,9 +141,25 @@ export function createMyMessagesSearch(
       unreadableMonths: [],
       archiveError: false,
       timelinePartial: false,
+      timelinePartialConversations: [],
       countOnlyMonths: [],
       decisionBackfillPending: false,
     });
+  }
+
+  function cleared(query: string): Partial<MyMessagesSearchState> {
+    return {
+      query,
+      results: [],
+      total: 0,
+      truncated: false,
+      unreadableMonths: [],
+      archiveError: false,
+      timelinePartial: false,
+      timelinePartialConversations: [],
+      countOnlyMonths: [],
+      decisionBackfillPending: false,
+    };
   }
 
   return {
@@ -155,42 +175,18 @@ export function createMyMessagesSearch(
       ticket += 1;
       cancelTimer();
       if (countChars(query) < SEARCH_MIN_CHARS) {
-        emit({
-          status: "idle",
-          query,
-          results: [],
-          total: 0,
-          truncated: false,
-          unreadableMonths: [],
-          archiveError: false,
-        });
+        emit({ status: "idle", ...cleared(query) });
         return;
       }
       if (!search) {
         // A host without the method has nothing to wait for; the screen hides the box, so
         // this state is only a safe fallback.
-        emit({
-          status: "unsupported",
-          query,
-          results: [],
-          total: 0,
-          truncated: false,
-          unreadableMonths: [],
-          archiveError: false,
-        });
+        emit({ status: "unsupported", ...cleared(query) });
         return;
       }
       // Keep the page on the calendar while the pause runs, but drop the previous query's
       // hits: they do not answer this query.
-      emit({
-        status: "waiting",
-        query,
-        results: [],
-        total: 0,
-        truncated: false,
-        unreadableMonths: [],
-        archiveError: false,
-      });
+      emit({ status: "waiting", ...cleared(query) });
       const current = ticket;
       timer = timers.set(() => {
         timer = null;
