@@ -43,8 +43,9 @@ import { parseOptionQuestions } from "./option-questions";
  *    own one-minute clock and its thirty-minute danger emphasis while the page stays open.
  *    The block is drawn when it has a row, an unchecked conversation, a partial directory,
  *    a failed read, or a stale refresh. With no rows and nothing unfinished it is absent.
- *    With no rows but something unfinished it is one sentence: the count of unchecked
- *    conversations when it is known, otherwise a generic partial or failed sentence.
+ *    With no rows but something unfinished it is one sentence: the failed-read sentence,
+ *    else the stale-refresh sentence, else the count of unchecked conversations when it is
+ *    known, else the generic partial sentence.
  * 6. Budget: one latest-page read per candidate and 1.5 seconds is a hard ceiling for the
  *    whole answer. The directory listing and every timeline read are raced against the
  *    deadline; a timeline read that loses is named in `unchecked`, and a directory listing

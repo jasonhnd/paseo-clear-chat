@@ -593,6 +593,11 @@ export function optionSessionVersion(): number {
   return sessionVersion;
 }
 
+/** Test hook: how many components are subscribed to answer-card changes. */
+export function __optionSessionListenerCount(): number {
+  return listeners.size;
+}
+
 export function subscribeOptionSession(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };

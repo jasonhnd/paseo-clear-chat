@@ -68,8 +68,16 @@ interface CacheEntry {
   reply: ReturnType<typeof unansweredQuestionIn>;
 }
 
+interface PendingRead {
+  conversationId: string;
+  startedAt: number;
+  /** The answer gave up on this read; a late settle must not write the cache. */
+  abandoned: boolean;
+  promise: Promise<Loaded>;
+}
+
 const cache = new Map<string, CacheEntry>();
-const inflight = new Map<string, Promise<Loaded>>();
+const inflight = new Map<string, PendingRead>();
 let computed = 0;
 
 interface Loaded {
@@ -89,6 +97,11 @@ export function clearUnansweredCache(): void {
 /** Test hook: how many conversations the cache holds and how many pages were parsed. */
 export function unansweredCacheStats(): { conversations: number; computed: number } {
   return { conversations: cache.size, computed };
+}
+
+/** Test hook: how many reads are still shared with a later poll. */
+export function unansweredInflightCount(): number {
+  return inflight.size;
 }
 
 function itemMessageId(item: PageEntry["item"]): string | null {
@@ -197,6 +210,7 @@ async function loadConversation(
   agents: Agents,
   conversation: HistoryConversation,
   useCache: boolean,
+  readState: { abandoned: boolean },
 ): Promise<Loaded> {
   let timeline: Timeline;
   try {
@@ -237,19 +251,43 @@ async function loadConversation(
     // A malformed page or a parser failure costs this conversation, not the whole answer.
     return { reply: null, checked: false };
   }
-  if (useCache) cachePut(conversation.id, { fingerprint, reply });
+  if (useCache && !readState.abandoned) cachePut(conversation.id, { fingerprint, reply });
   return { reply, checked: true };
 }
 
-function sharedLoad(agents: Agents, conversation: HistoryConversation, useCache: boolean): Promise<Loaded> {
-  // Two polls started together share one timeline read for the same conversation, exactly as
-  // the search timeline does.
-  const pending = inflight.get(conversation.id);
-  if (pending) return pending;
-  const started = loadConversation(agents, conversation, useCache)
-    .finally(() => inflight.delete(conversation.id));
-  inflight.set(conversation.id, started);
-  return started;
+/**
+ * Share one timeline read between concurrent polls of the same conversation. A read older
+ * than the answer's own budget is not reused: the previous poll already gave up on it, and
+ * reusing a stuck read would keep the conversation unchecked forever.
+ */
+function sharedLoad(
+  agents: Agents,
+  conversation: HistoryConversation,
+  useCache: boolean,
+  now: () => number,
+  reuseMs: number,
+): PendingRead {
+  const existing = inflight.get(conversation.id);
+  if (existing && !existing.abandoned && now() - existing.startedAt <= reuseMs) return existing;
+  if (existing) inflight.delete(conversation.id);
+  const pending: PendingRead = {
+    conversationId: conversation.id,
+    startedAt: now(),
+    abandoned: false,
+    promise: Promise.resolve({ reply: null, checked: false }),
+  };
+  pending.promise = loadConversation(agents, conversation, useCache, pending)
+    .finally(() => {
+      if (inflight.get(conversation.id) === pending) inflight.delete(conversation.id);
+    });
+  inflight.set(conversation.id, pending);
+  return pending;
+}
+
+/** The answer stopped waiting for this read: drop it from the share map and bar its cache write. */
+function abandonRead(pending: PendingRead): void {
+  pending.abandoned = true;
+  if (inflight.get(pending.conversationId) === pending) inflight.delete(pending.conversationId);
 }
 
 /**
@@ -336,11 +374,17 @@ export function registerUnansweredQuestions(
           }
           break;
         }
+        const pending = sharedLoad(agents, conversation, useCache, now, budgetMs);
         let loaded: Loaded | null;
         try {
-          loaded = await withinDeadline(sharedLoad(agents, conversation, useCache), deadline, now);
+          loaded = await withinDeadline(pending.promise, deadline, now);
         } catch {
           loaded = null;
+        }
+        if (loaded === null) {
+          // The deadline won: this read must not be reused by the next poll, and a late
+          // settle must not write a cache entry this answer could not vouch for.
+          abandonRead(pending);
         }
         if (loaded === null || !loaded.checked) {
           unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });

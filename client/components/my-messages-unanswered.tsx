@@ -85,6 +85,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   const [open, setOpen] = React.useState(true);
   const [showAll, setShowAll] = React.useState(false);
   const [now, setNow] = React.useState(() => nowMs());
+  const wasVisible = React.useRef(false);
   // Any answer-card change (draft, dismissal, countdown, send) re-renders the block at once;
   // the version is the cached snapshot `useSyncExternalStore` compares.
   React.useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
@@ -99,13 +100,18 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   const partial = snapshot.directoryPartial;
   const failed = snapshot.status === "error";
   const unfinished = uncheckedCount > 0 || partial || failed;
-  const visible = snapshot.status !== "unsupported" && (rows.length > 0 || unfinished);
   const stale = snapshot.stale;
+  const visible = snapshot.status !== "unsupported" && (rows.length > 0 || unfinished || stale);
+  // A block that was hidden while the clock moved must show the real age on the first frame
+  // it is visible again, not the mount-time value; later frames use the one-minute state.
+  const displayNow = visible && !wasVisible.current ? nowMs() : now;
+  wasVisible.current = visible;
 
   // One slow tick keeps the waited time and its thirty-minute emphasis moving. It runs only
   // while the block is visible, so a hidden block schedules nothing.
   React.useEffect(() => {
     if (!visible) return;
+    setNow(nowMs());
     const timers = currentTimers();
     let handle: unknown = null;
     let stopped = false;
@@ -139,18 +145,25 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   };
 
   if (rows.length === 0) {
-    // No rows and something unfinished: one sentence, no header and no list. The count is
-    // named when the answer knows it; a partial directory or a failed read is generic.
+    // No rows and something unfinished: one sentence, no header and no list. A failed read
+    // comes first, then a stale refresh, then the count of unchecked conversations when it
+    // is known; a partial directory is the generic fallback.
     const notice = failed
       ? t("myMessages.unanswered.failed")
-      : uncheckedCount > 0
-        ? uncheckedCount === 1
-          ? t("myMessages.unanswered.incompleteOne")
-          : t("myMessages.unanswered.incomplete", { count: uncheckedCount })
-        : t("myMessages.unanswered.partial");
+      : stale
+        ? t("myMessages.unanswered.stale")
+        : uncheckedCount > 0
+          ? uncheckedCount === 1
+            ? t("myMessages.unanswered.incompleteOne")
+            : t("myMessages.unanswered.incomplete", { count: uncheckedCount })
+          : t("myMessages.unanswered.partial");
     return (
       <View testID="my-messages-unanswered" style={blockStyle}>
-        <Text testID="my-messages-unanswered-incomplete" accessibilityRole="alert" style={stale ? danger : warning}>
+        <Text
+          testID={stale && !failed ? "my-messages-unanswered-stale" : "my-messages-unanswered-incomplete"}
+          accessibilityRole="alert"
+          style={stale ? danger : warning}
+        >
           {notice}
         </Text>
       </View>
@@ -188,8 +201,8 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
               const countText = row.questionCount === 1
                 ? t("myMessages.unanswered.questionsOne")
                 : t("myMessages.unanswered.questions", { count: row.questionCount });
-              const waitText = formatWaitText(t, row.askedAt, now);
-              const waitLong = waitIsLong(row.askedAt, now);
+              const waitText = formatWaitText(t, row.askedAt, displayNow);
+              const waitLong = waitIsLong(row.askedAt, displayNow);
               const openConversation = openAgent && (() => openAgent(row.agentId));
               return (
                 <Pressable

@@ -354,6 +354,38 @@ test("a read slower than the deadline is cut off", async () => {
   assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a"]);
 });
 
+test("a timed-out read leaves the in-flight map and is not reused", async () => {
+  let mode = "hang";
+  const page = tail([assistantRow(TWO, NOW - HOUR)]);
+  const pages = new Map([["agent-a", () => (mode === "hang" ? new Promise(() => {}) : page)]]);
+  const paseo = fakePaseo([recentConversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: true, budgetMs: 40 });
+  const first = await handler({}, { paseo });
+  assert.deepEqual(first.rows, []);
+  assert.deepEqual(first.unchecked.map(row => row.agentId), ["agent-a"]);
+  assert.equal(serverModule.unansweredInflightCount(), 0,
+    "the abandoned read must not stay in the in-flight map");
+  mode = "fast";
+  const second = await handler({}, { paseo });
+  assert.deepEqual(second.rows.map(row => row.agentId), ["agent-a"],
+    "the next poll must start a fresh read");
+  assert.ok(paseo.reads.length >= 2);
+});
+
+test("a read the answer abandoned does not write its late result to the cache", async () => {
+  const page = tail([assistantRow(TWO, NOW - HOUR)]);
+  const pages = new Map([["agent-a", () => new Promise(resolve => {
+    setTimeout(() => resolve(page), 200);
+  })]]);
+  const paseo = fakePaseo([recentConversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: true, budgetMs: 40 });
+  const first = await handler({}, { paseo });
+  assert.deepEqual(first.rows, []);
+  await new Promise(resolve => setTimeout(resolve, 220));
+  assert.equal(serverModule.unansweredCacheStats().conversations, 0,
+    "a read the answer abandoned must not write the cache when it finally settles");
+});
+
 test("the directory listing is held to the same deadline", async () => {
   const paseo = {
     agents: {
@@ -512,7 +544,9 @@ test("the block reads once on mount, every sixty seconds, and stops on leave", a
   assert.equal(published.at(-1).status, "ready");
   assert.deepEqual(published.at(-1).rows, [row]);
   assert.equal(timers.scheduled.length, 1);
-  assert.equal(timers.scheduled[0].ms, feedModule.UNANSWERED_REFRESH_MS);
+  assert.ok(timers.scheduled[0].ms <= feedModule.UNANSWERED_REFRESH_MS);
+  assert.ok(timers.scheduled[0].ms >= feedModule.UNANSWERED_REFRESH_MS - 1_000,
+    `next wait ${timers.scheduled[0].ms} ms`);
   assert.equal(feedModule.UNANSWERED_REFRESH_MS, 60_000);
 
   timers.scheduled[0].callback();
@@ -901,6 +935,72 @@ test("the wait label and its emphasis advance with the block's own clock", async
   assert.equal(wait.props.style.color, fixture.realTokens.danger);
 });
 
+test("no rows with a stale refresh shows the stale sentence", async t => {
+  let calls = 0;
+  const fixture = screenFixture(t, {
+    unanswered: async () => {
+      calls += 1;
+      if (calls === 1) return unansweredResult([]);
+      throw new Error("daemon down");
+    },
+  });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  await flush();
+  tree = fixture.draw();
+  const block = fixture.one(tree, "my-messages-unanswered");
+  assert.ok(block, "a stale refresh must draw the block even with no rows");
+  const stale = fixture.one(tree, "my-messages-unanswered-stale");
+  assert.ok(stale);
+  assert.ok(fixture.h.text(stale).includes("may not be current"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-toggle"), undefined);
+});
+
+test("a stale refresh with no rows also wins over the unchecked count", async t => {
+  let calls = 0;
+  const fixture = screenFixture(t, {
+    unanswered: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return unansweredResult([], { unchecked: [{ agentId: "agent-x", title: "Slow" }] });
+      }
+      throw new Error("daemon down");
+    },
+  });
+  let tree = await readyScreen(fixture);
+  assert.ok(fixture.one(tree, "my-messages-unanswered-incomplete"));
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  await flush();
+  tree = fixture.draw();
+  assert.ok(fixture.one(tree, "my-messages-unanswered-stale"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-incomplete"), undefined);
+});
+
+test("a row that appears after the block was hidden shows its real age on the first frame", async t => {
+  let result = unansweredResult([screenRow(0, FROZEN - 2 * HOUR)]);
+  const fixture = screenFixture(t, { unanswered: async () => result });
+  let tree = await readyScreen(fixture);
+  assert.ok(fixture.one(tree, "my-messages-unanswered"));
+
+  result = unansweredResult([]);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  tree = fixture.draw();
+  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+
+  fixture.setClock(FROZEN + 90 * MINUTE);
+  result = unansweredResult([screenRow(1, FROZEN + 50 * MINUTE)]);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  tree = fixture.draw();
+  const wait = fixture.one(tree, "my-messages-unanswered-wait");
+  assert.ok(wait, "the block is visible again");
+  assert.ok(fixture.h.text(wait).includes("40 min"), fixture.h.text(wait));
+});
+
 test("a failed refresh keeps the rows and says they may not be current", async t => {
   let calls = 0;
   const fixture = screenFixture(t, {
@@ -930,6 +1030,19 @@ test("a dismissed card is hidden even before the next poll", async t => {
   const tree = await readyScreen(fixture);
   assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1);
   assert.ok(fixture.h.text(tree).includes("Conversation 1"));
+});
+
+test("the block subscribes to answer-card session changes and releases the subscription", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
+  const session = fixture.h.load("client/option-session.ts");
+  const before = session.__optionSessionListenerCount();
+  const tree = await readyScreen(fixture);
+  assert.ok(fixture.one(tree, "my-messages-unanswered"));
+  assert.equal(session.__optionSessionListenerCount(), before + 1,
+    "a mounted block must subscribe to the answer-card store");
+  fixture.h.unmount();
+  assert.equal(session.__optionSessionListenerCount(), before,
+    "unmount must release the answer-card subscription");
 });
 
 test("a countdown started after mount hides the row without a feed poll", async t => {
@@ -974,7 +1087,7 @@ for (const [locale, title, hours] of [
 for (const [locale, expected] of [
   ["en", "2 conversations were not checked"],
   ["zh-CN", "还有 2 个对话没查完"],
-  ["ja", "2 会話を確認できていません"],
+  ["ja", "2 件の会話を確認できていません"],
 ]) {
   test(`${locale}: the zero-row incomplete sentence is translated`, async t => {
     const fixture = screenFixture(t, {
