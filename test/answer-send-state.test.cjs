@@ -176,8 +176,31 @@ test("S17: after the confirmation timeout a different answer typed in the chat i
   assert.equal(after.interruptedSend, false);
 });
 
-function reloadFixture(t, drafts, locale = "en", restoreTimeoutMs) {
-  const h = createToolHarness("web", { locale, agents: { a: { status: "idle" } } });
+test("S21: a different answer typed during the checking window is adopted at the timeout", async t => {
+  const drafts = {};
+  const first = createToolHarness("web", { agents: { a: { status: "idle" } } });
+  const s1 = first.load("client/option-session.ts");
+  s1.setAnswerDraftStore({ read: key => drafts[key], write: (key, value) => { drafts[key] = value; }, clear: key => { delete drafts[key]; } });
+  s1.setOptionSender(async () => { await sleep(300); });
+  s1.publishAssistantReply("a", { at: 10, text: reply });
+  s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
+  assert.equal(s1.startSendHold("a", 10, 20), true);
+  await sleep(60);
+  first.unmount(); first.dispose();
+
+  const second = reloadFixture(t, drafts, "en", 200);
+  assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending");
+  second.s.publishUserMessage("a", 12, "2A 1B");
+  await sleep(260);
+  const after = second.s.getOptionSessionAt("a", 10);
+  assert.equal(after.answeredText, "2A 1B", "the timeout adopts the typed answer");
+  assert.deepEqual(after.choices, { 0: "B", 1: "A" });
+  assert.equal(after.readOnly, true);
+  assert.equal(after.sendUnconfirmed, false);
+});
+
+function reloadFixture(t, drafts, locale = "en", restoreTimeoutMs, preferences) {
+  const h = createToolHarness("web", { locale, agents: { a: { status: "idle" } }, ...(preferences ? { preferences } : {}) });
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
   s.setAnswerDraftStore({ read: key => drafts[key], write: (key, value) => { drafts[key] = value; }, clear: key => { delete drafts[key]; } });

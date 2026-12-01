@@ -6,8 +6,8 @@ const reply = "1) First?\nA One\nB Two\n\n2) Second?\nA One\nB Two\n\nReply: A";
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function reloadFixture(t, drafts, locale = "en") {
-  const h = createToolHarness("web", { locale, agents: { a: { status: "idle" } } });
+function reloadFixture(t, drafts, locale = "en", preferences) {
+  const h = createToolHarness("web", { locale, agents: { a: { status: "idle" } }, ...(preferences ? { preferences } : {}) });
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
   s.setAnswerDraftStore({
@@ -246,4 +246,57 @@ test("a real in-flight send that resolves after dispose leaves a sent record", a
   assert.equal(restored.sendState, "sent");
   assert.equal(restored.answeredText, "1A 2B");
   assert.deepEqual(restored.choices, { 0: "A", 1: "B" });
+});
+
+test("S22: immediate Send after a restored countdown captures the new choices", async t => {
+  const drafts = {};
+  const first = reloadFixture(t, drafts);
+  first.s.publishAssistantReply("a", { at: 10, text: reply });
+  first.s.choose("a", 0, "A");
+  first.s.choose("a", 1, "B");
+  assert.equal(first.s.startSendHold("a", 10, 60_000), true);
+  await sleep(30);
+  first.h.dispose();
+  first.h.unmount();
+
+  const second = reloadFixture(t, drafts, "en", { showAnswerCard: true, sendHold: false });
+  second.s.choose("a", 0, "B");
+  second.s.choose("a", 1, "A");
+  const sent = [];
+  second.s.setOptionSender(async (agentId, text) => { sent.push([agentId, text]); });
+  await second.s.sendAnswer("a", 10);
+  await sleep(20);
+  const after = second.s.getOptionSessionAt("a", 10);
+  assert.deepEqual(sent, [["a", "1B 2A"]]);
+  assert.equal(after.answeredText, "1B 2A");
+  assert.deepEqual(after.choices, { 0: "B", 1: "A" });
+  const stored = drafts[second.s.answerDraftKey("a", 10)];
+  assert.deepEqual(stored.sentAnswer.choices, { 0: "B", 1: "A" }, "the sent record matches the answer that left");
+});
+
+test("S22: a second reload keeps the captured choices when the old snapshot lands", async t => {
+  const drafts = {};
+  const first = reloadFixture(t, drafts);
+  first.s.publishAssistantReply("a", { at: 10, text: reply });
+  first.s.choose("a", 0, "A");
+  first.s.choose("a", 1, "B");
+  assert.equal(first.s.startSendHold("a", 10, 60_000), true);
+  await sleep(30);
+  first.h.dispose();
+  first.h.unmount();
+
+  const second = reloadFixture(t, drafts);
+  assert.deepEqual(second.s.getOptionSessionAt("a", 10).sentChoices, { 0: "A", 1: "B" });
+  second.s.choose("a", 0, "B");
+  second.s.choose("a", 1, "A");
+  await sleep(500);
+  second.h.dispose();
+  second.h.unmount();
+
+  const third = reloadFixture(t, drafts);
+  third.s.publishUserMessage("a", 11, "1A 2B");
+  const after = third.s.getOptionSessionAt("a", 10);
+  assert.equal(after.sendState, "sent");
+  assert.equal(after.answeredText, "1A 2B");
+  assert.deepEqual(after.choices, { 0: "A", 1: "B" }, "the landed snapshot keeps its own choices");
 });

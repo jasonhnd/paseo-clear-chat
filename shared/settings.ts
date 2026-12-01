@@ -62,6 +62,7 @@ export const answerDraftSchema = z.object({
   pendingSendText: z.string().optional(),
   pendingSendPhase: z.enum(["holding", "sending"]).optional(),
   pendingSendAt: z.number().finite().optional(),
+  pendingSendChoices: z.record(z.string(), z.string()).optional(),
   ignoredAnswerTimes: z.array(z.number().finite()).optional(),
   sentAnswer: z.object({
     text: z.string(),
