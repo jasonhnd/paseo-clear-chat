@@ -565,6 +565,27 @@ test("the top notices cover timeline, count-only and pending decisions", async t
     "Some older decisions are still being recorded.");
 });
 
+test("the partial notice names at most five conversations and counts the rest", async t => {
+  const conversations = Array.from({ length: 7 }, (_, index) => ({
+    agentId: `slow-${index}`, title: `Slow ${index}`,
+  }));
+  const { draw, one, timers, h } = fixture(t, {
+    search: async () => readySnapshot({
+      total: 1,
+      results: manyHits(1),
+      timelinePartial: true,
+      timelinePartialConversations: conversations,
+    }),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  assert.equal(h.text(one(draw(), "my-messages-search-timeline-partial")),
+    "Some conversations were not fully searched: Slow 0, Slow 1, Slow 2, Slow 3, Slow 4 and 2 more. Their older messages may be missing.");
+});
+
 test("stopping the controller drops an answer still in flight", async () => {
   const pending = [];
   const timers = fakeTimers();

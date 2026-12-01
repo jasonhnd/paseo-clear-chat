@@ -153,11 +153,15 @@ export function MyMessagesSearchResults({
       {state.status === "ready" && state.timelinePartial ? (
         <Text testID="my-messages-search-timeline-partial" style={warning}>
           {state.timelinePartialConversations.length > 0
-            ? t("myMessages.search.timelinePartialNames", {
-                names: state.timelinePartialConversations
+            ? (() => {
+                const shown = state.timelinePartialConversations.slice(0, 5)
                   .map(conversation => conversation.title?.trim() ? conversation.title : untitled)
-                  .join(", "),
-              })
+                  .join(", ");
+                const more = state.timelinePartialConversations.length - 5;
+                return more > 0
+                  ? t("myMessages.search.timelinePartialMore", { names: shown, count: more })
+                  : t("myMessages.search.timelinePartialNames", { names: shown });
+              })()
             : t("myMessages.search.timelinePartial")}
         </Text>
       ) : null}

@@ -92,6 +92,7 @@
       "countOnly": "Some messages in {{months}} are stored as counts only; other messages in those months can still be searched.",
       "timelinePartial": "Some conversations were not fully searched; their older messages may be missing.",
       "timelinePartialNames": "Some conversations were not fully searched: {{names}}. Their older messages may be missing.",
+      "timelinePartialMore": "Some conversations were not fully searched: {{names}} and {{count}} more. Their older messages may be missing.",
       "decisionsPending": "Some older decisions are still being recorded.",
       "empty": "No matches",
       "decisionTag": "Decision",

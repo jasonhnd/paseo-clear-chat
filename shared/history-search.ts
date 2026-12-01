@@ -1,3 +1,26 @@
+/**
+ * Search contracts and the matcher for the "What I said" screen.
+ *
+ * Dedupe rules (the collector):
+ * - A message identity is the host message id when one exists. Without an id it is the
+ *   conversation, the instant, and that message's ordinal among the messages at the same
+ *   instant; two different messages in the same millisecond stay two rows.
+ * - A decision matches only on its question title and chosen option text. The person's
+ *   utterance is never taken from the decision ledger; it always comes from the source or
+ *   the live timeline.
+ * - When a matched decision and its own message are both present, the decision wins. The
+ *   collector enforces that in either feed order: a decision arriving later withdraws the
+ *   message hit and its count.
+ *
+ * Fold rules:
+ * - The query and the text go through the same fold: NFKC, lower case, and Greek sigma
+ *   unified. Sigma folds to σ on both sides, so Σ, σ and ς compare equal wherever they sit;
+ *   no context rule can make the query and the text disagree.
+ * - Ordinary text folds per code point. Composition-aware clusters are used only where NFKC
+ *   can compose across code points (combining marks, half-width kana plus its voiced mark,
+ *   Hangul jamo); the cluster form also carries the map back to the original characters for
+ *   the snippet highlight.
+ */
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import type { DecisionRecord } from "./decision-ledger";
@@ -103,9 +126,9 @@ export function searchQueryLength(query: string): number {
   return [...query.trim()].length;
 }
 
-/** The query as it is compared: NFKC, lower case, outer whitespace dropped. */
+/** The query and the text share this fold; sigma is unified so context cannot disagree. */
 export function foldSearchQuery(query: string): string {
-  return query.trim().normalize("NFKC").toLowerCase();
+  return foldSearchValue(query.trim());
 }
 
 /**
@@ -123,20 +146,15 @@ export interface FoldedSearchText {
 }
 
 const MARK = /\p{M}/u;
-const LETTER = /\p{L}/u;
 const KANA = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9d]/u;
 const HANGUL_JAMO = /[\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u;
 const HANGUL_SYLLABLE = /[\uac00-\ud7a3]/u;
 const HALF_WIDTH_VOICED = new Set(["\uff9e", "\uff9f"]);
 /** Text whose fold needs composition-aware clusters; everything else folds per code point. */
-const NEEDS_CLUSTER = /[\p{M}\uff9e\uff9f\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff\u03a3]/u;
+const NEEDS_CLUSTER = /[\p{M}\uff9e\uff9f\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u;
 
 function isMark(char: string): boolean {
   return char.length > 0 && MARK.test(char);
-}
-
-function isLetter(char: string | undefined): boolean {
-  return char !== undefined && char.length > 0 && LETTER.test(char);
 }
 
 /** Fold one code point at a time. Equal to whole-string NFKC when no cluster rule applies. */
@@ -148,7 +166,7 @@ function foldCodePoints(text: string): FoldedSearchText {
   while (index < text.length) {
     const code = text.codePointAt(index) ?? 0;
     const width = code > 0xffff ? 2 : 1;
-    const folded = text.slice(index, index + width).normalize("NFKC").toLowerCase();
+    const folded = text.slice(index, index + width).normalize("NFKC").toLowerCase().replace(/ς/g, "σ");
     for (let unit = 0; unit < folded.length; unit += 1) {
       value += folded[unit];
       starts.push(index);
@@ -168,7 +186,7 @@ function foldCodePoints(text: string): FoldedSearchText {
  */
 function foldSearch(text: string, keepMap: boolean): FoldedSearchText {
   if (!NEEDS_CLUSTER.test(text)) return foldCodePoints(text);
-  const clusters: Array<{ start: number; end: number; normalized: string; folded: string }> = [];
+  const clusters: Array<{ start: number; end: number; folded: string }> = [];
   let index = 0;
   let previous = "";
   while (index < text.length) {
@@ -184,22 +202,16 @@ function foldSearch(text: string, keepMap: boolean): FoldedSearchText {
     if (attaches) {
       clusters[clusters.length - 1]!.end = index + width;
     } else {
-      clusters.push({ start: index, end: index + width, normalized: "", folded: "" });
+      clusters.push({ start: index, end: index + width, folded: "" });
     }
     previous = char;
     index += width;
   }
   for (const cluster of clusters) {
-    cluster.normalized = text.slice(cluster.start, cluster.end).normalize("NFKC");
-    cluster.folded = cluster.normalized.toLowerCase();
-  }
-  // A capital Σ at the end of a word lowercases to ς; a lowercase σ stays σ. Only the
-  // original capital gets that contextual rule.
-  for (let position = 0; position < clusters.length; position += 1) {
-    const cluster = clusters[position]!;
-    if (cluster.normalized !== "Σ") continue;
-    const next = clusters[position + 1]?.folded[0];
-    if (!isLetter(next)) cluster.folded = "ς";
+    cluster.folded = text.slice(cluster.start, cluster.end)
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/ς/g, "σ");
   }
   let value = "";
   const starts: number[] = [];
@@ -227,7 +239,9 @@ export function foldSearchText(text: string): FoldedSearchText {
  * rules (such as a word-final sigma). No index arrays are allocated.
  */
 export function foldSearchValue(text: string): string {
-  if (!NEEDS_CLUSTER.test(text)) return text.normalize("NFKC").toLowerCase();
+  if (!NEEDS_CLUSTER.test(text)) {
+    return text.normalize("NFKC").toLowerCase().replace(/ς/g, "σ");
+  }
   return foldSearch(text, false).value;
 }
 
@@ -288,6 +302,10 @@ export interface SearchMessageSource {
   agentId: string;
   at: number;
   text: string;
+  /** The host's message id when it has one; the primary dedupe identity. */
+  id?: string | null;
+  /** The host's sequence number, used to order two messages at the same instant. */
+  seq?: number;
 }
 
 /** A decision as the archive stores it, with the title the directory knows today. */
@@ -307,6 +325,11 @@ interface RankedHit {
   /** The field that matched: the message itself, or a decision's title or option. */
   matchedText: string;
   decisionQuestion: number;
+  /** A message's dedupe key; null for a decision. */
+  messageKey: string | null;
+  /** Host ordering fields, used only to sort two messages at the same instant. */
+  id: string | null;
+  seq: number;
 }
 
 /**
@@ -330,11 +353,15 @@ export function createSearchCollector(
   let total = 0;
   let matchTime = 0;
   const top: RankedHit[] = [];
-  // One utterance can arrive as a message and as its decision, in either order. Both are
-  // keyed by conversation, instant and text; a matched decision wins and the message row is
-  // removed or suppressed, whichever the collector saw first.
-  const decisionUtterances = new Set<string>();
-  const messageUtterances = new Set<string>();
+  // Message identity: host id first, else conversation + instant + ordinal. A matched
+  // decision withdraws or suppresses the one message it answered, in either feed order.
+  const messageKeys = new Set<string>();
+  const textToMessageKey = new Map<string, string>();
+  /** Exact-content identity, used only to merge a copy that has no host id with one that does. */
+  const contentKeys = new Map<string, { key: string; hasId: boolean }>();
+  const instantOrdinals = new Map<string, number>();
+  const decisionIds = new Set<string>();
+  const decisionTexts = new Set<string>();
 
   /** Keeps the newest `limit` hits, sorted; a hit beyond that is counted, not stored. */
   function offer(entry: RankedHit): void {
@@ -353,10 +380,15 @@ export function createSearchCollector(
   }
 
   /** The decision arrived after its message: take back the message hit and its count. */
-  function withdrawMessage(key: string): void {
-    if (!messageUtterances.delete(key)) return;
-    const index = top.findIndex(entry => entry.kind === "message"
-      && utteranceKey(entry.agentId, entry.at) === key);
+  function withdrawMessage(decision: SearchDecisionSource): void {
+    const textKey = utteranceTextKey(decision.agentId, decision.at, decision.text);
+    const idKey = decision.messageId ? utteranceIdKey(decision.agentId, decision.messageId) : null;
+    let key: string | null = idKey !== null && messageKeys.has(idKey) ? idKey : null;
+    if (key === null) key = textToMessageKey.get(textKey) ?? null;
+    if (key === null) return;
+    messageKeys.delete(key);
+    textToMessageKey.delete(textKey);
+    const index = top.findIndex(entry => entry.kind === "message" && entry.messageKey === key);
     if (index >= 0) top.splice(index, 1);
     total -= 1;
   }
@@ -378,9 +410,9 @@ export function createSearchCollector(
           break;
         }
         if (matchedField === null) return;
-        const key = utteranceKey(decision.agentId, decision.at);
-        withdrawMessage(key);
-        decisionUtterances.add(key);
+        withdrawMessage(decision);
+        if (decision.messageId) decisionIds.add(utteranceIdKey(decision.agentId, decision.messageId));
+        decisionTexts.add(utteranceTextKey(decision.agentId, decision.at, decision.text));
         offer({
           kind: "decision",
           agentId: decision.agentId,
@@ -391,6 +423,9 @@ export function createSearchCollector(
           matchedField,
           matchedText,
           decisionQuestion: decision.question,
+          messageKey: null,
+          id: null,
+          seq: 0,
         });
       } finally {
         matchTime += performance.now() - started;
@@ -400,10 +435,26 @@ export function createSearchCollector(
       if (!usable || !message.text) return;
       const started = performance.now();
       try {
-        const key = utteranceKey(message.agentId, message.at);
-        if (decisionUtterances.has(key) || messageUtterances.has(key)) return;
+        const textKey = utteranceTextKey(message.agentId, message.at, message.text);
+        const idKey = message.id ? utteranceIdKey(message.agentId, message.id) : null;
+        if (idKey !== null && decisionIds.has(idKey)) return;
+        if (decisionTexts.has(textKey)) return;
+        const contentKey = `${message.agentId}\u0000${message.at}\u0000${message.text}`;
+        const prior = contentKeys.get(contentKey);
+        // A stored copy without a host id and the live copy with one are the same message;
+        // two id-less copies at the same instant keep separate ordinals above.
+        if (prior && (message.id || prior.hasId)) return;
+        // Ordinal counts every message at this instant, whether or not it matches, so the
+        // identity does not depend on the query.
+        const instant = `${message.agentId}\u0000${message.at}`;
+        const ordinal = instantOrdinals.get(instant) ?? 0;
+        instantOrdinals.set(instant, ordinal + 1);
+        const key = idKey ?? `${instant}\u0000${ordinal}`;
+        if (messageKeys.has(key)) return;
         if (!textMatches(message.text, foldedQuery)) return;
-        messageUtterances.add(key);
+        messageKeys.add(key);
+        if (!textToMessageKey.has(textKey)) textToMessageKey.set(textKey, key);
+        contentKeys.set(contentKey, { key, hasId: idKey !== null });
         offer({
           kind: "message",
           agentId: message.agentId,
@@ -414,6 +465,9 @@ export function createSearchCollector(
           matchedField: null,
           matchedText: message.text,
           decisionQuestion: 0,
+          messageKey: key,
+          id: message.id ?? null,
+          seq: message.seq ?? 0,
         });
       } finally {
         matchTime += performance.now() - started;
@@ -426,8 +480,9 @@ export function createSearchCollector(
         let matched = searchSnippet(entry.matchedText, foldedQuery);
         if (!matched) {
           // A counted hit must always have a row. If the snippet fold cannot place the
-          // match, show the beginning of the text with the whole shown range highlighted.
-          const snippet = entry.matchedText.slice(0, 120);
+          // match, show the beginning of the text with the shown range highlighted; tests
+          // assert the exact query text, so this path cannot hide a fold mismatch.
+          const snippet = [...entry.matchedText].slice(0, 120).join("");
           matched = snippet.length > 0
             ? { snippet, matchStart: 0, matchLength: snippet.length }
             : null;
@@ -457,14 +512,14 @@ export function createSearchCollector(
   };
 }
 
-/**
- * The person's one message in one conversation. The archive's message identity is the
- * conversation and instant; its text can be edited between stores, so text is not part of
- * this key. Two distinct messages in the same conversation and millisecond would collapse,
- * which is rarer than the edited-text duplicate this prevents.
- */
-function utteranceKey(agentId: string, at: number): string {
-  return `${agentId}\u0000${at}`;
+/** A message identity from the host id. */
+function utteranceIdKey(agentId: string, messageId: string): string {
+  return `id\u0000${agentId}\u0000${messageId}`;
+}
+
+/** An utterance's text identity, used to pair a decision that has no message id. */
+function utteranceTextKey(agentId: string, at: number, text: string): string {
+  return `text\u0000${agentId}\u0000${at}\u0000${text}`;
 }
 
 function compareHits(left: RankedHit, right: RankedHit): number {
@@ -472,6 +527,12 @@ function compareHits(left: RankedHit, right: RankedHit): number {
   if (left.agentId !== right.agentId) return left.agentId < right.agentId ? -1 : 1;
   if (left.decisionQuestion !== right.decisionQuestion) return left.decisionQuestion - right.decisionQuestion;
   if (left.kind !== right.kind) return left.kind === "decision" ? -1 : 1;
+  if (left.seq !== right.seq) return left.seq - right.seq;
+  if (left.id !== right.id) {
+    if (left.id === null) return -1;
+    if (right.id === null) return 1;
+    return left.id < right.id ? -1 : 1;
+  }
   return left.text < right.text ? -1 : left.text > right.text ? 1 : 0;
 }
 

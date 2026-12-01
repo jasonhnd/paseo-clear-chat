@@ -1,32 +1,37 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
-import { readTurns } from "./decision-scan";
 import type { HistoryConversation } from "./history-reader";
 
 /**
- * Reads the conversations the fast Hermes read could not cover, through their timelines.
+ * Timeline search cache rules:
  *
- * The day page already does this for one day: a conversation from another provider, or one
- * whose database the fast read skipped, is read from `agents.ref(id).timeline` and its rows
- * are shown beside the fast rows. Search must see the same messages, or a message the page
- * shows would answer "no matches".
+ * 1. A cache entry records the user messages read so far, a fingerprint of the latest page
+ *    (the last turn's host id/sequence, its timestamp and the page's entry count), and the
+ *    cursor for reading further back.
+ * 2. Every search reads each cached conversation's latest page once and compares the
+ *    fingerprint. Equal means reuse; a pure append means read only the new turns; anything
+ *    else (rewind, retraction, rewrite) drops that conversation's cache and reads it again.
+ *    `lastActiveAt` alone is not the invalidation key.
+ * 3. A conversation cut short by the page budget or deadline keeps its older cursor. Later
+ *    searches continue reading backwards within that search's budget until the conversation
+ *    is complete, and its name leaves the partial notice.
+ * 4. Memory is bounded twice: the total cached message count (20,000) and the conversation
+ *    count (64), both evicted least-recently-used first. The partial notice names at most
+ *    five conversations on screen and counts the rest.
  *
- * A full-history timeline read is unbounded, so this pass has a per-conversation page
- * budget and an overall deadline. Whatever it cannot reach is reported as `partial` with the
- * conversation's name; the screen then says which conversations were not searched fully
- * instead of presenting a short answer as final.
- *
- * Results are cached per conversation. A conversation whose `lastActiveAt` has not changed
- * is served from memory without touching its timeline; when it has changed, only the turns
- * newer than the newest cached message are read and appended. The cache is bounded; the
- * least recently used conversation is dropped first. A conversation that was not read to its
- * beginning stays marked partial, so a later search never presents its cached rows as whole.
+ * The day page reads the same conversations through their timelines; search must see the
+ * messages it shows. The fingerprint check is what keeps a cached row from outliving a
+ * rewind it was removed by.
  */
 
 export interface TimelineSearchMessage {
   agentId: string;
   at: number;
   text: string;
+  /** The host's message id when the timeline carries one. */
+  id: string | null;
+  /** The host's sequence number, the fallback identity within one instant. */
+  seq: number;
 }
 
 export interface TimelinePartialConversation {
@@ -35,18 +40,22 @@ export interface TimelinePartialConversation {
 }
 
 export interface TimelineSearchOptions {
-  /** Timeline pages one conversation may take. */
+  /** Timeline pages one conversation may take in this search. */
   maxPages?: number;
-  /** Milliseconds the whole pass may spend reading uncached conversations. */
+  /** Milliseconds this search may spend on timeline reads. */
   budgetMs?: number;
   now?: () => number;
   /** Tests turn the cache off when they need to observe every read. */
   cache?: boolean;
+  /** Conversation-count limit; injected by tests. */
+  cacheLimit?: number;
+  /** Total-message limit across the cache; injected by tests. */
+  messageLimit?: number;
 }
 
 export interface TimelineSearchResult {
   messages: TimelineSearchMessage[];
-  /** At least one conversation was not read to its beginning. */
+  /** At least one conversation was not read to its beginning or could not be verified. */
   partial: boolean;
   /** The conversations whose older messages may be missing. */
   partialConversations: TimelinePartialConversation[];
@@ -54,28 +63,64 @@ export interface TimelineSearchResult {
   unsupported: boolean;
 }
 
-/** Pages one conversation may take in one search. */
 export const SEARCH_TIMELINE_PAGES = 12;
-/** The whole timeline pass gives up after this, so one slow conversation cannot hold search. */
 export const SEARCH_TIMELINE_BUDGET_MS = 1500;
-/** Conversations kept in memory; each holds the user messages read so far. */
 export const SEARCH_TIMELINE_CACHE_LIMIT = 64;
+export const SEARCH_TIMELINE_MESSAGE_LIMIT = 20_000;
+/** Pages the append path may walk back before it falls back to a full re-read. */
+const APPEND_PAGES = 3;
+
+type Agents = PaseoApi["agents"];
+type Timeline = ReturnType<Agents["ref"]>["timeline"];
+type Cursor = NonNullable<Awaited<ReturnType<Timeline["refetch"]>>["startCursor"]>;
+type Page = Awaited<ReturnType<Timeline["refetch"]>>;
+type PageEntry = Page["entries"][number];
+
+interface Fingerprint {
+  /** Host id when present, otherwise null and `seq` is the identity. */
+  id: string | null;
+  seq: number;
+  at: number;
+  /** Entry count of the page the fingerprint came from. */
+  count: number;
+}
 
 interface CacheEntry {
-  /** The conversation's `lastActiveAt` when this entry was read. */
-  stamp: number;
+  fingerprint: Fingerprint;
   messages: TimelineSearchMessage[];
-  partial: boolean;
+  olderCursor: Cursor | null;
+  complete: boolean;
   used: number;
 }
 
-const cache = new Map<string, CacheEntry>();
-let useTick = 0;
+interface Loaded {
+  messages: TimelineSearchMessage[];
+  partial: boolean;
+  /** The live timeline answered at least its tail page. */
+  authoritative: boolean;
+}
 
-/** Test hook: drop every cached conversation. */
+const cache = new Map<string, CacheEntry>();
+const inflight = new Map<string, Promise<Loaded>>();
+let useTick = 0;
+let cachedMessages = 0;
+
+function recount(): void {
+  cachedMessages = 0;
+  for (const entry of cache.values()) cachedMessages += entry.messages.length;
+}
+
+/** Test hook: drop every cached conversation and in-flight read. */
 export function clearTimelineSearchCache(): void {
   cache.clear();
+  inflight.clear();
   useTick = 0;
+  cachedMessages = 0;
+}
+
+/** Test hook: what the bounded cache currently holds. */
+export function timelineSearchCacheStats(): { conversations: number; messages: number } {
+  return { conversations: cache.size, messages: cachedMessages };
 }
 
 function cacheGet(agentId: string): CacheEntry | undefined {
@@ -84,56 +129,294 @@ function cacheGet(agentId: string): CacheEntry | undefined {
   return entry;
 }
 
-function cachePut(agentId: string, entry: CacheEntry): void {
-  entry.used = ++useTick;
-  cache.set(agentId, entry);
-  if (cache.size <= SEARCH_TIMELINE_CACHE_LIMIT) return;
-  let oldestId: string | null = null;
-  let oldestUse = Number.POSITIVE_INFINITY;
-  for (const [id, value] of cache) {
-    if (value.used < oldestUse) {
-      oldestUse = value.used;
-      oldestId = id;
+function evict(limitConversations: number, limitMessages: number): void {
+  while (cache.size > limitConversations) {
+    let oldestId: string | null = null;
+    let oldestUse = Number.POSITIVE_INFINITY;
+    for (const [id, entry] of cache) {
+      if (entry.used < oldestUse) {
+        oldestUse = entry.used;
+        oldestId = id;
+      }
     }
+    if (oldestId === null) break;
+    cache.delete(oldestId);
   }
-  if (oldestId !== null) cache.delete(oldestId);
+  recount();
+  while (cachedMessages > limitMessages && cache.size > 1) {
+    let oldestId: string | null = null;
+    let oldestUse = Number.POSITIVE_INFINITY;
+    for (const [id, entry] of cache) {
+      if (entry.used < oldestUse) {
+        oldestUse = entry.used;
+        oldestId = id;
+      }
+    }
+    if (oldestId === null) break;
+    cache.delete(oldestId);
+    recount();
+  }
+  // One conversation alone can exceed the message budget; keep its newest messages.
+  if (cachedMessages > limitMessages && cache.size === 1) {
+    const entry = [...cache.values()][0]!;
+    entry.messages = entry.messages.slice(-limitMessages);
+    recount();
+  }
 }
 
-function newestAt(messages: readonly TimelineSearchMessage[]): number {
-  let newest = 0;
-  for (const message of messages) if (message.at > newest) newest = message.at;
-  return newest;
-}
-
-function humanMessages(
+function cachePut(
   agentId: string,
-  turns: readonly { kind: string; at: number; text: string }[],
-  after: number,
-): TimelineSearchMessage[] {
+  entry: Omit<CacheEntry, "used">,
+  limitConversations: number,
+  limitMessages: number,
+): void {
+  cache.set(agentId, { ...entry, used: ++useTick });
+  evict(limitConversations, limitMessages);
+}
+
+async function readPage(timeline: Timeline, cursor?: Cursor): Promise<Page | null> {
+  try {
+    const page = await timeline.refetch(cursor
+      ? { direction: "before", cursor, projection: "projected" }
+      : { direction: "tail", projection: "projected" });
+    if (page.error || page.gap || page.staleCursor) return null;
+    return page;
+  } catch {
+    return null;
+  }
+}
+
+function itemMessageId(item: PageEntry["item"]): string | null {
+  if (item.type !== "user_message" && item.type !== "assistant_message") return null;
+  const value = (item as { messageId?: unknown }).messageId;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function entryAt(entry: PageEntry): number {
+  const at = Date.parse(entry.timestamp);
+  return Number.isFinite(at) ? at : 0;
+}
+
+function pageFingerprint(page: Page): Fingerprint {
+  const last = page.entries[page.entries.length - 1];
+  if (!last) return { id: null, seq: 0, at: 0, count: 0 };
+  return {
+    id: itemMessageId(last.item),
+    seq: Number.isFinite(last.seqStart) ? last.seqStart : 0,
+    at: entryAt(last),
+    count: page.entries.length,
+  };
+}
+
+function sameFingerprint(left: Fingerprint, right: Fingerprint): boolean {
+  return left.id === right.id && left.seq === right.seq && left.at === right.at && left.count === right.count;
+}
+
+function pageMessages(agentId: string, page: Pick<Page, "entries">): TimelineSearchMessage[] {
   const messages: TimelineSearchMessage[] = [];
-  for (const turn of turns) {
-    if (turn.kind !== "user" || turn.at <= after) continue;
-    const classified = classifyUserMessage(turn.text);
+  for (const entry of page.entries) {
+    if (entry.item.type !== "user_message") continue;
+    if (typeof entry.item.text !== "string") continue;
+    const classified = classifyUserMessage(entry.item.text);
     if (classified.kind !== "human" || isEmptyMessageText(classified.text)) continue;
-    messages.push({ agentId, at: turn.at, text: classified.text });
+    const id = itemMessageId(entry.item);
+    messages.push({
+      agentId,
+      at: entryAt(entry),
+      text: classified.text,
+      id,
+      seq: Number.isFinite(entry.seqStart) ? entry.seqStart : 0,
+    });
   }
   return messages;
+}
+
+function messageKey(message: TimelineSearchMessage): string {
+  return message.id !== null
+    ? `id\u0000${message.id}`
+    : `seq\u0000${message.at}\u0000${message.seq}\u0000${message.text}`;
 }
 
 function mergeMessages(
   older: readonly TimelineSearchMessage[],
   newer: readonly TimelineSearchMessage[],
 ): TimelineSearchMessage[] {
-  const seen = new Set<string>();
-  const merged: TimelineSearchMessage[] = [];
-  for (const message of [...older, ...newer]) {
-    const key = `${message.at}\u0000${message.text}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(message);
+  const byKey = new Map<string, TimelineSearchMessage>();
+  for (const message of [...older, ...newer]) byKey.set(messageKey(message), message);
+  return [...byKey.values()].sort((left, right) => left.at - right.at
+    || left.seq - right.seq
+    || (left.text < right.text ? -1 : left.text > right.text ? 1 : 0));
+}
+
+/** Index of the page entry a cached fingerprint describes, or -1. */
+function fingerprintIndex(entries: readonly PageEntry[], fingerprint: Fingerprint): number {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (entryAt(entry) !== fingerprint.at) continue;
+    const id = itemMessageId(entry.item);
+    const seq = Number.isFinite(entry.seqStart) ? entry.seqStart : 0;
+    if (fingerprint.id !== null ? id === fingerprint.id : (id === null && seq === fingerprint.seq)) {
+      return index;
+    }
   }
-  merged.sort((left, right) => left.at - right.at);
-  return merged;
+  return -1;
+}
+
+function newerThan(message: TimelineSearchMessage, fingerprint: Fingerprint): boolean {
+  if (message.at !== fingerprint.at) return message.at > fingerprint.at;
+  return message.seq > fingerprint.seq;
+}
+
+async function readFull(
+  timeline: Timeline,
+  tail: Page,
+  agentId: string,
+  maxPages: number,
+  deadline: number,
+  now: () => number,
+): Promise<{ messages: TimelineSearchMessage[]; olderCursor: Cursor | null; complete: boolean; pages: number }> {
+  let messages = pageMessages(agentId, tail);
+  let cursor = tail.startCursor;
+  let complete = !tail.hasOlder;
+  let pages = 1;
+  while (!complete && cursor && pages < maxPages && now() < deadline) {
+    const page = await readPage(timeline, cursor);
+    if (!page) break;
+    pages += 1;
+    messages = mergeMessages(messages, pageMessages(agentId, page));
+    cursor = page.startCursor;
+    complete = !page.hasOlder;
+    if (page.hasOlder && !cursor) break;
+  }
+  return { messages, olderCursor: complete ? null : cursor, complete, pages };
+}
+
+/**
+ * Read only turns newer than the cached fingerprint. Returning null means the cached newest
+ * turn was not found within the append window (a rewind or a rewrite), so the caller drops
+ * the entry and reads the conversation whole.
+ */
+async function readAppend(
+  timeline: Timeline,
+  tail: Page,
+  cached: CacheEntry,
+  agentId: string,
+  now: () => number,
+  deadline: number,
+): Promise<{ messages: TimelineSearchMessage[]; fingerprint: Fingerprint } | null> {
+  const collected: TimelineSearchMessage[] = [];
+  let page: Page | null = tail;
+  let pages = 0;
+  while (page && pages < APPEND_PAGES && now() < deadline) {
+    const index = fingerprintIndex(page.entries, cached.fingerprint);
+    if (index >= 0) {
+      collected.push(...pageMessages(agentId, { entries: page.entries.slice(index + 1) }));
+      return { messages: mergeMessages(cached.messages, collected), fingerprint: pageFingerprint(tail) };
+    }
+    for (const message of pageMessages(agentId, page)) {
+      if (newerThan(message, cached.fingerprint)) collected.push(message);
+    }
+    if (!page.hasOlder || !page.startCursor) break;
+    page = await readPage(timeline, page.startCursor);
+    pages += 1;
+  }
+  return null;
+}
+
+async function extendOlder(
+  timeline: Timeline,
+  agentId: string,
+  entry: Pick<CacheEntry, "messages" | "olderCursor" | "complete">,
+  pagesLeft: number,
+  deadline: number,
+  now: () => number,
+): Promise<{ messages: TimelineSearchMessage[]; olderCursor: Cursor | null; complete: boolean }> {
+  let messages = entry.messages;
+  let cursor = entry.olderCursor;
+  let complete = entry.complete;
+  let pages = 0;
+  while (!complete && cursor && pages < pagesLeft && now() < deadline) {
+    const page = await readPage(timeline, cursor);
+    if (!page) break;
+    pages += 1;
+    messages = mergeMessages(messages, pageMessages(agentId, page));
+    cursor = page.startCursor;
+    complete = !page.hasOlder;
+    if (page.hasOlder && !cursor) break;
+  }
+  return { messages, olderCursor: complete ? null : cursor, complete };
+}
+
+async function loadConversation(
+  agents: Agents,
+  conversation: HistoryConversation,
+  options: TimelineSearchOptions,
+  deadline: number,
+): Promise<Loaded> {
+  const now = options.now ?? Date.now;
+  const maxPages = options.maxPages ?? SEARCH_TIMELINE_PAGES;
+  const useCache = options.cache !== false;
+  const conversationLimit = options.cacheLimit ?? SEARCH_TIMELINE_CACHE_LIMIT;
+  const messageLimit = options.messageLimit ?? SEARCH_TIMELINE_MESSAGE_LIMIT;
+  let timeline: Timeline;
+  try {
+    timeline = agents.ref(conversation.id).timeline;
+  } catch {
+    return { messages: [], partial: true, authoritative: false };
+  }
+  const tail = await readPage(timeline);
+  if (!tail) {
+    // The latest page could not be read: do not return a cache that may have outlived a
+    // rewind. The conversation is named as partial instead.
+    return { messages: [], partial: true, authoritative: false };
+  }
+  const cached = useCache ? cacheGet(conversation.id) : undefined;
+  let messages: TimelineSearchMessage[];
+  let olderCursor: Cursor | null;
+  let complete: boolean;
+  let fingerprint = pageFingerprint(tail);
+  let pagesUsed = 1;
+
+  if (cached && sameFingerprint(fingerprint, cached.fingerprint)) {
+    messages = cached.messages;
+    olderCursor = cached.olderCursor;
+    complete = cached.complete;
+  } else if (cached) {
+    const appended = await readAppend(timeline, tail, cached, conversation.id, now, deadline);
+    if (appended) {
+      messages = appended.messages;
+      fingerprint = appended.fingerprint;
+      olderCursor = cached.olderCursor;
+      complete = cached.complete;
+      pagesUsed += APPEND_PAGES;
+    } else {
+      // The cached newest turn is gone (rewind/retraction/rewrite): start over.
+      const full = await readFull(timeline, tail, conversation.id, maxPages, deadline, now);
+      messages = full.messages;
+      olderCursor = full.olderCursor;
+      complete = full.complete;
+      pagesUsed = full.pages;
+    }
+  } else {
+    const full = await readFull(timeline, tail, conversation.id, maxPages, deadline, now);
+    messages = full.messages;
+    olderCursor = full.olderCursor;
+    complete = full.complete;
+    pagesUsed = full.pages;
+  }
+  if (!complete && olderCursor && pagesUsed < maxPages && now() < deadline) {
+    const extended = await extendOlder(
+      timeline, conversation.id, { messages, olderCursor, complete },
+      maxPages - pagesUsed, deadline, now,
+    );
+    messages = extended.messages;
+    olderCursor = extended.olderCursor;
+    complete = extended.complete;
+  }
+  if (useCache) {
+    cachePut(conversation.id, { fingerprint, messages, olderCursor, complete }, conversationLimit, messageLimit);
+  }
+  return { messages, partial: !complete, authoritative: true };
 }
 
 export async function collectTimelineSearchMessages(
@@ -143,16 +426,12 @@ export async function collectTimelineSearchMessages(
 ): Promise<TimelineSearchResult> {
   const agents = paseo?.agents;
   if (!agents || typeof agents.ref !== "function") {
-    // No timeline API: the day view cannot reach these conversations either, so search is
-    // not missing anything the calendar can show.
-    return { messages: [], partial: false, partialConversations: [], unsupported: true };
+    return {
+      messages: [], partial: false, partialConversations: [], unsupported: true,
+    };
   }
   const now = options.now ?? Date.now;
   const deadline = now() + (options.budgetMs ?? SEARCH_TIMELINE_BUDGET_MS);
-  const maxPages = options.maxPages ?? SEARCH_TIMELINE_PAGES;
-  const useCache = options.cache !== false;
-  // Recent activity first: if the deadline stops the pass, the conversations a person is
-  // most likely to search are the ones already read.
   const ordered = [...conversations].sort((left, right) => right.lastActiveAt - left.lastActiveAt);
   const messages: TimelineSearchMessage[] = [];
   const partialConversations: TimelinePartialConversation[] = [];
@@ -166,54 +445,16 @@ export async function collectTimelineSearchMessages(
   };
 
   for (const conversation of ordered) {
-    const cached = useCache ? cacheGet(conversation.id) : undefined;
-    // The conversation has not changed since its last read: its cached rows are the answer.
-    if (cached && cached.stamp === conversation.lastActiveAt) {
-      messages.push(...cached.messages);
-      if (cached.partial) markPartial(conversation);
-      continue;
+    // Two searches started together share one timeline read for the same conversation.
+    let pending = inflight.get(conversation.id);
+    if (!pending) {
+      pending = loadConversation(agents, conversation, options, deadline)
+        .finally(() => inflight.delete(conversation.id));
+      inflight.set(conversation.id, pending);
     }
-    if (now() >= deadline) {
-      if (cached) messages.push(...cached.messages);
-      markPartial(conversation);
-      continue;
-    }
-    const from = cached ? newestAt(cached.messages) : 0;
-    let read;
-    try {
-      read = await readTurns(agents, conversation.id, from, maxPages, deadline);
-    } catch {
-      // A failed read keeps the cached rows; the conversation is marked partial and named
-      // in the notice. Logging every keystroke's failure would only fill the console.
-      read = null;
-    }
-    if (!read) {
-      // A failed read keeps the cached rows; the conversation is still marked partial.
-      if (cached) messages.push(...cached.messages);
-      markPartial(conversation);
-      continue;
-    }
-    let entryMessages: TimelineSearchMessage[];
-    let entryPartial: boolean;
-    if (cached) {
-      // Only turns newer than the newest cached message are added; older pages are kept.
-      const added = humanMessages(conversation.id, read.turns, from);
-      entryMessages = mergeMessages(cached.messages, added);
-      entryPartial = cached.partial || !read.complete;
-    } else {
-      entryMessages = humanMessages(conversation.id, read.turns, 0);
-      entryPartial = !read.complete;
-    }
-    if (useCache) {
-      cachePut(conversation.id, {
-        stamp: conversation.lastActiveAt,
-        messages: entryMessages,
-        partial: entryPartial,
-        used: 0,
-      });
-    }
-    messages.push(...entryMessages);
-    if (entryPartial) markPartial(conversation);
+    const loaded = await pending;
+    messages.push(...loaded.messages);
+    if (loaded.partial) markPartial(conversation);
   }
   return { messages, partial, partialConversations, unsupported: false };
 }

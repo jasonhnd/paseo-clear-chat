@@ -79,33 +79,17 @@ export function registerHistorySearch(
       const collector = createSearchCollector(input.query, titles, SEARCH_RESULT_LIMIT);
       // The source goes first: when the archive and the source hold the same message, the
       // source's copy is the one kept.
-      for (const row of fast.messages) collector.addMessage({ agentId: row.agentId, at: row.at, text: row.text });
+      for (const row of fast.messages) {
+        collector.addMessage({ agentId: row.agentId, at: row.at, text: row.text, id: row.messageId ?? null });
+      }
 
-      let archiveScan: Awaited<ReturnType<HistoryArchive["scanMessages"]>> | null = null;
       let archiveDecisions: Awaited<ReturnType<HistoryArchive["readDecisions"]>> | null = null;
       let archiveError = false;
-      try {
-        // Month by month: the search keeps only its own dedupe keys, not every record.
-        archiveScan = await archive.scanMessages(record => {
-          if (present.has(record.sessionId)) return;
-          if (record.text !== undefined) {
-            collector.addMessage({ agentId: record.agentId, at: record.at, text: record.text });
-          }
-        });
-      } catch (error) {
-        archiveError = true;
-        log("could not read the message archive for search", error);
-      }
       try {
         archiveDecisions = await archive.readDecisions();
       } catch (error) {
         archiveError = true;
         log("could not read the decision archive for search", error);
-      }
-      for (const record of archiveDecisions?.decisions ?? []) {
-        // The decision ledger already holds the person's message; use it before reading a
-        // slow conversation's timeline again.
-        collector.addMessage({ agentId: record.agentId, at: record.at, text: record.text });
       }
       // Conversations the fast path did not cover are read through their timelines, the same
       // way the day page reads them. Without this, a message the page shows from another
@@ -117,7 +101,28 @@ export function registerHistorySearch(
         { now },
       );
       for (const row of timeline.messages) {
-        collector.addMessage({ agentId: row.agentId, at: row.at, text: row.text });
+        collector.addMessage({
+          agentId: row.agentId, at: row.at, text: row.text, id: row.id, seq: row.seq,
+        });
+      }
+      // A message the live timeline answered is authoritative at its instant: an archive row
+      // for the same conversation and instant may hold text that has since been rewritten or
+      // rewound. Older instants the timeline did not reach still come from the archive.
+      const liveInstants = new Set(timeline.messages.map(row => `${row.agentId}\u0000${row.at}`));
+
+      let archiveScan: Awaited<ReturnType<HistoryArchive["scanMessages"]>> | null = null;
+      try {
+        // Month by month: the search keeps only its own dedupe keys, not every record.
+        archiveScan = await archive.scanMessages(record => {
+          if (present.has(record.sessionId)) return;
+          if (liveInstants.has(`${record.agentId}\u0000${record.at}`)) return;
+          if (record.text !== undefined) {
+            collector.addMessage({ agentId: record.agentId, at: record.at, text: record.text });
+          }
+        });
+      } catch (error) {
+        archiveError = true;
+        log("could not read the message archive for search", error);
       }
       for (const record of archiveDecisions?.decisions ?? []) {
         const decision: SearchDecisionSource = {

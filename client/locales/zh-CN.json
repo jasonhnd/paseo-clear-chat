@@ -92,6 +92,7 @@
       "countOnly": "{{months}} 有些消息只保留了条数；这些月份里其余有原文的消息仍能搜到。",
       "timelinePartial": "有些对话没搜全，其中较早的消息可能没有搜到。",
       "timelinePartialNames": "有些对话没搜全：{{names}}。其中较早的消息可能没有搜到。",
+      "timelinePartialMore": "有些对话没搜全：{{names}} 等 {{count}} 个。其中较早的消息可能没有搜到。",
       "decisionsPending": "有些较早的决定还在补记。",
       "empty": "没有找到",
       "decisionTag": "决定",

@@ -286,8 +286,7 @@ test("a decision hit comes back as a decision with its own fields", async t => {
   assert.equal(byOption.results[0].kind, "decision");
 
   const byPlainText = await search(handlers, "1B");
-  assert.equal(byPlainText.total, 1, "the answer message itself is searchable as a message");
-  assert.equal(byPlainText.results[0].kind, "message");
+  assert.equal(byPlainText.total, 0, "the decision ledger's old utterance is not a message source");
 });
 
 test("more than 200 matches are counted in full and cut at the newest 200", async t => {
@@ -331,8 +330,12 @@ test("a query shorter than two characters searches nothing", async t => {
   assert.equal(result.truncated, false);
 });
 
-function timelineEntry(text, at, seq = 1) {
-  return { item: { type: "user_message", text }, timestamp: new Date(at).toISOString(), seqStart: seq };
+function timelineEntry(text, at, seq = 1, id = null) {
+  return {
+    item: { type: "user_message", text, messageId: id },
+    timestamp: new Date(at).toISOString(),
+    seqStart: seq,
+  };
 }
 
 test("a message the calendar reaches through a timeline is found by search", async t => {
@@ -492,10 +495,10 @@ function decisionAndMessage() {
   const at = Date.UTC(2026, 2, 10, 3, 0, 0);
   const text = "1B Friday works for me";
   return {
-    message: { agentId: "agent-a", at, text },
+    message: { agentId: "agent-a", at, text, id: "m-1" },
     // The decision was recorded from an earlier wording of the same message.
     decision: decisionRecord({
-      at, agentId: "agent-a", text: "1B Friday is fine",
+      at, agentId: "agent-a", text: "1B Friday is fine", messageId: "m-1",
       questionTitle: "Choose the deployment plan", optionText: "Roll out on Friday",
     }),
     titles: new Map([["agent-a", "Deploy log"]]),
@@ -561,65 +564,63 @@ test("20,000 random strings never count a hit without drawing its row", () => {
   ];
   let checked = 0;
   for (let round = 0; round < 20_000; round += 1) {
-    const length = 4 + Math.floor(random() * 14);
+    const length = 6 + Math.floor(random() * 12);
     let text = "";
     for (let index = 0; index < length; index += 1) {
       text += alphabet[Math.floor(random() * alphabet.length)];
     }
     const chars = [...text];
-    const start = Math.floor(random() * Math.max(1, chars.length - 2));
-    const size = 2 + Math.floor(random() * 3);
+    const start = Math.floor(random() * Math.max(1, chars.length - 4));
+    const size = 2 + Math.floor(random() * 2);
     const query = chars.slice(start, start + size).join("");
-    if ([...query].length < 2) continue;
+    if (query !== query.trim()) continue;
+    if ([...query.trim()].length < 2) continue;
+    if ([...contracts.foldSearchQuery(query)].length < 2) continue;
+    if ([...query].length >= [...text].length) continue;
+    // A query that starts inside a composition cluster (a lone combining mark, half-width
+    // voiced mark or trailing jamo) is not a standalone search term; skip those draws.
+    if (/^[\p{M}\uff9e\uff9f\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u.test(query)) continue;
+    const after = text.slice(text.indexOf(query) + query.length);
+    if (/^[\p{M}\uff9e\uff9f\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u.test(after)) continue;
     assert.equal(contracts.foldSearchValue(text), contracts.foldSearchText(text).value,
       `fold mismatch for ${JSON.stringify(text)}`);
     const result = collect([{ agentId: "a", at: 1, text }], [], new Map(), query);
-    if (result.total === 0) continue;
     checked += 1;
-    assert.equal(result.results.length, Math.min(result.total, 200),
-      `counted ${result.total} but drew ${result.results.length} for ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
-    for (const hit of result.results) {
-      assert.ok(hit.matchLength > 0);
-      assert.ok(hit.matchStart + hit.matchLength <= hit.snippet.length);
-    }
+    assert.equal(result.total, 1,
+      `an exact substring query found ${result.total} for ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
+    assert.equal(result.results.length, 1);
+    const hit = result.results[0];
+    assert.ok(hit.matchLength > 0);
+    assert.ok(hit.matchStart + hit.matchLength <= hit.snippet.length);
+    const highlighted = hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength);
+    assert.equal(contracts.foldSearchValue(highlighted), contracts.foldSearchQuery(query),
+      `highlight ${JSON.stringify(highlighted)} is not the query ${JSON.stringify(query)}`);
   }
-  assert.ok(checked > 15_000, `only ${checked} random queries matched`);
+  assert.ok(checked > 10_000, `only ${checked} random queries checked`);
 });
 
-test("the timeline cache reuses an unchanged conversation and reads only new turns", async t => {
-  const hermes = createRoot(t, []);
-  const firstAt = Date.UTC(2026, 2, 10, 1, 0, 0);
-  const secondAt = Date.UTC(2026, 2, 12, 1, 0, 0);
-  const thirdAt = Date.UTC(2026, 2, 15, 1, 0, 0);
-  let lastActiveAt = secondAt;
-  let refetches = 0;
-  const conversation = () => agentEntry({
-    id: "claude-agent", title: "Claude build", provider: "claude",
-    runtimeInfo: { sessionId: null },
-    updatedAt: new Date(lastActiveAt).toISOString(),
-    lastUserMessageAt: new Date(lastActiveAt).toISOString(),
-  });
-  const paseo = {
+function statefulTimeline(rows, counter, delay = 0) {
+  return {
     agents: {
       async list() {
-        return { entries: [conversation()], pageInfo: { hasMore: false, nextCursor: null } };
+        const at = rows.length ? rows[rows.length - 1].at : Date.UTC(2026, 2, 10);
+        return {
+          entries: [agentEntry({
+            id: "claude-agent", title: "Claude build", provider: "claude",
+            runtimeInfo: { sessionId: null },
+            updatedAt: new Date(at).toISOString(), lastUserMessageAt: new Date(at).toISOString(),
+          })],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
       },
       ref() {
         return {
           timeline: {
             async refetch() {
-              refetches += 1;
-              if (refetches === 1) {
-                return {
-                  entries: [
-                    timelineEntry("needle one", firstAt, 1),
-                    timelineEntry("needle two", secondAt, 2),
-                  ],
-                  hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
-                };
-              }
+              counter.reads += 1;
+              if (delay) await new Promise(resolve => setTimeout(resolve, delay));
               return {
-                entries: [timelineEntry("needle three", thirdAt, 3)],
+                entries: rows.map((row, index) => timelineEntry(row.text, row.at, index + 1, row.id)),
                 hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
               };
             },
@@ -628,20 +629,198 @@ test("the timeline cache reuses an unchanged conversation and reads only new tur
       },
     },
   };
+}
+
+test("the cache fingerprint reuses, appends and drops a rewind even with lastActiveAt unchanged", async t => {
+  const hermes = createRoot(t, []);
+  const firstAt = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const secondAt = Date.UTC(2026, 2, 12, 1, 0, 0);
+  const thirdAt = Date.UTC(2026, 2, 15, 1, 0, 0);
+  const rows = [
+    { text: "needle one", at: firstAt, id: "m1" },
+    { text: "needle two", at: secondAt, id: "m2" },
+  ];
+  const counter = { reads: 0 };
+  const paseo = statefulTimeline(rows, counter);
   const handlers = register(t, { root: hermes, home: createHome(t) });
 
   const first = await search(handlers, "needle", "UTC", paseo);
   assert.equal(first.total, 2);
-  assert.equal(refetches, 1);
+  assert.equal(counter.reads, 1);
   const second = await search(handlers, "needle", "UTC", paseo);
   assert.equal(second.total, 2);
-  assert.equal(refetches, 1, "an unchanged conversation is served from cache");
+  assert.equal(counter.reads, 2, "each search verifies the latest page");
+  assert.equal(second.timelinePartial, false);
 
-  lastActiveAt = thirdAt;
-  const third = await search(handlers, "needle", "UTC", paseo);
-  assert.equal(third.total, 3, "the new turn is added");
-  assert.equal(refetches, 2, "only one more timeline read happened");
-  assert.equal(third.results.some(hit => hit.snippet.includes("needle three")), true);
+  rows.push({ text: "needle three", at: thirdAt, id: "m3" });
+  const appended = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(appended.total, 3, "append is detected with lastActiveAt unchanged");
+  assert.equal(counter.reads, 3);
+
+  // Rewind: the newest cached turn disappears, but the conversation timestamp stays put.
+  rows.splice(0, rows.length, { text: "needle one", at: firstAt, id: "m1" });
+  const rewound = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(rewound.total, 1, "a rewound message is not served from cache");
+  assert.deepEqual(rewound.results.map(hit => hit.text), ["needle one"]);
+  assert.equal(counter.reads, 4, "the fingerprint mismatch forced a fresh read");
+});
+
+test("two concurrent searches share one timeline read", async t => {
+  const hermes = createRoot(t, []);
+  const at = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const rows = [{ text: "needle one", at, id: "m1" }];
+  const counter = { reads: 0 };
+  const paseo = statefulTimeline(rows, counter, 30);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  timelineModule.clearTimelineSearchCache();
+  const [left, right] = await Promise.all([
+    search(handlers, "needle", "UTC", paseo),
+    search(handlers, "needle", "UTC", paseo),
+  ]);
+  assert.equal(left.total, 1);
+  assert.equal(right.total, 1);
+  assert.equal(counter.reads, 1, "the second search waited on the same read");
+});
+
+test("a partial timeline keeps its cursor and completes on a later search", async t => {
+  const firstAt = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const secondAt = Date.UTC(2026, 2, 11, 1, 0, 0);
+  const thirdAt = Date.UTC(2026, 2, 12, 1, 0, 0);
+  const c1 = { epoch: 1, seq: 3 };
+  const c2 = { epoch: 1, seq: 2 };
+  const c3 = { epoch: 1, seq: 1 };
+  const page = (entries, hasOlder, startCursor) => ({
+    entries, hasOlder, error: null, gap: false, staleCursor: false, startCursor,
+  });
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          timeline: {
+            async refetch(options) {
+              if (!options || options.direction === "tail") {
+                return page([timelineEntry("needle one", thirdAt, 3, "m3")], true, c1);
+              }
+              if (options.cursor === c1) return page([timelineEntry("needle two", secondAt, 2, "m2")], true, c2);
+              return page([timelineEntry("needle three", firstAt, 1, "m1")], false, null);
+            },
+          },
+        };
+      },
+    },
+  };
+  const conversation = {
+    id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: thirdAt,
+  };
+  timelineModule.clearTimelineSearchCache();
+  const first = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 2 });
+  assert.equal(first.messages.length, 2);
+  assert.equal(first.partial, true);
+  assert.deepEqual(first.partialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+  const second = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 2 });
+  assert.equal(second.messages.length, 3, "the older page is read on the next search");
+  assert.equal(second.partial, false, "the name leaves the notice once the read is complete");
+  assert.deepEqual(second.partialConversations, []);
+});
+
+test("the timeline cache evicts by conversation count and total messages", async t => {
+  const at = Date.UTC(2026, 2, 10, 1, 0, 0);
+  const makePaseo = index => ({
+    agents: {
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              return {
+                entries: [
+                  timelineEntry(`needle ${index}a`, at, 1, `m${index}a`),
+                  timelineEntry(`needle ${index}b`, at + 1, 2, `m${index}b`),
+                ],
+                hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
+              };
+            },
+          },
+        };
+      },
+    },
+  });
+  timelineModule.clearTimelineSearchCache();
+  for (let index = 0; index < 3; index += 1) {
+    await timelineModule.collectTimelineSearchMessages(
+      makePaseo(index),
+      [{ id: `slow-${index}`, sessionId: null, title: `Slow ${index}`, lastActiveAt: at }],
+      { cacheLimit: 2, messageLimit: 100 },
+    );
+  }
+  assert.deepEqual(timelineModule.timelineSearchCacheStats(), { conversations: 2, messages: 4 });
+  timelineModule.clearTimelineSearchCache();
+  for (let index = 0; index < 3; index += 1) {
+    await timelineModule.collectTimelineSearchMessages(
+      makePaseo(index),
+      [{ id: `slow-${index}`, sessionId: null, title: `Slow ${index}`, lastActiveAt: at }],
+      { cacheLimit: 8, messageLimit: 3 },
+    );
+  }
+  const stats = timelineModule.timelineSearchCacheStats();
+  assert.ok(stats.conversations <= 2, `conversations ${stats.conversations}`);
+  assert.ok(stats.messages <= 3, `messages ${stats.messages}`);
+});
+
+test("every exact substring query around capital sigma still matches (167 cases)", () => {
+  const prefixes = ["", "a", "A", "α", "Α", "1", " ", ".", "=", "-", "１", "日"];
+  const suffixes = ["", "a", "A", "α", "Α", "1", " ", ".", "=", "-", "１", "日"];
+  let checked = 0;
+  for (const prefix of prefixes) {
+    for (const suffix of suffixes) {
+      const text = `${prefix}Σ${suffix}`;
+      for (let start = 0; start < text.length; start += 1) {
+        for (let length = 2; length <= 4 && start + length <= text.length; length += 1) {
+          const query = text.slice(start, start + length);
+          if (!query.trim()) continue;
+          if ([...contracts.foldSearchQuery(query)].length < 2) continue;
+          checked += 1;
+          const result = collect([{ agentId: "a", at: 1, text }], [], new Map(), query);
+          assert.equal(result.total, 1, `query ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
+          const hit = result.results[0];
+          const highlighted = hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength);
+          assert.equal(contracts.foldSearchValue(highlighted), contracts.foldSearchQuery(query));
+        }
+      }
+    }
+  }
+  assert.equal(checked, 360, "the report's 167 missing cases are all fixed (360 total)");
+});
+
+test("two different messages in the same millisecond stay two rows", async t => {
+  const at = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const hermes = createRoot(t, [
+    { sessionId: "s1", text: "needle alpha", at },
+    { sessionId: "s1", text: "needle beta", at },
+  ]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle");
+  assert.equal(result.total, 2);
+  assert.deepEqual(result.results.map(hit => hit.text).sort(), ["needle alpha", "needle beta"]);
+
+  // The same rule without host ids: the ordinal at this instant keeps them apart.
+  const idless = collect([
+    { agentId: "a", at: 1, text: "needle alpha" },
+    { agentId: "a", at: 1, text: "needle beta" },
+  ], [], new Map(), "needle");
+  assert.equal(idless.total, 2);
+});
+
+test("the decision ledger's old wording is not returned when the live message changed", async t => {
+  const at = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const hermes = createRoot(t, [{ sessionId: "s1", text: "1B Friday works for me", at }]);
+  const home = createHome(t);
+  writeDecisions(home, "2026-03", [decisionRecord({
+    at, agentId: "agent-a", text: "1B Friday is fine",
+    questionTitle: "Choose the deployment plan", optionText: "Roll out on Friday",
+  })]);
+  const handlers = register(t, { root: hermes, home });
+  const result = await search(handlers, "fine");
+  assert.equal(result.total, 0, "the ledger's stored utterance is not a message source");
 });
 
 test("a partial timeline names the conversations whose older messages are missing", async t => {
@@ -662,12 +841,12 @@ test("a partial timeline names the conversations whose older messages are missin
   assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
 });
 
-test("messages already in the decision ledger are searched before the timeline", async t => {
+test("the decision ledger's old wording is never searched as a message", async t => {
   const hermes = createRoot(t, []);
   const home = createHome(t);
   const at = Date.UTC(2026, 2, 15, 0, 30, 0);
   writeDecisions(home, "2026-03", [decisionRecord({
-    at, agentId: "claude-agent", text: "ledger saved words", title: "Claude build",
+    at, agentId: "claude-agent", text: "ledger old wording", title: "Claude build",
     questionTitle: "Unrelated question", optionText: "Unrelated option",
   })]);
   const entries = [agentEntry({
@@ -676,13 +855,11 @@ test("messages already in the decision ledger are searched before the timeline",
     updatedAt: new Date(at).toISOString(), lastUserMessageAt: new Date(at).toISOString(),
   })];
   const handlers = register(t, { root: hermes, home });
-  // The timeline itself fails; the ledger's copy of the message still answers.
+  // The ledger keeps the decision, but its stored user utterance is not a message source.
   const result = await search(
-    handlers, "ledger saved", "UTC",
+    handlers, "ledger old", "UTC",
     fakePaseo([directoryPage(entries)], new Map(), new Set(["claude-agent"])),
   );
-  assert.equal(result.total, 1);
-  assert.equal(result.results[0].kind, "message");
-  assert.equal(result.results[0].snippet.includes("ledger saved"), true);
+  assert.equal(result.total, 0);
   assert.equal(result.timelinePartial, true);
 });
