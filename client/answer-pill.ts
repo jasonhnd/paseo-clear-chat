@@ -88,6 +88,8 @@ export interface AnswerPillDeps {
   /** Full name for the tooltip and screen readers; the button label is short. */
   title(card: AnswerCardSummary): unknown;
   label(card: AnswerCardSummary): unknown;
+  /** Waited-time bucket; a change republishes the label even when the count stays. */
+  waitBucket?(card: AnswerCardSummary): string | null;
   /** The popover body, handed to the host untouched. */
   content: unknown;
   /** Card store changes: an answer, a send, a new reply. */
@@ -113,6 +115,8 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
   let feedAgentId: string | null = null;
   // The counts the pin last published; plugin text has no stable identity to compare.
   let lastCounts: { at: number; answered: number; total: number } | null = null;
+  // The waited-time bucket the label was built from; one minute may change it.
+  let lastWait: string | null = null;
   let chain: Promise<void> = Promise.resolve();
 
   const dropRegistration = () => {
@@ -122,6 +126,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     registration = null;
     registeredFor = null;
     lastCounts = null;
+    lastWait = null;
   };
 
   const dropFeed = () => {
@@ -173,6 +178,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
         });
         registeredFor = focus;
         lastCounts = { at: card.at, answered: card.answeredCount, total: card.questionCount };
+        lastWait = deps.waitBucket?.(card) ?? null;
       } catch (error) {
         warn("could not register the card pin", error);
         registration = null;
@@ -180,11 +186,13 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
         return;
       }
     }
-    if (!lastCounts || lastCounts.at !== card.at || lastCounts.answered !== card.answeredCount || lastCounts.total !== card.questionCount) {
+    const wait = deps.waitBucket?.(card) ?? null;
+    if (!lastCounts || lastCounts.at !== card.at || lastCounts.answered !== card.answeredCount || lastCounts.total !== card.questionCount || lastWait !== wait) {
       try {
         // Every update republishes the button row, so only a real change is pushed.
         registration.update({ visible: true, label: deps.label(card), title: deps.title(card) });
         lastCounts = { at: card.at, answered: card.answeredCount, total: card.questionCount };
+        lastWait = wait;
       } catch (error) {
         warn("could not update the card pin", error);
       }

@@ -4,6 +4,14 @@ import {
   type HistoryDayResult,
   type HistoryDaysResult,
 } from "../shared/history-rpc";
+import {
+  historyUnansweredRpc,
+  type UnansweredQuestionsResult,
+} from "../shared/unanswered-questions";
+import {
+  historySearchRpc,
+  type HistorySearchResult,
+} from "../shared/history-search";
 
 /**
  * The client's side of the history RPCs.
@@ -12,10 +20,11 @@ import {
  *
  *     const days = useRpc(historyDaysRpc);
  *     const day = useRpc(historyDayRpc);
- *     const source = createHistorySource({ days, day });
+ *     const search = useRpc(historySearchRpc);
+ *     const source = createHistorySource({ days, day, search });
  *
  * `unsupported` means this host cannot answer at all: there is no call to make (no RPC
- * surface, or one of the two methods is missing) or the failure carries an explicit
+ * surface, or one of the two calendar methods is missing) or the failure carries an explicit
  * unknown-method code. `error` means the call ran and failed, or the answer did not match the
  * contract. Both let the calendar fall back to the timeline path without a broken screen.
  *
@@ -30,20 +39,30 @@ export type HistoryStatus<Snapshot> =
 
 export type HistoryDaysState = HistoryStatus<HistoryDaysResult>;
 export type HistoryDayState = HistoryStatus<HistoryDayResult>;
+export type HistorySearchState = HistoryStatus<HistorySearchResult>;
+export type HistoryUnansweredState = HistoryStatus<UnansweredQuestionsResult>;
 
-/** The two RPC calls, as `useRpc(contract)` returns them. */
+/** The RPC calls, as `useRpc(contract)` returns them. */
 export interface HistoryCalls {
   days?: (input: { timeZone: string }) => Promise<unknown>;
   day?: (input: { day: string; timeZone: string }) => Promise<unknown>;
+  search?: (input: { query: string; timeZone: string }) => Promise<unknown>;
+  unanswered?: (input: Record<string, never>) => Promise<unknown>;
 }
 
 export interface HistorySource {
-  /** Both calls exist on this client; false means the surface is unsupported without a call. */
+  /** Both calendar calls exist on this client; false means the surface is unsupported. */
   readonly available: boolean;
+  /** The search method exists as well; false means the screen hides the search box. */
+  readonly searchAvailable: boolean;
+  /** The unanswered-questions method exists; false means the block stays hidden. */
+  readonly unansweredAvailable: boolean;
   /** The zone sent with every call; the daemon falls back to its own clock if unknown. */
   readonly timeZone: string;
   days(): Promise<HistoryDaysState>;
   day(day: string): Promise<HistoryDayState>;
+  search(query: string): Promise<HistorySearchState>;
+  unanswered(): Promise<HistoryUnansweredState>;
 }
 
 export function createHistorySource(
@@ -55,14 +74,27 @@ export function createHistorySource(
   const both = typeof calls?.days === "function" && typeof calls?.day === "function";
   const invokeDays = both ? calls?.days : undefined;
   const invokeDay = both ? calls?.day : undefined;
+  // Search is additive, but only makes sense when the calendar exists: the box lives on the
+  // calendar page. An older daemon without the method leaves the page as it was.
+  const invokeSearch = both && typeof calls?.search === "function" ? calls.search : undefined;
+  // The unanswered block is the same kind of addition: hidden when the method is absent.
+  const invokeUnanswered = both && typeof calls?.unanswered === "function" ? calls.unanswered : undefined;
   return {
     available: both,
+    searchAvailable: invokeSearch !== undefined,
+    unansweredAvailable: invokeUnanswered !== undefined,
     timeZone: zone,
     days() {
       return request(invokeDays, historyDaysRpc.output, { timeZone: zone });
     },
     day(day) {
       return request(invokeDay, historyDayRpc.output, { day, timeZone: zone });
+    },
+    search(query) {
+      return request(invokeSearch, historySearchRpc.output, { query, timeZone: zone });
+    },
+    unanswered() {
+      return request(invokeUnanswered, historyUnansweredRpc.output, {});
     },
   };
 }

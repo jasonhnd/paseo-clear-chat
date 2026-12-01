@@ -523,6 +523,8 @@ interface MonthViewProps {
   days: Readonly<Record<DayKey, number>>;
   extraDays: Readonly<Record<DayKey, number>>;
   countsKnown: boolean;
+  /** Local day key -> questions answered that day; a cell with any gets a small mark. */
+  decisionDays: Readonly<Record<DayKey, number>>;
   thresholds: readonly [number, number, number];
   palette: LevelPalette;
   tokens: ExtendedThemeTokens;
@@ -576,7 +578,7 @@ function nextSelectableMonth(
 }
 
 export function CalendarMonthView({
-  month, selectedDay, today, firstDay, days, extraDays, countsKnown, thresholds, palette,
+  month, selectedDay, today, firstDay, days, extraDays, countsKnown, decisionDays, thresholds, palette,
   tokens, locale, t, compact, platform, weekMode = false, onSelect, onMonthChange, onToday,
 }: MonthViewProps) {
   const [focusedDay, setFocusedDay] = React.useState<DayKey>(() => firstFocusDay(month, selectedDay, firstDay, today));
@@ -718,6 +720,9 @@ export function CalendarMonthView({
             }
             const count = displayedDayCount(days, extraDays, day);
             const level = countsKnown ? countLevel(count, thresholds) : 0;
+            // A decision mark is about what the person settled, not how much they typed, so it
+            // is a separate dot and never a step of the heat scale.
+            const hasDecision = (decisionDays[day] ?? 0) > 0;
             const selected = day === selectedDay;
             const isToday = day === today;
             const disabled = !selectableDay(day, firstDay, today);
@@ -794,6 +799,16 @@ export function CalendarMonthView({
                       {wash !== null ? <LevelWash opacity={wash} color={tokens.accent} radius={3} /> : null}
                     </View>
                   ) : wash !== null ? <LevelWash opacity={wash} color={tokens.accent} radius={6} /> : null}
+                  {hasDecision ? (
+                    <View
+                      testID="my-messages-calendar-decision-mark"
+                      pointerEvents="none"
+                      style={{
+                        position: "absolute", top: 3, right: 3, width: 4, height: 4,
+                        borderRadius: 2, backgroundColor: tokens.accent,
+                      }}
+                    />
+                  ) : null}
                   <View testID="my-messages-calendar-day-body" style={{ alignItems: "center", gap: 1 }}>
                     <View testID="my-messages-calendar-day-number" style={{ height: dayLine, justifyContent: "center" }}>
                       <Text style={{ color, fontFamily: tokens.fontUi, fontSize: tokens.fs(11), lineHeight: dayLine, fontWeight: isToday ? "600" : "400", textAlign: "center", includeFontPadding: false }}>

@@ -43,11 +43,17 @@ export async function listHistoryConversations(paseo: PaseoApi): Promise<History
     for (const { agent } of result.entries) {
       if (!agent?.id || found.has(agent.id)) continue;
       if (agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim()) continue;
+      const archived = Date.parse(agent.archivedAt ?? "");
       found.set(agent.id, {
         id: agent.id,
         sessionId: agent.runtimeInfo?.sessionId ?? null,
         title: agent.title ?? null,
         lastActiveAt: lastActiveAt(agent),
+        activityAt: Math.max(lastActiveAt(agent), timestampOf(agent.updatedAt)),
+        lastUserMessageAt: lastUserMessageAt(agent),
+        // An archive stamp that cannot be read still means archived: it must not re-enter scope.
+        archivedAt: agent.archivedAt ? (Number.isFinite(archived) ? archived : 0) : null,
+        status: typeof agent.status === "string" ? agent.status : null,
       });
     }
     if (!result.pageInfo?.hasMore) break;
@@ -70,4 +76,16 @@ function lastActiveAt(agent: { lastUserMessageAt?: string | null; updatedAt?: st
   if (Number.isFinite(lastMessage)) return lastMessage;
   const updated = Date.parse(agent.updatedAt ?? "");
   return Number.isFinite(updated) ? updated : 0;
+}
+
+/** A timestamp used for the activity window; an unreadable one contributes nothing. */
+function timestampOf(value: string | null | undefined): number {
+  const parsed = Date.parse(value ?? "");
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** The directory's latest user message only, never the `updatedAt` fallback. */
+function lastUserMessageAt(agent: { lastUserMessageAt?: string | null }): number | null {
+  const at = Date.parse(agent.lastUserMessageAt ?? "");
+  return Number.isFinite(at) ? at : null;
 }

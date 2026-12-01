@@ -5,10 +5,11 @@ import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
-import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, setActiveQuestion, setCustomDraft, useOptionSession } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startSendHold, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { questionNumber } from "../option-questions";
+import { waitAge, waitIsLong } from "../answer-wait";
 import { withAlpha } from "./theme-tokens";
 import { optionShortName } from "../option-short-name";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -44,6 +45,25 @@ export function recommendedBadgeColor(tokens: ExtendedThemeTokens): string {
   return tokens.isDark ? tokens.foreground : tokens.accent;
 }
 
+/**
+ * Scroll a row into the popover's own question viewport. The host conversation
+ * scroller is never touched.
+ */
+function scrollRowIntoView(node: HTMLElement | null): void {
+  if (!node) return;
+  const scroller = node.closest?.('[data-testid="option-question-scroll"]') as HTMLElement | null;
+  if (!scroller || typeof scroller.getBoundingClientRect !== "function" || typeof node.getBoundingClientRect !== "function") return;
+  const row = node.getBoundingClientRect();
+  const view = scroller.getBoundingClientRect();
+  let next = scroller.scrollTop;
+  // Keep the row clear of the 24 px bottom fade, not merely inside the viewport.
+  const fadeInset = 24;
+  if (row.top < view.top + fadeInset) next -= view.top + fadeInset - row.top + 4;
+  else if (row.bottom > view.bottom - fadeInset) next += row.bottom - (view.bottom - fadeInset) + 4;
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  if (next !== scroller.scrollTop) scroller.scrollTop = Math.max(0, Math.min(next, max));
+}
+
 export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false }: { agentId: string; at: number; tokens: ExtendedThemeTokens; surface?: "timeline" | "popover"; compact?: boolean }) {
   const { t } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
@@ -77,6 +97,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [focused, setFocused] = useState<string | null>(null);
   const [resumeRetry, setResumeRetry] = useState(false);
   const [inputState, setInputState] = useState({ agentId, at, index: 0, height: 0, empty: false });
+  const [now, setNow] = useState(() => Date.now());
   const fade = useRef(new Animated.Value(1)).current;
   const transition = useRef<{ index: number; height: number; old: HTMLElement | null; card: HTMLElement; scroller: HTMLElement | null; scrollTop: number; restore: () => void; readOnly: boolean } | null>(null);
   const activeTransition = useRef<(() => void) | null>(null);
@@ -93,6 +114,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // fade must end on this opaque colour: fading to a translucent overlay leaves a visible edge.
   const [popoverBackdrop, setPopoverBackdrop] = useState<string | null>(null);
   const readOnlyNow = session?.readOnly === true;
+  const waitsForAnswer = !!session && !session.readOnly && session.answerAt === null && session.sendState !== "sending";
+  // One slow tick keeps the waited time current while the card is unanswered. A held send
+  // counts whole seconds; an answered card starts no timer at all.
+  useEffect(() => {
+    if (!waitsForAnswer && session?.holdUntil == null) return;
+    const timer = setInterval(() => setNow(Date.now()), session?.holdUntil != null ? 500 : 60_000);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    return () => clearInterval(timer);
+  }, [agentId, at, session?.holdUntil, waitsForAnswer]);
+  // Opening the panel puts keyboard focus on the recommended option of the question on screen.
+  useEffect(() => {
+    if (Platform.OS !== "web" || surface !== "popover" || readOnlyNow) return;
+    const timer = setTimeout(() => {
+      const current = getOptionSessionAt(agentId, at);
+      if (!current || current.readOnly || current.sending || current.holdUntil !== null) return;
+      const question = current.set.questions[current.activeQuestion];
+      const recommended = question?.options.find(option => option.recommended);
+      if (!recommended) return;
+      const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${recommended.letter}"]`);
+      node?.focus({ preventScroll: true });
+      scrollRowIntoView(node ?? null);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [agentId, at, surface, readOnlyNow]);
   const wantsPinnedSurface = Platform.OS === "web" && surface === "popover" && !compact && !readOnlyNow;
   useEffect(() => {
     if (!wantsPinnedSurface) { setPopoverBackdrop(null); return; }
@@ -504,18 +549,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // question body, never the host conversation scroller.
   const revealPopoverRow = (node: HTMLElement | null) => {
     if (!pinnedPopover || !node) return;
+    scrollRowIntoView(node);
     const scroller = node.closest?.('[data-testid="option-question-scroll"]') as HTMLElement | null;
-    if (!scroller || typeof scroller.getBoundingClientRect !== "function" || typeof node.getBoundingClientRect !== "function") return;
-    const row = node.getBoundingClientRect();
-    const view = scroller.getBoundingClientRect();
-    let next = scroller.scrollTop;
-    // Keep the row clear of the 24 px bottom fade, not merely inside the viewport.
-    const fadeInset = 24;
-    if (row.top < view.top + fadeInset) next -= view.top + fadeInset - row.top + 4;
-    else if (row.bottom > view.bottom - fadeInset) next += row.bottom - (view.bottom - fadeInset) + 4;
-    const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    if (next !== scroller.scrollTop) scroller.scrollTop = Math.max(0, Math.min(next, max));
-    updatePopoverScrollCue(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
+    if (scroller) updatePopoverScrollCue(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
   };
   const resetPopoverScroll = () => {
     if (!pinnedPopover) return;
@@ -547,7 +583,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       ? `linear-gradient(to bottom, ${withAlpha(fadeBackdrop, 0)}, ${fadeBackdrop})`
       : `linear-gradient(to top, ${withAlpha(fadeBackdrop, 0)}, ${fadeBackdrop})`,
   } as unknown as ViewStyle);
-  const disabled = readOnly || session.sending || status === "running";
+  const holding = session.holdUntil !== null;
+  const disabled = readOnly || session.sending || session.sendState === "sending" || status === "running" || holding;
+  const waited = !readOnly && session.answerAt === null && session.sendState !== "sending" ? waitAge(session.at, now) : null;
+  const waitedLabel = waited === null ? null
+    : waited.unit === "lessThanMinute" ? t("answerCard.waitedLessThanMinute")
+    : waited.unit === "minutes" ? t("answerCard.waitedMinutes", { minutes: waited.value })
+    : waited.unit === "hours" ? t("answerCard.waitedHours", { hours: waited.value })
+    : t("answerCard.waitedDays", { days: waited.value });
+  const waitedLong = waited !== null && waitIsLong(session.at, now);
+  const waitedColor = waitedLong ? tokens.danger : tokens.foregroundMuted;
+  const holdSeconds = holding ? Math.min(SEND_HOLD_MS / 1000, Math.max(0, sendHoldRemaining(agentId, at, now) ?? 0)) : 0;
+  const sendHoldEnabled = preferences.sendHold !== false;
+  const showChecking = session.sendState === "sending" && session.restoredSendCheck === true;
+  const showUnconfirmed = session.sendUnconfirmed === true && !holding && !readOnly && !session.sending && session.sendState !== "sending";
+  const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
   const answer = answerText(agentId, at);
   const answeredCount = session.set.questions.filter((_, i) => session.choices[i] !== undefined || session.customConfirmed[i] !== undefined).length;
@@ -905,7 +955,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }).catch(() => setResumeRetry(true)); }} style={{ minHeight: 44, justifyContent: "center" }}><Text>{t("answerCard.continueAnswering")}</Text></Pressable> : null}
           {resumeRetry ? <Text testID="option-resume-retry" accessibilityRole="alert">{t("answerCard.tryAgain")}</Text> : null}
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
-          {!readOnly && !session.sending ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
+          {!readOnly && !session.sending && session.sendState !== "sending" && !holding ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
           </>;
           if (!pinnedPopover) return <View testID="option-tabs" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>{tabs}</View>;
           // A long card can name twelve questions; wrapped tabs would eat the whole card, so in
@@ -914,6 +964,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         })()}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
         {pinnedPopover ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}
+        {waitedLabel ? <Text testID="option-waited" style={{ ...muted, color: waitedColor }}>{waitedLabel}</Text> : null}
+        {showChecking ? <Text testID="option-send-checking" accessibilityRole="alert" style={{ ...muted, color: tokens.foregroundMuted }}>{t("answerCard.sendChecking")}</Text> : null}
+        {showUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendUnconfirmed")}</Text> : null}
+        {showInterrupted ? <Text testID="option-send-interrupted" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendInterrupted")}</Text> : null}
         {(() => {
           const body = readOnly && Platform.OS === "web" ? <View style={{ backgroundColor: tokens.surface1 }} ref={(node: View | null) => {
             const frame = node as unknown as HTMLElement | null;
@@ -958,6 +1012,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               return;
             }
           }
+          if (sendHoldEnabled) {
+            // The countdown row replaces Send. The timer lives in the store, so closing the
+            // panel or switching conversations cannot drop the answer or send it elsewhere.
+            if (startSendHold(agentId, at)) focus("option-hold-undo");
+            return;
+          }
           if (missingQuestion(agentId, at) === null) {
             pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
           }
@@ -979,6 +1039,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         }} style={[{ minHeight: 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
           <Text style={{ ...label, color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700" }}>{customOpen && customConfirmed === undefined ? t("answerCard.sendAction") : missing === null ? t("answerCard.send", { answer: answerIndex(agentId, at) ?? "" }) : t("answerCard.missing", { question: number(missing) })}</Text>
         </Pressable>;
+        const holdRow = <View testID="option-send-hold" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <Text testID="option-hold-countdown" style={{ ...label, color: tokens.foregroundMuted }}>{t("answerCard.holdCountdown", { seconds: holdSeconds })}</Text>
+          <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if (cancelSendHold(agentId, at)) focus("option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
+          <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" onPress={() => { void sendHeldAnswer(agentId, at); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent }, focusStyle("option-hold-send")]}><Text style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{t("answerCard.holdSendNow")}</Text></Pressable>
+        </View>;
         const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
         const hint = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined) ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight, minHeight: hintHeight, fontFamily: customOpen && customConfirmed === undefined ? tokens.fontUi : tokens.fontMono, flexShrink: 1 }}>{customOpen && customConfirmed === undefined
           ? t("answerCard.hintCustom")
@@ -987,16 +1052,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           : `${t("answerCard.hintMove").replace(/^↑\s*↓/, "↑↓")} · ↵ ${t("answerCard.hintPick").replace(/^A B C D\s*/, "")}`}</Text> : <View testID="option-hint-slot" style={{ minHeight: hintHeight }} />;
         if (!pinnedPopover) return <View style={{ flexDirection: hasCustomAnswer ? "column" : "row", alignItems: hasCustomAnswer ? "stretch" : "center", justifyContent: "space-between", gap: 8, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: tokens.surface2 }}>
           {preview}
-          {hint}
-          {sendButton}
+          {holding ? holdRow : <>{hint}{sendButton}</>}
         </View>;
         // One bottom row: progress on the left, Send on the right, and no keyboard hint. A written
         // answer may take its own line above that row. This leaves the question body the height.
         return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent" }}>
           {preview}
           <View testID="option-footer-row" style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 12 }}>
-            <Text testID="option-progress" style={{ ...muted, flexShrink: 1 }}>{progressText}</Text>
-            {sendButton}
+            {holding ? holdRow : <><Text testID="option-progress" style={{ ...muted, flexShrink: 1 }}>{progressText}</Text>{sendButton}</>}
           </View>
         </View>;
       })()}

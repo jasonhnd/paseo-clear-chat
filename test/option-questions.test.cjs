@@ -186,7 +186,7 @@ test("explicit recommendations require uppercase option letters", () => {
     assert.equal(set.recommendedFound, false, line);
     assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, false], line);
   }
-  for (const line of ["I recommend B", "RECOMMENDED: Ｂ", "推荐 Ｂ"]) {
+  for (const line of ["I recommend B", "RECOMMENDED: Ｂ", "推荐：Ｂ", "推荐 Ｂ"]) {
     const set = parse(`1) Pick?\nA One\nB Two\n\n${line}`);
     assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, true], line);
   }

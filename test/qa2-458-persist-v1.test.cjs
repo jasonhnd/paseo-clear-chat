@@ -46,3 +46,21 @@ test('draft clear rejects on host failure without pretending removal',async t=>{
  const {p,server}=await setup(t);const w=p.storeAnswerDraft('a\0card1',draft);if(isPromise(w))await w;else await p.updateEnhancerPreferences({assistantMarkdown:true});
  server.setFail(true);const ret=p.clearStoredAnswerDraft('a\0card1');assert.ok(isPromise(ret),'clear failure must be observable');await assert.rejects(ret);assert.deepEqual(server.values.answerDrafts['a\0card1'],draft);
 });
+test('sent records cannot evict an unfinished draft and have their own cap',async t=>{
+ const {p,server}=await setup(t);
+ const pendingKey='a\0P';
+ await p.storeAnswerDraft(pendingKey,draft);
+ const sentDraft=i=>({schema:1,choices:{0:'A'},customDrafts:{},customOpen:{},activeQuestion:0,sentAnswer:{text:'1A',sentAt:i,choices:{0:'A'}}});
+ for(let i=0;i<41;i+=1)await p.storeAnswerDraft(`a\0${i}`,sentDraft(i));
+ let saved=server.values.answerDrafts;
+ assert.ok(saved[pendingKey],'41 sent records must not evict the live draft');
+ assert.deepEqual(saved[pendingKey],draft);
+ assert.equal(Object.values(saved).filter(value=>value.sentAnswer).length,41);
+ for(let i=41;i<201;i+=1)await p.storeAnswerDraft(`a\0${i}`,sentDraft(i));
+ saved=server.values.answerDrafts;
+ assert.ok(saved[pendingKey],'200 sent records must not evict the live draft');
+ assert.deepEqual(saved[pendingKey],draft);
+ assert.equal(Object.values(saved).filter(value=>value.sentAnswer).length,200,'sent records keep their own cap');
+ assert.equal(saved[`a\0${0}`],undefined,'the oldest sent record is evicted first');
+ assert.ok(saved[`a\0${200}`],'the newest sent record is kept');
+});

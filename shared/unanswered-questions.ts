@@ -1,0 +1,271 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+import { questionTitles } from "./decision-ledger";
+import { parseOptionQuestions } from "./option-questions";
+
+/**
+ * "Unanswered questions" rules (v2).
+ *
+ * Scope: the conversations the "What I said" page already lists.
+ *
+ * 1. The directory is the history reader's directory: every top-level agent (a conversation
+ *    carrying `paseo.parent-agent-id` is a child and never a candidate), and archived
+ *    conversations are out of scope. A conversation is a candidate only when its latest
+ *    activity - its last user message or the host's own update stamp, whichever is later -
+ *    is within the last seven days. A host that touches `updatedAt` for a model or mode
+ *    change can therefore re-enter an old conversation; the activity stamp is accepted as
+ *    the host reports it.
+ * 2. A conversation has an unanswered question set when all of these hold:
+ *    - its latest agent reply (the last assistant row on the latest timeline page; system
+ *      envelopes are not the model's words) is recognized by the shared option-card reader
+ *      (`parseOptionQuestions`), and
+ *    - that reply's turn has ended: the directory says the agent is not `running`. `error`,
+ *      `closed`, `idle` and `initializing` all count as not running, and
+ *    - no user message follows that reply on the page. Any user message after it counts as
+ *      a response, whether or not it answers a question; machine envelopes are not the
+ *      person's messages and do not count.
+ *    A conversation whose latest reply carries no recognized lettered questions is not
+ *    listed, even when an earlier reply carried some.
+ * 3. A question set whose card the person dismissed with "Not options" is not listed. That
+ *    state lives in the client's preferences, so the client removes those rows after the
+ *    answer arrives; the server never guesses it. The client also subscribes to the
+ *    answer-card sessions, so a dismissal is reflected without waiting for the next poll.
+ *    The stored dismissal list keeps the newest 100 entries (the existing settings cap), so
+ *    a dismissal older than that can reappear.
+ * 4. A card whose send is still counting down (or is being sent) is not listed either.
+ *    That state lives in the client's answer-card sessions, which the block subscribes to.
+ *    A countdown a reload stopped has no deadline and sends nothing, so that card is
+ *    waiting again.
+ * 5. Display: one row per conversation with the conversation title, the number of
+ *    questions, the first question's title (shortened for display) and how long it has
+ *    waited, measured from the reply that asked. Rows sort longest wait first. N in the
+ *    title counts conversations, not questions. The wait label follows the answer card's
+ *    own one-minute clock and its thirty-minute danger emphasis while the page stays open.
+ *    The block is drawn when it has a row, an unchecked conversation, a partial directory,
+ *    a failed read, or a stale refresh. With no rows and nothing unfinished it is absent.
+ *    With no rows but something unfinished it is one sentence: the failed-read sentence,
+ *    else the stale-refresh sentence, else the count of unchecked conversations when it is
+ *    known, else the generic partial sentence.
+ * 6. Budget: one latest-page read per candidate and 1.5 seconds is a hard ceiling for the
+ *    whole answer. The directory listing and every timeline read are raced against the
+ *    deadline; a timeline read that loses is named in `unchecked`, and a directory listing
+ *    that loses leaves `directoryPartial` true. The cache key is the page fingerprint
+ *    (last row's host identity, timestamp, page count and host epoch) plus a hash of the
+ *    last agent reply's text, so an unchanged page is not parsed again but an in-place
+ *    rewrite is. A refresh that fails keeps the last rows and marks them stale instead of
+ *    presenting them as current.
+ * 7. Not in this feature: an ignore control, notifications, sidebar counts, or answering
+ *    from this list.
+ */
+
+/** Seven days of activity, measured as a rolling window from the daemon's clock. */
+export const UNANSWERED_ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60_000;
+/** One latest-page read per candidate; the whole answer stops at this budget. */
+export const UNANSWERED_BUDGET_MS = 1500;
+/** Conversations kept in the fingerprint cache, mirroring the timeline search cache. */
+export const UNANSWERED_CACHE_LIMIT = 64;
+/** Longest first-question title the row shows before an ellipsis. */
+export const UNANSWERED_TITLE_MAX = 60;
+
+/**
+ * One row of the latest timeline page, reduced to what the rules need. The server builds
+ * this from the host's projected entries; tests build it directly.
+ */
+export interface UnansweredTimelineEntry {
+  kind: "user" | "assistant" | "other";
+  /** Milliseconds since the epoch; 0 when the row's timestamp could not be read. */
+  at: number;
+  /** The reply text for an assistant row, or the sent text for a user row. */
+  text?: string;
+  /**
+   * A user row written by the person rather than automation. Absent is treated as human:
+   * a caller that cannot classify a message must not let it hide an unanswered question.
+   */
+  human?: boolean;
+}
+
+/** The reply that asked, as the row and the cache keep it. */
+export interface UnansweredReply {
+  /** Milliseconds of the reply that asked. */
+  at: number;
+  questionCount: number;
+  /** The first question's title; may be empty when the card had no title line. */
+  firstQuestionTitle: string;
+}
+
+/**
+ * The unanswered question set at the end of one latest-page read, or null.
+ *
+ * The last assistant row is the only reply considered. A human user row after it means the
+ * person has spoken since, so the set is answered (or at least no longer waiting). Only the
+ * shared option-card reader decides whether the reply carries lettered questions.
+ */
+export function unansweredQuestionIn(
+  entries: readonly UnansweredTimelineEntry[],
+): UnansweredReply | null {
+  let replyIndex = -1;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (entry.kind === "assistant" && typeof entry.text === "string") {
+      replyIndex = index;
+      break;
+    }
+  }
+  if (replyIndex < 0) return null;
+  const reply = entries[replyIndex]!;
+  if (!Number.isFinite(reply.at) || reply.at <= 0) return null;
+  for (let index = replyIndex + 1; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.kind === "user" && entry.human !== false) return null;
+  }
+  const set = parseOptionQuestions(reply.text ?? "");
+  if (!set) return null;
+  const first = set.questions[0];
+  if (!first) return null;
+  // The bold `**1）…**` line an agent writes above its options is the title the person
+  // reads on the card; the ledger's own title reader decides it, with the parsed question's
+  // first sentence as the fallback.
+  const title = questionTitles(reply.text ?? "", set)[0] ?? first.title;
+  return {
+    at: reply.at,
+    questionCount: set.questions.length,
+    firstQuestionTitle: plainTitle(title),
+  };
+}
+
+/** A fallback title may still carry the caller's bold markers; the row shows plain text. */
+function plainTitle(text: string): string {
+  const trimmed = text.trim();
+  const bold = /^\*\*([\s\S]*?)\*\*$/.exec(trimmed);
+  return (bold ? bold[1]! : trimmed).trim();
+}
+
+/** The directory facts the scope rules read. */
+export interface UnansweredConversationFacts {
+  /** Milliseconds of the latest activity (last user message or host update stamp). */
+  activityAt: number;
+  /** Milliseconds the host archived it, or null/absent when it is not archived. */
+  archivedAt?: number | null;
+  /** The host's agent status; `running` means the turn has not ended. */
+  status?: string | null;
+}
+
+/**
+ * True when the conversation is in scope: not archived, its agent is not running, and its
+ * latest activity is inside the seven-day window. An activity stamp the directory could not
+ * parse (0) is never treated as recent.
+ */
+export function unansweredDirectoryCandidate(
+  conversation: UnansweredConversationFacts,
+  now: number,
+): boolean {
+  if (conversation.archivedAt !== undefined && conversation.archivedAt !== null) return false;
+  if (conversation.status === "running") return false;
+  if (!Number.isFinite(now) || !Number.isFinite(conversation.activityAt) || conversation.activityAt <= 0) {
+    return false;
+  }
+  return now - conversation.activityAt <= UNANSWERED_ACTIVE_WINDOW_MS;
+}
+
+/** One answer card's identity: the conversation and the reply time that asked. */
+export interface UnansweredCardKey {
+  agentId: string;
+  at: number;
+}
+
+/** One row the daemon found, before the client's own dismiss and send state apply. */
+export interface UnansweredQuestionRow {
+  agentId: string;
+  title: string | null;
+  /** Milliseconds of the agent reply that asked. */
+  askedAt: number;
+  questionCount: number;
+  firstQuestionTitle: string;
+}
+
+/** A conversation that could not be read inside the budget. */
+export interface UnansweredConversation {
+  agentId: string;
+  title: string | null;
+}
+
+function hasCardKey(keys: readonly UnansweredCardKey[], row: UnansweredQuestionRow): boolean {
+  return keys.some(key => key.agentId === row.agentId && key.at === row.askedAt);
+}
+
+/**
+ * Rows the page may show: the daemon's rows minus the cards the person dismissed with
+ * "Not options" and minus the cards whose send is still counting down or in flight.
+ */
+export function visibleUnansweredRows(
+  rows: readonly UnansweredQuestionRow[],
+  dismissed: readonly UnansweredCardKey[],
+  pending: readonly UnansweredCardKey[],
+): UnansweredQuestionRow[] {
+  return rows.filter(row => !hasCardKey(dismissed, row) && !hasCardKey(pending, row));
+}
+
+/** Longest wait first; the conversation id breaks a tie so two polls agree. */
+export function sortUnansweredRows(rows: readonly UnansweredQuestionRow[]): UnansweredQuestionRow[] {
+  return [...rows].sort((left, right) => left.askedAt - right.askedAt
+    || (left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0));
+}
+
+/**
+ * The first question's title on one line, shortened to `UNANSWERED_TITLE_MAX` code points.
+ * Line breaks and runs of whitespace collapse first, so a multi-line title stays readable.
+ */
+export function unansweredTitlePreview(text: string, max: number = UNANSWERED_TITLE_MAX): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const characters = [...flat];
+  return characters.length > max ? `${characters.slice(0, max).join("")}…` : flat;
+}
+
+/**
+ * The `history.unanswered` contract.
+ *
+ * The daemon reads the conversation directory and one latest timeline page per candidate.
+ * No message text crosses the boundary: a row carries the conversation id and title, the
+ * reply time, the question count and the first question's title. The client owns the two
+ * states only it can know (a dismissed card and a card still counting down), so they are
+ * not in this answer.
+ */
+export const unansweredQuestionsInputSchema = z.object({});
+
+export const unansweredQuestionRowSchema = z.object({
+  agentId: z.string(),
+  /** The conversation's title at read time. */
+  title: z.string().nullable(),
+  /** Milliseconds of the agent reply that asked. */
+  askedAt: z.number().finite(),
+  /** How many questions the reply carried. */
+  questionCount: z.number().int().positive(),
+  /** The first question's title, uncut; the client shortens it for display. */
+  firstQuestionTitle: z.string(),
+});
+
+export const unansweredConversationSchema = z.object({
+  agentId: z.string(),
+  title: z.string().nullable(),
+});
+
+export const unansweredQuestionsResultSchema = z.object({
+  /** Longest wait first. */
+  rows: z.array(unansweredQuestionRowSchema),
+  /** Candidates the budget, a failed read or a stale page left unchecked. */
+  unchecked: z.array(unansweredConversationSchema).default([]),
+  /** The directory stopped at its page cap, so even the candidate list may be short. */
+  directoryPartial: z.boolean().default(false),
+  /** The host has no timeline API. */
+  unsupported: z.boolean().default(false),
+  /** Milliseconds the reads took. */
+  readMs: z.number().nonnegative().default(0),
+});
+
+export const historyUnansweredRpc = defineRpc({
+  name: "history.unanswered",
+  input: unansweredQuestionsInputSchema,
+  output: unansweredQuestionsResultSchema,
+});
+
+export type UnansweredQuestionsResult = z.output<typeof unansweredQuestionsResultSchema>;

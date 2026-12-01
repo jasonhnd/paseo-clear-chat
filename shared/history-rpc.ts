@@ -37,6 +37,14 @@ export const historyConversationMonthSchema = z.object({
   lastAt: z.number().finite(),
 });
 
+/** How far the slow catch-up sweep still has to go, as the day view needs it. */
+export const historyDecisionBackfillSchema = z.object({
+  /** The first local day the sweep covers. */
+  fromDay: daySchema,
+  /** The latest day whose decisions may still be missing; null once the sweep is done. */
+  pendingThroughDay: daySchema.nullable(),
+});
+
 export const historyDaysResultSchema = z.object({
   /** Only days with at least one message, oldest first. */
   days: z.array(historyDayCountSchema),
@@ -47,6 +55,21 @@ export const historyDaysResultSchema = z.object({
    * predates the left panel still answers; the client then marks the ranking incomplete.
    */
   conversationMonths: z.array(historyConversationMonthSchema).optional(),
+  /**
+   * Per day, how many questions the person answered. Optional so an earlier host still
+   * answers; the client then draws no decision mark at all.
+   */
+  decisionDays: z.array(historyDayCountSchema).optional(),
+  /**
+   * The past days the sweep is still filling in. Optional so an earlier host still answers;
+   * without it the screen shows no hint rather than claiming a day is complete.
+   */
+  decisionBackfill: historyDecisionBackfillSchema.optional(),
+  /**
+   * Some conversations of the last two days could not be read, or one decision shard could
+   * not be read, so the decision list and its counts may be short. Optional.
+   */
+  decisionPartial: z.boolean().optional(),
   /** Conversations the fast path could read, and the ones it could not. */
   fastConversations: z.number().int().nonnegative(),
   slowConversationIds: z.array(z.string()),
@@ -82,6 +105,29 @@ const historyDayCountedSchema = z.object({
   at: z.number().finite(),
 });
 
+/**
+ * One question the person answered on that day. `unmatched` means the answer could not be
+ * paired with a question on the card, so the question title and option text are absent and
+ * only the words and the letter are kept.
+ */
+export const historyDecisionSchema = z.object({
+  /** Milliseconds since the epoch of the person's message. */
+  at: z.number().finite(),
+  agentId: z.string(),
+  title: z.string().nullable(),
+  question: z.number().int().nonnegative(),
+  /** Set when a bare letter answered a card with several questions; the count of them. */
+  ambiguousQuestions: z.number().int().positive().nullable().optional(),
+  questionTitle: z.string().nullable(),
+  letter: z.string().min(1).max(1),
+  optionText: z.string().nullable(),
+  note: z.string().nullable(),
+  source: z.enum(["card", "typed"]),
+  unmatched: z.boolean(),
+  /** The person's message, as it was sent. */
+  text: z.string(),
+});
+
 export const historyDayResultSchema = z.object({
   /** Newest first. */
   rows: z.array(historyDayRowSchema),
@@ -94,6 +140,11 @@ export const historyDayResultSchema = z.object({
    * so a host that predates it still answers.
    */
   counted: z.array(historyDayCountedSchema).optional(),
+  /**
+   * The questions the person answered on this day, newest first. Optional so a host that
+   * predates the decision ledger still answers.
+   */
+  decisions: z.array(historyDecisionSchema).optional(),
   /** True when the conversation directory hit its page limit before the last page. */
   directoryPartial: z.boolean(),
   /** Rows from sessions this fast read did not complete (Hermes deleted or could not read them). */
@@ -126,4 +177,6 @@ export type HistoryDayCount = z.output<typeof historyDayCountSchema>;
 export type HistoryConversationMonth = z.output<typeof historyConversationMonthSchema>;
 export type HistoryDaysResult = z.output<typeof historyDaysResultSchema>;
 export type HistoryDayRow = z.output<typeof historyDayRowSchema>;
+export type HistoryDecision = z.output<typeof historyDecisionSchema>;
+export type HistoryDecisionBackfill = z.output<typeof historyDecisionBackfillSchema>;
 export type HistoryDayResult = z.output<typeof historyDayResultSchema>;

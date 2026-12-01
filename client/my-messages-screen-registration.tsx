@@ -2,6 +2,8 @@ import React from "react";
 import { useRpc, useTranslation, type PluginClientContext, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { historyDayRpc, historyDaysRpc } from "../shared/history-rpc";
+import { historySearchRpc } from "../shared/history-search";
+import { historyUnansweredRpc } from "../shared/unanswered-questions";
 import { createHistorySource } from "./history-source";
 import { MyMessagesScreen } from "./components/my-messages-screen";
 import { messages } from "./messages";
@@ -38,7 +40,12 @@ export function registerMyMessagesScreen(client: Partial<Pick<PluginClientContex
   function Screen(props: PluginScreenProps) {
     const days = useRpc(historyDaysRpc);
     const day = useRpc(historyDayRpc);
-    const history = React.useMemo(() => createHistorySource({ days, day }), [days, day]);
+    const search = useRpc(historySearchRpc);
+    const unanswered = useRpc(historyUnansweredRpc);
+    const history = React.useMemo(
+      () => createHistorySource({ days, day, search, unanswered }),
+      [days, day, search, unanswered],
+    );
     return <MyMessagesScreen {...props} feed={feed} calendarFeed={calendarFeed} history={history} composerHost={client} />;
   }
 

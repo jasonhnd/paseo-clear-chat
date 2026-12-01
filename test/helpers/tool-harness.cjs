@@ -34,6 +34,16 @@ function createToolHarness(platform = "ios", options = {}) {
   const dimensions = { width: options.width ?? 1440, height: options.height ?? 900, scale: 1, fontScale: 1, ...options.dimensions };
   const reveals = [], links = [], copies = [], toasts = [], imageReads = [];
   let frame;
+  // The tree a test last drew. A store notification re-renders that tree, the way React
+  // re-renders a component whose external store changed.
+  let lastElement = null;
+  let lastTree = null;
+  // The path the test drew with. A store notification re-renders the last tree on that path,
+  // so a redraw cannot move the component to another frame and read someone else's state.
+  let lastPath = "root";
+  let drawing = false;
+  let redrawPending = 0;
+  let externalDraws = 0;
   const pendingEffects = [];
   const flushEffects = () => { while (pendingEffects.length) pendingEffects.shift()(); };
   const jsx = (type, props) => ({ type, props: props ?? {} });
@@ -41,7 +51,7 @@ function createToolHarness(platform = "ios", options = {}) {
   const noop = () => {};
   const cleanup = () => noop;
   // Body replays exercise inline cards; detail/gesture suites opt into details explicitly.
-  const preferences = { answerStyle: 'none', savedReplies: ['Go with the recommended', 'Leave it for now', 'Continue'], autoFillAnswer: true, showJumpChips: false, keepItemLineBreaks: false, dismissedOptionReplies: [], delegatedTools: "", delegatedCodeBlocks: "", hiddenTools: "", foldMessagePrefixes: "", enhancedUserBubble: true, assistantMarkdown: true, markdownVariant: "document", textScale: 1, foldFinishedSteps: true, foldLongOutputAfter: 15, collapsedStepAction: "inline", ...options.preferences };
+  const preferences = { answerStyle: 'none', savedReplies: ['Go with the recommended', 'Leave it for now', 'Continue'], autoFillAnswer: true, sendHold: false, showJumpChips: false, keepItemLineBreaks: false, dismissedOptionReplies: [], delegatedTools: "", delegatedCodeBlocks: "", hiddenTools: "", foldMessagePrefixes: "", enhancedUserBubble: true, assistantMarkdown: true, markdownVariant: "document", textScale: 1, foldFinishedSteps: true, foldLongOutputAfter: 15, collapsedStepAction: "inline", ...options.preferences };
   const getPreferences = () => options.presentationHost ? load("client/preferences.ts").getEnhancerPreferences() : preferences;
   const answerDrafts = options.answerDrafts ?? new Map();
   const expansionHost = options.expansionHost ?? createExpansionHost();
@@ -84,7 +94,11 @@ function createToolHarness(platform = "ios", options = {}) {
     },
     useCallback: (fn, deps) => react.useMemo(() => fn, deps),
     useSyncExternalStore: (subscribe, getSnapshot) => {
-      if (frame) react.useEffect(() => subscribe(noop), [subscribe]);
+      // Keep the real listener: a store notification must re-render the drawn tree, or a
+      // test cannot tell a subscribed component from one that never subscribed. Only suites
+      // that opt in get this; other suites redraw explicitly and rely on that cadence. The
+      // opt-in is per suite, not per store: every external store in that suite redraws.
+      if (frame) react.useEffect(() => subscribe(options.storeRedraw ? () => redrawFromStore() : noop), [subscribe]);
       const rendered = getSnapshot();
       // React re-reads the snapshot after every commit and compares by identity: a new object
       // each call re-renders forever (React error #185). Fail here instead of hiding it.
@@ -238,9 +252,13 @@ function createToolHarness(platform = "ios", options = {}) {
           saving: false, saveError: null, save: async () => true, reload: async () => {}, reset: async () => true,
         },
         useRpc: contract => {
-          if (contract.name === "history.days" || contract.name === "history.day") {
+          if (contract.name === "history.days" || contract.name === "history.day" || contract.name === "history.search" || contract.name === "history.unanswered") {
             // No option models a host whose client has no history RPC at all.
-            const impl = contract.name === "history.days" ? options.historyRpc?.days : options.historyRpc?.day;
+            const impl = contract.name === "history.days"
+              ? options.historyRpc?.days
+              : contract.name === "history.day" ? options.historyRpc?.day
+                : contract.name === "history.search" ? options.historyRpc?.search
+                  : options.historyRpc?.unanswered;
             if (typeof impl !== "function") return undefined;
             if (!rpcFunctions.has(contract.name)) rpcFunctions.set(contract.name, impl);
             return rpcFunctions.get(contract.name);
@@ -328,23 +346,23 @@ function createToolHarness(platform = "ios", options = {}) {
       renderers.set(value.kind, value); return noop;
     },
   });
-  function draw(element, path = "root") {
-    if (Array.isArray(element)) return element.map((child, i) => draw(child, `${path}.${i}`));
+  function renderTree(element, path = "root") {
+    if (Array.isArray(element)) return element.map((child, i) => renderTree(child, `${path}.${i}`));
     if (!element || typeof element !== "object") return element;
     if (element.type?.context) {
       const context = element.type.context, previous = context.current;
       context.current = element.props.value;
-      try { return draw(element.props.children, `${path}.provider`); }
+      try { return renderTree(element.props.children, `${path}.provider`); }
       finally { context.current = previous; }
     }
     if (typeof element.type === "function") {
       if (element.type.prototype instanceof react.Component) {
         const instance = new element.type(element.props);
-        try { return draw(instance.render(), `${path}.child`); }
+        try { return renderTree(instance.render(), `${path}.child`); }
         catch (error) {
           if (!element.type.getDerivedStateFromError) throw error;
           instance.state = { ...instance.state, ...element.type.getDerivedStateFromError(error) };
-          return draw(instance.render(), `${path}.fallback`);
+          return renderTree(instance.render(), `${path}.fallback`);
         }
       }
       const key = `${path}:${element.type.name}`;
@@ -352,9 +370,32 @@ function createToolHarness(platform = "ios", options = {}) {
       frames.set(key, owner); owner.cursor = 0;
       const parent = frame; frame = owner;
       const result = element.type(element.props); frame = parent;
-      return draw(result, `${key}.child`);
+      return renderTree(result, `${key}.child`);
     }
-    return { ...element, props: { ...element.props, children: draw(element.props.children, `${path}.children`) } };
+    return { ...element, props: { ...element.props, children: renderTree(element.props.children, `${path}.children`) } };
+  }
+  /** Draw whatever a test drew last; store notifications call this instead of the test. */
+  function redrawFromStore() {
+    if (!lastElement) return;
+    if (drawing) { redrawPending += 1; return; }
+    drawLast();
+  }
+  function drawLast() {
+    let guard = 0;
+    do {
+      if (redrawPending > 0) redrawPending -= 1;
+      drawing = true;
+      try { lastTree = renderTree(lastElement, lastPath); } finally { drawing = false; }
+      guard += 1;
+    } while (redrawPending > 0 && guard < 5);
+    redrawPending = 0;
+    return lastTree;
+  }
+  function draw(element, path = "root") {
+    externalDraws += 1;
+    lastElement = element;
+    lastPath = path;
+    return drawLast();
   }
   function nodes(tree, predicate) {
     if (Array.isArray(tree)) return tree.flatMap(child => nodes(child, predicate));
@@ -374,9 +415,9 @@ function createToolHarness(platform = "ios", options = {}) {
       frames.delete(key);
     }
   }
-  const unmount = () => unmountRoot();
+  const unmount = () => { unmountRoot(); lastElement = null; lastTree = null; lastPath = "root"; };
   return {
-    settingsScreens, sidebarHeaderItems, composerPills, translations, setLocale: translations.setLocale, load, nodes, text, reveals, links, copies, toasts, imageReads, transformers, renderers, dimensions, get preferences() { return getPreferences(); }, tokens, draw, expansionHost, unmount, dispose, flushEffects,
+    settingsScreens, sidebarHeaderItems, composerPills, translations, setLocale: translations.setLocale, load, nodes, text, reveals, links, copies, toasts, imageReads, transformers, renderers, dimensions, get preferences() { return getPreferences(); }, tokens, draw, currentTree: () => lastTree, drawCount: () => externalDraws, expansionHost, unmount, dispose, flushEffects,
     notifyPreferences() { for (const listener of preferenceListeners) listener(); },
     mount(item, expand = true, identity = {}) {
       unmount(); reveals.length = links.length = copies.length = imageReads.length = 0;
@@ -387,7 +428,7 @@ function createToolHarness(platform = "ios", options = {}) {
       const data = renderer.schema.parse(pluginItem.data);
       const render = (nextData = data) => {
         const props = { agentId: "demo-agent", host: { id: "demo-host" }, item: { ...pluginItem, data: nextData }, theme: { colors: options.themeColors ?? {} }, timestamp: timestamps.get(item), ...identity };
-        return draw(jsx(renderer.Component, props));
+        return renderTree(jsx(renderer.Component, props));
       };
       let tree = render();
       if (expand) {

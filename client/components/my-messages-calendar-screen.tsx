@@ -1,7 +1,9 @@
 import React from "react";
-import { FlatList, Pressable, ScrollView, Text, View } from "react-native";
+import { FlatList, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { formatClock, localDateKey } from "../../shared/local-day";
+import { formatDecisionCopy } from "../../shared/decision-ledger";
+import type { HistorySearchHit } from "../../shared/history-search";
 import { messages } from "../messages";
 import { useMyMessageActions, type MyMessagesComposerHost } from "../my-messages-actions";
 import {
@@ -24,11 +26,16 @@ import {
 import { displayedDayCount, type MyMessagesCalendarSnapshot } from "../my-messages-calendar-feed";
 import { formatDayLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
 import { nowMs } from "../my-messages-clock";
+import type { MyMessagesSearch } from "../my-messages-search";
 import { useEnhancerPreferences } from "../preferences";
 import { isEmptyMessageText, messagePreview } from "../../shared/user-message-kind";
 import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill } from "./my-messages-calendar-views";
 import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
+import { DecisionCard } from "./my-messages-decision-card";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
+import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
+import { MyMessagesUnanswered } from "./my-messages-unanswered";
+import type { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
 import { buildThemeTokens } from "./theme-tokens";
 
 export interface CalendarScreenActions {
@@ -41,6 +48,9 @@ type CalendarProps = PluginScreenProps & {
   snapshot: MyMessagesCalendarSnapshot;
   actions: CalendarScreenActions;
   composerHost?: MyMessagesComposerHost;
+  search: MyMessagesSearch;
+  searchAvailable: boolean;
+  unansweredFeed: ReturnType<typeof createMyMessagesUnansweredFeed>;
 };
 
 type CalendarView = "month" | "year";
@@ -48,7 +58,7 @@ type CalendarView = "month" | "year";
 const LEGEND_SIZE = 12;
 
 export function MyMessagesCalendarScreen({
-  theme, layout, host, navigation, composerHost, snapshot, actions,
+  theme, layout, host, navigation, composerHost, snapshot, actions, search, searchAvailable, unansweredFeed,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
   const { copy, quote } = useMyMessageActions(t, composerHost);
@@ -64,6 +74,35 @@ export function MyMessagesCalendarScreen({
   const [view, setView] = React.useState<CalendarView>("month");
   const [expanded, setExpanded] = React.useState(true);
   const [filterAgentId, setFilterAgentId] = React.useState<string | null>(null);
+  const [onlyDecisions, setOnlyDecisions] = React.useState(false);
+  // The draft is what the field shows; the controller's state is what the daemon answered.
+  const [searchDraft, setSearchDraft] = React.useState("");
+  const searchState = React.useSyncExternalStore(search.subscribe, search.getState);
+  // `idle` is the calendar's own state, and a host without the method never leaves it.
+  const searchActive = searchState.status !== "idle" && searchState.status !== "unsupported";
+  // A host that explicitly says it has no search method (an older daemon, an unknown-method
+  // code) loses the box instead of showing one that can only fail.
+  const searchVisible = searchAvailable && searchState.status !== "unsupported";
+  // Escape must work after focus leaves the input (Copy, Quote, a date, the calendar). The
+  // screen listens on the web root as well as on the input; the input path is the one a
+  // native host can deliver, the root path is what an unfocused web page sees.
+  const rootRef = React.useRef<HTMLElement | null>(null);
+  const searchActiveRef = React.useRef(searchActive);
+  searchActiveRef.current = searchActive;
+  React.useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const node = rootRef.current;
+    if (!node || typeof node.addEventListener !== "function") return;
+    const listener = (event: KeyboardEvent) => {
+      if (!searchActiveRef.current || event.isComposing) return;
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      search.clear();
+      setSearchDraft("");
+    };
+    node.addEventListener("keydown", listener);
+    return () => node.removeEventListener("keydown", listener);
+  }, [search]);
 
   React.useEffect(() => { setVisibleMonth(monthKeyOfDay(selectedDay)); }, [selectedDay]);
 
@@ -78,6 +117,80 @@ export function MyMessagesCalendarScreen({
     : button;
   const arrowDisabled = { ...arrowButton, opacity: 0.35 };
   const openAgent = typeof navigation?.openAgent === "function" ? navigation.openAgent.bind(navigation) : undefined;
+
+  function changeSearch(text: string) {
+    setSearchDraft(text);
+    search.input(text);
+  }
+
+  /** The clear control, Escape and the date jump all return the page to the calendar. */
+  function clearSearch() {
+    setSearchDraft("");
+    search.clear();
+  }
+
+  function openSearchConversation(hit: HistorySearchHit) {
+    if (openAgent) {
+      openAgent({ agentId: hit.agentId, serverId: host.id });
+      return;
+    }
+    // Without navigation a decision row copies the same words its Copy control does, not the
+    // bare "1B" answer.
+    if (hit.kind === "decision") {
+      const words = decisionCopy(hit);
+      if (words !== null) {
+        void copy(words, false);
+        return;
+      }
+    }
+    void copy(hit.text, isEmptyMessageText(hit.text));
+  }
+
+  /** The decision card's copy text: question, chosen option and any note. */
+  function decisionCopy(hit: HistorySearchHit): string | null {
+    if (!hit.decision) return null;
+    const title = hit.title?.trim() ? hit.title : t("myMessages.screenUntitled");
+    return formatDecisionCopy(
+      hit.decision,
+      localDateKey(hit.at),
+      formatClock(hit.at),
+      title,
+      {
+        chose: (letter, text) => t("myMessages.decisions.copyChoice", { letter, text }),
+        unmatched: value => t("myMessages.decisions.copyUnmatched", { answer: value }),
+        note: value => t("myMessages.decisions.copyNote", { note: value }),
+      },
+    );
+  }
+
+  function handleScreenKeyDown(event: {
+    key?: string;
+    nativeEvent?: { key?: string; isComposing?: boolean };
+    isComposing?: boolean;
+    preventDefault?: () => void;
+  }): void {
+    if (!searchActive) return;
+    // An IME uses Escape to cancel a candidate; that must not clear the whole query.
+    if (event.isComposing === true || event.nativeEvent?.isComposing === true) return;
+    const key = event.nativeEvent?.key ?? event.key;
+    if (key !== "Escape") return;
+    event.preventDefault?.();
+    clearSearch();
+  }
+
+  /**
+   * The date is its own control: it clears the query and selects that day on the calendar,
+   * so the day's own list and month panel are what the reader lands on.
+   */
+  function jumpToSearchDay(at: number) {
+    const day = localDateKey(at);
+    clearSearch();
+    if (!selectableDay(day, snapshot.firstDay, today)) return;
+    setView("month");
+    setExpanded(true);
+    showMonth(monthKeyOfDay(day));
+    if (day !== selectedDay) actions.select(day);
+  }
 
   const detail = snapshot.detail;
   const selectedCount = displayedDayCount(snapshot.days, snapshot.extraDays, selectedDay);
@@ -125,6 +238,15 @@ export function MyMessagesCalendarScreen({
     [displayedDays, visibleMonth, today],
   );
   const topConversationsThisMonth = React.useMemo(() => topConversations(monthEntries), [monthEntries]);
+  // The month's decision count is read off the same per-day numbers the cells mark, so the
+  // summary line and the marks can never disagree.
+  const monthDecisionCount = React.useMemo(() => {
+    let total = 0;
+    for (const [day, count] of Object.entries(snapshot.decisionDays)) {
+      if (monthKeyOfDay(day) === visibleMonth) total += count;
+    }
+    return total;
+  }, [snapshot.decisionDays, visibleMonth]);
   const filterEntry = filterAgentId === null
     ? undefined
     : monthEntries.find(entry => entry.agentId === filterAgentId);
@@ -272,6 +394,26 @@ export function MyMessagesCalendarScreen({
   const listRows = filterAgentId === null
     ? detail.rows
     : detail.rows.filter(row => row.agentId === filterAgentId);
+  // A conversation filter scopes the decisions too: the bar says one conversation is shown,
+  // so a decision from another one must not sit under it.
+  const decisionRows = filterAgentId === null
+    ? detail.decisions
+    : detail.decisions.filter(decision => decision.agentId === filterAgentId);
+  // The slow sweep fills the past in newest-first. A day it still covers is not a day without
+  // decisions, and saying so is the whole point of the line; a day outside the sweep's own
+  // range is never claimed.
+  const backfill = snapshot.decisionBackfill;
+  const backfillPending = backfill !== null && backfill.pendingThroughDay !== null
+    && detail.day >= backfill.fromDay && detail.day <= backfill.pendingThroughDay;
+  // The month's number is short while the sweep still covers any of its days, so it is shown
+  // with a plus rather than as a settled total.
+  const monthBackfillPending = (backfill !== null && backfill.pendingThroughDay !== null
+    && visibleMonth >= backfill.fromDay.slice(0, 7)
+    && visibleMonth <= monthKeyOfDay(backfill.pendingThroughDay))
+    // An unread conversation only touches yesterday and today, so only their month is short.
+    || (snapshot.decisionPartial
+      && (visibleMonth === monthKeyOfDay(today) || visibleMonth === monthKeyOfDay(addDays(today, -1))));
+  const decisionPartial = snapshot.decisionPartial && detail.decisionsKnown;
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;
   // Each warning is scoped to what the reader can see. A filtered conversation answers only
@@ -336,6 +478,7 @@ export function MyMessagesCalendarScreen({
             days={snapshot.days}
             extraDays={snapshot.extraDays}
             countsKnown={countsKnown}
+            decisionDays={snapshot.decisionDays}
             thresholds={dayThresholds}
             palette={palette}
             tokens={tokens}
@@ -358,6 +501,7 @@ export function MyMessagesCalendarScreen({
           days={snapshot.days}
           extraDays={snapshot.extraDays}
           countsKnown={countsKnown}
+          decisionDays={snapshot.decisionDays}
           thresholds={dayThresholds}
           palette={palette}
           tokens={tokens}
@@ -435,7 +579,52 @@ export function MyMessagesCalendarScreen({
     );
   };
 
-  const listColumn = (
+  const searchPanel = (
+    <MyMessagesSearchResults
+      state={searchState}
+      tokens={tokens}
+      t={t}
+      locale={locale}
+      compact={layout.compact}
+      untitled={t("myMessages.screenUntitled")}
+      onOpen={openSearchConversation}
+      onJumpDay={jumpToSearchDay}
+      onCopy={hit => {
+        // A decision copies like the day's decision card does: the question, the chosen
+        // option and any note, not the bare "1B" message.
+        const words = hit.kind === "decision" ? decisionCopy(hit) : null;
+        if (words !== null) {
+          void copy(words, false);
+          return;
+        }
+        void copy(hit.text, isEmptyMessageText(hit.text));
+      }}
+      onQuote={hit => {
+        // The same words the Copy control uses, so a decision quotes as a decision rather
+        // than as the bare "1B" answer.
+        const words = hit.kind === "decision" ? decisionCopy(hit) : null;
+        void quote(words ?? hit.text, hit.agentId, openAgent
+          ? () => openAgent({ agentId: hit.agentId, serverId: host.id })
+          : undefined);
+      }}
+    />
+  );
+
+  const searchScroller = layout.compact ? searchPanel : (
+    <ScrollView
+      testID="my-messages-search-scroll"
+      style={{ flex: 1, minHeight: 0 }}
+      contentContainerStyle={{ gap: 8, paddingBottom: padding }}
+    >
+      {searchPanel}
+    </ScrollView>
+  );
+
+  const listColumn = searchActive ? (
+    <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
+      {searchScroller}
+    </View>
+  ) : (
     <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
       {filterAgentId !== null ? (
         <Pressable
@@ -456,6 +645,25 @@ export function MyMessagesCalendarScreen({
           <Text style={{ ...body, fontSize: tokens.fs(12) }}>×</Text>
         </Pressable>
       ) : null}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Pressable
+          testID="my-messages-decisions-toggle"
+          accessibilityRole="switch"
+          accessibilityState={{ checked: onlyDecisions }}
+          accessibilityLabel={t("myMessages.decisions.only")}
+          onPress={() => setOnlyDecisions(value => !value)}
+          style={{
+            ...button,
+            borderColor: onlyDecisions ? tokens.accent : tokens.border,
+            backgroundColor: onlyDecisions ? tokens.accentBg : "transparent",
+            minHeight: 32,
+            justifyContent: "center",
+          }}
+        >
+          {/* A switch keeps one label; the check mark and the accent fill say it is on. */}
+          <Text style={body}>{onlyDecisions ? `✓ ${t("myMessages.decisions.only")}` : t("myMessages.decisions.only")}</Text>
+        </Pressable>
+      </View>
       <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
       {detail.status === "reading" ? (
         <Text testID="my-messages-screen-progress" style={muted}>
@@ -499,14 +707,49 @@ export function MyMessagesCalendarScreen({
             : t("myMessages.calendar.countOnly", { count: countOnly })}
         </Text>
       ) : null}
-      {emptyAnswer ? (
+      {!onlyDecisions && emptyAnswer ? (
         <Text style={muted}>
           {filterAgentId === null
             ? t("myMessages.calendar.dayEmpty")
             : t("myMessages.calendar.monthPanelFilterEmpty")}
         </Text>
       ) : null}
-      {layout.compact ? (
+      {onlyDecisions ? (
+        <View testID="my-messages-decision-list" style={{ gap: 8, paddingBottom: padding }}>
+          {backfillPending ? (
+            <Text testID="my-messages-decisions-backfill" style={warning}>{t("myMessages.decisions.backfill")}</Text>
+          ) : null}
+          {decisionPartial ? (
+            <Text testID="my-messages-decisions-partial" style={warning}>{t("myMessages.decisions.partial")}</Text>
+          ) : null}
+          {!detail.decisionsKnown && detail.status === "ready" ? (
+            <Text testID="my-messages-decisions-unknown" style={muted}>{t("myMessages.decisions.unknown")}</Text>
+          ) : null}
+          {detail.decisionsKnown && decisionRows.length === 0 && detail.status === "ready" && !backfillPending ? (
+            <Text testID="my-messages-decisions-empty" style={muted}>
+              {filterAgentId === null
+                ? t("myMessages.decisions.empty")
+                : t("myMessages.calendar.monthPanelFilterEmpty")}
+            </Text>
+          ) : null}
+          {decisionRows.map((decision, index) => (
+            <DecisionCard
+              key={`${decision.agentId}:${decision.at}:${decision.question}:${index}`}
+              decision={decision}
+              day={detail.day}
+              time={formatClock(decision.at)}
+              tokens={tokens}
+              t={t}
+              compact={layout.compact}
+              untitled={t("myMessages.screenUntitled")}
+              onOpen={openAgent
+                ? () => openAgent({ agentId: decision.agentId, serverId: host.id })
+                : undefined}
+              onCopy={text => { void copy(text, false); }}
+            />
+          ))}
+        </View>
+      ) : layout.compact ? (
         <View testID="my-messages-screen-list" style={{ gap: 8, paddingBottom: padding }}>
           {listRows.map((row, index) => (
             <React.Fragment key={`${row.agentId}:${row.at}:${row.seq}:${index}`}>
@@ -528,7 +771,36 @@ export function MyMessagesCalendarScreen({
   );
 
   return (
-    <View style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}>
+    <View
+      testID="my-messages-screen-root"
+      ref={rootRef as unknown as React.Ref<View>}
+      {...(Platform.OS === "web"
+        ? { onKeyDown: handleScreenKeyDown } as Record<string, unknown>
+        : {})}
+      style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}
+    >
+      {searchVisible ? (
+        <MyMessagesSearchBox
+          value={searchDraft}
+          onChange={changeSearch}
+          onClear={clearSearch}
+          tokens={tokens}
+          t={t}
+          compact={layout.compact}
+        />
+      ) : null}
+      {searchDraft.trim().length === 0 ? (
+        <MyMessagesUnanswered
+          feed={unansweredFeed}
+          tokens={tokens}
+          t={t}
+          compact={layout.compact}
+          openAgent={openAgent
+            ? agentId => openAgent({ agentId, serverId: host.id })
+            : undefined}
+          onCopyFallback={text => { void copy(text, isEmptyMessageText(text)); }}
+        />
+      ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
         <Pressable testID="my-messages-calendar-prev" accessibilityRole="button"
           accessibilityState={{ disabled: prevDisabled }}
@@ -582,8 +854,8 @@ export function MyMessagesCalendarScreen({
             style={{ flex: 1 }}
             contentContainerStyle={{ gap: 6 }}
           >
-            {calendarBlock}
-            {showMonthPanel && layout.compact ? (
+            {searchActive ? null : calendarBlock}
+            {!searchActive && showMonthPanel && layout.compact ? (
               <MonthPanel
                 title={panelTitle}
                 summary={panelSummary}
@@ -592,6 +864,9 @@ export function MyMessagesCalendarScreen({
                 onToggleFilter={toggleFilter}
                 incomplete={monthIncomplete}
                 rankingState={rankingState}
+                decisions={monthDecisionCount}
+                decisionsKnown={snapshot.decisionsKnown}
+                decisionsPending={monthBackfillPending}
                 compact
                 locale={locale}
                 tokens={tokens}
@@ -618,6 +893,9 @@ export function MyMessagesCalendarScreen({
                     onToggleFilter={toggleFilter}
                     incomplete={monthIncomplete}
                     rankingState={rankingState}
+                    decisions={monthDecisionCount}
+                    decisionsKnown={snapshot.decisionsKnown}
+                    decisionsPending={monthBackfillPending}
                     compact={false}
                     locale={locale}
                     tokens={tokens}

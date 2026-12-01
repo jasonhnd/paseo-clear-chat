@@ -29,3 +29,10 @@ export function localDateKey(at: number): string {
   const date = new Date(at);
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
+
+/** The day before a `YYYY-MM-DD` key. Calendar arithmetic on the key, so no zone is involved. */
+export function previousDayKey(day: string): string {
+  const midnight = Date.parse(`${day}T00:00:00Z`);
+  if (!Number.isFinite(midnight)) return day;
+  return new Date(midnight - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}

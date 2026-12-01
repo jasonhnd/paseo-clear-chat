@@ -6,55 +6,94 @@
 
 <h1 align="center">Clear Chat</h1>
 
-<p align="center">Clear Chat is a plugin for <a href="https://paseo.sh">Paseo</a>. It keeps the answer card: when a reply asks lettered questions, the card lets you pick an option or write your own, preview the answer, and send it. This version turns <b>What I said</b> into a calendar of the days you typed. Each row still has <b>Copy</b> and <b>Quote</b>, and pressing a row opens the conversation. Clear Chat does not draw the conversation. For the conversation view, use the separate plugin <a href="https://paseo.sh/plugins/roundreddot/better-paseo">Better Paseo</a>.</p>
+<p align="center">Clear Chat is a plugin for <a href="https://paseo.sh">Paseo</a>. It keeps the answer card: when a reply asks lettered questions, the card lets you pick an option or write your own, preview the answer, and send it. <b>What I said</b> is a calendar of the days you typed, with a search over everything you typed, a record of the decisions you made, and the list of questions still waiting for an answer. Each row still has <b>Copy</b> and <b>Quote</b>, and pressing a row opens the conversation. Clear Chat does not draw the conversation. For the conversation view, use the separate plugin <a href="https://paseo.sh/plugins/roundreddot/better-paseo">Better Paseo</a>.</p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases"><img alt="Version" src="https://img.shields.io/github/v/tag/jasonhnd/paseo-clear-chat?label=version&sort=date"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases"><img alt="Version 0.18.2.1" src="https://img.shields.io/badge/version-0.18.2.1-blue"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://paseo.sh"><img alt="Paseo 0.16.0+, tested on 0.18.1" src="https://img.shields.io/badge/Paseo-%3E%3D0.16.0%20%C2%B7%20tested%200.18.1-5b5bd6"></a>
+  <a href="https://paseo.sh"><img alt="Paseo 0.16.0+, tested on 0.18.2" src="https://img.shields.io/badge/Paseo-%3E%3D0.16.0%20%C2%B7%20tested%200.18.2-5b5bd6"></a>
 </p>
 
 ## This version
 
-Clear Chat 0.18.1.2 follows Paseo 0.18.1: the first three parts of the version are the Paseo version this release is for, and the fourth counts Clear Chat's releases for it. This is the second Clear Chat release for that host. **What I said** is a calendar, opened from the same sidebar row; the calendar arrived in the previous release, and the changes below are new in this one. The minimum host stays Paseo 0.16.0. The answer card is unchanged, and there are no new settings.
+Clear Chat 0.18.2.1 follows Paseo 0.18.2: the first three parts of the version are the Paseo version this release is for, and the fourth counts Clear Chat's releases for it. This is the first Clear Chat release for that host. It adds three ways to look at **What I said** — the decisions you made, a search over what you typed, and the questions still waiting for an answer — and four changes to the answer card. The minimum host stays Paseo 0.16.0.
 
-### A solid card when you point at a day
+### The decisions you made
 
-Point at a day, or move the keyboard highlight onto it, and the card above it is now solid instead of tinted. On a dark theme it is one step darker than the page; on a light theme it is white with dark text. It keeps a thin border, a soft shadow and a small point on the day you are pointing at, and it stays inside the month grid.
+**What I said** now keeps a record of the decisions you made, next to the messages. Choose a day and press **Only decisions** above the day's list: the list becomes one card per decision, with the time, the conversation, the question's title, and the option you chose in the option's own words — `You chose B: SQLite`. Anything you wrote after the answer is on the card as `Added: …`. **Copy** copies the whole line; a long option is cut to two lines with **Show more** instead of being cut silently. Pressing the card body opens the conversation.
 
-<img width="520" alt="What I said in the dark theme: November 2026, with a solid dark card above Nov 10 that reads Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-dark.png">
+The month's calendar marks a day that holds a decision with a small dot in the top-right corner of its cell, and the month panel gains a line under its four numbers: `Decisions this month: 8`. The dot is separate from the heat colour: it says you settled something, not that you typed a lot.
 
-<img width="520" alt="What I said in the light theme: November 2026, with a white card above Nov 10 that reads Nov 10 Tue · 0 messages" src="docs/images/what-i-said-bubble-light.png">
+The past fills in slowly. The plugin keeps yesterday and today current, then walks the conversations active in the last 31 days, twenty per run, newest first; until that sweep has passed a day, the day's list says `Still recording the decisions from these days…` and the month's number ends in `+` so it is not read as a final count. An answer the plugin could not pair with a question is still kept, as `Answered 1C (question not matched)`, and a bare letter that could have meant any of several questions says how many.
 
-### A summary of the month under the calendar
+Decisions are stored on the daemon host, in the plugin data directory, one file per month. The ledger is not a setting, and it is filled in the background even when this screen has never been opened.
 
-Under the month grid, **This month** now tells you how many messages you sent, how many days had messages, your busiest day with its count, and the average per day. Move to another month and the title and the numbers change with it.
+<p align="center">
+  <img width="720" alt="The “Only decisions” filter switched on, showing decision cards with the question, the chosen answer, and a Copy button." src="docs/images/a-01-only-decisions.png">
+</p>
 
-<img width="520" alt="What I said in the dark theme: the month summary reading 16 messages, 4 days with messages, busiest day Nov 27 · 7 and 0.6 a day, with the may-be-incomplete note and five ranked conversations below" src="docs/images/what-i-said-month-panel.png">
+<p align="center">
+  <img width="420" alt="December 2026 calendar with a small decision marker in the Dec 1 cell." src="docs/images/a-03-calendar-decision-mark.png">
+  <img width="420" alt="Month summary showing Messages 5 and Decisions this month: 4." src="docs/images/a-04-month-decisions.png">
+</p>
 
-### The conversations you wrote in most
+### Search what you said
 
-Below the summary, up to five conversations are ranked by how much you wrote in them this month. Choose one and the day's list shows only that conversation, with a bar above the list reading `Showing only <title> · Clear`. Choose the row or the bar again to see every conversation, or change the month to clear it.
+A search box now sits at the top of **What I said**, above the month title. Type at least two characters and pause: the screen asks the daemon and lists the matches, newest first, with a count such as `Found 4`. Each row shows the date and time, the conversation, and your words around the match, highlighted. **Copy** and **Quote** work as in the day's list, and pressing the row opens the conversation.
 
-<img width="720" alt="What I said in the dark theme: January 2026, with the Project log row outlined in the ranking and the bar Showing only Project log · Clear above the day's list" src="docs/images/what-i-said-filter.png">
+The date on a row is its own control: press it and the page returns to the calendar on that day. **Escape**, or the **×** in the box, clears the query and brings the calendar back. On a narrow screen the results replace the calendar while a query is active, so the count stays visible.
 
-### The calendar stays in place on a wide screen
+A decision is found through its question and the option you chose: a hit that came from a decision carries a **Decision** tag and shows the question and your choice under the snippet. When the same message is both a decision and a message, it is listed once, as the decision.
 
-On a wide screen the calendar and its legend stay at the top of the left column, and only the month summary and the ranking scroll under them. The day's list on the right keeps its place while you read the numbers; the screenshot above is a wide window, with the calendar at the top of the left column and the panel below it.
+The search is literal: after folding full-width characters to their ordinary forms and ignoring case, the query is looked up as a substring, so `*`, `(` and `.` are ordinary characters. Older messages can be missing: when a conversation's timeline could not be read to its beginning, the top of the results names the conversations that were only partly searched. A month whose messages were kept as counts only cannot be searched, and the month is named.
 
-### On a phone, the whole month on one page
+<p align="center">
+  <img width="720" alt="Wide search results for “rollout”: Found 2, with one message hit and one Decision hit." src="docs/images/b-01-search-results-wide.png">
+</p>
 
-On a phone the calendar now opens on the whole month, and choosing a day, pressing **Today** or changing the month keeps it open. The month grid, the legend, the month button, the summary and the day's list follow one another and scroll as one page. The button reads `▴ Hide the month` when the month is open and `▾ Show the month` when it is folded.
+<p align="center">
+  <img width="720" alt="A Decision search hit showing the “rollout” match highlighted and “You chose B: Canary”." src="docs/images/b-03-search-decision-hit.png">
+</p>
 
-<img width="340" alt="What I said on a phone: November 2026 with all six week rows, the Less to More legend, and a button reading ▴ Hide the month" src="docs/images/what-i-said-narrow-month.png">
+<p align="center">
+  <img width="340" alt="Narrow-width search for “rollout” with the search box and two matching results." src="docs/images/b-02-search-results-narrow.png">
+</p>
 
-<img width="340" alt="What I said on a phone, scrolled down: This month reading 15 messages, 4 days with messages, busiest day Nov 27 · 6 and 0.5 a day, the may-be-incomplete note, one row of conversation chips, and the Today · Nov 28 Sat heading below" src="docs/images/what-i-said-narrow-month-summary.png">
+### The questions you have not answered
+
+Under the search box, **What I said** lists the conversations whose latest reply asked lettered questions and where nothing you wrote follows. The header counts conversations, not questions: `Unanswered questions (3)`. A row shows the conversation, the first question's title, how many questions there are, and how long the reply has waited — `Waited 4 min`, in the warning colour at thirty minutes. The longest wait comes first.
+
+Five rows are shown; **N more** opens the rest and **Show less** folds them again, and the header folds the whole block. Pressing a row opens the conversation. A card you dismissed with **Not options** is not listed, and a card whose answer is counting down is not listed either.
+
+Only the latest reply is considered, and only conversations with activity in the last seven days are read; archived conversations and conversations another agent started as a child are out of scope. The answer has a 1.5-second budget: a conversation the budget left unread is counted in `3 conversations were not checked.` instead of being shown as answered.
+
+<p align="center">
+  <img width="760" alt="The Unanswered questions block listing four conversations with wait time and question count." src="docs/images/c-01-unanswered-block.png">
+</p>
+
+<p align="center">
+  <img width="760" alt="The Unanswered questions block after the host stopped, showing “The last refresh failed; this may not be current.”" src="docs/images/c-02-unanswered-stale.png">
+</p>
+
+### The answer card: waited time, a recommended option, and five seconds to undo
+
+The answer card gains four things. The button above the message box now says how long the reply has waited — `0/2 · 4m` — and the panel repeats it as `Waited 4 min`, in the warning colour after thirty minutes. The option an agent marked as recommended carries a **Recommended** label, and opening the panel moves the keyboard focus to it and scrolls it into view. Pressing **Send** holds the message for five seconds: the card reads `Sending in 5s`, with **Undo** and **Send now**. **Undo** keeps your answers and sends nothing; **Send now** sends at once. The hold is on by default and has its own switch on the settings page.
+
+A send is remembered on the host. After a reload the card does not take a message you type later as its answer, and a send the reload cut off says `The last send was interrupted; your answer was not sent.` A send restored in flight is checked against the conversation for up to fifteen seconds and then says `The last send may not have gone through. You can send again.`
+
+<p align="center">
+  <img width="380" alt="A two-question answer card with the Recommended label on option B: Canary." src="docs/images/d-01-card-recommended.png">
+</p>
+
+<p align="center">
+  <img width="380" alt="The same card in its 5-second hold state, with “Sending in 5s”, Undo, and Send now." src="docs/images/d-02-card-hold-countdown.png">
+</p>
 
 The full list of changes is in the [changelog](CHANGELOG.md).
 
 ## Answer card
 
-A reply that asks lettered questions gets a button above the message box once that reply has finished. It carries the progress, for example **Answer 0/2**. On a desktop, hovering shows the full name, **Answer card · 0/2 answered**; on a narrow screen the panel opens with that full name as its title. Press it to open the whole card in a panel; on a narrow screen the panel rises from the bottom. In the desktop panel the question area scrolls inside the card, and the progress line and **Send** stay in one row at the bottom, so **Send** is visible without scrolling the panel. Choose your answers there and press **Send** on the card: the message goes to the chat as if you had sent it, and the message box keeps what you were writing. The count follows your answers (**Answer 1/2**), closing the panel keeps them, and after **Send** the button is gone until another reply asks lettered questions. If you send an ordinary message with part of the card answered, the button stays above the message box with that progress; pressing it opens the card with **Continue answering**, and that button restores the saved draft. The button belongs to the conversation on screen, so switching chats shows that chat's own card, or none.
+A reply that asks lettered questions gets a button above the message box once that reply has finished. It carries the progress and the wait, for example **0/2 · 4m**; when the wait cannot be read it stays **Answer 0/2**. On a desktop, hovering shows the full name, **Answer card · 0/2 answered · waiting 4 min**; on a narrow screen the panel opens with that full name as its title. Press it to open the whole card in a panel; on a narrow screen the panel rises from the bottom. In the desktop panel the question area scrolls inside the card, and the progress line and **Send** stay in one row at the bottom, so **Send** is visible without scrolling the panel. Choose your answers there and press **Send** on the card: the message goes to the chat as if you had sent it, and the message box keeps what you were writing. The count follows your answers (**1/2 · 4m**), closing the panel keeps them, and after **Send** the button is gone until another reply asks lettered questions. If you send an ordinary message with part of the card answered, the button stays above the message box with that progress; pressing it opens the card with **Continue answering**, and that button restores the saved draft. The button belongs to the conversation on screen, so switching chats shows that chat's own card, or none.
 
 <p align="center">
   <img width="520" alt="The answer card button above the message box, showing Answer 0/2" src="docs/images/answer-pill.png">
@@ -66,7 +105,7 @@ Open **Settings → Plugins → Clear Chat**. The page heading is **Clear Chat**
 
 The card's controls are:
 
-A reply is recognised only when it has numbered questions, each with at least two lettered options (`A`–`H`, including full-width `Ａ`–`Ｈ`), and either a recommendation mark or a short-reply hint such as “reply with” or “answer with”. Lines inside code fences and quotations are ignored. Letters must move forward in each question (`A` then `C` counts; `B` then `A` does not). A mark such as `（推荐）` or `(recommended)` is read; “not recommended” and `不推荐` are not. A line on its own under the options that names one option and holds nothing else, such as `Recommended: A`, `推荐：A`, or `おすすめ：A`, marks that option as recommended and is not part of the option above it; the label may end with a period and may be bold. In Japanese it needs a colon or a space after it. A line such as `不推荐：A` is not read as a recommendation, and the line stays ordinary text.
+A reply is recognised only when it has numbered questions, each with at least two lettered options (`A`–`H`, including full-width `Ａ`–`Ｈ`), and either a recommendation mark or a short-reply hint such as “reply with” or “answer with”. Lines inside code fences and quotations are ignored. Letters must move forward in each question (`A` then `C` counts; `B` then `A` does not). A mark such as `（推荐）` or `(recommended)` is read; “not recommended” and `不推荐` are not. A line that starts with a recommendation marker and names one option marks that option and is not part of the option above it: `Recommended: A`, `推荐：A`, `推荐B`, `我推荐 A`, `建议：A`, `おすすめ：A`, `推奨：A`, and `I recommend A` all count. The marker may carry a question number, as in `推荐：2A`, and then it names that question’s option; without a number it belongs to the question it sits under. The line may end with punctuation or one short parenthetical note, and it may be bold. A marker inside a sentence, or prose that keeps going after the letter (`Recommended: A because …`, `推荐A方案`), stays ordinary text, as does `不推荐：A`.
 
 1. Choose an option by clicking it, or, with focus inside the card, press its letter. You can also move with **↑/↓** and press **Enter**. Keys typed in Paseo's input box stay in that box.
 2. Choosing an unanswered question moves to the next unanswered question. The last choice moves focus to **Send**. Until every question has an answer, **Send** names the missing question and cannot be used.
@@ -78,9 +117,57 @@ A reply is recognised only when it has numbered questions, each with at least tw
 
 A bare letter inside a sentence (for example “wait a moment”) is not treated as an answer. A numbered token such as `1A`, `2b`, or `Q1A` still counts, including when punctuation sits against it (`1A.`). A message that is only an answer is unchanged, including a single-question reply whose whole message is `b`. A message such as `Plan 2B` can still be read as an answer.
 
+### How long the card has waited
+
+The button above the message box carries the wait next to the progress: `0/2 · 4m`. Its full name — shown on hover and read by a screen reader — is `Answer card · 0/2 answered · waiting 4 min`. Under a minute the short form is `<1m`; then minutes, hours, and days. The panel repeats the wait on its own line, `Waited 4 min`, and turns that line to the warning colour once the reply has waited thirty minutes or longer; the button’s own text colour does not change. The wait is measured from the reply that asked. An answered card shows no wait, and a card whose answer is being sent shows none either.
+
+### The recommended option
+
+When the reply marks one option as recommended, the card puts a **Recommended** label on that row. Opening the panel on a desktop moves the keyboard focus to that option and scrolls it into view, so **Enter** chooses it. Moving the focus yourself works as before, and choosing another option is unaffected. The forms of the marker line that count are listed above.
+
+### Five seconds to undo a send
+
+**Send** no longer sends at once. The card holds the answer for five seconds and reads `Sending in 5s`, with **Undo** and **Send now**. **Undo** puts the card back with your answers kept and sends nothing; **Send now** sends immediately. If you type in the chat during the countdown, the card still sends the answer it captured when you pressed **Send**, and your typed message stays in the conversation.
+
+The hold is controlled by **Hold sends for 5 seconds so you can undo** on the settings page, and it is on when no value is stored. Turning it off makes **Send** send at once; turning it off while a countdown is running does not cancel that countdown.
+
+<p align="center">
+  <img width="760" alt="The Clear Chat setting “Hold sends for 5 seconds so you can undo”, switched on." src="docs/images/d-03-settings-hold-switch.png">
+</p>
+
+The answer a card sent is stored with the card’s draft, so after a reload a message you type is not taken as that card’s answer. A countdown a reload stopped sends nothing, and the card is waiting again with your answers; a send that was already leaving when the page went away is checked against the conversation for up to fifteen seconds, and the card then says `The last send may not have gone through. You can send again.` when it cannot confirm it.
+
 ## What I said
 
-**What I said** lists what you typed, by day, across this host's conversations. It is a full screen, opened from its row in the sidebar header. It opens on today. Every row of the selected day has **Copy** and **Quote**, and pressing a row opens the conversation the message was sent in. On a host without client navigation, pressing a row copies the message. A host that cannot answer the history calls keeps the previous today-only page.
+**What I said** lists what you typed, by day, across this host’s conversations, and the decisions you made. It is a full screen, opened from its row in the sidebar header. It opens on today, with a search box at the top and, under it, the conversations whose latest reply is still waiting for an answer. Every row of the selected day has **Copy** and **Quote**, and pressing a row opens the conversation the message was sent in. On a host without client navigation, pressing a row copies the message. A host that cannot answer the history calls keeps the previous today-only page, and a host that does not offer the search method does not show the search box.
+
+### Search what you said
+
+The box at the top of the page searches every message in the archive and every conversation Hermes still has on this host. Type at least two characters; after a pause of a quarter of a second the screen asks the daemon, so typing does not send one request per key. While it waits the page reads `Searching…`, then `Found 4` (or `Found 1 match`), and lists the matches newest first, at most 200. When there are more, a line says `Showing the latest 200 only`, and the count still says how many matched in all.
+
+Each row has the date and time, the conversation’s title, and the line around the match with the match highlighted. **Copy** and **Quote** behave as they do in the day’s list, and pressing the row opens the conversation. The date is a button: it clears the query and returns the calendar to that day. **Escape** clears the query from anywhere on the page, and the **×** in the box does the same; an Escape that an input method uses to cancel a candidate does not clear it. On a narrow screen the results replace the calendar while a query is active, so the count and the rows are what you see.
+
+Matching ignores case and folds full-width forms to their ordinary ones, so `ｑａ`, `qa` and `QA` find the same message, and a Chinese or Japanese substring works the same way. The query is matched literally, not as a regular expression. A decision is found through its question’s title and the option you chose: such a hit carries a **Decision** tag and shows the question and `You chose A: Blue-green` under the snippet. When the same message is also in the archive, it is listed once, as the decision.
+
+The top of the results says when the answer is not complete. `Some months could not be read: 2026-03.` names an archive month that failed. `Some messages in 2026-03 are stored as counts only; other messages in those months can still be searched.` marks a month that ran past its size cap. `Some conversations were not fully searched: <names>. Their older messages may be missing.` names conversations whose timeline stopped at a page budget or at the deadline, five names and then a count. `Some older decisions are still being recorded.` appears while the decision sweep still covers older days.
+
+### Unanswered questions
+
+Under the search box, a block lists the conversations whose latest agent reply asked lettered questions and where nothing you wrote follows it; the block is hidden while a search is active. The header counts conversations: `Unanswered questions (3)`, or `Unanswered question (1)`. Each row shows the conversation’s title, the first question’s title shortened for the row, the number of questions, and how long the reply has waited; the longest wait is first. Waits use the same clock as the answer card and turn to the warning colour at thirty minutes. Pressing a row opens that conversation.
+
+Five rows are shown; **N more** opens the rest and **Show less** folds them. The header folds the whole block. The block asks once when the page opens and once a minute while it stays open; a refresh that fails keeps the last rows and says `The last refresh failed; this may not be current.`
+
+The list covers conversations with activity in the last seven days. It reads one latest page per conversation within a 1.5-second budget for the whole answer; a conversation that budget left unread is counted in `3 conversations were not checked.` rather than shown as answered. A conversation whose latest reply carries no lettered questions is not listed even when an earlier reply did, and archived conversations and child conversations another agent started are out of scope. A card dismissed with **Not options** leaves the block at once, and a card whose answer is counting down, or is being sent, is not listed.
+
+### Only decisions
+
+The day panel has a switch above the day’s summary: **Only decisions**. Press it and the day’s list becomes the decisions recorded on that day, newest first, and the switch shows a tick, `✓ Only decisions`; press it again to bring the messages back. A conversation filter chosen in the month ranking applies to the decisions too, so a decision from another conversation does not sit under a bar that says one conversation is shown.
+
+A decision card shows the time and the conversation, the question’s title, and `You chose B: SQLite`; a note you wrote after the answer is on the card as `Added: …`. A long option is cut to two lines with **Show more**; nothing is cut silently. **Copy** copies a whole line, for example `2026-12-01 16:09 <title> chose A: Blue-green added: <note>`; the words follow the app language. Pressing the card body opens the conversation. An answer the plugin could not pair with a question reads `Answered 1C (question not matched)`, and a bare letter that could have meant several questions reads `Answered a (3 questions, cannot tell which one)`.
+
+A day the slow sweep still covers says `Still recording the decisions from these days…` above the list, so a short list is not read as a day without decisions. When the ledger itself cannot be read, the panel says `Decisions are not available right now.` When some conversations of the last two days were unread, it says `Some conversations could not be read, so some decisions may be missing.`
+
+In the calendar, a day with a decision has a small dot in the top-right corner of its cell, at the accent colour. Under the month’s four numbers the panel adds `Decisions this month: 8`; while the sweep still covers that month the line ends in `+`, as in `8+`, so the number is not read as final.
 
 ### The month
 
@@ -134,10 +221,10 @@ Days follow the clock of the page. The same message can fall on different dates 
 
 ## Install
 
-Clear Chat 0.18.1.2 needs Paseo 0.16.0 or later. On Paseo 0.15.x this version cannot be installed or run normally; stay on Clear Chat 0.15.4.x. The browser and desktop checks for this release ran on Paseo 0.18.1. It was not checked on Paseo 0.16.x, 0.17.1, 0.17.2, 0.17.3, or 0.17.4; Paseo 0.17.5 was checked for the previous release, not for this release. The install command was not checked on Paseo 0.16.x. On Paseo 0.18.1 the checks covered the bubble at six positions (the middle of the month, the first and last column, the year view, the light theme, and the week strip at 390 wide): each was an opaque card with a shadow, one line of text, and a point on its cell. The month summary was read against the cells for November 2026, January 2026 and December 2025, and the ranking, the filter and the cancel were checked on 5 January. The calendar stayed at the top of the left column while that column scrolled. The year view's short label and a collapse inside the same month that kept the filter were read in the same pass. The narrow bubble dropped the weekday at 162 px and the word for `messages` at 122 px and stayed on one line in all four widths that were read (282, 202, 162 and 122 px). An old host that omits the per-conversation counts showed the not-available line and did not call the month empty. **Quote** kept the draft and placed the quote after it, with one blank line, on Paseo 0.18.1. Each number used the text colour that read more clearly on its cell, and every step was at least 4.5 to 1 (the lowest 4.66 to 1). At 390 wide the header arrows were 44×44. Empty days and months use a neutral fill. In an earlier pass on Paseo 0.18.1, on a day filled in from the timeline, **Quote** was checked for today and for 14 January: an empty draft, a draft that was kept, a draft ending in one line break, and a draft that already ended with a blank line. The draft stayed, then a blank line, then the quote. A cursor in the middle of the draft left the quote at the end. On Paseo 0.18.1, on an archived conversation, **Quote** opened the conversation and copied the quote, with `Can't insert into this conversation — quote copied`. Simplified Chinese and Japanese labels were read in earlier passes on Paseo 0.17.5 and Paseo 0.18.0; this release added the same sixteen keys to all three language files. The readings above were taken on the 0.18.1.2 candidates at 9d967811 and a19ee127. The narrow layout was read again on the final 0.18.1.2 candidate at f5f5c74. At 390 wide the whole page is one vertical scroll: the month grid, the legend, the month toggle, the full summary and the day's list follow one another, and only the ranking's row of chips scrolls sideways. With the whole month open, the scroll area read 1365 px of content in a 704 px viewport, the toggle read `▴ Hide the month` at 131.73×44 px with its width set by its text, and scrolling to the summary put its title and all four numbers in the viewport, with the day's list below them. The counts were the same as above — 16 messages for November 2026 (4 days, busiest Nov 27 · 7, 0.6 a day), 81 for January 2026 and 60 for December 2025. Apart from those checks, a probe that leaves the per-conversation months out of the host's answer read 4 of 4 checks in two passes, with 15 as both the month and the cell total; the probe is a copy of the server with that one field withheld, not an old host build, and it is not one of the layout checks. The answer card was not part of this check. The Paseo 0.18.1 desktop app was checked on an isolated instance on the candidate at a19ee127, not on the final candidate: the settings page read `Clear Chat version 0.18.1.2`, the sidebar row opened the screen, the month summary, the cells and the ranking all read 16 messages (4 days, busiest Nov 27 · 7, 0.6 a day), choosing a ranking row showed only that conversation and choosing it again cleared the filter, and a bubble and the console were read. The console showed no plugin error. See the list below.
+Clear Chat 0.18.2.1 needs Paseo 0.16.0 or later. On Paseo 0.15.x this version cannot be installed or run normally; stay on Clear Chat 0.15.4.x. The checks for this release ran in the web interface that the `paseo` command starts, on an isolated daemon running Paseo 0.18.2, in a headless browser at 1280×800 and 390×844, with a synthetic agent that used no model and no network. They covered the answer card’s wait line, its recommendation label and focus, the five-second undo and its settings switch; the decision ledger, the decision cards, the card’s copy line, the calendar dot, the month’s decision line, and **Only decisions** showing one label with the tick; the search box with its results, decision hits, copy, quote, date jump and Escape at both widths, the notice that names a conversation that was only partly searched, and the same state not naming a conversation whose newest message is a machine message; and the unanswered block’s header, rows, wait and order, the row that opens its conversation, a card counting down not being listed, the block staying away when nothing is unanswered, and `The last refresh failed; this may not be current.` after the host stopped. The decision archive was written by the background run before the screen was opened for the first time, and eight decisions were read back from it. Two things were not read on the real page: conversations with no activity in the last seven days are not listed, and `Still recording the decisions from these days…` appears only on the day before yesterday or earlier, on a day the backfill has not reached — the real page was read on today only, and the automated tests cover both. The Paseo 0.18.2 desktop app was not checked for this release. A real agent provider, a physical phone or tablet, Paseo 0.16.x and Paseo 0.17.x were not checked either; the synthetic agent’s replies were two lettered questions each, so another reply shape and a structured question were not checked, and recalling or rewinding a message was not checked because the host’s web interface has no control for it. The screen and the settings page were read in English and Simplified Chinese; the Japanese text was not read on the real page for this release.
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.1.2
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.1
 ```
 
 Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so Node.js and npm must be available there and the host must be able to reach the npm registry.
@@ -145,7 +232,7 @@ Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so
 To update an existing install to this version:
 
 ```bash
-paseo plugin update clear-chat --ref v0.18.1.2 --yes
+paseo plugin update clear-chat --ref v0.18.2.1 --yes
 ```
 
 Open **Settings → Plugins → Clear Chat** and read the version line in the **Answer card** card. A directory install keeps the version information already in that directory, so it can show an older release. If the build carries no usable version, the line shows **Unknown**.
@@ -187,14 +274,14 @@ A Clear Chat version is the Paseo version it is built for, plus one more number 
 ## Upgrade and rollback
 
 ```bash
-paseo plugin update clear-chat --ref v0.18.1.2 --yes
+paseo plugin update clear-chat --ref v0.18.2.1 --yes
 ```
 
-An update keeps the settings file. Values for the answer card, saved replies, dismissed false detections, and unfinished drafts are kept. A stored draft entry that is damaged, of an older shape, or of an unknown shape is ignored when the settings are read; it stays in the file until the settings are next written. The other drafts and your preferences still load, and the settings page no longer reports the whole file as invalid because of it. Keys for features this version no longer shows stay in the file and have no control on the settings page. A rollback to an earlier ref also keeps the file, but the effect of a specific rollback on settings is not guaranteed, so back the file up first if the settings matter. After this update, **What I said** is the calendar on a host that answers the history calls. A rollback to the previous release keeps the settings, the calendar, the archive and the quote's blank line, and loses this release's month summary, ranking, narrow-screen column, short bubble label and day-open ranking. **Copy** and **Quote** stay. A rollback to a release before the calendar returns that screen to today only, does not read the archive this version writes, and does not bring back the conversation-header button or the panel beside the conversation. A rollback to a release older than 0.17.4.1 keeps the saved choices, but that version ignores `resumed: true`, so a card you continued asks for **Continue answering** again after a reload, and the screen's rows return to copy-only if that release has no **Copy** or **Quote** buttons. Removing the plugin deletes its settings.
+An update keeps the settings file. Values for the answer card, saved replies, dismissed false detections, and unfinished drafts are kept, and the new **Hold sends for 5 seconds so you can undo** switch is on until you store a value for it. A stored draft entry that is damaged, of an older shape, or of an unknown shape is ignored when the settings are read; it stays in the file until the settings are next written. The other drafts and your preferences still load, and the settings page no longer reports the whole file as invalid because of it. Keys for features this version no longer shows stay in the file and have no control on the settings page. A rollback to an earlier ref also keeps the file, but the effect of a specific rollback on settings is not guaranteed, so back the file up first if the settings matter. This release writes two new things under the plugin data directory on the daemon host: the decision ledger (`decisions-YYYY-MM.json` and `decisions-backfill.json`), and nothing else; the search keeps its timelines in memory only. After this update, **What I said** is the calendar with a search box, the unanswered block, and **Only decisions** on each day. A rollback to the previous release keeps the settings, the calendar, the archive and the quote’s blank line, and loses the decision view, the search, the unanswered block, and the wait line, recommendation label and undo countdown; it does not read the decision ledger. **Copy** and **Quote** stay. A rollback to a release before the calendar returns that screen to today only, does not read the archive this version writes, and does not bring back the conversation-header button or the panel beside the conversation. A rollback to a release older than 0.17.4.1 keeps the saved choices, but that version ignores `resumed: true`, so a card you continued asks for **Continue answering** again after a reload, and the screen’s rows return to copy-only if that release has no **Copy** or **Quote** buttons. Removing the plugin deletes its settings and the ledger.
 
 After this update the conversation is no longer drawn by Clear Chat. Use [Better Paseo](https://paseo.sh/plugins/roundreddot/better-paseo) for that view. You will not see Clear Chat's step rows, tool cards, or sidebar.
 
-The answer card opens from the button above the message box. After the update, a reply that asks lettered questions shows the button, for example **Answer 0/2**, when that reply has finished; on a desktop, hover it for the full name, **Answer card · 0/2 answered** (on a narrow screen the panel opens with that title), and press it to open the card.
+The answer card opens from the button above the message box. After the update, a reply that asks lettered questions shows the button, for example **0/2 · 4m**, when that reply has finished; on a desktop, hover it for the full name, **Answer card · 0/2 answered · waiting 4 min** (on a narrow screen the panel opens with that title), and press it to open the card.
 
 Startup does not delete anything under the plugin's data directory. Older image and history directories are left in place. This version does not use them.
 
@@ -205,6 +292,7 @@ The page heading is **Clear Chat**; the first settings card is titled **Answer c
 | Setting | Effect |
 |---|---|
 | Show an answer card under replies that ask lettered questions | On when no value is stored. A stored value still wins. The note under the switch says to reload the chat to update existing replies. |
+| Hold sends for 5 seconds so you can undo | On when no value is stored. **Send** holds the answer for five seconds with **Undo** and **Send now**. Turning it off sends at once; turning it off while a countdown is running does not cancel that countdown. |
 | Saved replies | One phrase per line. The default phrases are `Go with the recommended`, `Leave it for now`, and `Continue`. On the answer card, choosing a phrase inserts it and does not send. Editing here is saved on blur. |
 
 **Installed version.** In the **Answer card** card, Clear Chat shows the version of the build this install was made from. A directory install keeps the version information already in that directory, so it can show an older release. If the build carries no usable version, the line shows **Unknown**.
@@ -215,15 +303,38 @@ Settings are saved on the host and shared by every client connected to that host
 
 ## Languages
 
-Clear Chat's own text follows the Paseo app language: English, Simplified Chinese, and Japanese. The settings page, the answer card and the **What I said** screen are translated. Paseo's own text keeps Paseo's language, and agent output is never translated. The plugin list shows the English description.
+Clear Chat’s own text follows the Paseo app language: English, Simplified Chinese, and Japanese. The settings page, the answer card and the **What I said** screen are translated. This release’s new sentences — the decision cards and the month’s decision line, the search box and its notices, the unanswered block, the wait line and the undo countdown — are in all three language files. Paseo’s own text keeps Paseo’s language, and agent output is never translated. The plugin list shows the English description.
 
 ## Known limitations
 
-- **What I said** is a calendar of local days, not only today. A host that cannot answer the history calls keeps the today-only page. Paseo 0.18.1 answered the calls, so that fallback was not seen on a real host. Paseo 0.16.x was not checked.
+- **Only decisions** reads an answer only when the message starts with it. Lines such as `选 A` or `就 B 吧` are not read as answers.
+- A message that starts with an answer and goes on with a condition (`1A 的话我就不去了`) is kept as the answer plus the person’s words.
+- A bare letter that answers a card with several questions is kept as one unmatched record, and a bare letter with no card in the last few replies is not kept at all.
+- The decision list fills in over time. The plugin keeps yesterday and today current, then walks the conversations active in the last 31 days, twenty per run and newest activity first, so a day older than yesterday can stay without decisions until the sweep reaches it. A day the sweep still covers says so, and the month’s number ends in `+`. A conversation whose timeline cannot be read is skipped whole, so its decisions are missing rather than guessed.
+- A decision needs the agent reply that asked it. When that reply is no longer on the host, the message is recorded as unmatched or not at all, and a day Hermes deleted before the reply was read keeps no decisions even when its messages are in the archive.
+- The decision line under the month keeps the wording `Decisions this month` when you move to another month.
+- A decision is read from the shape of your message, so a message that looks like an answer but was meant as prose can be recorded as a decision (`Plan 2B` is an example).
+- Search matches literal substrings after folding case and width; it does not match by word, and a query shorter than two characters is not sent.
+- Search lists at most the newest 200 matches. The count still says how many matched in all.
+- Search can miss older messages: a conversation whose timeline stopped at its page budget or at the deadline is named at the top of the results, and its older messages may be missing. On a synthetic test agent whose timeline returned only the newest turn and reported no older page, earlier messages were not found and no notice appeared; this was not reproduced with a real provider.
+- A message a month file kept as a count only cannot be searched, and the month is named.
+- A decision the ledger could not pair with a question is not searchable, because a decision is searched by its question’s title and the chosen option’s text. Its message can still be found when its text is in the archive.
+- A host that does not offer the search method does not show the search box.
+- **Unanswered questions** reads only the latest reply of a conversation, and only conversations with activity in the last seven days. An earlier unanswered reply is not listed, and archived conversations and child conversations another agent started are out of scope.
+- After you send an answer, a block that is already open can keep listing that conversation for up to a minute, until its next refresh sees your message.
+- The unanswered block reads one latest page per conversation within a 1.5-second budget. A conversation the budget left unread is counted as not checked rather than listed, and the next refresh reads it again.
+- A dismissal older than the newest 100 entries in the settings can reappear in the unanswered list.
+- The wait line turns to the warning colour at thirty minutes in the panel; the button’s own text colour does not change.
+- Two cards counting down at the same time: when the same answer is typed into the chat for the later card, the earlier card can take that message as its own echo and skip sending.
+- Downgrading to a client without sent-answer records and then writing settings drops those records, so upgrading again can rebuild a sent card from the timeline and record an earlier message as its answer.
+- A sent card is not shown again after a reload; the stored record is what keeps a later message from being read as its answer. If that record is missing — an older write, a failed write, or an eviction — the card falls back to the timeline and can record a message that came before the answer as its answer.
+- A live send that never resolves stays in **sending** with no timeout; the fifteen-second confirmation applies only to a send restored after a reload.
+- A countdown that a reload stops sends nothing and the card waits again; a reload cannot undo a send that has already left.
+- **What I said** is a calendar of local days, not only today. A host that cannot answer the history calls keeps the today-only page. Paseo 0.18.2 answered the calls, so that fallback was not seen on a real host. Paseo 0.16.x was not checked.
 - This version reads Hermes directly. Opening a day also reads the conversations active on it; their rows join the cell, the summary and the ranking only when the day's answer and the timeline can be matched, and the day says so when they cannot. Until a day is opened, its cell and the month and year totals can leave another provider's conversation out, and a day that only that provider has can stay closed. The earliest day you can open comes from the Hermes read.
 - A conversation the Hermes read did not return is on that same fill-in. The fill-in still walks the timeline. The older timing — about one second per conversation restored from storage with Codex right after a daemon restart, and about four seconds for a test agent, measured on Paseo 0.17.4 — belongs to that path and was not measured again here.
 - Hermes deletes old conversations. A day stays only if this plugin had already stored it. A month file that would pass 20 MB keeps later messages as counts only (`Some old days are stored as counts only; their message text is no longer available.`).
-- **Quote** keeps the draft and adds the quote after it, with one blank line between them. It does not place the quote at the cursor. Two releases ago the quote sat against the draft with no line break; that was seen on Paseo 0.18.0. This release was checked on Paseo 0.18.1. An archived conversation has no input, so **Quote** opens it and copies the quote. The archived case was checked on the calendar: the screen showed that sentence, and the quote was copied.
+- **Quote** keeps the draft and adds the quote after it, with one blank line between them. It does not place the quote at the cursor. Two releases ago the quote sat against the draft with no line break; that was seen on Paseo 0.18.0. That fix was checked on Paseo 0.18.1. An archived conversation has no input, so **Quote** opens it and copies the quote. The archived case was checked on the calendar: the screen showed that sentence, and the quote was copied.
 - The first time **Quote** opens a conversation, the input can take a few seconds to appear. One cold open on Paseo 0.18.0 took about 4.2 seconds. That was only seen on a prepared test conversation, not on an ordinary conversation, and it was not measured again after this fix.
 - A row opens the conversation, not the message. On a host without client navigation, a row press copies the message.
 - A message with no text still has nothing to copy or quote. That row was not on the page in this check.
@@ -236,7 +347,7 @@ Clear Chat's own text follows the Paseo app language: English, Simplified Chines
 - On a real machine most conversations are not in the Hermes databases, so `Some conversations could not be read, so these totals and this list may be incomplete.` can stay on between the four numbers and the ranking.
 - The number on each cell uses whichever of the dark or light text reads more clearly on it. The browser check read at least 4.5 to 1 on every step (the lowest 4.66 to 1). An accent written as hsl or oklch was not entered in the browser UI. The text-size setting was not shown to change the calendar's type size.
 - Leaving the calendar open across local midnight was not checked.
-- The browser checks ran on Paseo 0.18.1, in a headless browser, at 1280×800 and 390×844. The Paseo 0.18.1 desktop app was checked on an isolated instance on the candidate at a19ee127: the settings page read `Clear Chat version 0.18.1.2`, the sidebar row opened the screen, the month summary, the cells and the ranking all read 16 messages (4 days, busiest Nov 27 · 7, 0.6 a day), choosing a ranking row showed only that conversation and choosing it again cleared the filter, and a bubble and the console were read. The console showed no plugin error. It was not checked on a physical iOS or Android device, on Paseo 0.16.x, 0.17.1–0.17.4 or 0.17.5, on a second connected host, or with a history of several thousand days.
+- The browser checks for this release ran in the web interface that the `paseo` command starts, on an isolated daemon running Paseo 0.18.2, in a headless browser at 1280×800 and 390×844. They read the answer card’s wait line (`0/2 · 4m`, `Answer card · 0/2 answered · waiting 4 min`), the **Recommended** label and the keyboard focus on the recommended option at both widths and in Simplified Chinese, the five-second countdown with **Undo** and **Send now**, the settings switch on and off, and eight decisions in the day view with their copy text, the calendar dot and `Decisions this month: 8`. The search box was read at both widths with `Found 4`, a decision tag and its question and choice, an NFKC and case match on `ｑａ` and `qa`, the date jump, Copy, Quote, the clear control and Escape. The console showed no plugin error and the daemon log held no error line. The Paseo 0.18.2 desktop app was not checked for this release, and neither were a real provider, a physical phone or tablet, Paseo 0.16.x, or Paseo 0.17.x.
 - If you open the calendar on a wide screen and then make the window narrow, the month stays open until you press **▴**.
 - When the view changes, the keyboard highlight does not follow. That includes pressing Enter to open a month from the year view and pressing **T** to jump to the current month.
 - Reading a conversation that is not loaded makes the daemon load it from storage, which takes time and memory until the daemon's idle cleanup.
@@ -261,10 +372,12 @@ Clear Chat's own text follows the Paseo app language: English, Simplified Chines
 
 - Clear Chat does not send conversation content off the host, to agent providers, or to any other service, except the message you send yourself. **Send** on the answer card sends one message, written as you, through Paseo to the agent of the current chat, like a message you type.
 - **What I said** reads Hermes's databases read-only and does not write them. It stores a local archive of messages it has already counted, under the plugin data directory on the daemon host, so a day can still be opened after Hermes has deleted the conversation. A month that would pass 20 MB stops storing new text and keeps counts. The archive is not a setting. **Copy** puts a message on your clipboard. **Quote** adds the quote after that conversation's draft, without sending it, or copies the quote when it cannot be inserted. The screen sends nothing.
+- The decision ledger is a local archive of the questions you answered, in the plugin data directory on the daemon host: `decisions-YYYY-MM.json` holds the records and `decisions-backfill.json` holds how far the slow sweep has got. It is not a setting and it is never sent anywhere. The search runs on the daemon: the query and the matched text are read there and only the hits cross to the screen. The unanswered list reads conversation timelines through Paseo and stores no copy of them.
+- **Send** on the answer card still sends one message as you, through Paseo, like a message you type. The five-second hold runs on the client; **Undo** cancels that send before it leaves.
 - This version does not read local image files, highlight code, or register a provider copy.
 - The only network use by Clear Chat itself is `npm ci` at install time.
 - **Report a problem** opens a GitHub issue form in your browser. Nothing is sent unless you submit it.
-- An existing plugin data directory is left in place. This version does not write an image store; the only new thing it writes is the archive described above.
+- An existing plugin data directory is left in place. This version does not write an image store; the only new things it writes are the message archive and the decision ledger described above.
 
 ## FAQ
 
@@ -278,7 +391,11 @@ Clear Chat's own text follows the Paseo app language: English, Simplified Chines
 
 **Why is a message missing from What I said?** The calendar lists the messages it decides are yours, on the selected local day. A message that opens with a machine shape is not listed. Conversations another agent started are skipped, including text typed into them. Opening a day also reads another provider's conversation; its rows count only when the day's answer and the timeline can be matched, and an unopened day can look empty of it. A day Hermes deleted before this plugin stored it stays empty.
 
-**Which Paseo versions work?** 0.16.0 or later. This release was checked in the browser and in the desktop app on Paseo 0.18.1. On Paseo 0.15.x this version cannot run normally: stay on Clear Chat 0.15.4.x. Older install paths for Paseo 0.13 and 0.12 are under [Install](#install); the 0.13 commands are still untested.
+**Why is a decision missing from Only decisions?** The ledger records a message only when it starts with an answer to a question card, and the reply that asked has to be on the host. A day older than yesterday stays empty until the slow sweep reaches it, and the day says `Still recording the decisions from these days…` while that is true. Lines such as `选 A` are not read, and a bare letter with no card in reach is not kept.
+
+**Why can’t I find an older message in search?** The search reads the archive and the conversations Hermes still has. A conversation whose timeline stopped before its beginning is named at the top of the results, and its older messages may be missing; a month kept as counts only cannot be searched at all. Both cases are named above the results rather than shown as `No matches`.
+
+**Which Paseo versions work?** 0.16.0 or later. This release was checked in the web interface of Paseo 0.18.2 on an isolated daemon; the Paseo 0.18.2 desktop app was not checked. On Paseo 0.15.x this version cannot run normally: stay on Clear Chat 0.15.4.x. Older install paths for Paseo 0.13 and 0.12 are under [Install](#install); the 0.13 commands are still untested.
 
 **What happens to my settings if I remove the plugin?** They are deleted with the plugin. Back them up first. See [Upgrading from Beautiful Chat](#upgrading-from-beautiful-chat).
 
@@ -289,7 +406,7 @@ Clear Chat's own text follows the Paseo app language: English, Simplified Chines
 | Problem | What to do |
 |---|---|
 | Installing through the Cafe plugin fails. | Retry with the Paseo CLI command in [Install](#install), using the same repository and release ref. Clear Chat installs its dependencies with `npm ci --include=dev --ignore-scripts`, so Node.js and npm must be available on the daemon host, and its network must reach the npm registry. If you manage the checkout yourself, run `npm ci --include=dev --ignore-scripts` there before retrying. |
-| Installation stops because the plugin needs a newer Paseo version. | Clear Chat 0.18.1.2 needs Paseo 0.16.0 or newer on the daemon host and on every connected app. On Paseo 0.15.x, stay on Clear Chat 0.15.4.x. For older hosts, see the [Install](#install) section. |
+| Installation stops because the plugin needs a newer Paseo version. | Clear Chat 0.18.2.1 needs Paseo 0.16.0 or newer on the daemon host and on every connected app. On Paseo 0.15.x, stay on Clear Chat 0.15.4.x. For older hosts, see the [Install](#install) section. |
 | Clear Chat says it requires plugin RPC, a settings screen, settings registration, and a request handler. | Update Paseo on the daemon host and in every connected app, then reload Clear Chat. The Paseo version Clear Chat needs is declared in `paseo-plugin.json`. |
 | Clear Chat cannot start because plugin registration failed. | Update Paseo and reload Clear Chat. If it still fails, back up the plugin settings before you reinstall from the CLI. |
 | Clear Chat cannot read its settings from the host. | Reconnect to the host and choose **Retry** on the settings page. If it still fails, check that the daemon can access the plugin settings folder. |
@@ -324,7 +441,7 @@ If the `beautiful-chat` settings folder does not exist, you never changed Beauti
 **2. Install**
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.1.2
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.1
 ```
 
 **3. Check, then remove the old plugin**

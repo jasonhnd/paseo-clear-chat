@@ -46,6 +46,23 @@ export interface HistoryConversation {
   title?: string | null;
   /** Milliseconds since the epoch. Picks one conversation when several share a session. */
   lastActiveAt: number;
+  /**
+   * Milliseconds of the latest activity the directory can prove: the last user message or
+   * the host's own update stamp, whichever is later. Optional so callers that only need the
+   * reader's ordering can keep building the older shape.
+   */
+  activityAt?: number;
+  /**
+   * The directory's latest user message instant, or null when the directory has none.
+   * Unlike `lastActiveAt` and `activityAt` it never falls back to `updatedAt`: an agent-only
+   * conversation (a scheduled task, an agent-started chat) has no user message to account
+   * for. The search coverage check uses this field, not `lastActiveAt`.
+   */
+  lastUserMessageAt?: number | null;
+  /** Milliseconds the host archived this conversation; null when it is not archived. */
+  archivedAt?: number | null;
+  /** The host's agent status at directory time (`idle`, `running`, ...); null when absent. */
+  status?: string | null;
 }
 
 export interface HistoryReaderOptions {
@@ -119,6 +136,8 @@ export interface HistoryMessageRow {
   agentId: string;
   at: number;
   text: string;
+  /** The host's own message id; search uses it as the primary dedupe identity. */
+  messageId?: string;
 }
 
 /** What the reader itself knows; the RPC handlers add the directory and archive flags. */
@@ -177,13 +196,17 @@ export function readHistoryDays(options: HistoryReaderOptions): HistoryDaysSnaps
 
 /**
  * The raw fast-path rows, for the archive. Passing a day narrows the SQL window the same way
- * the day RPC does; the caller still filters by the exact zone day before merging, because
- * the window intentionally reaches into the neighbouring days.
+ * the day RPC does, and the rows that come back are already filtered to that exact zone day:
+ * the SQL window reaches into the neighbouring days only so a daylight-saving shift cannot
+ * drop a row, never to return those neighbours. A caller that needs two days reads twice; a
+ * caller that merges the result must not treat one day's rows as a whole session.
  */
 export function readHistoryData(options: HistoryReaderOptions, day?: string): HistoryDataSnapshot {
   const read = readHistory(options, day === undefined ? undefined : dayScope(day));
   return {
-    messages: read.messages.map(({ sessionId, agentId, at, text }) => ({ sessionId, agentId, at, text })),
+    messages: read.messages.map(({ id, sessionId, agentId, at, text }) => ({
+      sessionId, agentId, at, text, messageId: String(id),
+    })),
     readSessions: read.readSessions,
     presentSessions: read.presentSessions,
     fastConversations: read.fastConversations,

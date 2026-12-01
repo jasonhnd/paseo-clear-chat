@@ -1,0 +1,1184 @@
+const assert = require("node:assert/strict");
+const { join, resolve } = require("node:path");
+const test = require("node:test");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { createToolHarness } = require("./helpers/tool-harness.cjs");
+
+const repositoryRoot = resolve(__dirname, "..");
+const tsModules = createTsModules();
+const rules = tsModules.load(join(repositoryRoot, "shared/unanswered-questions.ts"));
+const serverModule = tsModules.load(join(repositoryRoot, "server/unanswered-questions.ts"));
+const feedModule = tsModules.load(join(repositoryRoot, "client/my-messages-unanswered-feed.ts"));
+const clockModule = tsModules.load(join(repositoryRoot, "client/my-messages-clock.ts"));
+const sourceModule = tsModules.load(join(repositoryRoot, "client/history-source.ts"));
+
+const NOW = Date.UTC(2026, 2, 15, 12, 0, 0);
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+const TWO = [
+  "**1）Which plan?**",
+  "A. Ship today",
+  "B. Wait",
+  "",
+  "**2）Which day?**",
+  "A. Monday",
+  "B. Tuesday",
+  "",
+  "Reply with 1A 2B.",
+].join("\n");
+
+const SINGLE = [
+  "**1）Deploy now?**",
+  "A. Yes",
+  "B. No",
+  "",
+  "Recommended: B",
+].join("\n");
+
+const UNNUMBERED = [
+  "**Pick a plan**",
+  "A. Ship",
+  "B. Wait",
+  "",
+  "Recommended: A",
+].join("\n");
+
+const THREE = [
+  "1) First?",
+  "A. a",
+  "B. b",
+  "",
+  "2) Second?",
+  "A. a",
+  "B. b",
+  "",
+  "3) Third?",
+  "A. a",
+  "B. b",
+  "",
+  "Reply with 1A 2B 3C.",
+].join("\n");
+
+/** A card-shaped reply with no hint and no recommendation: the card reader rejects it. */
+const BARE = ["1) First?", "A. a", "B. b"].join("\n");
+
+function assistant(text, at = NOW - HOUR) {
+  return { kind: "assistant", at, text };
+}
+
+function human(text = "thanks", at = NOW - HOUR + MINUTE) {
+  return { kind: "user", at, text, human: true };
+}
+
+function machine(text = "[System: continue]", at = NOW - HOUR + MINUTE) {
+  return { kind: "user", at, text, human: false };
+}
+
+function other(at = NOW - HOUR + MINUTE) {
+  return { kind: "other", at };
+}
+
+// ---------------------------------------------------------------------------
+// Rule table: the latest-page decision.
+// ---------------------------------------------------------------------------
+
+const REPLY_CASES = [
+  ["a multi-question reply with nothing after it is waiting", [assistant(TWO)], { count: 2, title: "Which plan?" }],
+  ["a single numbered question is waiting", [assistant(SINGLE)], { count: 1, title: "Deploy now?" }],
+  ["an unnumbered single question is waiting", [assistant(UNNUMBERED)], { count: 1, title: "Pick a plan" }],
+  ["three questions keep their count", [assistant(THREE)], { count: 3, title: "First?" }],
+  ["ordinary chat after the reply answers it", [assistant(TWO), human("thanks, later")], null],
+  ["a typed answer after the reply answers it", [assistant(TWO), human("1A 2B")], null],
+  ["an image-only message after the reply counts as a response", [assistant(TWO), human("")], null],
+  ["a machine envelope after the reply is not the person", [assistant(TWO), machine()], { count: 2 }],
+  ["a tool row after the reply changes nothing", [assistant(TWO), other()], { count: 2 }],
+  ["a latest reply without questions is not waiting", [assistant("Done. Anything else?")], null],
+  ["an earlier card does not survive a later plain reply", [assistant(TWO, NOW - 2 * HOUR), human("ok", NOW - HOUR), assistant("Done", NOW - 30 * MINUTE)], null],
+  ["an empty latest reply is not a card", [assistant(TWO, NOW - 2 * HOUR), assistant("", NOW - HOUR)], null],
+  ["a bare option list without a hint or recommendation is not recognized", [assistant(BARE)], null],
+  ["a user message before the reply does not answer it", [human("please ask me", NOW - 2 * HOUR), assistant(TWO, NOW - HOUR)], { count: 2 }],
+  ["a conversation with no agent reply is not waiting", [human("hello", NOW - HOUR)], null],
+  ["a reply whose timestamp cannot be read is not guessed", [assistant(TWO, 0)], null],
+  ["the last of two replies decides, and its own time is used", [assistant(SINGLE, NOW - 3 * HOUR), human("ok", NOW - 2 * HOUR), assistant(TWO, NOW - HOUR)], { count: 2, at: NOW - HOUR }],
+  ["an unclassified user row still counts as the person speaking", [assistant(TWO, NOW - HOUR), { kind: "user", at: NOW - 30 * MINUTE, text: "anything" }], null],
+];
+
+for (const [name, entries, expected] of REPLY_CASES) {
+  test(`rule: ${name}`, () => {
+    const found = rules.unansweredQuestionIn(entries);
+    if (expected === null) {
+      assert.equal(found, null);
+      return;
+    }
+    assert.ok(found, "expected a waiting question set");
+    assert.equal(found.questionCount, expected.count);
+    if (expected.title !== undefined) assert.equal(found.firstQuestionTitle, expected.title);
+    if (expected.at !== undefined) assert.equal(found.at, expected.at);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Rule table: directory scope.
+// ---------------------------------------------------------------------------
+
+const DIRECTORY_CASES = [
+  ["idle and active inside seven days", { activityAt: NOW - DAY, status: "idle" }, true],
+  ["a running agent has not finished the turn", { activityAt: NOW - DAY, status: "running" }, false],
+  ["an archived conversation is out of scope", { activityAt: NOW - DAY, status: "idle", archivedAt: NOW - DAY }, false],
+  ["eight days of silence is out of scope", { activityAt: NOW - 8 * DAY, status: "idle" }, false],
+  ["exactly seven days is still inside the window", { activityAt: NOW - 7 * DAY, status: "idle" }, true],
+  ["one millisecond past seven days is out", { activityAt: NOW - 7 * DAY - 1, status: "idle" }, false],
+  ["an unreadable activity stamp is not recent", { activityAt: 0, status: "idle" }, false],
+  ["an idle agent that ended in error is a finished turn", { activityAt: NOW - DAY, status: "error" }, true],
+  ["an initializing agent is not running", { activityAt: NOW - DAY, status: "initializing" }, true],
+  ["an explicit null archive stamp is not archived", { activityAt: NOW - DAY, status: "idle", archivedAt: null }, true],
+  ["a missing status is not treated as running", { activityAt: NOW - DAY }, true],
+  ["a non-finite clock never selects a conversation", { activityAt: NOW - DAY, status: "idle" }, false],
+];
+
+for (const [name, facts, expected] of DIRECTORY_CASES) {
+  test(`scope: ${name}`, () => {
+    const now = name.includes("non-finite clock") ? Number.NaN : NOW;
+    assert.equal(rules.unansweredDirectoryCandidate(facts, now), expected);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Rule table: the client's two own states.
+// ---------------------------------------------------------------------------
+
+const ROW = { agentId: "agent-a", title: "Plan talk", askedAt: NOW - HOUR, questionCount: 2, firstQuestionTitle: "Which plan?" };
+
+const VISIBILITY_CASES = [
+  ["no exclusion shows both rows", [], [], 2],
+  ["Not options dismisses exactly that card", [{ agentId: "agent-a", at: ROW.askedAt }], [], 1],
+  ["a dismissal of another conversation does not hide it", [{ agentId: "agent-b", at: ROW.askedAt }], [], 2],
+  ["a dismissal of another reply time does not hide it", [{ agentId: "agent-a", at: ROW.askedAt + 1 }], [], 2],
+  ["a card counting down is hidden", [], [{ agentId: "agent-a", at: ROW.askedAt }], 1],
+  ["a card being sent is hidden", [], [{ agentId: "agent-b", at: NOW - 2 * HOUR }, { agentId: "agent-a", at: ROW.askedAt }], 0],
+  ["the second of two rows can be hidden alone", [{ agentId: "agent-b", at: NOW - 2 * HOUR }], [], 1],
+];
+
+for (const [name, dismissed, pending, expected] of VISIBILITY_CASES) {
+  test(`visible: ${name}`, () => {
+    const second = { agentId: "agent-b", title: "Other", askedAt: NOW - 2 * HOUR, questionCount: 1, firstQuestionTitle: "Ship?" };
+    const rows = rules.visibleUnansweredRows([ROW, second], dismissed, pending);
+    assert.equal(rows.length, expected);
+    if (expected === 1 && name.includes("second of two")) assert.equal(rows[0].agentId, "agent-a");
+  });
+}
+
+test("the first-question title is shortened on a code-point boundary", () => {
+  assert.equal(rules.unansweredTitlePreview("short title"), "short title");
+  assert.equal(rules.unansweredTitlePreview("  a \n b  "), "a b");
+  const long = "选".repeat(80);
+  const preview = rules.unansweredTitlePreview(long);
+  assert.equal([...preview].length, 61);
+  assert.ok(preview.endsWith("…"));
+});
+
+// ---------------------------------------------------------------------------
+// The server method.
+// ---------------------------------------------------------------------------
+
+function iso(at) {
+  return new Date(at).toISOString();
+}
+
+let sequence = 0;
+
+function timelineEntry(item, at) {
+  sequence += 1;
+  return { timestamp: iso(at), seqStart: sequence, item };
+}
+
+function assistantRow(text, at) {
+  return timelineEntry({ type: "assistant_message", text }, at);
+}
+
+function userRow(text, at) {
+  return timelineEntry({ type: "user_message", text }, at);
+}
+
+function tail(entries, overrides = {}) {
+  return {
+    entries, hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
+    epoch: "epoch-1", ...overrides,
+  };
+}
+
+function conversation(id, overrides = {}) {
+  return {
+    agent: {
+      id,
+      provider: "hermes",
+      title: id,
+      updatedAt: iso(NOW - MINUTE),
+      lastUserMessageAt: iso(NOW - MINUTE),
+      labels: {},
+      runtimeInfo: { sessionId: null },
+      status: "idle",
+      ...overrides,
+    },
+    project: {},
+  };
+}
+
+/** The same shape, but active on the real wall clock a hard-budget test runs against. */
+function recentConversation(id, overrides = {}) {
+  return conversation(id, {
+    updatedAt: new Date(Date.now() - MINUTE).toISOString(),
+    lastUserMessageAt: new Date(Date.now() - MINUTE).toISOString(),
+    ...overrides,
+  });
+}
+
+function fakePaseo(entries, pages) {
+  const reads = [];
+  const paseo = {
+    reads,
+    agents: {
+      async list() {
+        return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch(options) {
+              reads.push({ id, options });
+              const value = pages.get(id);
+              return typeof value === "function" ? value(options) : value ?? tail([]);
+            },
+          },
+        };
+      },
+    },
+  };
+  return paseo;
+}
+
+function unansweredHandler(options) {
+  const handlers = new Map();
+  const server = { handle(contract, handler) { handlers.set(contract.name, handler); } };
+  assert.equal(serverModule.registerUnansweredQuestions(server, options), true);
+  return handlers.get("history.unanswered");
+}
+
+test.beforeEach(() => serverModule.clearUnansweredCache());
+
+test("a candidate answers with one tail read and rows sorted longest wait first", async () => {
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(TWO, NOW - 2 * HOUR)])],
+    ["agent-b", tail([assistantRow(SINGLE, NOW - 5 * MINUTE)])],
+  ]);
+  const paseo = fakePaseo([conversation("agent-a"), conversation("agent-b")], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows.map(row => [row.agentId, row.questionCount, row.firstQuestionTitle]), [
+    ["agent-a", 2, "Which plan?"],
+    ["agent-b", 1, "Deploy now?"],
+  ]);
+  assert.equal(answer.rows[0].askedAt, NOW - 2 * HOUR);
+  assert.deepEqual(answer.unchecked, []);
+  assert.equal(answer.unsupported, false);
+  assert.equal(paseo.reads.length, 2);
+  assert.ok(paseo.reads.every(read => read.options.direction === "tail"), "only the latest page is read");
+});
+
+test("running, archived, child and stale conversations are never read or listed", async () => {
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-run", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-archived", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-old", tail([assistantRow(TWO, NOW - 8 * DAY)])],
+    ["agent-child", tail([assistantRow(TWO, NOW - HOUR)])],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-a"),
+    conversation("agent-run", { status: "running" }),
+    conversation("agent-archived", { archivedAt: iso(NOW - DAY) }),
+    conversation("agent-old", { updatedAt: iso(NOW - 8 * DAY), lastUserMessageAt: iso(NOW - 8 * DAY) }),
+    conversation("agent-child", { labels: { "paseo.parent-agent-id": "agent-a" } }),
+  ], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
+  assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a"]);
+  assert.deepEqual(answer.unchecked, [], "a deliberate exclusion is not an unchecked read");
+});
+
+test("a conversation whose last user message is old but whose update is recent stays in scope", async () => {
+  const pages = new Map([["agent-a", tail([assistantRow(TWO, NOW - HOUR)])]]);
+  const paseo = fakePaseo([
+    conversation("agent-a", { lastUserMessageAt: iso(NOW - 10 * DAY), updatedAt: iso(NOW - HOUR) }),
+  ], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
+});
+
+test("a read that fails is named as unchecked, never guessed as answered", async () => {
+  const pages = new Map([
+    ["agent-a", tail([], { error: "timeline unavailable" })],
+    ["agent-b", tail([], { staleCursor: true })],
+  ]);
+  const paseo = fakePaseo([conversation("agent-a"), conversation("agent-b")], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows, []);
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a", "agent-b"]);
+});
+
+test("a read past the deadline is cut off and named unchecked", async () => {
+  const pages = new Map([["agent-a", () => new Promise(() => {})]]);
+  const paseo = fakePaseo([recentConversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 40 });
+  const started = Date.now();
+  const answer = await handler({}, { paseo });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1_000, `the answer must not wait for the slow read (${elapsed} ms)`);
+  assert.deepEqual(answer.rows, []);
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a"]);
+});
+
+test("a read slower than the deadline is cut off", async () => {
+  const pages = new Map([["agent-a", () => new Promise(resolve => {
+    setTimeout(() => resolve(tail([assistantRow(TWO, NOW - HOUR)])), 150);
+  })]]);
+  const paseo = fakePaseo([recentConversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 40 });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows, [], "a read that finishes after the deadline is not used");
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a"]);
+});
+
+test("a timed-out read leaves the in-flight map and is not reused", async () => {
+  let mode = "hang";
+  const page = tail([assistantRow(TWO, NOW - HOUR)]);
+  const pages = new Map([["agent-a", () => (mode === "hang" ? new Promise(() => {}) : page)]]);
+  const paseo = fakePaseo([recentConversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: true, budgetMs: 40 });
+  const first = await handler({}, { paseo });
+  assert.deepEqual(first.rows, []);
+  assert.deepEqual(first.unchecked.map(row => row.agentId), ["agent-a"]);
+  assert.equal(serverModule.unansweredInflightCount(), 0,
+    "the abandoned read must not stay in the in-flight map");
+  mode = "fast";
+  const second = await handler({}, { paseo });
+  assert.deepEqual(second.rows.map(row => row.agentId), ["agent-a"],
+    "the next poll must start a fresh read");
+  assert.ok(paseo.reads.length >= 2);
+});
+
+test("a read the answer abandoned does not write its late result to the cache", async () => {
+  const page = tail([assistantRow(TWO, NOW - HOUR)]);
+  const pages = new Map([["agent-a", () => new Promise(resolve => {
+    setTimeout(() => resolve(page), 200);
+  })]]);
+  const paseo = fakePaseo([recentConversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: true, budgetMs: 40 });
+  const first = await handler({}, { paseo });
+  assert.deepEqual(first.rows, []);
+  await new Promise(resolve => setTimeout(resolve, 220));
+  assert.equal(serverModule.unansweredCacheStats().conversations, 0,
+    "a read the answer abandoned must not write the cache when it finally settles");
+});
+
+test("the directory listing is held to the same deadline", async () => {
+  const paseo = {
+    agents: {
+      async list() { return new Promise(() => {}); },
+      ref() { return { timeline: { async refetch() { return tail([]); } } }; },
+    },
+  };
+  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 40 });
+  const started = Date.now();
+  const answer = await handler({}, { paseo });
+  assert.ok(Date.now() - started < 1_000);
+  assert.deepEqual(answer.rows, []);
+  assert.equal(answer.directoryPartial, true);
+  assert.deepEqual(answer.unchecked, []);
+});
+
+test("a slow read leaves the later candidates unchecked", async () => {
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-b", () => new Promise(() => {})],
+    ["agent-c", tail([assistantRow(THREE, NOW - HOUR)])],
+  ]);
+  const paseo = fakePaseo([recentConversation("agent-a"), recentConversation("agent-b"), recentConversation("agent-c")], pages);
+  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 50 });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
+  assert.deepEqual(answer.unchecked.map(row => row.agentId).sort(), ["agent-b", "agent-c"]);
+});
+
+test("an unchanged page fingerprint reuses the answer without parsing it again", async () => {
+  let page = tail([assistantRow(TWO, NOW - HOUR)]);
+  const pages = new Map([["agent-a", () => page]]);
+  const paseo = fakePaseo([conversation("agent-a")], pages);
+  const handler = unansweredHandler({ now: () => NOW });
+
+  const first = await handler({}, { paseo });
+  assert.deepEqual(first.rows.map(row => row.questionCount), [2]);
+  assert.deepEqual(serverModule.unansweredCacheStats(), { conversations: 1, computed: 1 });
+
+  const second = await handler({}, { paseo });
+  assert.deepEqual(second.rows.map(row => row.questionCount), [2]);
+  assert.deepEqual(serverModule.unansweredCacheStats(), { conversations: 1, computed: 1 },
+    "the same fingerprint must not parse the reply again");
+  assert.equal(paseo.reads.length, 2, "each poll still reads the latest page to compare");
+
+  page = tail([assistantRow(TWO, NOW - HOUR), userRow("thanks", NOW - 10 * MINUTE)]);
+  const third = await handler({}, { paseo });
+  assert.deepEqual(third.rows, []);
+  assert.equal(serverModule.unansweredCacheStats().computed, 2, "a changed page is parsed again");
+});
+
+test("an in-place rewrite of the same page is parsed again", async () => {
+  const entry = assistantRow("Done. Anything else?", NOW - HOUR);
+  const page = tail([entry]);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([["agent-a", page]]));
+  const handler = unansweredHandler({ now: () => NOW });
+  const first = await handler({}, { paseo });
+  assert.deepEqual(first.rows, []);
+  assert.equal(serverModule.unansweredCacheStats().computed, 1);
+
+  entry.item.text = TWO;
+  const second = await handler({}, { paseo });
+  assert.deepEqual(second.rows.map(row => row.questionCount), [2]);
+  assert.equal(serverModule.unansweredCacheStats().computed, 2,
+    "a reply hash change must invalidate the cached answer");
+});
+
+test("a host without timeline access answers unsupported instead of empty", async () => {
+  const handler = unansweredHandler({ now: () => NOW });
+  const answer = await handler({}, { paseo: { agents: {} } });
+  assert.equal(answer.unsupported, true);
+  assert.deepEqual(answer.rows, []);
+});
+
+test("a directory that stops at its page cap says so", async () => {
+  const pages = Array.from({ length: 50 }, (_, index) => ({
+    entries: [conversation(`agent-${index}`)],
+    pageInfo: { hasMore: true, nextCursor: `c${index + 1}` },
+  }));
+  const paseo = {
+    agents: {
+      async list(options) {
+        const index = typeof options.page?.cursor === "string" ? Number(options.page.cursor.slice(1)) : 0;
+        return pages[index];
+      },
+      ref() { return { timeline: { async refetch() { return tail([]); } } }; },
+    },
+  };
+  const handler = unansweredHandler({ now: () => NOW, cache: false, budgetMs: 0 });
+  const answer = await handler({}, { paseo });
+  assert.equal(answer.directoryPartial, true);
+  assert.equal(answer.rows.length, 0);
+  assert.equal(answer.unchecked.length, 50, "every unread candidate is named");
+});
+
+// ---------------------------------------------------------------------------
+// The client's source wrapper.
+// ---------------------------------------------------------------------------
+
+test("history source exposes the unanswered method only when the host has it", async () => {
+  const missing = sourceModule.createHistorySource({
+    days: async () => ({}),
+    day: async () => ({}),
+  });
+  assert.equal(missing.unansweredAvailable, false);
+  assert.equal((await missing.unanswered()).status, "unsupported");
+
+  const ready = sourceModule.createHistorySource({
+    days: async () => ({}),
+    day: async () => ({}),
+    unanswered: async () => ({ rows: [], unchecked: [], directoryPartial: false, unsupported: false, readMs: 0 }),
+  });
+  assert.equal(ready.unansweredAvailable, true);
+  const answer = await ready.unanswered();
+  assert.equal(answer.status, "ready");
+  assert.deepEqual(answer.snapshot.rows, []);
+
+  const broken = sourceModule.createHistorySource({
+    days: async () => ({}),
+    day: async () => ({}),
+    unanswered: async () => ({ rows: "not rows" }),
+  });
+  assert.equal((await broken.unanswered()).status, "error");
+});
+
+// ---------------------------------------------------------------------------
+// The page's refresh loop.
+// ---------------------------------------------------------------------------
+
+function fakeTimers() {
+  const scheduled = [];
+  const cleared = [];
+  clockModule.setMyMessagesTimers({
+    set(callback, ms) { scheduled.push({ callback, ms }); return scheduled.length; },
+    clear(handle) { cleared.push(handle); },
+  });
+  return { scheduled, cleared };
+}
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const flush = async () => { await settle(); await settle(); await settle(); };
+
+test("the block reads once on mount, every sixty seconds, and stops on leave", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  let calls = 0;
+  const row = { agentId: "agent-a", title: "Plan talk", askedAt: NOW - HOUR, questionCount: 2, firstQuestionTitle: "Which plan?" };
+  const feed = feedModule.createMyMessagesUnansweredFeed(async () => {
+    calls += 1;
+    return { status: "ready", snapshot: { rows: [row], unchecked: [], directoryPartial: false } };
+  });
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  await session.ready;
+  assert.equal(calls, 1);
+  assert.equal(published.at(-1).status, "ready");
+  assert.deepEqual(published.at(-1).rows, [row]);
+  assert.equal(timers.scheduled.length, 1);
+  assert.ok(timers.scheduled[0].ms <= feedModule.UNANSWERED_REFRESH_MS);
+  assert.ok(timers.scheduled[0].ms >= feedModule.UNANSWERED_REFRESH_MS - 1_000,
+    `next wait ${timers.scheduled[0].ms} ms`);
+  assert.equal(feedModule.UNANSWERED_REFRESH_MS, 60_000);
+
+  timers.scheduled[0].callback();
+  await flush();
+  assert.equal(calls, 2, "the open page asks again after a minute");
+  assert.equal(timers.scheduled.length, 2);
+
+  session.stop();
+  assert.equal(timers.cleared.length, 1);
+  const before = published.length;
+  timers.scheduled[1].callback();
+  await flush();
+  assert.equal(calls, 2, "a stopped page does not read");
+  assert.equal(published.length, before, "a stopped page publishes nothing");
+});
+
+test("a read that lands after the page closes is ignored", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  fakeTimers();
+  let release;
+  const feed = feedModule.createMyMessagesUnansweredFeed(() => new Promise(resolve => { release = resolve; }));
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  await settle();
+  session.stop();
+  release({ status: "ready", snapshot: { rows: [ROW], unchecked: [], directoryPartial: false } });
+  await flush();
+  assert.equal(published.length, 1);
+  assert.equal(published[0].status, "reading");
+});
+
+test("a host without the method publishes unsupported and schedules nothing", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  const feed = feedModule.createMyMessagesUnansweredFeed(null);
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  await session.ready;
+  assert.deepEqual(published, [{ status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false }]);
+  assert.equal(timers.scheduled.length, 0);
+  session.stop();
+});
+
+test("a failed refresh keeps the last good rows and marks them stale", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  let call = 0;
+  const feed = feedModule.createMyMessagesUnansweredFeed(async () => {
+    call += 1;
+    if (call === 1) return { status: "ready", snapshot: { rows: [ROW], unchecked: [{ agentId: "agent-b", title: "Slow" }], directoryPartial: true } };
+    return { status: "error" };
+  });
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  await session.ready;
+  assert.deepEqual(published.at(-1).rows, [ROW]);
+  assert.deepEqual(published.at(-1).unchecked, [{ agentId: "agent-b", title: "Slow" }]);
+  assert.equal(published.at(-1).directoryPartial, true);
+  assert.equal(published.at(-1).stale, false);
+
+  timers.scheduled[0].callback();
+  await flush();
+  assert.equal(published.at(-1).stale, true, "a failed refresh is marked stale");
+  assert.deepEqual(published.at(-1).rows, [ROW], "the last good rows stay");
+  assert.deepEqual(published.at(-1).unchecked, [{ agentId: "agent-b", title: "Slow" }]);
+});
+
+test("a malformed page is unchecked, not a failed answer", async () => {
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", { entries: [null], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null, epoch: "e" }],
+  ]));
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows, []);
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a"]);
+});
+
+test("a ready answer that says unsupported is treated as unsupported", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  const feed = feedModule.createMyMessagesUnansweredFeed(async () => ({
+    status: "ready",
+    snapshot: { rows: [], unchecked: [], directoryPartial: false, unsupported: true, readMs: 0 },
+  }));
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  await session.ready;
+  assert.equal(published.at(-1).status, "unsupported");
+  assert.equal(timers.scheduled.length, 1);
+});
+
+test("a slow read shortens the next wait so the cadence stays sixty seconds", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  const feed = feedModule.createMyMessagesUnansweredFeed(async () => {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    return { status: "ready", snapshot: { rows: [ROW], unchecked: [], directoryPartial: false } };
+  });
+  const session = feed.mount({ publish: () => {} });
+  await session.ready;
+  assert.ok(timers.scheduled[0].ms < 60_000, `next wait ${timers.scheduled[0].ms} ms`);
+  assert.ok(timers.scheduled[0].ms > 59_000, `next wait ${timers.scheduled[0].ms} ms`);
+});
+
+// ---------------------------------------------------------------------------
+// The screen block.
+// ---------------------------------------------------------------------------
+
+const FROZEN = NOW;
+const screenProps = {
+  host: { id: "host", label: "Host" },
+  layout: { compact: false, platform: "web" },
+  theme: { colors: {} },
+  params: {},
+};
+
+const BASE_PREFERENCES = {
+  answerStyle: "none", savedReplies: [], autoFillAnswer: true, showJumpChips: false,
+  keepItemLineBreaks: false, dismissedOptionReplies: [], delegatedTools: "", delegatedCodeBlocks: "",
+  hiddenTools: "", foldMessagePrefixes: "", enhancedUserBubble: true, assistantMarkdown: true,
+  markdownVariant: "document", textScale: 1, foldFinishedSteps: true, foldLongOutputAfter: 15,
+  collapsedStepAction: "inline", accent: "blue", customAccentEnabled: false, frostedGlass: false,
+};
+
+const DARK_THEME = {
+  surface0: "#101418", foreground: "#e6edf3", foregroundMuted: "#8b949e",
+  accent: "#3b82f6", accentForeground: "#ffffff", statusDanger: "#f85149",
+};
+
+function dayKey() {
+  const date = new Date(FROZEN);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function daysResult() {
+  return {
+    days: [{ day: dayKey(), count: 1 }],
+    firstDay: dayKey(), lastDay: dayKey(),
+    fastConversations: 1, slowConversationIds: [], skippedDatabases: [],
+    directoryPartial: false, fromCache: 0, readMs: 1,
+  };
+}
+
+function unansweredResult(rows, extras = {}) {
+  return { rows, unchecked: [], directoryPartial: false, unsupported: false, readMs: 1, ...extras };
+}
+
+function screenRow(index, askedAt = NOW - (index + 1) * HOUR) {
+  return {
+    agentId: `agent-${index}`,
+    title: `Conversation ${index}`,
+    askedAt,
+    questionCount: index === 0 ? 2 : 1,
+    firstQuestionTitle: index === 0 ? "Which plan?" : `Question ${index}`,
+  };
+}
+
+/** A feed that publishes one fixed snapshot, for direct component tests. */
+function staticFeed(snapshot) {
+  return {
+    mount({ publish }) {
+      publish(snapshot);
+      return { ready: Promise.resolve(), stop() {} };
+    },
+    stop() {},
+  };
+}
+
+function screenFixture(t, options = {}) {
+  const {
+    locale = "en", compact = false, unanswered = async () => unansweredResult([]),
+    preferences = {}, realTheme = false, navigation,
+  } = options;
+  const registered = [];
+  const paseo = {
+    agents: {
+      ref: () => ({ timeline: { async refetch() { return { entries: [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null }; } } }),
+    },
+  };
+  const harnessOptions = {
+    paseo,
+    locale,
+    ui: { SidebarRow: "Host.SidebarRow" },
+    historyRpc: {
+      days: async () => daysResult(),
+      day: async () => ({ rows: [], counted: [], directoryPartial: false, fromCache: 0 }),
+      search: async () => ({ total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false }),
+      unanswered: async () => unanswered(),
+    },
+    preferences: { ...BASE_PREFERENCES, ...preferences },
+    storeRedraw: true,
+  };
+  if (realTheme) {
+    harnessOptions.themeTokens = true;
+    harnessOptions.themeColors = DARK_THEME;
+  }
+  const h = createToolHarness("web", harnessOptions);
+  const clock = h.load("client/my-messages-clock.ts");
+  let clockNow = FROZEN;
+  clock.setMyMessagesClock(() => clockNow);
+  const timers = { scheduled: [], cleared: [] };
+  clock.setMyMessagesTimers({
+    set(callback, ms) { timers.scheduled.push({ callback, ms }); return timers.scheduled.length; },
+    clear(handle) { timers.cleared.push(handle); },
+  });
+  t.after(() => {
+    h.unmount();
+    h.dispose();
+    clock.setMyMessagesClock(null);
+    clock.setMyMessagesTimers(null);
+  });
+  const screens = new Map();
+  const stop = h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen({
+    addScreen(screen) { screens.set(screen.id, screen); registered.push(screen); return () => {}; },
+    addSidebarHeaderItem: () => () => {},
+  });
+  t.after(stop);
+  const screen = [...screens.values()][0];
+  const draw = () => h.draw({
+    type: screen.Component,
+    props: {
+      ...screenProps,
+      theme: { colors: realTheme ? DARK_THEME : {} },
+      layout: { ...screenProps.layout, compact },
+      navigation,
+    },
+  });
+  const all = (tree, id) => h.nodes(tree, node => node.props.testID === id);
+  const one = (tree, id) => all(tree, id)[0];
+  const realTokens = realTheme
+    ? h.load("client/components/theme-tokens.ts").buildThemeTokens(DARK_THEME, { ...BASE_PREFERENCES, ...preferences })
+    : h.tokens;
+  return { h, draw, all, one, timers, realTokens, setClock: value => { clockNow = value; } };
+}
+
+async function readyScreen(fixture) {
+  let tree = fixture.draw();
+  await flush();
+  await flush();
+  return fixture.draw();
+}
+
+test("the block sits above the calendar and shows conversation, count, title and wait", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0, NOW - 2 * HOUR)]) });
+  const tree = await readyScreen(fixture);
+  const block = fixture.one(tree, "my-messages-unanswered");
+  assert.ok(block, "the block is present");
+  assert.ok(fixture.h.text(block).includes("Unanswered question (1)"));
+  assert.ok(fixture.h.text(block).includes("Conversation 0"));
+  assert.ok(fixture.h.text(block).includes("2 questions"));
+  assert.ok(fixture.h.text(block).includes("Which plan?"));
+  assert.ok(fixture.h.text(block).includes("2 h"));
+  // The block is rendered before the calendar controls, i.e. under the search box at the top.
+  const text = fixture.h.text(tree);
+  assert.ok(text.indexOf("Unanswered questions") < text.indexOf("Refresh"));
+});
+
+test("pressing a row opens its conversation with the host id", async t => {
+  const opened = [];
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([screenRow(0)]),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  const tree = await readyScreen(fixture);
+  const row = fixture.all(tree, "my-messages-unanswered-row")[0];
+  row.props.onPress();
+  assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
+});
+
+test("five rows show by default and the rest open with the more control", async t => {
+  const rows = Array.from({ length: 7 }, (_, index) => screenRow(index));
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult(rows) });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 5);
+  const more = fixture.one(tree, "my-messages-unanswered-more");
+  assert.ok(more);
+  assert.ok(fixture.h.text(more).includes("2 more"));
+  more.props.onPress();
+  tree = fixture.draw();
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 7);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-more"), undefined);
+  assert.ok(fixture.one(tree, "my-messages-unanswered-less"));
+});
+
+test("the header folds the block without touching the calendar", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
+  let tree = await readyScreen(fixture);
+  const toggle = fixture.one(tree, "my-messages-unanswered-toggle");
+  toggle.props.onPress();
+  tree = fixture.draw();
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 0);
+  assert.ok(fixture.one(tree, "my-messages-unanswered-toggle"));
+  assert.ok(fixture.one(tree, "my-messages-calendar-body"));
+});
+
+test("typing in the search box hides the block", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
+  let tree = await readyScreen(fixture);
+  assert.ok(fixture.one(tree, "my-messages-unanswered"));
+  const input = fixture.one(tree, "my-messages-search-input");
+  input.props.onChangeText("plan");
+  tree = fixture.draw();
+  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+});
+
+test("no rows with unchecked conversations shows one sentence and nothing else", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([], {
+      unchecked: [{ agentId: "agent-x", title: "Slow" }, { agentId: "agent-y", title: "Slower" }],
+      directoryPartial: false,
+    }),
+  });
+  const tree = await readyScreen(fixture);
+  const block = fixture.one(tree, "my-messages-unanswered");
+  assert.ok(block, "the block must say it is incomplete");
+  const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+  assert.ok(notice);
+  assert.ok(fixture.h.text(notice).includes("2 conversations were not checked"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-toggle"), undefined);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-row"), undefined);
+});
+
+test("no rows with a partial directory shows the generic sentence", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([], { directoryPartial: true }),
+  });
+  const tree = await readyScreen(fixture);
+  const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+  assert.ok(notice);
+  assert.ok(fixture.h.text(notice).includes("Some conversations were not checked"));
+});
+
+test("a first read failure shows the failed sentence", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => { throw new Error("daemon down"); },
+  });
+  const tree = await readyScreen(fixture);
+  const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+  assert.ok(notice);
+  assert.ok(fixture.h.text(notice).includes("could not be read"));
+});
+
+test("no rows and everything checked hides the whole block", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([]) });
+  const tree = await readyScreen(fixture);
+  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+});
+
+test("an unchecked conversation is named instead of pretending the list is complete", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([screenRow(0)], { unchecked: [{ agentId: "agent-x", title: "Slow" }] }),
+  });
+  const tree = await readyScreen(fixture);
+  const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+  assert.ok(notice);
+  assert.ok(fixture.h.text(notice).includes("1 conversation was not checked"));
+});
+
+test("a wait of thirty minutes or more uses the answer card's danger colour", async t => {
+  const fixture = screenFixture(t, {
+    realTheme: true,
+    unanswered: async () => unansweredResult([
+      screenRow(0, NOW - 31 * MINUTE),
+      screenRow(1, NOW - 5 * MINUTE),
+    ]),
+  });
+  const tree = await readyScreen(fixture);
+  const waits = fixture.all(tree, "my-messages-unanswered-wait");
+  assert.equal(waits.length, 2);
+  assert.equal(waits[0].props.style.color, fixture.realTokens.danger);
+  assert.equal(waits[1].props.style.color, fixture.realTokens.foregroundMuted);
+});
+
+test("the wait label and its emphasis advance with the block's own clock", async t => {
+  const fixture = screenFixture(t, {
+    realTheme: true,
+    unanswered: async () => unansweredResult([screenRow(0, FROZEN - 20 * MINUTE)]),
+  });
+  let tree = await readyScreen(fixture);
+  assert.ok(fixture.h.text(fixture.one(tree, "my-messages-unanswered-wait")).includes("20 min"));
+  fixture.setClock(FROZEN + 20 * MINUTE);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  tree = fixture.draw();
+  const wait = fixture.one(tree, "my-messages-unanswered-wait");
+  assert.ok(fixture.h.text(wait).includes("40 min"), fixture.h.text(wait));
+  assert.equal(wait.props.style.color, fixture.realTokens.danger);
+});
+
+test("no rows with a stale refresh shows the stale sentence", async t => {
+  let calls = 0;
+  const fixture = screenFixture(t, {
+    unanswered: async () => {
+      calls += 1;
+      if (calls === 1) return unansweredResult([]);
+      throw new Error("daemon down");
+    },
+  });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  await flush();
+  tree = fixture.draw();
+  const block = fixture.one(tree, "my-messages-unanswered");
+  assert.ok(block, "a stale refresh must draw the block even with no rows");
+  const stale = fixture.one(tree, "my-messages-unanswered-stale");
+  assert.ok(stale);
+  assert.ok(fixture.h.text(stale).includes("may not be current"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-toggle"), undefined);
+});
+
+test("a stale refresh with no rows also wins over the unchecked count", async t => {
+  let calls = 0;
+  const fixture = screenFixture(t, {
+    unanswered: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return unansweredResult([], { unchecked: [{ agentId: "agent-x", title: "Slow" }] });
+      }
+      throw new Error("daemon down");
+    },
+  });
+  let tree = await readyScreen(fixture);
+  assert.ok(fixture.one(tree, "my-messages-unanswered-incomplete"));
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  await flush();
+  tree = fixture.draw();
+  assert.ok(fixture.one(tree, "my-messages-unanswered-stale"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-incomplete"), undefined);
+});
+
+test("a static empty snapshot marked stale draws the block", async t => {
+  const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] } });
+  const clock = h.load("client/my-messages-clock.ts");
+  clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
+  t.after(() => {
+    h.unmount();
+    h.dispose();
+    clock.setMyMessagesTimers(null);
+  });
+  const Component = h.load("client/components/my-messages-unanswered.tsx").MyMessagesUnanswered;
+  const props = {
+    feed: staticFeed({
+      status: "ready",
+      rows: [],
+      unchecked: [],
+      directoryPartial: false,
+      stale: true,
+    }),
+    tokens: h.tokens,
+    t: key => key,
+    compact: false,
+  };
+  h.draw({ type: Component, props });
+  const tree = h.draw({ type: Component, props });
+  assert.ok(h.nodes(tree, node => node.props.testID === "my-messages-unanswered")[0],
+    "a stale refresh with no rows must draw the block");
+  const stale = h.nodes(tree, node => node.props.testID === "my-messages-unanswered-stale")[0];
+  assert.ok(stale, "the one sentence is the stale notice");
+  assert.equal(h.text(stale), "myMessages.unanswered.stale");
+  assert.equal(h.nodes(tree, node => node.props.testID === "my-messages-unanswered-toggle")[0], undefined);
+});
+
+test("a row that appears after the block was hidden shows its real age on the first frame", async t => {
+  let result = unansweredResult([screenRow(0, FROZEN - 2 * HOUR)]);
+  const fixture = screenFixture(t, { unanswered: async () => result });
+  let tree = await readyScreen(fixture);
+  assert.ok(fixture.one(tree, "my-messages-unanswered"));
+
+  result = unansweredResult([]);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  tree = fixture.draw();
+  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+
+  fixture.setClock(FROZEN + 90 * MINUTE);
+  result = unansweredResult([screenRow(1, FROZEN + 50 * MINUTE)]);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  tree = fixture.draw();
+  const wait = fixture.one(tree, "my-messages-unanswered-wait");
+  assert.ok(wait, "the block is visible again");
+  assert.ok(fixture.h.text(wait).includes("40 min"), fixture.h.text(wait));
+});
+
+test("a failed refresh keeps the rows and says they may not be current", async t => {
+  let calls = 0;
+  const fixture = screenFixture(t, {
+    unanswered: async () => {
+      calls += 1;
+      if (calls === 1) return unansweredResult([screenRow(0)]);
+      throw new Error("daemon down");
+    },
+  });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1);
+  for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
+  await flush();
+  await flush();
+  tree = fixture.draw();
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1, "the last good rows stay");
+  const stale = fixture.one(tree, "my-messages-unanswered-stale");
+  assert.ok(stale);
+  assert.ok(fixture.h.text(stale).includes("may not be current"));
+});
+
+test("a dismissed card is hidden even before the next poll", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([screenRow(0), screenRow(1)]),
+    preferences: { dismissedOptionReplies: [{ agentId: "agent-0", at: NOW - HOUR }] },
+  });
+  const tree = await readyScreen(fixture);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1);
+  assert.ok(fixture.h.text(tree).includes("Conversation 1"));
+});
+
+test("the block subscribes to answer-card session changes and releases the subscription", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
+  const session = fixture.h.load("client/option-session.ts");
+  const before = session.__optionSessionListenerCount();
+  const tree = await readyScreen(fixture);
+  assert.ok(fixture.one(tree, "my-messages-unanswered"));
+  assert.equal(session.__optionSessionListenerCount(), before + 1,
+    "a mounted block must subscribe to the answer-card store");
+  fixture.h.unmount();
+  assert.equal(session.__optionSessionListenerCount(), before,
+    "unmount must release the answer-card subscription");
+});
+
+test("a countdown started after mount hides the row without a feed poll", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
+  const session = fixture.h.load("client/option-session.ts");
+  t.after(() => session.abortSendHolds());
+  const tree = await readyScreen(fixture);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1);
+  const drawsAfterMount = fixture.h.drawCount();
+  const at = NOW - HOUR;
+  session.publishAssistantReply("agent-0", { at, text: SINGLE });
+  session.choose("agent-0", 0, "B", at);
+  const beforeHold = session.optionSessionVersion();
+  assert.equal(session.startSendHold("agent-0", at), true);
+  assert.ok(session.optionSessionVersion() > beforeHold, "starting a hold notifies the subscribed block");
+  // No feed publish and no draw() call: the store notification re-rendered the tree itself.
+  assert.equal(fixture.h.drawCount(), drawsAfterMount, "the tree must change without another draw() call");
+  assert.equal(fixture.one(fixture.h.currentTree(), "my-messages-unanswered"), undefined,
+    "a card counting down is not waiting");
+  assert.equal(session.cancelSendHold("agent-0", at), true);
+  assert.equal(fixture.h.drawCount(), drawsAfterMount, "the undo also re-renders from the subscription");
+  assert.equal(fixture.all(fixture.h.currentTree(), "my-messages-unanswered-row").length, 1,
+    "an undone send is waiting again");
+});
+
+for (const [locale, title, hours] of [
+  ["en", "Unanswered question (1)", "2 h"],
+  ["zh-CN", "还没答的题（1）", "2 小时"],
+  ["ja", "未回答の質問（1）", "2 時間"],
+]) {
+  test(`${locale}: the block's row copy is translated`, async t => {
+    const resources = require(`../client/locales/${locale}.json`);
+    const fixture = screenFixture(t, {
+      locale,
+      unanswered: async () => unansweredResult([screenRow(1, NOW - 2 * HOUR)]),
+    });
+    const tree = await readyScreen(fixture);
+    const text = fixture.h.text(tree);
+    assert.ok(text.includes(title), title);
+    assert.ok(text.includes(resources.myMessages.unanswered.questionsOne), resources.myMessages.unanswered.questionsOne);
+    assert.ok(text.includes(hours), hours);
+  });
+}
+
+for (const [locale, expected] of [
+  ["en", "2 conversations were not checked"],
+  ["zh-CN", "还有 2 个对话没查完"],
+  ["ja", "2 件の会話を確認できていません"],
+]) {
+  test(`${locale}: the zero-row incomplete sentence is translated`, async t => {
+    const fixture = screenFixture(t, {
+      locale,
+      unanswered: async () => unansweredResult([], {
+        unchecked: [{ agentId: "agent-x", title: "Slow" }, { agentId: "agent-y", title: "Slower" }],
+      }),
+    });
+    const tree = await readyScreen(fixture);
+    const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
+    assert.ok(notice);
+    assert.ok(fixture.h.text(notice).includes(expected), expected);
+    assert.equal(fixture.one(tree, "my-messages-unanswered-toggle"), undefined);
+  });
+}
+
+test("without navigation a row copies the full first-question title", async t => {
+  const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] } });
+  const clock = h.load("client/my-messages-clock.ts");
+  clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
+  t.after(() => {
+    h.unmount();
+    h.dispose();
+    clock.setMyMessagesTimers(null);
+  });
+  const long = "Which deployment plan should the first version use, and on which day?";
+  const copied = [];
+  const Component = h.load("client/components/my-messages-unanswered.tsx").MyMessagesUnanswered;
+  const props = {
+    feed: staticFeed({
+      status: "ready",
+      rows: [{ ...screenRow(0), firstQuestionTitle: long }],
+      unchecked: [],
+      directoryPartial: false,
+      stale: false,
+    }),
+    tokens: h.tokens,
+    t: key => key,
+    compact: false,
+    onCopyFallback: text => copied.push(text),
+  };
+  h.draw({ type: Component, props });
+  const tree = h.draw({ type: Component, props });
+  const row = h.nodes(tree, node => node.props.testID === "my-messages-unanswered-row")[0];
+  row.props.onPress();
+  assert.deepEqual(copied, [long], "the copy holds the whole title, not the shortened row preview");
+});
+
+test("the narrow layout keeps the block at the top without changing the page mode", async t => {
+  const fixture = screenFixture(t, {
+    compact: true,
+    unanswered: async () => unansweredResult([screenRow(0)]),
+  });
+  const tree = await readyScreen(fixture);
+  assert.ok(fixture.one(tree, "my-messages-unanswered"));
+  assert.ok(fixture.one(tree, "my-messages-calendar-page-scroll"));
+  assert.ok(fixture.one(tree, "my-messages-calendar-body"));
+});
