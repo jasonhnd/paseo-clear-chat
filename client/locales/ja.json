@@ -9,6 +9,10 @@
     "answerCard": {
       "label": "アルファベットの選択肢がある返信の下に回答カードを表示",
       "description": "既存の返信を更新するにはチャットを再読み込みしてください。"
+    },
+    "sendHold": {
+      "label": "送信前に 5 秒間の取り消しを設ける",
+      "description": "カウントダウン後に送信します。「今すぐ送信」を選ぶとすぐに送信します。"
     }
   },
   "startup": {
@@ -29,6 +33,10 @@
     "otherEmpty": "先に回答を書いてください",
     "readOnlyStatus": "回答済み · 読み取り専用",
     "recommended": "おすすめ",
+    "waitedLessThanMinute": "待ち時間 1 分未満",
+    "waitedMinutes": "{{minutes}} 分経過",
+    "waitedHours": "{{hours}} 時間経過",
+    "waitedDays": "{{days}} 日経過",
     "next": "次へ",
     "notOptions": "選択肢ではない",
     "error": "送信できませんでした：{{reason}}",
@@ -49,6 +57,17 @@
     "currentQuestion": "Q{{question}} · 現在の質問",
     "pillLabel": "回答 {{chosen}}/{{total}}",
     "pillTitle": "回答カード · 回答済み {{chosen}}/{{total}}",
+    "pillLabelWaitUnderMinute": "{{chosen}}/{{total}}·<1分",
+    "pillLabelWaitMinutes": "{{chosen}}/{{total}}·{{minutes}}分",
+    "pillLabelWaitHours": "{{chosen}}/{{total}}·{{hours}}時間",
+    "pillLabelWaitDays": "{{chosen}}/{{total}}·{{days}}日",
+    "pillTitleWaitUnderMinute": "回答カード · 回答済み {{chosen}}/{{total}} · 1 分未満",
+    "pillTitleWaitMinutes": "回答カード · 回答済み {{chosen}}/{{total}} · {{minutes}} 分経過",
+    "pillTitleWaitHours": "回答カード · 回答済み {{chosen}}/{{total}} · {{hours}} 時間経過",
+    "pillTitleWaitDays": "回答カード · 回答済み {{chosen}}/{{total}} · {{days}} 日経過",
+    "holdCountdown": "{{seconds}} 秒後に送信",
+    "holdUndo": "取り消す",
+    "holdSendNow": "今すぐ送信",
     "waitingForReply": "返信を生成中です。完了後に回答できます。"
   },
   "answerStyle": {

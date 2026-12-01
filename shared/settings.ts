@@ -38,6 +38,7 @@ export const preferenceOverridesSchema = z.object({
   savedReplies: z.array(z.string()).optional(),
   autoFillAnswer: z.boolean().optional(),
   showAnswerCard: z.boolean().optional(),
+  sendHold: z.boolean().optional(),
   showJumpChips: z.boolean().optional(),
   keepItemLineBreaks: z.boolean().optional(),
   dismissedOptionReplies: z.array(z.object({ agentId: z.string(), at: z.number().finite() })).max(100).optional(),

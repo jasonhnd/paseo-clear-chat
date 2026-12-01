@@ -8,6 +8,8 @@ import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher } from ".
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { createAnswerPill, type AnswerPillFocus } from "./client/answer-pill";
+import type { AnswerCardSummary } from "./client/answer-feed";
+import { waitAge, waitBucket } from "./client/answer-wait";
 import { AnswerPillContent } from "./client/components/answer-pill-content";
 import {
   initializeEnhancerPreferences,
@@ -40,6 +42,29 @@ function warnOnce(key: string, message: string, detail?: unknown): void {
   console.warn(message, detail);
 }
 const warned = new Set<string>();
+
+/** The waited-time copy for the pin; null keeps the count-only label. */
+function pillWaitCopy(card: AnswerCardSummary): { label: unknown; title: unknown } | null {
+  const age = waitAge(card.at);
+  if (!age) return null;
+  const counts = { chosen: card.answeredCount, total: card.questionCount };
+  if (age.unit === "lessThanMinute") return {
+    label: messages.message("answerCard.pillLabelWaitUnderMinute", counts),
+    title: messages.message("answerCard.pillTitleWaitUnderMinute", counts),
+  };
+  if (age.unit === "minutes") return {
+    label: messages.message("answerCard.pillLabelWaitMinutes", { ...counts, minutes: age.value }),
+    title: messages.message("answerCard.pillTitleWaitMinutes", { ...counts, minutes: age.value }),
+  };
+  if (age.unit === "hours") return {
+    label: messages.message("answerCard.pillLabelWaitHours", { ...counts, hours: age.value }),
+    title: messages.message("answerCard.pillTitleWaitHours", { ...counts, hours: age.value }),
+  };
+  return {
+    label: messages.message("answerCard.pillLabelWaitDays", { ...counts, days: age.value }),
+    title: messages.message("answerCard.pillTitleWaitDays", { ...counts, days: age.value }),
+  };
+}
 
 export default function contribute(client: PluginClientContext) {
   initializeClientTranslations(client);
@@ -257,10 +282,11 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     // only names the default client.
     startFeed: agentId => startAnswerFeed({ serverId: "", agentId, client: client.paseo, history: "tail" }).stop,
     // Plugin messages, not resolved strings: the host re-resolves them on a language switch.
-    // The button is at most 160 px wide with one line: a short label keeps the count visible,
-    // and the full name goes to the tooltip and screen readers.
-    title: card => messages.message("answerCard.pillTitle", { chosen: card.answeredCount, total: card.questionCount }),
-    label: card => messages.message("answerCard.pillLabel", { chosen: card.answeredCount, total: card.questionCount }),
+    // The button is at most 160 px wide with one line: a short label keeps the count and the
+    // waited time visible, and the full name goes to the tooltip and screen readers.
+    title: card => pillWaitCopy(card)?.title ?? messages.message("answerCard.pillTitle", { chosen: card.answeredCount, total: card.questionCount }),
+    label: card => pillWaitCopy(card)?.label ?? messages.message("answerCard.pillLabel", { chosen: card.answeredCount, total: card.questionCount }),
+    waitBucket: card => waitBucket(card.at),
     content: AnswerPillContent,
     subscribe: listener => {
       const stopSessions = subscribeOptionSession(listener);

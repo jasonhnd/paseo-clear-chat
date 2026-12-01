@@ -90,6 +90,8 @@ export interface EnhancerPreferences {
   savedReplies: string[];
   autoFillAnswer: boolean;
   showAnswerCard: boolean;
+  /** Keep a sent answer on the card for five seconds so it can be undone. */
+  sendHold: boolean;
   showJumpChips: boolean;
   keepItemLineBreaks: boolean;
   dismissedOptionReplies: NonNullable<PreferenceOverrides["dismissedOptionReplies"]>;
@@ -124,6 +126,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   savedReplies: ["Go with the recommended", "Leave it for now", "Continue"],
   autoFillAnswer: true,
   showAnswerCard: true,
+  sendHold: true,
   showJumpChips: false,
   keepItemLineBreaks: false,
   dismissedOptionReplies: [],
@@ -169,7 +172,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     const valid: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }

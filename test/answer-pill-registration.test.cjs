@@ -74,7 +74,8 @@ function captureWarnings() {
 }
 
 test("contribute() registers the pill for the conversation in front of the user", async t => {
-  const { h } = registrationHarness(t, { snapshots: { a: [replyEntry(Date.parse("2026-01-01T10:00:00Z"), questions)] } });
+  const recent = Date.now() - (12 * 60 + 30) * 1000;
+  const { h } = registrationHarness(t, { snapshots: { a: [replyEntry(recent, questions)] } });
   await settle();
   const live = h.composerPills.filter(record => !record.removed);
   assert.equal(live.length, 1, "one conversation with a card means one pill");
@@ -84,20 +85,21 @@ test("contribute() registers the pill for the conversation in front of the user"
   assert.equal(contribution.id, "clear-chat-answer-card");
   assert.equal(contribution.button.visible, true);
   // Title and label are plugin messages: the host resolves them in the app language.
-  assert.equal(h.translations.runtime.resolve(contribution.button.title), "回答卡片 · 已答 0/2");
-  assert.equal(h.translations.runtime.resolve(contribution.button.label), "回答 0/2");
+  assert.equal(h.translations.runtime.resolve(contribution.button.title), "回答卡片 · 已答 0/2 · 等了 12 分钟");
+  assert.equal(h.translations.runtime.resolve(contribution.button.label), "0/2·12分");
   assert.equal(contribution.button.behavior.kind, "popover");
   assert.equal(typeof contribution.button.behavior.Content, "function");
 });
 
 test("every language registers the same localized label", async t => {
   const expected = {
-    en: ["Answer card · 0/2 answered", "Answer 0/2"],
-    "zh-CN": ["回答卡片 · 已答 0/2", "回答 0/2"],
-    ja: ["回答カード · 回答済み 0/2", "回答 0/2"],
+    en: ["Answer card · 0/2 answered · waiting 12 min", "0/2 · 12m"],
+    "zh-CN": ["回答卡片 · 已答 0/2 · 等了 12 分钟", "0/2·12分"],
+    ja: ["回答カード · 回答済み 0/2 · 12 分経過", "0/2·12分"],
   };
+  const recent = Date.now() - (12 * 60 + 30) * 1000;
   for (const [locale, copy] of Object.entries(expected)) {
-    const { h } = registrationHarness(t, { locale, snapshots: { a: [replyEntry(Date.parse("2026-01-01T10:00:00Z"), questions)] } });
+    const { h } = registrationHarness(t, { locale, snapshots: { a: [replyEntry(recent, questions)] } });
     await settle();
     const live = h.composerPills.filter(record => !record.removed);
     assert.equal(live.length, 1, locale);
@@ -125,6 +127,27 @@ test("the pill label fits the host button and the title keeps the full name", ()
     const title = h.translations.runtime.resolve(messages.message("answerCard.pillTitle", { chosen: 12, total: 12 }));
     assert.equal(label, labelText, `${locale}: short label on the button`);
     assert.equal(title, titleText, `${locale}: full name for the tooltip and screen readers`);
+    assert.ok(columns(label) <= 12, `${locale}: ${JSON.stringify(label)} is ${columns(label)} columns wide; at most 12 fit`);
+    h.dispose();
+  }
+});
+
+test("the waited pill label still fits the host button", () => {
+  const columns = value => [...value].reduce((sum, character) =>
+    sum + (/[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/.test(character) ? 2 : 1), 0);
+  const cases = [
+    ["en", "pillLabelWaitMinutes", { minutes: 12 }, "12/12 · 12m"],
+    ["zh-CN", "pillLabelWaitMinutes", { minutes: 12 }, "12/12·12分"],
+    ["ja", "pillLabelWaitMinutes", { minutes: 12 }, "12/12·12分"],
+    ["zh-CN", "pillLabelWaitHours", { hours: 12 }, "12/12·12小时"],
+    ["zh-CN", "pillLabelWaitDays", { days: 12 }, "12/12·12天"],
+    ["zh-CN", "pillLabelWaitUnderMinute", {}, "12/12·<1分"],
+  ];
+  for (const [locale, key, params, expected] of cases) {
+    const h = createToolHarness("web", { locale });
+    const { messages } = h.load("client/messages.ts");
+    const label = h.translations.runtime.resolve(messages.message(`answerCard.${key}`, { chosen: 12, total: 12, ...params }));
+    assert.equal(label, expected, locale);
     assert.ok(columns(label) <= 12, `${locale}: ${JSON.stringify(label)} is ${columns(label)} columns wide; at most 12 fit`);
     h.dispose();
   }

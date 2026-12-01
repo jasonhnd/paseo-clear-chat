@@ -344,6 +344,8 @@ export interface OptionSession {
   cursor: number[];
   dismissed: boolean;
   readOnly: boolean;
+  /** A send waiting out its undo window; the card is locked until it fires or is cancelled. */
+  holdUntil: number | null;
   followupStatus?: "waiting" | "ended" | "unsafe";
   /** The `unsafe` state came from an unreadable draft store, not from a parsing failure. */
   draftUnread?: boolean;
@@ -604,7 +606,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     sessions.set(reply.at, {
       at: reply.at, set, choices: {}, notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, activeQuestion: 0,
       cursor: set.questions.map(question => Math.max(0, question.options.findIndex(option => option.recommended))),
-      dismissed: false, readOnly: false, sending: false, error: null, answeredText: null, answerAt: null,
+      dismissed: false, readOnly: false, holdUntil: null, sending: false, error: null, answeredText: null, answerAt: null,
     });
   }
   let changed = !!set && restoreDraft(agentId, reply.at);
@@ -756,6 +758,7 @@ export function retireOptionSession(agentId: string, at = replies.get(agentId)):
 export function dismiss(agentId: string, at?: number): void {
   const session = sessionForOperation(agentId, at);
   if (!session || session.readOnly || session.sending) return;
+  clearSendHoldEntry(agentId, session.at);
   pendingDraftReads.delete(answerDraftKey(agentId, session.at));
   clearedDraftChoices.delete(answerDraftKey(agentId, session.at));
   retireOptionSession(agentId, session.at);
@@ -796,6 +799,84 @@ export function answerIndex(agentId: string, at?: number): string | null {
 }
 
 export function setOptionSender(next: Sender | null): void { sender = next; }
+
+/** Five seconds between pressing Send and the message leaving for the chat. */
+export const SEND_HOLD_MS = 5000;
+
+const sendHolds = new Map<string, { timer: ReturnType<typeof setTimeout>; deadline: number }>();
+const sendHoldKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
+
+function clearSendHoldEntry(agentId: string, at: number): void {
+  const key = sendHoldKey(agentId, at);
+  const entry = sendHolds.get(key);
+  if (entry) {
+    clearTimeout(entry.timer);
+    sendHolds.delete(key);
+  }
+  const session = getOptionSessionAt(agentId, at);
+  if (session && session.holdUntil !== null) {
+    snapshots.get(agentId)?.set(at, { ...session, holdUntil: null });
+    notify();
+  }
+}
+
+/**
+ * Lock the card for an undo window. The timer belongs to the store, not to a
+ * mounted panel: closing the panel or switching conversations cannot drop the
+ * answer, and the send always goes to the conversation the card belongs to.
+ * Passing `delayMs` is for tests; the card always uses `SEND_HOLD_MS`.
+ */
+export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS): boolean {
+  const session = sessionForOperation(agentId, at);
+  if (!session || session.readOnly || session.sending || session.holdUntil !== null) return false;
+  if (sessionAnswerText(session) === null) return false;
+  const key = sendHoldKey(agentId, session.at);
+  if (sendHolds.has(key)) return false;
+  const delay = Math.max(0, delayMs);
+  const deadline = Date.now() + delay;
+  const timer = setTimeout(() => { void expireSendHold(agentId, session.at, deadline); }, delay);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  sendHolds.set(key, { timer, deadline });
+  snapshots.get(agentId)?.set(session.at, { ...session, holdUntil: deadline });
+  notify();
+  return true;
+}
+
+async function expireSendHold(agentId: string, at: number, deadline: number): Promise<void> {
+  const key = sendHoldKey(agentId, at);
+  const entry = sendHolds.get(key);
+  if (!entry || entry.deadline !== deadline) return;
+  sendHolds.delete(key);
+  const session = getOptionSessionAt(agentId, at);
+  if (session && session.holdUntil === deadline) {
+    snapshots.get(agentId)?.set(at, { ...session, holdUntil: null });
+    notify();
+  }
+  await sendAnswer(agentId, at);
+}
+
+/** Take the card back before the countdown ends. Choices and custom text stay as they were. */
+export function cancelSendHold(agentId: string, at?: number): boolean {
+  const session = sessionForOperation(agentId, at);
+  if (!session || session.holdUntil === null) return false;
+  clearSendHoldEntry(agentId, session.at);
+  return true;
+}
+
+/** Send the held answer now, then let the countdown's own timer stay cancelled. */
+export async function sendHeldAnswer(agentId: string, at?: number): Promise<void> {
+  const session = sessionForOperation(agentId, at);
+  if (!session || session.holdUntil === null) return;
+  clearSendHoldEntry(agentId, session.at);
+  await sendAnswer(agentId, session.at);
+}
+
+/** Whole seconds left in the undo window, or null when nothing is held. */
+export function sendHoldRemaining(agentId: string, at: number, now = Date.now()): number | null {
+  const deadline = getOptionSessionAt(agentId, at)?.holdUntil;
+  if (deadline === null || deadline === undefined) return null;
+  return Math.max(0, Math.ceil((deadline - now) / 1000));
+}
 
 export async function sendAnswer(agentId: string, at?: number): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
