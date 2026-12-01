@@ -131,7 +131,7 @@ test("finds recommendations in options, question text, trailing and closing line
   for (const text of [
     "1) Pick?\nA One\nB Two (recommended)",
     "1) Pick?\nA One\nB Two 推荐",
-    "1) Pick?\n我推荐 B\nA One\nB Two",
+    "1) Pick?\nPM 推荐选 B\nA One\nB Two",
     "1) Pick?\nA One\nB Two\n\n推荐：B",
     "1) Pick?\nA One\nB Two\nRecommended: B",
     "1) Pick?\nA One\nB Two\n\nI recommend B",
@@ -181,12 +181,12 @@ test("recognizes option markers without treating negations as recommendations", 
 });
 
 test("explicit recommendations require uppercase option letters", () => {
-  for (const line of ["I recommend a different approach", "Recommended: b", "推荐 b", "推荐 Ｂ"]) {
+  for (const line of ["I recommend a different approach", "Recommended: b", "推荐 b"]) {
     const set = parse(`1) Pick?\nA One\nB Two\n\n${line}\nReply: A`);
     assert.equal(set.recommendedFound, false, line);
     assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, false], line);
   }
-  for (const line of ["I recommend B", "RECOMMENDED: Ｂ", "推荐：Ｂ"]) {
+  for (const line of ["I recommend B", "RECOMMENDED: Ｂ", "推荐：Ｂ", "推荐 Ｂ"]) {
     const set = parse(`1) Pick?\nA One\nB Two\n\n${line}`);
     assert.deepEqual(set.questions[0].options.map(option => option.recommended), [false, true], line);
   }
@@ -227,7 +227,7 @@ test("recognizes options that start later or skip letters", () => {
     assert.deepEqual(set.questions[0].options.map(({ letter, text }) => [letter, text]), expected);
     assert.equal(format(set, { 0: { letter: expected.at(-1)[0] } }), `1${expected.at(-1)[0]}`);
   }
-  const recommended = parse("Pick?\nC One\nE Two\n\n推荐：E");
+  const recommended = parse("Pick?\nC One\nE Two\n\n推荐 E");
   assert.deepEqual(recommended.questions[0].options.map(option => option.recommended), [false, true]);
 });
 

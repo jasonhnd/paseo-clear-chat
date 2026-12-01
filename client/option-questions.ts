@@ -102,17 +102,17 @@ function recommendationTarget(rest: string, numbered: boolean): RecommendationTa
 function standaloneRecommendation(line: string): RecommendationTarget | null {
   const value = stripPrefix(line, false).trim().replace(BOLD_TAIL, "").trim();
   if (!value) return null;
-  let match = /^(?:我|我们|本人)(?:推荐|建议)[ \t]*[:：][ \t]*(.*)$/.exec(value);
+  let match = /^(?:我|我们|本人)(?:推荐(?:选)?|建议(?:选)?)(?:[ \t]*[:：][ \t　]*|[ \t　]+)(.*)$/.exec(value);
   if (match) return recommendationTarget(match[1]!, false);
-  match = /^(?:（[^）]{1,8}）|\([^)]{1,8}\))?(?:(?:队长)[ \t]*|[A-Z]{2,4}[ \t]*)?(?:推荐|建议)[ \t]*[:：][ \t]*(.*)$/.exec(value);
+  match = /^(?:（[^）]{1,8}）|\([^)]{1,8}\))?(?:(?:(?!不|没|别|未)[\u4e00-\u9fff]){1,2}[ \t]*|[A-Z]{2,4}[ \t]*)?(?:推荐(?:选)?|建议(?:选)?)(?:[ \t]*[:：][ \t　]*|[ \t　]+)(.*)$/.exec(value);
   if (match) return recommendationTarget(match[1]!, true);
-  match = /^(?:我推荐|我们推荐|本人推荐)(?:[ \t]*[:：][ \t　]*|[ \t　]+)(.*)$/.exec(value);
+  match = /^(?:我推荐|我们推荐|本人推荐|我建议|我们建议|本人建议)(?:[ \t]*[:：][ \t　]*|[ \t　]+)(.*)$/.exec(value);
   if (match) return recommendationTarget(match[1]!, false);
-  match = /^(?:Recommended|Recommendation)[ \t]*[:：][ \t]*(.*)$/i.exec(value);
+  match = /^(?:Recommended|Recommendation)(?:[ \t]*[:：][ \t]*|[ \t]+)(.*)$/i.exec(value);
   if (match) return recommendationTarget(match[1]!, true);
   match = /^I[ \t]+recommend(?:[ \t]*[:：][ \t]*|[ \t]+)(.*)$/i.exec(value);
   if (match) return recommendationTarget(match[1]!, false);
-  match = /^(?:おすすめ|オススメ|推奨)[ \t　]*[:：][ \t　]*(.*)$/.exec(value);
+  match = /^(?:おすすめ|オススメ|推奨)(?:[ \t　]*[:：][ \t　]*|[ \t　]+)(.*)$/.exec(value);
   if (match) return recommendationTarget(match[1]!, true);
   return null;
 }

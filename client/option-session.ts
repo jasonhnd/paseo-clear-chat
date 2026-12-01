@@ -20,8 +20,16 @@ export interface AnswerDraftV1 {
   activeQuestion: number;
   /** The reader already pressed Continue. Survives a client remount; history cannot say this. */
   resumed?: true;
-  /** A send was counting down when the client went away; nothing left the machine. */
+  /** A send was in progress when the client went away; nothing may have left the machine. */
   interruptedSend?: true;
+  /** The snapshot captured when Send was pressed, so a restored card can check the timeline. */
+  pendingSendText?: string;
+  /** Whether the draft was counting down or already sending when it was written. */
+  pendingSendPhase?: "holding" | "sending";
+  /** Local time the countdown or send started, used to find the card's own message. */
+  pendingSendAt?: number;
+  /** User messages present when a hold was undone; they are not the card's answer. */
+  ignoredAnswerTimes?: number[];
 }
 
 export interface AnswerDraftStore {
@@ -78,7 +86,21 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   if (typeof activeQuestion !== "number" || !Number.isInteger(activeQuestion) || activeQuestion < 0) return null;
   const resumed = value.resumed === true ? true as const : undefined;
   const interruptedSend = value.interruptedSend === true ? true as const : undefined;
-  return { schema: 1, choices, customDrafts, customOpen, activeQuestion, ...(resumed ? { resumed } : {}), ...(interruptedSend ? { interruptedSend } : {}) };
+  const pendingSendText = typeof value.pendingSendText === "string" ? value.pendingSendText : undefined;
+  const pendingSendPhase = value.pendingSendPhase === "holding" || value.pendingSendPhase === "sending" ? value.pendingSendPhase : undefined;
+  const pendingSendAt = typeof value.pendingSendAt === "number" && Number.isFinite(value.pendingSendAt) ? value.pendingSendAt : undefined;
+  const ignoredAnswerTimes = Array.isArray(value.ignoredAnswerTimes)
+    ? value.ignoredAnswerTimes.filter((time): time is number => typeof time === "number" && Number.isFinite(time))
+    : undefined;
+  return {
+    schema: 1, choices, customDrafts, customOpen, activeQuestion,
+    ...(resumed ? { resumed } : {}),
+    ...(interruptedSend ? { interruptedSend } : {}),
+    ...(pendingSendText !== undefined ? { pendingSendText } : {}),
+    ...(pendingSendPhase ? { pendingSendPhase } : {}),
+    ...(pendingSendAt !== undefined ? { pendingSendAt } : {}),
+    ...(ignoredAnswerTimes?.length ? { ignoredAnswerTimes } : {}),
+  };
 }
 
 type DraftRead = { kind: "valid"; value: AnswerDraftV1 } | { kind: "absent" | "invalid" | "unavailable" };
@@ -102,7 +124,9 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   for (const [index, letter] of Object.entries(draft.choices)) {
     const i = Number(index);
     if (skipChoices?.has(i) || choices[i] !== undefined || !session.set.questions[i]) continue;
-    if (!session.set.questions[i]!.options.some(option => option.letter === letter)) continue;
+    const question = session.set.questions[i]!;
+    const custom = customAnswerLetter(question) === letter && draft.customDrafts[index] !== undefined;
+    if (!custom && !question.options.some(option => option.letter === letter)) continue;
     choices[i] = letter;
     touched = true;
   }
@@ -124,8 +148,21 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   if (active !== session.activeQuestion) touched = true;
   const interruptedSend = draft.interruptedSend === true;
   if (interruptedSend && session.interruptedSend !== true) touched = true;
+  if (draft.pendingSendText !== undefined && session.sentText !== draft.pendingSendText) touched = true;
+  if (draft.ignoredAnswerTimes?.length) touched = true;
   if (!touched) return null;
-  return { ...session, choices, customDrafts, customOpen, activeQuestion: active, ...(interruptedSend ? { interruptedSend: true as const } : {}) };
+  const restoredPhase = draft.pendingSendPhase === "sending" ? "sending" as const : "idle" as const;
+  return {
+    ...session, choices, customDrafts, customOpen, activeQuestion: active,
+    ...(draft.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: draft.ignoredAnswerTimes } : {}),
+    ...(interruptedSend ? {
+      interruptedSend: true as const,
+      sendState: restoredPhase,
+      ...(draft.pendingSendText !== undefined ? { sentText: draft.pendingSendText } : {}),
+      ...(draft.pendingSendAt !== undefined ? { sentAt: draft.pendingSendAt } : {}),
+      ...(restoredPhase === "sending" ? { restoredSendCheck: true } : {}),
+    } : {}),
+  };
 }
 
 /** Restore a draft onto a freshly published card. A read that cannot answer is marked and tried again. */
@@ -178,7 +215,9 @@ function restoreDraft(agentId: string, at: number): boolean {
   const resumed = inspected.value.resumed === true;
   if (!merged && !resumed) return false;
   const next = readerHasAnswered(session) && merged ? { ...merged, activeQuestion: session.activeQuestion } : (merged ?? session);
-  sessions.set(at, resumed ? { ...next, readOnly: false, resumed: true, followupStatus: undefined, draftUnread: false } : next);
+  const applied = resumed ? { ...next, readOnly: false, resumed: true, followupStatus: undefined, draftUnread: false } : next;
+  sessions.set(at, applied);
+  if (applied.sendState === "sending" && applied.restoredSendCheck) scheduleRestoredSendCheck(agentId, at);
   return true;
 }
 
@@ -245,6 +284,10 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
     customDrafts: { ...session.customDrafts }, customOpen: { ...session.customOpen }, activeQuestion: session.activeQuestion,
     ...(session.resumed ? { resumed: true as const } : {}),
     ...(session.interruptedSend ? { interruptedSend: true as const } : {}),
+    ...(session.interruptedSend && session.sentText !== undefined ? { pendingSendText: session.sentText } : {}),
+    ...(session.interruptedSend && (session.sendState === "holding" || session.sendState === "sending") ? { pendingSendPhase: session.sendState } : {}),
+    ...(session.interruptedSend && session.sentAt !== undefined ? { pendingSendAt: session.sentAt } : {}),
+    ...(session.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: session.ignoredAnswerTimes } : {}),
   };
   const entry: DraftPending = {
     completion,
@@ -266,7 +309,7 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
 
 function canonicalDraft(draft: AnswerDraftV1): string {
   function sort<T>(obj: Record<string, T>) { return Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b))); }
-  return JSON.stringify({ schema: draft.schema, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, interruptedSend: draft.interruptedSend === true });
+  return JSON.stringify({ schema: draft.schema, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendAt: draft.pendingSendAt, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [] });
 }
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
@@ -305,7 +348,7 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
   if (after.kind !== "valid") return false;
   if (!pending && (before.kind !== "valid" || canonicalDraft(before.value) !== canonicalDraft(after.value))) return false;
   if (pending) {
-    const expected: AnswerDraftV1 = { schema: 1, choices: Object.fromEntries(Object.entries(original.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")), customDrafts: { ...original.customDrafts }, customOpen: { ...original.customOpen }, activeQuestion: original.activeQuestion, ...(original.interruptedSend ? { interruptedSend: true as const } : {}) };
+    const expected: AnswerDraftV1 = { schema: 1, choices: Object.fromEntries(Object.entries(original.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")), customDrafts: { ...original.customDrafts }, customOpen: { ...original.customOpen }, activeQuestion: original.activeQuestion, ...(original.interruptedSend ? { interruptedSend: true as const, ...(original.sentText !== undefined ? { pendingSendText: original.sentText } : {}), ...(original.sendState === "holding" || original.sendState === "sending" ? { pendingSendPhase: original.sendState } : {}), ...(original.sentAt !== undefined ? { pendingSendAt: original.sentAt } : {}) } : {}), ...(original.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: original.ignoredAnswerTimes } : {}) };
     if (canonicalDraft(expected) !== canonicalDraft(after.value)) return false;
   }
   const sessions = snapshots.get(agentId);
@@ -326,7 +369,7 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
         if (now.kind === "valid" && sameWrittenDraft(now.value, written)) {
           const rollback = preImage.resumed === true
             ? preImage
-            : { schema: preImage.schema, choices: preImage.choices, customDrafts: preImage.customDrafts, customOpen: preImage.customOpen, activeQuestion: preImage.activeQuestion, ...(preImage.interruptedSend ? { interruptedSend: true as const } : {}) };
+            : { schema: preImage.schema, choices: preImage.choices, customDrafts: preImage.customDrafts, customOpen: preImage.customOpen, activeQuestion: preImage.activeQuestion, ...(preImage.interruptedSend ? { interruptedSend: true as const, ...(preImage.pendingSendText !== undefined ? { pendingSendText: preImage.pendingSendText } : {}), ...(preImage.pendingSendPhase ? { pendingSendPhase: preImage.pendingSendPhase } : {}), ...(preImage.pendingSendAt !== undefined ? { pendingSendAt: preImage.pendingSendAt } : {}) } : {}), ...(preImage.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: preImage.ignoredAnswerTimes } : {}) };
           await store.write(key, rollback);
         }
       } catch { /* A failed rollback must not surface. */ }
@@ -337,6 +380,21 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
   notify();
   return true;
 }
+
+/**
+ * The card's own send lifecycle:
+ *
+ *   idle --Send (hold on)--> holding --deadline / Send now--> sending --ok--> sent
+ *   holding --Undo--> undone --Send--> holding
+ *   sending --host error--> idle (choices kept, error shown)
+ *   sending --reload--> sending (timeline check) --answer found--> sent
+ *                                           --not found--> idle + interruption notice
+ *
+ * `sent` is terminal: `answeredText` is the frozen snapshot, and no later user
+ * message may replace it. `undone` ignores the messages that were already present
+ * during the countdown.
+ */
+export type CardSendState = "idle" | "holding" | "sending" | "sent" | "undone";
 
 export interface OptionSession {
   at: number;
@@ -350,12 +408,20 @@ export interface OptionSession {
   cursor: number[];
   dismissed: boolean;
   readOnly: boolean;
+  /** The card's own send lifecycle. A card answered outside the card stays idle. */
+  sendState: CardSendState;
+  /** The snapshot captured at Send; frozen as the card's recorded answer once sent. */
+  sentText?: string;
+  /** Local time the card's countdown or send started. */
+  sentAt?: number;
+  /** A reload restored an in-flight send; the timeline decides whether it already landed. */
+  restoredSendCheck?: boolean;
+  /** Messages already present when a hold was undone; they are not this card's answer. */
+  ignoredAnswerTimes?: number[];
   /** A send waiting out its undo window; the card is locked until it fires or is cancelled. */
   holdUntil: number | null;
   /** A reload stopped a countdown before its answer left; the card says so once. */
   interruptedSend: boolean;
-  /** When the card itself sent the answer; user messages before this are not the answer. */
-  sentAt?: number;
   followupStatus?: "waiting" | "ended" | "unsafe";
   /** The `unsafe` state came from an unreadable draft store, not from a parsing failure. */
   draftUnread?: boolean;
@@ -492,12 +558,39 @@ function reconcileAnswers(agentId: string): boolean {
   const userMessages = [...(messages.get(agentId) ?? [])].sort(([a], [b]) => a - b);
   let changed = false;
   for (const [at, session] of sessions) {
-    // A held card is the reader's explicit send, not an answer to a message they type
-    // while the countdown runs. The snapshot handles the card's own answer at the end.
-    if (session.holdUntil !== null) continue;
+    // The card's own send state decides what a user message may mean.
+    if (session.sendState === "holding") continue;
+    if (session.sendState === "sending" && session.sending) {
+      // The host echo of the card's own answer may arrive before send() resolves. It is
+      // the same text, so confirm the card; any other message waits for the send result.
+      const echo = session.sentText === undefined ? undefined : userMessages.find(([time, text]) => time > at && text === session.sentText);
+      if (echo && session.sentText !== undefined) {
+        sessions.set(at, sentSession(session, session.sentText, session.sentAt ?? echo[0], echo[0]));
+        changed = true;
+      }
+      continue;
+    }
     const nextReply = times.find(time => time > at) ?? Infinity;
-    const lowerBound = session.sentAt ?? at;
-    const candidates = userMessages.filter(([time]) => time > at && time < nextReply && time >= lowerBound);
+    if (session.sendState === "sent") {
+      // The snapshot is frozen. A later message may attach the real timeline time,
+      // but it can never replace the answer the card recorded.
+      const match = session.answeredText === null ? undefined : userMessages.find(([time, text]) => time > at && text === session.answeredText);
+      if (match && session.answerAt !== match[0]) {
+        sessions.set(at, { ...session, answerAt: match[0] });
+        changed = true;
+      }
+      continue;
+    }
+    if (session.sendState === "sending" || (session.interruptedSend && session.sentText !== undefined)) {
+      // A restored send waits for the timeline to say whether its snapshot landed.
+      const match = session.sentText === undefined ? undefined : userMessages.find(([time, text]) => time > at && text === session.sentText);
+      if (match) {
+        sessions.set(at, sentSession(session, session.sentText!, match[0]));
+        changed = true;
+      }
+      continue;
+    }
+    const candidates = userMessages.filter(([time]) => time > at && time < nextReply && !session.ignoredAnswerTimes?.includes(time));
     const answer = (session.answeredText === null ? undefined : candidates.find(([, text]) => text === session.answeredText)) ?? candidates[0];
     if (answer && session.answerAt === answer[0] && session.answeredText === answer[1] && (session.followupStatus === "waiting" || session.resumed) && hasNewerAnswerCard(agentId, at)) {
       sessions.set(at, { ...session, readOnly: true, resumed: false, followupStatus: "ended" });
@@ -620,7 +713,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     sessions.set(reply.at, {
       at: reply.at, set, choices: {}, notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, activeQuestion: 0,
       cursor: set.questions.map(question => Math.max(0, question.options.findIndex(option => option.recommended))),
-      dismissed: false, readOnly: false, holdUntil: null, interruptedSend: false, sending: false, error: null, answeredText: null, answerAt: null,
+      dismissed: false, readOnly: false, holdUntil: null, sendState: "idle", interruptedSend: false, sending: false, error: null, answeredText: null, answerAt: null,
     });
   }
   let changed = !!set && restoreDraft(agentId, reply.at);
@@ -827,12 +920,15 @@ interface SendHold {
 const sendHolds = new Map<string, SendHold>();
 const sendHoldKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
 
-/**
- * Sends are serialized per conversation. Two cards may count down at once; the
- * second waits for the first instead of being dropped by the single-send guard.
- */
+/** How long a restored in-flight send may wait for its timeline message before warning. */
+const SEND_CONFIRM_GRACE_MS = 400;
+/** A short window after the deadline so a same answer typed at the last instant is not doubled. */
+const SEND_DUPLICATE_GRACE_MS = 100;
+
 const sendChains = new Map<string, Promise<void>>();
 const queuedSends = new Set<string>();
+const sendGraceWaits = new Map<string, { timer: ReturnType<typeof setTimeout>; finish(proceed: boolean): void }>();
+const restoredSendTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function queueSend(agentId: string, task: () => Promise<void>): Promise<void> {
   const previous = sendChains.get(agentId);
@@ -853,6 +949,17 @@ function takeSendHold(agentId: string, at: number): SendHold | null {
   return entry;
 }
 
+function waitForDuplicateWindow(key: string, ms: number): Promise<boolean> {
+  return new Promise(resolve => {
+    const entry = {
+      timer: setTimeout(() => { sendGraceWaits.delete(key); resolve(true); }, ms),
+      finish: (proceed: boolean) => { clearTimeout(entry.timer); sendGraceWaits.delete(key); resolve(proceed); },
+    };
+    (entry.timer as unknown as { unref?: () => void }).unref?.();
+    sendGraceWaits.set(key, entry);
+  });
+}
+
 /**
  * Drop every countdown timer at client teardown. A plugin reload must not leave
  * a timer that could fire after the next client wires a sender; the persisted
@@ -861,10 +968,18 @@ function takeSendHold(agentId: string, at: number): SendHold | null {
 export function abortSendHolds(): void {
   for (const entry of sendHolds.values()) clearTimeout(entry.timer);
   sendHolds.clear();
-  for (const sessions of snapshots.values()) {
+  for (const entry of sendGraceWaits.values()) entry.finish(false);
+  sendGraceWaits.clear();
+  for (const timer of restoredSendTimers.values()) clearTimeout(timer);
+  restoredSendTimers.clear();
+  for (const [agentId, sessions] of snapshots) {
     for (const [at, session] of sessions) {
-      if (session.holdUntil === null) continue;
-      sessions.set(at, { ...session, holdUntil: null, sending: false, interruptedSend: true });
+      if (session.holdUntil === null && !(session.sendState === "sending" && session.sending)) continue;
+      const next: OptionSession = session.sendState === "sending"
+        ? { ...session, sending: false, restoredSendCheck: true, interruptedSend: false }
+        : { ...session, holdUntil: null, sending: false, sendState: "idle", interruptedSend: true };
+      sessions.set(at, next);
+      if (next.sendState === "sending" && next.restoredSendCheck) scheduleRestoredSendCheck(agentId, at);
       notify();
     }
   }
@@ -877,28 +992,42 @@ function replaceSession(agentId: string, at: number, change: (session: OptionSes
   notify();
 }
 
-function duplicateAnswerAt(agentId: string, at: number, text: string): number | null {
-  for (const [time, value] of messages.get(agentId) ?? []) {
-    if (time > at && value === text) return time;
-  }
-  return null;
+function findAnswerMessage(agentId: string, at: number, text: string): { time: number; text: string } | null {
+  const found = [...(messages.get(agentId) ?? [])]
+    .filter(([time, value]) => time > at && value === text)
+    .sort(([a], [b]) => a - b)[0];
+  return found ? { time: found[0], text: found[1] } : null;
 }
 
-/** The message the card records as its answer, not whatever the reader typed meanwhile. */
-function settleSent(agentId: string, at: number, text: string, sentAt = Date.now()): void {
-  const current = getOptionSessionAt(agentId, at);
-  if (!current) return;
-  const settled: OptionSession = {
-    ...current,
+function sentSession(session: OptionSession, text: string, sentAt: number, answerAt: number | null = null): OptionSession {
+  return {
+    ...session,
     sending: false,
     readOnly: true,
     holdUntil: null,
+    sendState: "sent",
+    sentText: text,
+    sentAt,
+    restoredSendCheck: false,
+    ignoredAnswerTimes: undefined,
     interruptedSend: false,
     answeredText: text,
-    answerAt: null,
-    sentAt,
+    answerAt,
+    followupStatus: undefined,
+    draftUnread: false,
+    resumed: false,
     error: null,
   };
+}
+
+/** The card's own send is confirmed: the snapshot is frozen as the recorded answer. */
+function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null): void {
+  const current = getOptionSessionAt(agentId, at);
+  const key = sendHoldKey(agentId, at);
+  const timer = restoredSendTimers.get(key);
+  if (timer) { clearTimeout(timer); restoredSendTimers.delete(key); }
+  if (!current) return;
+  const settled = sentSession(current, text, sentAt, answerAt);
   snapshots.get(agentId)!.set(at, settled);
   clearedDraftChoices.delete(answerDraftKey(agentId, at));
   pendingDraftReads.delete(answerDraftKey(agentId, at));
@@ -909,19 +1038,71 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
 
 function setSendError(agentId: string, at: number, error: unknown): void {
   const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 160) || "Send failed";
-  replaceSession(agentId, at, current => ({ ...current, sending: false, error: message }));
+  replaceSession(agentId, at, current => ({
+    ...current,
+    sending: false,
+    sendState: "idle",
+    sentText: undefined,
+    sentAt: undefined,
+    restoredSendCheck: false,
+    interruptedSend: false,
+    error: message,
+  }));
+  const current = getOptionSessionAt(agentId, at);
+  if (current) persistDraft(agentId, current, true);
+}
+
+/** Move a card into `sending` and persist the snapshot before the host call can race a reload. */
+function markSending(agentId: string, at: number, text: string): void {
+  const now = Date.now();
+  replaceSession(agentId, at, current => ({
+    ...current,
+    holdUntil: null,
+    sending: true,
+    sendState: "sending",
+    sentText: text,
+    sentAt: now,
+    restoredSendCheck: false,
+    interruptedSend: true,
+    error: null,
+  }));
+  const current = getOptionSessionAt(agentId, at);
+  if (current) persistDraft(agentId, current, true);
 }
 
 async function runSend(agentId: string, at: number, text: string): Promise<void> {
-  replaceSession(agentId, at, current => ({ ...current, sending: true, error: null }));
+  replaceSession(agentId, at, current => ({ ...current, sending: true, sendState: "sending", sentText: text, error: null }));
   const send = sender;
   if (!send) { setSendError(agentId, at, "Sender unavailable"); return; }
   try {
     await send(agentId, text);
-    settleSent(agentId, at, text);
+    const sentAt = getOptionSessionAt(agentId, at)?.sentAt ?? Date.now();
+    settleSent(agentId, at, text, sentAt);
   } catch (error) {
     setSendError(agentId, at, error);
   }
+}
+
+function scheduleRestoredSendCheck(agentId: string, at: number): void {
+  const key = sendHoldKey(agentId, at);
+  const existing = restoredSendTimers.get(key);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    restoredSendTimers.delete(key);
+    const session = getOptionSessionAt(agentId, at);
+    if (!session || session.sendState !== "sending" || session.sending) return;
+    const match = session.sentText === undefined ? null : findAnswerMessage(agentId, at, session.sentText);
+    if (match && session.sentText !== undefined) {
+      settleSent(agentId, at, session.sentText, session.sentAt ?? match.time, match.time);
+      return;
+    }
+    const next: OptionSession = { ...session, sending: false, sendState: "idle", restoredSendCheck: false, interruptedSend: true };
+    snapshots.get(agentId)?.set(at, next);
+    persistDraft(agentId, next, true);
+    notify();
+  }, SEND_CONFIRM_GRACE_MS);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  restoredSendTimers.set(key, timer);
 }
 
 /**
@@ -943,7 +1124,17 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
   const timer = setTimeout(() => { void expireSendHold(agentId, session.at, deadline); }, delay);
   (timer as unknown as { unref?: () => void }).unref?.();
   sendHolds.set(key, { timer, deadline, text });
-  const held: OptionSession = { ...session, holdUntil: deadline, interruptedSend: true, error: null };
+  const held: OptionSession = {
+    ...session,
+    holdUntil: deadline,
+    sendState: "holding",
+    sentText: text,
+    sentAt: Date.now(),
+    restoredSendCheck: false,
+    ignoredAnswerTimes: undefined,
+    interruptedSend: true,
+    error: null,
+  };
   snapshots.get(agentId)?.set(session.at, held);
   // The marker survives a plugin reload; the restored card says the send did not go.
   persistDraft(agentId, held, true);
@@ -956,12 +1147,12 @@ async function expireSendHold(agentId: string, at: number, deadline: number): Pr
   const entry = sendHolds.get(key);
   if (!entry || entry.deadline !== deadline) return;
   sendHolds.delete(key);
-  replaceSession(agentId, at, session => session.holdUntil === deadline
-    ? { ...session, holdUntil: null, sending: true, interruptedSend: true }
-    : session);
-  const duplicateAt = duplicateAnswerAt(agentId, at, entry.text);
-  if (duplicateAt !== null) {
-    settleSent(agentId, at, entry.text, duplicateAt);
+  markSending(agentId, at, entry.text);
+  // Let a same answer typed at the last instant reach the timeline before sending.
+  if (!(await waitForDuplicateWindow(key, SEND_DUPLICATE_GRACE_MS))) return;
+  const duplicate = findAnswerMessage(agentId, at, entry.text);
+  if (duplicate) {
+    settleSent(agentId, at, entry.text, duplicate.time, duplicate.time);
     return;
   }
   await queueSend(agentId, () => runSend(agentId, at, entry.text));
@@ -972,7 +1163,18 @@ export function cancelSendHold(agentId: string, at?: number): boolean {
   const session = sessionForOperation(agentId, at);
   if (!session || session.holdUntil === null) return false;
   takeSendHold(agentId, session.at);
-  const next: OptionSession = { ...session, holdUntil: null, interruptedSend: false, error: null };
+  const ignored = [...(messages.get(agentId) ?? [])].map(([time]) => time).filter(time => time > session.at);
+  const next: OptionSession = {
+    ...session,
+    holdUntil: null,
+    sendState: "undone",
+    sentText: undefined,
+    sentAt: undefined,
+    restoredSendCheck: false,
+    ignoredAnswerTimes: ignored,
+    interruptedSend: false,
+    error: null,
+  };
   snapshots.get(agentId)?.set(session.at, next);
   persistDraft(agentId, next, true);
   notify();
@@ -985,10 +1187,10 @@ export async function sendHeldAnswer(agentId: string, at?: number): Promise<void
   if (!session || session.holdUntil === null) return;
   const entry = takeSendHold(agentId, session.at);
   if (!entry) { cancelSendHold(agentId, session.at); return; }
-  replaceSession(agentId, session.at, current => ({ ...current, holdUntil: null, sending: true, interruptedSend: true }));
-  const duplicateAt = duplicateAnswerAt(agentId, session.at, entry.text);
-  if (duplicateAt !== null) {
-    settleSent(agentId, session.at, entry.text, duplicateAt);
+  markSending(agentId, session.at, entry.text);
+  const duplicate = findAnswerMessage(agentId, session.at, entry.text);
+  if (duplicate) {
+    settleSent(agentId, session.at, entry.text, duplicate.time, duplicate.time);
     return;
   }
   await queueSend(agentId, () => runSend(agentId, session.at, entry.text));
@@ -1005,7 +1207,9 @@ export async function sendAnswer(agentId: string, at?: number): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
   const text = snapshot ? sessionAnswerText(snapshot) : null;
   if (!snapshot || snapshot.readOnly || text === null || queuedSends.has(agentId)) return;
+  if (snapshot.holdUntil !== null || snapshot.sendState === "holding") return;
   queuedSends.add(agentId);
+  markSending(agentId, snapshot.at, text);
   try {
     await queueSend(agentId, () => runSend(agentId, snapshot.at, text));
   } finally {

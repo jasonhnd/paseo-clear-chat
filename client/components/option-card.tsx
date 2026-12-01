@@ -114,7 +114,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // fade must end on this opaque colour: fading to a translucent overlay leaves a visible edge.
   const [popoverBackdrop, setPopoverBackdrop] = useState<string | null>(null);
   const readOnlyNow = session?.readOnly === true;
-  const waitsForAnswer = !!session && !session.readOnly && session.answerAt === null;
+  const waitsForAnswer = !!session && !session.readOnly && session.answerAt === null && session.sendState !== "sending";
   // One slow tick keeps the waited time current while the card is unanswered. A held send
   // counts whole seconds; an answered card starts no timer at all.
   useEffect(() => {
@@ -584,8 +584,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       : `linear-gradient(to top, ${withAlpha(fadeBackdrop, 0)}, ${fadeBackdrop})`,
   } as unknown as ViewStyle);
   const holding = session.holdUntil !== null;
-  const disabled = readOnly || session.sending || status === "running" || holding;
-  const waited = !readOnly && session.answerAt === null ? waitAge(session.at, now) : null;
+  const disabled = readOnly || session.sending || session.sendState === "sending" || status === "running" || holding;
+  const waited = !readOnly && session.answerAt === null && session.sendState !== "sending" ? waitAge(session.at, now) : null;
   const waitedLabel = waited === null ? null
     : waited.unit === "lessThanMinute" ? t("answerCard.waitedLessThanMinute")
     : waited.unit === "minutes" ? t("answerCard.waitedMinutes", { minutes: waited.value })
@@ -595,7 +595,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const waitedColor = waitedLong ? tokens.danger : tokens.foregroundMuted;
   const holdSeconds = holding ? Math.min(SEND_HOLD_MS / 1000, Math.max(0, sendHoldRemaining(agentId, at, now) ?? 0)) : 0;
   const sendHoldEnabled = preferences.sendHold !== false;
-  const showInterrupted = session.interruptedSend && !holding && !readOnly;
+  const showInterrupted = session.interruptedSend && !holding && !readOnly && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
   const answer = answerText(agentId, at);
   const answeredCount = session.set.questions.filter((_, i) => session.choices[i] !== undefined || session.customConfirmed[i] !== undefined).length;

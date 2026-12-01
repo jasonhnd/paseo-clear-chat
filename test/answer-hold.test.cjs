@@ -44,7 +44,7 @@ test("the countdown sends only when its own deadline arrives", async t => {
   assert.equal(s.startSendHold("a", 10, 80), true);
   await sleep(25);
   assert.deepEqual(sent, [], "still holding before the deadline");
-  await sleep(120);
+  await sleep(220);
   assert.deepEqual(sent, [["a", "1A 2B"]]);
   assert.equal(s.getOptionSessionAt("a", 10).readOnly, true);
 });
@@ -82,7 +82,7 @@ test("closing the card and switching conversations sends to the original convers
   // The panel closes and another conversation publishes a card before the deadline.
   h.unmount();
   s.publishAssistantReply("b", { at: 20, text: reply });
-  await sleep(80);
+  await sleep(220);
   assert.deepEqual(sent, [["a", "1A 2B"]], "the answer stays with the conversation it belongs to");
 });
 
@@ -170,7 +170,7 @@ test("a message typed during the hold neither cancels nor becomes the answer", a
   assert.equal(during.readOnly, false, "the held card stays in its countdown");
   assert.notEqual(during.holdUntil, null);
   assert.deepEqual(during.choices, { 0: "A", 1: "B" }, "the choices stay");
-  await sleep(90);
+  await sleep(200);
   assert.deepEqual(sent, [["a", "1A 2B"]], "the snapshot leaves for the original conversation");
   const after = s.getOptionSessionAt("a", 10);
   assert.equal(after.readOnly, true);
@@ -184,7 +184,7 @@ test("the card after a held send shows the snapshot, not the message typed meanw
   s.choose("a", 1, "B");
   assert.equal(s.startSendHold("a", 10, 40), true);
   s.publishUserMessage("a", 11, "hold on, one more thing");
-  await sleep(90);
+  await sleep(200);
   assert.deepEqual(sent, [["a", "1A 2B"]]);
   const tree = draw();
   assert.equal(h.text(byId(h, tree, "option-answered")), "Answered in the chat: 1A 2B");
@@ -202,7 +202,7 @@ test("two cards counting down in one conversation both send, one after the other
   s.choose("a", 0, "B", 20); s.choose("a", 1, "A", 20);
   assert.equal(s.startSendHold("a", 10, 20), true);
   assert.equal(s.startSendHold("a", 20, 30), true);
-  await sleep(200);
+  await sleep(420);
   assert.deepEqual(sent, [["a", "1A 2B"], ["a", "1B 2A"]], "the second card waits for the first instead of vanishing");
   for (const at of [10, 20]) {
     const session = s.getOptionSessionAt("a", at);

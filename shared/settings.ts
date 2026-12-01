@@ -59,6 +59,10 @@ export const answerDraftSchema = z.object({
   block: z.string().optional(),
   resumed: z.literal(true).optional(),
   interruptedSend: z.literal(true).optional(),
+  pendingSendText: z.string().optional(),
+  pendingSendPhase: z.enum(["holding", "sending"]).optional(),
+  pendingSendAt: z.number().finite().optional(),
+  ignoredAnswerTimes: z.array(z.number().finite()).optional(),
 });
 
 export type AnswerDraft = z.output<typeof answerDraftSchema>;

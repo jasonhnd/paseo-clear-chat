@@ -57,6 +57,48 @@ test("a reload during the countdown restores the choices and says the send was i
   }
 });
 
+test("a reload during the countdown keeps a written answer as well as the choices", async t => {
+  const drafts = {};
+  const first = reloadFixture(t, drafts);
+  first.s.setOptionSender(async () => {});
+  first.s.choose("a", 0, "A");
+  first.s.openCustom("a", 1);
+  first.s.setCustomDraft("a", 1, "my own answer");
+  assert.equal(first.s.confirmCustom("a", 1), "confirmed");
+  assert.equal(first.s.startSendHold("a", 10, 60_000), true);
+  await sleep(30);
+  first.h.dispose();
+  first.h.unmount();
+
+  const second = reloadFixture(t, drafts);
+  const session = second.s.getOptionSessionAt("a", 10);
+  assert.equal(session.choices[0], "A");
+  assert.equal(session.choices[1], second.s.customLetterFor("a", 1, 10));
+  assert.equal(session.customDrafts[1], "my own answer");
+  assert.equal(session.interruptedSend, true);
+  assert.equal(session.readOnly, false);
+});
+
+test("an undone countdown keeps its hold-window messages out of the answer after a reload", async t => {
+  const drafts = {};
+  const first = reloadFixture(t, drafts);
+  first.s.choose("a", 0, "A");
+  first.s.choose("a", 1, "B");
+  assert.equal(first.s.startSendHold("a", 10, 60_000), true);
+  first.s.publishUserMessage("a", 11, "hold on, one more thing");
+  assert.equal(first.s.cancelSendHold("a", 10), true);
+  await sleep(30);
+  assert.deepEqual(drafts[first.s.answerDraftKey("a", 10)].ignoredAnswerTimes, [11]);
+  first.h.dispose();
+  first.h.unmount();
+
+  const second = reloadFixture(t, drafts);
+  second.s.publishUserMessage("a", 11, "hold on, one more thing");
+  const session = second.s.getOptionSessionAt("a", 10);
+  assert.notEqual(session.answeredText, "hold on, one more thing");
+  assert.deepEqual(session.choices, { 0: "A", 1: "B" });
+});
+
 test("an old draft without the marker restores without the interruption notice", async t => {
   const drafts = {};
   const h = createToolHarness("web", { locale: "en", agents: { a: { status: "idle" } } });

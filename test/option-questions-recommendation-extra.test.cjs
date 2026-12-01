@@ -15,18 +15,25 @@ const marks = set => set.questions.map(question => question.options.map(option =
 test("the explicit recommendation markers name the option", () => {
   const forms = [
     ["zh 推荐", "推荐：B"],
+    ["zh 推荐 space", "推荐 B"],
+    ["zh 推荐选", "推荐选 B"],
     ["zh parenthesised prefix", "（团队）推荐：B"],
-    ["zh bare prefix", "队长推荐：B"],
+    ["zh bare prefix", "团队推荐：B"],
     ["zh short Latin prefix", "AI 推荐：B"],
     ["zh 建议", "建议：B"],
+    ["zh 建议 space", "建议 B"],
     ["zh 我推荐", "我推荐 B"],
     ["zh 我推荐 colon", "我推荐：B"],
+    ["zh 我建议", "我建议 B"],
     ["en Recommended", "Recommended: B"],
+    ["en Recommended space", "Recommended B"],
     ["en Recommendation", "Recommendation: B"],
     ["en I recommend", "I recommend B"],
     ["ja おすすめ", "おすすめ：B"],
+    ["ja おすすめ space", "おすすめ B"],
     ["ja オススメ", "オススメ：B"],
     ["ja 推奨", "推奨：B"],
+    ["ja 推奨 space", "推奨 B"],
   ];
   for (const [label, line] of forms) {
     const set = single(line);
