@@ -40,6 +40,81 @@ function exchange(replyText, messageText, extra = {}) {
   });
 }
 
+const EIGHT_OPTIONS = [
+  "**1）Which plan?**",
+  "A. One",
+  "B. Two",
+  "C. Three",
+  "D. Four",
+  "E. Five",
+  "F. Six",
+  "G. Seven",
+  "H. Eight",
+  "",
+  "Reply with 1A, or 1I for your own.",
+].join("\n");
+
+/**
+ * What counts as answering the card, one row per case: the card, the person's message, and the
+ * answers it must produce (question number + letter), or none at all.
+ */
+const ANSWER_TABLE = [
+  { card: "two", text: "1A 2B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1 A 2 B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1. A 2. B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1）A 2）B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1) A 2) B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1、A 2、B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1-A 2-B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1：A 2：B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1：A", answers: [[1, "A"]] },
+  { card: "two", text: "1 ) A", answers: [[1, "A"]] },
+  { card: "two", text: "1A2B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1A-2B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1a 2b", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1A, 2B", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1A。2B。", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1A and keep it simple", answers: [[1, "A"]] },
+  { card: "two", text: "1A 2B and keep it simple", answers: [[1, "A"], [2, "B"]] },
+  { card: "two", text: "1A 另外……", answers: [[1, "A"]] },
+  { card: "two", text: "1-A 2-B please", answers: [[1, "A"], [2, "B"]] },
+  { card: "one", text: "a", answers: [[1, "A"]] },
+  { card: "one", text: "A.", answers: [[1, "A"]] },
+  { card: "one", text: "a bit about it", answers: [] },
+  { card: "one", text: "a (careful)", answers: [] },
+  { card: "two", text: "a", answers: [] },
+  { card: "two", text: "a 2B", answers: [] },
+  { card: "eight", text: "1 I think we should wait", answers: [] },
+  { card: "eight", text: "1 i am not sure yet", answers: [] },
+  { card: "eight", text: "i", answers: [] },
+  { card: "eight", text: "I", answers: [] },
+  { card: "two", text: "1 Z", answers: [] },
+  { card: "two", text: "1H", answers: [[1, "H"]] },
+  { card: "two", text: "1H (because budget)", answers: [[1, "H"]] },
+  { card: "eight", text: "1I\n\n1I：\nmy own plan", answers: [[1, "I"]] },
+  { card: "eight", text: "1I", answers: [[1, "I"]] },
+  { card: "eight", text: "1 C", answers: [[1, "C"]] },
+  { card: "one", text: "1.5 kg", answers: [] },
+  { card: "one", text: "2026 plans", answers: [] },
+  { card: "two", text: "1A 1B", answers: [[1, "A"]] },
+  { card: "two", text: "1A 3B", answers: [[1, "A"], [3, "B"]] },
+  { card: "two", text: "looks good", answers: [] },
+  { card: "two", text: "", answers: [] },
+];
+
+const CARDS = { one: ONE_QUESTION, two: TWO_QUESTIONS, eight: EIGHT_OPTIONS };
+
+test("the answer grammar reads the table of accepted and rejected messages", () => {
+  for (const row of ANSWER_TABLE) {
+    const decisions = exchange(CARDS[row.card], row.text);
+    assert.deepEqual(
+      decisions.map(decision => [decision.question, decision.letter]),
+      row.answers,
+      `${JSON.stringify(row.text)} on the ${row.card} card`,
+    );
+  }
+});
+
 test("a message in the card's own layout maps every letter to its question", () => {
   const decisions = exchange(TWO_QUESTIONS, "1A 2B");
   assert.equal(decisions.length, 2);

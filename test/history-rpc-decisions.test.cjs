@@ -274,7 +274,7 @@ test("a slow host page cannot hold a page open past the budget", async t => {
   const started = Date.now();
   const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo });
   const elapsed = Date.now() - started;
-  assert.ok(elapsed < 2600, `the days answer returned in ${elapsed}ms with a 1500ms budget`);
+  assert.ok(elapsed < 1800, `the days answer returned in ${elapsed}ms with a 1500ms budget`);
   assert.equal(days.decisionPartial, true, "a timed-out read is reported, not hidden");
 });
 

@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
+const { DatabaseSync } = require("node:sqlite");
 const { dirname, join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
@@ -9,6 +10,7 @@ const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
 const backfillModule = tsModules.load(join(repositoryRoot, "server/decision-backfill.ts"));
 const archiveModule = tsModules.load(join(repositoryRoot, "server/history-archive.ts"));
+const background = tsModules.load(join(repositoryRoot, "server/background-archive.ts"));
 
 const REPLY = [
   "**1）Which plan?**",
@@ -30,12 +32,57 @@ function createHome(t) {
   return home;
 }
 
+/** A Hermes database with one session, so the background message read has something to open. */
+function createRoot(t) {
+  const root = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-backfill-hermes-"));
+  assert.equal(resolve(root).startsWith(`${repositoryRoot}${sep}`), false,
+    "a temporary Hermes root must live outside the repository");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const hermes = join(root, "hermes");
+  const path = join(hermes, "state.db");
+  fs.mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE sessions (id TEXT PRIMARY KEY);
+    CREATE TABLE messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT,
+      timestamp REAL NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      compacted INTEGER NOT NULL DEFAULT 0,
+      display_metadata TEXT
+    );
+  `);
+  db.prepare("INSERT INTO sessions (id) VALUES (?)").run("s1");
+  db.prepare(`
+    INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_metadata)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run("s1", "user", "1A", ANSWER_AT / 1000, 1, 0, null);
+  db.close();
+  return hermes;
+}
+
 function conversation(index, lastActiveAt = ANSWER_AT) {
   return {
     id: `agent-${String(index).padStart(2, "0")}`,
     sessionId: `session-${index}`,
     title: `Talk ${index}`,
     lastActiveAt,
+  };
+}
+
+function agentEntry(lastAt = ANSWER_AT) {
+  return {
+    agent: {
+      id: "agent-00",
+      title: "Talk 0",
+      updatedAt: new Date(lastAt).toISOString(),
+      lastUserMessageAt: new Date(lastAt).toISOString(),
+      labels: {},
+      runtimeInfo: { sessionId: "s1" },
+    },
   };
 }
 
@@ -167,6 +214,7 @@ test("a forced rescan writes no duplicate decision", async t => {
   const stored = JSON.parse(fs.readFileSync(path, "utf8"));
   // A recent pass that last completed ten days ago: the days in between were never read.
   stored.recentDay = "2026-11-21";
+  stored.gapResetDay = "2026-11-20";
   fs.writeFileSync(path, JSON.stringify(stored));
   const again = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
   assert.equal(again.scanned, 1, "the gap dropped the place and the conversation was swept again");
@@ -300,6 +348,8 @@ test("a stop across midnight does not drop the place, a longer one does", async 
   const setRecentDay = value => {
     const stored = JSON.parse(fs.readFileSync(path, "utf8"));
     stored.recentDay = value;
+    // A new day: the reset for this day has not happened yet.
+    stored.gapResetDay = "2026-11-20";
     fs.writeFileSync(path, JSON.stringify(stored));
   };
 
@@ -367,6 +417,8 @@ test("a stop of exactly two days still leaves a day unread and sweeps again", as
   const setRecentDay = value => {
     const stored = JSON.parse(fs.readFileSync(path, "utf8"));
     stored.recentDay = value;
+    // Each case stands on its own day, so the once-a-day reset applies to it.
+    stored.gapResetDay = "2026-11-01";
     fs.writeFileSync(path, JSON.stringify(stored));
   };
 
@@ -465,4 +517,198 @@ test("a conversation read in page batches resumes where it stopped, not at the t
   assert.match(calls[0], /^before:/);
   const after = JSON.parse(fs.readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json"), "utf8"));
   assert.equal(after.resume["agent-00"], undefined, "a finished conversation keeps no cursor");
+});
+
+test("a decision shard that cannot be written leaves the day unread and the sweep recovers it", async t => {
+  const home = createHome(t);
+  const hermes = createRoot(t);
+  const day0 = Date.UTC(2026, 10, 30, 3, 0); // 2026-11-30 12:00 in Tokyo
+  const day2 = day0 + 2 * 24 * 60 * 60 * 1000;
+  const { writeFile } = fs.promises;
+  const failing = new archiveModule.HistoryArchive({
+    home,
+    files: {
+      writeFile: async (path, contents) => {
+        if (path.includes("decisions-2026-11.json")) throw new Error("disk full");
+        await writeFile(path, contents, { mode: 0o600 });
+      },
+    },
+  });
+  const atTheTime = { id: "agent-00", sessionId: "s1", title: "Talk 0", lastActiveAt: day0 };
+  const paseo = {
+    agents: {
+      async list() {
+        return {
+          entries: [{ agent: { id: "agent-00", title: "Talk 0", updatedAt: new Date(day0).toISOString(), lastUserMessageAt: new Date(day0).toISOString(), labels: {}, runtimeInfo: { sessionId: "s1" } } }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              return {
+                entries: [
+                  { timestamp: new Date(day0 - 30 * 60 * 1000).toISOString(), seqStart: 1, item: { type: "assistant_message", text: REPLY, messageId: "card" } },
+                  { timestamp: new Date(day0).toISOString(), seqStart: 2, item: { type: "user_message", text: "1A", messageId: "answer" } },
+                ],
+                hasOlder: false, startCursor: null, error: null, gap: false, staleCursor: false,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+  void atTheTime;
+  const first = await background.archiveRecent({
+    archive: failing, paseo, root: hermes, now: () => day0, timeZone: "Asia/Tokyo", log: () => {},
+  });
+  assert.equal(first.decisions, 1, "the recent pass found the decision");
+  assert.equal(fs.existsSync(decisionsFile(home)), false, "nothing reached the archive");
+  const progress = JSON.parse(fs.readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json"), "utf8"));
+  assert.equal(progress.recentDay, null, "a day whose decisions were not stored is not a successful day");
+
+  // Two days later the shard works again. The day is now outside the recent window, so only
+  // the sweep can recover it, and it does: no successful recent day means a gap.
+  const healthy = new archiveModule.HistoryArchive({ home });
+  const later = await background.archiveRecent({
+    archive: healthy, paseo, root: hermes, now: () => day2, timeZone: "Asia/Tokyo", log: () => {},
+  });
+  assert.equal(later.backfill.complete, true);
+  const records = JSON.parse(fs.readFileSync(decisionsFile(home), "utf8")).decisions;
+  assert.deepEqual(records.map(entry => [entry.question, entry.letter, entry.optionText]), [[1, "A", "Basic"]]);
+  const after = JSON.parse(fs.readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json"), "utf8"));
+  assert.equal(after.recentDay, "2026-12-02");
+});
+
+test("no successful recent day keeps every day open instead of falling back to the last attempt", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [conversation(0)];
+  const paseo = fakePaseo(conversations);
+  const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
+  const first = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { recentComplete: false }));
+  assert.equal(first.scanned, 1);
+  const progress = JSON.parse(fs.readFileSync(path, "utf8"));
+  assert.equal(progress.recentDay, null, "an unread recent pass records no day");
+
+  // A new day with the recent pass still failing: the day before yesterday is a hole, so the
+  // conversation is read again, and the decision is still one record.
+  const nextDay = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, {
+    now: NOW + 24 * 60 * 60 * 1000, recentComplete: false,
+  }));
+  assert.equal(nextDay.scanned, 1, "a hole is swept even with no successful day to compare");
+  assert.equal(JSON.parse(fs.readFileSync(decisionsFile(home), "utf8")).decisions.length, 1);
+});
+
+test("a stale timeline cursor is dropped and the conversation is read from its tail", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [conversation(0)];
+  const calls = [];
+  let phase = "pages";
+  const paseo = {
+    agents: {
+      async list() {
+        return {
+          entries: [{ agent: { id: "agent-00", title: "Talk", updatedAt: new Date(ANSWER_AT).toISOString(), lastUserMessageAt: new Date(ANSWER_AT).toISOString(), labels: {}, runtimeInfo: { sessionId: "s1" } } }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch(options) {
+              calls.push(options.direction === "before" ? `before:${options.cursor?.seq ?? options.cursor?.epoch}` : "tail");
+              if (phase === "pages") {
+                const seq = options.cursor?.seq ?? 300;
+                if (seq <= 240) {
+                  return { entries: [{ timestamp: new Date(CARD_AT).toISOString(), seqStart: seq, item: { type: "assistant_message", text: REPLY, messageId: `m-${seq}` } }], hasOlder: false, startCursor: null, error: null, gap: false, staleCursor: false };
+                }
+                return { entries: [{ timestamp: new Date(CARD_AT).toISOString(), seqStart: seq, item: { type: "assistant_message", text: REPLY, messageId: `m-${seq}` } }], hasOlder: true, startCursor: { epoch: "old", seq: seq - 1 }, error: null, gap: false, staleCursor: false };
+              }
+              // After a restart the stored epoch no longer exists.
+              return { entries: [], hasOlder: true, startCursor: null, error: null, gap: false, staleCursor: true };
+            },
+          },
+        };
+      },
+    },
+  };
+  await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
+  const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
+  let progress = JSON.parse(fs.readFileSync(path, "utf8"));
+  assert.equal(typeof progress.resume["agent-00"].seq, "number");
+
+  phase = "stale";
+  const second = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
+  assert.equal(second.scanned, 0, "the stale run could not finish this time");
+  progress = JSON.parse(fs.readFileSync(path, "utf8"));
+  assert.equal(progress.resume["agent-00"], undefined, "a dead cursor is not kept");
+  assert.equal(calls.some(call => call === "tail"), true, "the retry started from the tail");
+});
+
+test("a question and its answer split across two batches are still paired", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [conversation(0)];
+  const pages = [];
+  // Newest first: 59 filler pages fill the first batch, then the answer, then the card.
+  for (let index = 0; index < 59; index += 1) pages.push({ entries: [{ timestamp: new Date(CARD_AT).toISOString(), seqStart: 200 - index, item: { type: "assistant_message", text: "filler", messageId: `f-${index}` } }] });
+  pages.push({ entries: [{ timestamp: new Date(ANSWER_AT).toISOString(), seqStart: 100, item: { type: "user_message", text: "1A", messageId: "answer" } }] });
+  pages.push({ entries: [{ timestamp: new Date(CARD_AT).toISOString(), seqStart: 99, item: { type: "assistant_message", text: REPLY, messageId: "card" } }] });
+  const paseo = {
+    agents: {
+      async list() {
+        return {
+          entries: [{ agent: { id: "agent-00", title: "Talk", updatedAt: new Date(ANSWER_AT).toISOString(), lastUserMessageAt: new Date(ANSWER_AT).toISOString(), labels: {}, runtimeInfo: { sessionId: "s1" } } }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch(options) {
+              // The cursor's seq encodes the page it starts at: `before {seq: 1000 - n}` reads
+              // page n.
+              const index = options.direction === "before" ? 1000 - (options.cursor?.seq ?? 1000) : 0;
+              const page = pages[index] ?? { entries: [] };
+              const isLast = index >= pages.length - 1;
+              return {
+                entries: page.entries,
+                hasOlder: !isLast,
+                startCursor: isLast ? null : { epoch: "e1", seq: 1000 - (index + 1) },
+                error: null, gap: false, staleCursor: false,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+  const first = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
+  assert.equal(first.scanned, 0, "the first batch stops before the card");
+  const second = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
+  assert.equal(second.scanned, 1);
+  const storedDecisions = JSON.parse(fs.readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-2026-11.json"), "utf8")).decisions;
+  assert.deepEqual(storedDecisions.map(entry => [entry.question, entry.letter]), [[1, "A"]]);
+});
+
+test("a broken recent pass resets the sweep once a day, so every conversation is reached", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = Array.from({ length: 25 }, (_, index) => conversation(index));
+  const paseo = fakePaseo(conversations);
+  const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
+  fs.mkdirSync(dirname(path), { recursive: true });
+  fs.writeFileSync(path, JSON.stringify({ version: 1, windowDays: 31, lastRunAt: NOW, recentDay: "2026-11-29", covered: {}, resume: {} }));
+
+  const seen = new Set();
+  for (let run = 0; run < 3; run += 1) {
+    const before = paseo.reads.length;
+    await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 20, recentComplete: false }));
+    for (const id of paseo.reads.slice(before)) seen.add(id);
+  }
+  assert.equal(seen.size, 25, "the reset happens once, so the batch moves on instead of repeating");
 });

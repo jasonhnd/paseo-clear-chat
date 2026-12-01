@@ -299,8 +299,9 @@ export function MyMessagesCalendarScreen({
   const monthBackfillPending = (backfill !== null && backfill.pendingThroughDay !== null
     && visibleMonth >= backfill.fromDay.slice(0, 7)
     && visibleMonth <= monthKeyOfDay(backfill.pendingThroughDay))
-    // An unread conversation of the last two days can also leave this month short.
-    || snapshot.decisionPartial;
+    // An unread conversation only touches yesterday and today, so only their month is short.
+    || (snapshot.decisionPartial
+      && (visibleMonth === monthKeyOfDay(today) || visibleMonth === monthKeyOfDay(addDays(today, -1))));
   const decisionPartial = snapshot.decisionPartial && detail.decisionsKnown;
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;

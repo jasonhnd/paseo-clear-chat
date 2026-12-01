@@ -81,8 +81,14 @@ function warn(message: string, error?: unknown): void {
 export interface TurnRead {
   turns: Turn[];
   complete: boolean;
-  /** Where an unfinished read must resume; null when the host gave no cursor. */
+  /**
+   * Where an unfinished read resumes: the cursor that fetched the last page, so the next run
+   * reads that page again. The overlap is what keeps a question and the answer above it in one
+   * read when the batch boundary falls between them.
+   */
   resumeCursor: Cursor | null;
+  /** The stored cursor belongs to a timeline the host rebuilt; it must be dropped. */
+  stale: boolean;
   /** A page call outlived the deadline: the read stopped waiting for it. */
   timedOut: boolean;
 }
@@ -116,10 +122,13 @@ export async function readTurns(
   let cursor: Cursor | undefined = startCursor ?? undefined;
   let timedOut = false;
   let resumeCursor: Cursor | null = startCursor ?? null;
+  let stale = false;
   let oldest = Number.POSITIVE_INFINITY;
   let complete = false;
   for (let page = 0; page < maxPages; page += 1) {
     if (deadline !== undefined && Date.now() >= deadline) break;
+    // The cursor this page is fetched with; resuming from it re-reads this page next time.
+    const pageCursor = cursor;
     let pending;
     try {
       pending = timeline.refetch(cursor
@@ -135,7 +144,13 @@ export async function readTurns(
       timedOut = true;
       break;
     }
-    if (result.error || result.gap || result.staleCursor) return null;
+    if (result.error || result.gap) return null;
+    if (result.staleCursor) {
+      // The host rebuilt this conversation's timeline: the cursor can never work again, so the
+      // caller has to drop it and read from the tail instead of retrying a dead position.
+      stale = true;
+      break;
+    }
     for (const entry of result.entries) {
       const at = Date.parse(entry.timestamp);
       if (!Number.isFinite(at)) continue;
@@ -162,10 +177,10 @@ export async function readTurns(
     const next = result.startCursor;
     if (!next || (cursor && next.epoch === cursor.epoch && next.seq >= cursor.seq)) break;
     cursor = next;
-    resumeCursor = next;
+    resumeCursor = pageCursor ?? null;
   }
   turns.sort((left, right) => left.at - right.at || left.seq - right.seq);
-  return { turns, complete, resumeCursor: complete ? null : resumeCursor, timedOut };
+  return { turns, complete, resumeCursor: complete || stale ? null : resumeCursor, stale, timedOut };
 }
 
 /** Every decision one conversation made inside the window. */

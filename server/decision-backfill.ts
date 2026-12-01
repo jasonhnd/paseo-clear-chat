@@ -22,10 +22,16 @@ import { zoneDayBounds, zoneDayKey, type HistoryConversation } from "./history-r
  * missed days: the whole progress map is dropped and the sweep starts over, which the dedup
  * key makes idempotent.
  *
- * A conversation whose timeline cannot be read is left unmarked and tried again next run.
- * A page budget bounds one conversation's read; a conversation with more pages than that in
- * the window keeps what the pages held, which the archive cannot tell apart from a shorter
- * history.
+ * When a window counts as done, in one place:
+ * - only a read that reached the start of the window, whose decisions were confirmed stored
+ *   (the merge answered without a cache error), marks the conversation as covered;
+ * - an unfinished read keeps its place and resumes from the page the last run failed to finish,
+ *   so the next batch re-reads that page and a question at the boundary keeps its answer;
+ * - a cursor the host no longer recognises is dropped and that conversation is read from the
+ *   tail again in the same run; the decision key makes the repeated rows harmless;
+ * - the gap is judged from the last day the recent pass completed, never from when it last
+ *   tried; a missing value counts as "no known coverage"; and the reset happens once per day,
+ *   so a run that keeps failing does not reset the batches back to the same twenty.
  */
 
 export const BACKFILL_WINDOW_DAYS = 31;
@@ -166,14 +172,17 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
   const today = zoneDayKey(options.now, options.timeZone);
   // The recent pass reads yesterday and today. Its last *successful* day, not its last attempt,
   // is what says whether any day went unread: a pass that keeps failing still advances the
-  // clock, but nothing has covered the days it missed.
-  const recentDay = previous?.recentDay ?? (previous && previous.lastRunAt > 0
-    ? zoneDayKey(previous.lastRunAt, options.timeZone)
-    : null);
-  if (recentDay !== null && recentDay <= dayBefore(today, GAP_DAYS)) {
-    // A day at or before the day before yesterday was never read by a complete recent pass,
-    // so every conversation inside the sweep has to be read again, including the ones already
-    // marked covered. Stopping exactly two days still leaves the tail of that day unread.
+  // clock, but nothing has covered the days it missed. A missing value is "no known coverage",
+  // never a fallback to the last attempt: a first install or an older progress file has no
+  // successful day yet.
+  const recentDay = previous?.recentDay ?? null;
+  const gap = recentDay === null || recentDay <= dayBefore(today, GAP_DAYS);
+  const resetDoneToday = previous?.gapResetDay === today;
+  if (gap && !resetDoneToday) {
+    // A day at or before the day before yesterday was never read by a complete recent pass, so
+    // every conversation inside the sweep has to be read again, including the ones already
+    // marked covered. The reset happens once per day: repeating it every half hour would keep
+    // the batch on the same newest conversations and starve the rest.
     covered = {};
     resume = {};
   }
@@ -191,9 +200,20 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
       log(`could not read the timeline of ${conversation.id} for the backfill`, error);
       read = null;
     }
+    if (read?.stale) {
+      // The host rebuilt the timeline: the stored position can never work again. Drop it and
+      // read from the tail once, now; the decision key makes the repeated rows harmless.
+      delete resume[conversation.id];
+      try {
+        read = await readTurns(paseo.agents, conversation.id, window.from, BACKFILL_PAGES);
+      } catch (error) {
+        log(`could not re-read the timeline of ${conversation.id} from its tail`, error);
+        read = null;
+      }
+    }
     // A failed read leaves the conversation open; marking it covered is what would make a
     // missing decision permanent.
-    if (!read) continue;
+    if (!read || read.stale) continue;
     let found: DecisionRecord[];
     try {
       found = decisionsOfConversation(conversation, read.turns, window.from, window.until);
@@ -213,8 +233,10 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
     }
     decisions.push(...found);
     if (!read.complete) {
+      // A page that timed out without a new position keeps the old one: the next run tries the
+      // same place again instead of starting the conversation over.
       if (read.resumeCursor) resume[conversation.id] = { epoch: read.resumeCursor.epoch, seq: read.resumeCursor.seq };
-      else delete resume[conversation.id];
+      else if (!read.timedOut) delete resume[conversation.id];
       continue;
     }
     covered[conversation.id] = window.from;
@@ -226,6 +248,7 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
     windowDays,
     lastRunAt: options.now,
     recentDay: options.recentComplete === false ? previous?.recentDay ?? null : today,
+    gapResetDay: gap && !resetDoneToday ? today : previous?.gapResetDay ?? null,
     covered,
     resume,
   });
@@ -263,9 +286,9 @@ export async function backfillStatus(
   const previous = stored.progress;
   const today = zoneDayKey(nowMs, timeZone);
   const recentDay = previous?.recentDay ?? null;
-  // A recent pass that has not completed for two days leaves days no pass read: the sweep
-  // will read them again, so the days it covers are not settled yet.
-  const gap = recentDay !== null && recentDay <= dayBefore(today, GAP_DAYS);
+  // A recent pass that has not completed for two days leaves days no pass read, and no
+  // successful day at all is the same state: the days the sweep covers are not settled yet.
+  const gap = recentDay === null || recentDay <= dayBefore(today, GAP_DAYS);
   const covered = !gap && previous && previous.windowDays === windowDays ? previous.covered : {};
   const waiting = pendingConversations(conversations, covered, window.from);
   return { fromDay: window.fromDay, pendingThroughDay: pendingThroughDay(waiting, window.lastDay, timeZone) };

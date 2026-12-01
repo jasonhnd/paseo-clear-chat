@@ -16,9 +16,20 @@ import {
  * same option-card reader the card uses, so a question title, a letter and an option's own text
  * mean the same thing here as on screen.
  *
- * A letter is never guessed: a numbered answer that names no question, or a letter the question
- * does not offer, is kept as `unmatched` with the person's own words and the letter alone.
- * A bare letter belongs to the first question only when the reply asked exactly one.
+ * What counts as an answer, in one place:
+ * - a question number, then any run of spaces and the list punctuation people use
+ *   (`. 。 ) ） 、 - : ：`), then a letter: `1A`, `1 A`, `1. A`, `1）A`, `1) A`, `1、A`, `1-A`, `1：A`;
+ * - the letter must be one the question really offers, or the card's own "write my own" slot in
+ *   the card's own block layout (`1I` then a blank line then `1I：` and the text);
+ * - after the letter: end of message, whitespace, punctuation, or another number+letter. A
+ *   letter that runs straight into more letters is the start of a word, not an answer;
+ * - a letter no question offers, with a space after the number (`1 I think …`) or with no
+ *   number at all (a bare `i`), is ordinary prose. Written tight (`1H`) it is kept unmatched,
+ *   because it is unmistakably an answer to something;
+ * - a bare letter counts only when the whole message is that letter (punctuation allowed) and
+ *   the reply asked exactly one question.
+ * A letter is never guessed: a numbered answer that names no question is kept as `unmatched`
+ * with the person's own words and the letter alone.
  *
  * Title preference: the bold `**1）…**` line an agent writes above its options is the title,
  * the last such line before those option lines; a numbered body list earlier in the reply does
@@ -89,7 +100,9 @@ export interface ExchangeInput {
 }
 
 // Newlines and colons separate answers too: people write `1A\n2B` and `1A: 2B`.
-const SEPARATORS = /[ \t\u3000\r\n,，、;；.。:：|/]+/;
+const SEPARATORS = /[ \t\u3000\r\n,，、;；.。:：|/\-()（）]+/;
+/** What may sit between a question number and its letter: spaces and list punctuation. */
+const NUMBER_GAP = /[ \t\u3000.。、:：\-()）]+/;
 const TERMINAL = /[.。!！?？]+/;
 const DIGIT = /[0-9０-９]/;
 // A-Z, because a card's "write my own" slot is the letter after its last option: a question
@@ -115,10 +128,12 @@ function skipSeparators(value: string, index: number): number {
   return cursor;
 }
 
-function skipSpaces(value: string, index: number): number {
+function skipNumberGap(value: string, index: number): number {
   let cursor = index;
-  while (cursor < value.length && (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\u3000")) {
-    cursor += 1;
+  while (cursor < value.length) {
+    const match = NUMBER_GAP.exec(value.slice(cursor));
+    if (!match || match.index !== 0) break;
+    cursor += match[0].length;
   }
   return cursor;
 }
@@ -146,7 +161,7 @@ function letterAt(value: string, index: number): string | null {
 /** What may follow a letter for it to be a token rather than the start of a word. */
 function isTokenEnd(char: string | undefined): boolean {
   if (char === undefined) return true;
-  return " \t\u3000\r\n,，、;；:：.。|/()）".includes(char) || DIGIT.test(char);
+  return " \t\u3000\r\n,，、;；:：.。|/-()）".includes(char) || DIGIT.test(char);
 }
 
 /** The note in parentheses directly after a letter, and where it ends. */
@@ -204,7 +219,7 @@ export function parseAnswerText(text: string): ParsedAnswer | null {
   while (index < head.length) {
     let cursor = skipSeparators(head, index);
     const number = numberAt(head, cursor);
-    if (number) cursor = skipSpaces(head, number.next);
+    if (number) cursor = skipNumberGap(head, number.next);
     const letter = letterAt(head, cursor);
     if (!letter) break;
     // `1 I think …` and `1I` are the same token to the eye but not to a reader: the card and a
@@ -214,9 +229,10 @@ export function parseAnswerText(text: string): ParsedAnswer | null {
     const after = cursor + 1;
     if (!isTokenEnd(head[after])) break;
     if (number === null) {
-      // A bare letter is only an answer when nothing but punctuation or a note follows it.
+      // A bare letter is only an answer when the whole message is that letter, with at most
+      // closing punctuation after it.
       const tail = head.slice(after).trim();
-      const bare = tail === "" || TERMINAL.test(tail) || /^[(（]/.test(tail);
+      const bare = tail === "" || TERMINAL.test(tail);
       if (!bare) break;
     }
     let note: string | null = null;
@@ -353,9 +369,12 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
     if (used.has(index)) continue;
     const question = set.questions[index]!;
     const option = question.options.find(candidate => candidate.letter === part.letter);
-    const custom = part.letter === customAnswerLetter(question);
+    // The "write my own" slot is only an answer in the card's own block layout; the same letter
+    // in a plain sentence is prose.
+    const custom = part.letter === customAnswerLetter(question) && part.custom !== null;
     if (!option && !custom) {
-      // `1 I think …` and a bare `i` name nothing the card offers: both are ordinary prose.
+      // A letter no question offers names nothing: `1 I think …` and a bare `i` are prose, and
+      // only a tightly written `1H` is kept as an unmistakable answer to something.
       if (part.spaced || part.number === null) continue;
     }
     if (option) {

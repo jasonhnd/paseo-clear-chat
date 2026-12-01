@@ -56,7 +56,7 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   const from = zoneDayBounds(yesterday, timeZone).from;
   const until = zoneDayBounds(today, timeZone).until;
 
-  const { conversations } = await listHistoryConversations(paseo);
+  const { conversations, directoryPartial } = await listHistoryConversations(paseo);
   const active = conversations.filter(conversation => conversation.lastActiveAt >= from);
   // The slow sweep runs even when nothing was active in the last two days: the past it is
   // filling in does not depend on today.
@@ -78,8 +78,13 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   if (rows.length > 0) await archive.mergeRecent(rows);
 
   const scan = await collectDecisions(paseo, { from, until, conversations, log });
-  if (scan.decisions.length > 0) await archive.mergeDecisions(scan.decisions);
-  const recentComplete = !scan.directoryError && scan.skipped === 0 && scan.partial === 0 && scan.deferred === 0;
+  // The day only counts as read when what it found is on disk: a shard that could not be
+  // written leaves the day unread, and the sweep must re-read it later.
+  const stored = scan.decisions.length > 0
+    ? await archive.mergeDecisions(scan.decisions)
+    : { cacheError: false };
+  const recentComplete = !stored.cacheError && !scan.directoryError
+    && scan.skipped === 0 && scan.partial === 0 && scan.deferred === 0 && !directoryPartial;
   const backfill = await runDecisionBackfill({
     archive, paseo, conversations, now, batchSize: options.backfillBatchSize, timeZone, log, recentComplete,
   });

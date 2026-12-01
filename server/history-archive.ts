@@ -151,6 +151,8 @@ export interface BackfillProgress {
   lastRunAt: number;
   /** The last local day the recent pass read completely; the gap is measured from it. */
   recentDay?: string | null;
+  /** The local day the gap reset was last applied, so it happens once a day, not every run. */
+  gapResetDay?: string | null;
   /** Conversation id -> the window start its sweep covered. */
   covered: Record<string, number>;
   /** Conversations whose read stopped early, and where the next run must resume. */
@@ -361,6 +363,7 @@ export class HistoryArchive {
             windowDays: record.windowDays,
             lastRunAt: record.lastRunAt,
             recentDay: typeof record.recentDay === "string" ? record.recentDay : null,
+            gapResetDay: typeof record.gapResetDay === "string" ? record.gapResetDay : null,
             covered,
             resume,
           },
