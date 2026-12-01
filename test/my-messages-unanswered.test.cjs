@@ -980,6 +980,38 @@ test("a stale refresh with no rows also wins over the unchecked count", async t 
   assert.equal(fixture.one(tree, "my-messages-unanswered-incomplete"), undefined);
 });
 
+test("a static empty snapshot marked stale draws the block", async t => {
+  const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] }, storeRedraw: true });
+  const clock = h.load("client/my-messages-clock.ts");
+  clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
+  t.after(() => {
+    h.unmount();
+    h.dispose();
+    clock.setMyMessagesTimers(null);
+  });
+  const Component = h.load("client/components/my-messages-unanswered.tsx").MyMessagesUnanswered;
+  const props = {
+    feed: staticFeed({
+      status: "ready",
+      rows: [],
+      unchecked: [],
+      directoryPartial: false,
+      stale: true,
+    }),
+    tokens: h.tokens,
+    t: key => key,
+    compact: false,
+  };
+  h.draw({ type: Component, props });
+  const tree = h.draw({ type: Component, props });
+  assert.ok(h.nodes(tree, node => node.props.testID === "my-messages-unanswered")[0],
+    "a stale refresh with no rows must draw the block");
+  const stale = h.nodes(tree, node => node.props.testID === "my-messages-unanswered-stale")[0];
+  assert.ok(stale, "the one sentence is the stale notice");
+  assert.equal(h.text(stale), "myMessages.unanswered.stale");
+  assert.equal(h.nodes(tree, node => node.props.testID === "my-messages-unanswered-toggle")[0], undefined);
+});
+
 test("a row that appears after the block was hidden shows its real age on the first frame", async t => {
   let result = unansweredResult([screenRow(0, FROZEN - 2 * HOUR)]);
   const fixture = screenFixture(t, { unanswered: async () => result });
