@@ -229,9 +229,29 @@ test("a letter the question does not offer stays unmatched and names the questio
   assert.equal(decisions[0].optionText, null);
 });
 
-test("an answer-shaped message with no card before it is not a decision", () => {
-  assert.deepEqual(exchange(null, "1A 2B"), []);
-  assert.deepEqual(exchange("just chatting about the plan", "1A 2B"), []);
+test("an answer with no card in reach is kept unmatched, and a bare letter is not", () => {
+  const none = exchange(null, "1A 2B");
+  assert.deepEqual(none.map(decision => [decision.question, decision.letter, decision.unmatched]),
+    [[1, "A", true], [2, "B", true]]);
+  const plain = exchange("just chatting about the plan", "1A 2B");
+  assert.deepEqual(plain.map(decision => [decision.question, decision.letter, decision.unmatched]),
+    [[1, "A", true], [2, "B", true]]);
+  assert.deepEqual(exchange(null, "a"), [], "a bare letter without a card is chat");
+});
+
+test("an answer looks back through a few replies for its card", () => {
+  const at = { at: 1, agentId: "a", title: "t", messageId: "m" };
+  const oneBack = ledger.decisionsFromExchange({ ...at, replyTexts: ["just a note", TWO_QUESTIONS], messageText: "1A" });
+  assert.deepEqual(oneBack.map(decision => [decision.question, decision.letter, decision.unmatched]), [[1, "A", false]]);
+
+  const threeBack = ledger.decisionsFromExchange({ ...at, replyTexts: ["d", "c", "b", TWO_QUESTIONS], messageText: "1A" });
+  assert.deepEqual(threeBack.map(decision => [decision.question, decision.letter, decision.unmatched]), [[1, "A", false]]);
+
+  const fourBack = ledger.decisionsFromExchange({ ...at, replyTexts: ["e", "d", "c", "b", TWO_QUESTIONS], messageText: "1A" });
+  assert.deepEqual(fourBack.map(decision => [decision.question, decision.unmatched]), [[1, true]]);
+
+  const bare = ledger.decisionsFromExchange({ ...at, replyTexts: ["e", "d", "c", "b", TWO_QUESTIONS], messageText: "a" });
+  assert.deepEqual(bare, []);
 });
 
 test("a custom answer keeps the person's own text and is read as the card's layout", () => {

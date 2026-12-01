@@ -1,5 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
-import { decisionsFromExchange, type DecisionRecord } from "../shared/decision-ledger";
+import { decisionsFromExchange, parseAnswerText, type DecisionRecord } from "../shared/decision-ledger";
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
@@ -184,6 +184,9 @@ export async function readTurns(
 }
 
 /** Every decision one conversation made inside the window. */
+/** How many replies further back an answer may look for its card (rule 7). */
+export const REPLY_LOOKBACK = 3;
+
 export function decisionsOfConversation(
   conversation: { id: string; title?: string | null },
   turns: readonly Turn[],
@@ -191,17 +194,21 @@ export function decisionsOfConversation(
   until: number,
 ): DecisionRecord[] {
   const decisions: DecisionRecord[] = [];
-  let reply: Turn | null = null;
+  // The nearest few agent replies, newest last. They are what an answer looks back through
+  // when the agent said something else in between; the cap keeps one long run of agent turns
+  // from being carried forever.
+  const replies: string[] = [];
   for (const turn of turns) {
     if (turn.kind === "assistant") {
-      reply = turn;
+      replies.push(turn.text);
+      if (replies.length > REPLY_LOOKBACK + 1) replies.shift();
       continue;
     }
     if (turn.at < from || turn.at >= until) continue;
     const classified = classifyUserMessage(turn.text);
     if (classified.kind !== "human") continue;
     for (const row of decisionsFromExchange({
-      replyText: reply?.text ?? null,
+      replyTexts: [...replies].reverse(),
       messageText: classified.text,
       at: turn.at,
       agentId: conversation.id,
@@ -210,6 +217,9 @@ export function decisionsOfConversation(
     })) {
       decisions.push({ ...row, key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
     }
+    // Rule 7's barrier: a later answer never looks past an earlier one, so the replies seen so
+    // far stop being available once this message was itself an answer.
+    if (parseAnswerText(classified.text)) replies.length = 0;
   }
   return decisions;
 }

@@ -37,6 +37,13 @@ import {
  *    unmatched record that says how many questions it could have meant.
  * 6. Anything before the answer is not an answer: `选 A` and `就 B 吧` are not read. (Known
  *    limitation; the release notes must say so.)
+ * 7. Pairing: the answer belongs to the card in the nearest agent reply before it. When that
+ *    reply carries no questions (the agent said something else in between), up to three more
+ *    replies back are tried and the nearest one that carries a card is used. The look-back
+ *    stops at another of the person's own answers: a later answer never reaches past an
+ *    earlier one. When no reply in reach carries a card, the message is still recorded as an
+ *    unmatched answer (`answered 1A (question not matched)`) so it is never silently lost -
+ *    except a bare letter, which without a card is far more likely to be ordinary chat.
  * A letter is never guessed: a numbered answer that names no question is kept as `unmatched`
  * with the person's own words and the letter alone.
  *
@@ -104,7 +111,9 @@ export interface DecisionRecord extends DecisionRow {
 
 export interface ExchangeInput {
   /** The nearest agent reply before the message; null when there is none. */
-  replyText: string | null;
+  replyText?: string | null;
+  /** Agent replies before the message, nearest first, for the look-back in rule 7. */
+  replyTexts?: readonly string[];
   /** The person's message. */
   messageText: string;
   at: number;
@@ -130,6 +139,8 @@ const BARE_LETTER = /^[\s\p{P}]*([A-Za-zＡ-Ｚａ-ｚ])[\s\p{P}]*$/u;
 // with A-H options answers I. Options themselves stay A-H; anything else is unmatched.
 const LETTER = /^[A-Za-zＡ-Ｚａ-ｚ]$/;
 const MAX_ANSWER_NUMBER = 99;
+/** How many replies further back an answer may look for the card that asked it. */
+export const MAX_REPLY_LOOKBACK = 3;
 
 /** `A`-`Z`, full-width included, always upper case. */
 function normalizedLetter(raw: string): string {
@@ -311,6 +322,30 @@ export function parseAnswerText(text: string): ParsedAnswer | null {
     prose: null,
     bare: true,
   };
+}
+
+/** Answers kept without a card: the letter and the words, nothing guessed. */
+function unmatchedWithoutCard(parsed: ParsedAnswer, input: ExchangeInput): DecisionRow[] {
+  const rows: DecisionRow[] = [];
+  const last = parsed.parts.length - 1;
+  for (const [index, part] of parsed.parts.entries()) {
+    if (part.number === null) continue;
+    rows.push({
+      at: input.at,
+      agentId: input.agentId,
+      title: input.title,
+      messageId: input.messageId,
+      question: part.number,
+      questionTitle: null,
+      letter: part.letter,
+      optionText: null,
+      note: part.note ?? (index === last ? parsed.prose ?? null : null),
+      source: "typed",
+      unmatched: true,
+      text: input.messageText,
+    });
+  }
+  return rows;
 }
 
 /** The letter a card adds after the last option for a custom answer. */
@@ -517,12 +552,26 @@ function cardLayout(set: OptionQuestionSet, resolved: readonly ResolvedPart[], m
  * an answer-shaped message with no card before it is ordinary chat, not a decision.
  */
 export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
-  const reply = input.replyText;
-  if (!reply) return [];
-  const set = parseOptionQuestions(reply);
-  if (!set) return [];
   const parsed = parseAnswerText(input.messageText);
   if (!parsed) return [];
+  // The nearest reply, plus at most three further back (rule 7).
+  const replies = (input.replyTexts ?? (input.replyText ? [input.replyText] : [])).slice(0, MAX_REPLY_LOOKBACK + 1);
+  // Rule 7: the nearest reply that carries a card wins; the scan already stopped the list at
+  // another of the person's answers and at the look-back limit.
+  let reply: string | null = null;
+  let set: ReturnType<typeof parseOptionQuestions> = null;
+  for (const candidate of replies) {
+    const candidateSet = parseOptionQuestions(candidate);
+    if (!candidateSet) continue;
+    reply = candidate;
+    set = candidateSet;
+    break;
+  }
+  if (!set || reply === null) {
+    // No card in reach. An answer that names a question is still the person's decision, so it
+    // is kept unmatched; a bare letter without a card is ordinary chat.
+    return parsed.bare ? [] : unmatchedWithoutCard(parsed, input);
+  }
   const resolved = resolveParts(set, parsed);
   if (resolved.length === 0) return [];
   const titles = questionTitles(reply, set);

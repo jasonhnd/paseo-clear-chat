@@ -235,3 +235,51 @@ test("a page call that outlives the deadline stops the scan inside the budget", 
   assert.equal(result.partial, 1, "the timed-out conversation is not settled");
 });
 
+
+test("the scan looks back for the card and stops at another answer", async () => {
+  const note = "The draft is ready.";
+  const build = (entries) => fakePaseo([agent("a")], { a: [entries] });
+  const run = async paseo => (await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL })).decisions
+    .map(decision => [decision.question, decision.letter, decision.unmatched]);
+
+  // The card is one reply back, with an ordinary reply in between.
+  assert.deepEqual(await run(build([
+    entry("assistant", REPLY, CARD_AT - 180, 1),
+    entry("assistant", note, CARD_AT - 120, 2),
+    entry("user", "1A 2B", ANSWER_AT, 3),
+  ])), [[1, "A", false], [2, "B", false]]);
+
+  // Three replies back still reaches it.
+  assert.deepEqual(await run(build([
+    entry("assistant", REPLY, CARD_AT - 240, 1),
+    entry("assistant", "b", CARD_AT - 200, 2),
+    entry("assistant", "c", CARD_AT - 160, 3),
+    entry("assistant", note, CARD_AT - 120, 4),
+    entry("user", "1A", ANSWER_AT, 5),
+  ])), [[1, "A", false]]);
+
+  // Four replies back is too far: the answer is kept unmatched, not dropped.
+  assert.deepEqual(await run(build([
+    entry("assistant", REPLY, CARD_AT - 300, 1),
+    entry("assistant", "b", CARD_AT - 260, 2),
+    entry("assistant", "c", CARD_AT - 220, 3),
+    entry("assistant", "d", CARD_AT - 180, 4),
+    entry("assistant", note, CARD_AT - 140, 5),
+    entry("user", "1A", ANSWER_AT, 6),
+  ])), [[1, "A", true]]);
+
+  // An earlier answer is a wall: the second one does not reach past it to the card.
+  assert.deepEqual((await run(build([
+    entry("assistant", REPLY, CARD_AT - 300, 1),
+    entry("assistant", note, CARD_AT - 240, 2),
+    entry("user", "1A", CARD_AT - 200, 3),
+    entry("assistant", note, CARD_AT - 160, 4),
+    entry("user", "2B", ANSWER_AT, 5),
+  ]))).slice(-2), [[1, "A", false], [2, "B", true]]);
+
+  // A bare letter with no card in reach is chat, not a decision.
+  assert.deepEqual(await run(build([
+    entry("assistant", note, CARD_AT - 120, 1),
+    entry("user", "a", ANSWER_AT, 2),
+  ])), []);
+});
