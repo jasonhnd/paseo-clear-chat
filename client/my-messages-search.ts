@@ -32,6 +32,12 @@ export interface MyMessagesSearchState {
   truncated: boolean;
   unreadableMonths: readonly string[];
   archiveError: boolean;
+  /** Some conversations the calendar reaches through their timeline were not fully read. */
+  timelinePartial: boolean;
+  /** Months whose messages are stored as counts only; their text cannot be searched. */
+  countOnlyMonths: readonly string[];
+  /** The decision sweep still covers older days, so decision hits may be short. */
+  decisionBackfillPending: boolean;
 }
 
 export interface MyMessagesSearch {
@@ -58,6 +64,9 @@ const IDLE: MyMessagesSearchState = {
   truncated: false,
   unreadableMonths: [],
   archiveError: false,
+  timelinePartial: false,
+  countOnlyMonths: [],
+  decisionBackfillPending: false,
 };
 
 export function createMyMessagesSearch(
@@ -113,6 +122,9 @@ export function createMyMessagesSearch(
         truncated: answer.snapshot.truncated,
         unreadableMonths: answer.snapshot.unreadableMonths,
         archiveError: answer.snapshot.archiveError,
+        timelinePartial: answer.snapshot.timelinePartial,
+        countOnlyMonths: answer.snapshot.countOnlyMonths,
+        decisionBackfillPending: answer.snapshot.decisionBackfillPending,
       });
       return;
     }
@@ -124,6 +136,9 @@ export function createMyMessagesSearch(
       truncated: false,
       unreadableMonths: [],
       archiveError: false,
+      timelinePartial: false,
+      countOnlyMonths: [],
+      decisionBackfillPending: false,
     });
   }
 

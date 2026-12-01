@@ -1,8 +1,9 @@
 import React from "react";
-import { FlatList, Pressable, ScrollView, Text, View } from "react-native";
+import { FlatList, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { formatClock, localDateKey } from "../../shared/local-day";
 import { formatDecisionCopy } from "../../shared/decision-ledger";
+import type { HistorySearchHit } from "../../shared/history-search";
 import { messages } from "../messages";
 import { useMyMessageActions, type MyMessagesComposerHost } from "../my-messages-actions";
 import {
@@ -76,6 +77,29 @@ export function MyMessagesCalendarScreen({
   const searchState = React.useSyncExternalStore(search.subscribe, search.getState);
   // `idle` is the calendar's own state, and a host without the method never leaves it.
   const searchActive = searchState.status !== "idle" && searchState.status !== "unsupported";
+  // A host that explicitly says it has no search method (an older daemon, an unknown-method
+  // code) loses the box instead of showing one that can only fail.
+  const searchVisible = searchAvailable && searchState.status !== "unsupported";
+  // Escape must work after focus leaves the input (Copy, Quote, a date, the calendar). The
+  // screen listens on the web root as well as on the input; the input path is the one a
+  // native host can deliver, the root path is what an unfocused web page sees.
+  const rootRef = React.useRef<HTMLElement | null>(null);
+  const searchActiveRef = React.useRef(searchActive);
+  searchActiveRef.current = searchActive;
+  React.useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const node = rootRef.current;
+    if (!node || typeof node.addEventListener !== "function") return;
+    const listener = (event: KeyboardEvent) => {
+      if (!searchActiveRef.current || event.isComposing) return;
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      search.clear();
+      setSearchDraft("");
+    };
+    node.addEventListener("keydown", listener);
+    return () => node.removeEventListener("keydown", listener);
+  }, [search]);
 
   React.useEffect(() => { setVisibleMonth(monthKeyOfDay(selectedDay)); }, [selectedDay]);
 
@@ -102,12 +126,53 @@ export function MyMessagesCalendarScreen({
     search.clear();
   }
 
-  function openSearchConversation(agentId: string, text: string) {
+  function openSearchConversation(hit: HistorySearchHit) {
     if (openAgent) {
-      openAgent({ agentId, serverId: host.id });
+      openAgent({ agentId: hit.agentId, serverId: host.id });
       return;
     }
-    void copy(text, isEmptyMessageText(text));
+    // Without navigation a decision row copies the same words its Copy control does, not the
+    // bare "1B" answer.
+    if (hit.kind === "decision") {
+      const words = decisionCopy(hit);
+      if (words !== null) {
+        void copy(words, false);
+        return;
+      }
+    }
+    void copy(hit.text, isEmptyMessageText(hit.text));
+  }
+
+  /** The decision card's copy text: question, chosen option and any note. */
+  function decisionCopy(hit: HistorySearchHit): string | null {
+    if (!hit.decision) return null;
+    const title = hit.title?.trim() ? hit.title : t("myMessages.screenUntitled");
+    return formatDecisionCopy(
+      hit.decision,
+      localDateKey(hit.at),
+      formatClock(hit.at),
+      title,
+      {
+        chose: (letter, text) => t("myMessages.decisions.copyChoice", { letter, text }),
+        unmatched: value => t("myMessages.decisions.copyUnmatched", { answer: value }),
+        note: value => t("myMessages.decisions.copyNote", { note: value }),
+      },
+    );
+  }
+
+  function handleScreenKeyDown(event: {
+    key?: string;
+    nativeEvent?: { key?: string; isComposing?: boolean };
+    isComposing?: boolean;
+    preventDefault?: () => void;
+  }): void {
+    if (!searchActive) return;
+    // An IME uses Escape to cancel a candidate; that must not clear the whole query.
+    if (event.isComposing === true || event.nativeEvent?.isComposing === true) return;
+    const key = event.nativeEvent?.key ?? event.key;
+    if (key !== "Escape") return;
+    event.preventDefault?.();
+    clearSearch();
   }
 
   /**
@@ -519,40 +584,42 @@ export function MyMessagesCalendarScreen({
       locale={locale}
       compact={layout.compact}
       untitled={t("myMessages.screenUntitled")}
-      onOpen={hit => openSearchConversation(hit.agentId, hit.text)}
+      onOpen={openSearchConversation}
       onJumpDay={jumpToSearchDay}
       onCopy={hit => {
         // A decision copies like the day's decision card does: the question, the chosen
         // option and any note, not the bare "1B" message.
-        if (hit.kind === "decision" && hit.decision) {
-          const title = hit.title?.trim() ? hit.title : t("myMessages.screenUntitled");
-          const decisionCopy = formatDecisionCopy(
-            hit.decision,
-            localDateKey(hit.at),
-            formatClock(hit.at),
-            title,
-            {
-              chose: (letter, text) => t("myMessages.decisions.copyChoice", { letter, text }),
-              unmatched: value => t("myMessages.decisions.copyUnmatched", { answer: value }),
-              note: value => t("myMessages.decisions.copyNote", { note: value }),
-            },
-          );
-          void copy(decisionCopy, false);
+        const words = hit.kind === "decision" ? decisionCopy(hit) : null;
+        if (words !== null) {
+          void copy(words, false);
           return;
         }
         void copy(hit.text, isEmptyMessageText(hit.text));
       }}
       onQuote={hit => {
-        void quote(hit.text, hit.agentId, openAgent
+        // The same words the Copy control uses, so a decision quotes as a decision rather
+        // than as the bare "1B" answer.
+        const words = hit.kind === "decision" ? decisionCopy(hit) : null;
+        void quote(words ?? hit.text, hit.agentId, openAgent
           ? () => openAgent({ agentId: hit.agentId, serverId: host.id })
           : undefined);
       }}
     />
   );
 
+  const searchScroller = layout.compact ? searchPanel : (
+    <ScrollView
+      testID="my-messages-search-scroll"
+      style={{ flex: 1, minHeight: 0 }}
+      contentContainerStyle={{ gap: 8, paddingBottom: padding }}
+    >
+      {searchPanel}
+    </ScrollView>
+  );
+
   const listColumn = searchActive ? (
     <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
-      {searchPanel}
+      {searchScroller}
     </View>
   ) : (
     <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
@@ -700,8 +767,15 @@ export function MyMessagesCalendarScreen({
   );
 
   return (
-    <View style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}>
-      {searchAvailable ? (
+    <View
+      testID="my-messages-screen-root"
+      ref={rootRef as unknown as React.Ref<View>}
+      {...(Platform.OS === "web"
+        ? { onKeyDown: handleScreenKeyDown } as Record<string, unknown>
+        : {})}
+      style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}
+    >
+      {searchVisible ? (
         <MyMessagesSearchBox
           value={searchDraft}
           onChange={changeSearch}
@@ -764,8 +838,8 @@ export function MyMessagesCalendarScreen({
             style={{ flex: 1 }}
             contentContainerStyle={{ gap: 6 }}
           >
-            {calendarBlock}
-            {showMonthPanel && layout.compact ? (
+            {searchActive ? null : calendarBlock}
+            {!searchActive && showMonthPanel && layout.compact ? (
               <MonthPanel
                 title={panelTitle}
                 summary={panelSummary}

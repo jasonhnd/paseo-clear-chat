@@ -69,13 +69,34 @@ function agentEntry(overrides = {}) {
   };
 }
 
-function fakePaseo(pages) {
+function fakePaseo(pages, timelines = new Map(), failing = new Set()) {
   return {
     agents: {
       async list(options) {
         const cursor = options.page?.cursor;
         const index = typeof cursor === "string" ? Number(cursor.replace(/^c/, "")) : 0;
         return pages[index];
+      },
+      ref(id) {
+        let reads = 0;
+        return {
+          timeline: {
+            async refetch() {
+              if (failing.has(id)) throw new Error("timeline unavailable");
+              const script = timelines.get(id) ?? [{ entries: [], hasOlder: false }];
+              const page = script[Math.min(reads, script.length - 1)];
+              reads += 1;
+              return {
+                entries: page.entries ?? [],
+                hasOlder: page.hasOlder ?? false,
+                error: null,
+                gap: false,
+                staleCursor: false,
+                startCursor: page.startCursor ?? null,
+              };
+            },
+          },
+        };
       },
     },
   };
@@ -122,15 +143,15 @@ function register(t, options) {
   return handlers;
 }
 
-function directoryPage() {
+function directoryPage(entries = [agentEntry()]) {
   return {
-    entries: [agentEntry()],
+    entries,
     pageInfo: { hasMore: false, nextCursor: null },
   };
 }
 
-async function search(handlers, query, timeZone = "UTC") {
-  return handlers.get("history.search")({ query, timeZone }, { paseo: fakePaseo([directoryPage()]) });
+async function search(handlers, query, timeZone = "UTC", paseo = fakePaseo([directoryPage()])) {
+  return handlers.get("history.search")({ query, timeZone }, { paseo });
 }
 
 test("the search contract names the method and rejects malformed input", () => {
@@ -139,7 +160,8 @@ test("the search contract names the method and rejects malformed input", () => {
   assert.equal(contracts.historySearchInputSchema.safeParse({ query: "", timeZone: "UTC" }).success, false);
   assert.equal(contracts.historySearchInputSchema.safeParse({ query: "hello" }).success, false);
   assert.equal(contracts.historySearchResultSchema.safeParse({
-    total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false, searchMs: 1,
+    total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false,
+    timelinePartial: false, countOnlyMonths: [], decisionBackfillPending: false, matchMs: 1,
   }).success, true);
   assert.equal(contracts.SEARCH_RESULT_LIMIT, 200);
   assert.equal(contracts.SEARCH_MIN_CHARS, 2);
@@ -290,4 +312,159 @@ test("a query shorter than two characters searches nothing", async t => {
   assert.equal(result.total, 0);
   assert.deepEqual(result.results, []);
   assert.equal(result.truncated, false);
+});
+
+function timelineEntry(text, at, seq = 1) {
+  return { item: { type: "user_message", text }, timestamp: new Date(at).toISOString(), seqStart: seq };
+}
+
+test("a message the calendar reaches through a timeline is found by search", async t => {
+  const hermes = createRoot(t, [{
+    sessionId: "s1", text: "hermes yesterday note", at: Date.UTC(2026, 2, 14, 1, 0, 0),
+  }]);
+  const at = Date.UTC(2026, 2, 15, 0, 30, 0);
+  const entries = [
+    agentEntry(),
+    agentEntry({
+      id: "claude-agent", title: "Claude build", provider: "claude",
+      runtimeInfo: { sessionId: null },
+      updatedAt: new Date(at).toISOString(), lastUserMessageAt: new Date(at).toISOString(),
+    }),
+  ];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle from claude", at)], hasOlder: false }],
+  ]]);
+  const paseo = fakePaseo([directoryPage(entries)], timelines);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+
+  const result = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(result.total, 1, "the message the day page shows is searchable");
+  assert.equal(result.results[0].agentId, "claude-agent");
+  assert.equal(result.results[0].title, "Claude build");
+  assert.equal(result.timelinePartial, false);
+});
+
+test("a timeline read that stops short is reported instead of called complete", async t => {
+  const hermes = createRoot(t, []);
+  const at = Date.UTC(2026, 2, 15, 0, 30, 0);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(at).toISOString(), lastUserMessageAt: new Date(at).toISOString(),
+  })];
+  // hasOlder with no startCursor: the pass cannot continue, so the read is partial.
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle from claude", at)], hasOlder: true }],
+  ]]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const partial = await search(handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(partial.total, 1, "the page that was read still answers");
+  assert.equal(partial.timelinePartial, true, "the unread pages are reported");
+
+  const failing = await search(
+    handlers, "needle", "UTC", fakePaseo([directoryPage(entries)], new Map(), new Set(["claude-agent"])),
+  );
+  assert.equal(failing.total, 0);
+  assert.equal(failing.timelinePartial, true, "a conversation that cannot be read is reported");
+});
+
+test("NFKC composes across code points and the highlight maps back to the original text", () => {
+  const cases = [
+    { text: "cafe\u0301 au lait", query: "café", highlight: "cafe\u0301", label: "NFD accent" },
+    { text: "\uff76\uff9e\uff72\uff84\uff9e", query: "ガイド", highlight: "\uff76\uff9e\uff72\uff84\uff9e", label: "half-width kana" },
+    { text: "\u304b\u3099\u3044\u3069", query: "がいど", highlight: "\u304b\u3099\u3044\u3069", label: "combining dakuten" },
+    { text: "ΟΣ", query: "ος", highlight: "ΟΣ", label: "word-final sigma" },
+  ];
+  for (const item of cases) {
+    const result = contracts.searchHistoryRecords(
+      [{ agentId: "a", at: 1, text: item.text }], [], new Map(), item.query,
+    );
+    assert.equal(result.total, 1, item.label);
+    const hit = result.results[0];
+    assert.equal(
+      hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength),
+      item.highlight,
+      `${item.label} highlight`,
+    );
+  }
+  assert.equal(contracts.foldSearchValue("cafe\u0301"), "café");
+  assert.equal(contracts.foldSearchValue("\uff76\uff9e\uff72\uff84\uff9e"), "ガイド");
+  assert.equal(contracts.foldSearchValue("\u304b\u3099\u3044\u3069"), "がいど");
+});
+
+test("emoji clusters keep their exact highlight range", () => {
+  const text = "family 👨‍👩‍👧 and 👩🏽 here";
+  const woman = contracts.searchHistoryRecords([{ agentId: "a", at: 1, text }], [], new Map(), "👩🏽");
+  assert.equal(woman.total, 1);
+  let hit = woman.results[0];
+  assert.equal(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength), "👩🏽");
+  const family = contracts.searchHistoryRecords([{ agentId: "a", at: 1, text }], [], new Map(), "👨‍👩‍👧");
+  assert.equal(family.total, 1);
+  hit = family.results[0];
+  assert.equal(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength), "👨‍👩‍👧");
+});
+
+test("count-only archive months and an unreadable decision shard are named", async t => {
+  const hermes = createRoot(t, []);
+  const home = createHome(t);
+  const at = Date.UTC(2026, 4, 5, 3, 0, 0);
+  writeMonth(home, "2026-05", [
+    { key: "c000000000000001", sessionId: "gone-3", agentId: "agent-a", at, text: "searchable text" },
+    // A record after the month cap: identity only, no text to search.
+    { key: "c000000000000002", sessionId: "gone-3", agentId: "agent-a", at: at + 1000 },
+  ]);
+  writeDecisions(home, "2026-03", [decisionRecord()]);
+  fs.writeFileSync(join(archiveDirectory(home), "decisions-2026-04.json"), "{ this is not json");
+  const handlers = register(t, { root: hermes, home });
+
+  const result = await search(handlers, "searchable");
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.countOnlyMonths, ["2026-05"]);
+  assert.deepEqual(result.unreadableMonths, ["2026-04"]);
+  assert.equal(result.archiveError, true);
+  assert.equal(result.decisionBackfillPending, false);
+  assert.ok(result.matchMs >= 0);
+});
+
+test("a decision hit names the matched field", async t => {
+  const hermes = createRoot(t, []);
+  const home = createHome(t);
+  writeDecisions(home, "2026-03", [decisionRecord()]);
+  const handlers = register(t, { root: hermes, home });
+  const byTitle = await search(handlers, "deployment");
+  assert.equal(byTitle.results[0].matchedField, "questionTitle");
+  const byOption = await search(handlers, "friday");
+  assert.equal(byOption.results[0].matchedField, "optionText");
+});
+
+test("a partial directory still keeps the source copy and the archive-only one", async t => {
+  const at = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, [{ sessionId: "s1", text: "shared duplicate line", at }]);
+  const home = createHome(t);
+  writeMonth(home, "2026-03", [
+    { key: "a000000000000001", sessionId: "s1", agentId: "agent-a", at, text: "shared duplicate line" },
+    { key: "a000000000000002", sessionId: "gone-1", agentId: "agent-a", at, text: "shared duplicate line" },
+  ]);
+  const handlers = register(t, { root: hermes, home });
+  let calls = 0;
+  const paseo = {
+    agents: {
+      async list() {
+        calls += 1;
+        return {
+          entries: [agentEntry()],
+          pageInfo: { hasMore: true, nextCursor: `c${calls}` },
+        };
+      },
+      ref() {
+        return { timeline: { async refetch() {
+          return { entries: [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null };
+        } } };
+      },
+    },
+  };
+  const result = await search(handlers, "duplicate", "UTC", paseo);
+  assert.equal(result.total, 1, "a partial directory does not resurrect the archived copy");
 });

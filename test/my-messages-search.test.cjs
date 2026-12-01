@@ -52,18 +52,64 @@ function readySnapshot(overrides = {}) {
       snippet: "the plan needs a decision",
       matchStart: 4,
       matchLength: 4,
+      matchedField: null,
       ...(overrides.hit ?? {}),
     }],
     truncated: false,
     unreadableMonths: [],
     archiveError: false,
-    searchMs: 3,
+    timelinePartial: false,
+    countOnlyMonths: [],
+    decisionBackfillPending: false,
+    matchMs: 3,
     ...overrides,
   };
 }
 
 function status(value) {
   return Promise.resolve({ status: "ready", snapshot: value });
+}
+
+function manyHits(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    kind: "message",
+    agentId: "agent-a",
+    at: Date.UTC(2026, 2, 10, 3, 0, 0) - index * 1000,
+    title: "Project log",
+    text: `the plan item ${index}`,
+    snippet: `the plan item ${index}`,
+    matchStart: 4,
+    matchLength: 4,
+    matchedField: null,
+  }));
+}
+
+function pathTo(tree, target) {
+  if (Array.isArray(tree)) {
+    for (const child of tree) {
+      const path = pathTo(child, target);
+      if (path) return path;
+    }
+  } else if (tree && typeof tree === "object") {
+    if (tree === target) return [tree];
+    const children = pathTo(tree.props?.children, target);
+    if (children) return [tree, ...children];
+  }
+  return null;
+}
+
+/** True when a ScrollView or FlatList sits between the result node and the root. */
+function scrollableAncestor(tree, target) {
+  const path = pathTo(tree, target);
+  if (!path) return false;
+  return path.some(node => node.type === "ScrollView" || node.type === "Native.FlatList");
+}
+
+function keyEvent(key, extra = {}) {
+  const proto = { preventDefault() { this.defaultPrevented = true; } };
+  const event = Object.create(proto);
+  event.nativeEvent = { key, ...extra };
+  return event;
 }
 
 test("the controller waits for the pause, needs two characters and clears on demand", async () => {
@@ -248,12 +294,13 @@ test("the search box is at the top, searches after the pause and shows the highl
       {
         kind: "message", agentId: "agent-a", at: new Date(2026, 2, 10, 9, 30).getTime(),
         title: "Project log", text: "the plan needs a decision",
-        snippet: "the plan needs a decision", matchStart: 4, matchLength: 4,
+        snippet: "the plan needs a decision", matchStart: 4, matchLength: 4, matchedField: null,
       },
       {
         kind: "decision", agentId: "agent-a", at: new Date(2026, 2, 9, 8, 0).getTime(),
         title: "Deploy log", text: "1B",
         snippet: "Choose the deployment plan", matchStart: 15, matchLength: 10,
+        matchedField: "questionTitle",
         decision: {
           at: new Date(2026, 2, 9, 8, 0).getTime(), agentId: "agent-a", title: "Deploy log",
           question: 1, questionTitle: "Choose the deployment plan", letter: "B",
@@ -347,7 +394,7 @@ test("truncated and unreadable results say so", async t => {
   await flush();
   const tree = draw();
   assert.equal(h.text(one(tree, "my-messages-search-truncated")), "Showing the latest 200 only");
-  assert.equal(h.text(one(tree, "my-messages-search-unreadable")), "Some months could not be read.");
+  assert.equal(h.text(one(tree, "my-messages-search-unreadable")), "Some months could not be read: 2026-02.");
 });
 
 test("the placeholder is translated into all three languages", async t => {
@@ -384,4 +431,129 @@ test("the narrow page keeps the search box outside its one-page scroll", async t
   assert.ok(box && scroll);
   const inside = h.nodes(scroll, node => node === box);
   assert.equal(inside.length, 0, "the box sits above the scroll, not inside it");
+});
+
+test("the wide result list has its own scroll container", async t => {
+  const { draw, one, timers } = fixture(t, {
+    search: async () => readySnapshot({ total: 30, results: manyHits(30) }),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  const tree = draw();
+  const results = one(tree, "my-messages-search-results");
+  assert.ok(results);
+  assert.equal(scrollableAncestor(tree, results), true, "the rows sit inside a scrollable container");
+  assert.ok(one(tree, "my-messages-search-scroll"));
+});
+
+test("on a narrow page the search results replace the calendar so the count is visible", async t => {
+  const { draw, one, timers } = fixture(t, {
+    compact: true,
+    search: async () => readySnapshot({ total: 30, results: manyHits(30) }),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  const tree = draw();
+  assert.ok(one(tree, "my-messages-search-summary"));
+  assert.equal(one(tree, "my-messages-calendar-legend"), undefined, "the calendar is out of the way while searching");
+  one(draw(), "my-messages-search-clear").props.onPress();
+  assert.ok(one(draw(), "my-messages-calendar-legend"), "clearing brings the calendar back");
+});
+
+test("Escape on the page, not only in the box, returns to the calendar", async t => {
+  const { draw, one, timers } = fixture(t, { search: async () => readySnapshot() });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  assert.ok(one(draw(), "my-messages-search-results"));
+
+  const escape = keyEvent("Escape");
+  one(draw(), "my-messages-screen-root").props.onKeyDown(escape);
+  assert.equal(escape.defaultPrevented, true);
+  assert.ok(one(draw(), "my-messages-screen-summary"), "the calendar list is back");
+
+  // An IME's Escape cancels a candidate, not the query.
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  const composing = keyEvent("Escape", { isComposing: true });
+  one(draw(), "my-messages-screen-root").props.onKeyDown(composing);
+  assert.ok(one(draw(), "my-messages-search-results"), "the query survives an IME Escape");
+});
+
+test("the date control has a touch-sized target on a narrow page", async t => {
+  const { draw, one, timers } = fixture(t, {
+    compact: true,
+    search: async () => readySnapshot({ hit: { at: new Date(2026, 2, 10, 9, 30).getTime() } }),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  const date = one(draw(), "my-messages-search-date");
+  assert.equal(date.props.style.minHeight, 44);
+});
+
+test("a host that reports no search method hides the box instead of failing every search", async t => {
+  const unavailable = Object.assign(new Error("no such method"), { code: "METHOD_NOT_FOUND" });
+  const { draw, one, timers } = fixture(t, { search: async () => { throw unavailable; } });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  const tree = draw();
+  assert.equal(one(tree, "my-messages-search"), undefined);
+  assert.ok(one(tree, "my-messages-screen-summary"), "the calendar still works");
+});
+
+test("the top notices cover timeline, count-only and pending decisions", async t => {
+  const { draw, one, timers, h } = fixture(t, {
+    search: async () => readySnapshot({
+      total: 1,
+      results: manyHits(1),
+      timelinePartial: true,
+      countOnlyMonths: ["2026-05"],
+      decisionBackfillPending: true,
+    }),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  const tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-search-timeline-partial")), "Some conversations were not fully searched.");
+  assert.equal(h.text(one(tree, "my-messages-search-count-only")),
+    "Messages in 2026-05 were stored as counts only and cannot be searched.");
+  assert.equal(h.text(one(tree, "my-messages-search-decisions-pending")),
+    "Some older decisions are still being recorded.");
+});
+
+test("stopping the controller drops an answer still in flight", async () => {
+  const pending = [];
+  const timers = fakeTimers();
+  const controller = searchModule.createMyMessagesSearch(query => new Promise(resolve => {
+    pending.push({ query, resolve });
+  }), { timers });
+  let emits = 0;
+  controller.subscribe(() => { emits += 1; });
+  controller.input("query");
+  timers.runAll();
+  const before = controller.getState();
+  const countBefore = emits;
+  controller.stop();
+  pending[0].resolve({ status: "ready", snapshot: readySnapshot() });
+  await flush();
+  assert.equal(controller.getState(), before, "a stopped controller does not publish");
+  assert.equal(emits, countBefore, "listeners were released");
 });

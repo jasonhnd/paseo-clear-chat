@@ -3,16 +3,17 @@ import {
   SEARCH_MIN_CHARS,
   SEARCH_RESULT_LIMIT,
   historySearchRpc,
-  searchHistoryRecords,
+  createSearchCollector,
   searchQueryLength,
   type HistorySearchResult,
   type SearchDecisionSource,
-  type SearchMessageSource,
 } from "../shared/history-search";
 import { HistoryArchive, type ArchiveFileHooks } from "./history-archive";
+import { backfillStatus } from "./decision-backfill";
 import { listHistoryConversations } from "./history-conversations";
 import { readHistoryData } from "./history-reader";
 import { rememberPaseo } from "./paseo-handle";
+import { collectTimelineSearchMessages } from "./search-timeline";
 
 /**
  * The `history.search` method.
@@ -58,6 +59,7 @@ export function registerHistorySearch(
     files: options.files,
   });
   const log = options.log ?? defaultLog;
+  const now = options.now ?? Date.now;
   try {
     server.handle(historySearchRpc, async (input, context): Promise<HistorySearchResult> => {
       rememberPaseo(context.paseo);
@@ -70,11 +72,26 @@ export function registerHistorySearch(
         conversations.map(conversation => [conversation.id, conversation.title ?? null]),
       );
 
-      let archiveMessages: Awaited<ReturnType<HistoryArchive["read"]>> | null = null;
+      // The same rule the day RPC uses: a partial directory cannot prove a session is gone,
+      // so only a complete directory may drop an archived session.
+      const present = new Set(directoryPartial ? fast.readSessions : fast.presentSessions);
+      // Records are matched as they are read; only the newest 200 hits are kept.
+      const collector = createSearchCollector(input.query, titles, SEARCH_RESULT_LIMIT);
+      // The source goes first: when the archive and the source hold the same message, the
+      // source's copy is the one kept.
+      for (const row of fast.messages) collector.addMessage({ agentId: row.agentId, at: row.at, text: row.text });
+
+      let archiveScan: Awaited<ReturnType<HistoryArchive["scanMessages"]>> | null = null;
       let archiveDecisions: Awaited<ReturnType<HistoryArchive["readDecisions"]>> | null = null;
       let archiveError = false;
       try {
-        archiveMessages = await archive.read();
+        // Month by month: the search keeps only its own dedupe keys, not every record.
+        archiveScan = await archive.scanMessages(record => {
+          if (present.has(record.sessionId)) return;
+          if (record.text !== undefined) {
+            collector.addMessage({ agentId: record.agentId, at: record.at, text: record.text });
+          }
+        });
       } catch (error) {
         archiveError = true;
         log("could not read the message archive for search", error);
@@ -85,48 +102,45 @@ export function registerHistorySearch(
         archiveError = true;
         log("could not read the decision archive for search", error);
       }
-
-      // The same rule the day RPC uses: a partial directory cannot prove a session is gone,
-      // so only a complete directory may drop an archived session.
-      const present = new Set(directoryPartial ? fast.readSessions : fast.presentSessions);
-      const messages: SearchMessageSource[] = [];
-      const seen = new Set<string>();
-      const pushMessage = (agentId: string, at: number, text: string): void => {
-        if (!text) return;
-        const key = `${agentId}\u0000${at}\u0000${text}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-        messages.push({ agentId, at, text });
-      };
-      // The source goes first: when the archive and the source hold the same message, the
-      // source's copy is the one kept.
-      for (const row of fast.messages) pushMessage(row.agentId, row.at, row.text);
-      for (const record of archiveMessages?.messages ?? []) {
-        if (present.has(record.sessionId)) continue;
-        if (typeof record.text !== "string") continue;
-        pushMessage(record.agentId, record.at, record.text);
+      // Conversations the fast path did not cover are read through their timelines, the same
+      // way the day page reads them. Without this, a message the page shows from another
+      // provider (or a skipped database) would answer "no matches".
+      const slowIds = new Set(fast.slowConversationIds);
+      const timeline = await collectTimelineSearchMessages(
+        context.paseo,
+        conversations.filter(conversation => slowIds.has(conversation.id)),
+        { now, log },
+      );
+      for (const row of timeline.messages) {
+        collector.addMessage({ agentId: row.agentId, at: row.at, text: row.text });
       }
-      const decisions: SearchDecisionSource[] = (archiveDecisions?.decisions ?? []).map(record => ({
-        ...record,
-        title: titles.get(record.agentId) ?? record.title ?? null,
-      }));
+      for (const record of archiveDecisions?.decisions ?? []) {
+        const decision: SearchDecisionSource = {
+          ...record,
+          title: titles.get(record.agentId) ?? record.title ?? null,
+        };
+        collector.addDecision(decision);
+      }
 
-      const started = performance.now();
-      const found = searchHistoryRecords(messages, decisions, titles, input.query, SEARCH_RESULT_LIMIT);
-      const searchMs = Math.round(performance.now() - started);
+      const found = collector.finish();
+      const matchMs = found.matchMs;
       const unreadableMonths = [...new Set([
-        ...(archiveMessages?.failedMonths ?? []),
+        ...(archiveScan?.failedMonths ?? []),
         ...(archiveDecisions?.failedMonths ?? []),
       ])].sort();
+      const backfill = await backfillStatus(archive, conversations, now(), input.timeZone);
       return {
         ...found,
         unreadableMonths,
         // A shard that could not be read, or a directory that could not be listed, means the
         // answer may be short even when it can name no month.
         archiveError: archiveError
-          || archiveMessages?.cacheError === true
+          || archiveScan?.cacheError === true
           || archiveDecisions?.cacheError === true,
-        searchMs,
+        timelinePartial: timeline.partial,
+        countOnlyMonths: archiveScan?.countOnlyMonths ?? [],
+        decisionBackfillPending: backfill.pendingThroughDay !== null,
+        matchMs,
       };
     });
     return true;
@@ -136,14 +150,17 @@ export function registerHistorySearch(
 }
 
 /** A shape-valid answer for a query too short to search. */
-export function emptyAnswer(searchMs = 0): HistorySearchResult {
+export function emptyAnswer(matchMs = 0): HistorySearchResult {
   return {
     total: 0,
     results: [],
     truncated: false,
     unreadableMonths: [],
     archiveError: false,
-    searchMs,
+    timelinePartial: false,
+    countOnlyMonths: [],
+    decisionBackfillPending: false,
+    matchMs,
   };
 }
 

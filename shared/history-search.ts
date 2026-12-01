@@ -30,6 +30,7 @@ const monthSchema = z.string().regex(/^\d{4}-\d{2}$/);
 
 export const historySearchInputSchema = z.object({
   query: z.string().min(1).max(200),
+  /** The reader's zone, used for the decision-backfill hint's day boundaries. */
   timeZone: z.string().min(1).max(64),
 });
 
@@ -51,6 +52,11 @@ export const historySearchHitSchema = z.object({
   matchLength: z.number().int().positive(),
   /** Present for a decision hit, so the screen can draw the decision's own fields. */
   decision: historyDecisionSchema.optional(),
+  /**
+   * For a decision hit: which of its two searched fields the snippet came from. Null for a
+   * message hit. The screen uses it to avoid printing the matched title a second time.
+   */
+  matchedField: z.enum(["questionTitle", "optionText"]).nullable().default(null),
 });
 
 export const historySearchResultSchema = z.object({
@@ -63,8 +69,18 @@ export const historySearchResultSchema = z.object({
   unreadableMonths: z.array(monthSchema),
   /** The archive directory or one of its files failed for a reason no month names. */
   archiveError: z.boolean(),
-  /** Time the in-memory match and sort took on the daemon. */
-  searchMs: z.number().nonnegative(),
+  /**
+   * Some conversations the calendar reaches through their timeline were not searched to
+   * their beginning: a failed read, a page budget, or the search deadline. The hits that
+   * were read are still in the answer, and the screen says the search was not complete.
+   */
+  timelinePartial: z.boolean().default(false),
+  /** Archive months whose messages were stored as counts without text. */
+  countOnlyMonths: z.array(monthSchema).default([]),
+  /** The decision sweep still has older days to record; decision hits may be short. */
+  decisionBackfillPending: z.boolean().default(false),
+  /** Time the in-memory match and sort took on the daemon, excluding file and timeline reads. */
+  matchMs: z.number().nonnegative().default(0),
 });
 
 export const historySearchRpc = defineRpc({
@@ -89,35 +105,97 @@ export function foldSearchQuery(query: string): string {
 
 /**
  * Folded text plus a map from every folded UTF-16 unit back to the original range it came
- * from. NFKC can lengthen one character (`ﬁ` becomes `fi`) or shorten a sequence, so the
- * folded offsets cannot be used on the original string directly.
+ * from. NFKC composes across code points (a base and its combining mark, a half-width kana
+ * and its voiced mark) and can lengthen one character (`ﬁ` becomes `fi`), so the folded
+ * offsets cannot be used on the original string directly.
  */
 export interface FoldedSearchText {
   value: string;
-  /** For each folded unit, the original index its character starts at. */
+  /** For each folded unit, the original index its cluster starts at. */
   starts: number[];
-  /** For each folded unit, the original index its character ends at. */
+  /** For each folded unit, the original index its cluster ends at. */
   ends: number[];
 }
 
-/** Fold text one code point at a time, keeping the original ranges. */
-export function foldSearchText(text: string): FoldedSearchText {
-  let value = "";
-  const starts: number[] = [];
-  const ends: number[] = [];
+const MARK = /\p{M}/u;
+const LETTER = /\p{L}/u;
+const KANA = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9d]/u;
+const HANGUL_JAMO = /[\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u;
+const HALF_WIDTH_VOICED = new Set(["\uff9e", "\uff9f"]);
+
+function isMark(char: string): boolean {
+  return char.length > 0 && MARK.test(char);
+}
+
+function isLetter(char: string | undefined): boolean {
+  return char !== undefined && char.length > 0 && LETTER.test(char);
+}
+
+/**
+ * Split text into the clusters NFKC may compose: a base character plus every following
+ * combining mark, a half-width kana plus its voiced sound mark, and a run of Hangul jamo.
+ * A cluster is the smallest range that can be folded as a whole, so folding cluster by
+ * cluster equals folding the whole string while still keeping a map to the original text.
+ */
+function foldSearch(text: string, keepMap: boolean): FoldedSearchText {
+  const clusters: Array<{ start: number; end: number; folded: string }> = [];
   let index = 0;
+  let previous = "";
   while (index < text.length) {
     const code = text.codePointAt(index) ?? 0;
     const width = code > 0xffff ? 2 : 1;
-    const folded = text.slice(index, index + width).normalize("NFKC").toLowerCase();
-    for (let unit = 0; unit < folded.length; unit += 1) {
-      value += folded[unit];
-      starts.push(index);
-      ends.push(index + width);
+    const char = text.slice(index, index + width);
+    const attaches = clusters.length > 0 && (
+      isMark(char)
+      || (HALF_WIDTH_VOICED.has(char) && previous !== "" && KANA.test(previous))
+      || (HANGUL_JAMO.test(char) && previous !== "" && HANGUL_JAMO.test(previous))
+    );
+    if (attaches) {
+      clusters[clusters.length - 1]!.end = index + width;
+    } else {
+      clusters.push({ start: index, end: index + width, folded: "" });
     }
+    previous = char;
     index += width;
   }
+  for (const cluster of clusters) {
+    cluster.folded = text.slice(cluster.start, cluster.end).normalize("NFKC").toLowerCase();
+  }
+  // Lowercasing a word-final Σ gives ς, but a cluster cannot see the character after it.
+  // Apply that one contextual rule across clusters so both sides of a comparison agree.
+  for (let position = 0; position < clusters.length; position += 1) {
+    const cluster = clusters[position]!;
+    if (cluster.folded !== "σ") continue;
+    const next = clusters[position + 1]?.folded[0];
+    if (!isLetter(next)) cluster.folded = "ς";
+  }
+  let value = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  for (const cluster of clusters) {
+    if (keepMap) {
+      for (let unit = 0; unit < cluster.folded.length; unit += 1) {
+        starts.push(cluster.start);
+        ends.push(cluster.end);
+      }
+    }
+    value += cluster.folded;
+  }
   return { value, starts, ends };
+}
+
+/** Fold text with the original range of every folded unit. Used only for snippets. */
+export function foldSearchText(text: string): FoldedSearchText {
+  return foldSearch(text, true);
+}
+
+/**
+ * Fold text for the cheap pre-check. Whole-string NFKC is the authoritative spelling: it
+ * composes across code points, and lowercasing the whole string applies the contextual
+ * rules (such as a word-final sigma). No index arrays are allocated.
+ */
+export function foldSearchValue(text: string): string {
+  return text.normalize("NFKC").toLowerCase();
 }
 
 /** The original range of the first literal occurrence, or null. */
@@ -138,7 +216,7 @@ export function findSearchMatch(
 /** True when the folded query occurs anywhere in the text. */
 export function textMatches(text: string, foldedQuery: string): boolean {
   if (!foldedQuery) return false;
-  return foldSearchText(text).value.includes(foldedQuery);
+  return foldSearchValue(text).includes(foldedQuery);
 }
 
 const CONTEXT_BEFORE = 30;
@@ -185,13 +263,155 @@ export interface SearchDecisionSource extends DecisionRecord {
 }
 
 interface RankedHit {
-  hit: HistorySearchHit;
+  kind: "message" | "decision";
+  agentId: string;
+  at: number;
+  title: string | null;
+  /** The person's message text, kept for copy and quote. */
+  text: string;
+  decision: HistoryDecision | null;
+  matchedField: "questionTitle" | "optionText" | null;
+  /** The field that matched: the message itself, or a decision's title or option. */
+  matchedText: string;
   decisionQuestion: number;
+}
+
+/**
+ * Incremental matcher for a search. Records are folded and matched as they arrive, so a
+ * month-by-month archive scan never has to keep every record in memory. Only the best
+ * `limit` hits are retained; `total` still counts every match.
+ */
+export interface SearchCollector {
+  addMessage(message: SearchMessageSource): void;
+  addDecision(decision: SearchDecisionSource): void;
+  finish(): { total: number; results: HistorySearchHit[]; truncated: boolean; matchMs: number };
+}
+
+export function createSearchCollector(
+  query: string,
+  titles: ReadonlyMap<string, string | null>,
+  limit: number = SEARCH_RESULT_LIMIT,
+): SearchCollector {
+  const foldedQuery = foldSearchQuery(query);
+  const usable = [...foldedQuery].length >= SEARCH_MIN_CHARS;
+  let total = 0;
+  let matchTime = 0;
+  const top: RankedHit[] = [];
+  // A decision and its message are the same utterance. When the decision matched, the
+  // decision card is the richer hit, so the plain message row is left out.
+  const decisionUtterances = new Set<string>();
+  const seenMessages = new Set<string>();
+
+  /** Keeps the newest `limit` hits, sorted; a hit beyond that is counted, not stored. */
+  function offer(entry: RankedHit): void {
+    total += 1;
+    if (limit <= 0) return;
+    let low = 0;
+    let high = top.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (compareHits(top[middle]!, entry) <= 0) low = middle + 1;
+      else high = middle;
+    }
+    if (low >= limit) return;
+    top.splice(low, 0, entry);
+    if (top.length > limit) top.pop();
+  }
+
+  return {
+    addDecision(decision) {
+      if (!usable) return;
+      const started = performance.now();
+      try {
+        // Only the two fields the task names: the question title and the option's own text.
+        let matchedField: "questionTitle" | "optionText" | null = null;
+        let matchedText = "";
+        for (const field of ["questionTitle", "optionText"] as const) {
+          const value = decision[field];
+          if (!value) continue;
+          if (!textMatches(value, foldedQuery)) continue;
+          matchedField = field;
+          matchedText = value;
+          break;
+        }
+        if (matchedField === null) return;
+        decisionUtterances.add(utteranceKey(decision.agentId, decision.at, decision.text));
+        offer({
+          kind: "decision",
+          agentId: decision.agentId,
+          at: decision.at,
+          title: titles.get(decision.agentId) ?? decision.title ?? null,
+          text: decision.text,
+          decision: toHistoryDecision(decision),
+          matchedField,
+          matchedText,
+          decisionQuestion: decision.question,
+        });
+      } finally {
+        matchTime += performance.now() - started;
+      }
+    },
+    addMessage(message) {
+      if (!usable || !message.text) return;
+      const started = performance.now();
+      try {
+        const key = utteranceKey(message.agentId, message.at, message.text);
+        if (decisionUtterances.has(key) || seenMessages.has(key)) return;
+        if (!textMatches(message.text, foldedQuery)) return;
+        seenMessages.add(key);
+        offer({
+          kind: "message",
+          agentId: message.agentId,
+          at: message.at,
+          title: titles.get(message.agentId) ?? null,
+          text: message.text,
+          decision: null,
+          matchedField: null,
+          matchedText: message.text,
+          decisionQuestion: 0,
+        });
+      } finally {
+        matchTime += performance.now() - started;
+      }
+    },
+    finish() {
+      const started = performance.now();
+      const results: HistorySearchHit[] = [];
+      for (const entry of top) {
+        const matched = searchSnippet(entry.matchedText, foldedQuery);
+        if (!matched) continue;
+        results.push({
+          kind: entry.kind,
+          agentId: entry.agentId,
+          at: entry.at,
+          title: entry.title,
+          text: entry.text,
+          snippet: matched.snippet,
+          matchStart: matched.matchStart,
+          matchLength: matched.matchLength,
+          matchedField: entry.matchedField,
+          ...(entry.decision === null ? {} : { decision: entry.decision }),
+        });
+      }
+      matchTime += performance.now() - started;
+      return {
+        total,
+        results,
+        truncated: total > results.length,
+        matchMs: Math.round(matchTime),
+      };
+    },
+  };
 }
 
 /**
  * Match every message and decision against the query, newest first, and cut the answer at
  * `limit`. The count stays the full one, so the screen can say how many were found.
+ *
+ * Snippets are built only for the rows that fit the answer. Building one needs a per-cluster
+ * fold that maps back to the original text; doing it for every match on a large history made
+ * a search with tens of thousands of hits cost seconds. Matching itself uses the cheap
+ * whole-string fold, so a miss costs one native normalize call.
  */
 export function searchHistoryRecords(
   messages: readonly SearchMessageSource[],
@@ -199,67 +419,11 @@ export function searchHistoryRecords(
   titles: ReadonlyMap<string, string | null>,
   query: string,
   limit: number = SEARCH_RESULT_LIMIT,
-): { total: number; results: HistorySearchHit[]; truncated: boolean } {
-  const foldedQuery = foldSearchQuery(query);
-  if ([...foldedQuery].length < SEARCH_MIN_CHARS) {
-    return { total: 0, results: [], truncated: false };
-  }
-  const hits: RankedHit[] = [];
-  // A decision and its message are the same utterance. When the decision matched, the
-  // decision card is the richer hit, so the plain message row is left out.
-  const decisionUtterances = new Set<string>();
-  for (const decision of decisions) {
-    // Only the two fields the task names: the question title and the option's own text.
-    let matched: { snippet: string; matchStart: number; matchLength: number } | null = null;
-    for (const field of [decision.questionTitle, decision.optionText]) {
-      if (!field) continue;
-      matched = searchSnippet(field, foldedQuery);
-      if (matched) break;
-    }
-    if (!matched) continue;
-    const decisionHit = toHistoryDecision(decision);
-    decisionUtterances.add(utteranceKey(decision.agentId, decision.at, decision.text));
-    hits.push({
-      decisionQuestion: decision.question,
-      hit: {
-        kind: "decision",
-        agentId: decision.agentId,
-        at: decision.at,
-        title: titles.get(decision.agentId) ?? decision.title ?? null,
-        text: decision.text,
-        snippet: matched.snippet,
-        matchStart: matched.matchStart,
-        matchLength: matched.matchLength,
-        decision: decisionHit,
-      },
-    });
-  }
-  const seenMessages = new Set<string>();
-  for (const message of messages) {
-    if (!message.text) continue;
-    const key = utteranceKey(message.agentId, message.at, message.text);
-    if (decisionUtterances.has(key) || seenMessages.has(key)) continue;
-    const matched = searchSnippet(message.text, foldedQuery);
-    if (!matched) continue;
-    seenMessages.add(key);
-    hits.push({
-      decisionQuestion: 0,
-      hit: {
-        kind: "message",
-        agentId: message.agentId,
-        at: message.at,
-        title: titles.get(message.agentId) ?? null,
-        text: message.text,
-        snippet: matched.snippet,
-        matchStart: matched.matchStart,
-        matchLength: matched.matchLength,
-      },
-    });
-  }
-  hits.sort(compareHits);
-  const total = hits.length;
-  const results = hits.slice(0, limit).map(entry => entry.hit);
-  return { total, results, truncated: total > results.length };
+): { total: number; results: HistorySearchHit[]; truncated: boolean; matchMs: number } {
+  const collector = createSearchCollector(query, titles, limit);
+  for (const decision of decisions) collector.addDecision(decision);
+  for (const message of messages) collector.addMessage(message);
+  return collector.finish();
 }
 
 function utteranceKey(agentId: string, at: number, text: string): string {
@@ -267,11 +431,11 @@ function utteranceKey(agentId: string, at: number, text: string): string {
 }
 
 function compareHits(left: RankedHit, right: RankedHit): number {
-  if (left.hit.at !== right.hit.at) return right.hit.at - left.hit.at;
-  if (left.hit.agentId !== right.hit.agentId) return left.hit.agentId < right.hit.agentId ? -1 : 1;
+  if (left.at !== right.at) return right.at - left.at;
+  if (left.agentId !== right.agentId) return left.agentId < right.agentId ? -1 : 1;
   if (left.decisionQuestion !== right.decisionQuestion) return left.decisionQuestion - right.decisionQuestion;
-  if (left.hit.kind !== right.hit.kind) return left.hit.kind === "decision" ? -1 : 1;
-  return left.hit.text < right.hit.text ? -1 : left.hit.text > right.hit.text ? 1 : 0;
+  if (left.kind !== right.kind) return left.kind === "decision" ? -1 : 1;
+  return left.text < right.text ? -1 : left.text > right.text ? 1 : 0;
 }
 
 function toHistoryDecision(record: DecisionRecord): HistoryDecision {

@@ -135,6 +135,15 @@ export interface ArchiveRead {
    * shards' records are still in `messages`; this names what a search could not look at.
    */
   failedMonths: string[];
+  /** UTC months that hold count-only records: those messages' text is no longer searchable. */
+  countOnlyMonths: string[];
+}
+
+/** What a month-by-month scan saw, without keeping the records. */
+export interface ArchiveScan {
+  cacheError: boolean;
+  failedMonths: string[];
+  countOnlyMonths: string[];
 }
 
 export interface DecisionMerge {
@@ -308,7 +317,66 @@ export class HistoryArchive {
         failedMonths: store.failedFiles
           .map(name => MONTH_FILE.exec(name)?.[1])
           .filter((month): month is string => month !== undefined),
+        countOnlyMonths: [...new Set(
+          messages
+            .filter(message => message.text === undefined)
+            .map(message => utcMonthOf(message.at)),
+        )].sort(),
       };
+    });
+  }
+
+  /**
+   * Stream stored records one month at a time without keeping them all.
+   *
+   * A search needs every month but only the hits: holding a long archive as one array costs
+   * tens to hundreds of megabytes. This reads and validates each shard the same way `read`
+   * does, hands its records to `visit`, then lets the parsed month go. Records without text
+   * are not visited; their months are named in `countOnlyMonths` instead.
+   */
+  scanMessages(visit: (record: ArchivedMessage) => void): Promise<ArchiveScan> {
+    return this.enqueue(async () => {
+      const directory = historyArchiveDirectory(this.options.home);
+      const result: ArchiveScan = { cacheError: false, failedMonths: [], countOnlyMonths: [] };
+      let entries;
+      try {
+        entries = await this.readDirectory(directory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.cacheError = true;
+        return result;
+      }
+      const failed = new Set<string>();
+      const countOnly = new Set<string>();
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const month = MONTH_FILE.exec(entry.name)?.[1];
+        if (!month) continue;
+        const parsed = await this.readJsonFile(directory, entry.name);
+        if (parsed === READ_ERROR || parsed === null || parsed === CORRUPT || !isMonthFile(parsed)) {
+          result.cacheError = true;
+          failed.add(month);
+          continue;
+        }
+        let defective = false;
+        for (const record of (parsed as { messages: unknown[] }).messages) {
+          if (!isArchivedMessage(record)) {
+            if (!defective) {
+              result.cacheError = true;
+              failed.add(month);
+              defective = true;
+            }
+            continue;
+          }
+          if (record.text === undefined) {
+            countOnly.add(month);
+            continue;
+          }
+          visit(record);
+        }
+      }
+      result.failedMonths = [...failed].sort();
+      result.countOnlyMonths = [...countOnly].sort();
+      return result;
     });
   }
 

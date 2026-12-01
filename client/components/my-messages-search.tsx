@@ -58,6 +58,9 @@ export function MyMessagesSearchBox({ value, onChange, onClear, tokens, t, compa
         onChangeText={onChange}
         maxLength={200}
         onKeyPress={event => {
+          // Escape is the screen's shortcut too; an IME's Escape (cancelling a candidate)
+          // must not clear the whole query.
+          if ((event?.nativeEvent as unknown as { isComposing?: boolean } | undefined)?.isComposing === true) return;
           const key = event?.nativeEvent?.key ?? (event as unknown as { key?: string } | undefined)?.key;
           if (key === "Escape") onClear();
         }}
@@ -119,7 +122,9 @@ export function MyMessagesSearchResults({
     <View testID="my-messages-search-results" style={{ gap: 8 }}>
       <Text testID="my-messages-search-summary" style={body}>
         {state.status === "ready"
-          ? t("myMessages.search.found", { count: state.total })
+          ? state.total === 1
+            ? t("myMessages.search.foundOne")
+            : t("myMessages.search.found", { count: state.total })
           : searching
             ? t("myMessages.search.searching")
             : state.status === "error"
@@ -132,7 +137,24 @@ export function MyMessagesSearchResults({
         <Text testID="my-messages-search-truncated" style={warning}>{t("myMessages.search.truncated")}</Text>
       ) : null}
       {state.status === "ready" && (state.unreadableMonths.length > 0 || state.archiveError) ? (
-        <Text testID="my-messages-search-unreadable" style={warning}>{t("myMessages.search.monthsUnreadable")}</Text>
+        <Text testID="my-messages-search-unreadable" style={warning}>
+          {t("myMessages.search.monthsUnreadable", { months: state.unreadableMonths.join(", ") })}
+        </Text>
+      ) : null}
+      {state.status === "ready" && state.countOnlyMonths.length > 0 ? (
+        <Text testID="my-messages-search-count-only" style={warning}>
+          {t("myMessages.search.countOnly", { months: state.countOnlyMonths.join(", ") })}
+        </Text>
+      ) : null}
+      {state.status === "ready" && state.timelinePartial ? (
+        <Text testID="my-messages-search-timeline-partial" style={warning}>
+          {t("myMessages.search.timelinePartial")}
+        </Text>
+      ) : null}
+      {state.status === "ready" && state.decisionBackfillPending ? (
+        <Text testID="my-messages-search-decisions-pending" style={warning}>
+          {t("myMessages.search.decisionsPending")}
+        </Text>
       ) : null}
       {state.status === "ready" && state.total === 0 ? (
         <Text testID="my-messages-search-empty" style={muted}>{t("myMessages.search.empty")}</Text>
@@ -212,7 +234,15 @@ function SearchResultRow({
           accessibilityLabel={`${dateLabel} · ${t("myMessages.search.jumpHint")}`}
           accessibilityHint={t("myMessages.search.jumpHint")}
           onPress={() => onJumpDay(hit.at)}
-          style={{ paddingVertical: 2, paddingHorizontal: 4, borderRadius: 6, borderWidth: 1, borderColor: tokens.border }}
+          style={{
+            paddingVertical: compact ? 10 : 2,
+            paddingHorizontal: compact ? 10 : 4,
+            minHeight: compact ? 44 : undefined,
+            justifyContent: "center",
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: tokens.border,
+          }}
         >
           <Text style={small}>{dateLabel}</Text>
         </Pressable>
@@ -247,10 +277,10 @@ function SearchResultRow({
           <Text testID="my-messages-search-hit" style={hitStyle}>{hit.snippet.slice(start, end)}</Text>
           {hit.snippet.slice(end)}
         </Text>
-        {decision?.questionTitle?.trim() ? (
+        {decision?.questionTitle?.trim() && hit.matchedField !== "questionTitle" ? (
           <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>{decision.questionTitle.trim()}</Text>
         ) : null}
-        {decision && option ? (
+        {decision && option && hit.matchedField !== "optionText" ? (
           <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>
             {t("myMessages.decisions.choice", { letter: decision.letter, text: option })}
           </Text>
