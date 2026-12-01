@@ -737,6 +737,7 @@ function screenFixture(t, options = {}) {
       unanswered: async () => unanswered(),
     },
     preferences: { ...BASE_PREFERENCES, ...preferences },
+    storeRedraw: true,
   };
   if (realTheme) {
     harnessOptions.themeTokens = true;
@@ -1049,20 +1050,23 @@ test("a countdown started after mount hides the row without a feed poll", async 
   const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
   const session = fixture.h.load("client/option-session.ts");
   t.after(() => session.abortSendHolds());
-  let tree = await readyScreen(fixture);
+  const tree = await readyScreen(fixture);
   assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1);
+  const drawsAfterMount = fixture.h.drawCount();
   const at = NOW - HOUR;
   session.publishAssistantReply("agent-0", { at, text: SINGLE });
   session.choose("agent-0", 0, "B", at);
   const beforeHold = session.optionSessionVersion();
   assert.equal(session.startSendHold("agent-0", at), true);
   assert.ok(session.optionSessionVersion() > beforeHold, "starting a hold notifies the subscribed block");
-  // No feed publish happened: this redraw is the subscription's re-render.
-  tree = fixture.draw();
-  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined, "a card counting down is not waiting");
+  // No feed publish and no draw() call: the store notification re-rendered the tree itself.
+  assert.equal(fixture.h.drawCount(), drawsAfterMount, "the tree must change without another draw() call");
+  assert.equal(fixture.one(fixture.h.currentTree(), "my-messages-unanswered"), undefined,
+    "a card counting down is not waiting");
   assert.equal(session.cancelSendHold("agent-0", at), true);
-  tree = fixture.draw();
-  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1, "an undone send is waiting again");
+  assert.equal(fixture.h.drawCount(), drawsAfterMount, "the undo also re-renders from the subscription");
+  assert.equal(fixture.all(fixture.h.currentTree(), "my-messages-unanswered-row").length, 1,
+    "an undone send is waiting again");
 });
 
 for (const [locale, title, hours] of [
