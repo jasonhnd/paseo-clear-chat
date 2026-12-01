@@ -13,7 +13,8 @@ import { backfillStatus } from "./decision-backfill";
 import { listHistoryConversations } from "./history-conversations";
 import { readHistoryData } from "./history-reader";
 import { rememberPaseo } from "./paseo-handle";
-import { collectTimelineSearchMessages } from "./search-timeline";
+import { collectTimelineSearchMessages, type TimelinePartialConversation } from "./search-timeline";
+import { localDateKey } from "../shared/local-day";
 
 /**
  * The `history.search` method.
@@ -111,9 +112,14 @@ export function registerHistorySearch(
       const liveInstants = new Set(timeline.messages.map(row => `${row.agentId}\u0000${row.at}`));
 
       let archiveScan: Awaited<ReturnType<HistoryArchive["scanMessages"]>> | null = null;
+      // The oldest message the archive knows for each conversation. It proves that a
+      // conversation had user messages before whatever its latest timeline page shows.
+      const archiveEarliest = new Map<string, number>();
       try {
         // Month by month: the search keeps only its own dedupe keys, not every record.
         archiveScan = await archive.scanMessages(record => {
+          const known = archiveEarliest.get(record.agentId);
+          if (known === undefined || record.at < known) archiveEarliest.set(record.agentId, record.at);
           if (present.has(record.sessionId)) return;
           if (liveInstants.has(`${record.agentId}\u0000${record.at}`)) return;
           if (record.text !== undefined) {
@@ -123,6 +129,12 @@ export function registerHistorySearch(
       } catch (error) {
         archiveError = true;
         log("could not read the message archive for search", error);
+      }
+      // A decision's instant is also evidence that the person spoke then. The ledger is not
+      // a message source, but it can show that a timeline missing older turns is incomplete.
+      for (const record of archiveDecisions?.decisions ?? []) {
+        const known = archiveEarliest.get(record.agentId);
+        if (known === undefined || record.at < known) archiveEarliest.set(record.agentId, record.at);
       }
       for (const record of archiveDecisions?.decisions ?? []) {
         const decision: SearchDecisionSource = {
@@ -134,6 +146,39 @@ export function registerHistorySearch(
 
       const found = collector.finish();
       const matchMs = found.matchMs;
+      // The calendar's day read calls a conversation unavailable when the directory says
+      // the person spoke in a day, but the timeline returned no user message for it. Search
+      // has no selected day, so it applies the same evidence to every slow conversation:
+      // no timeline messages at all, a directory's latest user message outside the
+      // timeline's range, a day the directory names without a timeline message, or an
+      // archived/decided message older than the timeline's earliest turn all mean the
+      // timeline is not the whole history. Those conversations are named, not silently
+      // treated as complete.
+      const byAgent = new Map<string, { at: number }[]>();
+      for (const row of timeline.messages) {
+        const list = byAgent.get(row.agentId);
+        if (list) list.push(row);
+        else byAgent.set(row.agentId, [row]);
+      }
+      const coverageGaps: TimelinePartialConversation[] = [];
+      if (!timeline.unsupported) {
+        for (const conversation of conversations) {
+          if (!slowIds.has(conversation.id)) continue;
+          if (timelineCoverageGap(
+            conversation.lastUserMessageAt ?? null,
+            byAgent.get(conversation.id) ?? [],
+            archiveEarliest.get(conversation.id),
+            input.timeZone,
+          )) {
+            coverageGaps.push({ agentId: conversation.id, title: conversation.title ?? null });
+          }
+        }
+      }
+      const partialConversations = [...timeline.partialConversations];
+      for (const gap of coverageGaps) {
+        if (!partialConversations.some(item => item.agentId === gap.agentId)) partialConversations.push(gap);
+      }
+      const timelinePartial = timeline.partial || coverageGaps.length > 0;
       const unreadableMonths = [...new Set([
         ...(archiveScan?.failedMonths ?? []),
         ...(archiveDecisions?.failedMonths ?? []),
@@ -147,8 +192,8 @@ export function registerHistorySearch(
         archiveError: archiveError
           || archiveScan?.cacheError === true
           || archiveDecisions?.cacheError === true,
-        timelinePartial: timeline.partial,
-        timelinePartialConversations: timeline.partialConversations,
+        timelinePartial,
+        timelinePartialConversations: partialConversations,
         countOnlyMonths: archiveScan?.countOnlyMonths ?? [],
         decisionBackfillPending: backfill.pendingThroughDay !== null,
         matchMs,
@@ -174,6 +219,50 @@ export function emptyAnswer(matchMs = 0): HistorySearchResult {
     decisionBackfillPending: false,
     matchMs,
   };
+}
+
+/**
+ * Whether a slow conversation's timeline is known not to be its whole history.
+ *
+ * The calendar day reader marks a conversation unavailable when the directory says the
+ * person spoke in that day but the timeline returned no user message for it. Search has no
+ * selected day, so the same evidence is applied to the conversation's whole timeline:
+ * nothing returned, a directory latest-user instant outside the timeline's range, the
+ * directory's latest-user day missing from the timeline, or an archived/decision instant
+ * earlier than the earliest timeline turn.
+ */
+function timelineCoverageGap(
+  lastUserMessageAt: number | null,
+  messages: readonly { at: number }[],
+  evidenceAt: number | undefined,
+  timeZone: string,
+): boolean {
+  const earliest = messages.length ? Math.min(...messages.map(message => message.at)) : null;
+  const latest = messages.length ? Math.max(...messages.map(message => message.at)) : null;
+  if (evidenceAt !== undefined && (earliest === null || evidenceAt < earliest)) return true;
+  // Only the directory's latest user message speaks for a person's utterance. A missing
+  // lastUserMessageAt (an agent-only or scheduled conversation) is not a gap by itself;
+  // lastActiveAt's updatedAt fallback is deliberately not used here.
+  if (lastUserMessageAt === null || lastUserMessageAt <= 0) return false;
+  if (earliest === null) return true;
+  // The directory's latest user message lies before every turn the timeline returned, or
+  // after them: either way the timeline does not contain the message the directory knows.
+  if (lastUserMessageAt < earliest) return true;
+  if (lastUserMessageAt > latest! + 1000) return true;
+  // A day the directory names as the last user-message day but the timeline has no user
+  // message for is the calendar's "unavailable" case, applied without a selected day.
+  const lastDay = dayKey(lastUserMessageAt, timeZone);
+  return !messages.some(message => dayKey(message.at, timeZone) === lastDay);
+}
+
+function dayKey(at: number, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(new Date(at));
+  } catch {
+    return localDateKey(at);
+  }
 }
 
 function defaultLog(message: string, error?: unknown): void {

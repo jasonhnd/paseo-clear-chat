@@ -52,6 +52,13 @@ export interface HistoryConversation {
    * reader's ordering can keep building the older shape.
    */
   activityAt?: number;
+  /**
+   * The directory's latest user message instant, or null when the directory has none.
+   * Unlike `lastActiveAt` and `activityAt` it never falls back to `updatedAt`: an agent-only
+   * conversation (a scheduled task, an agent-started chat) has no user message to account
+   * for. The search coverage check uses this field, not `lastActiveAt`.
+   */
+  lastUserMessageAt?: number | null;
   /** Milliseconds the host archived this conversation; null when it is not archived. */
   archivedAt?: number | null;
   /** The host's agent status at directory time (`idle`, `running`, ...); null when absent. */
