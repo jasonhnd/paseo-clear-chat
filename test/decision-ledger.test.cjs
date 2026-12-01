@@ -173,8 +173,8 @@ test("words typed after several answers belong to the last one only", () => {
 test("answers on separate lines and after a colon are all read", () => {
   assert.deepEqual(ledger.parseAnswerText("1A\n2B"), {
     parts: [
-      { number: 1, letter: "A", note: null, custom: null },
-      { number: 2, letter: "B", note: null, custom: null },
+      { number: 1, letter: "A", spaced: false, note: null, custom: null },
+      { number: 2, letter: "B", spaced: false, note: null, custom: null },
     ],
     prose: null,
   });
@@ -226,4 +226,18 @@ test("the previous day key crosses a month and a year", () => {
   assert.equal(previousDayKey("2026-12-01"), "2026-11-30");
   assert.equal(previousDayKey("2026-01-01"), "2025-12-31");
   assert.equal(previousDayKey("not a day"), "not a day");
+});
+
+test("a letter the card does not offer and a spaced one are ordinary prose", () => {
+  // `I` is only an answer when the card really has that slot: a plain sentence that starts
+  // with `1 I` is not one.
+  assert.deepEqual(exchange(TWO_QUESTIONS, "1 I think we should wait"), []);
+  assert.deepEqual(exchange(TWO_QUESTIONS, "1 i am not sure yet"), []);
+  assert.deepEqual(exchange(ONE_QUESTION, "i"), []);
+  assert.deepEqual(exchange(TWO_QUESTIONS, "1 Z"), []);
+  // The same letters without the space, or with the card's own layout, still count.
+  const compact = exchange(ONE_QUESTION, "1A");
+  assert.equal(compact.length, 1);
+  assert.equal(compact[0].letter, "A");
+  assert.equal(compact[0].unmatched, false);
 });

@@ -222,12 +222,17 @@ async function keepDecisionsCurrent(
       from: window.from,
       until: window.until,
       conversations,
-      deadline: nowMs + DECISION_SCAN_BUDGET_MS,
+      // A wall-clock budget: the injected clock decides which day it is, never how long a
+      // page open may wait.
+      deadline: Date.now() + DECISION_SCAN_BUDGET_MS,
       log,
     });
-    if (scan.decisions.length > 0) await archive.mergeDecisions(scan.decisions);
+    const mergedIn = scan.decisions.length > 0
+      ? await archive.mergeDecisions(scan.decisions)
+      : { cacheError: false };
     const store = await archive.readDecisions();
-    const unread = scan.directoryError || scan.skipped + scan.partial + scan.deferred > 0;
+    const unread = scan.directoryError || scan.skipped + scan.partial + scan.deferred > 0
+      || mergedIn.cacheError;
     // Nothing readable at all: the answer cannot say a day holds no decisions.
     if (store.cacheError && store.decisions.length === 0) return { days: [], failed: true, partial: true };
     const counts = new Map<string, number>();

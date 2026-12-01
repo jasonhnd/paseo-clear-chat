@@ -63,7 +63,7 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   const batchSize = options.backfillBatchSize;
   if (active.length === 0) {
     const backfill = await runDecisionBackfill({
-      archive, paseo, conversations, now, batchSize, timeZone, log,
+      archive, paseo, conversations, now, batchSize, timeZone, log, recentComplete: true,
     });
     return { messages: 0, decisions: 0, skipped: "nothing-active", backfill };
   }
@@ -79,8 +79,9 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
 
   const scan = await collectDecisions(paseo, { from, until, conversations, log });
   if (scan.decisions.length > 0) await archive.mergeDecisions(scan.decisions);
+  const recentComplete = !scan.directoryError && scan.skipped === 0 && scan.partial === 0 && scan.deferred === 0;
   const backfill = await runDecisionBackfill({
-    archive, paseo, conversations, now, batchSize: options.backfillBatchSize, timeZone, log,
+    archive, paseo, conversations, now, batchSize: options.backfillBatchSize, timeZone, log, recentComplete,
   });
   return { messages: rows.length, decisions: scan.decisions.length, skipped: null, backfill };
 }

@@ -165,7 +165,8 @@ test("a forced rescan writes no duplicate decision", async t => {
   // the same conversation again; the decision key keeps it one record.
   const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
   const stored = JSON.parse(fs.readFileSync(path, "utf8"));
-  stored.lastRunAt = NOW - 10 * 24 * 60 * 60 * 1000;
+  // A recent pass that last completed ten days ago: the days in between were never read.
+  stored.recentDay = "2026-11-21";
   fs.writeFileSync(path, JSON.stringify(stored));
   const again = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
   assert.equal(again.scanned, 1, "the gap dropped the place and the conversation was swept again");
@@ -296,21 +297,21 @@ test("a stop across midnight does not drop the place, a longer one does", async 
   const paseo = fakePaseo(conversations);
   await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
   const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
-  const setLastRun = value => {
+  const setRecentDay = value => {
     const stored = JSON.parse(fs.readFileSync(path, "utf8"));
-    stored.lastRunAt = value;
+    stored.recentDay = value;
     fs.writeFileSync(path, JSON.stringify(stored));
   };
 
-  // 26 hours, crossing midnight: runs on both days still cover every day.
-  setLastRun(NOW - 26 * 60 * 60 * 1000);
+  // 26 hours, crossing midnight: the recent pass ran yesterday, so every day was read.
+  setRecentDay("2026-11-30");
   paseo.reads.length = 0;
   const short = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
   assert.equal(short.scanned, 0, "a stop under two days is not a hole");
   assert.deepEqual(paseo.reads, []);
 
   // Four days: the days between were never read, so the sweep starts over.
-  setLastRun(NOW - 4 * 24 * 60 * 60 * 1000);
+  setRecentDay("2026-11-27");
   const long = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
   assert.equal(long.scanned, 1, "a longer stop sweeps again");
   assert.equal(JSON.parse(fs.readFileSync(decisionsFile(home), "utf8")).decisions.length, 1);
@@ -354,4 +355,114 @@ test("a timeline read that stops at its page budget is not marked covered", asyn
   assert.equal(run.complete, false);
   const progress = JSON.parse(fs.readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json"), "utf8"));
   assert.deepEqual(progress.covered, {});
+});
+
+test("a stop of exactly two days still leaves a day unread and sweeps again", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [conversation(0)];
+  const paseo = fakePaseo(conversations);
+  await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
+  const setRecentDay = value => {
+    const stored = JSON.parse(fs.readFileSync(path, "utf8"));
+    stored.recentDay = value;
+    fs.writeFileSync(path, JSON.stringify(stored));
+  };
+
+  // Yesterday: every day was read by the recent pass, so the place stands.
+  setRecentDay("2026-11-30");
+  paseo.reads.length = 0;
+  const oneDay = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  assert.equal(oneDay.scanned, 0);
+
+  // Exactly two days: the tail of that day was never read by any pass.
+  setRecentDay("2026-11-29");
+  const twoDays = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  assert.equal(twoDays.scanned, 1, "a two-day stop is a hole, not a settled day");
+
+  // Three days, the same rule.
+  setRecentDay("2026-11-28");
+  const threeDays = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  assert.equal(threeDays.scanned, 1);
+});
+
+test("a recent pass that keeps failing keeps the place from advancing", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [conversation(0)];
+  const paseo = fakePaseo(conversations);
+  await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  const path = join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json");
+  const stored = JSON.parse(fs.readFileSync(path, "utf8"));
+  assert.equal(stored.recentDay, "2026-12-01", "a complete recent pass records its day");
+
+  // The next run's recent pass failed: the day stays at yesterday, so tomorrow it is a hole.
+  const failed = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { recentComplete: false }));
+  assert.equal(failed.scanned, 0);
+  const afterFailure = JSON.parse(fs.readFileSync(path, "utf8"));
+  assert.equal(afterFailure.recentDay, "2026-12-01", "a failed recent pass does not claim the day");
+
+  // Now move the clock a day and fail again: the day before yesterday is a hole and the
+  // conversation has to be read again.
+  const tomorrow = NOW + 2 * 24 * 60 * 60 * 1000;
+  const reset = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, {
+    now: tomorrow, recentComplete: false,
+  }));
+  assert.equal(reset.scanned, 1, "a hole is swept even though the recent pass failed");
+});
+
+test("a conversation read in page batches resumes where it stopped, not at the tail", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [conversation(0)];
+  let seq = 200;
+  let resumeMode = false;
+  const calls = [];
+  const paseo = {
+    agents: {
+      async list() {
+        return {
+          entries: [{ agent: { id: "agent-00", title: "Talk", updatedAt: new Date(ANSWER_AT).toISOString(), lastUserMessageAt: new Date(ANSWER_AT).toISOString(), labels: {}, runtimeInfo: { sessionId: "s1" } } }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch(options) {
+              calls.push(options.direction === "before" ? `before:${options.cursor?.seq}` : "tail");
+              if (resumeMode && options.direction === "before") {
+                // The page after the stored cursor contains the rest of the window.
+                return {
+                  entries: [{ timestamp: new Date(CARD_AT).toISOString(), seqStart: seq, item: { type: "assistant_message", text: REPLY, messageId: `m-${seq}` } }],
+                  hasOlder: false, startCursor: null, error: null, gap: false, staleCursor: false,
+                };
+              }
+              seq -= 1;
+              return {
+                entries: [{ timestamp: new Date(CARD_AT).toISOString(), seqStart: seq, item: { type: "assistant_message", text: REPLY, messageId: `m-${seq}` } }],
+                hasOlder: true, startCursor: { epoch: "e1", seq }, error: null, gap: false, staleCursor: false,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const first = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
+  assert.equal(first.scanned, 0);
+  assert.equal(calls.length, 60, "one page batch per run");
+  const stored = JSON.parse(fs.readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json"), "utf8"));
+  assert.equal(typeof stored.resume["agent-00"].seq, "number");
+
+  calls.length = 0;
+  resumeMode = true;
+  const second = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, { batchSize: 5 }));
+  assert.equal(second.scanned, 1);
+  assert.equal(calls.length, 1, "the second run continues from the stored cursor");
+  assert.match(calls[0], /^before:/);
+  const after = JSON.parse(fs.readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-backfill.json"), "utf8"));
+  assert.equal(after.resume["agent-00"], undefined, "a finished conversation keeps no cursor");
 });

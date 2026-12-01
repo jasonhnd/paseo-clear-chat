@@ -67,7 +67,9 @@ export function DecisionCard({
         accessibilityRole="button"
         accessibilityLabel={`${time}, ${title}, ${decision.unmatched
           ? t("myMessages.decisions.unmatched", { answer })
-          : t("myMessages.decisions.choice", { letter: decision.letter, text: option })}`}
+          : t("myMessages.decisions.choice", { letter: decision.letter, text: option })}${decision.note?.trim()
+          ? `, ${t("myMessages.decisions.note", { note: decision.note.trim() })}`
+          : ""}`}
         accessibilityHint={onOpen ? t("myMessages.screenOpenHint") : t("myMessages.copy")}
         onPress={() => { if (onOpen) onOpen(); }}
         style={{ gap: 3 }}

@@ -296,9 +296,11 @@ export function MyMessagesCalendarScreen({
     && detail.day >= backfill.fromDay && detail.day <= backfill.pendingThroughDay;
   // The month's number is short while the sweep still covers any of its days, so it is shown
   // with a plus rather than as a settled total.
-  const monthBackfillPending = backfill !== null && backfill.pendingThroughDay !== null
+  const monthBackfillPending = (backfill !== null && backfill.pendingThroughDay !== null
     && visibleMonth >= backfill.fromDay.slice(0, 7)
-    && visibleMonth <= monthKeyOfDay(backfill.pendingThroughDay);
+    && visibleMonth <= monthKeyOfDay(backfill.pendingThroughDay))
+    // An unread conversation of the last two days can also leave this month short.
+    || snapshot.decisionPartial;
   const decisionPartial = snapshot.decisionPartial && detail.decisionsKnown;
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;

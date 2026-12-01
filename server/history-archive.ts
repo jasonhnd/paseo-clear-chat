@@ -147,9 +147,14 @@ export interface DecisionRead {
 export interface BackfillProgress {
   version: number;
   windowDays: number;
+  /** When the sweep last ran, whatever it achieved. */
   lastRunAt: number;
+  /** The last local day the recent pass read completely; the gap is measured from it. */
+  recentDay?: string | null;
   /** Conversation id -> the window start its sweep covered. */
   covered: Record<string, number>;
+  /** Conversations whose read stopped early, and where the next run must resume. */
+  resume?: Record<string, { epoch: string; seq: number }>;
 }
 
 /** `<Paseo home>/plugin-data/clear-chat/history`, resolved when called. */
@@ -340,12 +345,24 @@ export class HistoryArchive {
         for (const [id, at] of Object.entries(record.covered as Record<string, unknown>)) {
           if (typeof at === "number" && Number.isFinite(at)) covered[id] = at;
         }
+        const resume: Record<string, { epoch: string; seq: number }> = {};
+        if (record.resume && typeof record.resume === "object") {
+          for (const [id, cursor] of Object.entries(record.resume as Record<string, unknown>)) {
+            if (!cursor || typeof cursor !== "object") continue;
+            const value = cursor as { epoch?: unknown; seq?: unknown };
+            if (typeof value.epoch === "string" && typeof value.seq === "number" && Number.isFinite(value.seq)) {
+              resume[id] = { epoch: value.epoch, seq: value.seq };
+            }
+          }
+        }
         return {
           progress: {
             version: BACKFILL_PROGRESS_VERSION,
             windowDays: record.windowDays,
             lastRunAt: record.lastRunAt,
+            recentDay: typeof record.recentDay === "string" ? record.recentDay : null,
             covered,
+            resume,
           },
           cacheError: false,
         };

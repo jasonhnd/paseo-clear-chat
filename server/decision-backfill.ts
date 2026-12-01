@@ -70,6 +70,12 @@ export function backfillWindow(
 export interface BackfillOptions {
   archive: HistoryArchive;
   paseo: PaseoApi | null;
+  /**
+   * True when the caller's recent pass read yesterday and today completely. The gap is
+   * measured from the last time this was true: a recent pass that keeps failing leaves days
+   * no pass read, and the sweep has to re-read them even though it keeps running.
+   */
+  recentComplete?: boolean;
   /** The directory as this run read it; the sweep never lists it again. */
   conversations: readonly HistoryConversation[];
   now: number;
@@ -156,12 +162,20 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
   let covered: Record<string, number> = previous && previous.windowDays === windowDays
     ? { ...previous.covered }
     : {};
-  if (previous && previous.lastRunAt > 0) {
-    // The recent pass reads yesterday and today. Comparing days, not hours, is what catches a
-    // stop that crosses midnight: a run yesterday at 09:00 and one today at 11:00 still cover
-    // every day, while a last run two days back leaves a day that no pass ever read.
-    const lastRunDay = zoneDayKey(previous.lastRunAt, options.timeZone);
-    if (lastRunDay < dayBefore(zoneDayKey(options.now, options.timeZone), GAP_DAYS)) covered = {};
+  let resume: Record<string, { epoch: string; seq: number }> = previous?.resume ? { ...previous.resume } : {};
+  const today = zoneDayKey(options.now, options.timeZone);
+  // The recent pass reads yesterday and today. Its last *successful* day, not its last attempt,
+  // is what says whether any day went unread: a pass that keeps failing still advances the
+  // clock, but nothing has covered the days it missed.
+  const recentDay = previous?.recentDay ?? (previous && previous.lastRunAt > 0
+    ? zoneDayKey(previous.lastRunAt, options.timeZone)
+    : null);
+  if (recentDay !== null && recentDay <= dayBefore(today, GAP_DAYS)) {
+    // A day at or before the day before yesterday was never read by a complete recent pass,
+    // so every conversation inside the sweep has to be read again, including the ones already
+    // marked covered. Stopping exactly two days still leaves the tail of that day unread.
+    covered = {};
+    resume = {};
   }
 
   const batch = pendingConversations(options.conversations, covered, window.from).slice(0, Math.max(1, batchSize));
@@ -170,14 +184,16 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
   for (const conversation of batch) {
     let read;
     try {
-      read = await readTurns(paseo.agents, conversation.id, window.from, BACKFILL_PAGES);
+      read = await readTurns(
+        paseo.agents, conversation.id, window.from, BACKFILL_PAGES, undefined, resume[conversation.id] ?? null,
+      );
     } catch (error) {
       log(`could not read the timeline of ${conversation.id} for the backfill`, error);
       read = null;
     }
-    // A failed read, and a read that stopped at its page budget, both leave the conversation
-    // open: marking it covered is what would make a missing decision permanent.
-    if (!read || !read.complete) continue;
+    // A failed read leaves the conversation open; marking it covered is what would make a
+    // missing decision permanent.
+    if (!read) continue;
     let found: DecisionRecord[];
     try {
       found = decisionsOfConversation(conversation, read.turns, window.from, window.until);
@@ -185,8 +201,9 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
       log(`could not pair answers in ${conversation.id} for the backfill`, error);
       continue;
     }
-    // Per conversation, so a shard that cannot be read leaves exactly the conversations its
-    // decisions belong to unmarked instead of the whole batch.
+    // What this read did find is stored even when the read stopped early: the sweep resumes
+    // from its cursor next run, so a long conversation is covered a page batch at a time
+    // instead of being read sixty pages every half hour and stored never.
     if (found.length > 0) {
       const merged = await options.archive.mergeDecisions(found);
       if (merged.cacheError) {
@@ -195,14 +212,22 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
       }
     }
     decisions.push(...found);
+    if (!read.complete) {
+      if (read.resumeCursor) resume[conversation.id] = { epoch: read.resumeCursor.epoch, seq: read.resumeCursor.seq };
+      else delete resume[conversation.id];
+      continue;
+    }
     covered[conversation.id] = window.from;
+    delete resume[conversation.id];
     scanned += 1;
   }
   const written = await options.archive.writeBackfillProgress({
     version: 1,
     windowDays,
     lastRunAt: options.now,
+    recentDay: options.recentComplete === false ? previous?.recentDay ?? null : today,
     covered,
+    resume,
   });
   if (!written) log("could not write the decision backfill progress");
   const waiting = pendingConversations(options.conversations, covered, window.from);
@@ -236,7 +261,12 @@ export async function backfillStatus(
   }
   if (stored.cacheError) return { fromDay: window.fromDay, pendingThroughDay: window.lastDay };
   const previous = stored.progress;
-  const covered = previous && previous.windowDays === windowDays ? previous.covered : {};
+  const today = zoneDayKey(nowMs, timeZone);
+  const recentDay = previous?.recentDay ?? null;
+  // A recent pass that has not completed for two days leaves days no pass read: the sweep
+  // will read them again, so the days it covers are not settled yet.
+  const gap = recentDay !== null && recentDay <= dayBefore(today, GAP_DAYS);
+  const covered = !gap && previous && previous.windowDays === windowDays ? previous.covered : {};
   const waiting = pendingConversations(conversations, covered, window.from);
   return { fromDay: window.fromDay, pendingThroughDay: pendingThroughDay(waiting, window.lastDay, timeZone) };
 }

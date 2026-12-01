@@ -35,6 +35,8 @@ export interface AnswerPart {
   /** The question number as written, or null for a bare letter. */
   number: number | null;
   letter: string;
+  /** True when a space sat between the number and the letter: `1 I …`, not the card's `1I`. */
+  spaced: boolean;
   /** Text in parentheses right after the letter, as the card writes a note. */
   note: string | null;
   /** The body of a custom ("Other") answer, when the message used the card's block layout. */
@@ -205,6 +207,10 @@ export function parseAnswerText(text: string): ParsedAnswer | null {
     if (number) cursor = skipSpaces(head, number.next);
     const letter = letterAt(head, cursor);
     if (!letter) break;
+    // `1 I think …` and `1I` are the same token to the eye but not to a reader: the card and a
+    // typed answer never put a space there, so a spaced number+letter that names no option is
+    // an ordinary sentence.
+    const spaced = number !== null && cursor > number.next;
     const after = cursor + 1;
     if (!isTokenEnd(head[after])) break;
     if (number === null) {
@@ -224,6 +230,7 @@ export function parseAnswerText(text: string): ParsedAnswer | null {
     parts.push({
       number: number?.number ?? null,
       letter,
+      spaced,
       note,
       custom: key === null ? null : blocks?.get(key) ?? null,
     });
@@ -346,6 +353,11 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
     if (used.has(index)) continue;
     const question = set.questions[index]!;
     const option = question.options.find(candidate => candidate.letter === part.letter);
+    const custom = part.letter === customAnswerLetter(question);
+    if (!option && !custom) {
+      // `1 I think …` and a bare `i` name nothing the card offers: both are ordinary prose.
+      if (part.spaced || part.number === null) continue;
+    }
     if (option) {
       used.add(index);
       resolved.push({
@@ -360,7 +372,7 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
       });
       continue;
     }
-    if (part.letter === customAnswerLetter(question) && part.custom) {
+    if (custom && part.custom) {
       used.add(index);
       resolved.push({
         question: questionNumber(set, index),

@@ -81,25 +81,59 @@ function warn(message: string, error?: unknown): void {
 export interface TurnRead {
   turns: Turn[];
   complete: boolean;
+  /** Where an unfinished read must resume; null when the host gave no cursor. */
+  resumeCursor: Cursor | null;
+  /** A page call outlived the deadline: the read stopped waiting for it. */
+  timedOut: boolean;
+}
+
+const TIMED_OUT = Symbol("timed-out");
+
+/** Wait for `work`, but never past `deadline`; a late answer is ignored, not awaited. */
+async function withinDeadline<T>(work: Promise<T>, deadline: number | undefined): Promise<T | typeof TIMED_OUT> {
+  if (deadline === undefined) return work;
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return TIMED_OUT;
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  const guard = new Promise<typeof TIMED_OUT>(resolve => {
+    handle = setTimeout(() => resolve(TIMED_OUT), remaining);
+  });
+  // A rejection after the timeout still needs a handler, or the process sees it as unhandled.
+  work.catch(() => undefined);
+  try {
+    return await Promise.race([work, guard]);
+  } finally {
+    if (handle !== undefined) clearTimeout(handle);
+  }
 }
 
 export async function readTurns(
-  agents: Agents, agentId: string, from: number, maxPages: number, deadline?: number,
+  agents: Agents, agentId: string, from: number, maxPages: number,
+  deadline?: number, startCursor?: Cursor | null,
 ): Promise<TurnRead | null> {
   const { timeline } = agents.ref(agentId);
   const turns: Turn[] = [];
-  let cursor: Cursor | undefined;
+  let cursor: Cursor | undefined = startCursor ?? undefined;
+  let timedOut = false;
+  let resumeCursor: Cursor | null = startCursor ?? null;
   let oldest = Number.POSITIVE_INFINITY;
   let complete = false;
   for (let page = 0; page < maxPages; page += 1) {
     if (deadline !== undefined && Date.now() >= deadline) break;
-    let result;
+    let pending;
     try {
-      result = await timeline.refetch(cursor
+      pending = timeline.refetch(cursor
         ? { direction: "before", cursor, projection: "projected" }
         : { direction: "tail", projection: "projected" });
     } catch {
       return null;
+    }
+    const result = await withinDeadline(pending, deadline);
+    if (result === TIMED_OUT) {
+      // The page never arrived; the read is not complete and this conversation's caller must
+      // treat it as unfinished rather than wait for a host that may be loading it from disk.
+      timedOut = true;
+      break;
     }
     if (result.error || result.gap || result.staleCursor) return null;
     for (const entry of result.entries) {
@@ -128,9 +162,10 @@ export async function readTurns(
     const next = result.startCursor;
     if (!next || (cursor && next.epoch === cursor.epoch && next.seq >= cursor.seq)) break;
     cursor = next;
+    resumeCursor = next;
   }
   turns.sort((left, right) => left.at - right.at || left.seq - right.seq);
-  return { turns, complete };
+  return { turns, complete, resumeCursor: complete ? null : resumeCursor, timedOut };
 }
 
 /** Every decision one conversation made inside the window. */
@@ -194,11 +229,13 @@ export async function collectDecisions(
   let skipped = 0;
   let partial = 0;
   let deferred = 0;
+  let scanned = 0;
   for (const [index, conversation] of active.entries()) {
     if (options.deadline !== undefined && Date.now() >= options.deadline) {
       deferred = active.length - index;
       break;
     }
+    scanned += 1;
     let read: TurnRead | null;
     try {
       read = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12, options.deadline);
@@ -210,8 +247,8 @@ export async function collectDecisions(
       skipped += 1;
       continue;
     }
-    // A read that stopped at its page budget may be missing an answer, so the day it covers
-    // is reported as possibly incomplete instead of being called settled.
+    // A read that stopped at its page budget or outlived the deadline may be missing an
+    // answer, so the day it covers is reported as possibly incomplete instead of settled.
     if (!read.complete) partial += 1;
     try {
       decisions.push(...decisionsOfConversation(conversation, read.turns, options.from, options.until));
@@ -220,5 +257,5 @@ export async function collectDecisions(
       skipped += 1;
     }
   }
-  return { decisions, skipped, partial, deferred, scanned: active.length, directoryError: false };
+  return { decisions, skipped, partial, deferred, scanned, directoryError: false };
 }

@@ -305,6 +305,31 @@ test("unread conversations say the decision list may be short", async t => {
   assert.ok(h.text(one(tree, "my-messages-decisions-partial")).includes("some decisions may be missing"));
 });
 
+test("a finished sweep takes the plus off the month count", async t => {
+  const { h, draw, one } = fixture(t, {
+    decisionBackfill: { fromDay: "2026-03-01", pendingThroughDay: null },
+  });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-calendar-month-decisions")).includes("Decisions this month: 1"),
+    "the count is exact once the sweep is done");
+  assert.equal(h.text(one(tree, "my-messages-calendar-month-decisions")).includes("+"), false);
+});
+
+test("the newer sentences are in every locale", () => {
+  const resources = Object.fromEntries(["en", "zh-CN", "ja"].map(locale => [locale, require(`../client/locales/${locale}.json`)]));
+  for (const locale of ["en", "zh-CN", "ja"]) {
+    const decisions = resources[locale].myMessages.decisions;
+    for (const key of ["backfill", "partial", "monthCountPending"]) {
+      assert.equal(typeof decisions[key], "string", `${locale}.${key}`);
+      assert.match(decisions[key], /\{\{count\}\}|\S/);
+    }
+  }
+  assert.equal(resources["zh-CN"].myMessages.decisions.monthCountPending, "本月拍板 {{count}}+ 次");
+  assert.equal(resources["zh-CN"].myMessages.decisions.partial, "有些对话没读全，部分决定可能没记上。");
+});
+
 test("the new sentences are in every locale", () => {
   const resources = Object.fromEntries(["en", "zh-CN", "ja"].map(locale => [locale, require(`../client/locales/${locale}.json`)]));
   assert.equal(resources["zh-CN"].myMessages.decisions.only, "只看决定");

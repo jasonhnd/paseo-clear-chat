@@ -258,6 +258,26 @@ test("a conversation whose timeline cannot be read marks the decisions as partia
   assert.deepEqual(days.days, [{ day: "2026-12-01", count: 1 }], "the message counts still answer");
 });
 
+test("a slow host page cannot hold a page open past the budget", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const handlers = register(t, home, hermes);
+  const paseo = fakePaseo();
+  paseo.agents.ref = () => ({
+    timeline: {
+      async refetch() {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        return { entries: [], hasOlder: false, startCursor: null, error: null, gap: false, staleCursor: false };
+      },
+    },
+  });
+  const started = Date.now();
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2600, `the days answer returned in ${elapsed}ms with a 1500ms budget`);
+  assert.equal(days.decisionPartial, true, "a timed-out read is reported, not hidden");
+});
+
 test("a host without a timeline keeps answering, with no decision marks", async t => {
   const hermes = createRoot(t);
   const home = createHome(t);

@@ -216,6 +216,22 @@ test("a deadline stops the scan and names what it did not open", async () => {
   });
   const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL, deadline: Date.now() - 1 });
   assert.equal(result.deferred, 3);
-  assert.equal(result.scanned, 3);
+  assert.equal(result.scanned, 0, "no conversation was opened, so none counts as scanned");
   assert.deepEqual(paseo.calls, [], "no timeline was opened after the deadline");
 });
+test("a page call that outlives the deadline stops the scan inside the budget", async () => {
+  const conversations = [agent("a"), agent("b")];
+  const paseo = fakePaseo(conversations, {
+    a: async () => {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      return { entries: [entry("assistant", REPLY, CARD_AT, 1)], hasOlder: false, startCursor: null, error: null, gap: false, staleCursor: false };
+    },
+    b: [[entry("assistant", REPLY, CARD_AT, 1), entry("user", "1A 2B", ANSWER_AT, 2)]],
+  });
+  const started = Date.now();
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL, deadline: started + 60 });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 250, `the scan returned in ${elapsed}ms, not after the 300ms page`);
+  assert.equal(result.partial, 1, "the timed-out conversation is not settled");
+});
+

@@ -231,3 +231,15 @@ test("a recent merge under another process's lock reads no shard", async t => {
     "no shard was parsed before or after the lock");
   fs.rmSync(join(directory, ".lock"), { force: true });
 });
+
+test("the store reads back an answer letter beyond H", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const letterI = record({ key: archiveModule.decisionKey("agent-a", "msg-i", AT, 1), messageId: "msg-i", letter: "I", optionText: "my own plan" });
+  const lower = record({ key: archiveModule.decisionKey("agent-a", "msg-lower", AT, 2), messageId: "msg-lower", question: 2, letter: "i" });
+  const merged = await archive.mergeDecisions([letterI, lower]);
+  assert.equal(merged.cacheError, false);
+  const read = await archive.readDecisions();
+  assert.deepEqual(read.decisions.map(entry => entry.letter), ["I"], "a lowercase letter is not a stored answer");
+  assert.equal(read.decisions[0].optionText, "my own plan");
+});
