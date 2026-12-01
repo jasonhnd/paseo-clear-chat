@@ -954,6 +954,45 @@ test("a newer updatedAt than the last user message is not a coverage gap", async
   assert.deepEqual(result.timelinePartialConversations, []);
 });
 
+test("a machine envelope as the last user message is not a coverage gap", async t => {
+  const earlyAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const lateAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(lateAt).toISOString(),
+    lastUserMessageAt: new Date(lateAt).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{
+      entries: [
+        timelineEntry("needle earlier", earlyAt, 1, "m1"),
+        timelineEntry("【automation】run the task", lateAt, 2, "m2"),
+      ],
+      hasOlder: false,
+    }],
+  ]]);
+  const paseo = fakePaseo([directoryPage(entries)], timelines);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(result.total, 1, "the human message is still a hit");
+  assert.equal(result.timelinePartial, false, "a machine envelope proves the timeline read that day");
+  assert.deepEqual(result.timelinePartialConversations, []);
+
+  // The day page counts the same machine row as proof it could read the day, so the two
+  // judgements agree instead of the search calling an answered day a missing range.
+  const screenFeed = tsModules.load(join(repositoryRoot, "client/my-messages-screen-feed.ts"));
+  const dayStart = Date.UTC(2026, 2, 12, 0, 0, 0);
+  const read = await screenFeed.readConversation(
+    paseo.agents,
+    { id: "claude-agent", title: "Claude build", lastUserMessageAt: new Date(lateAt).toISOString(), lastAt: lateAt },
+    dayStart, dayStart + 86_400_000, 40, () => true,
+  );
+  assert.equal(read.unavailable, false, "the day page reads the day as answered");
+});
+
 test("the timeline cache evicts by conversation count and total messages", async t => {
   const at = Date.UTC(2026, 2, 10, 1, 0, 0);
   const makePaseo = index => ({

@@ -160,6 +160,15 @@ export function registerHistorySearch(
         if (list) list.push(row);
         else byAgent.set(row.agentId, [row]);
       }
+      // Every user-side instant the timeline showed, whatever its kind. The day reader counts
+      // any user row as proof it could read that moment, before it decides the kind; using the
+      // same rows here keeps search and the day page from disagreeing about a machine envelope.
+      const userInstantsByAgent = new Map<string, number[]>();
+      for (const row of timeline.userMessages) {
+        const list = userInstantsByAgent.get(row.agentId);
+        if (list) list.push(row.at);
+        else userInstantsByAgent.set(row.agentId, [row.at]);
+      }
       const coverageGaps: TimelinePartialConversation[] = [];
       if (!timeline.unsupported) {
         for (const conversation of conversations) {
@@ -167,6 +176,7 @@ export function registerHistorySearch(
           if (timelineCoverageGap(
             conversation.lastUserMessageAt ?? null,
             byAgent.get(conversation.id) ?? [],
+            userInstantsByAgent.get(conversation.id) ?? [],
             archiveEarliest.get(conversation.id),
             input.timeZone,
           )) {
@@ -229,30 +239,37 @@ export function emptyAnswer(matchMs = 0): HistorySearchResult {
  * selected day, so the same evidence is applied to the conversation's whole timeline:
  * nothing returned, a directory latest-user instant outside the timeline's range, the
  * directory's latest-user day missing from the timeline, or an archived/decision instant
- * earlier than the earliest timeline turn.
+ * earlier than the earliest message the search could show.
+ *
+ * `userMessages` carries every user-side instant the timeline showed, machine envelopes
+ * included: the day reader counts those rows as proof it could read the day, so a machine
+ * envelope must not be reported as a missing search. `messages` carries what the search
+ * could show, which is what the archive evidence is judged against.
  */
 function timelineCoverageGap(
   lastUserMessageAt: number | null,
   messages: readonly { at: number }[],
+  userInstants: readonly number[],
   evidenceAt: number | undefined,
   timeZone: string,
 ): boolean {
-  const earliest = messages.length ? Math.min(...messages.map(message => message.at)) : null;
-  const latest = messages.length ? Math.max(...messages.map(message => message.at)) : null;
-  if (evidenceAt !== undefined && (earliest === null || evidenceAt < earliest)) return true;
+  const earliestShown = messages.length ? Math.min(...messages.map(message => message.at)) : null;
+  if (evidenceAt !== undefined && (earliestShown === null || evidenceAt < earliestShown)) return true;
   // Only the directory's latest user message speaks for a person's utterance. A missing
   // lastUserMessageAt (an agent-only or scheduled conversation) is not a gap by itself;
   // lastActiveAt's updatedAt fallback is deliberately not used here.
   if (lastUserMessageAt === null || lastUserMessageAt <= 0) return false;
-  if (earliest === null) return true;
-  // The directory's latest user message lies before every turn the timeline returned, or
+  if (userInstants.length === 0) return true;
+  const earliest = Math.min(...userInstants);
+  const latest = Math.max(...userInstants);
+  // The directory's latest user message lies before every user row the timeline returned, or
   // after them: either way the timeline does not contain the message the directory knows.
   if (lastUserMessageAt < earliest) return true;
-  if (lastUserMessageAt > latest! + 1000) return true;
+  if (lastUserMessageAt > latest + 1000) return true;
   // A day the directory names as the last user-message day but the timeline has no user
   // message for is the calendar's "unavailable" case, applied without a selected day.
   const lastDay = dayKey(lastUserMessageAt, timeZone);
-  return !messages.some(message => dayKey(message.at, timeZone) === lastDay);
+  return !userInstants.some(at => dayKey(at, timeZone) === lastDay);
 }
 
 function dayKey(at: number, timeZone: string): string {
