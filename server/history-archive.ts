@@ -130,6 +130,18 @@ export interface ArchiveMerge {
 export interface ArchiveRead {
   messages: ArchivedMessage[];
   cacheError: boolean;
+  /**
+   * UTC months whose shard could not be read (or held a record that is not one). The other
+   * shards' records are still in `messages`; this names what a search could not look at.
+   */
+  failedMonths: string[];
+}
+
+/** What a month-by-month scan saw, without keeping the records. */
+export interface ArchiveScan {
+  cacheError: boolean;
+  failedMonths: string[];
+  countOnlyMonths: string[];
 }
 
 export interface DecisionMerge {
@@ -141,6 +153,8 @@ export interface DecisionMerge {
 export interface DecisionRead {
   decisions: DecisionRecord[];
   cacheError: boolean;
+  /** UTC months whose decision shard could not be read; the other months still answered. */
+  failedMonths: string[];
 }
 
 /** The backfill's place: one entry per conversation it swept, and the last time it ran. */
@@ -295,7 +309,67 @@ export class HistoryArchive {
       const messages = [...store.records.values()];
       // A failed shard must not take the readable shards' text with it: the caller keeps these
       // records and only reports that the answer may be incomplete.
-      return { messages, cacheError: store.cacheError };
+      return {
+        messages,
+        cacheError: store.cacheError,
+        failedMonths: store.failedFiles
+          .map(name => MONTH_FILE.exec(name)?.[1])
+          .filter((month): month is string => month !== undefined),
+      };
+    });
+  }
+
+  /**
+   * Stream stored records one month at a time without keeping them all.
+   *
+   * A search needs every month but only the hits: holding a long archive as one array costs
+   * tens to hundreds of megabytes. This reads and validates each shard the same way `read`
+   * does, hands its records to `visit`, then lets the parsed month go. Records without text
+   * are not visited; their months are named in `countOnlyMonths` instead.
+   */
+  scanMessages(visit: (record: ArchivedMessage) => void): Promise<ArchiveScan> {
+    return this.enqueue(async () => {
+      const directory = historyArchiveDirectory(this.options.home);
+      const result: ArchiveScan = { cacheError: false, failedMonths: [], countOnlyMonths: [] };
+      let entries;
+      try {
+        entries = await this.readDirectory(directory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.cacheError = true;
+        return result;
+      }
+      const failed = new Set<string>();
+      const countOnly = new Set<string>();
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const month = MONTH_FILE.exec(entry.name)?.[1];
+        if (!month) continue;
+        const parsed = await this.readJsonFile(directory, entry.name);
+        if (parsed === READ_ERROR || parsed === null || parsed === CORRUPT || !isMonthFile(parsed)) {
+          result.cacheError = true;
+          failed.add(month);
+          continue;
+        }
+        let defective = false;
+        for (const record of (parsed as { messages: unknown[] }).messages) {
+          if (!isArchivedMessage(record)) {
+            if (!defective) {
+              result.cacheError = true;
+              failed.add(month);
+              defective = true;
+            }
+            continue;
+          }
+          if (record.text === undefined) {
+            countOnly.add(month);
+            continue;
+          }
+          visit(record);
+        }
+      }
+      result.failedMonths = [...failed].sort();
+      result.countOnlyMonths = [...countOnly].sort();
+      return result;
     });
   }
 
@@ -402,7 +476,13 @@ export class HistoryArchive {
       const store = await this.readDecisionStore(
         directory, { repair: false, corruptIsError: true }, months ? new Set(months) : undefined,
       );
-      return { decisions: [...store.records.values()], cacheError: store.cacheError };
+      return {
+        decisions: [...store.records.values()],
+        cacheError: store.cacheError,
+        failedMonths: store.failedFiles
+          .map(name => DECISION_MONTH_FILE.exec(name)?.[1])
+          .filter((month): month is string => month !== undefined),
+      };
     });
   }
 
@@ -512,17 +592,18 @@ export class HistoryArchive {
 
   private async readDecisionStore(
     directory: string, mode: { repair: boolean; corruptIsError: boolean }, months?: ReadonlySet<string>,
-  ): Promise<{ records: Map<string, DecisionRecord>; cacheError: boolean }> {
+  ): Promise<{ records: Map<string, DecisionRecord>; cacheError: boolean; failedFiles: string[] }> {
     let entries;
     try {
       entries = await this.readDirectory(directory);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return { records: new Map(), cacheError: false };
+        return { records: new Map(), cacheError: false, failedFiles: [] };
       }
-      return { records: new Map(), cacheError: true };
+      return { records: new Map(), cacheError: true, failedFiles: [] };
     }
     const records = new Map<string, DecisionRecord>();
+    const failedFiles: string[] = [];
     let cacheError = false;
     for (const entry of entries) {
       if (!entry.isFile()) continue;
@@ -533,18 +614,26 @@ export class HistoryArchive {
       // A file that cannot be read is not corrupt: keep it and write nothing this call.
       if (parsed === READ_ERROR) {
         cacheError = true;
+        failedFiles.push(entry.name);
         continue;
       }
       if (parsed === null) {
-        if (mode.corruptIsError) cacheError = true;
+        if (mode.corruptIsError) {
+          cacheError = true;
+          failedFiles.push(entry.name);
+        }
         continue;
       }
       const corrupt = parsed === CORRUPT || !isDecisionFile(parsed);
       if (corrupt) {
         if (mode.repair) {
-          if (!(await renameBad(directory, entry.name))) cacheError = true;
+          if (!(await renameBad(directory, entry.name))) {
+            cacheError = true;
+            failedFiles.push(entry.name);
+          }
         } else if (mode.corruptIsError) {
           cacheError = true;
+          failedFiles.push(entry.name);
         }
         continue;
       }
@@ -555,6 +644,7 @@ export class HistoryArchive {
           // answer; the records around it stay usable and the file is reported.
           if (mode.corruptIsError && !defective) {
             cacheError = true;
+            failedFiles.push(entry.name);
             defective = true;
           }
           continue;
@@ -562,7 +652,7 @@ export class HistoryArchive {
         if (!records.has(record.key)) records.set(record.key, record);
       }
     }
-    return { records, cacheError };
+    return { records, cacheError, failedFiles };
   }
 
   private async writeMonths(

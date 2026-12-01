@@ -10,6 +10,7 @@ import {
 } from "../my-messages-calendar-feed";
 import type { createMyMessagesScreenFeed } from "../my-messages-screen-feed";
 import type { MyMessagesComposerHost } from "../my-messages-actions";
+import { createMyMessagesSearch } from "../my-messages-search";
 import { MyMessagesCalendarScreen } from "./my-messages-calendar-screen";
 import { MyMessagesTodayScreen } from "./my-messages-today-screen";
 
@@ -46,6 +47,14 @@ export function MyMessagesScreen(props: Props) {
   );
   const session = React.useRef<ReturnType<CalendarFeed["mount"]> | null>(null);
 
+  // One search controller per source. It exists even when the host has no search method, so
+  // the hook order never changes; the screen hides the box when `searchAvailable` is false.
+  const search = React.useMemo(
+    () => createMyMessagesSearch(history.searchAvailable ? (query: string) => history.search(query) : null),
+    [history],
+  );
+  React.useEffect(() => () => search.stop(), [search]);
+
   React.useEffect(() => {
     if (!history.available) return;
     const mounted = calendarFeed.mount({
@@ -70,5 +79,13 @@ export function MyMessagesScreen(props: Props) {
   if (!history.available || snapshot.mode === "fallback") {
     return <MyMessagesTodayScreen {...props} feed={props.feed} />;
   }
-  return <MyMessagesCalendarScreen {...props} snapshot={snapshot} actions={actions} />;
+  return (
+    <MyMessagesCalendarScreen
+      {...props}
+      snapshot={snapshot}
+      actions={actions}
+      search={search}
+      searchAvailable={history.searchAvailable}
+    />
+  );
 }

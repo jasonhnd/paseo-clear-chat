@@ -119,6 +119,8 @@ export interface HistoryMessageRow {
   agentId: string;
   at: number;
   text: string;
+  /** The host's own message id; search uses it as the primary dedupe identity. */
+  messageId?: string;
 }
 
 /** What the reader itself knows; the RPC handlers add the directory and archive flags. */
@@ -185,7 +187,9 @@ export function readHistoryDays(options: HistoryReaderOptions): HistoryDaysSnaps
 export function readHistoryData(options: HistoryReaderOptions, day?: string): HistoryDataSnapshot {
   const read = readHistory(options, day === undefined ? undefined : dayScope(day));
   return {
-    messages: read.messages.map(({ sessionId, agentId, at, text }) => ({ sessionId, agentId, at, text })),
+    messages: read.messages.map(({ id, sessionId, agentId, at, text }) => ({
+      sessionId, agentId, at, text, messageId: String(id),
+    })),
     readSessions: read.readSessions,
     presentSessions: read.presentSessions,
     fastConversations: read.fastConversations,
