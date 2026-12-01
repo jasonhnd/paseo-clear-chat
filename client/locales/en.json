@@ -138,7 +138,6 @@
     },
     "decisions": {
       "only": "Only decisions",
-      "showAll": "Show every message",
       "monthCount": "Decisions this month: {{count}}",
       "monthCountPending": "Decisions this month: {{count}}+",
       "partial": "Some conversations could not be read, so some decisions may be missing.",

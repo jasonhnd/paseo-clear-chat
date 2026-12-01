@@ -138,7 +138,6 @@
     },
     "decisions": {
       "only": "只看决定",
-      "showAll": "看全部消息",
       "monthCount": "本月拍板 {{count}} 次",
       "monthCountPending": "本月拍板 {{count}}+ 次",
       "partial": "有些对话没读全，部分决定可能没记上。",

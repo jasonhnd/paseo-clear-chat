@@ -660,7 +660,8 @@ export function MyMessagesCalendarScreen({
             justifyContent: "center",
           }}
         >
-          <Text style={body}>{onlyDecisions ? t("myMessages.decisions.showAll") : t("myMessages.decisions.only")}</Text>
+          {/* A switch keeps one label; the check mark and the accent fill say it is on. */}
+          <Text style={body}>{onlyDecisions ? `✓ ${t("myMessages.decisions.only")}` : t("myMessages.decisions.only")}</Text>
         </Pressable>
       </View>
       <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>

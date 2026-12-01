@@ -138,7 +138,6 @@
     },
     "decisions": {
       "only": "決定だけ",
-      "showAll": "すべての発言",
       "monthCount": "今月の決定 {{count}} 件",
       "monthCountPending": "今月の決定 {{count}}+ 件",
       "partial": "一部の会話を読めず、決定が欠けている可能性があります。",
