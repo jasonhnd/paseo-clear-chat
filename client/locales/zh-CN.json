@@ -77,6 +77,21 @@
     "screenRefresh": "刷新",
     "screenUntitled": "未命名对话",
     "screenOpenHint": "打开对话",
+    "decisions": {
+      "only": "只看决定",
+      "showAll": "看全部消息",
+      "monthCount": "本月拍板 {{count}} 次",
+      "choice": "你选的：{{letter}}：{{text}}",
+      "unmatched": "回了 {{answer}}（题目没对上）",
+      "note": "补充：{{note}}",
+      "expand": "展开",
+      "collapse": "收起",
+      "empty": "这天没有拍板",
+      "unknown": "暂时读不到决定记录。",
+      "copyChoice": "选了 {{letter}}：{{text}}",
+      "copyUnmatched": "回了 {{answer}}（题目没对上）",
+      "copyNote": "补充：{{note}}"
+    },
     "calendar": {
       "today": "今天",
       "previousMonth": "上个月",

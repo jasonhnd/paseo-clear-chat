@@ -1,0 +1,177 @@
+const assert = require("node:assert/strict");
+const { join, resolve } = require("node:path");
+const test = require("node:test");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
+
+const repositoryRoot = resolve(__dirname, "..");
+const tsModules = createTsModules();
+const scanModule = tsModules.load(join(repositoryRoot, "server/decision-scan.ts"));
+
+const REPLY = [
+  "**1）Which plan?**",
+  "A. Basic",
+  "B. Pro",
+  "**2）Which date?**",
+  "A. Monday",
+  "B. Tuesday",
+  "",
+  "Reply with 1A 2B.",
+].join("\n");
+
+const FROM = Date.UTC(2026, 11, 1, 0, 0);
+const UNTIL = Date.UTC(2026, 11, 2, 0, 0);
+const ANSWER_AT = Date.UTC(2026, 11, 1, 3, 30);
+const CARD_AT = Date.UTC(2026, 11, 1, 3, 0);
+
+function agent(id, overrides = {}) {
+  return {
+    id,
+    title: `Talk ${id}`,
+    updatedAt: new Date(ANSWER_AT).toISOString(),
+    lastUserMessageAt: new Date(ANSWER_AT).toISOString(),
+    labels: {},
+    runtimeInfo: { sessionId: `session-${id}` },
+    ...overrides,
+  };
+}
+
+function entry(type, text, at, seq, messageId) {
+  return {
+    timestamp: new Date(at).toISOString(),
+    seqStart: seq,
+    item: type === "user" ? { type: "user_message", text, messageId } : { type: "assistant_message", text, messageId },
+  };
+}
+
+/**
+ * A directory of conversations whose timelines are page arrays, newest page first: the tail
+ * page is `pages[0]`, and a `before` cursor picks the next one.
+ */
+function fakePaseo(agents, timelines) {
+  const calls = [];
+  return {
+    calls,
+    agents: {
+      async list() {
+        return { entries: agents.map(value => ({ agent: value })), pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch(options) {
+              calls.push({ id, ...options });
+              const pages = timelines[id];
+              if (typeof pages === "function") return pages(options);
+              if (!pages) throw new Error("no timeline");
+              const index = options.direction === "before" ? (options.cursor?.index ?? 0) + 1 : 0;
+              const raw = pages[index];
+              if (!raw) return { entries: [], hasOlder: false, startCursor: null, error: null, gap: false, staleCursor: false };
+              const page = Array.isArray(raw) ? { entries: raw } : raw;
+              return {
+                entries: page.entries,
+                hasOlder: index + 1 < pages.length,
+                startCursor: { epoch: "e1", seq: 10 - index, index },
+                error: null,
+                gap: false,
+                staleCursor: false,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+}
+
+test("an answer is paired with the nearest agent reply before it", async () => {
+  const paseo = fakePaseo([agent("a")], {
+    a: [[
+      entry("assistant", REPLY, CARD_AT, 1, "card-1"),
+      entry("user", "1A 2B", ANSWER_AT, 2, "answer-1"),
+      entry("assistant", "Done, choosing Basic and Monday.", ANSWER_AT + 60_000, 3, "reply-2"),
+    ]],
+  });
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.equal(result.scanned, 1);
+  assert.deepEqual(result.decisions.map(decision => [
+    decision.question, decision.questionTitle, decision.letter, decision.optionText, decision.messageId, decision.source,
+  ]), [
+    [1, "Which plan?", "A", "Basic", "answer-1", "card"],
+    [2, "Which date?", "B", "Tuesday", "answer-1", "card"],
+  ]);
+  // Both records of one message share its identity and differ by question, so their keys differ.
+  assert.equal(new Set(result.decisions.map(decision => decision.key)).size, 2);
+  assert.equal(result.decisions[0].agentId, "a");
+  assert.equal(result.decisions[0].title, "Talk a");
+});
+
+test("an answer before the window is not a decision of this scan", async () => {
+  const paseo = fakePaseo([agent("a")], {
+    a: [[
+      entry("assistant", REPLY, CARD_AT - 2 * 86_400_000, 1, "card-1"),
+      entry("user", "1A 2B", ANSWER_AT - 2 * 86_400_000, 2, "answer-1"),
+    ]],
+  });
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.deepEqual(result.decisions, []);
+});
+
+test("a conversation whose timeline fails is skipped whole, not half-read", async () => {
+  const paseo = fakePaseo([agent("a"), agent("b")], {
+    a: [[entry("assistant", REPLY, CARD_AT, 1, "card-1"), entry("user", "1A 2B", ANSWER_AT, 2, "answer-1")]],
+    b: () => { throw new Error("timeline unavailable"); },
+  });
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.equal(result.decisions.length, 2, "the readable conversation is still recorded");
+  assert.equal(result.skipped, 1);
+});
+
+test("a card on an older page is found by paging back", async () => {
+  const paseo = fakePaseo([agent("a")], {
+    a: [
+      { entries: [entry("user", "1A 2B", ANSWER_AT, 3, "answer-1")] },
+      { entries: [entry("assistant", REPLY, CARD_AT, 2, "card-1")] },
+    ],
+  });
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.equal(result.decisions.length, 2);
+  assert.deepEqual(result.decisions.map(decision => decision.questionTitle), ["Which plan?", "Which date?"]);
+});
+
+test("a machine message is not a decision even when it looks like one", async () => {
+  const paseo = fakePaseo([agent("a")], {
+    a: [[
+      entry("assistant", REPLY, CARD_AT, 1, "card-1"),
+      entry("user", "CONTEXT: some pasted material 1A 2B", ANSWER_AT, 2, "answer-1"),
+    ]],
+  });
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.deepEqual(result.decisions, []);
+});
+
+test("a conversation whose last activity is older than the window is not opened", async () => {
+  const paseo = fakePaseo([agent("a", { lastUserMessageAt: new Date(FROM - 86_400_000).toISOString(), updatedAt: new Date(FROM - 86_400_000).toISOString() })], {
+    a: [[entry("assistant", REPLY, CARD_AT, 1, "card-1"), entry("user", "1A 2B", ANSWER_AT, 2, "answer-1")]],
+  });
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.equal(result.scanned, 0);
+  assert.deepEqual(result.decisions, []);
+  assert.deepEqual(paseo.calls, []);
+});
+
+test("a host without the timeline API answers with nothing instead of throwing", async () => {
+  const result = await scanModule.collectDecisions({ agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } }, { from: FROM, until: UNTIL });
+  assert.deepEqual(result, { decisions: [], skipped: 0, scanned: 0, directoryError: false });
+  assert.deepEqual(await scanModule.collectDecisions(null, { from: FROM, until: UNTIL }), {
+    decisions: [], skipped: 0, scanned: 0, directoryError: false,
+  });
+});
+
+test("a failed conversation directory is reported so the caller can answer without decisions", async () => {
+  const paseo = { agents: { list: async () => { throw new Error("directory down"); }, ref() { throw new Error("no"); } } };
+  const logged = [];
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL, log: (message) => logged.push(message) });
+  assert.equal(result.directoryError, true);
+  assert.deepEqual(result.decisions, []);
+  assert.equal(logged.length, 1);
+});

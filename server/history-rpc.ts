@@ -1,5 +1,8 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { DecisionRecord } from "../shared/decision-ledger";
+import type { HistoryDecision } from "../shared/history-rpc";
 import { historyDayRpc, historyDaysRpc } from "../shared/history-rpc";
+import { previousDayKey } from "../shared/local-day";
 import {
   HistoryArchive,
   rowsOnDay,
@@ -7,6 +10,8 @@ import {
   type ArchiveFileHooks,
   type ArchiveMerge,
 } from "./history-archive";
+import { collectDecisions } from "./decision-scan";
+import { rememberPaseo } from "./paseo-handle";
 import { listHistoryConversations } from "./history-conversations";
 import { countDaysAndConversationMonths } from "./history-conversation-months";
 import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
@@ -27,11 +32,18 @@ import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
  * daemon never serves half a surface. The client also asks for both calls or neither
  * (`createHistorySource` reports unsupported unless both exist).
  *
- * The days RPC reads Hermes, aligns the archive with every session that read completed, and
- * answers from the archive. The day RPC is read-only: it answers the fast rows for the
- * sessions this read completed plus the archived rows of sessions Hermes no longer has, and
- * writes nothing. If the archive is unavailable, the answer comes from the fast rows alone
- * and carries `cacheError: true`; the RPC itself still succeeds.
+ * The days RPC reads Hermes, aligns the archive with every session that read completed,
+ * collects the decisions of the last two days from the conversation timelines, and answers
+ * from the archive. The day RPC is read-only: it answers the fast rows for the sessions this
+ * read completed plus the archived rows of sessions Hermes no longer has, writes nothing, and
+ * names the decisions the archive already holds for that day. If the archive is unavailable,
+ * the answer comes from the fast rows alone and carries `cacheError: true`; the RPC itself
+ * still succeeds.
+ *
+ * Decisions are additive on purpose: a decision is keyed by conversation, message and question
+ * number, so reading the same exchange again writes nothing and a message never becomes two
+ * decisions. A failed decision scan never fails either RPC, and its fields are simply absent
+ * from the answer.
  */
 
 export interface HistoryHandlerOptions {
@@ -44,6 +56,12 @@ export interface HistoryHandlerOptions {
   now?: () => number;
   /** Injected file hooks, for tests that need a shard to vanish between listing and reading. */
   files?: ArchiveFileHooks;
+  /**
+   * The archive to share. The plugin server owns one so the background run and these handlers
+   * serialize on the same queue and the same lock file; tests may inject their own.
+   */
+  archive?: HistoryArchive;
+  log?: (message: string, error?: unknown) => void;
 }
 
 export function registerHistoryHandlers(
@@ -53,15 +71,18 @@ export function registerHistoryHandlers(
   if (!server || typeof server.handle !== "function") return false;
   // Set only after both registrations succeed; a handler that runs before then refuses.
   const registration = { complete: false };
-  const archive = new HistoryArchive({
+  const archive = options.archive ?? new HistoryArchive({
     home: options.home,
     maxMonthBytes: options.maxMonthBytes,
     now: options.now,
     files: options.files,
   });
+  const now = options.now ?? Date.now;
+  const log = options.log ?? defaultLog;
   try {
     server.handle(historyDaysRpc, async (input, context) => {
       requireCompleteRegistration(registration);
+      rememberPaseo(context.paseo);
       const { conversations, directoryPartial } = await listHistoryConversations(context.paseo);
       const fast = readHistoryData({ conversations, root: options.root, timeZone: input.timeZone });
       // A partial directory has not seen every conversation; the sessions it did not see
@@ -76,11 +97,16 @@ export function registerHistoryHandlers(
         input.timeZone,
         new Map(conversations.map(conversation => [conversation.id, conversation.title ?? null])),
       );
+      // Decisions are read from the conversations that were active since yesterday. A page
+      // open is the second place that keeps them current, so an answer sent a moment ago is
+      // there without waiting for the background run; the scan never fails this call.
+      const decisions = await keepDecisionsCurrent(archive, context.paseo, conversations, input.timeZone, now(), log);
       return {
         days: counts.days,
         firstDay: counts.firstDay,
         lastDay: counts.lastDay,
         conversationMonths: counts.conversationMonths,
+        ...(decisions.failed ? {} : { decisionDays: decisions.days }),
         fastConversations: fast.fastConversations,
         slowConversationIds: fast.slowConversationIds,
         skippedDatabases: fast.skippedDatabases,
@@ -94,6 +120,7 @@ export function registerHistoryHandlers(
     });
     server.handle(historyDayRpc, async (input, context) => {
       requireCompleteRegistration(registration);
+      rememberPaseo(context.paseo);
       const { conversations, directoryPartial } = await listHistoryConversations(context.paseo);
       const fast = readHistoryData(
         { conversations, root: options.root, timeZone: input.timeZone },
@@ -135,9 +162,14 @@ export function registerHistoryHandlers(
       ].sort((left, right) => right.at - left.at
         || (left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0)
         || (left.text < right.text ? -1 : left.text > right.text ? 1 : 0));
+      // The day RPC writes nothing; it names the decisions the archive already holds. A
+      // decision whose shard could not be read leaves the field out rather than claim a day
+      // has no decisions.
+      const decisionStore = await archive.readDecisions(months);
       return {
         rows,
         counted,
+        ...(decisionStore.cacheError ? {} : { decisions: decisionsOnDay(decisionStore.decisions, input.day, input.timeZone) }),
         directoryPartial,
         fromCache: archivedRows.length,
         ...(store.cacheError ? { cacheError: true as const } : {}),
@@ -150,6 +182,79 @@ export function registerHistoryHandlers(
     // reader then stays unavailable; nothing else in the plugin depends on it.
     registration.complete = false;
     return false;
+  }
+}
+
+/** The two days a page open keeps current: today and the day before, in the reader's zone. */
+export function recentDecisionWindow(timeZone: string | null | undefined, nowMs: number): { from: number; until: number } {
+  const today = zoneDayKey(nowMs, timeZone);
+  const yesterday = previousDayKey(today);
+  return { from: zoneDayBounds(yesterday, timeZone).from, until: zoneDayBounds(today, timeZone).until };
+}
+
+/** Scans the recent window, stores what it found, and counts the archive's decision days. */
+async function keepDecisionsCurrent(
+  archive: HistoryArchive,
+  paseo: Parameters<typeof collectDecisions>[0],
+  conversations: Parameters<typeof collectDecisions>[1]["conversations"],
+  timeZone: string,
+  nowMs: number,
+  log: (message: string, error?: unknown) => void,
+): Promise<{ days: Array<{ day: string; count: number }>; failed: boolean }> {
+  try {
+    const window = recentDecisionWindow(timeZone, nowMs);
+    const scan = await collectDecisions(paseo, { from: window.from, until: window.until, conversations, log });
+    if (scan.decisions.length > 0) await archive.mergeDecisions(scan.decisions);
+    const store = await archive.readDecisions();
+    if (store.cacheError) return { days: [], failed: true };
+    const counts = new Map<string, number>();
+    for (const record of store.decisions) {
+      const day = zoneDayKey(record.at, timeZone);
+      counts.set(day, (counts.get(day) ?? 0) + 1);
+    }
+    return {
+      days: [...counts.entries()]
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([day, count]) => ({ day, count })),
+      failed: false,
+    };
+  } catch (error) {
+    log("could not keep the decision ledger current", error);
+    return { days: [], failed: true };
+  }
+}
+
+/** One day's decisions, newest first, without the archive's internal key. */
+function decisionsOnDay(
+  records: readonly DecisionRecord[],
+  day: string,
+  timeZone: string,
+): HistoryDecision[] {
+  return records
+    .filter(record => zoneDayKey(record.at, timeZone) === day)
+    .sort((left, right) => right.at - left.at
+      || left.question - right.question
+      || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0))
+    .map(record => ({
+      at: record.at,
+      agentId: record.agentId,
+      title: record.title,
+      question: record.question,
+      questionTitle: record.questionTitle,
+      letter: record.letter,
+      optionText: record.optionText,
+      note: record.note,
+      source: record.source,
+      unmatched: record.unmatched,
+      text: record.text,
+    }));
+}
+
+function defaultLog(message: string, error?: unknown): void {
+  try {
+    console.warn(`[clear-chat] ${message}`, error ?? "");
+  } catch {
+    // Logging must never take the plugin down.
   }
 }
 

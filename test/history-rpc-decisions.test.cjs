@@ -1,0 +1,224 @@
+const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const { DatabaseSync } = require("node:sqlite");
+const { dirname, join, resolve, sep } = require("node:path");
+const test = require("node:test");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
+
+const repositoryRoot = resolve(__dirname, "..");
+const tsModules = createTsModules();
+const rpcModule = tsModules.load(join(repositoryRoot, "server/history-rpc.ts"));
+const archiveModule = tsModules.load(join(repositoryRoot, "server/history-archive.ts"));
+
+const REPLY = [
+  "**1）Which plan?**",
+  "A. Basic",
+  "B. Pro",
+  "",
+  "Reply with 1A.",
+].join("\n");
+
+const ANSWER_AT = Date.UTC(2026, 11, 1, 3, 30); // 2026-12-01 12:30 in Tokyo
+const CARD_AT = Date.UTC(2026, 11, 1, 3, 0);
+const NOW = Date.UTC(2026, 11, 1, 11, 0); // 2026-12-01 20:00 in Tokyo
+
+function createHome(t) {
+  const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-rpc-decisions-"));
+  assert.equal(resolve(home).startsWith(`${repositoryRoot}${sep}`), false,
+    "a temporary Paseo home must live outside the repository");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return home;
+}
+
+function createRoot(t) {
+  const root = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-rpc-hermes-"));
+  assert.equal(resolve(root).startsWith(`${repositoryRoot}${sep}`), false,
+    "a temporary Hermes root must live outside the repository");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const hermes = join(root, "hermes");
+  const path = join(hermes, "state.db");
+  fs.mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE sessions (id TEXT PRIMARY KEY);
+    CREATE TABLE messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT,
+      timestamp REAL NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      compacted INTEGER NOT NULL DEFAULT 0,
+      display_metadata TEXT
+    );
+  `);
+  db.prepare("INSERT INTO sessions (id) VALUES (?)").run("s1");
+  db.prepare(`
+    INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_metadata)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run("s1", "user", "1A", ANSWER_AT / 1000, 1, 0, null);
+  db.close();
+  return hermes;
+}
+
+function agentEntry() {
+  return {
+    agent: {
+      id: "agent-a",
+      provider: "hermes",
+      title: "Plan talk",
+      updatedAt: new Date(ANSWER_AT).toISOString(),
+      lastUserMessageAt: new Date(ANSWER_AT).toISOString(),
+      labels: {},
+      runtimeInfo: { sessionId: "s1" },
+    },
+    project: {},
+  };
+}
+
+function timelineEntry(type, text, at, seq) {
+  return {
+    timestamp: new Date(at).toISOString(),
+    seqStart: seq,
+    item: type === "user" ? { type: "user_message", text, messageId: `m-${seq}` } : { type: "assistant_message", text, messageId: `m-${seq}` },
+  };
+}
+
+function fakePaseo() {
+  return {
+    agents: {
+      async list() {
+        return { entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch() {
+              return {
+                entries: [
+                  timelineEntry("assistant", REPLY, CARD_AT, 1),
+                  timelineEntry("user", "1A", ANSWER_AT, 2),
+                ],
+                hasOlder: false,
+                startCursor: null,
+                error: null,
+                gap: false,
+                staleCursor: false,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+}
+
+/** Every file under the archive directory with its bytes hashed, to prove a call wrote nothing. */
+function directorySnapshot(home) {
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  if (!fs.existsSync(directory)) return null;
+  return Object.fromEntries(fs.readdirSync(directory).sort().map(name => {
+    const path = join(directory, name);
+    const stat = fs.statSync(path);
+    return [name, stat.isFile() ? createHash("sha256").update(fs.readFileSync(path)).digest("hex") : "dir"];
+  }));
+}
+
+function register(t, home, hermes) {
+  const handlers = new Map();
+  const archive = new archiveModule.HistoryArchive({ home });
+  const registered = rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home, archive, now: () => NOW, log: () => {} },
+  );
+  assert.equal(registered, true);
+  return handlers;
+}
+
+test("the days RPC records today's decisions and reports them per day", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const handlers = register(t, home, hermes);
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  assert.deepEqual(days.decisionDays, [{ day: "2026-12-01", count: 1 }]);
+  assert.deepEqual(days.days, [{ day: "2026-12-01", count: 1 }], "the message counts are unchanged");
+
+  const detail = await handlers.get("history.day")({ day: "2026-12-01", timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  assert.equal(detail.decisions.length, 1);
+  assert.deepEqual({
+    question: detail.decisions[0].question,
+    questionTitle: detail.decisions[0].questionTitle,
+    letter: detail.decisions[0].letter,
+    optionText: detail.decisions[0].optionText,
+    title: detail.decisions[0].title,
+    source: detail.decisions[0].source,
+    unmatched: detail.decisions[0].unmatched,
+  }, {
+    question: 1,
+    questionTitle: "Which plan?",
+    letter: "A",
+    optionText: "Basic",
+    title: "Plan talk",
+    source: "card",
+    unmatched: false,
+  });
+  assert.deepEqual(detail.rows.map(row => row.text), ["1A"], "the message rows are unchanged");
+});
+
+test("the day RPC writes nothing at all", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const handlers = register(t, home, hermes);
+  await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  const before = directorySnapshot(home);
+  assert.ok(before && Object.keys(before).some(name => name.startsWith("decisions-")),
+    "the days call stored the decision");
+  const mtimes = Object.keys(before).map(name => fs.statSync(join(home, "plugin-data", "clear-chat", "history", name)).mtimeMs);
+  const detail = await handlers.get("history.day")({ day: "2026-11-30", timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  assert.deepEqual(detail.decisions, [], "a day with no decision answers an empty list");
+  const after = directorySnapshot(home);
+  assert.deepEqual(after, before, "the day call left every file byte-identical");
+  assert.deepEqual(
+    Object.keys(after).map(name => fs.statSync(join(home, "plugin-data", "clear-chat", "history", name)).mtimeMs),
+    mtimes,
+  );
+});
+
+test("two page opens of the same exchange store one decision", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const handlers = register(t, home, hermes);
+  await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  const file = join(home, "plugin-data", "clear-chat", "history", "decisions-2026-12.json");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(stored.decisions.length, 1);
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: fakePaseo() });
+  assert.deepEqual(days.decisionDays, [{ day: "2026-12-01", count: 1 }]);
+});
+
+test("a host without a timeline keeps answering, with no decision marks", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const handlers = register(t, home, hermes);
+  const paseo = { agents: { list: async () => ({ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }) } };
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(days.decisionDays, []);
+  assert.deepEqual(days.days, [{ day: "2026-12-01", count: 1 }]);
+  const detail = await handlers.get("history.day")({ day: "2026-12-01", timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(detail.decisions, []);
+  assert.deepEqual(detail.rows.map(row => row.text), ["1A"]);
+});
+
+test("a conversation whose timeline fails does not fail the days RPC", async t => {
+  const hermes = createRoot(t);
+  const home = createHome(t);
+  const handlers = register(t, home, hermes);
+  const paseo = fakePaseo();
+  paseo.agents.ref = () => ({ timeline: { async refetch() { throw new Error("timeline down"); } } });
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo });
+  assert.deepEqual(days.decisionDays, []);
+  assert.deepEqual(days.days, [{ day: "2026-12-01", count: 1 }], "the message counts still answer");
+});

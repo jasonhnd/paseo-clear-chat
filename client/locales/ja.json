@@ -77,6 +77,21 @@
     "screenRefresh": "更新",
     "screenUntitled": "無題の会話",
     "screenOpenHint": "会話を開きます",
+    "decisions": {
+      "only": "決定だけ",
+      "showAll": "すべての発言",
+      "monthCount": "今月の決定 {{count}} 件",
+      "choice": "選択：{{letter}}：{{text}}",
+      "unmatched": "{{answer}} と回答（設問と一致しません）",
+      "note": "補足：{{note}}",
+      "expand": "もっと見る",
+      "collapse": "閉じる",
+      "empty": "この日に決定はありません",
+      "unknown": "決定を今は読み取れません。",
+      "copyChoice": "{{letter}}：{{text}} を選択",
+      "copyUnmatched": "{{answer}} と回答（設問と一致しません）",
+      "copyNote": "補足：{{note}}"
+    },
     "calendar": {
       "today": "今日",
       "previousMonth": "前月",

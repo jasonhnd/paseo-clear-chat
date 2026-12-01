@@ -1,0 +1,191 @@
+import type { PaseoApi } from "@getpaseo/client";
+import { decisionsFromExchange, type DecisionRecord } from "../shared/decision-ledger";
+import { classifyUserMessage } from "../shared/user-message-kind";
+import { decisionKey } from "./history-archive";
+import { listHistoryConversations } from "./history-conversations";
+import type { HistoryConversation } from "./history-reader";
+
+/**
+ * Reads the last day or two of conversations and records what the person decided.
+ *
+ * The archive of "what I said" comes from Hermes's database, which stores the person's rows
+ * only. A decision needs the agent reply that asked: the card a letter answered, with its
+ * question title and option text. That reply lives in the conversation timeline, so this scan
+ * opens the timeline of every conversation that was active in the window and pairs each
+ * answer-shaped message with the nearest agent reply before it. The window is short on
+ * purpose: a page-open merge of the message archive can cover all of history from one SQLite
+ * pass, but a timeline read costs more per conversation than a whole database pass.
+ *
+ * A conversation whose timeline cannot be read is skipped whole: half a timeline could pair an
+ * answer with the wrong reply, and a missing decision is better than a wrong one. A failed
+ * directory read is reported to the caller, which keeps answering without decisions.
+ */
+
+export interface DecisionScanOptions {
+  /** Milliseconds since the epoch; messages before it are not decisions of this scan. */
+  from: number;
+  /** A directory the caller already read, so one page open walks it once. */
+  conversations?: readonly HistoryConversation[];
+  /** Exclusive upper bound. */
+  until: number;
+  /** Timeline pages read per conversation; 12 pages covers a long day of chat. */
+  maxPages?: number;
+  log?: (message: string, error?: unknown) => void;
+}
+
+export interface DecisionScanResult {
+  decisions: DecisionRecord[];
+  /** Conversations whose timeline could not be read. */
+  skipped: number;
+  /** Conversations the window made this scan open. */
+  scanned: number;
+  /** The conversation directory itself could not be read. */
+  directoryError: boolean;
+}
+
+type Agents = PaseoApi["agents"];
+type Timeline = ReturnType<Agents["ref"]>["timeline"];
+type Cursor = NonNullable<Awaited<ReturnType<Timeline["refetch"]>>["startCursor"]>;
+
+interface Turn {
+  at: number;
+  seq: number;
+  kind: "user" | "assistant";
+  text: string;
+  messageId: string | null;
+}
+
+function warn(message: string, error?: unknown): void {
+  try {
+    console.warn(`[clear-chat] ${message}`, error ?? "");
+  } catch {
+    // Logging must never take the plugin down.
+  }
+}
+
+/** One conversation's turns, oldest first, back to at least the first turn before `from`. */
+async function readTurns(
+  agents: Agents, agentId: string, from: number, maxPages: number,
+): Promise<Turn[] | null> {
+  const { timeline } = agents.ref(agentId);
+  const turns: Turn[] = [];
+  let cursor: Cursor | undefined;
+  let oldest = Number.POSITIVE_INFINITY;
+  for (let page = 0; page < maxPages; page += 1) {
+    let result;
+    try {
+      result = await timeline.refetch(cursor
+        ? { direction: "before", cursor, projection: "projected" }
+        : { direction: "tail", projection: "projected" });
+    } catch {
+      return null;
+    }
+    if (result.error || result.gap || result.staleCursor) return null;
+    for (const entry of result.entries) {
+      const at = Date.parse(entry.timestamp);
+      if (!Number.isFinite(at)) continue;
+      if (at < oldest) oldest = at;
+      const { item } = entry;
+      if (item.type !== "user_message" && item.type !== "assistant_message") continue;
+      if (typeof item.text !== "string") continue;
+      turns.push({
+        at,
+        // A host that omits the sequence still gets a stable order: the timestamp decides,
+        // and equal instants keep the order the timeline returned them in.
+        seq: Number.isFinite(entry.seqStart) ? entry.seqStart : 0,
+        kind: item.type === "user_message" ? "user" : "assistant",
+        text: item.text,
+        messageId: item.messageId ?? null,
+      });
+    }
+    // Stop once the read has crossed into the day before the window: the answer's reply is
+    // then in hand, and older pages cannot change a decision inside the window.
+    if (!result.hasOlder || oldest < from) break;
+    const next = result.startCursor;
+    if (!next || (cursor && next.epoch === cursor.epoch && next.seq >= cursor.seq)) break;
+    cursor = next;
+  }
+  turns.sort((left, right) => left.at - right.at || left.seq - right.seq);
+  return turns;
+}
+
+/** Every decision one conversation made inside the window. */
+function decisionsOfConversation(
+  conversation: { id: string; title?: string | null },
+  turns: readonly Turn[],
+  from: number,
+  until: number,
+): DecisionRecord[] {
+  const decisions: DecisionRecord[] = [];
+  let reply: Turn | null = null;
+  for (const turn of turns) {
+    if (turn.kind === "assistant") {
+      reply = turn;
+      continue;
+    }
+    if (turn.at < from || turn.at >= until) continue;
+    const classified = classifyUserMessage(turn.text);
+    if (classified.kind !== "human") continue;
+    for (const row of decisionsFromExchange({
+      replyText: reply?.text ?? null,
+      messageText: classified.text,
+      at: turn.at,
+      agentId: conversation.id,
+      title: conversation.title ?? null,
+      messageId: turn.messageId,
+    })) {
+      decisions.push({ ...row, key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
+    }
+  }
+  return decisions;
+}
+
+/**
+ * The decisions the window's conversations made. Never throws: a host without the timeline
+ * API, a failed directory read and a broken conversation all answer "nothing new" here, and
+ * every other part of the history RPC keeps working.
+ */
+export async function collectDecisions(
+  paseo: PaseoApi | null | undefined,
+  options: DecisionScanOptions,
+): Promise<DecisionScanResult> {
+  const log = options.log ?? warn;
+  const agents = paseo?.agents;
+  if (!agents || typeof agents.ref !== "function") {
+    return { decisions: [], skipped: 0, scanned: 0, directoryError: false };
+  }
+  let conversations: readonly HistoryConversation[];
+  if (options.conversations) {
+    conversations = options.conversations;
+  } else {
+    try {
+      conversations = (await listHistoryConversations(paseo!)).conversations;
+    } catch (error) {
+      log("could not read the conversation directory for decisions", error);
+      return { decisions: [], skipped: 0, scanned: 0, directoryError: true };
+    }
+  }
+  const active = conversations.filter(conversation => conversation.lastActiveAt >= options.from);
+  const decisions: DecisionRecord[] = [];
+  let skipped = 0;
+  for (const conversation of active) {
+    let turns: Turn[] | null;
+    try {
+      turns = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12);
+    } catch (error) {
+      log(`could not read the timeline of ${conversation.id} for decisions`, error);
+      turns = null;
+    }
+    if (!turns) {
+      skipped += 1;
+      continue;
+    }
+    try {
+      decisions.push(...decisionsOfConversation(conversation, turns, options.from, options.until));
+    } catch (error) {
+      log(`could not pair answers in ${conversation.id}`, error);
+      skipped += 1;
+    }
+  }
+  return { decisions, skipped, scanned: active.length, directoryError: false };
+}

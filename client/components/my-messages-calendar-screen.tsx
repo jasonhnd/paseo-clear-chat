@@ -28,6 +28,7 @@ import { useEnhancerPreferences } from "../preferences";
 import { isEmptyMessageText, messagePreview } from "../../shared/user-message-kind";
 import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill } from "./my-messages-calendar-views";
 import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
+import { DecisionCard } from "./my-messages-decision-card";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
 import { buildThemeTokens } from "./theme-tokens";
 
@@ -64,6 +65,7 @@ export function MyMessagesCalendarScreen({
   const [view, setView] = React.useState<CalendarView>("month");
   const [expanded, setExpanded] = React.useState(true);
   const [filterAgentId, setFilterAgentId] = React.useState<string | null>(null);
+  const [onlyDecisions, setOnlyDecisions] = React.useState(false);
 
   React.useEffect(() => { setVisibleMonth(monthKeyOfDay(selectedDay)); }, [selectedDay]);
 
@@ -125,6 +127,15 @@ export function MyMessagesCalendarScreen({
     [displayedDays, visibleMonth, today],
   );
   const topConversationsThisMonth = React.useMemo(() => topConversations(monthEntries), [monthEntries]);
+  // The month's decision count is read off the same per-day numbers the cells mark, so the
+  // summary line and the marks can never disagree.
+  const monthDecisionCount = React.useMemo(() => {
+    let total = 0;
+    for (const [day, count] of Object.entries(snapshot.decisionDays)) {
+      if (monthKeyOfDay(day) === visibleMonth) total += count;
+    }
+    return total;
+  }, [snapshot.decisionDays, visibleMonth]);
   const filterEntry = filterAgentId === null
     ? undefined
     : monthEntries.find(entry => entry.agentId === filterAgentId);
@@ -272,6 +283,11 @@ export function MyMessagesCalendarScreen({
   const listRows = filterAgentId === null
     ? detail.rows
     : detail.rows.filter(row => row.agentId === filterAgentId);
+  // A conversation filter scopes the decisions too: the bar says one conversation is shown,
+  // so a decision from another one must not sit under it.
+  const decisionRows = filterAgentId === null
+    ? detail.decisions
+    : detail.decisions.filter(decision => decision.agentId === filterAgentId);
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;
   // Each warning is scoped to what the reader can see. A filtered conversation answers only
@@ -336,6 +352,7 @@ export function MyMessagesCalendarScreen({
             days={snapshot.days}
             extraDays={snapshot.extraDays}
             countsKnown={countsKnown}
+            decisionDays={snapshot.decisionDays}
             thresholds={dayThresholds}
             palette={palette}
             tokens={tokens}
@@ -358,6 +375,7 @@ export function MyMessagesCalendarScreen({
           days={snapshot.days}
           extraDays={snapshot.extraDays}
           countsKnown={countsKnown}
+          decisionDays={snapshot.decisionDays}
           thresholds={dayThresholds}
           palette={palette}
           tokens={tokens}
@@ -456,6 +474,24 @@ export function MyMessagesCalendarScreen({
           <Text style={{ ...body, fontSize: tokens.fs(12) }}>×</Text>
         </Pressable>
       ) : null}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Pressable
+          testID="my-messages-decisions-toggle"
+          accessibilityRole="switch"
+          accessibilityState={{ checked: onlyDecisions }}
+          accessibilityLabel={t("myMessages.decisions.only")}
+          onPress={() => setOnlyDecisions(value => !value)}
+          style={{
+            ...button,
+            borderColor: onlyDecisions ? tokens.accent : tokens.border,
+            backgroundColor: onlyDecisions ? tokens.accentBg : "transparent",
+            minHeight: 32,
+            justifyContent: "center",
+          }}
+        >
+          <Text style={body}>{onlyDecisions ? t("myMessages.decisions.showAll") : t("myMessages.decisions.only")}</Text>
+        </Pressable>
+      </View>
       <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
       {detail.status === "reading" ? (
         <Text testID="my-messages-screen-progress" style={muted}>
@@ -499,14 +535,43 @@ export function MyMessagesCalendarScreen({
             : t("myMessages.calendar.countOnly", { count: countOnly })}
         </Text>
       ) : null}
-      {emptyAnswer ? (
+      {!onlyDecisions && emptyAnswer ? (
         <Text style={muted}>
           {filterAgentId === null
             ? t("myMessages.calendar.dayEmpty")
             : t("myMessages.calendar.monthPanelFilterEmpty")}
         </Text>
       ) : null}
-      {layout.compact ? (
+      {onlyDecisions ? (
+        <View testID="my-messages-decision-list" style={{ gap: 8, paddingBottom: padding }}>
+          {!detail.decisionsKnown && detail.status === "ready" ? (
+            <Text testID="my-messages-decisions-unknown" style={muted}>{t("myMessages.decisions.unknown")}</Text>
+          ) : null}
+          {detail.decisionsKnown && decisionRows.length === 0 && detail.status === "ready" ? (
+            <Text testID="my-messages-decisions-empty" style={muted}>
+              {filterAgentId === null
+                ? t("myMessages.decisions.empty")
+                : t("myMessages.calendar.monthPanelFilterEmpty")}
+            </Text>
+          ) : null}
+          {decisionRows.map((decision, index) => (
+            <DecisionCard
+              key={`${decision.agentId}:${decision.at}:${decision.question}:${index}`}
+              decision={decision}
+              day={detail.day}
+              time={formatClock(decision.at)}
+              tokens={tokens}
+              t={t}
+              compact={layout.compact}
+              untitled={t("myMessages.screenUntitled")}
+              onOpen={openAgent
+                ? () => openAgent({ agentId: decision.agentId, serverId: host.id })
+                : undefined}
+              onCopy={text => { void copy(text, false); }}
+            />
+          ))}
+        </View>
+      ) : layout.compact ? (
         <View testID="my-messages-screen-list" style={{ gap: 8, paddingBottom: padding }}>
           {listRows.map((row, index) => (
             <React.Fragment key={`${row.agentId}:${row.at}:${row.seq}:${index}`}>
@@ -592,6 +657,8 @@ export function MyMessagesCalendarScreen({
                 onToggleFilter={toggleFilter}
                 incomplete={monthIncomplete}
                 rankingState={rankingState}
+                decisions={monthDecisionCount}
+                decisionsKnown={snapshot.decisionsKnown}
                 compact
                 locale={locale}
                 tokens={tokens}
@@ -618,6 +685,8 @@ export function MyMessagesCalendarScreen({
                     onToggleFilter={toggleFilter}
                     incomplete={monthIncomplete}
                     rankingState={rankingState}
+                    decisions={monthDecisionCount}
+                    decisionsKnown={snapshot.decisionsKnown}
                     compact={false}
                     locale={locale}
                     tokens={tokens}

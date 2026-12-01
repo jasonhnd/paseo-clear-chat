@@ -1,5 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
-import type { HistoryDayResult, HistoryDaysResult } from "../shared/history-rpc";
+import type { HistoryDayResult, HistoryDaysResult, HistoryDecision } from "../shared/history-rpc";
 import type { HistorySource } from "./history-source";
 import { startOfNextLocalDay, localDateKey } from "../shared/local-day";
 import { DayKey, parseDayKey, type ConversationMonthCount, type MonthKey } from "./my-messages-calendar";
@@ -37,6 +37,13 @@ export interface CalendarDetailSnapshot {
   day: DayKey;
   status: CalendarDetailStatus;
   rows: readonly MyMessagesScreenRow[];
+  /**
+   * The questions the person answered that day, newest first. Empty when the host did not
+   * send the field; `decisionsKnown` tells the two apart.
+   */
+  decisions: readonly HistoryDecision[];
+  /** The day's answer carried a `decisions` list at all. */
+  decisionsKnown: boolean;
   /**
    * Messages the day's count already includes that this answer cannot list, because the
    * archive kept only their count. They are a multiset: a timeline row that matches one of
@@ -109,6 +116,10 @@ export interface MyMessagesCalendarSnapshot {
   daysStatus: CalendarDaysStatus;
   /** Local day key -> messages the fast path counted. */
   days: Readonly<Record<DayKey, number>>;
+  /** Local day key -> questions the person answered that day. */
+  decisionDays: Readonly<Record<DayKey, number>>;
+  /** The days answer carried a per-day decision count at all. */
+  decisionsKnown: boolean;
   /**
    * Extra rows the timeline fallback found, per day. Derived, never accumulated: a day's
    * entry is the whole of its last complete and certain read against the count above.
@@ -210,7 +221,8 @@ interface DaySettlement {
 
 function emptyDetail(day: DayKey): CalendarDetailSnapshot {
   return {
-    day, status: "reading", rows: [], countedRows: [], countedKnown: false,
+    day, status: "reading", rows: [], decisions: [], decisionsKnown: false,
+    countedRows: [], countedKnown: false,
     conversations: 0, progress: null,
     partial: [], failed: [], unavailable: [], fromTimeline: false, fromRpc: false,
     unreconciled: false, unreconciledIds: [], countedOnly: [], rpcRows: 0,
@@ -220,7 +232,8 @@ function emptyDetail(day: DayKey): CalendarDetailSnapshot {
 
 export function emptyCalendarSnapshot(day: DayKey, timeZone = "UTC"): MyMessagesCalendarSnapshot {
   return {
-    mode: "calendar", daysStatus: "reading", days: {}, extraDays: {}, extraConversations: {},
+    mode: "calendar", daysStatus: "reading", days: {}, decisionDays: {}, decisionsKnown: false,
+    extraDays: {}, extraConversations: {},
     conversationMonths: {}, conversationMonthsKnown: false, uncertainDays: {},
     firstDay: null, lastDay: null,
     selectedDay: day, detail: emptyDetail(day), notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
@@ -587,6 +600,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     let rpcRows: MyMessagesScreenRow[] = [];
     let countedRows: { agentId: string; at: number }[] = [];
     let countedKnown = false;
+    let decisions: HistoryDecision[] = [];
+    let decisionsKnown = false;
     let fromRpc = false;
     let fromTimeline = false;
     let notices = session.snapshot.notices;
@@ -612,6 +627,10 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       });
       fromRpc = true;
       countedRows = [...(result.counted ?? [])];
+      decisions = [...(result.decisions ?? [])];
+      // An earlier host answers without the field; the day then has no decisions it can name,
+      // and the toggle says so instead of calling the day empty.
+      decisionsKnown = result.decisions !== undefined;
       // A failed archive shard leaves the identity list short, so it is not a complete answer
       // about which messages the day counted without text.
       countedKnown = result.counted !== undefined && !archiveError;
@@ -630,7 +649,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       commit(session, {
         notices,
         detail: {
-          ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown,
+          ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown, decisions, decisionsKnown,
           conversations: countConversations(rpcRows), fromRpc, rpcRows: rpcRows.length,
           directoryPartial, archiveError,
         },
@@ -640,7 +659,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       if (!rpcRows.length && !session.snapshot.slowConversationIds.length
         && countedKnown && !directoryPartial) {
         const ready: CalendarDetailSnapshot = {
-          ...emptyDetail(day), status: "ready", fromRpc, countedKnown, rpcRows: 0,
+          ...emptyDetail(day), status: "ready", fromRpc, countedKnown, rpcRows: 0, decisions, decisionsKnown,
           // A day with no rows can still hold count-only records; the filter and the
           // empty answer both need to know which conversation they belong to. No row was
           // read at all, so each of them is certainly without text on screen.
@@ -662,7 +681,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     } catch {
       const failed: CalendarDetailSnapshot = {
         ...emptyDetail(day), status: rpcRows.length ? "ready" : "error", rows: rpcRows,
-        countedRows, countedKnown, conversations: countConversations(rpcRows), fromTimeline, fromRpc,
+        countedRows, countedKnown, decisions, decisionsKnown,
+        conversations: countConversations(rpcRows), fromTimeline, fromRpc,
         rpcRows: rpcRows.length, directoryFailed: true, directoryPartial, archiveError,
         unreconciled: fromRpc && !countedKnown,
       };
@@ -679,7 +699,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     const candidates = listing.conversations.filter(conversation => conversation.lastAt >= fromMs
       && (mode === "all" || slowIds.has(conversation.id)));
     const detail: CalendarDetailSnapshot = {
-      ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown,
+      ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown, decisions, decisionsKnown,
       conversations: countConversations(rpcRows),
       progress: candidates.length ? { done: 0, total: candidates.length } : null,
       fromTimeline, fromRpc, rpcRows: rpcRows.length, directoryPartial, archiveError,
@@ -770,7 +790,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       dayRecords.clear();
       commit(session, {
         mode: "fallback", daysStatus: "unsupported", conversationMonths: {}, conversationMonthsKnown: false,
-        uncertainDays: {},
+        uncertainDays: {}, decisionDays: {}, decisionsKnown: false,
         detail: emptyDetail(session.snapshot.selectedDay),
       });
       return;
@@ -781,6 +801,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       commit(session, {
         mode: "calendar", daysStatus: "error", days: {},
         conversationMonths: {}, conversationMonthsKnown: false,
+        decisionDays: {}, decisionsKnown: false,
         firstDay: null, lastDay: null,
         slowConversationIds: [],
         notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
@@ -801,6 +822,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       commit(session, {
         mode: "fallback", daysStatus: "error", days: {},
         conversationMonths: {}, conversationMonthsKnown: false, uncertainDays: {},
+        decisionDays: {}, decisionsKnown: false,
         firstDay: null, lastDay: null,
         slowConversationIds: [], detail: emptyDetail(session.snapshot.selectedDay),
         notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
@@ -810,6 +832,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     const result = state.snapshot;
     const days: Record<DayKey, number> = {};
     for (const entry of result.days) if (entry.count > 0) days[entry.day] = entry.count;
+    const decisionDays: Record<DayKey, number> = {};
+    for (const entry of result.decisionDays ?? []) if (entry.count > 0) decisionDays[entry.day] = entry.count;
     const conversationMonths: Record<MonthKey, ConversationMonthCount[]> = {};
     for (const entry of result.conversationMonths ?? []) {
       if (entry.count <= 0) continue;
@@ -825,7 +849,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     pruneRecords(session, days);
     forgetDay(session, session.snapshot.selectedDay);
     commit(session, {
-      mode: "calendar", daysStatus: "ready", days,
+      mode: "calendar", daysStatus: "ready", days, decisionDays, decisionsKnown: result.decisionDays !== undefined,
       conversationMonths, conversationMonthsKnown: result.conversationMonths !== undefined,
       firstDay: result.firstDay, lastDay: result.lastDay,
       slowConversationIds: result.slowConversationIds, notices: noticesFromDays(result),

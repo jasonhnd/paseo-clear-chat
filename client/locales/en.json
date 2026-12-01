@@ -77,6 +77,21 @@
     "screenRefresh": "Refresh",
     "screenUntitled": "Untitled conversation",
     "screenOpenHint": "Opens the conversation",
+    "decisions": {
+      "only": "Only decisions",
+      "showAll": "Show every message",
+      "monthCount": "Decisions this month: {{count}}",
+      "choice": "You chose {{letter}}: {{text}}",
+      "unmatched": "Answered {{answer}} (question not matched)",
+      "note": "Added: {{note}}",
+      "expand": "Show more",
+      "collapse": "Show less",
+      "empty": "No decisions on this day",
+      "unknown": "Decisions are not available right now.",
+      "copyChoice": "chose {{letter}}: {{text}}",
+      "copyUnmatched": "answered {{answer}} (question not matched)",
+      "copyNote": "added: {{note}}"
+    },
     "calendar": {
       "today": "Today",
       "previousMonth": "Previous month",

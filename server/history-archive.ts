@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, link, mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { DecisionRecord } from "../shared/decision-ledger";
 import { zoneDayKey, type HistoryMessageRow } from "./history-reader";
 
 /**
@@ -39,11 +40,22 @@ import { zoneDayKey, type HistoryMessageRow } from "./history-reader";
  * stops taking text: only the rows new to the archive in that month are written as count-only
  * records `{ key, sessionId, agentId, at }`, and the month is reported in `cacheFull`. Text
  * already stored is kept.
+ *
+ * A second store beside the messages keeps the person's decisions (`decisions-YYYY-MM.json`):
+ * one record per answered question, keyed by conversation, message identity and question
+ * number, never by text. A merge of decisions upserts by key, so reading the same exchange
+ * twice writes nothing the second time and an edited message updates its record instead of
+ * adding one. It shares this class's queue and its cross-process lock file, so a background
+ * merge and an RPC merge can never write at the same time. The message store's `mergeRecent`
+ * is the same idea for messages: upsert the rows of the days just read and write only the
+ * months that changed, without the whole-session replacement a page-open merge performs.
  */
 
 export const ARCHIVE_VERSION = 2;
+export const DECISION_ARCHIVE_VERSION = 1;
 export const DEFAULT_MAX_MONTH_BYTES = 20 * 1024 * 1024;
 const MONTH_FILE = /^messages-(\d{4}-\d{2})\.json$/;
+const DECISION_MONTH_FILE = /^decisions-(\d{4}-\d{2})\.json$/;
 const META_FILE = "meta.json";
 const LOCK_FILE = ".lock";
 const LOCK_STALE_MS = 30_000;
@@ -92,6 +104,8 @@ export interface ArchiveFileHooks {
   readFile?: (path: string) => Promise<string>;
   /** Injected hard-link, for file systems that reject it. */
   link?: (existingPath: string, newPath: string) => Promise<void>;
+  /** Injected byte writer, so a test can count the writes a merge actually made. */
+  writeFile?: (path: string, contents: string) => Promise<void>;
 }
 
 export interface HistoryArchiveOptions {
@@ -115,6 +129,17 @@ export interface ArchiveRead {
   cacheError: boolean;
 }
 
+export interface DecisionMerge {
+  /** Every stored decision after the merge, or just the incoming list when it could not write. */
+  decisions: DecisionRecord[];
+  cacheError: boolean;
+}
+
+export interface DecisionRead {
+  decisions: DecisionRecord[];
+  cacheError: boolean;
+}
+
 /** `<Paseo home>/plugin-data/clear-chat/history`, resolved when called. */
 export function historyArchiveDirectory(home?: string): string {
   const root = home || process.env.PASEO_HOME || join(homedir(), ".paseo");
@@ -133,6 +158,18 @@ export function archiveKey(sessionId: string, at: number, text: string, ordinal 
 /** The UTC month a record belongs to; month files follow UTC, not the reader's zone. */
 export function utcMonthOf(at: number): string {
   return new Date(at).toISOString().slice(0, 7);
+}
+
+/**
+ * Stable identity for one decision: the conversation, the host message id (or its instant when
+ * the host had none) and the question number. The text is deliberately absent: an edited
+ * message keeps its identity, so a re-read updates its record instead of adding a second one.
+ */
+export function decisionKey(agentId: string, messageId: string | null, at: number, question: number): string {
+  return createHash("sha256")
+    .update(`${agentId}\u0000${messageId ?? String(at)}\u0000${question}`, "utf8")
+    .digest("hex")
+    .slice(0, 16);
 }
 
 /** Per-day counts in the reader's zone, from any records that carry `at`. */
@@ -195,6 +232,7 @@ export class HistoryArchive {
   private readonly readDirectory: NonNullable<ArchiveFileHooks["readdir"]>;
   private readonly readText: NonNullable<ArchiveFileHooks["readFile"]>;
   private readonly linkFile: NonNullable<ArchiveFileHooks["link"]>;
+  private readonly writeText: NonNullable<ArchiveFileHooks["writeFile"]>;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: HistoryArchiveOptions = {}) {
@@ -203,6 +241,7 @@ export class HistoryArchive {
       ?? (directory => readdir(directory, { withFileTypes: true }));
     this.readText = options.files?.readFile ?? (path => readFile(path, "utf8"));
     this.linkFile = options.files?.link ?? link;
+    this.writeText = options.files?.writeFile ?? writePrivateFile;
   }
 
   /**
@@ -239,6 +278,36 @@ export class HistoryArchive {
     });
   }
 
+  /**
+   * Add or update only the rows one day-scoped read returned; nothing is removed.
+   *
+   * A day-scoped read cannot speak for a session's other days, so this never replaces a
+   * session whole the way `merge` does. Only the months whose records changed are written,
+   * which is what lets the background job run without rewriting the archive.
+   */
+  mergeRecent(rows: readonly HistoryMessageRow[]): Promise<ArchiveMerge> {
+    return this.enqueue(() => this.mergeRecentNow(rows));
+  }
+
+  /**
+   * Upsert decisions by key. The same exchange read twice writes nothing the second time, and
+   * an edited message updates its record instead of adding one.
+   */
+  mergeDecisions(records: readonly DecisionRecord[]): Promise<DecisionMerge> {
+    return this.enqueue(() => this.mergeDecisionsNow(records));
+  }
+
+  /** Stored decisions, optionally limited to those UTC months (a day answer needs one or two). */
+  readDecisions(months?: readonly string[]): Promise<DecisionRead> {
+    return this.enqueue(async () => {
+      const directory = historyArchiveDirectory(this.options.home);
+      const store = await this.readDecisionStore(
+        directory, { repair: false, corruptIsError: true }, months ? new Set(months) : undefined,
+      );
+      return { decisions: [...store.records.values()], cacheError: store.cacheError };
+    });
+  }
+
   /** One promise chain per archive instance; a failed task does not break the chain. */
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const run = this.queue.then(task, task);
@@ -251,23 +320,7 @@ export class HistoryArchive {
     presentSessions: readonly string[],
   ): Promise<ArchiveMerge> {
     const directory = historyArchiveDirectory(this.options.home);
-    const fastRecords: ArchivedMessage[] = [];
-    // Hermes can store two identical user rows in the same millisecond. They are two
-    // messages, so the key includes the occurrence index; without it the Map kept one.
-    const occurrences = new Map<string, number>();
-    for (const row of fast) {
-      if (!isArchiveInstant(row.at)) continue;
-      const base = `${row.sessionId}\u0000${row.at}\u0000${row.text}`;
-      const ordinal = occurrences.get(base) ?? 0;
-      occurrences.set(base, ordinal + 1);
-      fastRecords.push({
-        key: archiveKey(row.sessionId, row.at, row.text, ordinal),
-        sessionId: row.sessionId,
-        agentId: row.agentId,
-        at: row.at,
-        text: row.text,
-      });
-    }
+    const fastRecords = archiveRecords(fast);
     if (!(await this.ensureDirectory(directory))) {
       return { messages: fastRecords, cacheError: true, cacheFull: [] };
     }
@@ -296,6 +349,122 @@ export class HistoryArchive {
     } finally {
       await this.releaseLock(directory, lock.token);
     }
+  }
+
+  private async mergeRecentNow(rows: readonly HistoryMessageRow[]): Promise<ArchiveMerge> {
+    const directory = historyArchiveDirectory(this.options.home);
+    const fastRecords = archiveRecords(rows);
+    if (fastRecords.length === 0) return { messages: [], cacheError: false, cacheFull: [] };
+    if (!(await this.ensureDirectory(directory))) {
+      return { messages: fastRecords, cacheError: true, cacheFull: [] };
+    }
+    const initial = await this.readStore(directory, { repair: false, corruptIsError: false });
+    if (initial.cacheError) return { messages: fastRecords, cacheError: true, cacheFull: [] };
+    const memory = applyRecent(initial.records, fastRecords);
+    const lock = await this.acquireLock(directory);
+    if (lock === "busy" || lock === "error") {
+      return { messages: [...memory.records.values()], cacheError: true, cacheFull: [] };
+    }
+    try {
+      const current = await this.readStore(directory, { repair: true, corruptIsError: false });
+      if (current.cacheError) return { messages: fastRecords, cacheError: true, cacheFull: [] };
+      const applied = applyRecent(current.records, fastRecords);
+      const cacheFull: string[] = [];
+      let writeError = false;
+      if (await this.writeMonths(directory, applied, cacheFull)) writeError = true;
+      if (await this.writeMeta(directory, applied.records, current.meta)) writeError = true;
+      if (writeError) return { messages: fastRecords, cacheError: true, cacheFull };
+      return { messages: [...applied.records.values()], cacheError: false, cacheFull };
+    } finally {
+      await this.releaseLock(directory, lock.token);
+    }
+  }
+
+  private async mergeDecisionsNow(records: readonly DecisionRecord[]): Promise<DecisionMerge> {
+    const incoming = records.filter(isDecisionRecord);
+    if (incoming.length === 0) return { decisions: [], cacheError: false };
+    const directory = historyArchiveDirectory(this.options.home);
+    if (!(await this.ensureDirectory(directory))) {
+      return { decisions: [...incoming], cacheError: true };
+    }
+    const initial = await this.readDecisionStore(directory, { repair: false, corruptIsError: false });
+    if (initial.cacheError) return { decisions: [...incoming], cacheError: true };
+    const memory = applyDecisions(initial.records, incoming);
+    const lock = await this.acquireLock(directory);
+    if (lock === "busy" || lock === "error") {
+      return { decisions: [...memory.records.values()], cacheError: true };
+    }
+    try {
+      const current = await this.readDecisionStore(directory, { repair: true, corruptIsError: false });
+      if (current.cacheError) return { decisions: [...incoming], cacheError: true };
+      const applied = applyDecisions(current.records, incoming);
+      let writeError = false;
+      for (const month of applied.changed) {
+        const payload = decisionMonthRecords(applied.records, month);
+        if (!(await writeAtomic(
+          this.writeText, directory, `decisions-${month}.json`, serializeDecisions(payload),
+        ))) writeError = true;
+      }
+      if (writeError) return { decisions: [...incoming], cacheError: true };
+      return { decisions: [...applied.records.values()], cacheError: false };
+    } finally {
+      await this.releaseLock(directory, lock.token);
+    }
+  }
+
+  private async readDecisionStore(
+    directory: string, mode: { repair: boolean; corruptIsError: boolean }, months?: ReadonlySet<string>,
+  ): Promise<{ records: Map<string, DecisionRecord>; cacheError: boolean }> {
+    let entries;
+    try {
+      entries = await this.readDirectory(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { records: new Map(), cacheError: false };
+      }
+      return { records: new Map(), cacheError: true };
+    }
+    const records = new Map<string, DecisionRecord>();
+    let cacheError = false;
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const month = DECISION_MONTH_FILE.exec(entry.name)?.[1];
+      if (!month) continue;
+      if (months && !months.has(month)) continue;
+      const parsed = await this.readJsonFile(directory, entry.name);
+      // A file that cannot be read is not corrupt: keep it and write nothing this call.
+      if (parsed === READ_ERROR) {
+        cacheError = true;
+        continue;
+      }
+      if (parsed === null) {
+        if (mode.corruptIsError) cacheError = true;
+        continue;
+      }
+      const corrupt = parsed === CORRUPT || !isDecisionFile(parsed);
+      if (corrupt) {
+        if (mode.repair) {
+          if (!(await renameBad(directory, entry.name))) cacheError = true;
+        } else if (mode.corruptIsError) {
+          cacheError = true;
+        }
+        continue;
+      }
+      let defective = false;
+      for (const record of (parsed as { decisions: unknown[] }).decisions) {
+        if (!isDecisionRecord(record)) {
+          // A valid file with a record that is not one is a defective shard, not a complete
+          // answer; the records around it stay usable and the file is reported.
+          if (mode.corruptIsError && !defective) {
+            cacheError = true;
+            defective = true;
+          }
+          continue;
+        }
+        if (!records.has(record.key)) records.set(record.key, record);
+      }
+    }
+    return { records, cacheError };
   }
 
   private async writeMonths(
@@ -327,7 +496,7 @@ export class HistoryArchive {
         json = serializeMonth(payload);
         cacheFull.push(month);
       }
-      if (!(await writeAtomic(directory, `messages-${month}.json`, json))) failed = true;
+      if (!(await writeAtomic(this.writeText, directory, `messages-${month}.json`, json))) failed = true;
     }
     return failed;
   }
@@ -346,7 +515,7 @@ export class HistoryArchive {
     if (previous && sameMonths(previous.months, months)) return false;
     const now = this.options.now ?? Date.now;
     const meta = { version: ARCHIVE_VERSION, updatedAt: new Date(now()).toISOString(), months };
-    return !(await writeAtomic(directory, META_FILE, JSON.stringify(meta)));
+    return !(await writeAtomic(this.writeText, directory, META_FILE, JSON.stringify(meta)));
   }
 
   private async readStore(
@@ -641,6 +810,81 @@ export class HistoryArchive {
   }
 }
 
+/** Every row as an archive record; identical rows in one millisecond keep an occurrence index. */
+function archiveRecords(fast: readonly HistoryMessageRow[]): ArchivedMessage[] {
+  const records: ArchivedMessage[] = [];
+  // Hermes can store two identical user rows in the same millisecond. They are two
+  // messages, so the key includes the occurrence index; without it the Map kept one.
+  const occurrences = new Map<string, number>();
+  for (const row of fast) {
+    if (!isArchiveInstant(row.at)) continue;
+    const base = `${row.sessionId}\u0000${row.at}\u0000${row.text}`;
+    const ordinal = occurrences.get(base) ?? 0;
+    occurrences.set(base, ordinal + 1);
+    records.push({
+      key: archiveKey(row.sessionId, row.at, row.text, ordinal),
+      sessionId: row.sessionId,
+      agentId: row.agentId,
+      at: row.at,
+      text: row.text,
+    });
+  }
+  return records;
+}
+
+/**
+ * The recent merge's core: every incoming record is upserted, and nothing is removed. Only the
+ * months that actually changed are reported, so a second read of the same days writes nothing.
+ */
+export function applyRecent(
+  records: Map<string, ArchivedMessage>, fastRecords: readonly ArchivedMessage[],
+): AppliedSessions {
+  const changed = new Set<string>();
+  const cappable = new Map<string, Set<string>>();
+  for (const record of fastRecords) {
+    const previous = records.get(record.key);
+    if (previous && previous.agentId === record.agentId && previous.text === record.text) continue;
+    records.set(record.key, record);
+    const month = utcMonthOf(record.at);
+    changed.add(month);
+    if (!previous || (previous.text === undefined && record.text !== undefined)) {
+      const keys = cappable.get(month) ?? new Set<string>();
+      keys.add(record.key);
+      cappable.set(month, keys);
+    }
+  }
+  return { records, changed, cappable };
+}
+
+/** The decision merge's core: upsert by key and report the months that changed. */
+export function applyDecisions(
+  records: Map<string, DecisionRecord>, incoming: readonly DecisionRecord[],
+): { records: Map<string, DecisionRecord>; changed: Set<string> } {
+  const changed = new Set<string>();
+  for (const record of incoming) {
+    const previous = records.get(record.key);
+    if (previous && sameDecision(previous, record)) continue;
+    records.set(record.key, record);
+    changed.add(utcMonthOf(record.at));
+  }
+  return { records, changed };
+}
+
+function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
+  return left.agentId === right.agentId
+    && left.at === right.at
+    && left.messageId === right.messageId
+    && left.title === right.title
+    && left.question === right.question
+    && left.questionTitle === right.questionTitle
+    && left.letter === right.letter
+    && left.optionText === right.optionText
+    && left.note === right.note
+    && left.source === right.source
+    && left.unmatched === right.unmatched
+    && left.text === right.text;
+}
+
 /** The merge's in-memory core, exported so the performance test can time it without disk I/O. */
 export function applySessions(
   records: Map<string, ArchivedMessage>,
@@ -731,6 +975,30 @@ function isMetaFile(value: Record<string, unknown>): value is { version: 2; mont
   return Object.values(value.months).every(count => Number.isInteger(count) && count >= 0);
 }
 
+function isDecisionFile(value: Record<string, unknown>): value is { version: 1; decisions: unknown[] } {
+  return value.version === DECISION_ARCHIVE_VERSION && Array.isArray(value.decisions);
+}
+
+/** One stored decision; anything else in a valid file makes the shard defective. */
+function isDecisionRecord(value: unknown): value is DecisionRecord {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  const nullableString = (field: unknown) => field === null || typeof field === "string";
+  return typeof record.key === "string" && record.key.length > 0
+    && typeof record.agentId === "string" && record.agentId.length > 0
+    && isArchiveInstant(record.at)
+    && nullableString(record.messageId)
+    && nullableString(record.title)
+    && Number.isInteger(record.question) && (record.question as number) >= 1
+    && nullableString(record.questionTitle)
+    && typeof record.letter === "string" && /^[A-H]$/.test(record.letter)
+    && nullableString(record.optionText)
+    && nullableString(record.note)
+    && (record.source === "card" || record.source === "typed")
+    && typeof record.unmatched === "boolean"
+    && typeof record.text === "string";
+}
+
 /**
  * An instant a `Date` can hold. `Number.isFinite` alone lets 1e20 through, and every
  * formatter then throws `RangeError: Invalid time value`; such a record is defective.
@@ -784,12 +1052,13 @@ async function pruneBad(directory: string, name: string): Promise<void> {
   }
 }
 
-async function writeAtomic(directory: string, name: string, contents: string): Promise<boolean> {
-  const target = join(directory, name);
-  const temporary = join(directory, `.${name}.${process.pid}.${randomUUID()}.tmp`);
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
+/**
+ * Write one private file through a same-directory temporary file, then rename it into place.
+ * The bytes go through the archive's own writer, which tests replace to count real writes.
+ */
+async function writePrivateFile(path: string, contents: string): Promise<void> {
+  const handle = await open(path, "wx", 0o600);
   try {
-    handle = await open(temporary, "wx", 0o600);
     await handle.writeFile(contents, "utf8");
     try {
       await handle.sync();
@@ -799,18 +1068,24 @@ async function writeAtomic(directory: string, name: string, contents: string): P
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EINVAL" && code !== "ENOTSUP" && code !== "EPERM") throw error;
     }
+  } finally {
     await handle.close();
-    handle = null;
+  }
+}
+
+async function writeAtomic(
+  write: (path: string, contents: string) => Promise<void>,
+  directory: string, name: string, contents: string,
+): Promise<boolean> {
+  const target = join(directory, name);
+  const temporary = join(directory, `.${name}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    await write(temporary, contents);
     await chmod(temporary, 0o600);
     await rename(temporary, target);
     await syncDirectory(directory);
     return true;
   } catch {
-    try {
-      await handle?.close();
-    } catch {
-      // Already closed.
-    }
     await rm(temporary, { force: true }).catch(() => undefined);
     return false;
   }
@@ -841,6 +1116,16 @@ function monthRecords(records: Map<string, ArchivedMessage>, month: string): Arc
 
 function serializeMonth(messages: ArchivedMessage[]): string {
   return JSON.stringify({ version: ARCHIVE_VERSION, messages });
+}
+
+function decisionMonthRecords(records: Map<string, DecisionRecord>, month: string): DecisionRecord[] {
+  return [...records.values()]
+    .filter(record => utcMonthOf(record.at) === month)
+    .sort((left, right) => left.at - right.at || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+}
+
+function serializeDecisions(decisions: DecisionRecord[]): string {
+  return JSON.stringify({ version: DECISION_ARCHIVE_VERSION, decisions });
 }
 
 function sameMonths(left: Record<string, number>, right: Record<string, number>): boolean {

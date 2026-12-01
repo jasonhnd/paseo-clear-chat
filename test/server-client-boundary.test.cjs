@@ -110,6 +110,12 @@ test("the plugin server bundle never imports a client module", () => {
   const serverEntry = join(repositoryRoot, "index.server.ts");
   if (diskExists(serverEntry)) seeds.push(serverEntry);
   assert.ok(seeds.length >= 3, "the scan must see the server sources");
+  // The decision ledger's server side is in the graph too: its scanner reads timelines and its
+  // archive writes files, and either could reach for a client helper without this failing.
+  for (const name of ["decision-scan.ts", "decision-archive.ts", "history-archive.ts", "background-archive.ts"]) {
+    if (!diskExists(join(serverDirectory, name))) continue;
+    assert.ok(seeds.includes(join(serverDirectory, name)), `${name} must be scanned`);
+  }
   const { offenders, specifiersChecked } = scanImports(
     repositoryRoot, seeds, file => readFileSync(file, "utf8"), diskExists,
   );
