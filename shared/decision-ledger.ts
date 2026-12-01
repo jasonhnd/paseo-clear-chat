@@ -190,16 +190,17 @@ function letterAt(value: string, index: number): string | null {
   return raw !== undefined && LETTER.test(raw) ? normalizedLetter(raw) : null;
 }
 
-/** What may follow a letter for it to be a token rather than the start of a word. */
-function isTokenEnd(char: string | undefined): boolean {
-  if (char === undefined) return true;
-  return " \t\u3000\r\n,，、;；:：.。|/-()）".includes(char) || DIGIT.test(char);
-}
-
 /** The note in parentheses directly after a letter, and where it ends. */
 function parenthesized(value: string, index: number): { note: string; next: number } | null {
   let cursor = index;
-  while (cursor < value.length && (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\u3000")) cursor += 1;
+  // `1A！（预算有限）`: the closing mark may sit between the letter and the note.
+  while (cursor < value.length
+    && (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\u3000"
+      || value[cursor] === "." || value[cursor] === "。" || value[cursor] === "!"
+      || value[cursor] === "！" || value[cursor] === "?" || value[cursor] === "？"
+      || value[cursor] === "…")) {
+    cursor += 1;
+  }
   const open = value[cursor];
   if (open !== "(" && open !== "（") return null;
   const close = open === "(" ? ")" : "）";
@@ -302,7 +303,9 @@ function latinWordAfterSpace(value: string, index: number): boolean {
  * Rule 3: whatever follows the last answer, once its leading punctuation and whitespace are
  * dropped, is the person's own words and belongs to the last question they answered. `1A`,
  * `1A！`, `1A（预算有限）`, `1A 的话我就不去了`, `1A 2B吧` all record their answers, and the
- * words after them stay readable on the card.
+ * words after them stay readable on the card. A message that is only a letter, with at most
+ * punctuation beside it (`a`, `a.`, `a！`), is rule 5's bare letter; anything else - `a (note)`,
+ * `a bit.` - is prose.
  */
 export function parseAnswerText(text: string): ParsedAnswer | null {
   const value = text.trim();
@@ -349,6 +352,8 @@ function unmatchedWithoutCard(parsed: ParsedAnswer, input: ExchangeInput): Decis
 }
 
 /** The letter a card adds after the last option for a custom answer. */
+export { parseOptionQuestions };
+
 export function customAnswerLetter(question: OptionQuestionSet["questions"][number]): string {
   const last = question.options[question.options.length - 1]!;
   return String.fromCharCode(last.letter.charCodeAt(0) + 1);
@@ -439,11 +444,15 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
   for (const part of parsed.parts) {
     let index = -1;
     if (part.number === null) {
-      if (set.questions.length === 1) index = 0;
+      // Rule 5: a bare letter belongs to the questions that actually offer that letter. One of
+      // them answers it; several cannot be told apart and are kept as one unmatched record
+      // that says how many were possible.
+      const offering = set.questions
+        .map((question, candidate) => ({ question, candidate }))
+        .filter(({ question }) => question.options.some(option => option.letter === part.letter));
+      if (offering.length === 0) continue;
+      if (offering.length === 1) index = offering[0]!.candidate;
       else {
-        // Rule 5: a bare letter on a card with several questions cannot be placed. Keep it as
-        // one unmatched record and say how many questions it could have meant.
-        if (!set.questions.some(question => question.options.some(option => option.letter === part.letter))) continue;
         resolved.push({
           question: 0,
           questionTitle: null,
@@ -453,7 +462,7 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
           unmatched: true,
           index: -1,
           custom: false,
-          ambiguous: set.questions.length,
+          ambiguous: offering.length,
         });
         continue;
       }

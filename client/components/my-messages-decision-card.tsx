@@ -67,7 +67,9 @@ export function DecisionCard({
         testID="my-messages-decision-body"
         accessibilityRole="button"
         accessibilityLabel={`${time}, ${title}, ${decision.unmatched
-          ? t("myMessages.decisions.unmatched", { answer })
+          ? (decision.ambiguousQuestions
+            ? t("myMessages.decisions.ambiguous", { answer: decision.letter, count: decision.ambiguousQuestions })
+            : t("myMessages.decisions.unmatched", { answer }))
           : t("myMessages.decisions.choice", { letter: decision.letter, text: option })}${decision.note?.trim()
           ? `, ${t("myMessages.decisions.note", { note: decision.note.trim() })}`
           : ""}`}

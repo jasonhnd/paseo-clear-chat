@@ -1,5 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
-import { decisionsFromExchange, parseAnswerText, type DecisionRecord } from "../shared/decision-ledger";
+import {
+  decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
+} from "../shared/decision-ledger";
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
@@ -183,9 +185,8 @@ export async function readTurns(
   return { turns, complete, resumeCursor: complete || stale ? null : resumeCursor, stale, timedOut };
 }
 
-/** Every decision one conversation made inside the window. */
-/** How many replies further back an answer may look for its card (rule 7). */
-export const REPLY_LOOKBACK = 3;
+/** Every decision one conversation made inside the window (paired as rule 7 says). */
+export const REPLY_LOOKBACK = MAX_REPLY_LOOKBACK;
 
 export function decisionsOfConversation(
   conversation: { id: string; title?: string | null },
@@ -194,32 +195,49 @@ export function decisionsOfConversation(
   until: number,
 ): DecisionRecord[] {
   const decisions: DecisionRecord[] = [];
-  // The nearest few agent replies, newest last. They are what an answer looks back through
-  // when the agent said something else in between; the cap keeps one long run of agent turns
-  // from being carried forever.
-  const replies: string[] = [];
+  // The nearest few agent replies, newest first, and the reply the last matched answer used.
+  // The barrier is that reply's own object, so a second message answering the same card still
+  // reaches it, while an answer that paired with a different card stops the look-back there.
+  const replies: Turn[] = [];
+  let barrier: Turn | null = null;
   for (const turn of turns) {
     if (turn.kind === "assistant") {
-      replies.push(turn.text);
-      if (replies.length > REPLY_LOOKBACK + 1) replies.shift();
+      replies.unshift(turn);
+      if (replies.length > REPLY_LOOKBACK + 1) {
+        replies.pop();
+        if (barrier !== null && !replies.includes(barrier)) barrier = null;
+      }
       continue;
     }
-    if (turn.at < from || turn.at >= until) continue;
     const classified = classifyUserMessage(turn.text);
     if (classified.kind !== "human") continue;
-    for (const row of decisionsFromExchange({
-      replyTexts: [...replies].reverse(),
-      messageText: classified.text,
-      at: turn.at,
-      agentId: conversation.id,
-      title: conversation.title ?? null,
-      messageId: turn.messageId,
-    })) {
-      decisions.push({ ...row, key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
+    // The barrier belongs to the conversation, not the window: an answer before the window
+    // still stops a later answer from reaching past it. Only the recording is windowed.
+    const limit = barrier !== null && replies.includes(barrier) ? replies.indexOf(barrier) + 1 : replies.length;
+    const candidates = replies.slice(0, Math.min(REPLY_LOOKBACK + 1, limit));
+    let cardIndex = -1;
+    for (const [index, candidate] of candidates.entries()) {
+      if (parseOptionQuestions(candidate.text)) {
+        cardIndex = index;
+        break;
+      }
     }
-    // Rule 7's barrier: a later answer never looks past an earlier one, so the replies seen so
-    // far stop being available once this message was itself an answer.
-    if (parseAnswerText(classified.text)) replies.length = 0;
+    if (turn.at >= from && turn.at < until) {
+      const reachable = cardIndex >= 0 ? candidates.slice(0, cardIndex + 1) : candidates;
+      for (const row of decisionsFromExchange({
+        replyTexts: reachable.map(candidate => candidate.text),
+        messageText: classified.text,
+        at: turn.at,
+        agentId: conversation.id,
+        title: conversation.title ?? null,
+        messageId: turn.messageId,
+      })) {
+        decisions.push({ ...row, key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
+      }
+    }
+    // Only an answer that found a card sets the barrier; one that found nothing names no card
+    // and must not block the next message.
+    if (cardIndex >= 0) barrier = candidates[cardIndex]!;
   }
   return decisions;
 }

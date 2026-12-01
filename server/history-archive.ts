@@ -1089,6 +1089,8 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
     && nullableString(record.messageId)
     && nullableString(record.title)
     && Number.isInteger(record.question) && (record.question as number) >= 0
+    // Question zero means "no question could be chosen", which only an unmatched record may be.
+    && (record.question !== 0 || record.unmatched === true)
     && (record.ambiguousQuestions === undefined || record.ambiguousQuestions === null
       || (Number.isInteger(record.ambiguousQuestions) && (record.ambiguousQuestions as number) >= 2))
     && nullableString(record.questionTitle)

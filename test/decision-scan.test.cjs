@@ -268,14 +268,30 @@ test("the scan looks back for the card and stops at another answer", async () =>
     entry("user", "1A", ANSWER_AT, 6),
   ])), [[1, "A", true]]);
 
-  // An earlier answer is a wall: the second one does not reach past it to the card.
+  // The same card answered in two messages: both answers belong to it.
   assert.deepEqual((await run(build([
     entry("assistant", REPLY, CARD_AT - 300, 1),
-    entry("assistant", note, CARD_AT - 240, 2),
-    entry("user", "1A", CARD_AT - 200, 3),
-    entry("assistant", note, CARD_AT - 160, 4),
-    entry("user", "2B", ANSWER_AT, 5),
-  ]))).slice(-2), [[1, "A", false], [2, "B", true]]);
+    entry("user", "1A", CARD_AT - 240, 2),
+    entry("assistant", note, CARD_AT - 200, 3),
+    entry("user", "2B", ANSWER_AT, 4),
+  ]))), [[1, "A", false], [2, "B", false]]);
+
+  // Answering the same question again is a new record, still on the same card.
+  assert.deepEqual((await run(build([
+    entry("assistant", REPLY, CARD_AT - 300, 1),
+    entry("user", "1A", CARD_AT - 240, 2),
+    entry("assistant", note, CARD_AT - 200, 3),
+    entry("user", "1B", ANSWER_AT, 4),
+  ]))), [[1, "A", false], [1, "B", false]]);
+
+  // A card before the window still pairs an answer inside it, and an answer before the window
+  // does not turn the later one into an unmatched record.
+  assert.deepEqual((await run(build([
+    entry("assistant", REPLY, FROM - 3 * 60 * 60 * 1000, 1),
+    entry("user", "1A", FROM - 2 * 60 * 60 * 1000, 2),
+    entry("assistant", note, FROM - 60 * 60 * 1000, 3),
+    entry("user", "2B", FROM + 60 * 60 * 1000, 4),
+  ]))), [[2, "B", false]]);
 
   // A bare letter with no card in reach is chat, not a decision.
   assert.deepEqual(await run(build([

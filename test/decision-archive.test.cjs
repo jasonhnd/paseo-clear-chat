@@ -243,3 +243,41 @@ test("the store reads back an answer letter beyond H", async t => {
   assert.deepEqual(read.decisions.map(entry => entry.letter), ["I"], "a lowercase letter is not a stored answer");
   assert.equal(read.decisions[0].optionText, "my own plan");
 });
+
+test("an ambiguous bare-letter decision survives the archive and copies as ambiguous", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const ambiguous = record({
+    key: archiveModule.decisionKey("agent-a", "msg-a", AT, 0),
+    messageId: "msg-a",
+    question: 0,
+    questionTitle: null,
+    letter: "A",
+    optionText: null,
+    unmatched: true,
+    ambiguousQuestions: 2,
+    text: "a",
+  });
+  const merged = await archive.mergeDecisions([ambiguous]);
+  assert.equal(merged.cacheError, false);
+  const read = await archive.readDecisions();
+  assert.deepEqual(read.decisions.map(entry => [entry.question, entry.letter, entry.unmatched, entry.ambiguousQuestions]),
+    [[0, "A", true, 2]]);
+  const ledger = tsModules.load(join(repositoryRoot, "shared/decision-ledger.ts"));
+  const copy = ledger.formatDecisionCopy(read.decisions[0], "2026-12-01", "12:30", "Plan talk", {
+    chose: (letter, text) => `chose ${letter}: ${text}`,
+    unmatched: answer => `answered ${answer} (question not matched)`,
+    ambiguous: (answer, count) => `answered ${answer} (${count} questions, cannot tell which one)`,
+    note: note => `added: ${note}`,
+  });
+  assert.equal(copy, "2026-12-01 12:30 〈Plan talk〉 answered A (2 questions, cannot tell which one)");
+});
+
+test("a question zero that is not unmatched is refused by the store", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const bad = record({ question: 0, unmatched: false });
+  const merged = await archive.mergeDecisions([bad]);
+  assert.equal(merged.decisions.length, 0, "a record with no question and no unmatched flag is not a decision");
+  assert.equal(fs.existsSync(decisionsFile(home)), false);
+});

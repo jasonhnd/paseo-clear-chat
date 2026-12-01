@@ -381,3 +381,35 @@ test("a letter the card does not offer and a spaced one are ordinary prose", () 
   assert.equal(compact[0].letter, "A");
   assert.equal(compact[0].unmatched, false);
 });
+
+test("a closing mark before a note keeps the note clean and the next answer", () => {
+  const rows = exchange(TWO_QUESTIONS, "1A！（预算有限）2B");
+  assert.deepEqual(rows.map(decision => [decision.question, decision.letter, decision.note]),
+    [[1, "A", "预算有限"], [2, "B", null]]);
+  for (const text of ["1A!（预算有限）", "1A？（预算有限）", "1A…（补充）", "1A。（补充）"]) {
+    const one = exchange(TWO_QUESTIONS, text);
+    assert.equal(one.length, 1, text);
+    assert.deepEqual([one[0].question, one[0].letter, one[0].note],
+      [1, "A", text.includes("补充") ? "补充" : "预算有限"], text);
+  }
+});
+
+test("a bare letter belongs to the only question that offers it", () => {
+  const mixed = [
+    "**1）Which plan?**",
+    "A. Basic",
+    "B. Pro",
+    "**2）Which date?**",
+    "B. Monday",
+    "C. Tuesday",
+    "",
+    "Reply with 1A 2B.",
+  ].join("\n");
+  const onlyFirst = exchange(mixed, "a");
+  assert.deepEqual(onlyFirst.map(decision => [decision.question, decision.letter, decision.unmatched, decision.optionText]),
+    [[1, "A", false, "Basic"]]);
+
+  const both = exchange(mixed, "b");
+  assert.deepEqual(both.map(decision => [decision.question, decision.letter, decision.unmatched, decision.ambiguousQuestions ?? null]),
+    [[0, "B", true, 2]]);
+});
