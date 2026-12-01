@@ -77,6 +77,20 @@
     "screenRefresh": "更新",
     "screenUntitled": "無題の会話",
     "screenOpenHint": "会話を開きます",
+    "search": {
+      "placeholder": "自分の発言を検索",
+      "escapeHint": "2 文字以上入力してください。Esc でカレンダーに戻ります。",
+      "clear": "検索をクリア",
+      "found": "{{count}} 件見つかりました",
+      "searching": "検索しています…",
+      "failed": "検索できませんでした。もう一度お試しください。",
+      "unknown": "このホストでは検索を利用できません。",
+      "truncated": "最新 200 件のみ表示",
+      "monthsUnreadable": "一部の月を読み取れませんでした。",
+      "empty": "見つかりませんでした",
+      "decisionTag": "決定",
+      "jumpHint": "カレンダーでこの日を開く"
+    },
     "decisions": {
       "only": "決定だけ",
       "showAll": "すべての発言",

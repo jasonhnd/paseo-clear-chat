@@ -1,0 +1,269 @@
+import React from "react";
+import { Pressable, Text, View } from "react-native";
+import { TextInput } from "@getpaseo/plugin/client/ui";
+import { formatClock, localDateKey } from "../../shared/local-day";
+import type { HistorySearchHit } from "../../shared/history-search";
+import type { Translate } from "../translation";
+import { formatDayLabel } from "../my-messages-calendar-labels";
+import { nowMs } from "../my-messages-clock";
+import type { MyMessagesSearchState } from "../my-messages-search";
+import { MyMessagesRowActions } from "./my-messages-row-actions";
+import type { ExtendedThemeTokens } from "./theme-tokens";
+
+/**
+ * The search box and its result list for the "What I said" page.
+ *
+ * The box sits at the top of the page, outside the scrolling body, so a narrow layout keeps
+ * its single-page scroll and the box stays reachable. The list replaces the day's list while
+ * a query is active. Each hit keeps Copy and Quote, pressing the body opens the conversation,
+ * and the date is its own control that returns the page to that day on the calendar.
+ *
+ * A decision hit carries a small "Decision" tag and the decision's own question and choice
+ * under the matched snippet; it is the same utterance as its message row, so the daemon
+ * returns only the decision form.
+ */
+
+export interface MyMessagesSearchBoxProps {
+  value: string;
+  onChange(text: string): void;
+  onClear(): void;
+  tokens: ExtendedThemeTokens;
+  t: Translate;
+  compact: boolean;
+}
+
+export function MyMessagesSearchBox({ value, onChange, onClear, tokens, t, compact }: MyMessagesSearchBoxProps) {
+  return (
+    <View
+      testID="my-messages-search"
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingVertical: 4,
+        paddingHorizontal: 8,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: tokens.border,
+        backgroundColor: tokens.surface1,
+      }}
+    >
+      <TextInput
+        testID="my-messages-search-input"
+        accessibilityLabel={t("myMessages.search.placeholder")}
+        accessibilityHint={t("myMessages.search.escapeHint")}
+        placeholder={t("myMessages.search.placeholder")}
+        placeholderTextColor={tokens.foregroundMuted}
+        value={value}
+        onChangeText={onChange}
+        maxLength={200}
+        onKeyPress={event => {
+          const key = event?.nativeEvent?.key ?? (event as unknown as { key?: string } | undefined)?.key;
+          if (key === "Escape") onClear();
+        }}
+        autoCorrect={false}
+        autoCapitalize="none"
+        style={{
+          flex: 1,
+          minHeight: compact ? 44 : 32,
+          paddingVertical: 4,
+          paddingHorizontal: 2,
+          color: tokens.foreground,
+          fontFamily: tokens.fontUi,
+          fontSize: tokens.fs(14),
+        }}
+      />
+      {value.length > 0 ? (
+        <Pressable
+          testID="my-messages-search-clear"
+          accessibilityRole="button"
+          accessibilityLabel={t("myMessages.search.clear")}
+          onPress={onClear}
+          style={{ minWidth: compact ? 44 : 28, minHeight: compact ? 44 : 28, alignItems: "center", justifyContent: "center" }}
+        >
+          <Text style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(16) }}>×</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+export interface MyMessagesSearchResultsProps {
+  state: MyMessagesSearchState;
+  tokens: ExtendedThemeTokens;
+  t: Translate;
+  locale: string;
+  compact: boolean;
+  untitled: string;
+  onOpen(hit: HistorySearchHit): void;
+  onJumpDay(at: number): void;
+  onCopy(hit: HistorySearchHit): void;
+  onQuote(hit: HistorySearchHit): void;
+}
+
+export function MyMessagesSearchResults({
+  state, tokens, t, locale, compact, untitled, onOpen, onJumpDay, onCopy, onQuote,
+}: MyMessagesSearchResultsProps) {
+  const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
+  const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
+  const small = { ...muted, fontSize: tokens.fs(11) };
+  const warning = { ...muted, color: tokens.warning };
+  const hitStyle = {
+    color: tokens.foreground,
+    backgroundColor: tokens.accentBg,
+    fontWeight: "600" as const,
+  };
+  const searching = state.status === "waiting" || state.status === "searching";
+
+  return (
+    <View testID="my-messages-search-results" style={{ gap: 8 }}>
+      <Text testID="my-messages-search-summary" style={body}>
+        {state.status === "ready"
+          ? t("myMessages.search.found", { count: state.total })
+          : searching
+            ? t("myMessages.search.searching")
+            : state.status === "error"
+              ? t("myMessages.search.failed")
+              : state.status === "unsupported"
+                ? t("myMessages.search.unknown")
+                : ""}
+      </Text>
+      {state.status === "ready" && state.truncated ? (
+        <Text testID="my-messages-search-truncated" style={warning}>{t("myMessages.search.truncated")}</Text>
+      ) : null}
+      {state.status === "ready" && (state.unreadableMonths.length > 0 || state.archiveError) ? (
+        <Text testID="my-messages-search-unreadable" style={warning}>{t("myMessages.search.monthsUnreadable")}</Text>
+      ) : null}
+      {state.status === "ready" && state.total === 0 ? (
+        <Text testID="my-messages-search-empty" style={muted}>{t("myMessages.search.empty")}</Text>
+      ) : null}
+      <View style={{ gap: 8, paddingBottom: compact ? 12 : 16 }}>
+        {state.results.map((hit, index) => (
+          <SearchResultRow
+            key={`${hit.kind}:${hit.agentId}:${hit.at}:${index}`}
+            hit={hit}
+            tokens={tokens}
+            t={t}
+            locale={locale}
+            compact={compact}
+            untitled={untitled}
+            body={body}
+            muted={muted}
+            small={small}
+            hitStyle={hitStyle}
+            onOpen={onOpen}
+            onJumpDay={onJumpDay}
+            onCopy={onCopy}
+            onQuote={onQuote}
+          />
+        ))}
+      </View>
+    </View>
+  );
+}
+
+interface SearchResultRowProps {
+  hit: HistorySearchHit;
+  tokens: ExtendedThemeTokens;
+  t: Translate;
+  locale: string;
+  compact: boolean;
+  untitled: string;
+  body: Record<string, unknown>;
+  muted: Record<string, unknown>;
+  small: Record<string, unknown>;
+  hitStyle: Record<string, unknown>;
+  onOpen(hit: HistorySearchHit): void;
+  onJumpDay(at: number): void;
+  onCopy(hit: HistorySearchHit): void;
+  onQuote(hit: HistorySearchHit): void;
+}
+
+function SearchResultRow({
+  hit, tokens, t, locale, compact, untitled, body, muted, small, hitStyle,
+  onOpen, onJumpDay, onCopy, onQuote,
+}: SearchResultRowProps) {
+  const title = hit.title?.trim() ? hit.title : untitled;
+  const day = localDateKey(hit.at);
+  const year = String(new Date(nowMs()).getFullYear());
+  const dayLabel = formatDayLabel(locale, day);
+  const dateLabel = `${day.slice(0, 4) === year ? dayLabel : `${day.slice(0, 4)} ${dayLabel}`} ${formatClock(hit.at)}`;
+  const start = Math.max(0, Math.min(hit.matchStart, hit.snippet.length));
+  const end = Math.max(start, Math.min(start + hit.matchLength, hit.snippet.length));
+  const decision = hit.kind === "decision" ? hit.decision : undefined;
+  const option = decision && !decision.unmatched ? decision.optionText ?? "" : "";
+  return (
+    <View
+      testID="my-messages-search-result"
+      style={{
+        paddingVertical: 8,
+        paddingHorizontal: compact ? 8 : 10,
+        borderRadius: 8,
+        backgroundColor: tokens.surface1,
+        borderWidth: 1,
+        borderColor: tokens.borderSubtle,
+        gap: 4,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+        <Pressable
+          testID="my-messages-search-date"
+          accessibilityRole="button"
+          accessibilityLabel={`${dateLabel} · ${t("myMessages.search.jumpHint")}`}
+          accessibilityHint={t("myMessages.search.jumpHint")}
+          onPress={() => onJumpDay(hit.at)}
+          style={{ paddingVertical: 2, paddingHorizontal: 4, borderRadius: 6, borderWidth: 1, borderColor: tokens.border }}
+        >
+          <Text style={small}>{dateLabel}</Text>
+        </Pressable>
+        <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{title}</Text>
+        {decision ? (
+          <Text
+            testID="my-messages-search-decision-tag"
+            style={{
+              ...small,
+              color: tokens.accent,
+              borderWidth: 1,
+              borderColor: tokens.accent,
+              borderRadius: 6,
+              paddingVertical: 1,
+              paddingHorizontal: 6,
+            }}
+          >
+            {t("myMessages.search.decisionTag")}
+          </Text>
+        ) : null}
+      </View>
+      <Pressable
+        testID="my-messages-search-open"
+        accessibilityRole="button"
+        accessibilityLabel={`${title}, ${dateLabel}, ${hit.snippet}`}
+        accessibilityHint={t("myMessages.screenOpenHint")}
+        onPress={() => onOpen(hit)}
+        style={{ gap: 3 }}
+      >
+        <Text testID="my-messages-search-snippet" style={body} numberOfLines={3}>
+          {hit.snippet.slice(0, start)}
+          <Text testID="my-messages-search-hit" style={hitStyle}>{hit.snippet.slice(start, end)}</Text>
+          {hit.snippet.slice(end)}
+        </Text>
+        {decision?.questionTitle?.trim() ? (
+          <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>{decision.questionTitle.trim()}</Text>
+        ) : null}
+        {decision && option ? (
+          <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>
+            {t("myMessages.decisions.choice", { letter: decision.letter, text: option })}
+          </Text>
+        ) : null}
+      </Pressable>
+      <MyMessagesRowActions
+        copyLabel={t("myMessages.copy")}
+        quoteLabel={t("myMessages.quote")}
+        onCopy={() => onCopy(hit)}
+        onQuote={() => onQuote(hit)}
+        labelStyle={muted}
+        borderColor={tokens.border}
+      />
+    </View>
+  );
+}

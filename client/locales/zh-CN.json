@@ -77,6 +77,20 @@
     "screenRefresh": "刷新",
     "screenUntitled": "未命名对话",
     "screenOpenHint": "打开对话",
+    "search": {
+      "placeholder": "搜索我说过的话",
+      "escapeHint": "输入至少 2 个字符；按 Esc 回到日历。",
+      "clear": "清除搜索",
+      "found": "找到 {{count}} 条",
+      "searching": "正在搜索…",
+      "failed": "搜索失败，请重试。",
+      "unknown": "这个宿主没有提供搜索。",
+      "truncated": "只显示最近 200 条",
+      "monthsUnreadable": "有些月份没读到。",
+      "empty": "没有找到",
+      "decisionTag": "决定",
+      "jumpHint": "在日历里打开这一天"
+    },
     "decisions": {
       "only": "只看决定",
       "showAll": "看全部消息",

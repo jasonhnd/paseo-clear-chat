@@ -2,6 +2,7 @@ import React from "react";
 import { FlatList, Pressable, ScrollView, Text, View } from "react-native";
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { formatClock, localDateKey } from "../../shared/local-day";
+import { formatDecisionCopy } from "../../shared/decision-ledger";
 import { messages } from "../messages";
 import { useMyMessageActions, type MyMessagesComposerHost } from "../my-messages-actions";
 import {
@@ -24,12 +25,14 @@ import {
 import { displayedDayCount, type MyMessagesCalendarSnapshot } from "../my-messages-calendar-feed";
 import { formatDayLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
 import { nowMs } from "../my-messages-clock";
+import type { MyMessagesSearch } from "../my-messages-search";
 import { useEnhancerPreferences } from "../preferences";
 import { isEmptyMessageText, messagePreview } from "../../shared/user-message-kind";
 import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill } from "./my-messages-calendar-views";
 import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
 import { DecisionCard } from "./my-messages-decision-card";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
+import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
 import { buildThemeTokens } from "./theme-tokens";
 
 export interface CalendarScreenActions {
@@ -42,6 +45,8 @@ type CalendarProps = PluginScreenProps & {
   snapshot: MyMessagesCalendarSnapshot;
   actions: CalendarScreenActions;
   composerHost?: MyMessagesComposerHost;
+  search: MyMessagesSearch;
+  searchAvailable: boolean;
 };
 
 type CalendarView = "month" | "year";
@@ -49,7 +54,7 @@ type CalendarView = "month" | "year";
 const LEGEND_SIZE = 12;
 
 export function MyMessagesCalendarScreen({
-  theme, layout, host, navigation, composerHost, snapshot, actions,
+  theme, layout, host, navigation, composerHost, snapshot, actions, search, searchAvailable,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
   const { copy, quote } = useMyMessageActions(t, composerHost);
@@ -66,6 +71,11 @@ export function MyMessagesCalendarScreen({
   const [expanded, setExpanded] = React.useState(true);
   const [filterAgentId, setFilterAgentId] = React.useState<string | null>(null);
   const [onlyDecisions, setOnlyDecisions] = React.useState(false);
+  // The draft is what the field shows; the controller's state is what the daemon answered.
+  const [searchDraft, setSearchDraft] = React.useState("");
+  const searchState = React.useSyncExternalStore(search.subscribe, search.getState);
+  // `idle` is the calendar's own state, and a host without the method never leaves it.
+  const searchActive = searchState.status !== "idle" && searchState.status !== "unsupported";
 
   React.useEffect(() => { setVisibleMonth(monthKeyOfDay(selectedDay)); }, [selectedDay]);
 
@@ -80,6 +90,39 @@ export function MyMessagesCalendarScreen({
     : button;
   const arrowDisabled = { ...arrowButton, opacity: 0.35 };
   const openAgent = typeof navigation?.openAgent === "function" ? navigation.openAgent.bind(navigation) : undefined;
+
+  function changeSearch(text: string) {
+    setSearchDraft(text);
+    search.input(text);
+  }
+
+  /** The clear control, Escape and the date jump all return the page to the calendar. */
+  function clearSearch() {
+    setSearchDraft("");
+    search.clear();
+  }
+
+  function openSearchConversation(agentId: string, text: string) {
+    if (openAgent) {
+      openAgent({ agentId, serverId: host.id });
+      return;
+    }
+    void copy(text, isEmptyMessageText(text));
+  }
+
+  /**
+   * The date is its own control: it clears the query and selects that day on the calendar,
+   * so the day's own list and month panel are what the reader lands on.
+   */
+  function jumpToSearchDay(at: number) {
+    const day = localDateKey(at);
+    clearSearch();
+    if (!selectableDay(day, snapshot.firstDay, today)) return;
+    setView("month");
+    setExpanded(true);
+    showMonth(monthKeyOfDay(day));
+    if (day !== selectedDay) actions.select(day);
+  }
 
   const detail = snapshot.detail;
   const selectedCount = displayedDayCount(snapshot.days, snapshot.extraDays, selectedDay);
@@ -468,7 +511,50 @@ export function MyMessagesCalendarScreen({
     );
   };
 
-  const listColumn = (
+  const searchPanel = (
+    <MyMessagesSearchResults
+      state={searchState}
+      tokens={tokens}
+      t={t}
+      locale={locale}
+      compact={layout.compact}
+      untitled={t("myMessages.screenUntitled")}
+      onOpen={hit => openSearchConversation(hit.agentId, hit.text)}
+      onJumpDay={jumpToSearchDay}
+      onCopy={hit => {
+        // A decision copies like the day's decision card does: the question, the chosen
+        // option and any note, not the bare "1B" message.
+        if (hit.kind === "decision" && hit.decision) {
+          const title = hit.title?.trim() ? hit.title : t("myMessages.screenUntitled");
+          const decisionCopy = formatDecisionCopy(
+            hit.decision,
+            localDateKey(hit.at),
+            formatClock(hit.at),
+            title,
+            {
+              chose: (letter, text) => t("myMessages.decisions.copyChoice", { letter, text }),
+              unmatched: value => t("myMessages.decisions.copyUnmatched", { answer: value }),
+              note: value => t("myMessages.decisions.copyNote", { note: value }),
+            },
+          );
+          void copy(decisionCopy, false);
+          return;
+        }
+        void copy(hit.text, isEmptyMessageText(hit.text));
+      }}
+      onQuote={hit => {
+        void quote(hit.text, hit.agentId, openAgent
+          ? () => openAgent({ agentId: hit.agentId, serverId: host.id })
+          : undefined);
+      }}
+    />
+  );
+
+  const listColumn = searchActive ? (
+    <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
+      {searchPanel}
+    </View>
+  ) : (
     <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
       {filterAgentId !== null ? (
         <Pressable
@@ -615,6 +701,16 @@ export function MyMessagesCalendarScreen({
 
   return (
     <View style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}>
+      {searchAvailable ? (
+        <MyMessagesSearchBox
+          value={searchDraft}
+          onChange={changeSearch}
+          onClear={clearSearch}
+          tokens={tokens}
+          t={t}
+          compact={layout.compact}
+        />
+      ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
         <Pressable testID="my-messages-calendar-prev" accessibilityRole="button"
           accessibilityState={{ disabled: prevDisabled }}

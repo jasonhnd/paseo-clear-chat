@@ -12,13 +12,14 @@ import {
 } from "./history-archive";
 import { backfillStatus } from "./decision-backfill";
 import { collectDecisions } from "./decision-scan";
+import { registerHistorySearch } from "./history-search";
 import { rememberPaseo } from "./paseo-handle";
 import { listHistoryConversations } from "./history-conversations";
 import { countDaysAndConversationMonths } from "./history-conversation-months";
 import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
 
 /**
- * The two history RPCs, registered only when the host accepts them.
+ * The history RPCs, registered only when the host accepts them.
  *
  * Registration is additive: a host without `handle`, or with a `handle` that refuses this
  * contract shape, keeps settings and every other feature, and the client wrapper reports the
@@ -26,12 +27,16 @@ import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
  * handler's own work: when `context.paseo.agents.list` fails, the call rejects, which the
  * client wrapper turns into an error state.
  *
- * Both contracts have the same shape, so a host that accepts the first accepts the second.
- * Paseo's plugin context has no way to withdraw a registered contract, so a host that refused
- * the second would leave the first registered. The handlers share a completion flag set only
- * after both registrations succeed; an incomplete registration refuses every call, so the
- * daemon never serves half a surface. The client also asks for both calls or neither
- * (`createHistorySource` reports unsupported unless both exist).
+ * The two calendar contracts have the same shape, so a host that accepts the first accepts
+ * the second. Paseo's plugin context has no way to withdraw a registered contract, so a host
+ * that refused the second would leave the first registered. The handlers share a completion
+ * flag set only after both calendar registrations succeed; an incomplete registration refuses
+ * every call, so the daemon never serves half a surface. The client also asks for both calls
+ * or neither (`createHistorySource` reports unsupported unless both exist).
+ *
+ * `history.search` is registered after those two, and its refusal costs only the search box:
+ * the calendar keeps working. It reuses the same archive instance and the same source read,
+ * so it queues behind the background archive rather than opening a second writer.
  *
  * The days RPC reads Hermes, aligns the archive with every session that read completed,
  * collects the decisions of the last two days from the conversation timelines, and answers
@@ -183,13 +188,25 @@ export function registerHistoryHandlers(
       };
     });
     registration.complete = true;
-    return true;
   } catch {
     // A host can expose `handle` for its own contract set and reject these methods. The
     // reader then stays unavailable; nothing else in the plugin depends on it.
     registration.complete = false;
     return false;
   }
+  // Search is a third, additive method. It registers only after both calendar contracts
+  // succeeded, and a host that refuses it keeps the calendar: the screen then hides the
+  // search box instead of losing a working page.
+  registerHistorySearch(server, {
+    root: options.root,
+    home: options.home,
+    maxMonthBytes: options.maxMonthBytes,
+    now: options.now,
+    files: options.files,
+    archive,
+    log,
+  });
+  return true;
 }
 
 /**
