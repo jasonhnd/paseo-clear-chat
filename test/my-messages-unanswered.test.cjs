@@ -981,7 +981,7 @@ test("a stale refresh with no rows also wins over the unchecked count", async t 
 });
 
 test("a static empty snapshot marked stale draws the block", async t => {
-  const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] }, storeRedraw: true });
+  const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] } });
   const clock = h.load("client/my-messages-clock.ts");
   clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
   t.after(() => {

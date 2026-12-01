@@ -38,6 +38,9 @@ function createToolHarness(platform = "ios", options = {}) {
   // re-renders a component whose external store changed.
   let lastElement = null;
   let lastTree = null;
+  // The path the test drew with. A store notification re-renders the last tree on that path,
+  // so a redraw cannot move the component to another frame and read someone else's state.
+  let lastPath = "root";
   let drawing = false;
   let redrawPending = 0;
   let externalDraws = 0;
@@ -93,7 +96,8 @@ function createToolHarness(platform = "ios", options = {}) {
     useSyncExternalStore: (subscribe, getSnapshot) => {
       // Keep the real listener: a store notification must re-render the drawn tree, or a
       // test cannot tell a subscribed component from one that never subscribed. Only suites
-      // that opt in get this; other suites redraw explicitly and rely on that cadence.
+      // that opt in get this; other suites redraw explicitly and rely on that cadence. The
+      // opt-in is per suite, not per store: every external store in that suite redraws.
       if (frame) react.useEffect(() => subscribe(options.storeRedraw ? () => redrawFromStore() : noop), [subscribe]);
       const rendered = getSnapshot();
       // React re-reads the snapshot after every commit and compares by identity: a new object
@@ -381,15 +385,16 @@ function createToolHarness(platform = "ios", options = {}) {
     do {
       if (redrawPending > 0) redrawPending -= 1;
       drawing = true;
-      try { lastTree = renderTree(lastElement); } finally { drawing = false; }
+      try { lastTree = renderTree(lastElement, lastPath); } finally { drawing = false; }
       guard += 1;
     } while (redrawPending > 0 && guard < 5);
     redrawPending = 0;
     return lastTree;
   }
-  function draw(element) {
+  function draw(element, path = "root") {
     externalDraws += 1;
     lastElement = element;
+    lastPath = path;
     return drawLast();
   }
   function nodes(tree, predicate) {
@@ -410,7 +415,7 @@ function createToolHarness(platform = "ios", options = {}) {
       frames.delete(key);
     }
   }
-  const unmount = () => { unmountRoot(); lastElement = null; lastTree = null; };
+  const unmount = () => { unmountRoot(); lastElement = null; lastTree = null; lastPath = "root"; };
   return {
     settingsScreens, sidebarHeaderItems, composerPills, translations, setLocale: translations.setLocale, load, nodes, text, reveals, links, copies, toasts, imageReads, transformers, renderers, dimensions, get preferences() { return getPreferences(); }, tokens, draw, currentTree: () => lastTree, drawCount: () => externalDraws, expansionHost, unmount, dispose, flushEffects,
     notifyPreferences() { for (const listener of preferenceListeners) listener(); },
