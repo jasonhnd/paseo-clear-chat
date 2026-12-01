@@ -866,6 +866,53 @@ test("a conversation that disappears from the directory is not served from its c
   assert.equal(gone.partial, false);
 });
 
+test("a timeline that only returns the latest turn names the conversation as partial", async t => {
+  const earlyAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const lateAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(lateAt).toISOString(),
+    lastUserMessageAt: new Date(earlyAt).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle latest turn", lateAt, 2, "m2")], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: hermes, home: createHome(t) });
+  const result = await search(handlers, "earlyword", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 0);
+  assert.equal(result.timelinePartial, true, "a directory message outside the timeline is a gap");
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+});
+
+test("a decision instant older than the timeline also exposes missing history", async t => {
+  const earlyAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const lateAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const hermes = createRoot(t, []);
+  const home = createHome(t);
+  writeDecisions(home, "2026-03", [decisionRecord({
+    at: earlyAt, agentId: "claude-agent", text: "the earlier utterance",
+    questionTitle: "Choose the plan", optionText: "Roll out Friday",
+  })]);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(lateAt).toISOString(),
+    lastUserMessageAt: new Date(lateAt).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle latest turn", lateAt, 2, "m2")], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: hermes, home });
+  const result = await search(handlers, "earlyword", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 0);
+  assert.equal(result.timelinePartial, true, "the ledger proves an older turn the timeline did not return");
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+});
+
 test("the timeline cache evicts by conversation count and total messages", async t => {
   const at = Date.UTC(2026, 2, 10, 1, 0, 0);
   const makePaseo = index => ({
