@@ -80,7 +80,15 @@ export default function contribute(client: PluginClientContext) {
 
 function registerClient(client: PluginClientContext) {
   setOptionSender((agentId, text) => client.paseo.agents.ref(agentId).send(text));
+  // A connected client seeds a missing notification language with its own interface
+  // language; a stored value is never overwritten here (rule 6). The seed waits for the
+  // first settings read so it sees the stored value it must not replace, and a failed read
+  // seeds nothing: without the stored value it cannot know whether it would overwrite one.
   void initializeEnhancerPreferences((contract, input) => client.rpc(contract, input))
+    .then(() => {
+      if (!areEnhancerPreferencesReady()) return;
+      return rememberNotificationLanguage(client.i18n?.locale);
+    })
     .catch(() => { /* The settings error is shown on the settings page. */ });
   // The notification language is stored when the interface language really changes, not on
   // every connect: two clients with different languages must not flip the value on load.

@@ -93,7 +93,8 @@ test("the stored interface language is mapped to the three notification language
 
 test("a connected client stores its language once and leaves it alone after that", async () => {
   const server = host();
-  const h = createToolHarness("web", { presentationHost: { rpc: server.rpc } });
+  // This test drives the preferences module directly; no client may connect alongside it.
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
   const preferences = h.load("client/preferences.ts");
   const writes = [];
   // Install the counting host on the module itself: a separate object that is never passed
@@ -142,7 +143,7 @@ test("a plain client load cannot overwrite the language another client stored", 
 
 test("a language write leaves the legacy browser import open", async () => {
   const server = host({ legacyMigrated: false });
-  const h = createToolHarness("web", { presentationHost: { rpc: server.rpc } });
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
   const preferences = h.load("client/preferences.ts");
   await preferences.initializeEnhancerPreferences(server.rpc);
   await preferences.rememberNotificationLanguage("ja");
@@ -175,6 +176,46 @@ test("a client that only connects does not rewrite the stored language", async (
   assert.deepEqual(writes, [], "connecting alone must not write the language");
   assert.equal(server.values.preferences.notificationLanguage, "ja", "the stored value is untouched");
   stop();
+  h.dispose();
+});
+
+test("a connecting client seeds a missing language with its own", async () => {
+  const server = host();
+  const writes = [];
+  // The harness mounts the client the way the host does; it is the connection under test.
+  const h = createToolHarness("web", {
+    locale: "ja-JP",
+    presentationHost: {
+      rpc: async (contract, input) => {
+        if (!contract.name.endsWith(".read")) writes.push(contract.name);
+        return server.rpc(contract, input);
+      },
+    },
+  });
+  for (let tick = 0; tick < 3; tick += 1) await new Promise(setImmediate);
+  assert.equal(server.values.preferences.notificationLanguage, "ja",
+    "a host with no stored language keeps the language the person is using");
+  assert.equal(writes.length, 1, "the connect seeds the value exactly once");
+  h.dispose();
+});
+
+test("a language call that lands before the settings read is replayed, not dropped", async () => {
+  const server = host();
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  const writes = [];
+  const counting = {
+    async rpc(contract, input) {
+      if (!contract.name.endsWith(".read")) writes.push(contract.name);
+      return server.rpc(contract, input);
+    },
+  };
+  // The settings page can mount before the first read answers; the seed must survive.
+  await preferences.rememberNotificationLanguage("ja-JP");
+  await preferences.initializeEnhancerPreferences(counting.rpc);
+  for (let tick = 0; tick < 3; tick += 1) await new Promise(setImmediate);
+  assert.equal(server.values.preferences.notificationLanguage, "ja");
+  assert.equal(writes.length, 1, "the early call is replayed once the settings are readable");
   h.dispose();
 });
 

@@ -316,7 +316,7 @@ function createToolHarness(platform = "ios", options = {}) {
     runInThisContext(`(function(require,module,exports,globalThis){${source}\n})`, { filename })(localRequire, mod, mod.exports, options.globals ?? globalThis);
     return mod.exports;
   }
-  const dispose = load("index.client.tsx").default({
+  const dispose = options.mountClient === false ? noop : load("index.client.tsx").default({
     i18n: translations.runtime,
     composers: options.composers,
     paseo,

@@ -53,11 +53,12 @@
  *
  * 6. Title and body. The text follows the interface language stored in
  *    `preferences.notificationLanguage`: `en`, `zh-CN`, `ja`, falling back to English when
- *    the value is missing or unknown. A client load never overwrites a stored language: it
- *    may seed a missing value, and the stored value is replaced only when the interface
- *    language actually changes or when the settings page is opened. Two clients with
- *    different languages therefore do not flip the value on every load, and the last
- *    explicit choice wins. The title carries the
+ *    the value is missing or unknown. A client load never overwrites a stored language; when
+ *    no value is stored it seeds its own interface language on connect, so a first
+ *    notification is written in the language the person is using. The stored value is
+ *    replaced only when the interface language actually changes or when the settings page is
+ *    opened. Two clients with different languages therefore do not flip the value on every
+ *    load, and the last explicit choice wins. The title carries the
  *    conversation's title (or a language's "a conversation" when the host has none) or, for
  *    several, the number of conversations. The body carries the number of questions and the
  *    first question's title. The first question's title is cut to 80 units and the whole

@@ -195,6 +195,8 @@ let localVersion = 0;
 let resetVersion = 0;
 let ready = false;
 let storageError: string | null = null;
+/** A language write that arrived before the first settings read answered. */
+let pendingLanguageWrite: { locale: string | null | undefined; explicit: boolean } | null = null;
 const dirtyAnswerBlocks = new Map<string, string | undefined>();
 
 class SettingsFailure extends Error {}
@@ -277,6 +279,11 @@ function applySavedPreferences(values: PresentationSettings, version: number, re
   ready = true;
   storageError = null;
   publish();
+  if (pendingLanguageWrite !== null) {
+    const call = pendingLanguageWrite;
+    pendingLanguageWrite = null;
+    void rememberNotificationLanguage(call.locale, { explicit: call.explicit });
+  }
 }
 
 const DRAFT_LIMIT = 40;
@@ -407,9 +414,14 @@ export function rememberNotificationLanguage(
   locale: string | null | undefined,
   options: { explicit?: boolean } = {},
 ): Promise<void> {
-  if (!ready) return Promise.resolve();
-  const language = notificationLanguageFor(locale);
   const explicit = options.explicit === true;
+  if (!ready) {
+    // A settings page can mount before the first read answers. Keep the call and replay it
+    // once the preferences are readable instead of silently dropping the seed.
+    pendingLanguageWrite = { locale, explicit };
+    return Promise.resolve();
+  }
+  const language = notificationLanguageFor(locale);
   return enqueue((values) => {
     const stored = values.preferences.notificationLanguage;
     if (!explicit && stored !== undefined) return values;
