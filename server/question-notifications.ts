@@ -1,0 +1,290 @@
+import type { PaseoApi } from "@getpaseo/client";
+import type { PluginNotificationSendInput, PluginNotificationSendResult } from "@getpaseo/plugin/server";
+import {
+  QUESTION_NOTIFICATION_BUDGET_MS,
+  QUESTION_NOTIFICATION_FIRST_DELAY_MS,
+  QUESTION_NOTIFICATION_INTERVAL_MS,
+  QUESTION_NOTIFICATION_MAX_ATTEMPTS,
+  QUESTION_NOTIFICATION_MAX_CONVERSATIONS,
+  QUESTION_NOTIFICATION_SEEN_LIMIT,
+  QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
+  formatQuestionNotification,
+  questionNotificationKey,
+  selectNewQuestionRows,
+  type QuestionNotificationLanguage,
+  type QuestionNotificationRow,
+} from "../shared/question-notifications";
+import { scanUnansweredQuestions, type DeadlineTimers } from "./unanswered-questions";
+
+/**
+ * The background sender behind "question notifications".
+ *
+ * The rules are the header comment of `shared/question-notifications.ts`. This module is the
+ * host side: it reuses the unanswered-questions scan (one latest page per conversation, the
+ * same option-card reader, the same seven-day scope) and adds only the send, the identity of
+ * one reply, and the schedule.
+ */
+
+export interface QuestionNotificationSettings {
+  /** False only when the person stored an explicit off. */
+  enabled: boolean;
+  language: QuestionNotificationLanguage;
+  dismissed: readonly { agentId: string; at: number }[];
+}
+
+/** The subset of the host settings this feature reads. */
+export function questionNotificationSettings(preferences: {
+  showQuestionNotifications?: unknown;
+  notificationLanguage?: unknown;
+  dismissedOptionReplies?: readonly { agentId: string; at: number }[];
+} | null | undefined): QuestionNotificationSettings {
+  return {
+    enabled: preferences?.showQuestionNotifications !== false,
+    language: preferences?.notificationLanguage === "zh-CN" || preferences?.notificationLanguage === "ja"
+      ? preferences.notificationLanguage
+      : "en",
+    dismissed: preferences?.dismissedOptionReplies ?? [],
+  };
+}
+
+export interface QuestionNotificationTimers extends DeadlineTimers {}
+
+export interface QuestionNotificationsOptions {
+  /** The host handle the plugin last saw; null before the first turn or history call. */
+  paseo: () => PaseoApi | null | undefined;
+  /** Resolves null when the settings cannot be read (rule 8: no send). */
+  readSettings: () => Promise<QuestionNotificationSettings | null>;
+  send: (input: PluginNotificationSendInput) => Promise<PluginNotificationSendResult>;
+  now?: () => number;
+  /** The instant the plugin started; defaults to `now()`. Tests pin it. */
+  startedAt?: number;
+  timers?: QuestionNotificationTimers;
+  budgetMs?: number;
+  maxConversations?: number;
+  intervalMs?: number;
+  firstDelayMs?: number;
+  triggerDelayMs?: number;
+  maxAttempts?: number;
+  log?: (message: string, error?: unknown) => void;
+}
+
+export type QuestionNotificationRunStatus =
+  | "sent"
+  | "idle"
+  | "no-host"
+  | "settings"
+  | "disabled"
+  | "unsupported"
+  | "error";
+
+export interface QuestionNotificationRun {
+  status: QuestionNotificationRunStatus;
+  /** Waiting question sets the scan read. */
+  waiting: number;
+  /** Rows that passed the baseline, seen and dismissal rules. */
+  fresh: number;
+}
+
+export interface QuestionNotifications {
+  /** One scan; two calls never overlap (the second shares the first answer). */
+  runOnce(): Promise<QuestionNotificationRun>;
+  /** Ask for one extra scan shortly after a turn ends; coalesced. */
+  scheduleSoon(): void;
+  start(): void;
+  stop(): void;
+  readonly started: boolean;
+}
+
+const IDLE: QuestionNotificationRun = { status: "idle", waiting: 0, fresh: 0 };
+
+function defaultLog(message: string, error?: unknown): void {
+  try {
+    console.warn(`[clear-chat] ${message}`, error ?? "");
+  } catch {
+    // Logging must never take the plugin down.
+  }
+}
+
+export function createQuestionNotifications(
+  options: QuestionNotificationsOptions,
+): QuestionNotifications {
+  const now = options.now ?? Date.now;
+  const timers: QuestionNotificationTimers = options.timers ?? {
+    setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+    clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+  };
+  const log = options.log ?? defaultLog;
+  const budgetMs = options.budgetMs ?? QUESTION_NOTIFICATION_BUDGET_MS;
+  const maxConversations = options.maxConversations ?? QUESTION_NOTIFICATION_MAX_CONVERSATIONS;
+  const intervalMs = options.intervalMs ?? QUESTION_NOTIFICATION_INTERVAL_MS;
+  const firstDelayMs = options.firstDelayMs ?? QUESTION_NOTIFICATION_FIRST_DELAY_MS;
+  const triggerDelayMs = options.triggerDelayMs ?? QUESTION_NOTIFICATION_TRIGGER_DELAY_MS;
+  const maxAttempts = options.maxAttempts ?? QUESTION_NOTIFICATION_MAX_ATTEMPTS;
+  // Rule 3: every reply at or before this instant was already there when this process began.
+  const startedAt = options.startedAt ?? now();
+  /** Replies handled, newest last; bounded to the newest keys (rule 4). */
+  const seen = new Map<string, number>();
+  /** Failed send attempts per reply key (rule 9). */
+  const attempts = new Map<string, number>();
+  let inFlight: Promise<QuestionNotificationRun> | null = null;
+  let started = false;
+  let stopped = false;
+  let loopTimer: unknown = null;
+  let triggerTimer: unknown = null;
+
+  const remember = (row: QuestionNotificationRow): void => {
+    const key = questionNotificationKey(row);
+    seen.delete(key);
+    seen.set(key, row.askedAt);
+    while (seen.size > QUESTION_NOTIFICATION_SEEN_LIMIT) {
+      const oldest = seen.keys().next().value;
+      if (oldest === undefined) break;
+      seen.delete(oldest);
+    }
+  };
+
+  const forget = (row: QuestionNotificationRow): void => {
+    seen.delete(questionNotificationKey(row));
+  };
+
+  const giveUp = (rows: readonly QuestionNotificationRow[]): void => {
+    for (const row of rows) {
+      const key = questionNotificationKey(row);
+      const count = (attempts.get(key) ?? 0) + 1;
+      attempts.set(key, count);
+      if (count >= maxAttempts) {
+        // Keep it seen: a broken sender must not retry this reply forever.
+        remember(row);
+        attempts.delete(key);
+      } else {
+        forget(row);
+      }
+    }
+  };
+
+  const deliver = async (rows: QuestionNotificationRow[], settings: QuestionNotificationSettings): Promise<QuestionNotificationRun> => {
+    const notification = formatQuestionNotification(rows, settings.language);
+    if (!notification) return { status: "idle", waiting: rows.length, fresh: 0 };
+    // Rule 4: put the identity in before the host is asked, so a second scan cannot send it.
+    for (const row of rows) remember(row);
+    const first = rows[0]!;
+    const key = `q:${first.agentId}:${first.askedAt}`.slice(0, 128);
+    let result: PluginNotificationSendResult;
+    try {
+      result = await options.send({
+        title: notification.title,
+        body: notification.body,
+        key,
+        open: { type: "agent", agentId: notification.agentId },
+      });
+    } catch (error) {
+      log("a question notification could not be sent", error);
+      giveUp(rows);
+      return { status: "error", waiting: rows.length, fresh: rows.length };
+    }
+    if (result.status === "sent" || result.status === "deduplicated") {
+      for (const row of rows) attempts.delete(questionNotificationKey(row));
+      return { status: "sent", waiting: rows.length, fresh: rows.length };
+    }
+    // Rule 9: one log line, no retry now; a later scan may try once more.
+    log(`a question notification was not sent (${result.status})`);
+    giveUp(rows);
+    return { status: "error", waiting: rows.length, fresh: rows.length };
+  };
+
+  const scan = async (): Promise<QuestionNotificationRun> => {
+    const paseo = options.paseo();
+    if (!paseo) return { status: "no-host", waiting: 0, fresh: 0 };
+    let settings: QuestionNotificationSettings | null;
+    try {
+      settings = await options.readSettings();
+    } catch (error) {
+      log("could not read the settings for question notifications", error);
+      return { status: "settings", waiting: 0, fresh: 0 };
+    }
+    if (!settings) return { status: "settings", waiting: 0, fresh: 0 };
+    if (!settings.enabled) return { status: "disabled", waiting: 0, fresh: 0 };
+    const result = await scanUnansweredQuestions({
+      paseo,
+      now,
+      budgetMs,
+      cache: true,
+      limit: maxConversations,
+      timers,
+    });
+    if (result.unsupported) return { status: "unsupported", waiting: 0, fresh: 0 };
+    // Rule 3: baseline rows are recorded, never notified. They stay out of the way even when
+    // a clock change later makes them look newer than the start instant.
+    for (const row of result.rows) {
+      if (row.askedAt <= startedAt) remember(row);
+    }
+    const fresh = selectNewQuestionRows(result.rows, {
+      startedAt,
+      seen,
+      dismissed: settings.dismissed,
+    });
+    if (fresh.length === 0) return { status: "idle", waiting: result.rows.length, fresh: 0 };
+    return deliver(fresh, settings);
+  };
+
+  const runOnce = (): Promise<QuestionNotificationRun> => {
+    if (inFlight) return inFlight;
+    const run = (async () => {
+      try {
+        return await scan();
+      } catch (error) {
+        log("the question notification scan failed", error);
+        return { status: "error" as const, waiting: 0, fresh: 0 };
+      }
+    })();
+    inFlight = run;
+    void run.finally(() => {
+      if (inFlight === run) inFlight = null;
+    });
+    return run;
+  };
+
+  const runLoop = async (): Promise<void> => {
+    if (stopped) return;
+    await runOnce();
+    if (stopped) return;
+    loopTimer = timers.setTimeout(() => {
+      loopTimer = null;
+      void runLoop();
+    }, intervalMs);
+  };
+
+  return {
+    runOnce,
+    scheduleSoon() {
+      if (!started || stopped || triggerTimer !== null) return;
+      triggerTimer = timers.setTimeout(() => {
+        triggerTimer = null;
+        void runOnce();
+      }, triggerDelayMs);
+    },
+    start() {
+      if (started || stopped) return;
+      started = true;
+      loopTimer = timers.setTimeout(() => {
+        loopTimer = null;
+        void runLoop();
+      }, firstDelayMs);
+    },
+    stop() {
+      stopped = true;
+      started = false;
+      if (loopTimer !== null) {
+        timers.clearTimeout(loopTimer);
+        loopTimer = null;
+      }
+      if (triggerTimer !== null) {
+        timers.clearTimeout(triggerTimer);
+        triggerTimer = null;
+      }
+    },
+    get started() {
+      return started;
+    },
+  };
+}

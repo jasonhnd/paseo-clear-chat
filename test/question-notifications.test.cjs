@@ -1,0 +1,636 @@
+const assert = require("node:assert/strict");
+const { join, resolve } = require("node:path");
+const test = require("node:test");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
+
+const repositoryRoot = resolve(__dirname, "..");
+const tsModules = createTsModules();
+const rules = tsModules.load(join(repositoryRoot, "shared/question-notifications.ts"));
+const server = tsModules.load(join(repositoryRoot, "server/question-notifications.ts"));
+const unanswered = tsModules.load(join(repositoryRoot, "server/unanswered-questions.ts"));
+
+const MINUTE = 60_000;
+const START = Date.UTC(2026, 2, 15, 12, 0, 0);
+
+const TWO = [
+  "**1）Which plan?**",
+  "A. Ship today",
+  "B. Wait",
+  "",
+  "**2）Which day?**",
+  "A. Monday",
+  "B. Tuesday",
+  "",
+  "Reply with 1A 2B.",
+].join("\n");
+
+const SINGLE = [
+  "**1）Deploy now?**",
+  "A. Yes",
+  "B. No",
+  "",
+  "Recommended: B",
+].join("\n");
+
+let sequence = 0;
+
+function timelineEntry(item, at) {
+  sequence += 1;
+  return { timestamp: new Date(at).toISOString(), seqStart: sequence, item };
+}
+
+function assistantRow(text, at) {
+  return timelineEntry({ type: "assistant_message", text }, at);
+}
+
+function userRow(text, at) {
+  return timelineEntry({ type: "user_message", text }, at);
+}
+
+function tail(entries) {
+  return {
+    entries, hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
+    epoch: "epoch-1",
+  };
+}
+
+function conversation(id, overrides = {}) {
+  return {
+    agent: {
+      id,
+      provider: "hermes",
+      title: id,
+      updatedAt: new Date(Date.now() - MINUTE).toISOString(),
+      lastUserMessageAt: new Date(Date.now() - MINUTE).toISOString(),
+      labels: {},
+      runtimeInfo: { sessionId: null },
+      status: "idle",
+      ...overrides,
+    },
+    project: {},
+  };
+}
+
+function fakePaseo(entries, pages) {
+  const reads = [];
+  return {
+    reads,
+    agents: {
+      async list() {
+        return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch(options) {
+              reads.push({ id, options });
+              const value = pages.get(id);
+              return typeof value === "function" ? value(options) : value ?? tail([]);
+            },
+          },
+        };
+      },
+    },
+  };
+}
+
+/** A controllable clock: `now` reads it, the fake timer advances it when it fires. */
+function clock(at = START) {
+  const state = { at };
+  return {
+    now: () => state.at,
+    advance(ms) {
+      state.at += ms;
+      return state.at;
+    },
+    get value() {
+      return state.at;
+    },
+  };
+}
+
+function service(paseo, overrides = {}) {
+  const sent = [];
+  const logs = [];
+  const instance = server.createQuestionNotifications({
+    paseo: () => paseo,
+    readSettings: async () => ({ enabled: true, language: "en", dismissed: [] }),
+    send: async input => {
+      sent.push(input);
+      return { status: "sent", notificationId: `n${sent.length}` };
+    },
+    now: () => START,
+    startedAt: START,
+    log: (message, error) => logs.push([message, error]),
+    ...overrides,
+  });
+  return { instance, sent, logs };
+}
+
+// ---------------------------------------------------------------------------
+// Rule 1: what counts as a new question.
+// ---------------------------------------------------------------------------
+
+test.beforeEach(() => unanswered.clearUnansweredCache());
+
+test("rule 1: a reply with lettered questions that arrives after start sends one notification", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const pages = new Map([["agent-a", tail([assistantRow(TWO, START + 9 * MINUTE)])]]);
+  const paseo = fakePaseo([conversation("agent-a")], pages);
+  const { instance, sent } = service(paseo, { now: when.now });
+  const result = await instance.runOnce();
+  assert.equal(result.status, "sent");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].open.agentId, "agent-a");
+  assert.deepEqual(sent[0].open, { type: "agent", agentId: "agent-a" });
+  assert.match(sent[0].title, /agent-a/);
+  assert.match(sent[0].body, /2 questions/);
+  assert.deepEqual(paseo.reads.map(read => read.options.direction), ["tail"]);
+});
+
+test("rule 1: a human message after the reply means the person answered", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const pages = new Map([["agent-a", tail([
+    assistantRow(TWO, START + 5 * MINUTE), userRow("1A 2B", START + 6 * MINUTE),
+  ])]]);
+  const paseo = fakePaseo([conversation("agent-a")], pages);
+  const { instance, sent } = service(paseo, { now: when.now });
+  const result = await instance.runOnce();
+  assert.equal(result.status, "idle");
+  assert.equal(result.waiting, 0);
+  assert.equal(sent.length, 0);
+});
+
+test("rule 1: a reply without lettered questions is never notified", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const pages = new Map([["agent-a", tail([assistantRow("[System] done", START + 5 * MINUTE)])]]);
+  const paseo = fakePaseo([conversation("agent-a")], pages);
+  const { instance, sent } = service(paseo, { now: when.now });
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 0);
+});
+
+test("rule 1: a running, archived or stale conversation is not read", async () => {
+  const when = clock(START + 10 * MINUTE);
+  for (const options of [{ status: "running" }, { archivedAt: new Date(START).toISOString() }]) {
+    const paseo = fakePaseo([conversation("agent-a", options)], new Map());
+    const { instance, sent } = service(paseo, { now: when.now });
+    await instance.runOnce();
+    assert.equal(sent.length, 0, JSON.stringify(options));
+    assert.equal(paseo.reads.length, 0, JSON.stringify(options));
+  }
+  const paseo = fakePaseo([conversation("agent-a")], new Map([["agent-a", tail([], {
+    staleCursor: "c1",
+  })]]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  await instance.runOnce();
+  assert.equal(sent.length, 0, "a page the host marked stale is not a reply");
+});
+
+test("rule 1: the daemon has no host handle yet", async () => {
+  const { instance, sent } = service(null, { now: () => START });
+  assert.equal((await instance.runOnce()).status, "no-host");
+  assert.equal(sent.length, 0);
+});
+
+test("rule 1: a host without timeline access answers unsupported", async () => {
+  const { instance, sent } = service({ agents: {} }, { now: () => START });
+  assert.equal((await instance.runOnce()).status, "unsupported");
+  assert.equal(sent.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Rule 2: state the server cannot see.
+// ---------------------------------------------------------------------------
+
+test("rule 2: a card dismissed with Not options is not notified", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const askedAt = START + 5 * MINUTE;
+  const paseo = fakePaseo([conversation("agent-a")], new Map([["agent-a", tail([assistantRow(TWO, askedAt)])]]));
+  const { instance, sent } = service(paseo, {
+    now: when.now,
+    readSettings: async () => ({
+      enabled: true, language: "en", dismissed: [{ agentId: "agent-a", at: askedAt }],
+    }),
+  });
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Rule 3: startup baseline.
+// ---------------------------------------------------------------------------
+
+test("rule 3: a question that was already waiting when the plugin started is a baseline", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow(TWO, START - 5 * MINUTE)])],
+  ]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  const result = await instance.runOnce();
+  assert.equal(result.status, "idle");
+  assert.equal(result.waiting, 1, "the scan still read the waiting question");
+  assert.equal(result.fresh, 0);
+  assert.equal(sent.length, 0);
+  // A later scan does not turn the baseline into a notification either.
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Rule 4: once per reply.
+// ---------------------------------------------------------------------------
+
+test("rule 4: the same reply is sent once, and a later reply in that conversation is new", async () => {
+  const when = clock(START + 10 * MINUTE);
+  let page = tail([assistantRow(TWO, START + 5 * MINUTE)]);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([["agent-a", () => page]]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 1, "the same reply is never sent twice");
+
+  when.advance(5 * MINUTE);
+  page = tail([assistantRow(SINGLE, when.value)]);
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 2, "a later reply is a new question set");
+});
+
+test("rule 4: the key carries the agent, the reply instant and a text hash", () => {
+  const a = { agentId: "a", askedAt: START, replyFingerprint: "f1" };
+  assert.equal(rules.questionNotificationKey(a), `a\u0000${START}\u0000f1`);
+  assert.notEqual(
+    rules.questionNotificationKey(a),
+    rules.questionNotificationKey({ ...a, replyFingerprint: "f2" }),
+  );
+  assert.notEqual(
+    rules.questionNotificationKey(a),
+    rules.questionNotificationKey({ ...a, askedAt: START + 1 }),
+  );
+  assert.notEqual(
+    rules.questionNotificationKey(a),
+    rules.questionNotificationKey({ ...a, agentId: "b" }),
+  );
+});
+
+test("rule 4: the in-memory identity set is bounded", () => {
+  assert.equal(rules.QUESTION_NOTIFICATION_SEEN_LIMIT, 500);
+  const rows = [];
+  for (let index = 0; index < 3; index += 1) {
+    rows.push({ ...ROW, agentId: `agent-${index}`, askedAt: START + index, replyFingerprint: `f${index}` });
+  }
+  const seen = new Set(rows.map(row => rules.questionNotificationKey(row)));
+  assert.equal(rules.selectNewQuestionRows(rows, { startedAt: START - 1, seen }).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Rule 5: several at once.
+// ---------------------------------------------------------------------------
+
+test("rule 5: two waiting conversations become one notification naming the longest wait", async () => {
+  const when = clock(START + 20 * MINUTE);
+  const older = START + 5 * MINUTE;
+  const newer = START + 10 * MINUTE;
+  const paseo = fakePaseo(
+    [conversation("agent-a", { title: "Nightly build" }), conversation("agent-b", { title: "Release notes" })],
+    new Map([
+      ["agent-a", tail([assistantRow(TWO, older)])],
+      ["agent-b", tail([assistantRow(SINGLE, newer)])],
+    ]),
+  );
+  const { instance, sent } = service(paseo, { now: when.now });
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 1, "one scan sends one notification");
+  assert.match(sent[0].title, /^2 conversations are waiting for an answer$/);
+  assert.match(sent[0].body, /Nightly build/);
+  assert.match(sent[0].body, /2 questions/);
+  assert.match(sent[0].body, /Which plan\?/);
+  assert.match(sent[0].body, /and 1 more/);
+  assert.equal(sent[0].open.agentId, "agent-a", "the longest wait is the one opened");
+});
+
+// ---------------------------------------------------------------------------
+// Rule 6: title and body.
+// ---------------------------------------------------------------------------
+
+const ROW = {
+  agentId: "agent-a",
+  title: "Nightly build",
+  askedAt: START,
+  questionCount: 2,
+  firstQuestionTitle: "Which plan?",
+  replyFingerprint: "f1",
+};
+
+test("rule 6: the text follows the stored interface language and falls back to English", () => {
+  const en = rules.formatQuestionNotification([ROW], "en");
+  assert.equal(en.title, "Questions waiting in “Nightly build”");
+  assert.equal(en.body, "2 questions · Which plan?");
+  const zh = rules.formatQuestionNotification([ROW], "zh-CN");
+  assert.equal(zh.title, "「Nightly build」有题在等你回答");
+  assert.equal(zh.body, "2 道题 · Which plan?");
+  const ja = rules.formatQuestionNotification([ROW], "ja");
+  assert.equal(ja.title, "「Nightly build」に回答待ちの質問があります");
+  assert.equal(ja.body, "質問 2 件 · Which plan?");
+  assert.equal(rules.formatQuestionNotification([ROW], "fr").title, en.title);
+  assert.equal(rules.questionNotificationLanguage("zh-CN"), "zh-CN");
+  assert.equal(rules.questionNotificationLanguage("ja"), "ja");
+  assert.equal(rules.questionNotificationLanguage(undefined), "en");
+  assert.equal(rules.questionNotificationLanguage("de"), "en");
+});
+
+test("rule 6: a missing conversation title and a missing question title still read as a sentence", () => {
+  const noTitle = rules.formatQuestionNotification([{ ...ROW, title: null }], "en");
+  assert.equal(noTitle.title, "Questions waiting in “a conversation”");
+  const noQuestion = rules.formatQuestionNotification([{ ...ROW, firstQuestionTitle: "" }], "en");
+  assert.equal(noQuestion.body, "2 questions");
+  const zh = rules.formatQuestionNotification([{ ...ROW, title: null, firstQuestionTitle: "" }], "zh-CN");
+  assert.equal(zh.title, "「一个对话」有题在等你回答");
+  assert.equal(zh.body, "2 道题");
+});
+
+test("rule 6: title and body stay under the host's 160 and 500 character limits", () => {
+  const long = {
+    ...ROW,
+    title: "会".repeat(200),
+    firstQuestionTitle: "题".repeat(200),
+  };
+  const text = rules.formatQuestionNotification([long], "en");
+  assert.ok([...text.title].length <= 150, "title");
+  assert.ok([...text.body].length <= 480, "body");
+  assert.ok(text.title.includes("…"), "the conversation name is cut, not the sentence");
+  assert.ok(text.body.endsWith("…"));
+  assert.equal(rules.formatQuestionNotification([], "en"), null);
+});
+
+// ---------------------------------------------------------------------------
+// Rule 7: the tap opens the conversation.
+// ---------------------------------------------------------------------------
+
+test("rule 7: the notification opens the named conversation", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-b")], new Map([
+    ["agent-b", tail([assistantRow(SINGLE, START + 4 * MINUTE)])],
+  ]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  await instance.runOnce();
+  assert.deepEqual(sent[0].open, { type: "agent", agentId: "agent-b" });
+});
+
+// ---------------------------------------------------------------------------
+// Rule 8: the setting.
+// ---------------------------------------------------------------------------
+
+test("rule 8: an explicit off, or settings that cannot be read, send nothing", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+  ]));
+  const off = service(paseo, {
+    now: when.now,
+    readSettings: async () => ({ enabled: false, language: "en", dismissed: [] }),
+  });
+  assert.equal((await off.instance.runOnce()).status, "disabled");
+  assert.equal(off.sent.length, 0);
+
+  const unreadable = service(paseo, { now: when.now, readSettings: async () => null });
+  assert.equal((await unreadable.instance.runOnce()).status, "settings");
+  assert.equal(unreadable.sent.length, 0);
+
+  const thrown = service(paseo, { now: when.now, readSettings: async () => { throw new Error("no"); } });
+  assert.equal((await thrown.instance.runOnce()).status, "settings");
+  assert.equal(thrown.sent.length, 0);
+  assert.equal(thrown.logs.length, 1);
+});
+
+test("rule 8: a missing value is on, only false turns it off", () => {
+  assert.deepEqual(
+    server.questionNotificationSettings({}),
+    { enabled: true, language: "en", dismissed: [] },
+  );
+  assert.equal(server.questionNotificationSettings({ showQuestionNotifications: false }).enabled, false);
+  assert.equal(server.questionNotificationSettings({ showQuestionNotifications: true }).enabled, true);
+  assert.equal(server.questionNotificationSettings({ notificationLanguage: "ja" }).language, "ja");
+  assert.equal(server.questionNotificationSettings({ notificationLanguage: "xx" }).language, "en");
+  assert.deepEqual(
+    server.questionNotificationSettings({ dismissedOptionReplies: [{ agentId: "a", at: 1 }] }).dismissed,
+    [{ agentId: "a", at: 1 }],
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Rule 9: host answers and failures.
+// ---------------------------------------------------------------------------
+
+test("rule 9: a rate-limited send is logged, retried once by a later scan, then given up", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+  ]));
+  let calls = 0;
+  const { instance, logs } = service(paseo, {
+    now: when.now,
+    send: async () => {
+      calls += 1;
+      return { status: "rate_limited" };
+    },
+  });
+  assert.equal((await instance.runOnce()).status, "error");
+  assert.equal(calls, 1);
+  assert.match(logs[0][0], /rate_limited/);
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "error");
+  assert.equal(calls, 2, "the next scan tries once more");
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(calls, 2, "after two failed attempts the reply is given up");
+});
+
+test("rule 9: a thrown send is logged and never retried in the same scan", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+  ]));
+  let calls = 0;
+  const { instance, logs } = service(paseo, {
+    now: when.now,
+    send: async () => { calls += 1; throw new Error("host down"); },
+  });
+  await instance.runOnce();
+  assert.equal(calls, 1);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0][0], /could not be sent/);
+});
+
+test("rule 9: a deduplicated answer counts as delivered and is not retried", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+  ]));
+  let calls = 0;
+  const { instance } = service(paseo, {
+    now: when.now,
+    send: async () => { calls += 1; return { status: "deduplicated" }; },
+  });
+  assert.equal((await instance.runOnce()).status, "sent");
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(calls, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Rule 10: frequency and budget.
+// ---------------------------------------------------------------------------
+
+test("rule 10: one scan reads only the most recently active conversations", async () => {
+  const when = clock(START + 20 * MINUTE);
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+    ["agent-b", tail([assistantRow(SINGLE, START + 10 * MINUTE)])],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-a", { updatedAt: new Date(START + 4 * MINUTE).toISOString(), lastUserMessageAt: new Date(START + 4 * MINUTE).toISOString() }),
+    conversation("agent-b", { updatedAt: new Date(START + 9 * MINUTE).toISOString(), lastUserMessageAt: new Date(START + 9 * MINUTE).toISOString() }),
+  ], pages);
+  const { instance, sent } = service(paseo, { now: when.now, maxConversations: 1 });
+  await instance.runOnce();
+  assert.deepEqual(paseo.reads.map(read => read.id), ["agent-b"]);
+  assert.equal(sent[0].open.agentId, "agent-b");
+});
+
+test("rule 10: a read that takes the whole budget stops the scan before the next conversation", async () => {
+  const when = clock(START + 20 * MINUTE);
+  const timers = {
+    pending: [],
+    setTimeout(callback, delayMs) {
+      const handle = { callback, delayMs, cleared: false };
+      this.pending.push(handle);
+      return handle;
+    },
+    clearTimeout(handle) { handle.cleared = true; },
+  };
+  /** A page that never settles; it fires the read's own deadline when it is asked for. */
+  const hang = () => {
+    setImmediate(() => {
+      const handle = [...timers.pending].reverse().find(entry => !entry.cleared);
+      if (!handle) return;
+      handle.cleared = true;
+      when.advance(handle.delayMs);
+      handle.callback();
+    });
+    return new Promise(() => {});
+  };
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+    ["agent-b", hang],
+    ["agent-c", tail([assistantRow(TWO, START + 6 * MINUTE)])],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-a", { updatedAt: new Date(START + 19 * MINUTE).toISOString(), lastUserMessageAt: new Date(START + 19 * MINUTE).toISOString() }),
+    conversation("agent-b", { updatedAt: new Date(START + 18 * MINUTE).toISOString(), lastUserMessageAt: new Date(START + 18 * MINUTE).toISOString() }),
+    conversation("agent-c", { updatedAt: new Date(START + 17 * MINUTE).toISOString(), lastUserMessageAt: new Date(START + 17 * MINUTE).toISOString() }),
+  ], pages);
+  const { instance, sent } = service(paseo, { now: when.now, timers, budgetMs: 50 });
+  const result = await instance.runOnce();
+  assert.equal(result.status, "sent");
+  assert.deepEqual(sent.map(item => item.open.agentId), ["agent-a"]);
+  assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a", "agent-b"],
+    "agent-c is not read once the budget is gone");
+});
+
+test("rule 10: two calls never run two scans; the second shares the first", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+  ]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  const [first, second] = await Promise.all([instance.runOnce(), instance.runOnce()]);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(first, second);
+  assert.equal(paseo.reads.length, 1);
+});
+
+test("rule 10: turn-end triggers coalesce into one extra scan", async () => {
+  const scheduled = [];
+  const timers = {
+    setTimeout(callback, delayMs) {
+      const handle = { callback, delayMs, cleared: false };
+      scheduled.push(handle);
+      return handle;
+    },
+    clearTimeout(handle) { handle.cleared = true; },
+  };
+  const { instance } = service(null, { timers, now: () => START });
+  instance.start();
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].delayMs, rules.QUESTION_NOTIFICATION_FIRST_DELAY_MS);
+  instance.scheduleSoon();
+  instance.scheduleSoon();
+  instance.scheduleSoon();
+  assert.equal(scheduled.length, 2, "a burst of turns adds one scan");
+  assert.equal(scheduled[1].delayMs, rules.QUESTION_NOTIFICATION_TRIGGER_DELAY_MS);
+  instance.stop();
+  assert.equal(scheduled[1].cleared, true);
+  assert.equal(instance.started, false);
+});
+
+test("rule 10: the loop runs again a minute after the previous scan settles", async () => {
+  const scheduled = [];
+  const timers = {
+    setTimeout(callback, delayMs) {
+      const handle = { callback, delayMs };
+      scheduled.push(handle);
+      return handle;
+    },
+    clearTimeout() {},
+  };
+  const { instance } = service(null, { timers, now: () => START });
+  instance.start();
+  scheduled[0].callback();
+  await new Promise(setImmediate);
+  assert.equal(scheduled.length, 2);
+  assert.equal(scheduled[1].delayMs, rules.QUESTION_NOTIFICATION_INTERVAL_MS);
+  instance.stop();
+});
+
+// ---------------------------------------------------------------------------
+// Shared rules: baseline, selector, key bounds.
+// ---------------------------------------------------------------------------
+
+test("rules: a baseline is at or before the start instant; the selector drops it", () => {
+  assert.equal(rules.isStartupBaseline(START, START), true);
+  assert.equal(rules.isStartupBaseline(START - 1, START), true);
+  assert.equal(rules.isStartupBaseline(START + 1, START), false);
+  assert.equal(rules.isStartupBaseline(0, START), true);
+  const rows = [
+    { ...ROW, agentId: "old", askedAt: START - 1 },
+    { ...ROW, agentId: "new", askedAt: START + 1 },
+    { ...ROW, agentId: "seen", askedAt: START + 2 },
+  ];
+  const seen = new Set([rules.questionNotificationKey(rows[2])]);
+  assert.deepEqual(
+    rules.selectNewQuestionRows(rows, { startedAt: START, seen }).map(row => row.agentId),
+    ["new"],
+  );
+  assert.deepEqual(
+    rules.selectNewQuestionRows(rows, {
+      startedAt: 0, seen: new Set(), dismissed: [{ agentId: "new", at: START + 1 }],
+    }).map(row => row.agentId),
+    ["old", "seen"],
+  );
+});
+
+test("rules: the host dedup key stays inside the 128 character limit", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const longId = "agent-" + "x".repeat(200);
+  const paseo = fakePaseo([conversation(longId)], new Map([
+    [longId, tail([assistantRow(TWO, START + 5 * MINUTE)])],
+  ]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  await instance.runOnce();
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].key.length >= 1 && sent[0].key.length <= 128, sent[0].key);
+  assert.ok(sent[0].title.length <= 160);
+  assert.ok(sent[0].body.length <= 500);
+});

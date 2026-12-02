@@ -206,7 +206,7 @@ export function visibleUnansweredRows(
 }
 
 /** Longest wait first; the conversation id breaks a tie so two polls agree. */
-export function sortUnansweredRows(rows: readonly UnansweredQuestionRow[]): UnansweredQuestionRow[] {
+export function sortUnansweredRows<T extends UnansweredQuestionRow>(rows: readonly T[]): T[] {
   return [...rows].sort((left, right) => left.askedAt - right.askedAt
     || (left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0));
 }

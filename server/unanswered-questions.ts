@@ -48,6 +48,8 @@ export interface UnansweredQuestionsOptions {
   /** Tests turn the fingerprint cache off when they need every page parsed. */
   cache?: boolean;
   log?: (message: string, error?: unknown) => void;
+  /** Tests inject the deadline timer; the defaults are the process globals. */
+  timers?: DeadlineTimers;
 }
 
 interface Fingerprint {
@@ -83,8 +85,42 @@ let computed = 0;
 interface Loaded {
   /** The question set at the end of the page, or null when the reply is not waiting. */
   reply: ReturnType<typeof unansweredQuestionIn>;
+  /** Hash of the reply text that asked; identifies the reply with its instant. */
+  replyFingerprint: string | null;
   /** The page was read and the answer is trustworthy for this poll. */
   checked: boolean;
+}
+
+/** The timer the deadline race uses; injected so a test can drive it. */
+export interface DeadlineTimers {
+  setTimeout(callback: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+export interface UnansweredScanOptions {
+  paseo: PaseoApi | null | undefined;
+  now: () => number;
+  budgetMs: number;
+  cache: boolean;
+  /**
+   * Read at most this many of the most recently active candidates. A background caller
+   * bounds its cost this way; the screen leaves it unset.
+   */
+  limit?: number;
+  timers?: DeadlineTimers;
+}
+
+/** One waiting conversation, with the identity of the reply that asked. */
+export interface UnansweredScanRow extends UnansweredQuestionRow {
+  replyFingerprint: string;
+}
+
+export interface UnansweredScanResult {
+  rows: UnansweredScanRow[];
+  unchecked: UnansweredConversation[];
+  directoryPartial: boolean;
+  unsupported: boolean;
+  readMs: number;
 }
 
 /** Test hook: drop every cached conversation and in-flight read. */
@@ -212,27 +248,28 @@ async function loadConversation(
   useCache: boolean,
   readState: { abandoned: boolean },
 ): Promise<Loaded> {
+  const unchecked: Loaded = { reply: null, replyFingerprint: null, checked: false };
   let timeline: Timeline;
   try {
     timeline = agents.ref(conversation.id).timeline;
   } catch {
-    return { reply: null, checked: false };
+    return unchecked;
   }
   let page: Page;
   try {
     page = await timeline.refetch({ direction: "tail", projection: "projected" });
   } catch {
-    return { reply: null, checked: false };
+    return unchecked;
   }
   if (!page || !Array.isArray(page.entries) || page.error || page.gap || page.staleCursor) {
-    return { reply: null, checked: false };
+    return unchecked;
   }
   let fingerprint: Fingerprint;
   try {
     fingerprint = pageFingerprint(page);
   } catch {
     // A malformed page costs this conversation, not the whole answer.
-    return { reply: null, checked: false };
+    return unchecked;
   }
   if (useCache) {
     const cached = cache.get(conversation.id);
@@ -240,7 +277,7 @@ async function loadConversation(
       // Re-insert so the bounded eviction drops the least recently used conversation.
       cache.delete(conversation.id);
       cache.set(conversation.id, cached);
-      return { reply: cached.reply, checked: true };
+      return { reply: cached.reply, replyFingerprint: cached.fingerprint.replyHash, checked: true };
     }
   }
   computed += 1;
@@ -249,10 +286,10 @@ async function loadConversation(
     reply = unansweredQuestionIn(pageEntries(page));
   } catch {
     // A malformed page or a parser failure costs this conversation, not the whole answer.
-    return { reply: null, checked: false };
+    return unchecked;
   }
   if (useCache && !readState.abandoned) cachePut(conversation.id, { fingerprint, reply });
-  return { reply, checked: true };
+  return { reply, replyFingerprint: fingerprint.replyHash, checked: true };
 }
 
 /**
@@ -274,7 +311,7 @@ function sharedLoad(
     conversationId: conversation.id,
     startedAt: now(),
     abandoned: false,
-    promise: Promise.resolve({ reply: null, checked: false }),
+    promise: Promise.resolve({ reply: null, replyFingerprint: null, checked: false }),
   };
   pending.promise = loadConversation(agents, conversation, useCache, pending)
     .finally(() => {
@@ -295,11 +332,16 @@ function abandonRead(pending: PendingRead): void {
  * running in the background and may still settle (or fill the cache), but this answer does
  * not wait for it.
  */
-function withinDeadline<T>(promise: Promise<T>, deadline: number, now: () => number): Promise<T | null> {
+function withinDeadline<T>(
+  promise: Promise<T>,
+  deadline: number,
+  now: () => number,
+  timers: DeadlineTimers,
+): Promise<T | null> {
   const remaining = Math.max(0, deadline - now());
   return new Promise((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => {
+    const timer = timers.setTimeout(() => {
       if (settled) return;
       settled = true;
       resolve(null);
@@ -308,17 +350,111 @@ function withinDeadline<T>(promise: Promise<T>, deadline: number, now: () => num
       value => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        timers.clearTimeout(timer);
         resolve(value);
       },
       error => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        timers.clearTimeout(timer);
         reject(error);
       },
     );
   });
+}
+
+const processTimers: DeadlineTimers = {
+  setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/**
+ * One scan of the conversation directory: the shared "unanswered questions" rules, with the
+ * identity of each reply that asked. The history RPC and the background question-notification
+ * scan both call this, so a notification can never disagree with the block about what a
+ * waiting question is.
+ */
+export async function scanUnansweredQuestions(
+  options: UnansweredScanOptions,
+): Promise<UnansweredScanResult> {
+  const { paseo } = options;
+  const now = options.now;
+  const agents = paseo?.agents;
+  if (!agents || typeof agents.ref !== "function") {
+    return { rows: [], unchecked: [], directoryPartial: false, unsupported: true, readMs: 0 };
+  }
+  const timers = options.timers ?? processTimers;
+  const budgetMs = options.budgetMs;
+  const started = now();
+  const deadline = started + budgetMs;
+  // The directory listing is part of the answer's ceiling too. If it loses the race, the
+  // candidate list is unknown, which the screen already reports as a partial directory.
+  const listed = await withinDeadline(listHistoryConversations(paseo), deadline, now, timers);
+  if (listed === null) {
+    return {
+      rows: [],
+      unchecked: [],
+      directoryPartial: true,
+      unsupported: false,
+      readMs: Math.max(0, now() - started),
+    };
+  }
+  const { conversations, directoryPartial } = listed;
+  const candidates = conversations
+    .filter(conversation => unansweredDirectoryCandidate({
+      activityAt: conversation.activityAt ?? conversation.lastActiveAt,
+      archivedAt: conversation.archivedAt,
+      status: conversation.status,
+    }, started))
+    .sort((left, right) => (conversationActivity(right) - conversationActivity(left))
+      || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  const limited = typeof options.limit === "number" && options.limit >= 0
+    ? candidates.slice(0, options.limit)
+    : candidates;
+  const rows: UnansweredScanRow[] = [];
+  const unchecked: UnansweredConversation[] = [];
+  for (let index = 0; index < limited.length; index += 1) {
+    const conversation = limited[index]!;
+    if (now() >= deadline) {
+      for (const rest of limited.slice(index)) {
+        unchecked.push({ agentId: rest.id, title: rest.title ?? null });
+      }
+      break;
+    }
+    const pending = sharedLoad(agents, conversation, options.cache, now, budgetMs);
+    let loaded: Loaded | null;
+    try {
+      loaded = await withinDeadline(pending.promise, deadline, now, timers);
+    } catch {
+      loaded = null;
+    }
+    if (loaded === null) {
+      // The deadline won: this read must not be reused by the next poll, and a late
+      // settle must not write a cache entry this answer could not vouch for.
+      abandonRead(pending);
+    }
+    if (loaded === null || !loaded.checked) {
+      unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });
+      continue;
+    }
+    if (!loaded.reply) continue;
+    rows.push({
+      agentId: conversation.id,
+      title: conversation.title ?? null,
+      askedAt: loaded.reply.at,
+      questionCount: loaded.reply.questionCount,
+      firstQuestionTitle: loaded.reply.firstQuestionTitle,
+      // A waiting reply always has text; the empty string is a guard that never runs.
+      replyFingerprint: loaded.replyFingerprint ?? "",
+    });
+  }
+  return {
+    rows: sortUnansweredRows(rows),
+    unchecked,
+    directoryPartial,
+    unsupported: false,
+    readMs: Math.max(0, now() - started),
+  };
 }
 
 /**
@@ -336,75 +472,26 @@ export function registerUnansweredQuestions(
   try {
     server.handle(historyUnansweredRpc, async (_input, context): Promise<UnansweredQuestionsResult> => {
       rememberPaseo(context.paseo);
-      const agents = context.paseo?.agents;
-      if (!agents || typeof agents.ref !== "function") {
-        return { rows: [], unchecked: [], directoryPartial: false, unsupported: true, readMs: 0 };
-      }
-      const started = now();
-      const budgetMs = options.budgetMs ?? UNANSWERED_BUDGET_MS;
-      const deadline = started + budgetMs;
-      // The directory listing is part of the answer's ceiling too. If it loses the race, the
-      // candidate list is unknown, which the screen already reports as a partial directory.
-      const listed = await withinDeadline(listHistoryConversations(context.paseo), deadline, now);
-      if (listed === null) {
-        return {
-          rows: [],
-          unchecked: [],
-          directoryPartial: true,
-          unsupported: false,
-          readMs: Math.max(0, now() - started),
-        };
-      }
-      const { conversations, directoryPartial } = listed;
-      const candidates = conversations
-        .filter(conversation => unansweredDirectoryCandidate({
-          activityAt: conversation.activityAt ?? conversation.lastActiveAt,
-          archivedAt: conversation.archivedAt,
-          status: conversation.status,
-        }, started))
-        .sort((left, right) => (conversationActivity(right) - conversationActivity(left))
-          || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
-      const rows: UnansweredQuestionRow[] = [];
-      const unchecked: UnansweredConversation[] = [];
-      for (let index = 0; index < candidates.length; index += 1) {
-        const conversation = candidates[index]!;
-        if (now() >= deadline) {
-          for (const rest of candidates.slice(index)) {
-            unchecked.push({ agentId: rest.id, title: rest.title ?? null });
-          }
-          break;
-        }
-        const pending = sharedLoad(agents, conversation, useCache, now, budgetMs);
-        let loaded: Loaded | null;
-        try {
-          loaded = await withinDeadline(pending.promise, deadline, now);
-        } catch {
-          loaded = null;
-        }
-        if (loaded === null) {
-          // The deadline won: this read must not be reused by the next poll, and a late
-          // settle must not write a cache entry this answer could not vouch for.
-          abandonRead(pending);
-        }
-        if (loaded === null || !loaded.checked) {
-          unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });
-          continue;
-        }
-        if (!loaded.reply) continue;
-        rows.push({
-          agentId: conversation.id,
-          title: conversation.title ?? null,
-          askedAt: loaded.reply.at,
-          questionCount: loaded.reply.questionCount,
-          firstQuestionTitle: loaded.reply.firstQuestionTitle,
-        });
-      }
+      const scan = await scanUnansweredQuestions({
+        paseo: context.paseo,
+        now,
+        budgetMs: options.budgetMs ?? UNANSWERED_BUDGET_MS,
+        cache: useCache,
+        timers: options.timers,
+      });
+      // The reply's text hash is an internal identity; it never crosses to the screen.
       return {
-        rows: sortUnansweredRows(rows),
-        unchecked,
-        directoryPartial,
-        unsupported: false,
-        readMs: Math.max(0, now() - started),
+        rows: scan.rows.map(row => ({
+          agentId: row.agentId,
+          title: row.title,
+          askedAt: row.askedAt,
+          questionCount: row.questionCount,
+          firstQuestionTitle: row.firstQuestionTitle,
+        })),
+        unchecked: scan.unchecked,
+        directoryPartial: scan.directoryPartial,
+        unsupported: scan.unsupported,
+        readMs: scan.readMs,
       };
     });
     return true;

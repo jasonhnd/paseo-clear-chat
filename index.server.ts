@@ -6,6 +6,7 @@ import { startArchiveScheduler } from "./server/archive-scheduler";
 import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
+import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 
 export default function contribute(server: PluginServerContext) {
@@ -19,13 +20,25 @@ export default function contribute(server: PluginServerContext) {
 
 function registerServer(server: PluginServerContext) {
   migrateHostSettings();
-  server.registerSettings(presentationSettings);
+  const settings = server.registerSettings(presentationSettings);
   // One archive for the RPC handlers and the background run: they serialize on its queue and
   // share its lock file, so a merge the screen triggers and a timed merge cannot write at the
   // same time. The history reader is additive: on a host without the RPC surface this
   // registers nothing and the rest of the plugin starts unchanged.
   const archive = new HistoryArchive();
   registerHistoryHandlers(server, { archive });
+  // "Question notifications": the daemon watches for a reply that asks lettered questions and
+  // sends one Paseo notification. It reads the same scan as the unanswered block, runs only
+  // while the plugin is loaded, and never throws into the host. Settings are read per scan so
+  // the switch and the interface language follow whatever the last client stored.
+  const notifications = createQuestionNotifications({
+    paseo: currentPaseo,
+    readSettings: async () => {
+      const state = await settings.read();
+      return state.status === "ready" ? questionNotificationSettings(state.values.preferences) : null;
+    },
+    send: input => server.notifications.send(input),
+  });
   // A turn is the other place the host hands the plugin its API. Remembering it lets the
   // background run archive without a screen having been opened; a host without lifecycle
   // hooks simply starts the background run after the first history call instead.
@@ -33,6 +46,7 @@ function registerServer(server: PluginServerContext) {
   try {
     removeHook = server.addHook("agent.turn.after", async (_event, context) => {
       rememberPaseo(context.paseo);
+      notifications.scheduleSoon();
     });
   } catch {
     // No lifecycle hooks on this host; the RPC path still remembers its own context.
@@ -42,11 +56,13 @@ function registerServer(server: PluginServerContext) {
   const scheduler = startArchiveScheduler({
     run: () => archiveRecent({ archive, paseo: currentPaseo() }).then(() => undefined),
   });
+  notifications.start();
   // The host calls this when it stops the plugin: the pending timer must not survive it, the
   // hook must not keep a stopped plugin's handle, and the handle itself must not outlive the
   // plugin it belongs to.
   return () => {
     scheduler.stop();
+    notifications.stop();
     if (typeof removeHook === "function") {
       try {
         removeHook();

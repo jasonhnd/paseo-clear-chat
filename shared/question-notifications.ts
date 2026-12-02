@@ -1,0 +1,262 @@
+/**
+ * "Question notifications" rules (v1).
+ *
+ * Scope: one Paseo notification when an agent reply that asks lettered questions is
+ * waiting for an answer. The daemon sends it in the background, without a screen being
+ * open. The plugin does not render the conversation and does not answer anything.
+ *
+ * 1. What counts as a new question. The question set is exactly the one the "unanswered
+ *    questions" rules (v2, `shared/unanswered-questions.ts`) already recognise, read from
+ *    one latest timeline page per conversation: the conversation is a top-level agent with
+ *    activity inside the seven-day window, its agent is not `running`, its latest assistant
+ *    reply is accepted by the shared option-card reader, and no human user message follows
+ *    that reply. This module never re-parses a reply and never adds a second definition of
+ *    a card. A conversation whose latest reply carries no lettered questions is never
+ *    notified, even when an earlier reply carried some.
+ *
+ * 2. State the server cannot see. Two answer-card states live only in the client:
+ *    - "Not options" (a dismissed card). The dismissal list is written to host settings
+ *      (`preferences.dismissedOptionReplies`), so the daemon reads it at send time and a
+ *      card dismissed before the scan is not notified. A dismissal made after a
+ *      notification was sent cannot recall it.
+ *    - A send that is counting down or in flight. The daemon cannot see it; a notification
+ *      can therefore arrive while the person is holding or sending an answer. It is sent
+ *      at most once per reply (rule 4) and changes nothing in the card or the block.
+ *
+ * 3. Startup baseline. A reply whose timestamp is at or before the instant the plugin
+ *    started was already there when this process began, so it is recorded as seen and not
+ *    notified. This covers a plugin reload, a daemon restart, and a reply that arrived
+ *    while the daemon was down. It also means no history file is needed (rule 4).
+ *
+ * 4. Once per reply. A reply's identity is `agentId`, the reply timestamp, and a hash of
+ *    the reply text (`questionNotificationKey`). One key is sent once: it is put in a
+ *    bounded in-memory set (the newest 500 keys) before the host is asked, so two scans
+ *    cannot both send it. Across a restart the set is empty, but rule 3 already makes every
+ *    reply that existed at start-up a baseline, so a restart cannot repeat a notification.
+ *    The set is not written to disk: there is no file to grow, corrupt, or lock, and a
+ *    clock that moves backwards is the only way a restart can repeat one (it can also
+ *    suppress a new reply as a baseline instead).
+ *
+ * 5. Several at once. One scan sends at most one notification. When more than one
+ *    conversation has a new question set, they are merged: the longest wait is named in
+ *    the title and body, and the rest are counted. The count is conversations, not
+ *    questions; the named conversation's own question count is written next to it.
+ *
+ * 6. Title and body. The text follows the interface language stored by the last client
+ *    that connected (`preferences.notificationLanguage`: `en`, `zh-CN`, `ja`), and falls
+ *    back to English when that value is missing or unknown. The title carries the
+ *    conversation's title (or a language's "a conversation" when the host has none) or, for
+ *    several, the number of conversations. The body carries the number of questions and the
+ *    first question's title. The first question's title is cut to 80 code points and the
+ *    whole title and body are cut below the host's limits (160 and 500 characters), so the
+ *    host never truncates a sentence in the middle of a word it chose to keep.
+ *
+ * 7. The tap opens the conversation: `open: { type: "agent", agentId }` of the named row.
+ *    The host suppresses the banner while a visible client is already focused on that
+ *    agent, so the person is not told about the reply they are reading.
+ *
+ * 8. The setting. `preferences.showQuestionNotifications` on (the default) allows the
+ *    notification; an explicit off stops it. Settings that cannot be read are treated as
+ *    off for this scan: a person who turned the switch off is never notified because the
+ *    file was temporarily unreadable. Nothing else is gated on the setting.
+ *
+ * 9. Host answers and failures. `sent` and `deduplicated` count as delivered and mark the
+ *    reply seen. `rate_limited`, a thrown error, and any other status only write one log
+ *    line: no immediate retry and no loop. The next scheduled scan may try the same reply
+ *    once more, and after two failed attempts the reply is marked seen so a broken sender
+ *    cannot be retried for the life of the process.
+ *
+ * 10. Frequency and budget. A scan runs about every minute, and one extra scan is
+ *     scheduled two seconds after an agent turn ends (the moment a reply lands), coalesced
+ *     so a burst of turns adds at most one. Scans never overlap: a scan already running
+ *     answers a second request with its own result. One scan may spend 4 seconds reading
+ *     timelines and reads one latest page per conversation, never an older page, for at
+ *     most the 40 most recently active candidates. A conversation outside that cap has no
+ *     new reply by definition (a new reply moves its activity stamp to the top); a read
+ *     the budget leaves unfinished is simply read again by the next scan.
+ *
+ * 11. Not in this feature: push-notification registration, per-conversation muting, an
+ *     in-app banner, a notification for a reply without lettered questions, or a second
+ *     notification when the same reply is edited after it was sent.
+ */
+
+/** One scan about every minute (rule 10). */
+export const QUESTION_NOTIFICATION_INTERVAL_MS = 60_000;
+/** The first scan waits while the daemon finishes starting (rule 10). */
+export const QUESTION_NOTIFICATION_FIRST_DELAY_MS = 15_000;
+/** An agent turn ended: look for its reply once, shortly after. */
+export const QUESTION_NOTIFICATION_TRIGGER_DELAY_MS = 2_000;
+/** Milliseconds one scan may spend reading timelines (rule 10). */
+export const QUESTION_NOTIFICATION_BUDGET_MS = 4_000;
+/** The most recently active conversations one scan reads (rule 10). */
+export const QUESTION_NOTIFICATION_MAX_CONVERSATIONS = 40;
+/** Reply identities kept in memory; the oldest is dropped first (rule 4). */
+export const QUESTION_NOTIFICATION_SEEN_LIMIT = 500;
+/** Failed sends tolerated per reply before it is marked seen (rule 9). */
+export const QUESTION_NOTIFICATION_MAX_ATTEMPTS = 2;
+
+/** One conversation's new question set, as the daemon scan reports it. */
+export interface QuestionNotificationRow {
+  agentId: string;
+  title: string | null;
+  /** Milliseconds of the reply that asked. */
+  askedAt: number;
+  questionCount: number;
+  firstQuestionTitle: string;
+  /** Hash of the reply text; with `agentId` and `askedAt` it names one reply. */
+  replyFingerprint: string;
+}
+
+export type QuestionNotificationLanguage = "en" | "zh-CN" | "ja";
+
+/** One answer-card dismissal, as the client stores it in host settings. */
+export interface QuestionNotificationDismissal {
+  agentId: string;
+  at: number;
+}
+
+/** Minutes of wait are not part of the identity: the reply's own instant is. */
+export function questionNotificationKey(row: {
+  agentId: string;
+  askedAt: number;
+  replyFingerprint: string;
+}): string {
+  return `${row.agentId}\u0000${row.askedAt}\u0000${row.replyFingerprint}`;
+}
+
+/** Rule 3: a reply at or before the start instant was already there at start-up. */
+export function isStartupBaseline(askedAt: number, startedAt: number): boolean {
+  return Number.isFinite(askedAt) && Number.isFinite(startedAt) && askedAt <= startedAt;
+}
+
+/** Rule 8: a missing value is on; only an explicit false turns the notification off. */
+export function questionNotificationsEnabled(value: unknown): boolean {
+  return value !== false;
+}
+
+/** Rule 6: the interface language, or English when the stored value is unknown. */
+export function questionNotificationLanguage(value: unknown): QuestionNotificationLanguage {
+  return value === "zh-CN" || value === "ja" ? value : "en";
+}
+
+/**
+ * Rules 3, 4 and 2: the rows a scan may notify. The caller passes every row the scan
+ * found; this keeps the ones that are not a baseline, not already seen, and not dismissed.
+ */
+export function selectNewQuestionRows(
+  rows: readonly QuestionNotificationRow[],
+  options: {
+    startedAt: number;
+    seen: ReadonlySet<string> | ReadonlyMap<string, number>;
+    dismissed?: readonly QuestionNotificationDismissal[];
+  },
+): QuestionNotificationRow[] {
+  const dismissed = options.dismissed ?? [];
+  return rows.filter(row => {
+    if (isStartupBaseline(row.askedAt, options.startedAt)) return false;
+    if (options.seen.has(questionNotificationKey(row))) return false;
+    return !dismissed.some(entry => entry.agentId === row.agentId && entry.at === row.askedAt);
+  });
+}
+
+const FIRST_QUESTION_MAX = 80;
+const TITLE_MAX = 150;
+const BODY_MAX = 480;
+
+interface LanguageText {
+  titleOne: string;
+  titleMany: string;
+  bodyOne: string;
+  bodyMany: string;
+  bodyOneNoFirst: string;
+  bodyManyNoFirst: string;
+  untitled: string;
+  questionOne: string;
+  questionMany: string;
+}
+
+const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
+  en: {
+    titleOne: "Questions waiting in “{title}”",
+    titleMany: "{count} conversations are waiting for an answer",
+    bodyOne: "{questions} · {first}",
+    bodyMany: "“{title}” · {questions} · {first} · and {more} more",
+    bodyOneNoFirst: "{questions}",
+    bodyManyNoFirst: "“{title}” · {questions} · and {more} more",
+    untitled: "a conversation",
+    questionOne: "1 question",
+    questionMany: "{count} questions",
+  },
+  "zh-CN": {
+    titleOne: "「{title}」有题在等你回答",
+    titleMany: "有 {count} 个对话在等你回答",
+    bodyOne: "{questions} · {first}",
+    bodyMany: "「{title}」· {questions} · {first} · 另有 {more} 个",
+    bodyOneNoFirst: "{questions}",
+    bodyManyNoFirst: "「{title}」· {questions} · 另有 {more} 个",
+    untitled: "一个对话",
+    questionOne: "1 道题",
+    questionMany: "{count} 道题",
+  },
+  ja: {
+    titleOne: "「{title}」に回答待ちの質問があります",
+    titleMany: "{count} 件の会話が回答を待っています",
+    bodyOne: "{questions} · {first}",
+    bodyMany: "「{title}」· {questions} · {first} · ほかに {more} 件",
+    bodyOneNoFirst: "{questions}",
+    bodyManyNoFirst: "「{title}」· {questions} · ほかに {more} 件",
+    untitled: "ある会話",
+    questionOne: "質問 1 件",
+    questionMany: "質問 {count} 件",
+  },
+};
+
+function fill(template: string, values: Record<string, string | number>): string {
+  return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values[name] ?? ""));
+}
+
+/** Cut to `max` code points, with one ellipsis when something was cut. */
+export function truncateNotificationText(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const characters = [...flat];
+  return characters.length > max ? `${characters.slice(0, Math.max(0, max - 1)).join("")}…` : flat;
+}
+
+function conversationName(row: QuestionNotificationRow, text: LanguageText): string {
+  const title = row.title?.replace(/\s+/g, " ").trim();
+  return title ? truncateNotificationText(title, FIRST_QUESTION_MAX) : text.untitled;
+}
+
+function questionPhrase(row: QuestionNotificationRow, text: LanguageText): string {
+  return fill(row.questionCount === 1 ? text.questionOne : text.questionMany, { count: row.questionCount });
+}
+
+/**
+ * Rule 6. The rows are expected longest wait first (`sortUnansweredRows`). Returns null for
+ * an empty list; the caller never sends an empty notification.
+ */
+export function formatQuestionNotification(
+  rows: readonly QuestionNotificationRow[],
+  language: QuestionNotificationLanguage,
+): { title: string; body: string; agentId: string } | null {
+  const first = rows[0];
+  if (!first) return null;
+  const text = TEXT[language] ?? TEXT.en;
+  const name = conversationName(first, text);
+  const questions = questionPhrase(first, text);
+  const firstQuestion = first.firstQuestionTitle
+    ? truncateNotificationText(first.firstQuestionTitle, FIRST_QUESTION_MAX)
+    : "";
+  const more = rows.length - 1;
+  const titleTemplate = rows.length === 1 ? text.titleOne : text.titleMany;
+  const title = fill(titleTemplate, { title: name, count: rows.length });
+  const bodyTemplate = rows.length === 1
+    ? (firstQuestion ? text.bodyOne : text.bodyOneNoFirst)
+    : (firstQuestion ? text.bodyMany : text.bodyManyNoFirst);
+  const body = fill(bodyTemplate, { title: name, questions, first: firstQuestion, more });
+  return {
+    title: truncateNotificationText(title, TITLE_MAX),
+    body: truncateNotificationText(body, BODY_MAX),
+    agentId: first.agentId,
+  };
+}

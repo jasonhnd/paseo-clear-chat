@@ -48,7 +48,9 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   let removed = false;
   const hooks = [];
   const cleanup = server.default({
-    registerSettings: () => ({}),
+    registerSettings: () => ({
+      read: async () => ({ status: "invalid", revision: "0", error: "not read here" }),
+    }),
     handle: () => {},
     addHook(name) {
       hooks.push(name);
@@ -57,7 +59,8 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   });
 
   assert.deepEqual(hooks, ["agent.turn.after"]);
-  assert.deepEqual(scheduled, [60_000], "the first run waits a minute and nothing else");
+  assert.deepEqual(scheduled, [60_000, 15_000],
+    "the archive waits a minute and the first question scan fifteen seconds");
   assert.equal(typeof cleanup, "function");
 
   // A host handle that the RPC path remembered goes away with the plugin.
@@ -66,6 +69,6 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
 
   cleanup();
   assert.equal(removed, true, "the hook registration was removed");
-  assert.deepEqual(cleared, [{ stub: 1 }], "the pending timer was cleared");
+  assert.deepEqual(cleared, [{ stub: 1 }, { stub: 2 }], "both pending timers were cleared");
   assert.equal(handle.currentPaseo(), null, "the host handle did not outlive the plugin");
 });
