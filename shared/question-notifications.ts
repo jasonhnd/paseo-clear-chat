@@ -96,22 +96,43 @@
  *     checks before it asks the host for anything, so no notification is sent after the
  *     plugin stopped, and the loop timer is not rescheduled.
  *
- * 11. Paseo's own notification. The host itself announces a finished agent: in Paseo 0.18.2
- *     `agentFinished` is off by default (`DEFAULT_NOTIFICATION_PREFERENCES`), and when it is
- *     on, the notice fires only while the app is not visible on that conversation and carries
- *     the first 220 characters of the reply. This plugin cannot read that client-side
- *     preference, so it does not try to suppress the host's notice. It says something else
- *     instead: it fires only for a latest reply the option-card reader accepts (the host's
- *     notice covers every finished turn), its body is the question count and the first
- *     question's title rather than the reply text, and the host suppresses this plugin's
- *     notification while a visible client is focused on the target agent. A person who turns
- *     the host's finished notice on can therefore see two banners for one question reply: a
- *     generic one and one that names the questions. That is the one overlap this feature
- *     accepts; with the host's default it is one banner.
+ * 11. Paseo's own notification. The host itself announces a finished agent, and its defaults
+ *     are the same on web, desktop and the mobile app: every event is on except
+ *     `agentFinished` and `terminalFinished` (`packages/protocol/src/notification-preferences.ts:39-52`,
+ *     `packages/app/src/hooks/use-settings/storage.ts:182`). One surface differs: a mobile
+ *     push token registered without preferences (an app older than 0.18) keeps the legacy
+ *     filter, where `agentFinished` is true (`packages/server/src/server/push/index.ts:17-33,66-75`).
+ *     The `shouldNotify` field on an `agent_attention_required` frame is not the popup
+ *     decision. The server builds a plan over the clients that subscribed to notifications
+ *     (`packages/server/src/server/websocket-server.ts:3156-3199`): a client counts as present
+ *     for 180 seconds after its last activity, a present client that is app-visible and
+ *     focused on that agent suppresses the notice entirely, otherwise the most recently
+ *     active present client is the in-app recipient and its frame carries `shouldNotify:
+ *     true`, and with no present client the server pushes to phones
+ *     (`packages/server/src/server/agent-attention-policy.ts:3,42-76`). The app turns such a
+ *     frame into an OS notification only when the app is not actively visible on that
+ *     agent, the `agentFinished` preference is on, that finish has not been shown yet, and
+ *     the surface can show one (desktop host or granted browser permission; native apps
+ *     receive remote push only) (`packages/app/src/contexts/session-context.tsx:401-407`,
+ *     `packages/app/src/contexts/session-notifications.ts:108-172`,
+ *     `packages/app/src/utils/os-notifications.ts:144-171`). A plugin notification becomes one
+ *     only when its frame says `shouldNotify` and plugin notifications are enabled and not
+ *     muted (`packages/app/src/contexts/session-context.tsx:596-608`,
+ *     `packages/app/src/contexts/session-notifications.ts:205-234`), which is the default. This
+ *     plugin cannot read those client-side preferences, so it does not try to suppress the
+ *     host's notice. It says something else instead: it fires only for a latest reply the
+ *     option-card reader accepts (the host's notice covers every finished turn), its body is
+ *     the question count and the first question's title rather than the reply text, and the
+ *     host suppresses this plugin's notification while a visible client is focused on the
+ *     target agent. With the defaults a question reply raises one banner, this plugin's; a
+ *     person who turns the host's finished notice on, or a pre-0.18 mobile token without
+ *     stored preferences, can see two: a generic one and one that names the questions. That
+ *     is the one overlap this feature accepts.
  *
  * 12. Not in this feature: push-notification registration, per-conversation muting, an
- *     in-app banner, a notification for a reply without lettered questions, or a second
- *     notification when the same reply is edited after it was sent.
+ *     in-app banner, a notification for a reply without lettered questions, or a guarantee
+ *     that a reply edited in place never sends a second notification (the reply text is
+ *     part of the identity, so an edit is a new key).
  */
 
 /** One scan about every minute (rule 10). */
