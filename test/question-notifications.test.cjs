@@ -276,6 +276,84 @@ test("rule 3: a reply outside the first scan is new even with a timestamp before
   assert.equal(sent.length, 1, "a reply outside the baseline set is new regardless of its stamp");
 });
 
+test("rule 3: a first scan that could not finish a read keeps the old reply it never saw in the baseline", async () => {
+  const clock = createVirtualClock(START + 10 * MINUTE);
+  let slow = true;
+  const activity = {
+    updatedAt: new Date(START + 2 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 2 * MINUTE).toISOString(),
+  };
+  const pages = new Map([
+    ["agent-a", () => clock.read(10, tail([assistantRow(TWO, START - 5 * MINUTE)]))],
+    ["agent-b", () => (slow
+      ? clock.hang()
+      : clock.read(10, tail([assistantRow(SINGLE, START - 4 * MINUTE)])))],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-a", activity),
+    conversation("agent-b", activity),
+  ], pages);
+  const { instance, sent } = service(paseo, { now: clock.now, timers: clock, budgetMs: 50 });
+  const first = await clock.drive(instance.runOnce());
+  assert.equal(first.status, "idle");
+  assert.equal(sent.length, 0, "nothing is sent while the baseline is open");
+  // The slow read now answers: its reply existed before startup and must not become news.
+  slow = false;
+  const second = await clock.drive(instance.runOnce());
+  assert.equal(second.status, "idle");
+  assert.equal(second.waiting, 2);
+  assert.equal(sent.length, 0,
+    "an old reply the first scan could not read is added to the baseline, not announced");
+});
+
+test("rule 3: a partial directory leaves the baseline open for the next complete scan", async () => {
+  const clock = createVirtualClock(START + 10 * MINUTE);
+  let partial = true;
+  let page = 0;
+  const activity = (id) => ({
+    updatedAt: new Date(START + (id === "agent-late" ? 3 : 2) * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + (id === "agent-late" ? 3 : 2) * MINUTE).toISOString(),
+  });
+  const paseo = {
+    agents: {
+      async list() {
+        if (!partial) {
+          return {
+            entries: [conversation("agent-late", activity("agent-late"))],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        }
+        const index = page;
+        page += 1;
+        return {
+          entries: [conversation(`agent-p${index}`, activity("old"))],
+          pageInfo: { hasMore: true, nextCursor: `c${index}` },
+        };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch() {
+              const at = id === "agent-late" ? START - 4 * MINUTE : START - 5 * MINUTE;
+              return tail([assistantRow(TWO, at)]);
+            },
+          },
+        };
+      },
+    },
+  };
+  const { instance, sent } = service(paseo, { now: clock.now, timers: clock, budgetMs: 1_000 });
+  const first = await clock.drive(instance.runOnce());
+  assert.equal(first.status, "idle");
+  assert.equal(sent.length, 0);
+  // The next scan lists the whole directory and reads the old reply the partial scan never saw.
+  partial = false;
+  clock.advance(6_000);
+  const second = await clock.drive(instance.runOnce());
+  assert.equal(second.status, "idle");
+  assert.equal(sent.length, 0, "a partial first scan must not turn a late old reply into news");
+});
+
 // ---------------------------------------------------------------------------
 // Rule 4: once per reply.
 // ---------------------------------------------------------------------------

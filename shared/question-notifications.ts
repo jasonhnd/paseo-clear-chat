@@ -23,17 +23,18 @@
  *      can therefore arrive while the person is holding or sending an answer. It is sent
  *      at most once per reply (rule 4) and changes nothing in the card or the block.
  *
- * 3. Startup baseline. The first completed scan records every waiting reply it sees whose
- *    timestamp is at or before the instant the plugin started as a baseline. The baseline
- *    is a set of reply identities, not a time cut. Those replies are never notified, and
- *    every reply outside the set is new even when its timestamp is earlier than the start
- *    instant: a clock that moved backwards, a provider stamp from another machine, or a
- *    turn that finished just after the plugin started must not be swallowed. A reply the
- *    first scan could not read is not in the baseline and counts as news if it later turns
- *    out to be waiting. A scan whose directory was only partly listed does not establish a
- *    baseline; the next complete scan does. This covers a plugin reload, a daemon restart,
- *    and a reply that arrived while the daemon was down. It also means no history file is
- *    needed (rule 4).
+ * 3. Startup baseline. Before the baseline set is sealed, every scan - including one whose
+ *    directory was only partly listed or whose reads did not all finish - adds every waiting
+ *    reply it sees whose timestamp is at or before the instant the plugin started to the
+ *    set, and none of those replies is notified. The set is sealed by the first scan that
+ *    both listed the whole directory and read every candidate; a scan with a partial
+ *    directory or an unfinished read leaves it open, so an old reply a slow first scan could
+ *    not read yet is added to the set before it can be announced. After the seal, every
+ *    reply outside the set is new even when its timestamp is earlier than the start instant:
+ *    a clock that moved backwards, a provider stamp from another machine, or a turn that
+ *    finished just after the plugin started must not be swallowed. This covers a plugin
+ *    reload, a daemon restart, and a reply that arrived while the daemon was down. It also
+ *    means no history file is needed (rule 4).
  *
  * 4. Once per reply. A reply's identity is `agentId`, the reply timestamp, and a hash of
  *    the reply text (`questionNotificationKey`). One key is sent once while it stays in the

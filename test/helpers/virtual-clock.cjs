@@ -16,6 +16,11 @@ function createVirtualClock(start) {
   };
   const clock = {
     now: () => state.at,
+    /** Move the clock without firing anything; the next drive starts from here. */
+    advance(ms) {
+      state.at += ms;
+      return state.at;
+    },
     setTimeout(callback, delayMs) {
       const handle = {
         kind: "timer",

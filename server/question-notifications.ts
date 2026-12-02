@@ -162,8 +162,10 @@ export function createQuestionNotifications(
   const seen = new Map<string, number>();
   /** Failed send attempts per reply key (rule 9). */
   const attempts = new Map<string, number>();
-  /** Reply identities the first complete scan saw at or before the start instant (rule 3). */
-  let baseline: Set<string> | null = null;
+  /** Reply identities ever read at or before the start instant (rule 3). */
+  const baseline = new Set<string>();
+  /** True once a scan listed the whole directory and read every candidate (rule 3). */
+  let baselineSealed = false;
   let inFlight: Promise<QuestionNotificationRun> | null = null;
   let started = false;
   let stopped = false;
@@ -277,15 +279,15 @@ export function createQuestionNotifications(
     if (result.unchecked.length > 0) {
       log(`${result.unchecked.length} conversation(s) could not be read this scan`);
     }
-    // Rule 3: the first complete scan fixes the baseline as a set of reply identities. A
-    // partial directory does not establish one; a reply that was not in that set is new
-    // even when its own timestamp is earlier than the start instant.
-    if (baseline === null) {
-      if (result.directoryPartial) return { status: "idle", waiting: result.rows.length, fresh: 0 };
-      baseline = new Set();
+    // Rule 3: while the baseline set is open, every scan contributes the replies it read at
+    // or before the start instant, and none of them is announced. The set is sealed only by
+    // a scan that listed the whole directory and read every candidate, so an old reply the
+    // first slow scan could not read is added here before it could look like news.
+    if (!baselineSealed) {
       for (const row of result.rows) {
         if (isStartupBaseline(row.askedAt, startedAt)) baseline.add(questionNotificationKey(row));
       }
+      if (!result.directoryPartial && result.unchecked.length === 0) baselineSealed = true;
     }
     const fresh = selectNewQuestionRows(result.rows, {
       baseline,
