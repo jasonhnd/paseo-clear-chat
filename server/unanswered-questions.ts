@@ -76,7 +76,6 @@ interface CacheEntry {
 
 interface PendingRead {
   conversationId: string;
-  startedAt: number;
   /** The answer gave up on this read; a late settle must not write the cache. */
   abandoned: boolean;
   promise: Promise<Loaded>;
@@ -388,23 +387,20 @@ async function loadConversation(
 }
 
 /**
- * Share one timeline read between concurrent polls of the same conversation. A read older
- * than the answer's own budget is not reused: the previous poll already gave up on it, and
- * reusing a stuck read would keep the conversation unchecked forever.
+ * Share one timeline read between polls of the same conversation. The lane belongs to the
+ * host read, so a read a scan gave up on is still shared: a second read would put two
+ * requests on the same conversation and could push the daemon past four. The host's own
+ * request timeout ends a read that truly never answers, and the next scan starts fresh.
  */
 function sharedLoad(
   agents: Agents,
   conversation: HistoryConversation,
   useCache: boolean,
-  now: () => number,
-  reuseMs: number,
 ): PendingRead {
   const existing = inflight.get(conversation.id);
-  if (existing && !existing.abandoned && now() - existing.startedAt <= reuseMs) return existing;
-  if (existing) inflight.delete(conversation.id);
+  if (existing) return existing;
   const pending: PendingRead = {
     conversationId: conversation.id,
-    startedAt: now(),
     abandoned: false,
     promise: Promise.resolve({ reply: null, replyFingerprint: null, checked: false }),
   };
@@ -416,10 +412,12 @@ function sharedLoad(
   return pending;
 }
 
-/** The answer stopped waiting for this read: drop it from the share map and bar its cache write. */
+/**
+ * The answer stopped waiting for this read: bar its cache write, but keep it in the share map
+ * so the next scan waits on the same host read instead of starting a duplicate.
+ */
 function abandonRead(pending: PendingRead): void {
   pending.abandoned = true;
-  if (inflight.get(pending.conversationId) === pending) inflight.delete(pending.conversationId);
 }
 
 /**
@@ -554,10 +552,7 @@ export async function scanUnansweredQuestions(
     const readDeadline = Math.min(deadline, now() + Math.min(UNANSWERED_READ_CAP_MS, left));
     let release: (() => void) | null = null;
     const existing = inflight.get(conversation.id);
-    const shareable = existing !== undefined
-      && !existing.abandoned
-      && now() - existing.startedAt <= budgetMs;
-    if (!shareable) {
+    if (existing === undefined) {
       release = await acquireLane(readDeadline, now, timers);
       if (release === null) {
         // The lane queue, not a read, used up this candidate's time; a later scan retries it.
@@ -567,9 +562,7 @@ export async function scanUnansweredQuestions(
       // Another scan may have started the same read while this one waited for a lane; that
       // read already owns a lane, so this one gives its own lane back.
       const started = inflight.get(conversation.id);
-      if (started !== undefined
-        && !started.abandoned
-        && now() - started.startedAt <= budgetMs) {
+      if (started !== undefined) {
         release();
         release = null;
       }
@@ -579,7 +572,7 @@ export async function scanUnansweredQuestions(
         outcomes.set(conversation.id, { checked: false, row: null });
         return;
       }
-      const pending = sharedLoad(agents, conversation, options.cache, now, budgetMs);
+      const pending = sharedLoad(agents, conversation, options.cache);
       // The lane belongs to the host read, not to this answer. A read this answer gave up on
       // still occupies its lane until the host settles it, so two overlapping scans can never
       // put more than four reads on the daemon; the host's own request timeout bounds the wait.

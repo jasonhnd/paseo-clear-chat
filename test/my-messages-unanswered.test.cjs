@@ -355,22 +355,27 @@ test("a read slower than the deadline is cut off", async () => {
   assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a"]);
 });
 
-test("a timed-out read leaves the in-flight map and is not reused", async () => {
-  let mode = "hang";
+test("a timed-out read is shared with the next poll, not duplicated", async () => {
+  let release;
   const page = tail([assistantRow(TWO, NOW - HOUR)]);
-  const pages = new Map([["agent-a", () => (mode === "hang" ? new Promise(() => {}) : page)]]);
+  const gated = new Promise(resolve => { release = () => resolve(page); });
+  const pages = new Map([["agent-a", () => gated]]);
   const paseo = fakePaseo([recentConversation("agent-a")], pages);
   const handler = unansweredHandler({ now: Date.now, cache: true, budgetMs: 40 });
   const first = await handler({}, { paseo });
   assert.deepEqual(first.rows, []);
   assert.deepEqual(first.unchecked.map(row => row.agentId), ["agent-a"]);
-  assert.equal(serverModule.unansweredInflightCount(), 0,
-    "the abandoned read must not stay in the in-flight map");
-  mode = "fast";
+  assert.equal(serverModule.unansweredInflightCount(), 1,
+    "the abandoned read stays shared so the next poll does not duplicate it");
   const second = await handler({}, { paseo });
-  assert.deepEqual(second.rows.map(row => row.agentId), ["agent-a"],
-    "the next poll must start a fresh read");
-  assert.ok(paseo.reads.length >= 2);
+  assert.deepEqual(second.unchecked.map(row => row.agentId), ["agent-a"]);
+  assert.equal(paseo.reads.length, 1, "the next poll waited on the same host read");
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  const third = await handler({}, { paseo });
+  assert.deepEqual(third.rows.map(row => row.agentId), ["agent-a"],
+    "once the host answers, the next poll reads the page");
+  assert.equal(serverModule.unansweredInflightCount(), 0);
 });
 
 test("a read the answer abandoned does not write its late result to the cache", async () => {

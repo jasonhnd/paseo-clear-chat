@@ -52,14 +52,16 @@ import { parseOptionQuestions } from "./option-questions";
  *    notification scan share the same four lanes, and time a scan spends queued for a lane
  *    counts against its own deadline. A lane belongs to the host read, not to the answer that
  *    asked for it: a read the answer stopped waiting for keeps its lane until the host answers
- *    it or the host's own request timeout ends, so two overlapping scans never put more than
- *    four reads on the daemon. One read may take at most one second (less when the deadline is
- *    nearer), so a read that hangs occupies one lane while the other lanes keep reading the
- *    candidates behind it. A read that hits its cap is named in `unchecked`, its conversation
- *    moves behind the others for the next minute, and the answer stops waiting for it rather
- *    than reusing it. A candidate the deadline leaves unread, including one the cooldown moved
- *    behind the others, is named in `unchecked` too. A directory listing that loses leaves
- *    `directoryPartial` true. The cache key is the page fingerprint
+ *    it or the host's own request timeout ends, and a later scan shares that same read instead
+ *    of starting a duplicate, so two overlapping scans never put more than four reads on the
+ *    daemon and a hung conversation occupies one lane, not one per scan. One read may take at
+ *    most one second (less when the deadline is nearer), so a read that hangs occupies one lane
+ *    while the other lanes keep reading the candidates behind it. A read that hits its cap is
+ *    named in `unchecked`, its conversation moves behind the others for the next minute, and
+ *    the answer stops waiting for it rather than reusing it. A candidate the deadline leaves
+ *    unread, including one the cooldown moved behind the others, is named in `unchecked` too.
+ *    A directory listing that loses leaves `directoryPartial` true. The cache key is the page
+ *    fingerprint
  *    (last row's host identity, timestamp, page count and host epoch) plus a hash of the
  *    last agent reply's text, so an unchanged page is not parsed again but an in-place
  *    rewrite is. A refresh that fails keeps the last rows and marks them stale instead of

@@ -345,6 +345,8 @@ test("rule 3: forty-one conversations do not turn the forty-first's old reply in
 test("rule 3: an old reply a hung scan never read is news when its conversation was active after start-up", async () => {
   const clock = createVirtualClock(START + 10 * MINUTE);
   let slow = true;
+  let release;
+  const gate = new Promise(resolve => { release = value => resolve(value); });
   const quiet = {
     updatedAt: new Date(START - 10 * MINUTE).toISOString(),
     lastUserMessageAt: new Date(START - 10 * MINUTE).toISOString(),
@@ -356,7 +358,7 @@ test("rule 3: an old reply a hung scan never read is news when its conversation 
   const pages = new Map([
     ["agent-a", () => clock.read(10, tail([assistantRow(TWO, START - 5 * MINUTE)]))],
     ["agent-b", () => (slow
-      ? clock.hang()
+      ? gate
       : clock.read(10, tail([assistantRow(SINGLE, START - 4 * MINUTE)])))],
   ]);
   const paseo = fakePaseo([
@@ -370,6 +372,8 @@ test("rule 3: an old reply a hung scan never read is news when its conversation 
   // The slow read now answers: its reply existed before startup, but the conversation only
   // became active after start-up and no earlier scan saw it. Rule 3 calls that news.
   slow = false;
+  release(tail([assistantRow(SINGLE, START - 4 * MINUTE)]));
+  await new Promise(resolve => setImmediate(resolve));
   const second = await clock.drive(instance.runOnce());
   assert.equal(second.status, "sent");
   assert.equal(second.waiting, 1);
@@ -816,6 +820,8 @@ test("rule 10: a conversation whose read never settles cannot starve the next on
     },
     clearTimeout(handle) { handle.cleared = true; },
   };
+  let release;
+  const gate = new Promise(resolve => { release = value => resolve(value); });
   const hang = () => {
     setImmediate(() => {
       const handle = [...timers.pending].reverse().find(entry => !entry.cleared);
@@ -824,7 +830,7 @@ test("rule 10: a conversation whose read never settles cannot starve the next on
       when.advance(handle.delayMs);
       handle.callback();
     });
-    return new Promise(() => {});
+    return gate;
   };
   const pages = new Map([
     ["agent-a", hang],
@@ -839,6 +845,9 @@ test("rule 10: a conversation whose read never settles cannot starve the next on
   assert.equal(first.status, "sent", "the waiting conversation behind the hang still notified");
   assert.deepEqual(sent.map(item => item.open.agentId), ["agent-b"]);
   assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a", "agent-b"]);
+  // The host finally answers the read the first scan gave up on; its page is not a question.
+  release(tail([assistantRow("Done. Anything else?", START + 4 * MINUTE)]));
+  await new Promise(resolve => setImmediate(resolve));
   const second = await instance.runOnce();
   assert.equal(second.status, "idle");
   assert.equal(sent.length, 1, "the same reply is not sent twice");
@@ -1065,21 +1074,22 @@ test("rule 10: a cooled conversation stays in the forty-conversation window and 
       : () => clock.read(10, tail([assistantRow(SINGLE, START - 5 * MINUTE)])));
   }
   const paseo = fakePaseo(entries, pages);
-  const { instance, logs } = service(paseo, { now: clock.now, timers: clock, budgetMs: 4000 });
-  const first = await clock.drive(instance.runOnce());
-  assert.equal(first.status, "sent");
-  assert.equal(logs.length, 1);
-  // Inside the cooldown minute the conversation must stay in the window, be read last and be
-  // named unchecked; sorting it out of the window would make it vanish without a log line.
+  const scan = () => unanswered.scanUnansweredQuestions({
+    paseo,
+    now: clock.now,
+    budgetMs: 4000,
+    cache: false,
+    limit: 40,
+    timers: clock,
+  });
+  const first = await clock.drive(scan());
+  assert.ok(first.unchecked.some(row => row.agentId === "agent-39"));
+  // Inside the cooldown minute the conversation must stay in the window and be named
+  // unchecked; sorting it out of the window would make it vanish without a trace.
   clock.advance(MINUTE);
-  const before = paseo.reads.length;
-  const second = await clock.drive(instance.runOnce());
-  assert.equal(second.status, "idle");
-  assert.ok(paseo.reads.slice(before).some(read => read.id === "agent-39"),
-    "the cooled conversation was still in the read window");
-  assert.deepEqual(logs.slice(1).map(([message]) => message),
-    ["1 conversation(s) could not be read this scan"],
-    "the cooled conversation the scan did not finish is named in the log");
+  const second = await clock.drive(scan());
+  assert.ok(second.unchecked.some(row => row.agentId === "agent-39"),
+    "the cooled conversation stayed in the read window and is named unchecked");
 });
 
 // ---------------------------------------------------------------------------
