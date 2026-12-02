@@ -996,6 +996,10 @@ test("rule 10: a send that never answers is timed out and the loop keeps its min
   instance.stop();
 });
 
+// ---------------------------------------------------------------------------
+// Process-wide read lanes and the cooldown window.
+// ---------------------------------------------------------------------------
+
 test("rule 10: the screen scan and the notification scan share four read lanes", async () => {
   const clock = createVirtualClock(START + 20 * MINUTE);
   const entries = [];
