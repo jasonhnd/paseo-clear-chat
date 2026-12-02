@@ -515,13 +515,14 @@ test("rule 3: a daemon restart reads the identity file; a replay stays quiet and
 
   // The daemon comes back. Loading both agents replays their stored replies; the host rewrites
   // `askedAt` and live `updatedAt` to the load instant, but the identity file still names the
-  // old reply. `agent-b`'s reply arrived while the daemon was down: its identity is new.
+  // old reply. `agent-b`'s reply answers a message the person sent while the plugin was off:
+  // its identity is new and its user-message stamp is after the install instant.
   const replayedAt = START + 20 * MINUTE;
   const secondPaseo = fakePaseo([
     conversation("agent-a", { ...quiet, updatedAt: new Date(replayedAt).toISOString() }),
     conversation("agent-b", {
       updatedAt: new Date(replayedAt).toISOString(),
-      lastUserMessageAt: new Date(START - 9 * MINUTE).toISOString(),
+      lastUserMessageAt: new Date(START + 15 * MINUTE).toISOString(),
     }),
   ], new Map([
     ["agent-a", tail([assistantRow(SINGLE, replayedAt)])],
@@ -595,6 +596,30 @@ test("rule 4: answering releases the identity, so the same words asked again not
   when.advance(MINUTE);
   assert.equal((await instance.runOnce()).status, "sent");
   assert.equal(sent.length, 2);
+});
+
+test("rule 4: the same words asked again after an answer are news without an answered-page scan", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  let page = tail([assistantRow(SINGLE, START + 5 * MINUTE)]);
+  const paseo = fakePaseo([conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })], new Map([["agent-a", () => page]]));
+  const { instance, sent } = service(paseo, { now: when.now, stateFile: file });
+  assert.equal((await instance.runOnce()).status, "sent");
+  // The person answers and the agent asks the same words again during that turn. The
+  // conversation is running while the turn lasts, so no scan is ever handed the page that
+  // ends with the person's answer; the next scan already sees the re-asked card.
+  page = tail([
+    assistantRow(SINGLE, START + 5 * MINUTE),
+    userRow("1A", START + 6 * MINUTE),
+    assistantRow(SINGLE, START + 9 * MINUTE),
+  ]);
+  when.advance(2 * MINUTE);
+  const again = await instance.runOnce();
+  assert.equal(again.status, "sent");
+  assert.equal(sent.length, 2, "the answer makes the same words a new question");
 });
 
 test("rule 4: a corrupt state file is treated as no file, logged once, and replaced by a valid write", async (t) => {

@@ -109,6 +109,21 @@ export interface UnansweredReply {
   questionCount: number;
   /** The first question's title; may be empty when the card had no title line. */
   firstQuestionTitle: string;
+  /**
+   * Milliseconds of the last message the person wrote before this reply, or null when the
+   * page carries none. Automation on the user side never counts, and a page the host
+   * rebuilt during a replay may restamp the row, so the notifier uses this only for the
+   * startup baseline, never as the reply's own identity.
+   */
+  lastHumanMessageAt: number | null;
+  /** The page carries at least one user-side message written by automation. */
+  sawMachineMessage: boolean;
+  /**
+   * How many of the person's own messages the page holds before this reply. The reply
+   * identity folds this in: it moves exactly when the person speaks, and a replay that
+   * rewrites timestamps reproduces the sequence unchanged.
+   */
+  personMessageCount: number;
 }
 
 /**
@@ -140,6 +155,19 @@ export function unansweredQuestionIn(
   if (!set) return null;
   const first = set.questions[0];
   if (!first) return null;
+  let lastHumanMessageAt: number | null = null;
+  let sawMachineMessage = false;
+  let personMessageCount = 0;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.kind !== "user" || index === replyIndex) continue;
+    if (entry.human === false) {
+      sawMachineMessage = true;
+      continue;
+    }
+    if (index < replyIndex) personMessageCount += 1;
+    if (Number.isFinite(entry.at) && entry.at > 0) lastHumanMessageAt = entry.at;
+  }
   // The bold `**1）…**` line an agent writes above its options is the title the person
   // reads on the card; the ledger's own title reader decides it, with the parsed question's
   // first sentence as the fallback.
@@ -148,6 +176,9 @@ export function unansweredQuestionIn(
     at: reply.at,
     questionCount: set.questions.length,
     firstQuestionTitle: plainTitle(title),
+    lastHumanMessageAt,
+    sawMachineMessage,
+    personMessageCount,
   };
 }
 
