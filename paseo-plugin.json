@@ -3,7 +3,7 @@
   "name": "Clear Chat",
   "description": "v0.18.2.1 · Answer an agent's lettered questions with a card, list the ones still unanswered, and open What I said: a searchable calendar of what you typed and decided, where a message can be copied or quoted from its row.",
   "requirements": {
-    "paseo": ">=0.16.0"
+    "paseo": ">=0.18.0"
   },
   "build": [
     [
