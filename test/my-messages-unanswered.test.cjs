@@ -505,6 +505,33 @@ test("budget: the first read never settles and the candidates behind it are stil
   assert.equal(answer.readMs, 1000, "the hang spent its one-second cap, not the whole budget");
 });
 
+test("budget: the cooldown rotates the tail so every candidate is read within three scans", async () => {
+  const clock = createVirtualClock(NOW);
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < 40; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    entries.push(conversation(id));
+    pages.set(id, () => clock.read(200, tail([assistantRow(TWO, NOW - HOUR)])));
+  }
+  const paseo = fakePaseo(entries, pages);
+  const handler = unansweredHandler({ now: clock.now, cache: false, budgetMs: 1500, timers: clock });
+  const read = new Set();
+  for (let scan = 0; scan < 3; scan += 1) {
+    const before = paseo.reads.length;
+    const answer = await clock.drive(handler({}, { paseo }));
+    for (const entry of paseo.reads.slice(before)) read.add(entry.id);
+    assert.equal(answer.rows.length, 28, `scan ${scan + 1} reads 28 pages`);
+    assert.equal(answer.unchecked.length, 12, `scan ${scan + 1} names the tail unchecked`);
+    // The host answers the reads the answer gave up on; their lanes must come back before the
+    // next scan starts, exactly as the real host's sixty-second request timeout eventually does.
+    clock.flush();
+    for (let tick = 0; tick < 3; tick += 1) await new Promise(setImmediate);
+    clock.advance(1_000);
+  }
+  assert.equal(read.size, 40, "three scans cover every conversation; the cooldown rotates the tail");
+});
+
 test("an unchanged page fingerprint reuses the answer without parsing it again", async () => {
   let page = tail([assistantRow(TWO, NOW - HOUR)]);
   const pages = new Map([["agent-a", () => page]]);

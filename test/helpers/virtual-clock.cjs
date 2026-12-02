@@ -51,6 +51,15 @@ function createVirtualClock(start) {
     hang() {
       return new Promise(() => {});
     },
+    /**
+     * Settle every read still waiting, as a host does when a read the answer had abandoned
+     * finally answers. The promises are resolved with their value; the scan that abandoned
+     * them ignores the result, but the read lanes they hold are released.
+     */
+    flush() {
+      const pending = state.reads.splice(0);
+      for (const read of pending) read.resolve();
+    },
     /** Run one scan to completion, moving virtual time to each pending timer or read. */
     async drive(promise) {
       let settled = false;
