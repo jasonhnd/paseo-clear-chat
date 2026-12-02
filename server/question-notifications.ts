@@ -309,6 +309,15 @@ export function createQuestionNotifications(
     if (result.unchecked.length > 0) {
       log(`${result.unchecked.length} conversation(s) could not be read this scan`);
     }
+    // Rule 4: a conversation whose latest page was read successfully and whose latest reply is
+    // no longer the waiting reply we stored releases its old identities, so the same words
+    // asked again later are a new question. A failed or unchecked read releases nothing.
+    const waitingByAgent = new Map(
+      result.rows.map(row => [row.agentId, questionNotificationKey(row)] as const),
+    );
+    for (const agentId of result.checkedConversations) {
+      state.pruneConversation(agentId, waitingByAgent.get(agentId) ?? null);
+    }
     // Rule 3: on a first install (no state file), a waiting reply whose conversation's last
     // user message is not after start-up was already there; remember it and do not send it.
     const candidates: QuestionNotificationRow[] = [];

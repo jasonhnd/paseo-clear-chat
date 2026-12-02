@@ -248,6 +248,22 @@ export class QuestionNotificationState {
     this.markDirty();
   }
 
+  /**
+   * A conversation was read successfully and its latest reply is now `keepKey` (or no
+   * waiting reply at all). Drop every other identity of that conversation, so the same
+   * words asked again later are a new question (rule 4).
+   */
+  pruneConversation(agentId: string, keepKey: string | null): void {
+    let changed = false;
+    for (const [key, entry] of [...this.entries]) {
+      if (entry.agentId !== agentId) continue;
+      if (keepKey !== null && key === keepKey) continue;
+      this.entries.delete(key);
+      changed = true;
+    }
+    if (changed) this.markDirty();
+  }
+
   /** Write any pending change now; resolves when the write attempt finished. */
   flush(): Promise<void> {
     if (!this.file) return Promise.resolve();

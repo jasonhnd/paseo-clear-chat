@@ -204,6 +204,11 @@ export interface UnansweredScanRow extends UnansweredQuestionRow {
 export interface UnansweredScanResult {
   rows: UnansweredScanRow[];
   unchecked: UnansweredConversation[];
+  /**
+   * Conversations whose latest page was read successfully. A conversation here whose row is
+   * absent has no waiting reply any more; a notifier may release its old identities.
+   */
+  checkedConversations: string[];
   directoryPartial: boolean;
   unsupported: boolean;
   readMs: number;
@@ -476,7 +481,10 @@ export async function scanUnansweredQuestions(
   const now = options.now;
   const agents = paseo?.agents;
   if (!agents || typeof agents.ref !== "function") {
-    return { rows: [], unchecked: [], directoryPartial: false, unsupported: true, readMs: 0 };
+    return {
+      rows: [], unchecked: [], checkedConversations: [],
+      directoryPartial: false, unsupported: true, readMs: 0,
+    };
   }
   const timers = options.timers ?? processTimers;
   const budgetMs = options.budgetMs;
@@ -514,6 +522,7 @@ export async function scanUnansweredQuestions(
     return {
       rows: [],
       unchecked: [],
+      checkedConversations: [],
       directoryPartial: true,
       unsupported: false,
       readMs: Math.max(0, now() - started),
@@ -640,6 +649,7 @@ export async function scanUnansweredQuestions(
     })());
   }
   await Promise.all(workers);
+  const checkedConversations: string[] = [];
   for (const conversation of limited) {
     const outcome = outcomes.get(conversation.id);
     if (!outcome || !outcome.checked) {
@@ -647,11 +657,13 @@ export async function scanUnansweredQuestions(
       unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });
       continue;
     }
+    checkedConversations.push(conversation.id);
     if (outcome.row) rows.push(outcome.row);
   }
   return {
     rows: sortUnansweredRows(rows),
     unchecked,
+    checkedConversations,
     directoryPartial,
     unsupported: false,
     readMs: Math.max(0, now() - started),

@@ -66,7 +66,11 @@
  *    file whose bytes do not parse, carry another version or shape, or cannot be read at all
  *    is treated as no file (rule 3) and logged once; it is never half-trusted. When the set
  *    grows past 500, the oldest identity is dropped first. An identity is put in the set
- *    before the host is asked to send, so two scans cannot both send it. The file lives in
+ *    before the host is asked to send, so two scans cannot both send it. When a scan
+ *    successfully reads a conversation and its latest reply is no longer the waiting reply
+ *    whose identity was stored (the person answered, or the agent replied again), that
+ *    conversation's identities are dropped, so the same words asked again later are a new
+ *    question. A read that failed or was left unchecked drops nothing. The file lives in
  *    the plugin's data directory and has no separate cleanup step; the history archive
  *    stored there has none either.
  *

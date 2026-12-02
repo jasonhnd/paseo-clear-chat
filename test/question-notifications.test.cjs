@@ -569,6 +569,30 @@ test("rule 3: a first install never announces questions that were already waitin
   assert.equal(sent[0].open.agentId, "agent-00", "a reply to a post-install user message is news");
 });
 
+test("rule 4: answering releases the identity, so the same words asked again notify again", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  let page = tail([assistantRow(SINGLE, START + 5 * MINUTE)]);
+  const paseo = fakePaseo([conversation("agent-a", {
+    updatedAt: new Date(START + 4 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 4 * MINUTE).toISOString(),
+  })], new Map([["agent-a", () => page]]));
+  const { instance, sent } = service(paseo, { now: when.now, stateFile: file });
+  assert.equal((await instance.runOnce()).status, "sent");
+  // The person answers. The next scan reads the page successfully and sees no waiting reply.
+  page = tail([
+    assistantRow(SINGLE, START + 5 * MINUTE),
+    userRow("1A", START + 6 * MINUTE),
+  ]);
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "idle");
+  // The agent asks exactly the same words again: it is a new question, not a duplicate.
+  page = tail([assistantRow(SINGLE, START + 8 * MINUTE)]);
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 2);
+});
+
 test("rule 4: a corrupt state file is treated as no file, logged once, and replaced by a valid write", async (t) => {
   const file = temporaryStateFile(t);
   fs.writeFileSync(file, "{ not json", "utf8");
