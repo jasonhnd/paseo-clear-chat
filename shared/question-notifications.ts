@@ -61,10 +61,11 @@
  *    file was temporarily unreadable. Nothing else is gated on the setting.
  *
  * 9. Host answers and failures. `sent` and `deduplicated` count as delivered and mark the
- *    reply seen. `rate_limited`, a thrown error, and any other status only write one log
- *    line: no immediate retry and no loop. The next scheduled scan may try the same reply
- *    once more, and after two failed attempts the reply is marked seen so a broken sender
- *    cannot be retried for the life of the process.
+ *    reply seen. `rate_limited`, a thrown error, a send that has not answered after ten
+ *    seconds, and any other status only write one log line: no immediate retry and no loop.
+ *    The next scheduled scan may try the same reply once more, and after two failed attempts
+ *    the reply is marked seen so a broken sender cannot be retried for the life of the
+ *    process.
  *
  * 10. Frequency and budget. A scan runs about every minute, and one extra scan is
  *     scheduled two seconds after an agent turn ends (the moment a reply lands), coalesced
@@ -80,7 +81,9 @@
  *     read never settles spends only its own slice and the candidates behind it are still
  *     read; a read whose share runs out is read again by the next scan. A directory that was
  *     only partly listed, and the number of reads that did not finish, are written to the
- *     log once per scan.
+ *     log once per scan. `stop()` ends the plugin's work at once: a scan already running
+ *     checks before it asks the host for anything, so no notification is sent after the
+ *     plugin stopped, and the loop timer is not rescheduled.
  *
  * 11. Paseo's own notification. The host itself announces a finished agent: in Paseo 0.18.2
  *     `agentFinished` is off by default (`DEFAULT_NOTIFICATION_PREFERENCES`), and when it is
@@ -108,6 +111,8 @@ export const QUESTION_NOTIFICATION_FIRST_DELAY_MS = 15_000;
 export const QUESTION_NOTIFICATION_TRIGGER_DELAY_MS = 2_000;
 /** Milliseconds one scan may spend reading timelines (rule 10). */
 export const QUESTION_NOTIFICATION_BUDGET_MS = 4_000;
+/** A host send that has not answered in this long counts as a failed attempt (rule 9). */
+export const QUESTION_NOTIFICATION_SEND_TIMEOUT_MS = 10_000;
 /** The most recently active conversations one scan reads (rule 10). */
 export const QUESTION_NOTIFICATION_MAX_CONVERSATIONS = 40;
 /** Reply identities kept in memory; the oldest is dropped first (rule 4). */

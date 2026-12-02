@@ -675,6 +675,73 @@ test("rule 10: the loop runs again a minute after the previous scan settles", as
   instance.stop();
 });
 
+test("rule 10: a scan that stop() interrupted sends nothing", async () => {
+  const when = clock(START + 10 * MINUTE);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const paseo = {
+    agents: {
+      async list() {
+        return { entries: [conversation("agent-a")], pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              await gate;
+              return tail([assistantRow(TWO, START + 5 * MINUTE)]);
+            },
+          },
+        };
+      },
+    },
+  };
+  const { instance, sent } = service(paseo, { now: when.now, budgetMs: 5000 });
+  const running = instance.runOnce();
+  await new Promise(setImmediate);
+  instance.stop();
+  release();
+  const result = await running;
+  assert.equal(sent.length, 0, "a stopped plugin must not send an in-flight reply");
+  assert.equal(result.status, "idle");
+});
+
+test("rule 10: a send that never answers is timed out and the loop keeps its minute", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const scheduled = [];
+  const timers = {
+    setTimeout(callback, delayMs) {
+      const handle = { callback, delayMs, cleared: false };
+      scheduled.push(handle);
+      return handle;
+    },
+    clearTimeout(handle) { handle.cleared = true; },
+  };
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+  ]));
+  const { instance, logs } = service(paseo, {
+    now: when.now,
+    timers,
+    sendTimeoutMs: 50,
+    send: () => new Promise(() => {}),
+  });
+  instance.start();
+  scheduled[0].callback();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  const deadline = scheduled.find(entry => entry.delayMs === 50 && !entry.cleared);
+  assert.ok(deadline, "the send was given its own deadline");
+  deadline.callback();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.ok(logs.some(([message]) => /did not answer in time/.test(message)),
+    "the timeout is written as one failure line");
+  const next = scheduled.find(entry => entry.delayMs === rules.QUESTION_NOTIFICATION_INTERVAL_MS && !entry.cleared);
+  assert.ok(next, "the hung send did not stop the next minute's scan");
+  instance.stop();
+});
+
 // ---------------------------------------------------------------------------
 // Shared rules: baseline, selector, key bounds.
 // ---------------------------------------------------------------------------

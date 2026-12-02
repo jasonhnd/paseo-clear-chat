@@ -7,6 +7,7 @@ import {
   QUESTION_NOTIFICATION_MAX_ATTEMPTS,
   QUESTION_NOTIFICATION_MAX_CONVERSATIONS,
   QUESTION_NOTIFICATION_SEEN_LIMIT,
+  QUESTION_NOTIFICATION_SEND_TIMEOUT_MS,
   QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
   formatQuestionNotification,
   questionNotificationKey,
@@ -65,6 +66,7 @@ export interface QuestionNotificationsOptions {
   firstDelayMs?: number;
   triggerDelayMs?: number;
   maxAttempts?: number;
+  sendTimeoutMs?: number;
   log?: (message: string, error?: unknown) => void;
 }
 
@@ -103,6 +105,40 @@ function defaultLog(message: string, error?: unknown): void {
   }
 }
 
+/**
+ * Race one host send against its deadline. `null` means the host did not answer in time;
+ * the send keeps running in the host, but this loop does not wait for it and the next
+ * scan is still scheduled. A late answer is ignored.
+ */
+function withinSendDeadline(
+  promise: Promise<PluginNotificationSendResult>,
+  timers: QuestionNotificationTimers,
+  timeoutMs: number,
+): Promise<PluginNotificationSendResult | null> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = timers.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, timeoutMs);
+    promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        timers.clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        timers.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function createQuestionNotifications(
   options: QuestionNotificationsOptions,
 ): QuestionNotifications {
@@ -118,6 +154,7 @@ export function createQuestionNotifications(
   const firstDelayMs = options.firstDelayMs ?? QUESTION_NOTIFICATION_FIRST_DELAY_MS;
   const triggerDelayMs = options.triggerDelayMs ?? QUESTION_NOTIFICATION_TRIGGER_DELAY_MS;
   const maxAttempts = options.maxAttempts ?? QUESTION_NOTIFICATION_MAX_ATTEMPTS;
+  const sendTimeoutMs = options.sendTimeoutMs ?? QUESTION_NOTIFICATION_SEND_TIMEOUT_MS;
   // Rule 3: every reply at or before this instant was already there when this process began.
   const startedAt = options.startedAt ?? now();
   /** Replies handled, newest last; bounded to the newest keys (rule 4). */
@@ -163,22 +200,35 @@ export function createQuestionNotifications(
   };
 
   const deliver = async (rows: QuestionNotificationRow[], settings: QuestionNotificationSettings): Promise<QuestionNotificationRun> => {
+    // Rule 10: the plugin may have stopped while this scan was reading; a stopped plugin
+    // must not ask the host for a notification, and its memory is gone anyway.
+    if (stopped) return { status: "idle", waiting: rows.length, fresh: 0 };
     const notification = formatQuestionNotification(rows, settings.language);
     if (!notification) return { status: "idle", waiting: rows.length, fresh: 0 };
     // Rule 4: put the identity in before the host is asked, so a second scan cannot send it.
     for (const row of rows) remember(row);
     const first = rows[0]!;
     const key = `q:${first.agentId}:${first.askedAt}`.slice(0, 128);
-    let result: PluginNotificationSendResult;
+    let result: PluginNotificationSendResult | null;
     try {
-      result = await options.send({
-        title: notification.title,
-        body: notification.body,
-        key,
-        open: { type: "agent", agentId: notification.agentId },
-      });
+      result = await withinSendDeadline(
+        options.send({
+          title: notification.title,
+          body: notification.body,
+          key,
+          open: { type: "agent", agentId: notification.agentId },
+        }),
+        timers,
+        sendTimeoutMs,
+      );
     } catch (error) {
       log("a question notification could not be sent", error);
+      giveUp(rows);
+      return { status: "error", waiting: rows.length, fresh: rows.length };
+    }
+    if (result === null) {
+      // Rule 9: a host that never answers is a failed attempt, not a stuck loop.
+      log("a question notification send did not answer in time");
       giveUp(rows);
       return { status: "error", waiting: rows.length, fresh: rows.length };
     }
@@ -214,6 +264,8 @@ export function createQuestionNotifications(
       requireAgentId: request?.requireAgentId,
     });
     if (result.unsupported) return { status: "unsupported", waiting: 0, fresh: 0 };
+    // Rule 10: stop() landed while the scan was reading; nothing may be sent from here.
+    if (stopped) return { status: "idle", waiting: 0, fresh: 0 };
     // A directory that only partly listed, or a conversation whose read did not finish, is
     // named once in the log: silence would look like "no questions" instead of "not checked".
     if (result.directoryPartial) {
@@ -292,6 +344,7 @@ export function createQuestionNotifications(
     stop() {
       stopped = true;
       started = false;
+      triggerAgentId = undefined;
       if (loopTimer !== null) {
         timers.clearTimeout(loopTimer);
         loopTimer = null;
