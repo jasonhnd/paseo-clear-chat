@@ -192,7 +192,15 @@ for (const result of [
 }
 
 test("healthy startup displays no diagnostic", async t => {
-  const h = createToolHarness("web", { settingsPage: true, presentationHost: { rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }) } });
+  // A healthy host answers both the read and the connect-time language seed's write.
+  let revision = 0;
+  const h = createToolHarness("web", { settingsPage: true, presentationHost: { rpc: async (contract, input) => {
+    if (contract.name.endsWith(".read")) {
+      return { status: "ready", revision: String(revision), values: { preferences: {}, legacyMigrated: true } };
+    }
+    revision += 1;
+    return { status: "saved", revision: String(revision), values: input.values };
+  } } });
   t.after(() => h.unmount());
   await settle();
   const Page = h.load("client/settings-page.tsx").ClearChatSettingsPage;
