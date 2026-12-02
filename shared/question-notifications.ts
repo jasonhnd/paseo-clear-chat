@@ -119,7 +119,7 @@
  *     `packages/app/src/contexts/session-notifications.ts:108-172`,
  *     `packages/app/src/utils/os-notifications.ts:144-171`). A plugin notification becomes one
  *     only when its frame says `shouldNotify` and plugin notifications are enabled and not
- *     muted (`packages/app/src/contexts/session-context.tsx:596-608`,
+ *     muted (`packages/app/src/contexts/session-context.tsx:601-608`,
  *     `packages/app/src/contexts/session-notifications.ts:205-234`), which is the default. This
  *     plugin cannot read those client-side preferences, so it does not try to suppress the
  *     host's notice. It says something else instead: it fires only for a latest reply the
