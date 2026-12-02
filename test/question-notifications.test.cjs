@@ -277,6 +277,28 @@ test("rule 3: a question that was already waiting when the plugin started is a b
   assert.equal(sent.length, 0);
 });
 
+test("rule 3: a first install whose page came from a replay keeps a pre-install question quiet", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const replayAt = START + 9 * MINUTE;
+  // The daemon cold-starts and rebuilds the conversation with an ACP replay: every row on
+  // the page carries the load instant, while the host record still holds the person's own
+  // message from before the install.
+  const paseo = fakePaseo([conversation("agent-a", {
+    updatedAt: new Date(replayAt).toISOString(),
+    lastUserMessageAt: new Date(START - 15 * MINUTE).toISOString(),
+  })], new Map([
+    ["agent-a", tail([
+      userRow("old question", replayAt),
+      assistantRow(SINGLE, replayAt),
+    ])],
+  ]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  const result = await instance.runOnce();
+  assert.equal(result.status, "idle");
+  assert.equal(result.waiting, 1, "the scan still read the waiting question");
+  assert.equal(sent.length, 0, "a restamped page must not turn a pre-install question into news");
+});
+
 test("rule 3: a baseline reply stays a baseline after the host refreshes the activity stamp", async () => {
   const when = clock(START + 10 * MINUTE);
   const entries = [conversation("agent-a", QUIET)];
@@ -285,11 +307,11 @@ test("rule 3: a baseline reply stays a baseline after the host refreshes the act
   ]));
   const { instance, sent } = service(paseo, { now: when.now });
   assert.equal((await instance.runOnce()).status, "idle");
-  // A title, status or mode change touches the host stamp without adding a reply. The reply
-  // was already put in this first-install process's identity set, so it is still not news.
+  // A title, status or mode change touches the host's update stamp without adding a reply;
+  // the stored last-user-message record does not move. The reply was already put in this
+  // first-install process's identity set, so it is still not news.
   const touched = new Date(when.value).toISOString();
   entries[0].agent.updatedAt = touched;
-  entries[0].agent.lastUserMessageAt = touched;
   when.advance(MINUTE);
   const second = await instance.runOnce();
   assert.equal(second.status, "idle");
@@ -455,9 +477,16 @@ test("rule 4: the same reply is sent once, and a later reply in that conversatio
   assert.equal(sent.length, 2, "a later reply is a new question set");
 });
 
-test("rule 4: the key carries the agent and the reply-text hash, never a time", () => {
-  const a = { agentId: "a", askedAt: START, replyFingerprint: "f1" };
-  assert.equal(rules.questionNotificationKey(a), "a\u0000f1");
+test("rule 4: the key carries the agent, the reply-text hash and the directory's user message", () => {
+  const a = {
+    agentId: "a", askedAt: START, replyFingerprint: "f1", lastUserMessageAt: START + 5 * MINUTE,
+  };
+  assert.equal(rules.questionNotificationKey(a), `a\u0000f1\u0000${START + 5 * MINUTE}`);
+  assert.equal(
+    rules.questionNotificationKey({ ...a, lastUserMessageAt: null }),
+    "a\u0000f1\u0000null",
+    "a conversation with no user message still has one key",
+  );
   assert.notEqual(
     rules.questionNotificationKey(a),
     rules.questionNotificationKey({ ...a, replyFingerprint: "f2" }),
@@ -466,6 +495,11 @@ test("rule 4: the key carries the agent and the reply-text hash, never a time", 
     rules.questionNotificationKey(a),
     rules.questionNotificationKey({ ...a, askedAt: START + 1 }),
     "a replay that rewrites the reply instant keeps the same identity",
+  );
+  assert.notEqual(
+    rules.questionNotificationKey(a),
+    rules.questionNotificationKey({ ...a, lastUserMessageAt: START + 6 * MINUTE }),
+    "the person's next message is a new identity",
   );
   assert.notEqual(
     rules.questionNotificationKey(a),
@@ -505,13 +539,14 @@ test("rule 3: a daemon restart reads the identity file; a replay stays quiet and
   await first.instance.flushState();
   assert.equal(fs.existsSync(file), true, "the first run writes the identity file");
   const stored = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.equal(stored.version, 1);
+  assert.equal(stored.version, 2);
   assert.equal(stored.replies.length, 1);
   assert.equal(stored.replies[0].agentId, "agent-a");
   assert.equal(typeof stored.replies[0].replyFingerprint, "string");
   assert.ok(stored.replies[0].replyFingerprint.length > 0);
-  assert.deepEqual(Object.keys(stored.replies[0]).sort(), ["agentId", "replyFingerprint"],
-    "the file holds the conversation and the reply-text hash, no time");
+  assert.deepEqual(Object.keys(stored.replies[0]).sort(),
+    ["agentId", "lastUserMessageAt", "replyFingerprint"],
+    "the file holds the conversation, the reply-text hash and the directory's user message");
 
   // The daemon comes back. Loading both agents replays their stored replies; the host rewrites
   // `askedAt` and live `updatedAt` to the load instant, but the identity file still names the
@@ -540,6 +575,41 @@ test("rule 3: a daemon restart reads the identity file; a replay stays quiet and
     "the replayed old reply must not be merged into the notification");
   assert.deepEqual(second.sent.map(item => item.open.agentId), ["agent-b"],
     "the replayed old reply is suppressed and the downtime reply is announced");
+});
+
+test("rule 4: a replay that reshapes the page keeps an already-notified identity", async (t) => {
+  const file = temporaryStateFile(t);
+  const askedAt = START + 5 * MINUTE;
+  // The person's own question was in the live page before the reply. The restart replays the
+  // same conversation with that row outside the window: a different split, the same reply,
+  // and every row carries the load instant instead of the original one.
+  let page = tail([
+    userRow("q1", START + 1 * MINUTE),
+    userRow("q2", START + 2 * MINUTE),
+    assistantRow(SINGLE, askedAt),
+  ]);
+  const stamp = new Date(START + 4 * MINUTE).toISOString();
+  const entries = [conversation("agent-a", { updatedAt: stamp, lastUserMessageAt: stamp })];
+  const paseo = fakePaseo(entries, new Map([["agent-a", () => page]]));
+  const first = service(paseo, { now: () => START + 10 * MINUTE, startedAt: START, stateFile: file });
+  assert.equal((await first.instance.runOnce()).status, "sent");
+  await first.instance.flushState();
+
+  const replayAt = START + 20 * MINUTE;
+  page = tail([
+    userRow("q2", replayAt),
+    assistantRow(SINGLE, replayAt),
+  ]);
+  const second = service(fakePaseo(entries, new Map([["agent-a", () => page]])), {
+    now: () => replayAt,
+    startedAt: replayAt,
+    stateFile: file,
+  });
+  const result = await second.instance.runOnce();
+  assert.equal(result.status, "idle");
+  assert.equal(result.waiting, 1, "the replayed page still shows the waiting reply");
+  assert.equal(second.sent.length, 0,
+    "the page's person-message count and row split are not part of the identity");
 });
 
 test("rule 3: a first install never announces questions that were already waiting in forty-one conversations", async () => {
@@ -607,22 +677,26 @@ test("rule 3: an old question first read after a restart is still a baseline", a
   assert.equal(second.sent.length, 0, "an old question the first run never read stays a baseline");
 });
 
-test("rule 3: a machine message after an old card does not make it news on a first install", async () => {
+test("rule 3: a machine message moves the directory stamp, so the same question asked again is news", async () => {
   const when = clock(START + 10 * MINUTE);
+  // Another plugin or a coordinator submits a prompt; the host moves the conversation's
+  // last-user-message record with it. The agent then asks the same words again: the identity
+  // has moved, so this is a new question, once.
   const paseo = fakePaseo([conversation("agent-a", {
     updatedAt: new Date(START + 5 * MINUTE).toISOString(),
     lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
   })], new Map([
     ["agent-a", tail([
       assistantRow(SINGLE, START - 10 * MINUTE),
-      userRow("[System: coordinator] keep going", START + 5 * MINUTE),
+      userRow("[System: coordinator] keep going", START + 4 * MINUTE),
+      assistantRow(SINGLE, START + 5 * MINUTE),
     ])],
   ]));
   const { instance, sent } = service(paseo, { now: when.now });
   const result = await instance.runOnce();
-  assert.equal(result.status, "idle");
-  assert.equal(sent.length, 0,
-    "the host moves its user-message stamp for automation too; the person's own messages decide");
+  assert.equal(result.status, "sent");
+  assert.equal(sent.length, 1,
+    "the host stamp includes automation, so a re-asked question is announced once");
 });
 
 test("rule 4: answering releases the identity, so the same words asked again notify again", async (t) => {
@@ -653,15 +727,20 @@ test("rule 4: the same words asked again after an answer are news without an ans
   const file = temporaryStateFile(t);
   const when = clock(START + 10 * MINUTE);
   let page = tail([assistantRow(SINGLE, START + 5 * MINUTE)]);
-  const paseo = fakePaseo([conversation("agent-a", {
+  const entries = [conversation("agent-a", {
     updatedAt: new Date(START + 5 * MINUTE).toISOString(),
     lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
-  })], new Map([["agent-a", () => page]]));
+  })];
+  const paseo = fakePaseo(entries, new Map([["agent-a", () => page]]));
   const { instance, sent } = service(paseo, { now: when.now, stateFile: file });
   assert.equal((await instance.runOnce()).status, "sent");
   // The person answers and the agent asks the same words again during that turn. The
   // conversation is running while the turn lasts, so no scan is ever handed the page that
-  // ends with the person's answer; the next scan already sees the re-asked card.
+  // ends with the person's answer; the next scan already sees the re-asked card. The answer
+  // itself moved the host's last-user-message record, which is what makes the identity new.
+  const answeredAt = new Date(START + 6 * MINUTE).toISOString();
+  entries[0].agent.updatedAt = answeredAt;
+  entries[0].agent.lastUserMessageAt = answeredAt;
   page = tail([
     assistantRow(SINGLE, START + 5 * MINUTE),
     userRow("1A", START + 6 * MINUTE),
@@ -689,7 +768,7 @@ test("rule 4: a corrupt state file is treated as no file, logged once, and repla
   assert.equal(logs.filter(([message]) => /not valid/.test(message)).length, 1,
     "the read failure is written once, not on every scan");
   const stored = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.equal(stored.version, 1, "the next successful write replaces the corrupt file");
+  assert.equal(stored.version, 2, "the next successful write replaces the corrupt file");
   assert.equal(stored.replies.length, 1);
 });
 
@@ -721,6 +800,7 @@ test("rule 4: a configured state file name is both read and written", async (t) 
   const state = new stateModule.QuestionNotificationState({
     file, writeDebounceMs: 10_000, timers,
   });
+  state.setInstalledAt(START);
   state.remember({ agentId: "agent-a", replyFingerprint: "f" });
   await state.flush();
   assert.equal(fs.existsSync(file), true, "the writer honours the configured file name");
@@ -1256,16 +1336,21 @@ test("rule 10: a scan that stop() interrupted sends nothing", async () => {
   assert.equal(result.status, "idle");
 });
 
-test("rule 10: a stop during the identity flush sends nothing", async (t) => {
+test("rule 10: a stop during the identity flush sends nothing and the reply survives a restart", async (t) => {
   const file = temporaryStateFile(t);
   const when = clock(START + 10 * MINUTE);
+  const replayAt = START + 9 * MINUTE;
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   let writerEntered = false;
+  const replayPage = () => tail([
+    userRow("q1", replayAt),
+    assistantRow(SINGLE, replayAt),
+  ]);
   const paseo = fakePaseo([conversation("agent-a", {
-    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    updatedAt: new Date(replayAt).toISOString(),
     lastUserMessageAt: new Date(START + 4 * MINUTE).toISOString(),
-  })], new Map([["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])]]));
+  })], new Map([["agent-a", replayPage]]));
   const { instance, sent } = service(paseo, {
     now: when.now,
     stateFile: file,
@@ -1285,6 +1370,22 @@ test("rule 10: a stop during the identity flush sends nothing", async (t) => {
   const result = await running;
   assert.equal(result.status, "idle");
   assert.equal(sent.length, 0, "a plugin stopped while writing its identities asks the host for nothing");
+  // The identity recorded for the cancelled send was withdrawn again: a restart must not
+  // treat the reply as seen, or the stopped plugin would lose it forever.
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(stored.replies.length, 0, "the cancelled identity was forgotten");
+  assert.equal(stored.version, 2);
+  const restart = service(fakePaseo([conversation("agent-a", {
+    updatedAt: new Date(replayAt).toISOString(),
+    lastUserMessageAt: new Date(START + 4 * MINUTE).toISOString(),
+  })], new Map([["agent-a", replayPage]])), {
+    now: () => START + 30 * MINUTE,
+    startedAt: START + 30 * MINUTE,
+    stateFile: file,
+  });
+  const after = await restart.instance.runOnce();
+  assert.equal(after.status, "sent");
+  assert.equal(restart.sent.length, 1, "the reply stopped mid-send is announced after the restart");
 });
 
 test("rule 10: a send that never answers is timed out and the loop keeps its minute", async () => {
@@ -1414,11 +1515,11 @@ test("rule 10: a cooled conversation stays in the forty-conversation window and 
 // ---------------------------------------------------------------------------
 
 test("rules: the selector drops seen identities, not a time cut", () => {
-  assert.equal(rules.questionWasWaitingAtStartup(null, START), true);
-  assert.equal(rules.questionWasWaitingAtStartup(undefined, START), true);
-  assert.equal(rules.questionWasWaitingAtStartup(START, START), true);
-  assert.equal(rules.questionWasWaitingAtStartup(START - 1, START), true);
-  assert.equal(rules.questionWasWaitingAtStartup(START + 1, START), false);
+  assert.equal(rules.questionWasWaitingBefore(null, START), true);
+  assert.equal(rules.questionWasWaitingBefore(undefined, START), true);
+  assert.equal(rules.questionWasWaitingBefore(START, START), true);
+  assert.equal(rules.questionWasWaitingBefore(START - 1, START), true);
+  assert.equal(rules.questionWasWaitingBefore(START + 1, START), false);
   const rows = [
     { ...ROW, agentId: "old", askedAt: START - 1 },
     { ...ROW, agentId: "new", askedAt: START + 1 },

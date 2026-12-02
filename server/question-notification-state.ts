@@ -16,14 +16,15 @@ import {
  *
  * The file is `<Paseo home>/plugin-data/clear-chat/question-notifications.json`:
  *
- *   { "version": 1, "installedAt": 1700000000000,
- *     "replies": [{ "agentId": "...", "replyFingerprint": "..." }] }
+ *   { "version": 2, "installedAt": 1700000000000,
+ *     "replies": [{ "agentId": "...", "replyFingerprint": "...",
+ *                   "lastUserMessageAt": 1700000000000 }] }
  *
- * `installedAt` is the instant of the first install (rule 3); a file written before it was
- * recorded simply omits it. Newest last. It is written through a same-directory temporary file,
- * fsynced, renamed into place and the directory synced, the way the decision ledger writes
- * `decisions-*.json` (`server/history-archive.ts`). The file is private (0600); the directory
- * is created 0700.
+ * `installedAt` is the instant of the first install (rule 3); a file without it is treated as
+ * no file, exactly like a version 1 file. Newest last. It is written through a same-directory
+ * temporary file, fsynced, renamed into place and the directory synced, the way the decision
+ * ledger writes `decisions-*.json` (`server/history-archive.ts`). The file is private (0600);
+ * the directory is created 0700.
  * A write failure is logged once and the in-memory set stays authoritative, so a read-only
  * data directory cannot stop notifications. A file that cannot be read, that is not JSON,
  * or whose shape or version is unknown is treated exactly like no file: the caller sees
@@ -31,7 +32,7 @@ import {
  * next successful write to replace.
  */
 
-export const QUESTION_NOTIFICATION_STATE_VERSION = 1;
+export const QUESTION_NOTIFICATION_STATE_VERSION = 2;
 export const QUESTION_NOTIFICATION_STATE_FILE = "question-notifications.json";
 
 /** `<Paseo home>/plugin-data/clear-chat/question-notifications.json`, resolved when called. */
@@ -59,12 +60,14 @@ export interface QuestionNotificationStateOptions {
 interface StateEntry {
   agentId: string;
   replyFingerprint: string;
+  /** The directory's latest user message when the identity was recorded, or null. */
+  lastUserMessageAt: number | null;
 }
 
 interface ParsedState {
   entries: StateEntry[];
-  /** The plugin's install instant, or null for a file written before it was recorded. */
-  installedAt: number | null;
+  /** The plugin's install instant; a file without a valid one is not this format. */
+  installedAt: number;
 }
 
 function defaultLog(message: string, error?: unknown): void {
@@ -86,11 +89,11 @@ const processTimers: NonNullable<QuestionNotificationStateOptions["timers"]> = {
 };
 
 /**
- * Read one file and return its entries, or null when it is not this format. Every entry is
- * validated; a single bad row makes the whole file untrusted, so a half-written file can
- * never suppress or release the wrong replies. An absent or unusable `installedAt` is not a
- * reason to drop the identities: it only means a file written before the install instant
- * was recorded.
+ * Read one file and return its entries, or null when it is not this format. A file with
+ * another version, or without the install instant, is not this format: the feature has not
+ * shipped, so a version 1 file is treated as no file and the next start is a first install.
+ * Every entry is validated; a single bad row makes the whole file untrusted, so a
+ * half-written file can never suppress or release the wrong replies.
  */
 function parseState(raw: string): ParsedState | null {
   let parsed: unknown;
@@ -102,30 +105,40 @@ function parseState(raw: string): ParsedState | null {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const value = parsed as { version?: unknown; replies?: unknown; installedAt?: unknown };
   if (value.version !== QUESTION_NOTIFICATION_STATE_VERSION) return null;
+  if (typeof value.installedAt !== "number" || !Number.isFinite(value.installedAt)
+    || value.installedAt <= 0) {
+    return null;
+  }
   if (!Array.isArray(value.replies)) return null;
   const entries: StateEntry[] = [];
   const seen = new Set<string>();
   for (const item of value.replies) {
     if (!item || typeof item !== "object") return null;
-    const entry = item as { agentId?: unknown; replyFingerprint?: unknown };
+    const entry = item as {
+      agentId?: unknown;
+      replyFingerprint?: unknown;
+      lastUserMessageAt?: unknown;
+    };
     if (typeof entry.agentId !== "string" || entry.agentId.length === 0) return null;
     if (typeof entry.replyFingerprint !== "string" || entry.replyFingerprint.length === 0) {
       return null;
     }
-    const key = questionNotificationKey({
+    const stamp = entry.lastUserMessageAt;
+    if (stamp !== null && stamp !== undefined
+      && (typeof stamp !== "number" || !Number.isFinite(stamp) || stamp <= 0)) {
+      return null;
+    }
+    const stored: StateEntry = {
       agentId: entry.agentId,
       replyFingerprint: entry.replyFingerprint,
-    });
+      lastUserMessageAt: stamp === undefined ? null : stamp,
+    };
+    const key = questionNotificationKey(stored);
     if (seen.has(key)) continue;
     seen.add(key);
-    entries.push({ agentId: entry.agentId, replyFingerprint: entry.replyFingerprint });
+    entries.push(stored);
   }
-  const installedAt = typeof value.installedAt === "number"
-    && Number.isFinite(value.installedAt)
-    && value.installedAt > 0
-    ? value.installedAt
-    : null;
-  return { entries, installedAt };
+  return { entries, installedAt: value.installedAt };
 }
 
 async function writePrivateFile(path: string, contents: string): Promise<void> {
@@ -245,8 +258,8 @@ export class QuestionNotificationState {
 
   /**
    * Rule 3: the instant the plugin was first installed, as recorded in the file. Null means
-   * the file does not carry it (a first run before any write, or an older file); the caller
-   * then records its own start instant.
+   * this instance has not loaded a file yet; a file without it is treated as no file, so the
+   * caller records its own start instant.
    */
   get installedAt(): number | null {
     return this.installedAtValue;
@@ -268,16 +281,23 @@ export class QuestionNotificationState {
   }
 
   /** Insert or refresh one identity; the oldest identity that is not still waiting is dropped. */
-  remember(row: { agentId: string; replyFingerprint: string }, pinnedKeys?: ReadonlySet<string>): void {
+  remember(
+    row: { agentId: string; replyFingerprint: string; lastUserMessageAt?: number | null },
+    pinnedKeys?: ReadonlySet<string>,
+  ): void {
     const key = questionNotificationKey(row);
-    const entry: StateEntry = { agentId: row.agentId, replyFingerprint: row.replyFingerprint };
+    const entry: StateEntry = {
+      agentId: row.agentId,
+      replyFingerprint: row.replyFingerprint,
+      lastUserMessageAt: row.lastUserMessageAt ?? null,
+    };
     this.entries.delete(key);
     this.entries.set(key, entry);
     this.trim(pinnedKeys);
     this.markDirty();
   }
 
-  forget(row: { agentId: string; replyFingerprint: string }): void {
+  forget(row: { agentId: string; replyFingerprint: string; lastUserMessageAt?: number | null }): void {
     if (!this.entries.delete(questionNotificationKey(row))) return;
     this.markDirty();
   }
@@ -353,14 +373,16 @@ export class QuestionNotificationState {
   }
 
   private async writeNow(): Promise<void> {
-    if (!this.dirty || !this.file) return;
+    // A file without the install instant is not this format (rule 3), so the state never
+    // writes one; the caller records the instant before the first identity.
+    if (!this.dirty || !this.file || this.installedAtValue === null) return;
     const generation = this.generation;
     const directory = dirname(this.file);
     const payload = JSON.stringify({
       version: QUESTION_NOTIFICATION_STATE_VERSION,
-      // Rule 3: the install instant survives every restart; a file written before it was
-      // recorded simply omits the field.
-      ...(this.installedAtValue === null ? {} : { installedAt: this.installedAtValue }),
+      // Rule 3: the install instant survives every restart; this class never writes a file
+      // without one, and a file without it is treated as no file.
+      installedAt: this.installedAtValue,
       replies: [...this.entries.values()],
     });
     // The file this instance reads is the file it writes: a custom name (a test, a

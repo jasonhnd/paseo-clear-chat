@@ -244,8 +244,14 @@ export function createQuestionNotifications(
     for (const row of rows) remember(row, waitingKeys);
     await state.flush();
     // Rule 10: stop() can land while the identity file is being written; the plugin must not
-    // ask the host for a notification after it stopped, so the check is repeated here.
-    if (stopped) return { status: "idle", waiting: rows.length, fresh: 0 };
+    // ask the host for a notification after it stopped. Withdraw the identities this send
+    // recorded and write that back, so the next start announces the reply instead of
+    // treating it as seen forever.
+    if (stopped) {
+      for (const row of rows) forget(row);
+      await state.flush();
+      return { status: "idle", waiting: rows.length, fresh: 0 };
+    }
     const first = rows[0]!;
     const key = `q:${first.agentId}:${first.askedAt}`.slice(0, 128);
     let result: PluginNotificationSendResult | null;
@@ -327,14 +333,15 @@ export function createQuestionNotifications(
       state.pruneConversation(agentId, waitingByAgent.get(agentId) ?? null);
     }
     const waitingKeys = new Set(waitingByAgent.values());
-    // Rule 3: a waiting reply whose person's message is at or before the install instant was
-    // already there when the plugin was installed; remember it and do not send it. This runs
-    // on every start, not only the first one, so a question the first run never read (the
-    // 41st, or any conversation outside that scan's window) stays a baseline after a restart.
+    // Rule 3: a waiting reply whose conversation's last user message is null or at or
+    // before the install instant was already there when the plugin was installed; remember
+    // it and do not send it. This runs on every start, not only the first one, so a question
+    // the first run never read (the 41st, or any conversation outside that scan's window)
+    // stays a baseline after a restart.
     const installedAt = state.installedAt ?? startedAt;
     const candidates: QuestionNotificationRow[] = [];
     for (const row of result.rows) {
-      if (questionWasWaitingBefore(row, installedAt)) {
+      if (questionWasWaitingBefore(row.lastUserMessageAt, installedAt)) {
         remember(row, waitingKeys);
         continue;
       }

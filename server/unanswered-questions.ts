@@ -199,10 +199,6 @@ export interface UnansweredScanRow extends UnansweredQuestionRow {
   activityAt: number;
   /** The directory's latest user message only, never the `updatedAt` fallback (rule 3). */
   lastUserMessageAt: number | null;
-  /** The person's last own message before the reply, read from the page (rule 3). */
-  lastHumanMessageAt: number | null;
-  /** The page carries an automation message on the user side (rule 3). */
-  sawMachineMessage: boolean;
 }
 
 export interface UnansweredScanResult {
@@ -257,35 +253,15 @@ function entryAt(entry: PageEntry): number {
 }
 
 /**
- * How many of the person's own messages the page holds before the reply it ends with.
- * The reply identity folds this count in: it moves exactly when the person speaks, and an
- * ACP replay reproduces the message sequence unchanged even though it restamps rows, so the
- * same words asked again after an answer are a new identity while a replay keeps the old one.
+ * Hash of the reply text that asked. The notifier pairs it with the conversation and the
+ * directory's last user message (rule 4); the page's own timestamps and row split are not
+ * part of the identity, because an ACP replay rewrites them.
  */
-function personMessagesBeforeReply(entries: readonly UnansweredTimelineEntry[]): number {
-  let replyIndex = -1;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    if (entries[index]!.kind === "assistant") {
-      replyIndex = index;
-      break;
-    }
-  }
-  if (replyIndex < 0) return 0;
-  let count = 0;
-  for (let index = 0; index < replyIndex; index += 1) {
-    const entry = entries[index]!;
-    if (entry.kind === "user" && entry.human !== false) count += 1;
-  }
-  return count;
-}
-
-function pageFingerprint(page: Page, entries: readonly UnansweredTimelineEntry[]): Fingerprint {
+function pageFingerprint(page: Page): Fingerprint {
   const epoch = typeof page.epoch === "string" && page.epoch.length > 0 ? page.epoch : null;
   const last = page.entries[page.entries.length - 1];
   const replyText = lastAssistantText(page);
-  const replyHash = replyText === null
-    ? null
-    : textHash(`${replyText}\u0000${personMessagesBeforeReply(entries)}`);
+  const replyHash = replyText === null ? null : textHash(replyText);
   if (!last) return { id: null, seq: 0, at: 0, count: 0, epoch, replyHash };
   return {
     id: itemMessageId(last.item),
@@ -398,7 +374,7 @@ async function loadConversation(
   let fingerprint: Fingerprint;
   try {
     entries = pageEntries(page);
-    fingerprint = pageFingerprint(page, entries);
+    fingerprint = pageFingerprint(page);
   } catch {
     // A malformed page costs this conversation, not the whole answer.
     return unchecked;
@@ -657,8 +633,6 @@ export async function scanUnansweredQuestions(
           replyFingerprint: loaded.replyFingerprint ?? "",
           activityAt: conversationActivity(conversation),
           lastUserMessageAt: conversation.lastUserMessageAt ?? null,
-          lastHumanMessageAt: loaded.reply.lastHumanMessageAt,
-          sawMachineMessage: loaded.reply.sawMachineMessage,
         },
       });
     } finally {
