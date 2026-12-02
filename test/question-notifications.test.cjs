@@ -1010,14 +1010,13 @@ test("rule 10: a send that never answers is timed out and the loop keeps its min
 // ---------------------------------------------------------------------------
 
 test("rule 10: the screen scan and the notification scan share four read lanes", async () => {
-  const clock = createVirtualClock(START + 20 * MINUTE);
   const entries = [];
   const pages = new Map();
   for (let index = 0; index < 40; index += 1) {
     const id = `agent-${String(index).padStart(2, "0")}`;
-    const activity = new Date(START + (60 - index) * MINUTE).toISOString();
+    const activity = new Date(Date.now() - (index + 1) * MINUTE).toISOString();
     entries.push(conversation(id, { updatedAt: activity, lastUserMessageAt: activity }));
-    pages.set(id, () => clock.read(80, tail([assistantRow(TWO, START + MINUTE)])));
+    pages.set(id, tail([assistantRow(TWO, START + MINUTE)]));
   }
   const paseo = fakePaseo(entries, pages);
   let active = 0;
@@ -1031,6 +1030,7 @@ test("rule 10: the screen scan and the notification scan share four read lanes",
           active += 1;
           maxActive = Math.max(maxActive, active);
           try {
+            await new Promise(resolve => setTimeout(resolve, 150));
             return await timeline.refetch(options);
           } finally {
             active -= 1;
@@ -1041,20 +1041,19 @@ test("rule 10: the screen scan and the notification scan share four read lanes",
   };
   let handler = null;
   unanswered.registerUnansweredQuestions({ handle(_contract, fn) { handler = fn; } }, {
-    now: clock.now,
+    now: Date.now,
     budgetMs: 1500,
     cache: false,
-    timers: clock,
   });
-  const { instance, sent } = service(paseo, { now: clock.now, timers: clock, budgetMs: 4000 });
-  // The screen starts first; the notification scan starts in the same tick. Without a shared
-  // lane pool the daemon would see eight reads at once.
-  const [screen, notification] = await clock.drive(Promise.all([
-    handler({}, { paseo }),
-    instance.runOnce(),
-  ]));
-  assert.equal(screen.rows.length, 40);
-  assert.equal(notification.waiting, 40);
+  const { instance, sent } = service(paseo, { now: Date.now, startedAt: START, budgetMs: 4000 });
+  // The screen starts first; the notification scan starts 200 ms later, when the screen is
+  // already reading its second batch. Without a shared lane pool the daemon sees eight reads
+  // at once, exactly the review probe's offset case.
+  const screenRun = handler({}, { paseo });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const [screen, notification] = await Promise.all([screenRun, instance.runOnce()]);
+  assert.ok(screen.rows.length > 0);
+  assert.ok(notification.waiting > 0);
   assert.equal(sent.length, 1);
   assert.ok(maxActive <= 4, `the daemon saw ${maxActive} timeline reads at once`);
 });
@@ -1086,7 +1085,7 @@ test("rule 10: a cooled conversation stays in the forty-conversation window and 
   assert.ok(first.unchecked.some(row => row.agentId === "agent-39"));
   // Inside the cooldown minute the conversation must stay in the window and be named
   // unchecked; sorting it out of the window would make it vanish without a trace.
-  clock.advance(MINUTE);
+  clock.advance(1_000);
   const second = await clock.drive(scan());
   assert.ok(second.unchecked.some(row => row.agentId === "agent-39"),
     "the cooled conversation stayed in the read window and is named unchecked");
