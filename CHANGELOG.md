@@ -1,3 +1,34 @@
+## [0.18.2.2] - 2026-12-02
+
+### Added
+
+- **A notification when a reply asks lettered questions.** When an agent's latest reply asks lettered questions and nothing you wrote follows it, Paseo now shows one notification, also while you are looking at another conversation. The title names the conversation (`Questions waiting in “Release plan”`), the body gives the number of questions and the first question's title (`2 questions · Which rollout should we use?`), and opening the notification shows that conversation. Several conversations waiting at once become one notification: the title counts them (`2 conversations are waiting for an answer`), the body names the one that has waited longest with its question count and first question, and ends `and 1 more`. The text follows the app language — English, Simplified Chinese or Japanese — and falls back to English. A reply is announced once, also across restarts: its identity is the conversation, a hash of the reply text and the host's record of the conversation's last user message, kept in `question-notifications.json` with the instant the plugin was first enabled, at most 500 entries; a conversation's entries are dropped once its latest reply is no longer the waiting one. A card dismissed with **Not options** is not announced.
+- **A switch for the notification, on by default.** **Notify me when a reply asks lettered questions** sits in the **Answer card** card on the settings page, below **Hold sends for 5 seconds so you can undo**. It is on when no value is stored. Turning it off stops new notifications; replies that are waiting are not marked seen, so turning it back on can announce them.
+
+### Changed
+
+- **Clear Chat 0.18.2.2 needs Paseo 0.18.0 or later**, and builds against the 0.18.2 plugin SDK; the previous release needed Paseo 0.16.0. On a Paseo 0.17.6 daemon the install stops with `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` The two new settings live in the existing settings file, and the plugin data directory gains `question-notifications.json`.
+- **Unanswered questions reads up to four conversations at once.** Each read stops at one second, and a read that hits its cap moves that conversation behind the others for a minute, so one slow conversation no longer hides the ones behind it. In the timing check that drove the change, 40 conversations at 100 ms each went from 14 rows listed to 40, and 40 conversations at 200 ms each from 7 to 28; one conversation that never answered left 28 of 40 listed, where before it left none. The block's 1.5-second budget is unchanged, and the notification scan shares the same four read lanes.
+
+### Known limitations
+
+- A notification can arrive while you are already answering: the daemon cannot see the answer card's countdown or a send in flight. Each reply is announced at most once.
+- Only the latest reply of a conversation is checked. An earlier reply that asked questions is not announced even when it is still unanswered. Conversations with no activity in the last seven days, archived conversations, and conversations another agent started as a child are out of scope.
+- One notification scan reads at most the 40 most recently active conversations within a four-second budget, one second per read and four reads at once. A conversation outside that set is checked once it becomes active again.
+- A waiting reply whose conversation has no user message after the plugin was first enabled is treated as old and is not announced. That includes a question already waiting at install, one still being written then, and one a schedule or another agent starts later in a conversation you have not written in since; it stays quiet until you write there again. On first enable this covers every waiting reply.
+- Another plugin or a coordinator that submits a message into a conversation moves the host's record of the last user message there. After that, the same question still waiting can be announced once more, even when the agent has not written a new reply, and a question the agent asks again is announced again. Each such message adds at most one notification; it does not loop.
+- A reply that arrived while the daemon was stopped is announced after the restart once the plugin has its host handle (a turn ends or a Clear Chat screen asks for history), provided the conversation has a user message newer than the first enable.
+- A reply the agent rewrites in place can be announced again, because the reply text is part of its identity. The same words repeated in the same conversation before you answer are one identity, so they are not announced twice.
+- The notification follows the interface language last stored on the host, which can differ from the language of the client you are using now; an unknown value reads as English. A reply still being written is announced only after the turn ends, and long text is shortened to fit Paseo’s limits.
+- Paseo's own **Agent finished** notice is separate. Clear Chat cannot read or change those preferences and does not suppress that notice; with it on, one question reply can show two banners.
+- The checks for this release read Paseo's notification frames in the web interface, not an operating-system banner or a phone.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.18.2.2 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.2`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host.
+- On Paseo 0.16 or 0.17, stay on the previous release until the daemon is updated: this release refuses to install there.
+- The settings file is kept. The notification switch is on until a value is stored. This release adds `question-notifications.json` under the plugin data directory: conversation ids, a short hash of announced replies and the host's record of each conversation's last user message, at most 500, plus the first-enable instant. A file that cannot be read or has an unknown shape is treated as absent, logged once and written again. A rollback to the previous release keeps the settings file but leaves that file unread, and that release drops the two notification settings when it next writes settings. Removing the plugin deletes its settings and its data directory.
+
 ## [0.18.2.1] - 2026-12-02
 
 ### Added
