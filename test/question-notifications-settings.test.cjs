@@ -1,0 +1,274 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const test = require("node:test");
+const { createToolHarness } = require("./helpers/tool-harness.cjs");
+
+/** A host whose settings file lives in memory; revision checks work as the real one. */
+function host(initial = {}) {
+  let values = { preferences: {}, legacyMigrated: true, ...initial };
+  let revision = 0;
+  return {
+    get values() { return values; },
+    async rpc(contract, input) {
+      if (contract.name.endsWith(".read")) {
+        return { status: "ready", revision: String(revision), values: structuredClone(values) };
+      }
+      if (input.revision !== String(revision)) return { status: "conflict", error: "changed" };
+      values = structuredClone(input.values);
+      revision += 1;
+      return { status: "saved", revision: String(revision), values: structuredClone(values) };
+    },
+  };
+}
+
+const LABELS = {
+  en: "Notify me when a reply asks lettered questions",
+  "zh-CN": "回复里有字母选项题时通知我",
+  ja: "選択肢付きの質問がある返信を通知する",
+};
+
+test("the question notification switch is on by default", () => {
+  const h = createToolHarness("web", {
+    presentationHost: {
+      rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
+    },
+  });
+  const { DEFAULT_PREFERENCES } = h.load("client/preferences.ts");
+  assert.equal(DEFAULT_PREFERENCES.showQuestionNotifications, true);
+  assert.equal(DEFAULT_PREFERENCES.notificationLanguage, "en");
+  h.dispose();
+});
+
+test("the settings page shows the question notification switch in every language", async () => {
+  for (const [locale, label] of Object.entries(LABELS)) {
+    const h = createToolHarness("web", {
+      locale,
+      settingsPage: true,
+      presentationHost: {
+        rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
+      },
+    });
+    await new Promise(setImmediate);
+    const Page = h.load("client/settings-page.tsx").ClearChatSettingsPage;
+    const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
+    assert.ok(h.text(tree).includes(label), `${locale}: ${label}`);
+    const switches = h.nodes(tree, node => node.props.accessibilityRole === "switch");
+    assert.equal(switches.length, 3, `${locale}: three switches`);
+    const question = switches.filter(node => node.props.accessibilityLabel === label);
+    assert.equal(question.length, 1, `${locale}: the question switch`);
+    assert.equal(question[0].props["aria-checked"], true, `${locale}: on by default`);
+    h.unmount();
+    h.dispose();
+  }
+});
+
+test("an explicit off reaches the host as a stored false", async () => {
+  const server = host();
+  const h = createToolHarness("web", { presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  await preferences.initializeEnhancerPreferences(server.rpc);
+  assert.equal(preferences.getEnhancerPreferences().showQuestionNotifications, true);
+  await preferences.updateEnhancerPreferences({ showQuestionNotifications: false });
+  assert.equal(server.values.preferences.showQuestionNotifications, false);
+  assert.equal(preferences.getEnhancerPreferences().showQuestionNotifications, false);
+  h.dispose();
+});
+
+test("the stored interface language is mapped to the three notification languages", () => {
+  const h = createToolHarness("web", {
+    presentationHost: {
+      rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
+    },
+  });
+  const { notificationLanguageFor } = h.load("client/preferences.ts");
+  assert.equal(notificationLanguageFor("zh-CN"), "zh-CN");
+  assert.equal(notificationLanguageFor("zh-TW"), "zh-CN");
+  assert.equal(notificationLanguageFor("ja"), "ja");
+  assert.equal(notificationLanguageFor("ja-JP"), "ja");
+  assert.equal(notificationLanguageFor("en-US"), "en");
+  assert.equal(notificationLanguageFor("fr"), "en");
+  assert.equal(notificationLanguageFor(undefined), "en");
+  h.dispose();
+});
+
+test("a connected client stores its language once and leaves it alone after that", async () => {
+  const server = host();
+  // This test drives the preferences module directly; no client may connect alongside it.
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  const writes = [];
+  // Install the counting host on the module itself: a separate object that is never passed
+  // to `initializeEnhancerPreferences` would not observe a single write.
+  const counting = {
+    async rpc(contract, input) {
+      if (!contract.name.endsWith(".read")) writes.push(contract.name);
+      return server.rpc(contract, input);
+    },
+  };
+  await preferences.initializeEnhancerPreferences(counting.rpc);
+  await preferences.rememberNotificationLanguage("ja-JP");
+  assert.equal(server.values.preferences.notificationLanguage, "ja");
+  assert.equal(writes.length, 1);
+  await preferences.rememberNotificationLanguage("ja");
+  assert.equal(writes.length, 1, "an unchanged language writes nothing");
+  await preferences.rememberNotificationLanguage("ja", { explicit: true });
+  assert.equal(writes.length, 1, "even an explicit call with the same language writes nothing");
+  // A real language switch is explicit; the daemon reads the new value on its next scan.
+  await preferences.rememberNotificationLanguage("zh-CN", { explicit: true });
+  assert.equal(writes.length, 2);
+  assert.equal(server.values.preferences.notificationLanguage, "zh-CN");
+  h.dispose();
+});
+
+test("a plain client load cannot overwrite the language another client stored", async () => {
+  const server = host({ preferences: { notificationLanguage: "ja" } });
+  const h = createToolHarness("web", { presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  const writes = [];
+  const counting = {
+    async rpc(contract, input) {
+      if (!contract.name.endsWith(".read")) writes.push(contract.name);
+      return server.rpc(contract, input);
+    },
+  };
+  await preferences.initializeEnhancerPreferences(counting.rpc);
+  await preferences.rememberNotificationLanguage("en-US");
+  assert.deepEqual(writes, [], "a plain call must not flip the stored language");
+  assert.equal(server.values.preferences.notificationLanguage, "ja");
+  await preferences.rememberNotificationLanguage("en-US", { explicit: true });
+  assert.equal(writes.length, 1, "an explicit switch may replace it");
+  assert.equal(server.values.preferences.notificationLanguage, "en");
+  h.dispose();
+});
+
+test("a language write leaves the legacy browser import open", async () => {
+  const server = host({ legacyMigrated: false });
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  await preferences.initializeEnhancerPreferences(server.rpc);
+  await preferences.rememberNotificationLanguage("ja");
+  assert.equal(server.values.preferences.notificationLanguage, "ja");
+  assert.equal(server.values.legacyMigrated, false,
+    "a language write is not an explicit settings edit");
+  h.dispose();
+});
+
+test("a client that only connects does not rewrite the stored language", async () => {
+  const server = host({ preferences: { notificationLanguage: "ja" } });
+  const h = createToolHarness("web", { locale: "en-US", presentationHost: { rpc: server.rpc } });
+  const writes = [];
+  const stop = h.load("index.client.tsx").default({
+    i18n: h.translations.runtime,
+    paseo: { agents: {} },
+    rpc: async (contract, input) => {
+      if (!contract.name.endsWith(".read")) writes.push(contract.name);
+      return server.rpc(contract, input);
+    },
+    addSettingsScreen() { return () => {}; },
+    addScreen() { return () => {}; },
+    addSidebarHeaderItem() { return () => {}; },
+    addAgentPanel() { return () => {}; },
+    addHeaderButton() { return { remove() {} }; },
+    openPanel() {},
+  });
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.deepEqual(writes, [], "connecting alone must not write the language");
+  assert.equal(server.values.preferences.notificationLanguage, "ja", "the stored value is untouched");
+  stop();
+  h.dispose();
+});
+
+test("a connecting client seeds a missing language with its own", async () => {
+  const server = host();
+  const writes = [];
+  // The harness mounts the client the way the host does; it is the connection under test.
+  const h = createToolHarness("web", {
+    locale: "ja-JP",
+    presentationHost: {
+      rpc: async (contract, input) => {
+        if (!contract.name.endsWith(".read")) writes.push(contract.name);
+        return server.rpc(contract, input);
+      },
+    },
+  });
+  for (let tick = 0; tick < 3; tick += 1) await new Promise(setImmediate);
+  assert.equal(server.values.preferences.notificationLanguage, "ja",
+    "a host with no stored language keeps the language the person is using");
+  assert.equal(writes.length, 1, "the connect seeds the value exactly once");
+  h.dispose();
+});
+
+test("a language call that lands before the settings read is replayed, not dropped", async () => {
+  const server = host();
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  const writes = [];
+  const counting = {
+    async rpc(contract, input) {
+      if (!contract.name.endsWith(".read")) writes.push(contract.name);
+      return server.rpc(contract, input);
+    },
+  };
+  // The settings page can mount before the first read answers; the seed must survive.
+  await preferences.rememberNotificationLanguage("ja-JP");
+  await preferences.initializeEnhancerPreferences(counting.rpc);
+  for (let tick = 0; tick < 3; tick += 1) await new Promise(setImmediate);
+  assert.equal(server.values.preferences.notificationLanguage, "ja");
+  assert.equal(writes.length, 1, "the early call is replayed once the settings are readable");
+  h.dispose();
+});
+
+test("a language call queued before the first read is dropped when the client is disposed", async () => {
+  let release;
+  const read = new Promise(resolve => { release = resolve; });
+  const writes = [];
+  // The harness mounts the client the way the host does; its first settings read is the one
+  // that is still unanswered when the client goes away.
+  const h = createToolHarness("web", {
+    locale: "ja-JP",
+    presentationHost: {
+      rpc: async (contract, input) => {
+        if (contract.name.endsWith(".read")) {
+          const values = await read;
+          return { status: "ready", revision: "0", values };
+        }
+        writes.push(contract.name);
+        return { status: "saved", revision: "1", values: input.values };
+      },
+    },
+  });
+  const preferences = h.load("client/preferences.ts");
+  // A settings page can make this call before the first read answers.
+  await preferences.rememberNotificationLanguage("ja-JP");
+  h.dispose();
+  release({ preferences: {}, legacyMigrated: true });
+  for (let tick = 0; tick < 5; tick += 1) await new Promise(setImmediate);
+  assert.deepEqual(writes, [], "a disposed client must not replay the queued language write");
+  assert.equal(preferences.getEnhancerPreferences().notificationLanguage, "en",
+    "the language stays at its default because nothing was written");
+});
+
+test("all locales carry the question notification keys", () => {
+  for (const locale of ["en", "zh-CN", "ja"]) {
+    const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
+    assert.equal(typeof resources.settings.questionNotifications.label, "string", `${locale}: label`);
+    assert.equal(typeof resources.settings.questionNotifications.description, "string", `${locale}: description`);
+  }
+});
+
+test("the settings schema accepts the new keys and still rejects an unknown language", async () => {
+  const h = createToolHarness("web", {
+    presentationHost: {
+      rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
+    },
+  });
+  const settings = h.load("shared/settings.ts");
+  const parsed = settings.preferenceOverridesSchema.parse({
+    showQuestionNotifications: false,
+    notificationLanguage: "ja",
+  });
+  assert.deepEqual(parsed, { showQuestionNotifications: false, notificationLanguage: "ja" });
+  assert.equal(settings.preferenceOverridesSchema.safeParse({ notificationLanguage: "de" }).success, false);
+  h.dispose();
+});

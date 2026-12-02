@@ -2,8 +2,12 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { isSystemEnvelope } from "../shared/envelope";
 import {
+  UNANSWERED_ACTIVE_WINDOW_MS,
   UNANSWERED_BUDGET_MS,
   UNANSWERED_CACHE_LIMIT,
+  UNANSWERED_READ_CAP_MS,
+  UNANSWERED_READ_LANES,
+  UNANSWERED_READ_RETRY_MS,
   historyUnansweredRpc,
   sortUnansweredRows,
   unansweredDirectoryCandidate,
@@ -14,7 +18,7 @@ import {
   type UnansweredTimelineEntry,
 } from "../shared/unanswered-questions";
 import { classifyUserMessage } from "../shared/user-message-kind";
-import { listHistoryConversations } from "./history-conversations";
+import { listHistoryConversations, type HistoryConversationList } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
 import { rememberPaseo } from "./paseo-handle";
 
@@ -48,6 +52,8 @@ export interface UnansweredQuestionsOptions {
   /** Tests turn the fingerprint cache off when they need every page parsed. */
   cache?: boolean;
   log?: (message: string, error?: unknown) => void;
+  /** Tests inject the deadline timer; the defaults are the process globals. */
+  timers?: DeadlineTimers;
 }
 
 interface Fingerprint {
@@ -70,7 +76,6 @@ interface CacheEntry {
 
 interface PendingRead {
   conversationId: string;
-  startedAt: number;
   /** The answer gave up on this read; a late settle must not write the cache. */
   abandoned: boolean;
   promise: Promise<Loaded>;
@@ -78,20 +83,166 @@ interface PendingRead {
 
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, PendingRead>();
+/** Conversations whose last read hit its cap; the next scans read them last (rule 6). */
+const readCooldown = new Map<string, number>();
 let computed = 0;
+
+/**
+ * The process-wide read lanes (rule 6). The screen's RPC and the notification scan share
+ * them, so two scans that overlap never put more than four timeline reads on the daemon. A
+ * scan waits at most until its own deadline, and the wait counts against that deadline.
+ */
+let lanesInUse = 0;
+interface LaneWaiter {
+  settled: boolean;
+  cancelTimer: () => void;
+  resolve: (release: (() => void) | null) => void;
+}
+let laneWaiters: LaneWaiter[] = [];
+
+function laneRelease(): () => void {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    grantLane();
+  };
+}
+
+/** Hand a free lane to the oldest waiter, or give the slot back to the pool. */
+function grantLane(): void {
+  while (laneWaiters.length > 0) {
+    const waiter = laneWaiters.shift()!;
+    if (waiter.settled) continue;
+    waiter.settled = true;
+    waiter.cancelTimer();
+    waiter.resolve(laneRelease());
+    return;
+  }
+  lanesInUse -= 1;
+}
+
+function acquireLane(
+  deadline: number,
+  now: () => number,
+  timers: DeadlineTimers,
+): Promise<(() => void) | null> {
+  const remaining = deadline - now();
+  if (remaining <= 0) return Promise.resolve(null);
+  if (lanesInUse < UNANSWERED_READ_LANES) {
+    lanesInUse += 1;
+    return Promise.resolve(laneRelease());
+  }
+  return new Promise(resolve => {
+    let timer: unknown = null;
+    const waiter: LaneWaiter = {
+      settled: false,
+      cancelTimer: () => timers.clearTimeout(timer),
+      resolve,
+    };
+    timer = timers.setTimeout(() => {
+      if (waiter.settled) return;
+      waiter.settled = true;
+      const index = laneWaiters.indexOf(waiter);
+      if (index >= 0) laneWaiters.splice(index, 1);
+      resolve(null);
+    }, remaining);
+    laneWaiters.push(waiter);
+  });
+}
+
+/**
+ * The directory answer is reused for a moment across scans: the screen's RPC and the
+ * background run often ask within seconds of each other. A turn-end scan, however, must
+ * list again: its answer may carry the person's message instant from before the turn that
+ * just ended, and that instant becomes part of the reply identity (rule 4 of the notifier),
+ * so a reused row would be stamped with a stale instant and the next fresh listing would
+ * announce the same reply a second time.
+ *
+ * Every result names the instant its listing was started (`listedAt`), so the notifier can
+ * tell whether a reply it read ended after that snapshot and needs one more listing.
+ */
+const DIRECTORY_REUSE_MS = 5_000;
+let directoryEpoch = 0;
+let directoryCache = new WeakMap<PaseoApi, { epoch: number; at: number; list: HistoryConversationList }>();
 
 interface Loaded {
   /** The question set at the end of the page, or null when the reply is not waiting. */
   reply: ReturnType<typeof unansweredQuestionIn>;
+  /** Hash of the reply text that asked; identifies the reply with its instant. */
+  replyFingerprint: string | null;
   /** The page was read and the answer is trustworthy for this poll. */
   checked: boolean;
+}
+
+/** The timer the deadline race uses; injected so a test can drive it. */
+export interface DeadlineTimers {
+  setTimeout(callback: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+export interface UnansweredScanOptions {
+  paseo: PaseoApi | null | undefined;
+  now: () => number;
+  budgetMs: number;
+  cache: boolean;
+  /**
+   * Read at most this many of the most recently active candidates. A background caller
+   * bounds its cost this way; the screen leaves it unset.
+   */
+  limit?: number;
+  timers?: DeadlineTimers;
+  /**
+   * The caller just saw a turn from this agent end. The directory is listed again rather
+   * than reused, so its row carries the person's message instant from after that turn; the
+   * reused answer could still say the agent is `running`, or not carry it at all.
+   */
+  requireAgentId?: string;
+  /**
+   * The caller just saw a turn end but cannot name one agent (several turns coalesced into
+   * one scan). Same effect on the listing as `requireAgentId`.
+   */
+  freshDirectory?: boolean;
+}
+
+/** One waiting conversation, with the identity of the reply that asked. */
+export interface UnansweredScanRow extends UnansweredQuestionRow {
+  replyFingerprint: string;
+  /** The directory's activity stamp for the conversation; rule 3 of the notifier reads it. */
+  activityAt: number;
+  /** The directory's latest user message only, never the `updatedAt` fallback (rule 3). */
+  lastUserMessageAt: number | null;
+}
+
+export interface UnansweredScanResult {
+  rows: UnansweredScanRow[];
+  unchecked: UnansweredConversation[];
+  /**
+   * Conversations whose latest page was read successfully. A conversation here whose row is
+   * absent has no waiting reply any more; a notifier may release its old identities.
+   */
+  checkedConversations: string[];
+  directoryPartial: boolean;
+  unsupported: boolean;
+  readMs: number;
+  /**
+   * The instant the directory listing behind this answer was started, or null when it could
+   * not be listed. A reply whose page instant is later than this instant started after the
+   * snapshot; a notifier re-stamps such a reply from a later listing (rule 4).
+   */
+  listedAt: number | null;
 }
 
 /** Test hook: drop every cached conversation and in-flight read. */
 export function clearUnansweredCache(): void {
   cache.clear();
   inflight.clear();
+  readCooldown.clear();
   computed = 0;
+  directoryEpoch += 1;
+  directoryCache = new WeakMap();
+  laneWaiters = [];
+  lanesInUse = 0;
 }
 
 /** Test hook: how many conversations the cache holds and how many pages were parsed. */
@@ -102,6 +253,11 @@ export function unansweredCacheStats(): { conversations: number; computed: numbe
 /** Test hook: how many reads are still shared with a later poll. */
 export function unansweredInflightCount(): number {
   return inflight.size;
+}
+
+/** Test hook: how many of the process-wide read lanes are held and how many scans wait. */
+export function unansweredLaneStats(): { inUse: number; waiting: number } {
+  return { inUse: lanesInUse, waiting: laneWaiters.length };
 }
 
 function itemMessageId(item: PageEntry["item"]): string | null {
@@ -115,6 +271,11 @@ function entryAt(entry: PageEntry): number {
   return Number.isFinite(at) ? at : 0;
 }
 
+/**
+ * Hash of the reply text that asked. The notifier pairs it with the conversation and the
+ * directory's last user message (rule 4); the page's own timestamps and row split are not
+ * part of the identity, because an ACP replay rewrites them.
+ */
 function pageFingerprint(page: Page): Fingerprint {
   const epoch = typeof page.epoch === "string" && page.epoch.length > 0 ? page.epoch : null;
   const last = page.entries[page.entries.length - 1];
@@ -212,27 +373,30 @@ async function loadConversation(
   useCache: boolean,
   readState: { abandoned: boolean },
 ): Promise<Loaded> {
+  const unchecked: Loaded = { reply: null, replyFingerprint: null, checked: false };
   let timeline: Timeline;
   try {
     timeline = agents.ref(conversation.id).timeline;
   } catch {
-    return { reply: null, checked: false };
+    return unchecked;
   }
   let page: Page;
   try {
     page = await timeline.refetch({ direction: "tail", projection: "projected" });
   } catch {
-    return { reply: null, checked: false };
+    return unchecked;
   }
   if (!page || !Array.isArray(page.entries) || page.error || page.gap || page.staleCursor) {
-    return { reply: null, checked: false };
+    return unchecked;
   }
+  let entries: UnansweredTimelineEntry[];
   let fingerprint: Fingerprint;
   try {
+    entries = pageEntries(page);
     fingerprint = pageFingerprint(page);
   } catch {
     // A malformed page costs this conversation, not the whole answer.
-    return { reply: null, checked: false };
+    return unchecked;
   }
   if (useCache) {
     const cached = cache.get(conversation.id);
@@ -240,41 +404,38 @@ async function loadConversation(
       // Re-insert so the bounded eviction drops the least recently used conversation.
       cache.delete(conversation.id);
       cache.set(conversation.id, cached);
-      return { reply: cached.reply, checked: true };
+      return { reply: cached.reply, replyFingerprint: cached.fingerprint.replyHash, checked: true };
     }
   }
   computed += 1;
   let reply: ReturnType<typeof unansweredQuestionIn>;
   try {
-    reply = unansweredQuestionIn(pageEntries(page));
+    reply = unansweredQuestionIn(entries);
   } catch {
     // A malformed page or a parser failure costs this conversation, not the whole answer.
-    return { reply: null, checked: false };
+    return unchecked;
   }
   if (useCache && !readState.abandoned) cachePut(conversation.id, { fingerprint, reply });
-  return { reply, checked: true };
+  return { reply, replyFingerprint: fingerprint.replyHash, checked: true };
 }
 
 /**
- * Share one timeline read between concurrent polls of the same conversation. A read older
- * than the answer's own budget is not reused: the previous poll already gave up on it, and
- * reusing a stuck read would keep the conversation unchecked forever.
+ * Share one timeline read between polls of the same conversation. The lane belongs to the
+ * host read, so a read a scan gave up on is still shared: a second read would put two
+ * requests on the same conversation and could push the daemon past four. The host's own
+ * request timeout ends a read that truly never answers, and the next scan starts fresh.
  */
 function sharedLoad(
   agents: Agents,
   conversation: HistoryConversation,
   useCache: boolean,
-  now: () => number,
-  reuseMs: number,
 ): PendingRead {
   const existing = inflight.get(conversation.id);
-  if (existing && !existing.abandoned && now() - existing.startedAt <= reuseMs) return existing;
-  if (existing) inflight.delete(conversation.id);
+  if (existing) return existing;
   const pending: PendingRead = {
     conversationId: conversation.id,
-    startedAt: now(),
     abandoned: false,
-    promise: Promise.resolve({ reply: null, checked: false }),
+    promise: Promise.resolve({ reply: null, replyFingerprint: null, checked: false }),
   };
   pending.promise = loadConversation(agents, conversation, useCache, pending)
     .finally(() => {
@@ -284,10 +445,12 @@ function sharedLoad(
   return pending;
 }
 
-/** The answer stopped waiting for this read: drop it from the share map and bar its cache write. */
+/**
+ * The answer stopped waiting for this read: bar its cache write, but keep it in the share map
+ * so the next scan waits on the same host read instead of starting a duplicate.
+ */
 function abandonRead(pending: PendingRead): void {
   pending.abandoned = true;
-  if (inflight.get(pending.conversationId) === pending) inflight.delete(pending.conversationId);
 }
 
 /**
@@ -295,11 +458,16 @@ function abandonRead(pending: PendingRead): void {
  * running in the background and may still settle (or fill the cache), but this answer does
  * not wait for it.
  */
-function withinDeadline<T>(promise: Promise<T>, deadline: number, now: () => number): Promise<T | null> {
+function withinDeadline<T>(
+  promise: Promise<T>,
+  deadline: number,
+  now: () => number,
+  timers: DeadlineTimers,
+): Promise<T | null> {
   const remaining = Math.max(0, deadline - now());
   return new Promise((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => {
+    const timer = timers.setTimeout(() => {
       if (settled) return;
       settled = true;
       resolve(null);
@@ -308,17 +476,276 @@ function withinDeadline<T>(promise: Promise<T>, deadline: number, now: () => num
       value => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        timers.clearTimeout(timer);
         resolve(value);
       },
       error => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        timers.clearTimeout(timer);
         reject(error);
       },
     );
   });
+}
+
+const processTimers: DeadlineTimers = {
+  setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/**
+ * One scan of the conversation directory: the shared "unanswered questions" rules, with the
+ * identity of each reply that asked. The history RPC and the background question-notification
+ * scan both call this, so a notification can never disagree with the block about what a
+ * waiting question is.
+ */
+export async function scanUnansweredQuestions(
+  options: UnansweredScanOptions,
+): Promise<UnansweredScanResult> {
+  const { paseo } = options;
+  const now = options.now;
+  const agents = paseo?.agents;
+  if (!agents || typeof agents.ref !== "function") {
+    return {
+      rows: [], unchecked: [], checkedConversations: [],
+      directoryPartial: false, unsupported: true, readMs: 0, listedAt: null,
+    };
+  }
+  const timers = options.timers ?? processTimers;
+  const budgetMs = options.budgetMs;
+  const started = now();
+  const deadline = started + budgetMs;
+  // The directory listing is part of the answer's ceiling too. If it loses the race, the
+  // candidate list is unknown, which the screen already reports as a partial directory.
+  // Archived conversations are out of scope and an activity window cannot reach them, so
+  // the host is not asked to page through them.
+  const cachedDirectory = directoryCache.get(paseo);
+  // A turn-end scan lists again: the reused answer may predate the person's message whose
+  // instant is part of the reply identity (see `DIRECTORY_REUSE_MS`). The screen's RPC asks
+  // for neither and keeps the reuse.
+  const turnJustEnded = options.freshDirectory === true || options.requireAgentId !== undefined;
+  const reusable = !turnJustEnded
+    && cachedDirectory !== undefined
+    && cachedDirectory.epoch === directoryEpoch
+    && now() - cachedDirectory.at <= DIRECTORY_REUSE_MS;
+  let listed: HistoryConversationList | null;
+  let listedAt: number | null = null;
+  if (reusable) {
+    listed = cachedDirectory!.list;
+    // The start instant of that earlier listing, not this scan's: a reply that ended after
+    // it may carry a message the snapshot does not.
+    listedAt = cachedDirectory!.at;
+  } else {
+    listed = await withinDeadline(
+      listHistoryConversations(paseo, {
+        includeArchived: false,
+        notBefore: started - UNANSWERED_ACTIVE_WINDOW_MS,
+      }),
+      deadline,
+      now,
+      timers,
+    );
+    if (listed !== null) {
+      listedAt = started;
+      directoryCache.set(paseo, { epoch: directoryEpoch, at: listedAt, list: listed });
+    }
+  }
+  if (listed === null) {
+    return {
+      rows: [],
+      unchecked: [],
+      checkedConversations: [],
+      directoryPartial: true,
+      unsupported: false,
+      readMs: Math.max(0, now() - started),
+      listedAt: null,
+    };
+  }
+  const { conversations, directoryPartial } = listed;
+  const candidates = conversations
+    .filter(conversation => unansweredDirectoryCandidate({
+      activityAt: conversation.activityAt ?? conversation.lastActiveAt,
+      archivedAt: conversation.archivedAt,
+      status: conversation.status,
+    }, started))
+    .sort((left, right) => (conversationActivity(right) - conversationActivity(left))
+      || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  // Rule 6: the read window is the most recently active candidates. The cooldown is applied
+  // inside that window, never before it: a cooled conversation must stay a candidate, or a
+  // scan would silently drop it instead of naming it unchecked.
+  const limited = typeof options.limit === "number" && options.limit >= 0
+    ? candidates.slice(0, options.limit)
+    : candidates;
+  const cooling = new Set<string>();
+  for (const [id, retryAt] of readCooldown) {
+    if (retryAt <= started) readCooldown.delete(id);
+    else cooling.add(id);
+  }
+  if (cooling.size > 0) {
+    limited.sort((left, right) => Number(cooling.has(left.id)) - Number(cooling.has(right.id)));
+  }
+  const rows: UnansweredScanRow[] = [];
+  const unchecked: UnansweredConversation[] = [];
+  /** One candidate's outcome; a candidate with no entry was never attempted. */
+  const outcomes = new Map<string, { checked: boolean; row: UnansweredScanRow | null }>();
+  const attempt = async (conversation: HistoryConversation): Promise<void> => {
+    const left = deadline - now();
+    if (left <= 0) return;
+    // Rule 6: one read has a fixed cap, never more than the answer's own deadline. Time
+    // spent queued for a shared lane counts against this same deadline.
+    const readDeadline = Math.min(deadline, now() + Math.min(UNANSWERED_READ_CAP_MS, left));
+    let release: (() => void) | null = null;
+    const existing = inflight.get(conversation.id);
+    if (existing === undefined) {
+      release = await acquireLane(readDeadline, now, timers);
+      if (release === null) {
+        // The lane queue, not a read, used up this candidate's time; a later scan retries it.
+        outcomes.set(conversation.id, { checked: false, row: null });
+        return;
+      }
+      // Another scan may have started the same read while this one waited for a lane; that
+      // read already owns a lane, so this one gives its own lane back.
+      const started = inflight.get(conversation.id);
+      if (started !== undefined) {
+        release();
+        release = null;
+      }
+    }
+    try {
+      if (readDeadline - now() <= 0) {
+        outcomes.set(conversation.id, { checked: false, row: null });
+        return;
+      }
+      const pending = sharedLoad(agents, conversation, options.cache);
+      // The lane belongs to the host read, not to this answer. A read this answer gave up on
+      // still occupies its lane until the host settles it, so two overlapping scans can never
+      // put more than four reads on the daemon; the host's own request timeout bounds the wait.
+      if (release !== null) {
+        pending.promise.then(release, release);
+        release = null;
+      }
+      let loaded: Loaded | null;
+      try {
+        loaded = await withinDeadline(pending.promise, readDeadline, now, timers);
+      } catch {
+        loaded = null;
+      }
+      if (loaded === null) {
+        // The cap won: this read must not be reused by the next poll, a late settle must not
+        // write a cache entry this answer could not vouch for, and the next scans read this
+        // conversation behind the others.
+        abandonRead(pending);
+        readCooldown.set(conversation.id, now() + UNANSWERED_READ_RETRY_MS);
+        outcomes.set(conversation.id, { checked: false, row: null });
+        return;
+      }
+      if (!loaded.checked) {
+        outcomes.set(conversation.id, { checked: false, row: null });
+        return;
+      }
+      if (!loaded.reply) {
+        outcomes.set(conversation.id, { checked: true, row: null });
+        return;
+      }
+      outcomes.set(conversation.id, {
+        checked: true,
+        row: {
+          agentId: conversation.id,
+          title: conversation.title ?? null,
+          askedAt: loaded.reply.at,
+          questionCount: loaded.reply.questionCount,
+          firstQuestionTitle: loaded.reply.firstQuestionTitle,
+          // A waiting reply always has text; the empty string is a guard that never runs.
+          replyFingerprint: loaded.replyFingerprint ?? "",
+          activityAt: conversationActivity(conversation),
+          lastUserMessageAt: conversation.lastUserMessageAt ?? null,
+        },
+      });
+    } finally {
+      release?.();
+    }
+  };
+  // Rule 6: at most four reads at once across the whole process. A read that never settles
+  // owns one lane for its cap, and the other lanes keep walking the candidates behind it.
+  const workers: Promise<void>[] = [];
+  let cursor = 0;
+  const lanes = Math.min(UNANSWERED_READ_LANES, limited.length);
+  for (let lane = 0; lane < lanes; lane += 1) {
+    workers.push((async () => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= limited.length) return;
+        if (deadline - now() <= 0) return;
+        await attempt(limited[index]!);
+      }
+    })());
+  }
+  await Promise.all(workers);
+  const checkedConversations: string[] = [];
+  for (const conversation of limited) {
+    const outcome = outcomes.get(conversation.id);
+    if (!outcome || !outcome.checked) {
+      // A read that failed, hit its cap, or was never attempted before the deadline.
+      unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });
+      continue;
+    }
+    checkedConversations.push(conversation.id);
+    if (outcome.row) rows.push(outcome.row);
+  }
+  return {
+    rows: sortUnansweredRows(rows),
+    unchecked,
+    checkedConversations,
+    directoryPartial,
+    unsupported: false,
+    readMs: Math.max(0, now() - started),
+    listedAt,
+  };
+}
+
+/**
+ * List the conversation directory once more and return each named conversation's current
+ * user-message instant. A notifier calls it when a waiting reply ended after the listing its
+ * scan started with: the reply's identity must not carry a message from before that turn
+ * (rule 4 of the notifier), and only a later listing can say whether the host has recorded
+ * the person's message yet.
+ *
+ * One call serves every row that needs it. Null means the listing failed or lost its own
+ * deadline; the caller then leaves those replies for the next scan instead of stamping them
+ * with an instant the listing predates.
+ */
+export async function relistLastUserMessages(
+  paseo: PaseoApi,
+  agentIds: readonly string[],
+  options: { now: () => number; timers?: DeadlineTimers; budgetMs: number },
+): Promise<Map<string, number | null> | null> {
+  const timers = options.timers ?? processTimers;
+  const started = options.now();
+  let listed: HistoryConversationList | null;
+  try {
+    listed = await withinDeadline(
+      listHistoryConversations(paseo, {
+        includeArchived: false,
+        notBefore: started - UNANSWERED_ACTIVE_WINDOW_MS,
+      }),
+      started + options.budgetMs,
+      options.now,
+      timers,
+    );
+  } catch {
+    return null;
+  }
+  if (listed === null) return null;
+  const wanted = new Set(agentIds);
+  const stamps = new Map<string, number | null>();
+  for (const conversation of listed.conversations) {
+    if (wanted.has(conversation.id)) {
+      stamps.set(conversation.id, conversation.lastUserMessageAt ?? null);
+    }
+  }
+  return stamps;
 }
 
 /**
@@ -336,75 +763,26 @@ export function registerUnansweredQuestions(
   try {
     server.handle(historyUnansweredRpc, async (_input, context): Promise<UnansweredQuestionsResult> => {
       rememberPaseo(context.paseo);
-      const agents = context.paseo?.agents;
-      if (!agents || typeof agents.ref !== "function") {
-        return { rows: [], unchecked: [], directoryPartial: false, unsupported: true, readMs: 0 };
-      }
-      const started = now();
-      const budgetMs = options.budgetMs ?? UNANSWERED_BUDGET_MS;
-      const deadline = started + budgetMs;
-      // The directory listing is part of the answer's ceiling too. If it loses the race, the
-      // candidate list is unknown, which the screen already reports as a partial directory.
-      const listed = await withinDeadline(listHistoryConversations(context.paseo), deadline, now);
-      if (listed === null) {
-        return {
-          rows: [],
-          unchecked: [],
-          directoryPartial: true,
-          unsupported: false,
-          readMs: Math.max(0, now() - started),
-        };
-      }
-      const { conversations, directoryPartial } = listed;
-      const candidates = conversations
-        .filter(conversation => unansweredDirectoryCandidate({
-          activityAt: conversation.activityAt ?? conversation.lastActiveAt,
-          archivedAt: conversation.archivedAt,
-          status: conversation.status,
-        }, started))
-        .sort((left, right) => (conversationActivity(right) - conversationActivity(left))
-          || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
-      const rows: UnansweredQuestionRow[] = [];
-      const unchecked: UnansweredConversation[] = [];
-      for (let index = 0; index < candidates.length; index += 1) {
-        const conversation = candidates[index]!;
-        if (now() >= deadline) {
-          for (const rest of candidates.slice(index)) {
-            unchecked.push({ agentId: rest.id, title: rest.title ?? null });
-          }
-          break;
-        }
-        const pending = sharedLoad(agents, conversation, useCache, now, budgetMs);
-        let loaded: Loaded | null;
-        try {
-          loaded = await withinDeadline(pending.promise, deadline, now);
-        } catch {
-          loaded = null;
-        }
-        if (loaded === null) {
-          // The deadline won: this read must not be reused by the next poll, and a late
-          // settle must not write a cache entry this answer could not vouch for.
-          abandonRead(pending);
-        }
-        if (loaded === null || !loaded.checked) {
-          unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });
-          continue;
-        }
-        if (!loaded.reply) continue;
-        rows.push({
-          agentId: conversation.id,
-          title: conversation.title ?? null,
-          askedAt: loaded.reply.at,
-          questionCount: loaded.reply.questionCount,
-          firstQuestionTitle: loaded.reply.firstQuestionTitle,
-        });
-      }
+      const scan = await scanUnansweredQuestions({
+        paseo: context.paseo,
+        now,
+        budgetMs: options.budgetMs ?? UNANSWERED_BUDGET_MS,
+        cache: useCache,
+        timers: options.timers,
+      });
+      // The reply's text hash is an internal identity; it never crosses to the screen.
       return {
-        rows: sortUnansweredRows(rows),
-        unchecked,
-        directoryPartial,
-        unsupported: false,
-        readMs: Math.max(0, now() - started),
+        rows: scan.rows.map(row => ({
+          agentId: row.agentId,
+          title: row.title,
+          askedAt: row.askedAt,
+          questionCount: row.questionCount,
+          firstQuestionTitle: row.firstQuestionTitle,
+        })),
+        unchecked: scan.unchecked,
+        directoryPartial: scan.directoryPartial,
+        unsupported: scan.unsupported,
+        readMs: scan.readMs,
       };
     });
     return true;

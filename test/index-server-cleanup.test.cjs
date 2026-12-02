@@ -15,7 +15,7 @@ function createHome(t) {
   return home;
 }
 
-test("stopping the plugin removes the hook, clears the timer and forgets the handle", t => {
+test("stopping the plugin removes the hook, clears the timer and forgets the handle", async t => {
   const home = createHome(t);
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -47,18 +47,34 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
 
   let removed = false;
   const hooks = [];
+  let hookHandler = null;
   const cleanup = server.default({
-    registerSettings: () => ({}),
+    registerSettings: () => ({
+      read: async () => ({ status: "invalid", revision: "0", error: "not read here" }),
+    }),
     handle: () => {},
-    addHook(name) {
+    addHook(name, handler) {
       hooks.push(name);
+      hookHandler = handler;
       return () => { removed = true; };
     },
   });
 
   assert.deepEqual(hooks, ["agent.turn.after"]);
-  assert.deepEqual(scheduled, [60_000], "the first run waits a minute and nothing else");
+  assert.deepEqual(scheduled, [60_000, 15_000],
+    "the archive waits a minute and the first question scan fifteen seconds");
   assert.equal(typeof cleanup, "function");
+
+  // A child or background agent's turn adds no scan; a top-level turn adds one 2s scan.
+  const turnContext = { paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } } };
+  assert.equal(typeof hookHandler, "function");
+  await hookHandler({ agent: { id: "child", parentAgentId: "parent", background: false } }, turnContext);
+  assert.equal(scheduled.length, 2, "a child agent's turn does not schedule a scan");
+  await hookHandler({ agent: { id: "helper", parentAgentId: null, background: true } }, turnContext);
+  assert.equal(scheduled.length, 2, "a background agent's turn does not schedule a scan");
+  await hookHandler({ agent: { id: "top", parentAgentId: null, background: false } }, turnContext);
+  assert.equal(scheduled.length, 3);
+  assert.equal(scheduled[2], 2_000, "a top-level turn schedules the extra scan");
 
   // A host handle that the RPC path remembered goes away with the plugin.
   handle.rememberPaseo({ agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } });
@@ -66,6 +82,7 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
 
   cleanup();
   assert.equal(removed, true, "the hook registration was removed");
-  assert.deepEqual(cleared, [{ stub: 1 }], "the pending timer was cleared");
+  assert.deepEqual(cleared, [{ stub: 1 }, { stub: 2 }, { stub: 3 }],
+    "the archive timer, the loop timer and the turn-end timer were all cleared");
   assert.equal(handle.currentPaseo(), null, "the host handle did not outlive the plugin");
 });

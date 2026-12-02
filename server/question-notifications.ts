@@ -1,0 +1,519 @@
+import { createHash } from "node:crypto";
+import type { PaseoApi } from "@getpaseo/client";
+import type { PluginNotificationSendInput, PluginNotificationSendResult } from "@getpaseo/plugin/server";
+import {
+  QUESTION_NOTIFICATION_BUDGET_MS,
+  QUESTION_NOTIFICATION_FIRST_DELAY_MS,
+  QUESTION_NOTIFICATION_INTERVAL_MS,
+  QUESTION_NOTIFICATION_MAX_ATTEMPTS,
+  QUESTION_NOTIFICATION_MAX_CONVERSATIONS,
+  QUESTION_NOTIFICATION_SEEN_LIMIT,
+  QUESTION_NOTIFICATION_SEND_TIMEOUT_MS,
+  QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
+  formatQuestionNotification,
+  questionNotificationDismissed,
+  questionNotificationKey,
+  questionNotificationLanguage,
+  questionNotificationsEnabled,
+  questionWasWaitingBefore,
+  selectNewQuestionRows,
+  type QuestionNotificationLanguage,
+  type QuestionNotificationRow,
+} from "../shared/question-notifications";
+import { QuestionNotificationState } from "./question-notification-state";
+import {
+  relistLastUserMessages,
+  scanUnansweredQuestions,
+  type DeadlineTimers,
+  type UnansweredScanRow,
+} from "./unanswered-questions";
+
+/**
+ * The background sender behind "question notifications".
+ *
+ * The rules are the header comment of `shared/question-notifications.ts`. This module is the
+ * host side: it reuses the unanswered-questions scan (one latest page per conversation, the
+ * same option-card reader, the same seven-day scope) and adds only the send, the identity of
+ * one reply, and the schedule.
+ */
+
+export interface QuestionNotificationSettings {
+  /** False only when the person stored an explicit off. */
+  enabled: boolean;
+  language: QuestionNotificationLanguage;
+  dismissed: readonly { agentId: string; at: number }[];
+}
+
+/** The subset of the host settings this feature reads. */
+export function questionNotificationSettings(preferences: {
+  showQuestionNotifications?: unknown;
+  notificationLanguage?: unknown;
+  dismissedOptionReplies?: readonly { agentId: string; at: number }[];
+} | null | undefined): QuestionNotificationSettings {
+  return {
+    enabled: questionNotificationsEnabled(preferences?.showQuestionNotifications),
+    language: questionNotificationLanguage(preferences?.notificationLanguage),
+    dismissed: preferences?.dismissedOptionReplies ?? [],
+  };
+}
+
+export type QuestionNotificationTimers = DeadlineTimers;
+
+export interface QuestionNotificationsOptions {
+  /** The host handle the plugin last saw; null before the first turn or history call. */
+  paseo: () => PaseoApi | null | undefined;
+  /** Resolves null when the settings cannot be read (rule 8: no send). */
+  readSettings: () => Promise<QuestionNotificationSettings | null>;
+  send: (input: PluginNotificationSendInput) => Promise<PluginNotificationSendResult>;
+  now?: () => number;
+  /** The instant the plugin started; defaults to `now()`. Tests pin it. */
+  startedAt?: number;
+  timers?: QuestionNotificationTimers;
+  budgetMs?: number;
+  /** Test override: cap one scan's read window even on the first scan (rule 10). */
+  maxConversations?: number;
+  intervalMs?: number;
+  firstDelayMs?: number;
+  triggerDelayMs?: number;
+  maxAttempts?: number;
+  sendTimeoutMs?: number;
+  /**
+   * Rule 4's identity file. Production passes `questionNotificationStateFile()`; null (the
+   * default) keeps the set in memory, which every unit test that does not exercise a restart
+   * wants, and which must never touch the person's real Paseo home.
+   */
+  stateFile?: string | null;
+  /** Coalesce several changes in one scan into one file write. */
+  stateWriteDebounceMs?: number;
+  /** Test hook: the state file's byte writer, so a test can fail a write. */
+  stateWriteFile?: (path: string, contents: string) => Promise<void>;
+  log?: (message: string, error?: unknown) => void;
+}
+
+export type QuestionNotificationRunStatus =
+  | "sent"
+  | "idle"
+  | "no-host"
+  | "settings"
+  | "disabled"
+  | "unsupported"
+  | "error";
+
+export interface QuestionNotificationRun {
+  status: QuestionNotificationRunStatus;
+  /** Waiting question sets the scan read. */
+  waiting: number;
+  /** Rows that passed the baseline, seen and dismissal rules. */
+  fresh: number;
+}
+
+/** One scan request: a turn ended, so the directory must be listed again (rules 4 and 10). */
+export interface QuestionNotificationRequest {
+  /** The agent whose turn just ended, when the trigger names exactly one. */
+  requireAgentId?: string;
+  /** A turn ended but no single agent can be named: the listing is still not reused. */
+  freshDirectory?: boolean;
+}
+
+export interface QuestionNotifications {
+  /** One scan; two calls never overlap (the second shares the first answer). */
+  runOnce(options?: QuestionNotificationRequest): Promise<QuestionNotificationRun>;
+  /** Ask for one extra scan shortly after a turn ends; coalesced. */
+  scheduleSoon(agentId?: string): void;
+  /** Write any pending identity change now; a test uses it between two instances. */
+  flushState(): Promise<void>;
+  start(): void;
+  stop(): void;
+  readonly started: boolean;
+}
+
+function defaultLog(message: string, error?: unknown): void {
+  try {
+    console.warn(`[clear-chat] ${message}`, error ?? "");
+  } catch {
+    // Logging must never take the plugin down.
+  }
+}
+
+/**
+ * Race one host send against its deadline. `null` means the host did not answer in time;
+ * the send keeps running in the host, but this loop does not wait for it and the next
+ * scan is still scheduled. A late answer is ignored.
+ */
+function withinSendDeadline(
+  promise: Promise<PluginNotificationSendResult>,
+  timers: QuestionNotificationTimers,
+  timeoutMs: number,
+): Promise<PluginNotificationSendResult | null> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = timers.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, timeoutMs);
+    promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        timers.clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        timers.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Rule 4: the host's dedup key must name the reply, not the page instant a replay rewrites,
+ * and the host rejects a key over 128 characters. A digest of the reply identity is 64 hex
+ * characters whatever the agent id looks like; after 60 seconds the identity set, not the
+ * host window, is what stops a repeat.
+ */
+function hostDedupKey(row: QuestionNotificationRow): string {
+  return `q:${createHash("sha256").update(questionNotificationKey(row)).digest("hex")}`;
+}
+
+export function createQuestionNotifications(
+  options: QuestionNotificationsOptions,
+): QuestionNotifications {
+  const now = options.now ?? Date.now;
+  const timers: QuestionNotificationTimers = options.timers ?? {
+    setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+    clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+  };
+  const log = options.log ?? defaultLog;
+  const budgetMs = options.budgetMs ?? QUESTION_NOTIFICATION_BUDGET_MS;
+  const maxConversations = options.maxConversations;
+  const intervalMs = options.intervalMs ?? QUESTION_NOTIFICATION_INTERVAL_MS;
+  const firstDelayMs = options.firstDelayMs ?? QUESTION_NOTIFICATION_FIRST_DELAY_MS;
+  const triggerDelayMs = options.triggerDelayMs ?? QUESTION_NOTIFICATION_TRIGGER_DELAY_MS;
+  const maxAttempts = options.maxAttempts ?? QUESTION_NOTIFICATION_MAX_ATTEMPTS;
+  const sendTimeoutMs = options.sendTimeoutMs ?? QUESTION_NOTIFICATION_SEND_TIMEOUT_MS;
+  // Rule 3: every reply at or before this instant was already there when this process began.
+  const startedAt = options.startedAt ?? now();
+  // Rules 3 and 4: identities seen or notified, kept in the plugin data directory.
+  const state = new QuestionNotificationState({
+    file: options.stateFile ?? null,
+    limit: QUESTION_NOTIFICATION_SEEN_LIMIT,
+    writeDebounceMs: options.stateWriteDebounceMs,
+    writeFile: options.stateWriteFile,
+    log,
+    timers,
+  });
+  /** Set once the state file has been read; null until the first scan. */
+  let stateLoaded: Promise<void> | null = null;
+  /** Failed send attempts per reply key (rule 9). */
+  const attempts = new Map<string, number>();
+  let inFlight: Promise<QuestionNotificationRun> | null = null;
+  let started = false;
+  let stopped = false;
+  let loopTimer: unknown = null;
+  let triggerTimer: unknown = null;
+  /** The agent whose turn asked for the next scan, when exactly one turn was coalesced. */
+  let triggerAgentId: string | undefined;
+
+  const ensureStateLoaded = async (): Promise<void> => {
+    if (stateLoaded === null) stateLoaded = state.load();
+    await stateLoaded;
+    // Rule 3: the install instant is recorded once and read back on every later process, so
+    // an old question the first run never read is still recognised after a restart.
+    if (state.installedAt === null) state.setInstalledAt(startedAt);
+  };
+
+  const remember = (
+    row: QuestionNotificationRow,
+    pinnedKeys?: ReadonlySet<string>,
+  ): void => {
+    state.remember(row, pinnedKeys);
+  };
+
+  const forget = (row: QuestionNotificationRow): void => {
+    state.forget(row);
+  };
+
+  /**
+   * Rule 4: the directory listing is a snapshot taken when the scan started. A reply that
+   * ended after that instant may answer a user message the snapshot does not carry, and that
+   * instant is part of the reply's identity; stamping it from the snapshot would announce the
+   * same reply again at the next listing. Rows like that are re-stamped from one more listing,
+   * shared by all of them (at most one per scan).
+   *
+   * A row the second listing does not name, or every row when that listing fails, is deferred:
+   * it is neither stamped nor sent this scan, and its conversation keeps its identities, the
+   * way an unchecked read does. The page instant only decides whether to look again; it never
+   * enters the identity.
+   */
+  const restampAfterListing = async (
+    paseo: PaseoApi,
+    rows: readonly UnansweredScanRow[],
+    listedAt: number | null,
+  ): Promise<{ rows: UnansweredScanRow[]; deferred: ReadonlySet<string> }> => {
+    const deferred = new Set<string>();
+    if (listedAt === null) return { rows: [...rows], deferred };
+    const stale = rows.filter(row => row.askedAt > listedAt);
+    if (stale.length === 0) return { rows: [...rows], deferred };
+    let stamps: Map<string, number | null> | null = null;
+    try {
+      stamps = await relistLastUserMessages(paseo, stale.map(row => row.agentId), {
+        now,
+        timers,
+        budgetMs,
+      });
+    } catch (error) {
+      log("could not list the conversation directory again for question notifications", error);
+    }
+    const refreshed: UnansweredScanRow[] = [];
+    for (const row of rows) {
+      if (row.askedAt <= listedAt) {
+        refreshed.push(row);
+        continue;
+      }
+      if (stamps === null || !stamps.has(row.agentId)) {
+        deferred.add(row.agentId);
+        continue;
+      }
+      refreshed.push({ ...row, lastUserMessageAt: stamps.get(row.agentId) ?? null });
+    }
+    return { rows: refreshed, deferred };
+  };
+
+  const giveUp = async (rows: readonly QuestionNotificationRow[]): Promise<void> => {
+    for (const row of rows) {
+      const key = questionNotificationKey(row);
+      const count = (attempts.get(key) ?? 0) + 1;
+      attempts.set(key, count);
+      if (count >= maxAttempts) {
+        // Keep it seen: a broken sender must not retry this reply forever.
+        remember(row);
+        attempts.delete(key);
+      } else {
+        forget(row);
+      }
+    }
+    await state.flush();
+  };
+
+  const deliver = async (
+    rows: QuestionNotificationRow[],
+    settings: QuestionNotificationSettings,
+    waitingKeys: ReadonlySet<string>,
+  ): Promise<QuestionNotificationRun> => {
+    // Rule 10: the plugin may have stopped while this scan was reading; a stopped plugin
+    // must not ask the host for a notification, and its memory is gone anyway.
+    if (stopped) return { status: "idle", waiting: rows.length, fresh: 0 };
+    const notification = formatQuestionNotification(rows, settings.language);
+    if (!notification) return { status: "idle", waiting: rows.length, fresh: 0 };
+    // Rule 4: put the identities in before the host is asked, so a second scan cannot send
+    // them; the file is flushed first so a restart between the write and the send still
+    // recognises them.
+    for (const row of rows) remember(row, waitingKeys);
+    await state.flush();
+    // Rule 10: stop() can land while the identity file is being written; the plugin must not
+    // ask the host for a notification after it stopped. Withdraw the identities this send
+    // recorded and write that back, so the next start announces the reply instead of
+    // treating it as seen forever.
+    if (stopped) {
+      for (const row of rows) forget(row);
+      await state.flush();
+      return { status: "idle", waiting: rows.length, fresh: 0 };
+    }
+    const first = rows[0]!;
+    const key = hostDedupKey(first);
+    let result: PluginNotificationSendResult | null;
+    try {
+      result = await withinSendDeadline(
+        options.send({
+          title: notification.title,
+          body: notification.body,
+          key,
+          open: { type: "agent", agentId: notification.agentId },
+        }),
+        timers,
+        sendTimeoutMs,
+      );
+    } catch (error) {
+      log("a question notification could not be sent", error);
+      await giveUp(rows);
+      return { status: "error", waiting: rows.length, fresh: rows.length };
+    }
+    if (result === null) {
+      // Rule 9: a host that never answers is a failed attempt, not a stuck loop.
+      log("a question notification send did not answer in time");
+      await giveUp(rows);
+      return { status: "error", waiting: rows.length, fresh: rows.length };
+    }
+    if (result.status === "sent" || result.status === "deduplicated") {
+      for (const row of rows) attempts.delete(questionNotificationKey(row));
+      return { status: "sent", waiting: rows.length, fresh: rows.length };
+    }
+    // Rule 9: one log line, no retry now; a later scan may try once more.
+    log(`a question notification was not sent (${result.status})`);
+    await giveUp(rows);
+    return { status: "error", waiting: rows.length, fresh: rows.length };
+  };
+
+  const scan = async (request?: QuestionNotificationRequest): Promise<QuestionNotificationRun> => {
+    const paseo = options.paseo();
+    if (!paseo) return { status: "no-host", waiting: 0, fresh: 0 };
+    let settings: QuestionNotificationSettings | null;
+    try {
+      settings = await options.readSettings();
+    } catch (error) {
+      log("could not read the settings for question notifications", error);
+      return { status: "settings", waiting: 0, fresh: 0 };
+    }
+    if (!settings) return { status: "settings", waiting: 0, fresh: 0 };
+    if (!settings.enabled) return { status: "disabled", waiting: 0, fresh: 0 };
+    await ensureStateLoaded();
+    const result = await scanUnansweredQuestions({
+      paseo,
+      now,
+      budgetMs,
+      cache: true,
+      // Rule 10: every scan reads at most the 40 most recently active conversations. Rule 3
+      // no longer needs a first scan that reads every candidate: a waiting reply is judged
+      // by identity (state file) or by `lastUserMessageAt` when its conversation is read.
+      limit: maxConversations ?? QUESTION_NOTIFICATION_MAX_CONVERSATIONS,
+      timers,
+      requireAgentId: request?.requireAgentId,
+      freshDirectory: request?.freshDirectory,
+    });
+    if (result.unsupported) return { status: "unsupported", waiting: 0, fresh: 0 };
+    // Rule 10: stop() landed while the scan was reading; nothing may be sent from here.
+    if (stopped) return { status: "idle", waiting: 0, fresh: 0 };
+    // A directory that only partly listed, or a conversation whose read did not finish, is
+    // named once in the log: silence would look like "no questions" instead of "not checked".
+    if (result.directoryPartial) {
+      log("the conversation directory was only partly listed; some conversations were not checked");
+    }
+    if (result.unchecked.length > 0) {
+      log(`${result.unchecked.length} conversation(s) could not be read this scan`);
+    }
+    // Rule 4: a reply that ended after the directory snapshot is stamped from one more
+    // listing before it is remembered or sent, so its identity never carries a message from
+    // before its own turn. A reply that cannot be re-stamped waits for the next scan.
+    const waiting = result.rows.length;
+    const { rows, deferred } = await restampAfterListing(paseo, result.rows, result.listedAt);
+    // Rule 4: a conversation whose latest page was read successfully and whose latest reply is
+    // no longer the waiting reply we stored releases its old identities, so the same words
+    // asked again later are a new question. A failed or unchecked read releases nothing; a
+    // deferred row is the same, because its current identity is not known yet.
+    const waitingByAgent = new Map(
+      rows.map(row => [row.agentId, questionNotificationKey(row)] as const),
+    );
+    for (const agentId of result.checkedConversations) {
+      if (deferred.has(agentId)) continue;
+      state.pruneConversation(agentId, waitingByAgent.get(agentId) ?? null);
+    }
+    const waitingKeys = new Set(waitingByAgent.values());
+    // Rule 3: a waiting reply whose conversation's last user message is null or at or
+    // before the install instant was already there when the plugin was installed; remember
+    // it and do not send it. This runs on every start, not only the first one, so a question
+    // the first run never read (the 41st, or any conversation outside that scan's window)
+    // stays a baseline after a restart.
+    const installedAt = state.installedAt ?? startedAt;
+    const candidates: QuestionNotificationRow[] = [];
+    for (const row of rows) {
+      if (questionWasWaitingBefore(row.lastUserMessageAt, installedAt)) {
+        remember(row, waitingKeys);
+        continue;
+      }
+      // Rule 2: a dismissed card is seen, not merely skipped for this scan. The dismissal is
+      // keyed by the page's reply instant, which a replay rewrites, so the identity is
+      // recorded as well; otherwise the same card would be announced after a restart.
+      if (questionNotificationDismissed(row, settings.dismissed)) {
+        remember(row, waitingKeys);
+        continue;
+      }
+      candidates.push(row);
+    }
+    const fresh = selectNewQuestionRows(candidates, {
+      seen: state,
+      dismissed: settings.dismissed,
+    });
+    if (fresh.length === 0) {
+      await state.flush();
+      return { status: "idle", waiting, fresh: 0 };
+    }
+    return deliver(fresh, settings, waitingKeys);
+  };
+
+  const runOnce = (request?: QuestionNotificationRequest): Promise<QuestionNotificationRun> => {
+    if (inFlight) return inFlight;
+    const run = (async () => {
+      try {
+        return await scan(request);
+      } catch (error) {
+        log("the question notification scan failed", error);
+        return { status: "error" as const, waiting: 0, fresh: 0 };
+      }
+    })();
+    inFlight = run;
+    void run.finally(() => {
+      if (inFlight === run) inFlight = null;
+    });
+    return run;
+  };
+
+  const runLoop = async (): Promise<void> => {
+    if (stopped) return;
+    await runOnce();
+    if (stopped) return;
+    loopTimer = timers.setTimeout(() => {
+      loopTimer = null;
+      void runLoop();
+    }, intervalMs);
+  };
+
+  return {
+    runOnce,
+    flushState: () => state.flush(),
+    scheduleSoon(agentId?: string) {
+      if (!started || stopped) return;
+      if (triggerTimer !== null) {
+        // A second turn inside the window: no single agent can be named, but the directory
+        // is still listed again, so no reply is stamped with a message from before its turn.
+        triggerAgentId = undefined;
+        return;
+      }
+      triggerAgentId = agentId;
+      triggerTimer = timers.setTimeout(() => {
+        const requestedAgent = triggerAgentId;
+        triggerAgentId = undefined;
+        triggerTimer = null;
+        void runOnce({ requireAgentId: requestedAgent, freshDirectory: true });
+      }, triggerDelayMs);
+    },
+    start() {
+      if (started || stopped) return;
+      started = true;
+      loopTimer = timers.setTimeout(() => {
+        loopTimer = null;
+        void runLoop();
+      }, firstDelayMs);
+    },
+    stop() {
+      stopped = true;
+      started = false;
+      triggerAgentId = undefined;
+      state.stop();
+      if (loopTimer !== null) {
+        timers.clearTimeout(loopTimer);
+        loopTimer = null;
+      }
+      if (triggerTimer !== null) {
+        timers.clearTimeout(triggerTimer);
+        triggerTimer = null;
+      }
+    },
+    get started() {
+      return started;
+    },
+  };
+}

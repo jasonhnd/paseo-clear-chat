@@ -19,6 +19,8 @@ import {
   getStoredAnswerDraft,
   storeAnswerDraft,
   clearStoredAnswerDraft,
+  rememberNotificationLanguage,
+  discardPendingNotificationLanguage,
   subscribeEnhancerPreferences,
 } from "./client/preferences";
 import { subscribeOptionSession } from "./client/option-session";
@@ -79,7 +81,19 @@ export default function contribute(client: PluginClientContext) {
 
 function registerClient(client: PluginClientContext) {
   setOptionSender((agentId, text) => client.paseo.agents.ref(agentId).send(text));
-  void initializeEnhancerPreferences((contract, input) => client.rpc(contract, input));
+  // A connected client seeds a missing notification language with its own interface
+  // language; a stored value is never overwritten here (rule 6). The seed waits for the
+  // first settings read so it sees the stored value it must not replace, and a failed read
+  // seeds nothing: without the stored value it cannot know whether it would overwrite one.
+  void initializeEnhancerPreferences((contract, input) => client.rpc(contract, input))
+    .then(() => {
+      if (!areEnhancerPreferencesReady()) return;
+      return rememberNotificationLanguage(client.i18n?.locale);
+    })
+    .catch(() => { /* The settings error is shown on the settings page. */ });
+  // The notification language is stored when the interface language really changes, not on
+  // every connect: two clients with different languages must not flip the value on load.
+  const stopNotificationLanguage = watchNotificationLanguage(client);
   // Drafts of an unfinished answer card live in host settings, one entry per card.
   setAnswerDraftStore({ read: getStoredAnswerDraft, write: storeAnswerDraft, clear: clearStoredAnswerDraft });
   // Open-question counts are stored on the agent so a later surface can list them.
@@ -114,11 +128,34 @@ function registerClient(client: PluginClientContext) {
   const stopMyMessagesScreen = registerMyMessagesScreen(client);
 
   return () => {
+    stopNotificationLanguage();
+    discardPendingNotificationLanguage();
     stopAnswerPill();
     abortSendHolds();
     setOptionSender(null);
     return stopMyMessagesScreen();
   };
+}
+
+/**
+ * Store the notification language when the host's app language changes. The public i18n
+ * type only exposes `locale`; the runtime behind it is a translation runtime with a
+ * subscribe method, so the method is feature-detected instead of assumed.
+ */
+function watchNotificationLanguage(client: PluginClientContext): () => void {
+  const i18n = client.i18n as unknown as {
+    locale?: string;
+    subscribe?: (listener: () => void) => () => void;
+  } | undefined;
+  if (!i18n || typeof i18n.subscribe !== "function") return () => {};
+  let last = i18n.locale;
+  const stop = i18n.subscribe(() => {
+    const next = i18n.locale;
+    if (next === last) return;
+    last = next;
+    void rememberNotificationLanguage(next, { explicit: true });
+  });
+  return typeof stop === "function" ? stop : () => {};
 }
 
 /**

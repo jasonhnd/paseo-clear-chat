@@ -13,6 +13,10 @@
     "sendHold": {
       "label": "Hold sends for 5 seconds so you can undo",
       "description": "The answer leaves after the countdown, or right away when you choose Send now."
+    },
+    "questionNotifications": {
+      "label": "Notify me when a reply asks lettered questions",
+      "description": "Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked."
     }
   },
   "startup": {

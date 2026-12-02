@@ -48,8 +48,20 @@ import { parseOptionQuestions } from "./option-questions";
  *    known, else the generic partial sentence.
  * 6. Budget: one latest-page read per candidate and 1.5 seconds is a hard ceiling for the
  *    whole answer. The directory listing and every timeline read are raced against the
- *    deadline; a timeline read that loses is named in `unchecked`, and a directory listing
- *    that loses leaves `directoryPartial` true. The cache key is the page fingerprint
+ *    deadline, and at most four reads run at once across the whole process: this RPC and the
+ *    notification scan share the same four lanes, and time a scan spends queued for a lane
+ *    counts against its own deadline. A lane belongs to the host read, not to the answer that
+ *    asked for it: a read the answer stopped waiting for keeps its lane until the host answers
+ *    it or the host's own request timeout ends, and a later scan shares that same read instead
+ *    of starting a duplicate, so two overlapping scans never put more than four reads on the
+ *    daemon and a hung conversation occupies one lane, not one per scan. One read may take at
+ *    most one second (less when the deadline is nearer), so a read that hangs occupies one lane
+ *    while the other lanes keep reading the candidates behind it. A read that hits its cap is
+ *    named in `unchecked`, its conversation moves behind the others for the next minute, and
+ *    the answer stops waiting for it rather than reusing it. A candidate the deadline leaves
+ *    unread, including one the cooldown moved behind the others, is named in `unchecked` too.
+ *    A directory listing that loses leaves `directoryPartial` true. The cache key is the page
+ *    fingerprint
  *    (last row's host identity, timestamp, page count and host epoch) plus a hash of the
  *    last agent reply's text, so an unchanged page is not parsed again but an in-place
  *    rewrite is. A refresh that fails keeps the last rows and marks them stale instead of
@@ -62,6 +74,12 @@ import { parseOptionQuestions } from "./option-questions";
 export const UNANSWERED_ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60_000;
 /** One latest-page read per candidate; the whole answer stops at this budget. */
 export const UNANSWERED_BUDGET_MS = 1500;
+/** Longest one timeline read may take, unless the whole answer's deadline is nearer. */
+export const UNANSWERED_READ_CAP_MS = 1_000;
+/** Timeline reads one scan may run at the same time. */
+export const UNANSWERED_READ_LANES = 4;
+/** A conversation whose read hit its cap is read behind the others for this long. */
+export const UNANSWERED_READ_RETRY_MS = 60_000;
 /** Conversations kept in the fingerprint cache, mirroring the timeline search cache. */
 export const UNANSWERED_CACHE_LIMIT = 64;
 /** Longest first-question title the row shows before an ellipsis. */
@@ -206,7 +224,7 @@ export function visibleUnansweredRows(
 }
 
 /** Longest wait first; the conversation id breaks a tie so two polls agree. */
-export function sortUnansweredRows(rows: readonly UnansweredQuestionRow[]): UnansweredQuestionRow[] {
+export function sortUnansweredRows<T extends UnansweredQuestionRow>(rows: readonly T[]): T[] {
   return [...rows].sort((left, right) => left.askedAt - right.askedAt
     || (left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0));
 }

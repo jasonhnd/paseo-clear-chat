@@ -13,6 +13,10 @@
     "sendHold": {
       "label": "发送前留 5 秒撤销",
       "description": "倒计时结束后才发出，也可以点「立即发送」马上发出。"
+    },
+    "questionNotifications": {
+      "label": "回复里有字母选项题时通知我",
+      "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。"
     }
   },
   "startup": {

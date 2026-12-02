@@ -13,6 +13,7 @@ import {
   updateEnhancerPreferences,
   useEnhancerPreferences,
   useEnhancerPreferencesError,
+  rememberNotificationLanguage,
 } from "./preferences";
 
 // Paseo bundles SVG imports as text, so malformed JSON can be handled here.
@@ -162,9 +163,13 @@ function ToggleRow({
 
 /** Settings content mounted by Paseo under the selected host's Plugin settings. */
 export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
-  const { t } = useTranslation(messages);
+  const { t, locale } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
   const storageError = useEnhancerPreferencesError();
+  // Opening the settings page is an explicit visit by a person whose language is known;
+  // this is the one place a connect-time language write is acceptable. A language switch
+  // while the page is open also lands here through `locale`.
+  useEffect(() => { void rememberNotificationLanguage(locale, { explicit: true }); }, [locale]);
   const tokens = useMemo(
     () => buildThemeTokens(theme.colors, preferences),
     [preferences, theme.colors],
@@ -217,6 +222,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           description={t("settings.sendHold.description")}
           value={preferences.sendHold !== false}
           onChange={(sendHold) => updateEnhancerPreferences({ sendHold })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
+          title={t("settings.questionNotifications.label")}
+          description={t("settings.questionNotifications.description")}
+          value={preferences.showQuestionNotifications !== false}
+          onChange={(showQuestionNotifications) => updateEnhancerPreferences({ showQuestionNotifications })}
           tokens={tokens}
           first={false}
         />

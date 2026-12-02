@@ -7,6 +7,8 @@ import type { HistoryConversation } from "./history-reader";
  * It is the same directory the "What I said" screen reads: every agent the daemon will list,
  * archived included, one page at a time. Unlike that screen, this never stops early on
  * "older than today" — the calendar asks about all of history, so every page is walked.
+ * Callers that only look at recent, live conversations can ask for no archived entries and
+ * for the walk to stop at the end of their activity window; the unseen-question scan does.
  * Child agents are skipped: their work belongs to the parent conversation, and a sub-agent
  * reuses no Hermes session of its own to count.
  *
@@ -29,14 +31,29 @@ export interface HistoryConversationList {
   directoryPartial: boolean;
 }
 
-export async function listHistoryConversations(paseo: PaseoApi): Promise<HistoryConversationList> {
+export interface HistoryConversationOptions {
+  /** The history screens read archived conversations too; the unseen-question scan does not. */
+  includeArchived?: boolean;
+  /**
+   * Stop paging once a page ends before this instant. The directory is sorted by the host's
+   * update stamp, newest first, so every later page is older still. Used by callers with a
+   * rolling activity window; the history screens leave it unset and walk every page.
+   */
+  notBefore?: number;
+}
+
+export async function listHistoryConversations(
+  paseo: PaseoApi,
+  options: HistoryConversationOptions = {},
+): Promise<HistoryConversationList> {
+  const includeArchived = options.includeArchived !== false;
   const found = new Map<string, HistoryConversation>();
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   let directoryPartial = false;
   for (let page = 0; page < PAGE_LIMIT; page += 1) {
     const result = await paseo.agents.list({
-      filter: { includeArchived: true },
+      filter: { includeArchived },
       sort: [{ key: "updated_at", direction: "desc" }],
       page: cursor === undefined ? { limit: PAGE_SIZE } : { limit: PAGE_SIZE, cursor },
     });
@@ -57,6 +74,7 @@ export async function listHistoryConversations(paseo: PaseoApi): Promise<History
       });
     }
     if (!result.pageInfo?.hasMore) break;
+    if (options.notBefore !== undefined && pageEndsBefore(result.entries, options.notBefore)) break;
     if (page + 1 === PAGE_LIMIT) {
       directoryPartial = true;
       break;
@@ -69,6 +87,20 @@ export async function listHistoryConversations(paseo: PaseoApi): Promise<History
     cursor = next;
   }
   return { conversations: [...found.values()], directoryPartial };
+}
+
+/**
+ * True when the page's last entry is stamped before `instant`. The host sorts newest first,
+ * so no later page can hold a newer entry. An unreadable stamp is not proof, so the walk
+ * keeps going instead of stopping on it.
+ */
+function pageEndsBefore(
+  entries: readonly { agent?: { updatedAt?: string } }[],
+  instant: number,
+): boolean {
+  const last = entries[entries.length - 1]?.agent;
+  const at = Date.parse(last?.updatedAt ?? "");
+  return Number.isFinite(at) && at < instant;
 }
 
 function lastActiveAt(agent: { lastUserMessageAt?: string | null; updatedAt?: string }): number {

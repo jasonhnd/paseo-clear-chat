@@ -29,7 +29,7 @@ const focusCardKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
 // The host opens a composer pill in a popover capped at 440 px (host `PluginPopoverSurface`).
 // Its body pads 12 px a side and the scroll content adds 4 px top and bottom, so the card may
 // use 408 px. A short window is clamped by the host to `windowHeight - 16` before that padding
-// is removed (`menu-overlay.tsx:122-129` in both host v0.16.2 and v0.17.1).
+// is removed (`menu-overlay.tsx:122-129` in the older hosts this layout was checked against).
 export function popoverCardMaxHeight(windowHeight: number): number {
   // Below roughly 117 px the footer itself no longer fits; such a window is not supported.
   if (!Number.isFinite(windowHeight)) return 408;

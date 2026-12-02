@@ -6,88 +6,43 @@
 
 <h1 align="center">Clear Chat</h1>
 
-<p align="center">Clear Chat is a plugin for <a href="https://paseo.sh">Paseo</a>. It keeps the answer card: when a reply asks lettered questions, the card lets you pick an option or write your own, preview the answer, and send it. <b>What I said</b> is a calendar of the days you typed, with a search over everything you typed, a record of the decisions you made, and the list of questions still waiting for an answer. Each row still has <b>Copy</b> and <b>Quote</b>, and pressing a row opens the conversation. Clear Chat does not draw the conversation. For the conversation view, use the separate plugin <a href="https://paseo.sh/plugins/roundreddot/better-paseo">Better Paseo</a>.</p>
+<p align="center">Clear Chat is a plugin for <a href="https://paseo.sh">Paseo</a>. It keeps the answer card: when a reply asks lettered questions, the card lets you pick an option or write your own, preview the answer, and send it. When a reply is still waiting for an answer, Paseo can send one notification that names the conversation, and pressing it opens that conversation. <b>What I said</b> is a calendar of the days you typed, with a search over everything you typed, a record of the decisions you made, and the list of questions still waiting for an answer. Each row still has <b>Copy</b> and <b>Quote</b>, and pressing a row opens the conversation. Clear Chat does not draw the conversation. For the conversation view, use the separate plugin <a href="https://paseo.sh/plugins/roundreddot/better-paseo">Better Paseo</a>.</p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases"><img alt="Version 0.18.2.1" src="https://img.shields.io/badge/version-0.18.2.1-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases"><img alt="Version 0.18.2.2" src="https://img.shields.io/badge/version-0.18.2.2-blue"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://paseo.sh"><img alt="Paseo 0.16.0+, tested on 0.18.2" src="https://img.shields.io/badge/Paseo-%3E%3D0.16.0%20%C2%B7%20tested%200.18.2-5b5bd6"></a>
+  <a href="https://paseo.sh"><img alt="Paseo 0.18.0+, tested on 0.18.2" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20tested%200.18.2-5b5bd6"></a>
 </p>
 
 ## This version
 
-Clear Chat 0.18.2.1 follows Paseo 0.18.2: the first three parts of the version are the Paseo version this release is for, and the fourth counts Clear Chat's releases for it. This is the first Clear Chat release for that host. It adds three ways to look at **What I said** — the decisions you made, a search over what you typed, and the questions still waiting for an answer — and four changes to the answer card. The minimum host stays Paseo 0.16.0.
+Clear Chat 0.18.2.2 is the second release for Paseo 0.18.2. It needs Paseo 0.18.0 or later; the previous release needed 0.16.0, and a daemon on Paseo 0.16 or 0.17 stays on that release. It adds one notification when a reply is waiting for an answer, and makes the **Unanswered questions** list read several conversations at once. The rest of the plugin is unchanged.
 
-### The decisions you made
+### A notification when a reply asks questions
 
-**What I said** now keeps a record of the decisions you made, next to the messages. Choose a day and press **Only decisions** above the day's list: the list becomes one card per decision, with the time, the conversation, the question's title, and the option you chose in the option's own words — `You chose B: SQLite`. Anything you wrote after the answer is on the card as `Added: …`. **Copy** copies the whole line; a long option is cut to two lines with **Show more** instead of being cut silently. Pressing the card body opens the conversation.
+When an agent's latest reply asks lettered questions and nothing you wrote follows it, Paseo now shows one notification, even when you are looking at another conversation. The title names the conversation — `Questions waiting in “Release plan”` — and the body gives the question count and the first question's title: `2 questions · Which rollout should we use?`. Pressing the notification opens that conversation.
 
-The month's calendar marks a day that holds a decision with a small dot in the top-right corner of its cell, and the month panel gains a line under its four numbers: `Decisions this month: 8`. The dot is separate from the heat colour: it says you settled something, not that you typed a lot.
+Several conversations waiting at once are merged into one notification: the title counts them (`2 conversations are waiting for an answer`), the body names the one that has waited longest with its question count and first question, and ends `and 1 more`. A scan sends at most one notification, so a busy minute does not fill the screen.
 
-The past fills in slowly. The plugin keeps yesterday and today current, then walks the conversations active in the last 31 days, twenty per run, newest first; until that sweep has passed a day, the day's list says `Still recording the decisions from these days…` and the month's number ends in `+` so it is not read as a final count. An answer the plugin could not pair with a question is still kept, as `Answered 1C (question not matched)`, and a bare letter that could have meant any of several questions says how many.
+The text follows the app language: English, Simplified Chinese or Japanese, with English when the stored language is unknown. It follows the interface language last stored on the host, not the language of the window you are using now; connecting with another language does not change it, and opening the settings page or switching the app language writes the new value.
 
-Decisions are stored on the daemon host, in the plugin data directory, one file per month. The ledger is not a setting, and it is filled in the background even when this screen has never been opened.
-
-<p align="center">
-  <img width="720" alt="The “Only decisions” filter switched on, showing decision cards with the question, the chosen answer, and a Copy button." src="docs/images/a-01-only-decisions.png">
-</p>
+The switch is **Notify me when a reply asks lettered questions**, in the **Answer card** settings card, below **Hold sends for 5 seconds so you can undo**. It is on when no value is stored. Turning it off stops later notifications; a scan already reading can still send one. It does not mark the waiting replies as seen, so any that are still waiting when you turn it back on can be announced then.
 
 <p align="center">
-  <img width="420" alt="December 2026 calendar with a small decision marker in the Dec 1 cell." src="docs/images/a-03-calendar-decision-mark.png">
-  <img width="420" alt="Month summary showing Messages 5 and Decisions this month: 4." src="docs/images/a-04-month-decisions.png">
+  <img width="760" alt="The Clear Chat setting “Notify me when a reply asks lettered questions”, switched on." src="docs/images/e-01-settings-question-toggle.png">
 </p>
 
-### Search what you said
+Only the latest reply of a conversation is checked, with the same reader as the answer card. A reply is recognised by its conversation, its text and the host's record of the last user message in that conversation. A waiting reply whose conversation has no user message after the plugin was first enabled is treated as old: it is recorded and not announced. That covers a question already waiting when you install Clear Chat, one that was still being written then, and one a schedule or another agent starts later in a conversation you have not written in since; it stays quiet until you write in that conversation again. After that, each reply is announced once. The record in `question-notifications.json` in the plugin data directory keeps a restart from replaying an old question, and a reply that arrived while the daemon was stopped is announced after the restart once the plugin has its host handle, provided the conversation has a user message newer than the first enable. A card dismissed with **Not options** is not announced.
 
-A search box now sits at the top of **What I said**, above the month title. Type at least two characters and pause: the screen asks the daemon and lists the matches, newest first, with a count such as `Found 4`. Each row shows the date and time, the conversation, and your words around the match, highlighted. **Copy** and **Quote** work as in the day's list, and pressing the row opens the conversation.
+Paseo has its own **Agent finished** notice. Clear Chat cannot read or change those preferences, so it does not suppress it: with that notice on, one question reply can show two banners — a generic one and this one, which names the questions.
 
-The date on a row is its own control: press it and the page returns to the calendar on that day. **Escape**, or the **×** in the box, clears the query and brings the calendar back. On a narrow screen the results replace the calendar while a query is active, so the count stays visible.
+### A higher minimum host
 
-A decision is found through its question and the option you chose: a hit that came from a decision carries a **Decision** tag and shows the question and your choice under the snippet. When the same message is both a decision and a message, it is listed once, as the decision.
+Clear Chat 0.18.2.2 declares Paseo 0.18.0 or later, and is built against the 0.18.2 plugin SDK. On a Paseo 0.17.6 daemon the install stops with `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` If your daemon is on Paseo 0.16 or 0.17, stay on the previous release until you update Paseo. The plugin data directory gains one small file, `question-notifications.json`, beside the history archive.
 
-The search is literal: after folding full-width characters to their ordinary forms and ignoring case, the query is looked up as a substring, so `*`, `(` and `.` are ordinary characters. Older messages can be missing: when a conversation's timeline could not be read to its beginning, the top of the results names the conversations that were only partly searched. A month whose messages were kept as counts only cannot be searched, and the month is named.
+### Unanswered questions reads faster
 
-<p align="center">
-  <img width="720" alt="Wide search results for “rollout”: Found 2, with one message hit and one Decision hit." src="docs/images/b-01-search-results-wide.png">
-</p>
-
-<p align="center">
-  <img width="720" alt="A Decision search hit showing the “rollout” match highlighted and “You chose B: Canary”." src="docs/images/b-03-search-decision-hit.png">
-</p>
-
-<p align="center">
-  <img width="340" alt="Narrow-width search for “rollout” with the search box and two matching results." src="docs/images/b-02-search-results-narrow.png">
-</p>
-
-### The questions you have not answered
-
-Under the search box, **What I said** lists the conversations whose latest reply asked lettered questions and where nothing you wrote follows. The header counts conversations, not questions: `Unanswered questions (3)`. A row shows the conversation, the first question's title, how many questions there are, and how long the reply has waited — `Waited 4 min`, in the warning colour at thirty minutes. The longest wait comes first.
-
-Five rows are shown; **N more** opens the rest and **Show less** folds them again, and the header folds the whole block. Pressing a row opens the conversation. A card you dismissed with **Not options** is not listed, and a card whose answer is counting down is not listed either.
-
-Only the latest reply is considered, and only conversations with activity in the last seven days are read; archived conversations and conversations another agent started as a child are out of scope. The answer has a 1.5-second budget: a conversation the budget left unread is counted in `3 conversations were not checked.` instead of being shown as answered.
-
-<p align="center">
-  <img width="760" alt="The Unanswered questions block listing four conversations with wait time and question count." src="docs/images/c-01-unanswered-block.png">
-</p>
-
-<p align="center">
-  <img width="760" alt="The Unanswered questions block after the host stopped, showing “The last refresh failed; this may not be current.”" src="docs/images/c-02-unanswered-stale.png">
-</p>
-
-### The answer card: waited time, a recommended option, and five seconds to undo
-
-The answer card gains four things. The button above the message box now says how long the reply has waited — `0/2 · 4m` — and the panel repeats it as `Waited 4 min`, in the warning colour after thirty minutes. The option an agent marked as recommended carries a **Recommended** label, and opening the panel moves the keyboard focus to it and scrolls it into view. Pressing **Send** holds the message for five seconds: the card reads `Sending in 5s`, with **Undo** and **Send now**. **Undo** keeps your answers and sends nothing; **Send now** sends at once. The hold is on by default and has its own switch on the settings page.
-
-A send is remembered on the host. After a reload the card does not take a message you type later as its answer, and a send the reload cut off says `The last send was interrupted; your answer was not sent.` A send restored in flight is checked against the conversation for up to fifteen seconds and then says `The last send may not have gone through. You can send again.`
-
-<p align="center">
-  <img width="380" alt="A two-question answer card with the Recommended label on option B: Canary." src="docs/images/d-01-card-recommended.png">
-</p>
-
-<p align="center">
-  <img width="380" alt="The same card in its 5-second hold state, with “Sending in 5s”, Undo, and Send now." src="docs/images/d-02-card-hold-countdown.png">
-</p>
+The **Unanswered questions** block now reads up to four conversations at once and stops each read at one second, so one slow conversation no longer hides the ones behind it. A read that hits its one-second cap is counted as not checked and that conversation moves behind the others for a minute. The block's 1.5-second budget is unchanged; the notification scan above uses the same four read lanes.
 
 The full list of changes is in the [changelog](CHANGELOG.md).
 
@@ -221,10 +176,10 @@ Days follow the clock of the page. The same message can fall on different dates 
 
 ## Install
 
-Clear Chat 0.18.2.1 needs Paseo 0.16.0 or later. On Paseo 0.15.x this version cannot be installed or run normally; stay on Clear Chat 0.15.4.x. The checks for this release ran in the web interface that the `paseo` command starts, on an isolated daemon running Paseo 0.18.2, in a headless browser at 1280×800 and 390×844, with a synthetic agent that used no model and no network. They covered the answer card’s wait line, its recommendation label and focus, the five-second undo and its settings switch; the decision ledger, the decision cards, the card’s copy line, the calendar dot, the month’s decision line, and **Only decisions** showing one label with the tick; the search box with its results, decision hits, copy, quote, date jump and Escape at both widths, the notice that names a conversation that was only partly searched, and the same state not naming a conversation whose newest message is a machine message; and the unanswered block’s header, rows, wait and order, the row that opens its conversation, a card counting down not being listed, the block staying away when nothing is unanswered, and `The last refresh failed; this may not be current.` after the host stopped. The decision archive was written by the background run before the screen was opened for the first time, and eight decisions were read back from it. Two things were not read on the real page: conversations with no activity in the last seven days are not listed, and `Still recording the decisions from these days…` appears only on the day before yesterday or earlier, on a day the backfill has not reached — the real page was read on today only, and the automated tests cover both. The Paseo 0.18.2 desktop app was not checked for this release. A real agent provider, a physical phone or tablet, Paseo 0.16.x and Paseo 0.17.x were not checked either; the synthetic agent’s replies were two lettered questions each, so another reply shape and a structured question were not checked, and recalling or rewinding a message was not checked because the host’s web interface has no control for it. The screen and the settings page were read in English and Simplified Chinese; the Japanese text was not read on the real page for this release.
+Clear Chat 0.18.2.2 needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it and keeps working with the previous release; on Paseo 0.15.x neither version runs, so stay on Clear Chat 0.15.4.x. The checks for this release ran in the web interface that the `paseo` command starts, on an isolated daemon running Paseo 0.18.2, in a headless browser at 1280×800, with a synthetic agent that used no model and no network. They covered the new switch; the notification frame’s title, body and open target in English, Simplified Chinese and Japanese; one notification after a reply landed; no second one for the same reply after a reload or a minute scan; one merged notification for two conversations; none while the switch was off; none for a card dismissed with **Not options**; none on a first install with three waiting questions, and none when a state file from an earlier build was treated as a first install; and none after a restart for questions already answered or already waiting, including a 116-turn conversation whose page was cut to 200 rows. They also covered a reply added to a conversation while the daemon was stopped being announced after the restart (on the synthetic provider), and the **Unanswered questions** rows and waits after its read change. The notification was read as Paseo’s `plugin.notification` frame in the web interface; an operating-system banner and a phone were neither photographed nor observed. The Paseo 0.18.2 desktop app, a real agent provider, Paseo 0.18.0, Paseo 0.18.1 and Paseo 0.17.x were not checked. The synthetic agent’s replies were two lettered questions each, so another reply shape and a structured question were not checked. The answer card, search and decisions were read on an earlier build of this branch; the block’s rows and waits were read again at the final commit. Only the notification path, the block’s reads and the language write changed after that build.
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.2
 ```
 
 Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so Node.js and npm must be available there and the host must be able to reach the npm registry.
@@ -232,7 +187,7 @@ Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so
 To update an existing install to this version:
 
 ```bash
-paseo plugin update clear-chat --ref v0.18.2.1 --yes
+paseo plugin update clear-chat --ref v0.18.2.2 --yes
 ```
 
 Open **Settings → Plugins → Clear Chat** and read the version line in the **Answer card** card. A directory install keeps the version information already in that directory, so it can show an older release. If the build carries no usable version, the line shows **Unknown**.
@@ -241,7 +196,9 @@ Open **Settings → Plugins → Clear Chat** and read the version line in the **
 > Already using Beautiful Chat? Read [Upgrading from Beautiful Chat](#upgrading-from-beautiful-chat) **before** you install or remove anything. Removing a plugin in Paseo also deletes its settings.
 
 <details>
-<summary><b>Older Paseo versions (0.13 / 0.12), and how version numbers work</b></summary>
+<summary><b>Older Paseo versions (0.17 / 0.16 / 0.13 / 0.12), and how version numbers work</b></summary>
+
+On Paseo 0.16 or 0.17, stay on the previous release until the daemon is updated. That release still installs there; update to it with its own tag before updating Paseo.
 
 Still on Paseo 0.13? Clear Chat 0.13.2.2 is already released and declares support for Paseo 0.13.0 or later. The exact installation command below has not yet been tested on Paseo 0.13:
 
@@ -274,10 +231,14 @@ A Clear Chat version is the Paseo version it is built for, plus one more number 
 ## Upgrade and rollback
 
 ```bash
-paseo plugin update clear-chat --ref v0.18.2.1 --yes
+paseo plugin update clear-chat --ref v0.18.2.2 --yes
 ```
 
-An update keeps the settings file. Values for the answer card, saved replies, dismissed false detections, and unfinished drafts are kept, and the new **Hold sends for 5 seconds so you can undo** switch is on until you store a value for it. A stored draft entry that is damaged, of an older shape, or of an unknown shape is ignored when the settings are read; it stays in the file until the settings are next written. The other drafts and your preferences still load, and the settings page no longer reports the whole file as invalid because of it. Keys for features this version no longer shows stay in the file and have no control on the settings page. A rollback to an earlier ref also keeps the file, but the effect of a specific rollback on settings is not guaranteed, so back the file up first if the settings matter. This release writes two new things under the plugin data directory on the daemon host: the decision ledger (`decisions-YYYY-MM.json` and `decisions-backfill.json`), and nothing else; the search keeps its timelines in memory only. After this update, **What I said** is the calendar with a search box, the unanswered block, and **Only decisions** on each day. A rollback to the previous release keeps the settings, the calendar, the archive and the quote’s blank line, and loses the decision view, the search, the unanswered block, and the wait line, recommendation label and undo countdown; it does not read the decision ledger. **Copy** and **Quote** stay. A rollback to a release before the calendar returns that screen to today only, does not read the archive this version writes, and does not bring back the conversation-header button or the panel beside the conversation. A rollback to a release older than 0.17.4.1 keeps the saved choices, but that version ignores `resumed: true`, so a card you continued asks for **Continue answering** again after a reload, and the screen’s rows return to copy-only if that release has no **Copy** or **Quote** buttons. Removing the plugin deletes its settings and the ledger.
+An update keeps the settings file. Values for the answer card, saved replies, dismissed false detections, unfinished drafts, and the notification switch are kept; the new **Notify me when a reply asks lettered questions** switch is on until you store a value for it. A stored draft entry that is damaged, of an older shape, or of an unknown shape is ignored when the settings are read; it stays in the file until the settings are next written. The other drafts and your preferences still load. Keys for features this version no longer shows stay in the file and have no control on the settings page. A rollback to an earlier ref also keeps the file, but the effect of a specific rollback on settings is not guaranteed, so back the file up first if the settings matter.
+
+This release adds one file under the plugin data directory on the daemon host: `question-notifications.json`, which holds the identities of replies already announced — a conversation id, a short hash of the reply text and the host's record of the last user message, at most 500 — plus the instant the plugin was first enabled. It is not a setting and is never sent anywhere. A file that cannot be read or has an unknown shape is treated as absent: one line is logged and a fresh file is written; your settings are not affected. The decision ledger and the message archive from the previous release are unchanged.
+
+A rollback to the previous release keeps the settings and all earlier data, stops the notifications and the changed read, and leaves `question-notifications.json` unread. The previous release does not know the two notification settings; a settings write there drops them, so a later upgrade starts with the switch on and the language seeded by the next client. Removing the plugin deletes its settings and its data directory.
 
 After this update the conversation is no longer drawn by Clear Chat. Use [Better Paseo](https://paseo.sh/plugins/roundreddot/better-paseo) for that view. You will not see Clear Chat's step rows, tool cards, or sidebar.
 
@@ -293,6 +254,7 @@ The page heading is **Clear Chat**; the first settings card is titled **Answer c
 |---|---|
 | Show an answer card under replies that ask lettered questions | On when no value is stored. A stored value still wins. The note under the switch says to reload the chat to update existing replies. |
 | Hold sends for 5 seconds so you can undo | On when no value is stored. **Send** holds the answer for five seconds with **Undo** and **Send now**. Turning it off sends at once; turning it off while a countdown is running does not cancel that countdown. |
+| Notify me when a reply asks lettered questions | On when no value is stored. Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked. |
 | Saved replies | One phrase per line. The default phrases are `Go with the recommended`, `Leave it for now`, and `Continue`. On the answer card, choosing a phrase inserts it and does not send. Editing here is saved on blur. |
 
 **Installed version.** In the **Answer card** card, Clear Chat shows the version of the build this install was made from. A directory install keeps the version information already in that directory, so it can show an older release. If the build carries no usable version, the line shows **Unknown**.
@@ -303,10 +265,25 @@ Settings are saved on the host and shared by every client connected to that host
 
 ## Languages
 
-Clear Chat’s own text follows the Paseo app language: English, Simplified Chinese, and Japanese. The settings page, the answer card and the **What I said** screen are translated. This release’s new sentences — the decision cards and the month’s decision line, the search box and its notices, the unanswered block, the wait line and the undo countdown — are in all three language files. Paseo’s own text keeps Paseo’s language, and agent output is never translated. The plugin list shows the English description.
+Clear Chat’s own text follows the Paseo app language: English, Simplified Chinese, and Japanese. The settings page, the answer card, the **What I said** screen and the question notification are translated. This release’s new sentences — the notification switch and the notification’s title and body — are in all three language files. The notification follows the interface language last stored on the host, not the language of every connected client; a client that connects with another language does not change it, and opening the settings page or switching the app language writes the new value. Paseo’s own text keeps Paseo’s language, and agent output is never translated. The plugin list shows the English description.
 
 ## Known limitations
 
+- A question notification can arrive while you are already answering: the daemon cannot see the card’s countdown or a send in flight. It is sent at most once per reply, so the same reply is not announced again after your answer lands.
+- Only the latest reply of a conversation is checked. An earlier reply that asked questions is not announced even when it is still unanswered.
+- Conversations with no activity in the last seven days are skipped. Archived conversations and conversations another agent started as a child are never checked.
+- One notification scan reads at most the 40 most recently active conversations within a 4-second read budget; each read stops at one second and at most four run at once. A conversation outside that window is checked once it becomes active again. A read that hits its cap is logged as not checked and that conversation is read behind the others for a minute.
+- A waiting reply whose conversation has no user message after the plugin was first enabled is treated as old and is not announced. That includes a question already waiting at install, one that was still being written then, and one a schedule or another agent starts later in a conversation you have not written in since; it stays quiet until you write in that conversation again. On first enable this covers every waiting reply.
+- Another plugin or a coordinator that submits a message into a conversation moves the host's record of the last user message there. After that, the same question still waiting can be announced once more, even when the agent has not written a new reply, and a question the agent asks again is announced again. Each such message adds at most one notification; it does not loop.
+- The background scan needs the host handle Paseo hands the plugin. After a daemon restart it has none until a turn ends or a Clear Chat screen asks for history, so a reply that landed during downtime in a conversation you have written in since the install is announced only after that happens.
+- Replies that arrived while the switch was off are not marked seen. Turning the switch back on can announce any that are still the latest reply and still waiting.
+- A reply the agent rewrites in place can be announced again: the reply text is part of how a reply is recognised. A reply that repeats the same words in the same conversation before you answer is the same identity, so it is not announced twice.
+- A notification already sent cannot be recalled by dismissing the card afterwards. A dismissal made before the scan is respected.
+- The notification text follows the last language a client stored, which can differ from the language of the client you are using now; an unknown value reads as English.
+- A reply that is still being written is not announced; the notification comes after the turn ends.
+- A long conversation title, first question or body is shortened with an ellipsis so the notification stays inside Paseo’s size limits.
+- When the settings cannot be read, that scan sends nothing. Nothing is sent while the plugin is not loaded or Paseo is closed.
+- Whether a banner appears is Paseo’s decision: a visible window already focused on that conversation suppresses it, notification permissions apply, and Paseo’s own **Agent finished** notice can add a second banner. The checks for this release read the notification frames in the web interface, not an operating-system banner.
 - **Only decisions** reads an answer only when the message starts with it. Lines such as `选 A` or `就 B 吧` are not read as answers.
 - A message that starts with an answer and goes on with a condition (`1A 的话我就不去了`) is kept as the answer plus the person’s words.
 - A bare letter that answers a card with several questions is kept as one unmatched record, and a bare letter with no card in the last few replies is not kept at all.
@@ -322,7 +299,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 - A host that does not offer the search method does not show the search box.
 - **Unanswered questions** reads only the latest reply of a conversation, and only conversations with activity in the last seven days. An earlier unanswered reply is not listed, and archived conversations and child conversations another agent started are out of scope.
 - After you send an answer, a block that is already open can keep listing that conversation for up to a minute, until its next refresh sees your message.
-- The unanswered block reads one latest page per conversation within a 1.5-second budget. A conversation the budget left unread is counted as not checked rather than listed, and the next refresh reads it again.
+- The unanswered block reads one latest page per conversation within a 1.5-second budget. Up to four reads run at once and each stops at one second; a conversation the read cap or the budget left unread is counted as not checked rather than listed, and the next refresh reads it again. A conversation whose read hit its one-second cap is put behind the others for a minute.
 - A dismissal older than the newest 100 entries in the settings can reappear in the unanswered list.
 - The wait line turns to the warning colour at thirty minutes in the panel; the button’s own text colour does not change.
 - Two cards counting down at the same time: when the same answer is typed into the chat for the later card, the earlier card can take that message as its own echo and skip sending.
@@ -330,7 +307,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 - A sent card is not shown again after a reload; the stored record is what keeps a later message from being read as its answer. If that record is missing — an older write, a failed write, or an eviction — the card falls back to the timeline and can record a message that came before the answer as its answer.
 - A live send that never resolves stays in **sending** with no timeout; the fifteen-second confirmation applies only to a send restored after a reload.
 - A countdown that a reload stops sends nothing and the card waits again; a reload cannot undo a send that has already left.
-- **What I said** is a calendar of local days, not only today. A host that cannot answer the history calls keeps the today-only page. Paseo 0.18.2 answered the calls, so that fallback was not seen on a real host. Paseo 0.16.x was not checked.
+- **What I said** is a calendar of local days, not only today. A host that cannot answer the history calls keeps the today-only page. Paseo 0.18.2 answered the calls, so that fallback was not seen on a real host.
 - This version reads Hermes directly. Opening a day also reads the conversations active on it; their rows join the cell, the summary and the ranking only when the day's answer and the timeline can be matched, and the day says so when they cannot. Until a day is opened, its cell and the month and year totals can leave another provider's conversation out, and a day that only that provider has can stay closed. The earliest day you can open comes from the Hermes read.
 - A conversation the Hermes read did not return is on that same fill-in. The fill-in still walks the timeline. The older timing — about one second per conversation restored from storage with Codex right after a daemon restart, and about four seconds for a test agent, measured on Paseo 0.17.4 — belongs to that path and was not measured again here.
 - Hermes deletes old conversations. A day stays only if this plugin had already stored it. A month file that would pass 20 MB keeps later messages as counts only (`Some old days are stored as counts only; their message text is no longer available.`).
@@ -347,7 +324,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 - On a real machine most conversations are not in the Hermes databases, so `Some conversations could not be read, so these totals and this list may be incomplete.` can stay on between the four numbers and the ranking.
 - The number on each cell uses whichever of the dark or light text reads more clearly on it. The browser check read at least 4.5 to 1 on every step (the lowest 4.66 to 1). An accent written as hsl or oklch was not entered in the browser UI. The text-size setting was not shown to change the calendar's type size.
 - Leaving the calendar open across local midnight was not checked.
-- The browser checks for this release ran in the web interface that the `paseo` command starts, on an isolated daemon running Paseo 0.18.2, in a headless browser at 1280×800 and 390×844. They read the answer card’s wait line (`0/2 · 4m`, `Answer card · 0/2 answered · waiting 4 min`), the **Recommended** label and the keyboard focus on the recommended option at both widths and in Simplified Chinese, the five-second countdown with **Undo** and **Send now**, the settings switch on and off, and eight decisions in the day view with their copy text, the calendar dot and `Decisions this month: 8`. The search box was read at both widths with `Found 4`, a decision tag and its question and choice, an NFKC and case match on `ｑａ` and `qa`, the date jump, Copy, Quote, the clear control and Escape. The console showed no plugin error and the daemon log held no error line. The Paseo 0.18.2 desktop app was not checked for this release, and neither were a real provider, a physical phone or tablet, Paseo 0.16.x, or Paseo 0.17.x.
+- The calendar layout was read in the web interface of Paseo 0.18.1, in a headless browser on an isolated data folder at 1280×800 and 390×844. The notification checks for this release ran in the web interface of Paseo 0.18.2 at 1280×800. The Paseo 0.18.2 desktop app, a real provider, a physical phone or tablet, Paseo 0.18.0, Paseo 0.18.1 and Paseo 0.17.x were not checked.
 - If you open the calendar on a wide screen and then make the window narrow, the month stays open until you press **▴**.
 - When the view changes, the keyboard highlight does not follow. That includes pressing Enter to open a month from the year view and pressing **T** to jump to the current month.
 - Reading a conversation that is not loaded makes the daemon load it from storage, which takes time and memory until the daemon's idle cleanup.
@@ -366,18 +343,19 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 - At phone width, Enter in Paseo's own input box inserts a newline. Use that box's Send button. This is the host's behaviour.
 - At phone width, Esc does not close the answer card; tap outside the panel to close it (the sheet closes about a second after the tap). This is the host's behaviour. **Not options** is not a way to close the card: it dismisses that reply for good, and neither the card nor its button comes back.
 - The button above the message box is drawn by Paseo and is 32 px high at tablet and phone widths; the card's option rows and **Send** are at least 44 px.
-- Removing the plugin deletes its settings. Back them up first. Startup does not delete older files in the plugin data directory.
+- Removing the plugin deletes its settings and its data directory. Back them up first. Startup does not delete older files in the plugin data directory.
 
 ## Privacy and data on the host
 
 - Clear Chat does not send conversation content off the host, to agent providers, or to any other service, except the message you send yourself. **Send** on the answer card sends one message, written as you, through Paseo to the agent of the current chat, like a message you type.
 - **What I said** reads Hermes's databases read-only and does not write them. It stores a local archive of messages it has already counted, under the plugin data directory on the daemon host, so a day can still be opened after Hermes has deleted the conversation. A month that would pass 20 MB stops storing new text and keeps counts. The archive is not a setting. **Copy** puts a message on your clipboard. **Quote** adds the quote after that conversation's draft, without sending it, or copies the quote when it cannot be inserted. The screen sends nothing.
 - The decision ledger is a local archive of the questions you answered, in the plugin data directory on the daemon host: `decisions-YYYY-MM.json` holds the records and `decisions-backfill.json` holds how far the slow sweep has got. It is not a setting and it is never sent anywhere. The search runs on the daemon: the query and the matched text are read there and only the hits cross to the screen. The unanswered list reads conversation timelines through Paseo and stores no copy of them.
+- The question notification is produced on the daemon and handed to Paseo, which shows it beside Paseo’s own notices. It carries the conversation’s title, the question count and the first question’s title; Clear Chat sends none of that off the host. `question-notifications.json` holds conversation ids, a short hash of each announced reply and the host's record of the conversation's last user message, not the reply or the question text. The switch and the notification language are host settings shared by the clients connected to that host.
 - **Send** on the answer card still sends one message as you, through Paseo, like a message you type. The five-second hold runs on the client; **Undo** cancels that send before it leaves.
 - This version does not read local image files, highlight code, or register a provider copy.
 - The only network use by Clear Chat itself is `npm ci` at install time.
 - **Report a problem** opens a GitHub issue form in your browser. Nothing is sent unless you submit it.
-- An existing plugin data directory is left in place. This version does not write an image store; the only new things it writes are the message archive and the decision ledger described above.
+- An existing plugin data directory is left in place. This version does not write an image store; the only new things it writes are the message archive, the decision ledger and `question-notifications.json`, described above.
 
 ## FAQ
 
@@ -395,7 +373,11 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 
 **Why can’t I find an older message in search?** The search reads the archive and the conversations Hermes still has. A conversation whose timeline stopped before its beginning is named at the top of the results, and its older messages may be missing; a month kept as counts only cannot be searched at all. Both cases are named above the results rather than shown as `No matches`.
 
-**Which Paseo versions work?** 0.16.0 or later. This release was checked in the web interface of Paseo 0.18.2 on an isolated daemon; the Paseo 0.18.2 desktop app was not checked. On Paseo 0.15.x this version cannot run normally: stay on Clear Chat 0.15.4.x. Older install paths for Paseo 0.13 and 0.12 are under [Install](#install); the 0.13 commands are still untested.
+**Why did a question notification appear?** An agent reply that asks lettered questions is waiting for your answer, and nothing you wrote follows it. Clear Chat asks Paseo for one notification; opening it shows that conversation. The switch is **Notify me when a reply asks lettered questions** on the settings page, and it is on when no value is stored.
+
+**Why did two notifications appear for one reply?** Paseo has its own **Agent finished** notice, with its own preferences. Clear Chat cannot read or change them and does not suppress that notice. If it is on, a reply that asks questions can raise a generic banner and this one.
+
+**Which Paseo versions work?** 0.18.0 or later. This release was checked in the web interface of Paseo 0.18.2 on an isolated daemon; the Paseo 0.18.2 desktop app, Paseo 0.18.0 and Paseo 0.18.1 were not checked. On Paseo 0.16 or 0.17, stay on the previous release until the daemon is updated; on Paseo 0.15.x no current version runs normally, so stay on Clear Chat 0.15.4.x. Older install paths for Paseo 0.13 and 0.12 are under [Install](#install); the 0.13 commands are still untested.
 
 **What happens to my settings if I remove the plugin?** They are deleted with the plugin. Back them up first. See [Upgrading from Beautiful Chat](#upgrading-from-beautiful-chat).
 
@@ -406,7 +388,9 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 | Problem | What to do |
 |---|---|
 | Installing through the Cafe plugin fails. | Retry with the Paseo CLI command in [Install](#install), using the same repository and release ref. Clear Chat installs its dependencies with `npm ci --include=dev --ignore-scripts`, so Node.js and npm must be available on the daemon host, and its network must reach the npm registry. If you manage the checkout yourself, run `npm ci --include=dev --ignore-scripts` there before retrying. |
-| Installation stops because the plugin needs a newer Paseo version. | Clear Chat 0.18.2.1 needs Paseo 0.16.0 or newer on the daemon host and on every connected app. On Paseo 0.15.x, stay on Clear Chat 0.15.4.x. For older hosts, see the [Install](#install) section. |
+| Installation stops because the plugin needs a newer Paseo version. | Clear Chat 0.18.2.2 needs Paseo 0.18.0 or newer on the daemon host. A 0.17.6 daemon answers `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` On Paseo 0.16 or 0.17, stay on the previous release; on Paseo 0.15.x, stay on Clear Chat 0.15.4.x. For older hosts, see the [Install](#install) section. |
+| No notification appears for a reply that asks questions. | Check the switch on the settings page, then check that the reply is the latest one in its conversation, that nothing you wrote follows it, and that the conversation had activity in the last seven days. A visible window already focused on that conversation suppresses the banner, and Paseo must be running with notifications allowed. A conversation outside the 40 most recently active ones is checked when it becomes active again. |
+| Two notifications appear for one question reply. | Paseo’s own **Agent finished** notice is on as well as Clear Chat’s question notification. Clear Chat cannot read or change Paseo’s notification preferences. |
 | Clear Chat says it requires plugin RPC, a settings screen, settings registration, and a request handler. | Update Paseo on the daemon host and in every connected app, then reload Clear Chat. The Paseo version Clear Chat needs is declared in `paseo-plugin.json`. |
 | Clear Chat cannot start because plugin registration failed. | Update Paseo and reload Clear Chat. If it still fails, back up the plugin settings before you reinstall from the CLI. |
 | Clear Chat cannot read its settings from the host. | Reconnect to the host and choose **Retry** on the settings page. If it still fails, check that the daemon can access the plugin settings folder. |
@@ -441,7 +425,7 @@ If the `beautiful-chat` settings folder does not exist, you never changed Beauti
 **2. Install**
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.2
 ```
 
 **3. Check, then remove the old plugin**
