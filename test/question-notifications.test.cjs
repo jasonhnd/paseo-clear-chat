@@ -10,6 +10,7 @@ const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
 const rules = tsModules.load(join(repositoryRoot, "shared/question-notifications.ts"));
 const server = tsModules.load(join(repositoryRoot, "server/question-notifications.ts"));
+const stateModule = tsModules.load(join(repositoryRoot, "server/question-notification-state.ts"));
 const unanswered = tsModules.load(join(repositoryRoot, "server/unanswered-questions.ts"));
 
 const MINUTE = 60_000;
@@ -633,6 +634,37 @@ test("rule 4: a write failure is logged once and the in-memory set still suppres
   assert.equal(sent.length, 1, "the in-memory identity still suppresses the same reply");
   assert.equal(logs.filter(([message]) => /could not be written/.test(message)).length, 1,
     "one line per failure streak, not one per scan");
+});
+
+test("rule 4: the 500-identity cap never drops a reply that is still waiting", () => {
+  const keyOf = index => rules.questionNotificationKey({
+    agentId: `agent-${index}`,
+    replyFingerprint: `f-${index}`,
+  });
+  const state = new stateModule.QuestionNotificationState({ file: null, limit: 500 });
+  for (let index = 0; index < 500; index += 1) {
+    state.remember({ agentId: `agent-${index}`, replyFingerprint: `f-${index}` });
+  }
+  assert.equal(state.size, 500);
+  // The oldest identity is still waiting; it must survive the new one being remembered.
+  state.remember(
+    { agentId: "agent-new", replyFingerprint: "f-new" },
+    new Set([keyOf(0), keyOf(499)]),
+  );
+  assert.equal(state.size, 500);
+  assert.equal(state.has(keyOf(0)), true, "a waiting identity was not evicted");
+  assert.equal(state.has(keyOf(1)), false, "the oldest identity that is not waiting was evicted");
+
+  // If every held identity is still waiting, the soft cap steps aside instead of forgetting a
+  // reply the person has not answered.
+  const pinned = new Set();
+  for (let index = 0; index < 501; index += 1) pinned.add(keyOf(index));
+  const allWaiting = new stateModule.QuestionNotificationState({ file: null, limit: 500 });
+  for (let index = 0; index < 501; index += 1) {
+    allWaiting.remember({ agentId: `agent-${index}`, replyFingerprint: `f-${index}` }, pinned);
+  }
+  assert.equal(allWaiting.size, 501, "every identity belongs to a waiting conversation");
+  assert.equal(allWaiting.has(keyOf(0)), true);
 });
 
 // ---------------------------------------------------------------------------

@@ -166,9 +166,9 @@ async function writeAtomic(
 }
 
 /**
- * The identity set: newest last, bounded by `limit`. Every mutation is synchronous; the file
- * write is deferred and serialized separately so a scan never waits on the disk to make a
- * decision.
+ * The identity set: newest last, bounded by `limit` except for identities the current scan
+ * still sees waiting (rule 4). Every mutation is synchronous; the file write is deferred and
+ * serialized separately so a scan never waits on the disk to make a decision.
  */
 export class QuestionNotificationState {
   private readonly file: string | null;
@@ -233,13 +233,13 @@ export class QuestionNotificationState {
     return this.entries.has(key);
   }
 
-  /** Insert or refresh one identity; the oldest identity is dropped past the limit. */
-  remember(row: { agentId: string; replyFingerprint: string }): void {
+  /** Insert or refresh one identity; the oldest identity that is not still waiting is dropped. */
+  remember(row: { agentId: string; replyFingerprint: string }, pinnedKeys?: ReadonlySet<string>): void {
     const key = questionNotificationKey(row);
     const entry: StateEntry = { agentId: row.agentId, replyFingerprint: row.replyFingerprint };
     this.entries.delete(key);
     this.entries.set(key, entry);
-    this.trim();
+    this.trim(pinnedKeys);
     this.markDirty();
   }
 
@@ -283,11 +283,18 @@ export class QuestionNotificationState {
     void this.flush();
   }
 
-  private trim(): void {
+  private trim(pinnedKeys?: ReadonlySet<string>): void {
     while (this.entries.size > this.limit) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest === undefined) return;
-      this.entries.delete(oldest);
+      let dropped = false;
+      for (const key of this.entries.keys()) {
+        if (pinnedKeys?.has(key)) continue;
+        this.entries.delete(key);
+        dropped = true;
+        break;
+      }
+      // Every held identity belongs to a conversation that is still waiting: keep them all
+      // rather than forget a reply the person has not answered yet.
+      if (!dropped) return;
     }
   }
 

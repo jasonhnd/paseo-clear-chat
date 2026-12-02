@@ -200,8 +200,11 @@ export function createQuestionNotifications(
     if (firstInstall === null) firstInstall = !state.fileExists;
   };
 
-  const remember = (row: QuestionNotificationRow): void => {
-    state.remember(row);
+  const remember = (
+    row: QuestionNotificationRow,
+    pinnedKeys?: ReadonlySet<string>,
+  ): void => {
+    state.remember(row, pinnedKeys);
   };
 
   const forget = (row: QuestionNotificationRow): void => {
@@ -227,6 +230,7 @@ export function createQuestionNotifications(
   const deliver = async (
     rows: QuestionNotificationRow[],
     settings: QuestionNotificationSettings,
+    waitingKeys: ReadonlySet<string>,
   ): Promise<QuestionNotificationRun> => {
     // Rule 10: the plugin may have stopped while this scan was reading; a stopped plugin
     // must not ask the host for a notification, and its memory is gone anyway.
@@ -236,7 +240,7 @@ export function createQuestionNotifications(
     // Rule 4: put the identities in before the host is asked, so a second scan cannot send
     // them; the file is flushed first so a restart between the write and the send still
     // recognises them.
-    for (const row of rows) remember(row);
+    for (const row of rows) remember(row, waitingKeys);
     await state.flush();
     const first = rows[0]!;
     const key = `q:${first.agentId}:${first.askedAt}`.slice(0, 128);
@@ -318,12 +322,13 @@ export function createQuestionNotifications(
     for (const agentId of result.checkedConversations) {
       state.pruneConversation(agentId, waitingByAgent.get(agentId) ?? null);
     }
+    const waitingKeys = new Set(waitingByAgent.values());
     // Rule 3: on a first install (no state file), a waiting reply whose conversation's last
     // user message is not after start-up was already there; remember it and do not send it.
     const candidates: QuestionNotificationRow[] = [];
     for (const row of result.rows) {
       if (firstInstall === true && questionWasWaitingAtStartup(row.lastUserMessageAt, startedAt)) {
-        remember(row);
+        remember(row, waitingKeys);
         continue;
       }
       candidates.push(row);
@@ -336,7 +341,7 @@ export function createQuestionNotifications(
       await state.flush();
       return { status: "idle", waiting: result.rows.length, fresh: 0 };
     }
-    return deliver(fresh, settings);
+    return deliver(fresh, settings, waitingKeys);
   };
 
   const runOnce = (request?: { requireAgentId?: string }): Promise<QuestionNotificationRun> => {
