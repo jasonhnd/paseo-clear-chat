@@ -52,8 +52,10 @@ import { parseOptionQuestions } from "./option-questions";
  *    (less when the deadline is nearer), so a read that hangs occupies one lane for its own
  *    cap while the other lanes keep reading the candidates behind it. A read that hits its
  *    cap is named in `unchecked`, its conversation moves behind the others for the next
- *    minute, and the read is abandoned rather than reused. A directory listing that loses
- *    leaves `directoryPartial` true. The cache key is the page fingerprint
+ *    minute, and the read is abandoned rather than reused. A candidate the deadline leaves
+ *    unread, including one the cooldown moved behind the others, is named in `unchecked` too.
+ *    A directory listing that loses leaves `directoryPartial` true. The cache key is the page
+ *    fingerprint
  *    (last row's host identity, timestamp, page count and host epoch) plus a hash of the
  *    last agent reply's text, so an unchanged page is not parsed again but an in-place
  *    rewrite is. A refresh that fails keeps the last rows and marks them stale instead of

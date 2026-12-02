@@ -457,19 +457,20 @@ export async function scanUnansweredQuestions(
     }, started))
     .sort((left, right) => (conversationActivity(right) - conversationActivity(left))
       || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
-  // Rule 6: a conversation whose last read hit its cap waits behind the others for a
-  // minute, so a host that hangs on one conversation does not keep taking an early lane.
+  // Rule 6: the read window is the most recently active candidates. The cooldown is applied
+  // inside that window, never before it: a cooled conversation must stay a candidate, or a
+  // scan would silently drop it instead of naming it unchecked.
+  const limited = typeof options.limit === "number" && options.limit >= 0
+    ? candidates.slice(0, options.limit)
+    : candidates;
   const cooling = new Set<string>();
   for (const [id, retryAt] of readCooldown) {
     if (retryAt <= started) readCooldown.delete(id);
     else cooling.add(id);
   }
   if (cooling.size > 0) {
-    candidates.sort((left, right) => Number(cooling.has(left.id)) - Number(cooling.has(right.id)));
+    limited.sort((left, right) => Number(cooling.has(left.id)) - Number(cooling.has(right.id)));
   }
-  const limited = typeof options.limit === "number" && options.limit >= 0
-    ? candidates.slice(0, options.limit)
-    : candidates;
   const rows: UnansweredScanRow[] = [];
   const unchecked: UnansweredConversation[] = [];
   /** One candidate's outcome; a candidate with no entry was never attempted. */

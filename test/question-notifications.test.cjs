@@ -996,6 +996,38 @@ test("rule 10: a send that never answers is timed out and the loop keeps its min
   instance.stop();
 });
 
+test("rule 10: a cooled conversation stays in the forty-conversation window and is named unchecked", async () => {
+  const clock = createVirtualClock(START + 20 * MINUTE);
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < 41; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    const activity = index < 40
+      ? new Date(START + (40 - index) * MINUTE).toISOString()
+      : new Date(START - 41 * MINUTE).toISOString();
+    entries.push(conversation(id, { updatedAt: activity, lastUserMessageAt: activity }));
+    pages.set(id, index === 39
+      ? () => clock.hang()
+      : () => clock.read(10, tail([assistantRow(SINGLE, START - 5 * MINUTE)])));
+  }
+  const paseo = fakePaseo(entries, pages);
+  const { instance, logs } = service(paseo, { now: clock.now, timers: clock, budgetMs: 4000 });
+  const first = await clock.drive(instance.runOnce());
+  assert.equal(first.status, "sent");
+  assert.equal(logs.length, 1);
+  // Inside the cooldown minute the conversation must stay in the window, be read last and be
+  // named unchecked; sorting it out of the window would make it vanish without a log line.
+  clock.advance(MINUTE);
+  const before = paseo.reads.length;
+  const second = await clock.drive(instance.runOnce());
+  assert.equal(second.status, "idle");
+  assert.ok(paseo.reads.slice(before).some(read => read.id === "agent-39"),
+    "the cooled conversation was still in the read window");
+  assert.deepEqual(logs.slice(1).map(([message]) => message),
+    ["1 conversation(s) could not be read this scan"],
+    "the cooled conversation the scan did not finish is named in the log");
+});
+
 // ---------------------------------------------------------------------------
 // Shared rules: baseline, selector, key bounds.
 // ---------------------------------------------------------------------------
