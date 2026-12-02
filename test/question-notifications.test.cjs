@@ -782,6 +782,20 @@ test("rule 10: a directory that only partly listed is written to the log", async
     "a partial directory must not look like a quiet one");
 });
 
+test("rule 10: the number of reads that did not finish is written to the log", async () => {
+  const clock = createVirtualClock(START + 10 * MINUTE);
+  const activity = new Date(START + 2 * MINUTE).toISOString();
+  const paseo = fakePaseo([conversation("agent-a", {
+    updatedAt: activity,
+    lastUserMessageAt: activity,
+  })], new Map([["agent-a", () => clock.hang()]]));
+  const { instance, logs } = service(paseo, { now: clock.now, timers: clock, budgetMs: 50 });
+  const result = await clock.drive(instance.runOnce());
+  assert.equal(result.status, "idle");
+  assert.ok(logs.some(([message]) => message === "1 conversation(s) could not be read this scan"),
+    "a scan that left a conversation unchecked must say so instead of looking quiet");
+});
+
 test("rule 10: two calls never run two scans; the second shares the first", async () => {
   const when = clock(START + 10 * MINUTE);
   const paseo = fakePaseo([conversation("agent-a")], new Map([
