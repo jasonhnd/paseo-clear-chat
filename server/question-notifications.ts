@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginNotificationSendInput, PluginNotificationSendResult } from "@getpaseo/plugin/server";
 import {
@@ -10,6 +11,7 @@ import {
   QUESTION_NOTIFICATION_SEND_TIMEOUT_MS,
   QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
   formatQuestionNotification,
+  questionNotificationDismissed,
   questionNotificationKey,
   questionNotificationLanguage,
   questionNotificationsEnabled,
@@ -100,9 +102,17 @@ export interface QuestionNotificationRun {
   fresh: number;
 }
 
+/** One scan request: a turn ended, so the directory must be listed again (rules 4 and 10). */
+export interface QuestionNotificationRequest {
+  /** The agent whose turn just ended, when the trigger names exactly one. */
+  requireAgentId?: string;
+  /** A turn ended but no single agent can be named: the listing is still not reused. */
+  freshDirectory?: boolean;
+}
+
 export interface QuestionNotifications {
   /** One scan; two calls never overlap (the second shares the first answer). */
-  runOnce(options?: { requireAgentId?: string }): Promise<QuestionNotificationRun>;
+  runOnce(options?: QuestionNotificationRequest): Promise<QuestionNotificationRun>;
   /** Ask for one extra scan shortly after a turn ends; coalesced. */
   scheduleSoon(agentId?: string): void;
   /** Write any pending identity change now; a test uses it between two instances. */
@@ -152,6 +162,16 @@ function withinSendDeadline(
       },
     );
   });
+}
+
+/**
+ * Rule 4: the host's dedup key must name the reply, not the page instant a replay rewrites,
+ * and the host rejects a key over 128 characters. A digest of the reply identity is 64 hex
+ * characters whatever the agent id looks like; after 60 seconds the identity set, not the
+ * host window, is what stops a repeat.
+ */
+function hostDedupKey(row: QuestionNotificationRow): string {
+  return `q:${createHash("sha256").update(questionNotificationKey(row)).digest("hex")}`;
 }
 
 export function createQuestionNotifications(
@@ -253,7 +273,7 @@ export function createQuestionNotifications(
       return { status: "idle", waiting: rows.length, fresh: 0 };
     }
     const first = rows[0]!;
-    const key = `q:${first.agentId}:${first.askedAt}`.slice(0, 128);
+    const key = hostDedupKey(first);
     let result: PluginNotificationSendResult | null;
     try {
       result = await withinSendDeadline(
@@ -287,7 +307,7 @@ export function createQuestionNotifications(
     return { status: "error", waiting: rows.length, fresh: rows.length };
   };
 
-  const scan = async (request?: { requireAgentId?: string }): Promise<QuestionNotificationRun> => {
+  const scan = async (request?: QuestionNotificationRequest): Promise<QuestionNotificationRun> => {
     const paseo = options.paseo();
     if (!paseo) return { status: "no-host", waiting: 0, fresh: 0 };
     let settings: QuestionNotificationSettings | null;
@@ -311,6 +331,7 @@ export function createQuestionNotifications(
       limit: maxConversations ?? QUESTION_NOTIFICATION_MAX_CONVERSATIONS,
       timers,
       requireAgentId: request?.requireAgentId,
+      freshDirectory: request?.freshDirectory,
     });
     if (result.unsupported) return { status: "unsupported", waiting: 0, fresh: 0 };
     // Rule 10: stop() landed while the scan was reading; nothing may be sent from here.
@@ -345,6 +366,13 @@ export function createQuestionNotifications(
         remember(row, waitingKeys);
         continue;
       }
+      // Rule 2: a dismissed card is seen, not merely skipped for this scan. The dismissal is
+      // keyed by the page's reply instant, which a replay rewrites, so the identity is
+      // recorded as well; otherwise the same card would be announced after a restart.
+      if (questionNotificationDismissed(row, settings.dismissed)) {
+        remember(row, waitingKeys);
+        continue;
+      }
       candidates.push(row);
     }
     const fresh = selectNewQuestionRows(candidates, {
@@ -358,7 +386,7 @@ export function createQuestionNotifications(
     return deliver(fresh, settings, waitingKeys);
   };
 
-  const runOnce = (request?: { requireAgentId?: string }): Promise<QuestionNotificationRun> => {
+  const runOnce = (request?: QuestionNotificationRequest): Promise<QuestionNotificationRun> => {
     if (inFlight) return inFlight;
     const run = (async () => {
       try {
@@ -391,8 +419,8 @@ export function createQuestionNotifications(
     scheduleSoon(agentId?: string) {
       if (!started || stopped) return;
       if (triggerTimer !== null) {
-        // A second turn inside the window: no single agent can be named, so reuse the
-        // directory as it is instead of forcing a fresh listing.
+        // A second turn inside the window: no single agent can be named, but the directory
+        // is still listed again, so no reply is stamped with a message from before its turn.
         triggerAgentId = undefined;
         return;
       }
@@ -401,7 +429,7 @@ export function createQuestionNotifications(
         const requestedAgent = triggerAgentId;
         triggerAgentId = undefined;
         triggerTimer = null;
-        void runOnce({ requireAgentId: requestedAgent });
+        void runOnce({ requireAgentId: requestedAgent, freshDirectory: true });
       }, triggerDelayMs);
     },
     start() {

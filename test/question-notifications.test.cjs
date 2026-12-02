@@ -251,6 +251,34 @@ test("rule 2: a card dismissed with Not options is not notified", async () => {
   assert.equal(sent.length, 0);
 });
 
+test("rule 2: a card dismissed before it was announced stays dismissed after a replay", async (t) => {
+  const file = temporaryStateFile(t);
+  const askedAt = START + 6 * MINUTE;
+  const stamp = {
+    updatedAt: new Date(askedAt).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  };
+  const dismissed = [{ agentId: "agent-a", at: askedAt }];
+  const settings = async () => ({ enabled: true, language: "en", dismissed });
+  const first = service(fakePaseo([conversation("agent-a", { ...stamp })], new Map([
+    ["agent-a", tail([userRow("q1", START + 5 * MINUTE), assistantRow(SINGLE, askedAt)])],
+  ])), { now: () => START + 10 * MINUTE, startedAt: START, stateFile: file, readSettings: settings });
+  assert.equal((await first.instance.runOnce()).status, "idle");
+  assert.equal(first.sent.length, 0, "a dismissed card is not notified");
+  await first.instance.flushState();
+
+  // A daemon restart rebuilds the page through a replay: every row is restamped, so the
+  // dismissal's page instant no longer matches. The identity recorded when the card was
+  // dismissed does, and the card must stay quiet.
+  const replayAt = START + 40 * MINUTE;
+  const second = service(fakePaseo([conversation("agent-a", { ...stamp })], new Map([
+    ["agent-a", tail([userRow("q1", replayAt), assistantRow(SINGLE, replayAt)])],
+  ])), { now: () => replayAt, startedAt: replayAt, stateFile: file, readSettings: settings });
+  const after = await second.instance.runOnce();
+  assert.equal(after.status, "idle");
+  assert.equal(second.sent.length, 0, "a replay that rewrites askedAt does not resurrect a dismissed card");
+});
+
 // ---------------------------------------------------------------------------
 // Rule 3: startup baseline.
 // ---------------------------------------------------------------------------
@@ -515,6 +543,30 @@ test("rule 4: the identity set is bounded", () => {
   }
   const seen = new Set(rows.map(row => rules.questionNotificationKey(row)));
   assert.equal(rules.selectNewQuestionRows(rows, { seen }).length, 0);
+});
+
+test("rule 4: the host dedup key names the reply, not the page instant a replay rewrites", async () => {
+  const messageAt = START + 5 * MINUTE;
+  const stamp = {
+    updatedAt: new Date(START + 6 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(messageAt).toISOString(),
+  };
+  const live = service(fakePaseo([conversation("agent-a", { ...stamp })], new Map([
+    ["agent-a", tail([userRow("q1", messageAt), assistantRow(SINGLE, START + 6 * MINUTE)])],
+  ])), { now: () => START + 10 * MINUTE, startedAt: START });
+  assert.equal((await live.instance.runOnce()).status, "sent");
+  // The same reply on a replayed page: the page instant moved, the directory stamp did not.
+  const replayAt = START + 40 * MINUTE;
+  const replay = service(fakePaseo([conversation("agent-a", { ...stamp })], new Map([
+    ["agent-a", tail([userRow("q1", replayAt), assistantRow(SINGLE, replayAt)])],
+  ])), { now: () => replayAt, startedAt: START });
+  assert.equal((await replay.instance.runOnce()).status, "sent");
+  assert.equal(live.sent.length, 1);
+  assert.equal(replay.sent.length, 1);
+  assert.equal(live.sent[0].key, replay.sent[0].key,
+    "the host dedup key of one reply must survive a replay that rewrites askedAt");
+  assert.match(live.sent[0].key, /^q:[0-9a-f]{64}$/,
+    "a digest keeps the key fixed-length whatever the agent id looks like");
 });
 
 // ---------------------------------------------------------------------------
@@ -810,6 +862,34 @@ test("rule 4: a configured state file name is both read and written", async (t) 
   await reloaded.load();
   assert.equal(reloaded.fileExists, true);
   assert.equal(reloaded.has(rules.questionNotificationKey({ agentId: "agent-a", replyFingerprint: "f" })), true);
+});
+
+test("rule 4: a version 1 file is no file, and the first write is version 2", async (t) => {
+  const file = temporaryStateFile(t);
+  fs.writeFileSync(file, JSON.stringify({
+    version: 1,
+    replies: [{ agentId: "old-agent", replyFingerprint: "old-fingerprint" }],
+  }), "utf8");
+  const when = clock(START + 60 * MINUTE);
+  const stamp = {
+    updatedAt: new Date(START + 50 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 40 * MINUTE).toISOString(),
+  };
+  const { instance, sent } = service(fakePaseo([conversation("agent-a", { ...stamp })], new Map([
+    ["agent-a", tail([assistantRow(SINGLE, START + 50 * MINUTE)])],
+  ])), { now: when.now, startedAt: when.value, stateFile: file });
+  const result = await instance.runOnce();
+  await instance.flushState();
+  assert.equal(result.status, "idle", "the upgrade start is the install instant, so this reply is old");
+  assert.equal(sent.length, 0);
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(stored.version, 2);
+  assert.equal(stored.installedAt, when.value, "the install instant is this start, not a value taken from the v1 file");
+  assert.deepEqual(
+    stored.replies.map(entry => [entry.agentId, entry.lastUserMessageAt]),
+    [["agent-a", START + 40 * MINUTE]],
+    "the baseline reply was recorded in the new format",
+  );
 });
 
 test("rule 4: the 500-identity cap never drops a reply that is still waiting", () => {
@@ -1284,6 +1364,38 @@ test("rule 10: turn-end triggers coalesce into one extra scan", async () => {
   instance.stop();
   assert.equal(scheduled[1].cleared, true);
   assert.equal(instance.started, false);
+});
+
+test("rule 10: a turn that ends inside the directory reuse window is announced once", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const listedAt = when.value;
+  const messageAt = listedAt + 500;
+  const askedAt = listedAt + 3_000;
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(START + 9 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })];
+  let page = tail([assistantRow("Working on it.", START + 9 * MINUTE)]);
+  const paseo = fakePaseo(entries, new Map([["agent-a", () => page]]));
+  const { instance, sent } = service(paseo, { now: when.now, startedAt: START, stateFile: file });
+  // The minute scan lists the directory while the turn is still writing.
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 0);
+  // The person's message and the answer that asks both land inside the five-second window.
+  when.advance(messageAt - when.value);
+  page = tail([userRow("q1", messageAt), assistantRow(SINGLE, askedAt)]);
+  entries[0].agent.lastUserMessageAt = new Date(messageAt).toISOString();
+  entries[0].agent.updatedAt = new Date(askedAt).toISOString();
+  // The turn ends at askedAt; the trigger scan runs two seconds later.
+  when.advance(askedAt + 2_000 - when.value);
+  assert.equal((await instance.runOnce({ requireAgentId: "agent-a" })).status, "sent");
+  assert.equal(sent.length, 1);
+  // The next minute scan lists the directory again and reads the same user-message stamp.
+  when.advance(MINUTE + 2_000);
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 1,
+    "a trigger scan must not stamp the reply with a user message from before the turn");
 });
 
 test("rule 10: the loop runs again a minute after the previous scan settles", async () => {

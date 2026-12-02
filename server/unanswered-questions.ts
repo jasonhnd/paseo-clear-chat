@@ -154,9 +154,11 @@ function acquireLane(
 /**
  * The directory answer is reused for a moment across scans: the screen's RPC and the
  * background run often ask within seconds of each other, and a turn-end scan a moment after
- * the minute scan has no reason to page the directory again. A caller that just saw a turn
- * from an agent the cached list does not carry, or carries as still `running`, asks for a
- * fresh listing instead: the cached row may predate the very turn that asked.
+ * the minute scan has no reason to page the directory again. A turn-end scan, however, must
+ * list again: its answer may carry the person's message instant from before the turn that
+ * just ended, and that instant becomes part of the reply identity (rule 4 of the notifier),
+ * so a reused row would be stamped with a stale instant and the next fresh listing would
+ * announce the same reply a second time.
  */
 const DIRECTORY_REUSE_MS = 5_000;
 let directoryEpoch = 0;
@@ -188,8 +190,17 @@ export interface UnansweredScanOptions {
    */
   limit?: number;
   timers?: DeadlineTimers;
-  /** Force a fresh directory listing when this agent is not in the reused one. */
+  /**
+   * The caller just saw a turn from this agent end. The directory is listed again rather
+   * than reused, so its row carries the person's message instant from after that turn; the
+   * reused answer could still say the agent is `running`, or not carry it at all.
+   */
   requireAgentId?: string;
+  /**
+   * The caller just saw a turn end but cannot name one agent (several turns coalesced into
+   * one scan). Same effect on the listing as `requireAgentId`.
+   */
+  freshDirectory?: boolean;
 }
 
 /** One waiting conversation, with the identity of the reply that asked. */
@@ -502,14 +513,14 @@ export async function scanUnansweredQuestions(
   // Archived conversations are out of scope and an activity window cannot reach them, so
   // the host is not asked to page through them.
   const cachedDirectory = directoryCache.get(paseo);
-  const cachedAgent = options.requireAgentId === undefined || cachedDirectory === undefined
-    ? undefined
-    : cachedDirectory.list.conversations.find(conversation => conversation.id === options.requireAgentId);
-  const reusable = cachedDirectory !== undefined
+  // A turn-end scan lists again: the reused answer may predate the person's message whose
+  // instant is part of the reply identity (see `DIRECTORY_REUSE_MS`). The screen's RPC asks
+  // for neither and keeps the reuse.
+  const turnJustEnded = options.freshDirectory === true || options.requireAgentId !== undefined;
+  const reusable = !turnJustEnded
+    && cachedDirectory !== undefined
     && cachedDirectory.epoch === directoryEpoch
-    && now() - cachedDirectory.at <= DIRECTORY_REUSE_MS
-    && (options.requireAgentId === undefined
-      || (cachedAgent !== undefined && cachedAgent.status !== "running"));
+    && now() - cachedDirectory.at <= DIRECTORY_REUSE_MS;
   let listed: HistoryConversationList | null;
   if (reusable) {
     listed = cachedDirectory!.list;

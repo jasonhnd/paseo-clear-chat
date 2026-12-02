@@ -17,8 +17,10 @@
  * 2. State the server cannot see. Two answer-card states live only in the client:
  *    - "Not options" (a dismissed card). The dismissal list is written to host settings
  *      (`preferences.dismissedOptionReplies`), so the daemon reads it at send time and a
- *      card dismissed before the scan is not notified. A dismissal made after a
- *      notification was sent cannot recall it.
+ *      card dismissed before the scan is not notified. The scan records that reply's
+ *      identity as seen as well, because the dismissal itself is keyed by the page's reply
+ *      instant, which a restart's replay rewrites. A dismissal made after a notification was
+ *      sent cannot recall it.
  *    - A send that is counting down or in flight. The daemon cannot see it; a notification
  *      can therefore arrive while the person is holding or sending an answer. It is sent
  *      at most once per reply (rule 4) and changes nothing in the card or the block.
@@ -53,14 +55,17 @@
  *    initialises it), and the projections carry it unchanged (`agent-projections.ts:95` for
  *    a live agent, `:293` and `:316` for a stored one).
  *    Known limitations:
- *    - A question that was already running when the plugin was installed, or one a schedule
- *      or another agent starts after the install while the person has not written in that
- *      conversation, is treated as old and is not announced until the person speaks there
- *      again.
+ *    - The install baseline, exactly: a conversation whose last user message is null or at
+ *      or before the install instant gets no notification for a question a schedule, another
+ *      plugin or another agent produces there after the install, until the person writes in
+ *      that conversation. That covers a question already running at the install and any card
+ *      a later machine-started turn asks; the person's first message there lifts it.
  *    - The host moves `lastUserMessageAt` for any user message, including one another plugin
  *      or a coordinator submits (`agent-manager.ts:5886` for a live user message, `:6252` for
  *      any submitted prompt, Paseo v0.18.2). After such a message the same question asked
- *      again by the agent is a new identity and is announced once more.
+ *      again by the agent is a new identity and is announced once more. If that turn
+ *      produces no new assistant text, the card that was already waiting is still the latest
+ *      reply and is announced once more too: the stamp moved, and the card did not.
  *
  * 4. Once per reply, across restarts. A reply's identity is `agentId`, a hash of the reply
  *    text and the directory's `lastUserMessageAt` in milliseconds (the word `null` when the
@@ -87,6 +92,10 @@
  *    longer the waiting reply whose identity was stored (the person answered, or the agent
  *    replied again), that conversation's identities are dropped, so the same words asked
  *    again later are a new question. A read that failed or was left unchecked drops nothing.
+ *    The host is asked to send with a digest of the identity as its dedup key, so a replay
+ *    that rewrites the page instant cannot make the same reply look new to the host's
+ *    sixty-second window; the host rejects a key over 128 characters
+ *    (`packages/server/src/server/plugins/notifications.ts:10-15,230-258`).
  *    The file lives in the plugin's data directory and has no separate cleanup step; the
  *    history archive stored there has none either.
  *
@@ -136,9 +145,12 @@
  *     that reads every conversation, because an old reply is recognised by identity in the
  *     state file (or by `lastUserMessageAt` on a first install) whenever its conversation is
  *     read. The directory is asked for non-archived entries only and the walk stops at the
- *     seven-day edge; its answer is reused for a few seconds, unless a turn just
- *     ended in an agent the reused answer does not carry. A conversation outside the cap
- *     has no new reply by definition (a new reply moves its activity stamp to the top).
+ *     seven-day edge; its answer is reused for a few seconds by the screen's poll, while a
+ *     turn-end scan lists the directory again. The reused answer can carry the person's
+ *     message instant from before the turn that just ended, and that instant is part of the
+ *     reply identity: recording it would make the next fresh listing look like a new reply.
+ *     A conversation outside the cap has no new reply by definition (a new reply moves its
+ *     activity stamp to the top).
  *     Every candidate read has a fixed cap (one second, never past the scan deadline) and at
  *     most four reads run at once across the whole process: the screen's RPC and this scan
  *     share the same four lanes, and time a scan spends queued for a lane counts against its
@@ -271,6 +283,18 @@ export function questionNotificationLanguage(value: unknown): QuestionNotificati
 }
 
 /**
+ * Rule 2: the row's card was dismissed with "Not options" on the page that shows it. The
+ * client stores the page's reply instant, which a replay rewrites, so this only matches a
+ * live page; a notifier that sees a match records the row's identity as well (rule 4).
+ */
+export function questionNotificationDismissed(
+  row: Pick<QuestionNotificationRow, "agentId" | "askedAt">,
+  dismissed: readonly QuestionNotificationDismissal[] | undefined,
+): boolean {
+  return (dismissed ?? []).some(entry => entry.agentId === row.agentId && entry.at === row.askedAt);
+}
+
+/**
  * Rules 3, 4 and 2: the rows a scan may notify. The caller passes every row the scan
  * found; this keeps the ones not already in the identity set and not dismissed.
  */
@@ -281,11 +305,10 @@ export function selectNewQuestionRows(
     dismissed?: readonly QuestionNotificationDismissal[];
   },
 ): QuestionNotificationRow[] {
-  const dismissed = options.dismissed ?? [];
   return rows.filter(row => {
     const key = questionNotificationKey(row);
     if (options.seen.has(key)) return false;
-    return !dismissed.some(entry => entry.agentId === row.agentId && entry.at === row.askedAt);
+    return !questionNotificationDismissed(row, options.dismissed);
   });
 }
 
