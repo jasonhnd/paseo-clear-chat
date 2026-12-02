@@ -36,11 +36,12 @@
  *    needed (rule 4).
  *
  * 4. Once per reply. A reply's identity is `agentId`, the reply timestamp, and a hash of
- *    the reply text (`questionNotificationKey`). One key is sent once: it is put in a
- *    bounded in-memory set (the newest 500 keys) before the host is asked, so two scans
- *    cannot both send it. Across a restart the set is empty, but rule 3 makes every reply
- *    the first scan saw that existed at start-up a baseline, so a restart cannot repeat a
- *    notification. The set is not written to disk: there is no file to grow, corrupt, or
+ *    the reply text (`questionNotificationKey`). One key is sent once while it stays in the
+ *    bounded in-memory set (the newest 500 keys); it is put in the set before the host is
+ *    asked, so two scans cannot both send it. A reply old enough to be pushed out of that
+ *    window can be sent again. Across a restart the set is empty, but rule 3 makes every
+ *    reply the first scan saw that existed at start-up a baseline, so a restart cannot repeat
+ *    a notification. The set is not written to disk: there is no file to grow, corrupt, or
  *    lock, and a reply whose provider timestamp is later than the start instant is the one
  *    way a restart can repeat a notification.
  *
@@ -58,13 +59,14 @@
  *    explicit choice wins. The title carries the
  *    conversation's title (or a language's "a conversation" when the host has none) or, for
  *    several, the number of conversations. The body carries the number of questions and the
- *    first question's title. The first question's title is cut to 80 code points and the
- *    whole title and body are cut below the host's limits (160 and 500 characters), so the
- *    host never truncates a sentence in the middle of a word it chose to keep.
+ *    first question's title. The first question's title is cut to 80 units and the whole
+ *    title and body are cut below the host's limits (160 and 500 UTF-16 units, the unit the
+ *    host counts), never splitting a surrogate pair.
  *
  * 7. The tap opens the conversation: `open: { type: "agent", agentId }` of the named row.
- *    The host suppresses the banner while a visible client is already focused on that
- *    agent, so the person is not told about the reply they are reading.
+ *    The host suppresses the banner while a visible client that was active in the last
+ *    three minutes is already focused on that agent, so the person is not told about the
+ *    reply they are reading.
  *
  * 8. The setting. `preferences.showQuestionNotifications` on (the default) allows the
  *    notification; an explicit off stops it. Settings that cannot be read are treated as
@@ -279,11 +281,20 @@ function fill(template: string, values: Record<string, string | number>): string
   return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values[name] ?? ""));
 }
 
-/** Cut to `max` code points, with one ellipsis when something was cut. */
+/**
+ * Cut to `max` UTF-16 units (the unit the host's 160/500 limits count), never splitting a
+ * surrogate pair, with one ellipsis when something was cut.
+ */
 export function truncateNotificationText(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
-  const characters = [...flat];
-  return characters.length > max ? `${characters.slice(0, Math.max(0, max - 1)).join("")}…` : flat;
+  if (flat.length <= max) return flat;
+  const budget = Math.max(0, max - 1);
+  let kept = "";
+  for (const character of flat) {
+    if (kept.length + character.length > budget) break;
+    kept += character;
+  }
+  return `${kept}…`;
 }
 
 function conversationName(row: QuestionNotificationRow, text: LanguageText): string {

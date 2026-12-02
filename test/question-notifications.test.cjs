@@ -410,6 +410,18 @@ test("rule 6: the title and body cut points stay below the host's limits", () =>
   const body = rules.truncateNotificationText("y".repeat(900), rules.QUESTION_NOTIFICATION_BODY_MAX);
   assert.equal(body.length, 480);
   assert.ok(body.endsWith("…"));
+  // The host counts UTF-16 units. A title of 80 emoji is 160 units before the template,
+  // so a code-point cut would let the host split a surrogate pair.
+  const emojiRow = { ...ROW, title: "🚀".repeat(80), firstQuestionTitle: "🚀".repeat(80) };
+  const emoji = rules.formatQuestionNotification([emojiRow], "en");
+  assert.ok(emoji.title.length <= 160, `title is ${emoji.title.length} UTF-16 units`);
+  assert.ok(emoji.body.length <= 500, `body is ${emoji.body.length} UTF-16 units`);
+  const hasLoneSurrogate = value => [...value].some(character => {
+    const codePoint = character.codePointAt(0);
+    return codePoint >= 0xd800 && codePoint <= 0xdfff;
+  });
+  assert.equal(hasLoneSurrogate(emoji.title), false, "the title cut must not split a surrogate pair");
+  assert.equal(hasLoneSurrogate(emoji.body), false, "the body cut must not split a surrogate pair");
 });
 
 // ---------------------------------------------------------------------------
