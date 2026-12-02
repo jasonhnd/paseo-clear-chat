@@ -47,7 +47,7 @@ export function questionNotificationSettings(preferences: {
   };
 }
 
-export interface QuestionNotificationTimers extends DeadlineTimers {}
+export type QuestionNotificationTimers = DeadlineTimers;
 
 export interface QuestionNotificationsOptions {
   /** The host handle the plugin last saw; null before the first turn or history call. */
@@ -94,8 +94,6 @@ export interface QuestionNotifications {
   stop(): void;
   readonly started: boolean;
 }
-
-const IDLE: QuestionNotificationRun = { status: "idle", waiting: 0, fresh: 0 };
 
 function defaultLog(message: string, error?: unknown): void {
   try {
