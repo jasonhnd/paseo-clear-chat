@@ -430,7 +430,9 @@ test("a slow read leaves the later candidates unchecked", async () => {
     ["agent-b", hang],
     ["agent-c", tail([assistantRow(THREE, NOW - HOUR)])],
   ]);
-  const paseo = fakePaseo([recentConversation("agent-a"), recentConversation("agent-b"), recentConversation("agent-c")], pages);
+  // Fixed activity stamps, not `recentConversation` (which reads the real clock): the tie is
+  // broken by agent id, so the hang is always read second no matter how loaded the machine is.
+  const paseo = fakePaseo([conversation("agent-a"), conversation("agent-b"), conversation("agent-c")], pages);
   const handler = unansweredHandler({ now: () => clock, cache: false, budgetMs: 50, timers });
   const answer = await handler({}, { paseo });
   assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
