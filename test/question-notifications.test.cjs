@@ -199,6 +199,27 @@ test("rule 1: a host without timeline access answers unsupported", async () => {
   assert.equal(sent.length, 0);
 });
 
+test("rule 11: the banner names the questions, not the agent's reply text", () => {
+  const text = rules.formatQuestionNotification([ROW], "en");
+  assert.equal(text.title, "Questions waiting in “Nightly build”");
+  assert.equal(text.body, "2 questions · Which plan?");
+  assert.ok(!text.body.includes("Reply with 1A 2B"), "the reply preview belongs to the host's notice");
+});
+
+// ---------------------------------------------------------------------------
+// Rule 12: not in this feature.
+// ---------------------------------------------------------------------------
+
+test("rule 12: a reply that is not a question set never sends", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow("Finished the build. Anything else?", START + 5 * MINUTE)])],
+  ]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 0);
+});
+
 // ---------------------------------------------------------------------------
 // Rule 2: state the server cannot see.
 // ---------------------------------------------------------------------------

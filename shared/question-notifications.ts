@@ -75,7 +75,20 @@
  *     new reply by definition (a new reply moves its activity stamp to the top); a read
  *     the budget leaves unfinished is simply read again by the next scan.
  *
- * 11. Not in this feature: push-notification registration, per-conversation muting, an
+ * 11. Paseo's own notification. The host itself announces a finished agent: in Paseo 0.18.2
+ *     `agentFinished` is off by default (`DEFAULT_NOTIFICATION_PREFERENCES`), and when it is
+ *     on, the notice fires only while the app is not visible on that conversation and carries
+ *     the first 220 characters of the reply. This plugin cannot read that client-side
+ *     preference, so it does not try to suppress the host's notice. It says something else
+ *     instead: it fires only for a latest reply the option-card reader accepts (the host's
+ *     notice covers every finished turn), its body is the question count and the first
+ *     question's title rather than the reply text, and the host suppresses this plugin's
+ *     notification while a visible client is focused on the target agent. A person who turns
+ *     the host's finished notice on can therefore see two banners for one question reply: a
+ *     generic one and one that names the questions. That is the one overlap this feature
+ *     accepts; with the host's default it is one banner.
+ *
+ * 12. Not in this feature: push-notification registration, per-conversation muting, an
  *     in-app banner, a notification for a reply without lettered questions, or a second
  *     notification when the same reply is edited after it was sent.
  */
