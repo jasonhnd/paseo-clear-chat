@@ -219,6 +219,36 @@ test("a language call that lands before the settings read is replayed, not dropp
   h.dispose();
 });
 
+test("a language call queued before the first read is dropped when the client is disposed", async () => {
+  let release;
+  const read = new Promise(resolve => { release = resolve; });
+  const writes = [];
+  // The harness mounts the client the way the host does; its first settings read is the one
+  // that is still unanswered when the client goes away.
+  const h = createToolHarness("web", {
+    locale: "ja-JP",
+    presentationHost: {
+      rpc: async (contract, input) => {
+        if (contract.name.endsWith(".read")) {
+          const values = await read;
+          return { status: "ready", revision: "0", values };
+        }
+        writes.push(contract.name);
+        return { status: "saved", revision: "1", values: input.values };
+      },
+    },
+  });
+  const preferences = h.load("client/preferences.ts");
+  // A settings page can make this call before the first read answers.
+  await preferences.rememberNotificationLanguage("ja-JP");
+  h.dispose();
+  release({ preferences: {}, legacyMigrated: true });
+  for (let tick = 0; tick < 5; tick += 1) await new Promise(setImmediate);
+  assert.deepEqual(writes, [], "a disposed client must not replay the queued language write");
+  assert.equal(preferences.getEnhancerPreferences().notificationLanguage, "en",
+    "the language stays at its default because nothing was written");
+});
+
 test("all locales carry the question notification keys", () => {
   for (const locale of ["en", "zh-CN", "ja"]) {
     const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));

@@ -197,6 +197,8 @@ let ready = false;
 let storageError: string | null = null;
 /** A language write that arrived before the first settings read answered. */
 let pendingLanguageWrite: { locale: string | null | undefined; explicit: boolean } | null = null;
+/** The client instance was destroyed; a queued language write must not outlive it. */
+let disposed = false;
 const dirtyAnswerBlocks = new Map<string, string | undefined>();
 
 class SettingsFailure extends Error {}
@@ -401,6 +403,16 @@ export function notificationLanguageFor(locale: string | null | undefined): "en"
 }
 
 /**
+ * The client instance is gone: drop a language call that was waiting for the first settings
+ * read. A disposed client must not write to the host settings, and a seed that was already
+ * queued must not be replayed by the read that answers after the teardown.
+ */
+export function discardPendingNotificationLanguage(): void {
+  pendingLanguageWrite = null;
+  disposed = true;
+}
+
+/**
  * Remember the current interface language for the daemon's notifications. Best effort: a
  * failed write leaves the previous value.
  *
@@ -415,6 +427,7 @@ export function rememberNotificationLanguage(
   options: { explicit?: boolean } = {},
 ): Promise<void> {
   const explicit = options.explicit === true;
+  if (disposed) return Promise.resolve();
   if (!ready) {
     // A settings page can mount before the first read answers. Keep the call and replay it
     // once the preferences are readable instead of silently dropping the seed.

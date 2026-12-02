@@ -20,6 +20,7 @@ import {
   storeAnswerDraft,
   clearStoredAnswerDraft,
   rememberNotificationLanguage,
+  discardPendingNotificationLanguage,
   subscribeEnhancerPreferences,
 } from "./client/preferences";
 import { subscribeOptionSession } from "./client/option-session";
@@ -128,6 +129,7 @@ function registerClient(client: PluginClientContext) {
 
   return () => {
     stopNotificationLanguage();
+    discardPendingNotificationLanguage();
     stopAnswerPill();
     abortSendHolds();
     setOptionSender(null);
