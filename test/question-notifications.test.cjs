@@ -103,6 +103,10 @@ function clock(at = START) {
   const state = { at };
   return {
     now: () => state.at,
+    set(value) {
+      state.at = value;
+      return state.at;
+    },
     advance(ms) {
       state.at += ms;
       return state.at;
@@ -111,6 +115,14 @@ function clock(at = START) {
       return state.at;
     },
   };
+}
+
+/** Let the pending work run until `ready()` holds; fail the test if it never does. */
+async function until(ready) {
+  for (let tick = 0; tick < 500 && !ready(); tick += 1) {
+    await new Promise(resolveTick => setImmediate(resolveTick));
+  }
+  assert.equal(ready(), true, "the fixture reached the expected point");
 }
 
 function service(paseo, overrides = {}) {
@@ -1396,6 +1408,197 @@ test("rule 10: a turn that ends inside the directory reuse window is announced o
   assert.equal((await instance.runOnce()).status, "idle");
   assert.equal(sent.length, 1,
     "a trigger scan must not stamp the reply with a user message from before the turn");
+});
+
+test("rule 10: a trigger that shares a running scan still stamps the reply after the turn", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const listedAt = when.value;
+  const messageAt = listedAt + 200;
+  const askedAt = listedAt + 1_500;
+  const entries = [];
+  const pages = new Map();
+  // Nineteen conversations with newer activity are read before the target, so the scan
+  // reaches it late and is still running when the turn ends.
+  for (let index = 0; index < 19; index += 1) {
+    const at = START + 9 * MINUTE - index * 1_000;
+    const id = `filler-${String(index).padStart(2, "0")}`;
+    entries.push(conversation(id, {
+      updatedAt: new Date(at).toISOString(),
+      lastUserMessageAt: new Date(at).toISOString(),
+    }));
+    pages.set(id, tail([assistantRow("Plain text.", at)]));
+  }
+  const target = conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 4 * MINUTE).toISOString(),
+  });
+  entries.push(target);
+  let targetPage = tail([assistantRow("Plain text.", START + 6 * MINUTE)]);
+  let listCalls = 0;
+  let readEntered = false;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const paseo = {
+    agents: {
+      async list() {
+        listCalls += 1;
+        // The snapshot the scan started with; the person's message lands after it.
+        return {
+          entries: structuredClone(entries),
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch() {
+              if (id === "agent-a") {
+                readEntered = true;
+                await gate;
+                return targetPage;
+              }
+              when.advance(100);
+              return pages.get(id);
+            },
+          },
+        };
+      },
+    },
+  };
+  const { instance, sent } = service(paseo, { now: when.now, startedAt: START, stateFile: file });
+  const periodic = instance.runOnce();
+  await until(() => readEntered);
+  // The person's message and the whole turn land after the listing while the target read is
+  // still in flight; the turn-end trigger arrives two seconds after the reply.
+  when.set(askedAt + 2_000);
+  targetPage = tail([userRow("q1", messageAt), assistantRow(SINGLE, askedAt)]);
+  target.agent.lastUserMessageAt = new Date(messageAt).toISOString();
+  target.agent.updatedAt = new Date(askedAt).toISOString();
+  const trigger = instance.runOnce({ requireAgentId: "agent-a", freshDirectory: true });
+  assert.equal(trigger, periodic, "the trigger arrives while the scan is running and shares it");
+  assert.equal(listCalls, 1, "the shared scan does not list the directory for the trigger");
+  release();
+  const first = await periodic;
+  assert.equal(first.status, "sent");
+  assert.equal(sent.length, 1);
+  const listsAfterFirstScan = listCalls;
+  // The next minute scan lists again and reads the same user-message stamp.
+  when.set(listedAt + 65_000);
+  const second = await instance.runOnce();
+  assert.equal(second.status, "idle");
+  assert.equal(sent.length, 1, "the same reply is announced once, whichever scan read it");
+  assert.equal(listsAfterFirstScan, 2,
+    "the reply that ended after the listing was stamped from one more listing");
+});
+
+test("rule 4: a reply that ends after the listing waits for the next scan when the relist fails", async (t) => {
+  const file = temporaryStateFile(t);
+  const listedAt = START + 10 * MINUTE;
+  const messageAt = listedAt + 200;
+  const askedAt = listedAt + 1_500;
+  const when = clock(listedAt);
+  const target = conversation("agent-a", {
+    updatedAt: new Date(START + 9 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 4 * MINUTE).toISOString(),
+  });
+  const entries = [target];
+  let listCalls = 0;
+  const paseo = {
+    agents: {
+      async list() {
+        listCalls += 1;
+        if (listCalls === 2) throw new Error("directory unavailable");
+        return {
+          entries: structuredClone(entries),
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              // The reply lands after the listing and the host records the person's message.
+              when.set(askedAt);
+              target.agent.lastUserMessageAt = new Date(messageAt).toISOString();
+              target.agent.updatedAt = new Date(askedAt).toISOString();
+              return tail([userRow("q1", messageAt), assistantRow(SINGLE, askedAt)]);
+            },
+          },
+        };
+      },
+    },
+  };
+  const { instance, sent } = service(paseo, { now: when.now, startedAt: START, stateFile: file });
+  const result = await instance.runOnce();
+  assert.equal(result.status, "idle", "an unrefreshed reply is not stamped with the old instant");
+  assert.equal(result.waiting, 1);
+  assert.equal(sent.length, 0);
+  assert.equal(listCalls, 2, "the scan tried to list the directory again");
+  await instance.flushState();
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).replies.length, 0,
+    "no identity was recorded from the listing that predates the reply");
+  // The next scan reads the same reply with the host's current stamp and announces it once.
+  when.set(listedAt + 65_000);
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 1);
+  when.set(listedAt + 125_000);
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 1, "the reply is announced once after the deferral");
+});
+
+test("rule 4: a replay that restamps the page after the listing keeps the identity", async (t) => {
+  const file = temporaryStateFile(t);
+  const messageAt = START + 4 * MINUTE;
+  const liveAt = START + 5 * MINUTE;
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(liveAt).toISOString(),
+    lastUserMessageAt: new Date(messageAt).toISOString(),
+  })];
+  const live = service(fakePaseo(entries, new Map([
+    ["agent-a", tail([userRow("q1", messageAt), assistantRow(SINGLE, liveAt)])],
+  ])), { now: () => START + 10 * MINUTE, startedAt: START, stateFile: file });
+  assert.equal((await live.instance.runOnce()).status, "sent");
+  await live.instance.flushState();
+
+  // The daemon restarts: the host replays the conversation and stamps every page row with the
+  // load instant, which is after this scan's listing. The directory stamp is untouched.
+  const listedAt = START + 40 * MINUTE;
+  const loadAt = listedAt + 1_500;
+  const when = clock(listedAt);
+  let listCalls = 0;
+  const paseo = {
+    agents: {
+      async list() {
+        listCalls += 1;
+        return {
+          entries: structuredClone(entries),
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              when.set(loadAt);
+              return tail([userRow("q1", loadAt), assistantRow(SINGLE, loadAt)]);
+            },
+          },
+        };
+      },
+    },
+  };
+  const replay = service(paseo, { now: when.now, startedAt: listedAt, stateFile: file });
+  const result = await replay.instance.runOnce();
+  assert.equal(result.status, "idle");
+  assert.equal(result.waiting, 1);
+  assert.equal(replay.sent.length, 0,
+    "the directory stamp did not move, so the reply stays seen");
+  assert.equal(listCalls, 2,
+    "the restamped page instant made the scan list the directory once more");
+  await replay.instance.flushState();
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).replies.length, 1,
+    "the second listing neither added nor dropped the reply's identity");
 });
 
 test("rule 10: the loop runs again a minute after the previous scan settles", async () => {

@@ -153,12 +153,14 @@ function acquireLane(
 
 /**
  * The directory answer is reused for a moment across scans: the screen's RPC and the
- * background run often ask within seconds of each other, and a turn-end scan a moment after
- * the minute scan has no reason to page the directory again. A turn-end scan, however, must
+ * background run often ask within seconds of each other. A turn-end scan, however, must
  * list again: its answer may carry the person's message instant from before the turn that
  * just ended, and that instant becomes part of the reply identity (rule 4 of the notifier),
  * so a reused row would be stamped with a stale instant and the next fresh listing would
  * announce the same reply a second time.
+ *
+ * Every result names the instant its listing was started (`listedAt`), so the notifier can
+ * tell whether a reply it read ended after that snapshot and needs one more listing.
  */
 const DIRECTORY_REUSE_MS = 5_000;
 let directoryEpoch = 0;
@@ -223,6 +225,12 @@ export interface UnansweredScanResult {
   directoryPartial: boolean;
   unsupported: boolean;
   readMs: number;
+  /**
+   * The instant the directory listing behind this answer was started, or null when it could
+   * not be listed. A reply whose page instant is later than this instant started after the
+   * snapshot; a notifier re-stamps such a reply from a later listing (rule 4).
+   */
+  listedAt: number | null;
 }
 
 /** Test hook: drop every cached conversation and in-flight read. */
@@ -501,7 +509,7 @@ export async function scanUnansweredQuestions(
   if (!agents || typeof agents.ref !== "function") {
     return {
       rows: [], unchecked: [], checkedConversations: [],
-      directoryPartial: false, unsupported: true, readMs: 0,
+      directoryPartial: false, unsupported: true, readMs: 0, listedAt: null,
     };
   }
   const timers = options.timers ?? processTimers;
@@ -522,8 +530,12 @@ export async function scanUnansweredQuestions(
     && cachedDirectory.epoch === directoryEpoch
     && now() - cachedDirectory.at <= DIRECTORY_REUSE_MS;
   let listed: HistoryConversationList | null;
+  let listedAt: number | null = null;
   if (reusable) {
     listed = cachedDirectory!.list;
+    // The start instant of that earlier listing, not this scan's: a reply that ended after
+    // it may carry a message the snapshot does not.
+    listedAt = cachedDirectory!.at;
   } else {
     listed = await withinDeadline(
       listHistoryConversations(paseo, {
@@ -534,7 +546,10 @@ export async function scanUnansweredQuestions(
       now,
       timers,
     );
-    if (listed !== null) directoryCache.set(paseo, { epoch: directoryEpoch, at: now(), list: listed });
+    if (listed !== null) {
+      listedAt = started;
+      directoryCache.set(paseo, { epoch: directoryEpoch, at: listedAt, list: listed });
+    }
   }
   if (listed === null) {
     return {
@@ -544,6 +559,7 @@ export async function scanUnansweredQuestions(
       directoryPartial: true,
       unsupported: false,
       readMs: Math.max(0, now() - started),
+      listedAt: null,
     };
   }
   const { conversations, directoryPartial } = listed;
@@ -685,7 +701,51 @@ export async function scanUnansweredQuestions(
     directoryPartial,
     unsupported: false,
     readMs: Math.max(0, now() - started),
+    listedAt,
   };
+}
+
+/**
+ * List the conversation directory once more and return each named conversation's current
+ * user-message instant. A notifier calls it when a waiting reply ended after the listing its
+ * scan started with: the reply's identity must not carry a message from before that turn
+ * (rule 4 of the notifier), and only a later listing can say whether the host has recorded
+ * the person's message yet.
+ *
+ * One call serves every row that needs it. Null means the listing failed or lost its own
+ * deadline; the caller then leaves those replies for the next scan instead of stamping them
+ * with an instant the listing predates.
+ */
+export async function relistLastUserMessages(
+  paseo: PaseoApi,
+  agentIds: readonly string[],
+  options: { now: () => number; timers?: DeadlineTimers; budgetMs: number },
+): Promise<Map<string, number | null> | null> {
+  const timers = options.timers ?? processTimers;
+  const started = options.now();
+  let listed: HistoryConversationList | null;
+  try {
+    listed = await withinDeadline(
+      listHistoryConversations(paseo, {
+        includeArchived: false,
+        notBefore: started - UNANSWERED_ACTIVE_WINDOW_MS,
+      }),
+      started + options.budgetMs,
+      options.now,
+      timers,
+    );
+  } catch {
+    return null;
+  }
+  if (listed === null) return null;
+  const wanted = new Set(agentIds);
+  const stamps = new Map<string, number | null>();
+  for (const conversation of listed.conversations) {
+    if (wanted.has(conversation.id)) {
+      stamps.set(conversation.id, conversation.lastUserMessageAt ?? null);
+    }
+  }
+  return stamps;
 }
 
 /**

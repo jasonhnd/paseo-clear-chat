@@ -16,8 +16,9 @@
  *
  * 2. State the server cannot see. Two answer-card states live only in the client:
  *    - "Not options" (a dismissed card). The dismissal list is written to host settings
- *      (`preferences.dismissedOptionReplies`), so the daemon reads it at send time and a
- *      card dismissed before the scan is not notified. The scan records that reply's
+ *      (`preferences.dismissedOptionReplies`), so the daemon reads it at scan start and a
+ *      card dismissed before the scan is not notified. A dismissal made while the scan is
+ *      reading is seen by the next one. The scan records that reply's
  *      identity as seen as well, because the dismissal itself is keyed by the page's reply
  *      instant, which a restart's replay rewrites. A dismissal made after a notification was
  *      sent cannot recall it.
@@ -57,9 +58,11 @@
  *    Known limitations:
  *    - The install baseline, exactly: a conversation whose last user message is null or at
  *      or before the install instant gets no notification for a question a schedule, another
- *      plugin or another agent produces there after the install, until the person writes in
- *      that conversation. That covers a question already running at the install and any card
- *      a later machine-started turn asks; the person's first message there lifts it.
+ *      plugin or another agent produces there after the install, until a user-side message
+ *      moves that stamp past the install instant. That covers a question already running at
+ *      the install and any card a later machine-started turn asks. The person's first message
+ *      there lifts it, and so does a prompt another plugin or a coordinator submits (the next
+ *      limitation: the host records that prompt as a user message too).
  *    - The host moves `lastUserMessageAt` for any user message, including one another plugin
  *      or a coordinator submits (`agent-manager.ts:5886` for a live user message, `:6252` for
  *      any submitted prompt, Paseo v0.18.2). After such a message the same question asked
@@ -73,7 +76,12 @@
  *    writes a user message, so the same words asked again after an answer are a new identity
  *    and a new question; an ACP replay leaves the directory stamp alone, so a restart keeps
  *    the identity even though every page row is restamped. The reply instant, the page's row
- *    split and every other clock value are not part of the identity. The newest 500
+ *    split and every other clock value are not part of the identity. The stamp is read from a
+ *    listing that is not older than the reply: a scan that finds a waiting reply whose page
+ *    instant is later than the listing it started with lists the directory once more (one
+ *    extra listing for every row that needs it) and takes the stamp from there; a reply the
+ *    second listing does not name waits for the next scan. The page instant only decides
+ *    whether to look again, never what the identity is. The newest 500
  *    identities are kept in a small JSON file in the plugin's data directory
  *    (`<Paseo home>/plugin-data/clear-chat/question-notifications.json`, beside the history
  *    archive); it is not part of the person's settings. The file is written through a

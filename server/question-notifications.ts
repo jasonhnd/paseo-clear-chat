@@ -21,7 +21,12 @@ import {
   type QuestionNotificationRow,
 } from "../shared/question-notifications";
 import { QuestionNotificationState } from "./question-notification-state";
-import { scanUnansweredQuestions, type DeadlineTimers } from "./unanswered-questions";
+import {
+  relistLastUserMessages,
+  scanUnansweredQuestions,
+  type DeadlineTimers,
+  type UnansweredScanRow,
+} from "./unanswered-questions";
 
 /**
  * The background sender behind "question notifications".
@@ -232,6 +237,52 @@ export function createQuestionNotifications(
     state.forget(row);
   };
 
+  /**
+   * Rule 4: the directory listing is a snapshot taken when the scan started. A reply that
+   * ended after that instant may answer a user message the snapshot does not carry, and that
+   * instant is part of the reply's identity; stamping it from the snapshot would announce the
+   * same reply again at the next listing. Rows like that are re-stamped from one more listing,
+   * shared by all of them (at most one per scan).
+   *
+   * A row the second listing does not name, or every row when that listing fails, is deferred:
+   * it is neither stamped nor sent this scan, and its conversation keeps its identities, the
+   * way an unchecked read does. The page instant only decides whether to look again; it never
+   * enters the identity.
+   */
+  const restampAfterListing = async (
+    paseo: PaseoApi,
+    rows: readonly UnansweredScanRow[],
+    listedAt: number | null,
+  ): Promise<{ rows: UnansweredScanRow[]; deferred: ReadonlySet<string> }> => {
+    const deferred = new Set<string>();
+    if (listedAt === null) return { rows: [...rows], deferred };
+    const stale = rows.filter(row => row.askedAt > listedAt);
+    if (stale.length === 0) return { rows: [...rows], deferred };
+    let stamps: Map<string, number | null> | null = null;
+    try {
+      stamps = await relistLastUserMessages(paseo, stale.map(row => row.agentId), {
+        now,
+        timers,
+        budgetMs,
+      });
+    } catch (error) {
+      log("could not list the conversation directory again for question notifications", error);
+    }
+    const refreshed: UnansweredScanRow[] = [];
+    for (const row of rows) {
+      if (row.askedAt <= listedAt) {
+        refreshed.push(row);
+        continue;
+      }
+      if (stamps === null || !stamps.has(row.agentId)) {
+        deferred.add(row.agentId);
+        continue;
+      }
+      refreshed.push({ ...row, lastUserMessageAt: stamps.get(row.agentId) ?? null });
+    }
+    return { rows: refreshed, deferred };
+  };
+
   const giveUp = async (rows: readonly QuestionNotificationRow[]): Promise<void> => {
     for (const row of rows) {
       const key = questionNotificationKey(row);
@@ -344,13 +395,20 @@ export function createQuestionNotifications(
     if (result.unchecked.length > 0) {
       log(`${result.unchecked.length} conversation(s) could not be read this scan`);
     }
+    // Rule 4: a reply that ended after the directory snapshot is stamped from one more
+    // listing before it is remembered or sent, so its identity never carries a message from
+    // before its own turn. A reply that cannot be re-stamped waits for the next scan.
+    const waiting = result.rows.length;
+    const { rows, deferred } = await restampAfterListing(paseo, result.rows, result.listedAt);
     // Rule 4: a conversation whose latest page was read successfully and whose latest reply is
     // no longer the waiting reply we stored releases its old identities, so the same words
-    // asked again later are a new question. A failed or unchecked read releases nothing.
+    // asked again later are a new question. A failed or unchecked read releases nothing; a
+    // deferred row is the same, because its current identity is not known yet.
     const waitingByAgent = new Map(
-      result.rows.map(row => [row.agentId, questionNotificationKey(row)] as const),
+      rows.map(row => [row.agentId, questionNotificationKey(row)] as const),
     );
     for (const agentId of result.checkedConversations) {
+      if (deferred.has(agentId)) continue;
       state.pruneConversation(agentId, waitingByAgent.get(agentId) ?? null);
     }
     const waitingKeys = new Set(waitingByAgent.values());
@@ -361,7 +419,7 @@ export function createQuestionNotifications(
     // stays a baseline after a restart.
     const installedAt = state.installedAt ?? startedAt;
     const candidates: QuestionNotificationRow[] = [];
-    for (const row of result.rows) {
+    for (const row of rows) {
       if (questionWasWaitingBefore(row.lastUserMessageAt, installedAt)) {
         remember(row, waitingKeys);
         continue;
@@ -381,7 +439,7 @@ export function createQuestionNotifications(
     });
     if (fresh.length === 0) {
       await state.flush();
-      return { status: "idle", waiting: result.rows.length, fresh: 0 };
+      return { status: "idle", waiting, fresh: 0 };
     }
     return deliver(fresh, settings, waitingKeys);
   };
