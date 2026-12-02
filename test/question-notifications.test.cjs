@@ -405,6 +405,9 @@ test("rule 8: an explicit off, or settings that cannot be read, send nothing", a
 });
 
 test("rule 8: a missing value is on, only false turns it off", () => {
+  assert.equal(rules.questionNotificationsEnabled(undefined), true);
+  assert.equal(rules.questionNotificationsEnabled(true), true);
+  assert.equal(rules.questionNotificationsEnabled(false), false);
   assert.deepEqual(
     server.questionNotificationSettings({}),
     { enabled: true, language: "en", dismissed: [] },

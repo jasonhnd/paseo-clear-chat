@@ -10,6 +10,8 @@ import {
   QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
   formatQuestionNotification,
   questionNotificationKey,
+  questionNotificationLanguage,
+  questionNotificationsEnabled,
   selectNewQuestionRows,
   type QuestionNotificationLanguage,
   type QuestionNotificationRow,
@@ -39,10 +41,8 @@ export function questionNotificationSettings(preferences: {
   dismissedOptionReplies?: readonly { agentId: string; at: number }[];
 } | null | undefined): QuestionNotificationSettings {
   return {
-    enabled: preferences?.showQuestionNotifications !== false,
-    language: preferences?.notificationLanguage === "zh-CN" || preferences?.notificationLanguage === "ja"
-      ? preferences.notificationLanguage
-      : "en",
+    enabled: questionNotificationsEnabled(preferences?.showQuestionNotifications),
+    language: questionNotificationLanguage(preferences?.notificationLanguage),
     dismissed: preferences?.dismissedOptionReplies ?? [],
   };
 }
