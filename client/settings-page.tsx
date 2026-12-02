@@ -220,6 +220,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           tokens={tokens}
           first={false}
         />
+        <ToggleRow
+          title={t("settings.questionNotifications.label")}
+          description={t("settings.questionNotifications.description")}
+          value={preferences.showQuestionNotifications !== false}
+          onChange={(showQuestionNotifications) => updateEnhancerPreferences({ showQuestionNotifications })}
+          tokens={tokens}
+          first={false}
+        />
         <SavedRepliesEditor value={preferences.savedReplies} tokens={tokens} />
       </View>
 

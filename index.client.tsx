@@ -19,6 +19,7 @@ import {
   getStoredAnswerDraft,
   storeAnswerDraft,
   clearStoredAnswerDraft,
+  rememberNotificationLanguage,
   subscribeEnhancerPreferences,
 } from "./client/preferences";
 import { subscribeOptionSession } from "./client/option-session";
@@ -79,7 +80,9 @@ export default function contribute(client: PluginClientContext) {
 
 function registerClient(client: PluginClientContext) {
   setOptionSender((agentId, text) => client.paseo.agents.ref(agentId).send(text));
-  void initializeEnhancerPreferences((contract, input) => client.rpc(contract, input));
+  void initializeEnhancerPreferences((contract, input) => client.rpc(contract, input))
+    .then(() => rememberNotificationLanguage(client.i18n.locale))
+    .catch(() => { /* The settings error is shown on the settings page. */ });
   // Drafts of an unfinished answer card live in host settings, one entry per card.
   setAnswerDraftStore({ read: getStoredAnswerDraft, write: storeAnswerDraft, clear: clearStoredAnswerDraft });
   // Open-question counts are stored on the agent so a later surface can list them.

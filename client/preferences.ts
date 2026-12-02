@@ -92,6 +92,10 @@ export interface EnhancerPreferences {
   showAnswerCard: boolean;
   /** Keep a sent answer on the card for five seconds so it can be undone. */
   sendHold: boolean;
+  /** One Paseo notification when a reply asks lettered questions. */
+  showQuestionNotifications: boolean;
+  /** The language the notification text follows; written from the connected app's locale. */
+  notificationLanguage: "en" | "zh-CN" | "ja";
   showJumpChips: boolean;
   keepItemLineBreaks: boolean;
   dismissedOptionReplies: NonNullable<PreferenceOverrides["dismissedOptionReplies"]>;
@@ -127,6 +131,8 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   autoFillAnswer: true,
   showAnswerCard: true,
   sendHold: true,
+  showQuestionNotifications: true,
+  notificationLanguage: "en",
   showJumpChips: false,
   keepItemLineBreaks: false,
   dismissedOptionReplies: [],
@@ -172,7 +178,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     const valid: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showQuestionNotifications", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }
@@ -373,6 +379,29 @@ export function retryEnhancerPreferences(): Promise<void> {
   storageError = STARTUP_MESSAGES.incompatibleHost;
   publish();
   return Promise.resolve();
+}
+
+/**
+ * The language a daemon-side notification should be written in, from the app's locale.
+ * Paseo has no server-side locale, so a connected client stores this value on the host and
+ * the daemon reads it; an unknown locale reads as English.
+ */
+export function notificationLanguageFor(locale: string | null | undefined): "en" | "zh-CN" | "ja" {
+  const value = (locale ?? "").toLowerCase();
+  if (value.startsWith("zh")) return "zh-CN";
+  if (value.startsWith("ja")) return "ja";
+  return "en";
+}
+
+/**
+ * Remember the current interface language for the daemon's notifications. Best effort: a
+ * failed write leaves the previous value, and the next client load tries again.
+ */
+export function rememberNotificationLanguage(locale: string | null | undefined): Promise<void> {
+  if (!ready) return Promise.resolve();
+  const language = notificationLanguageFor(locale);
+  if (preferences.notificationLanguage === language) return Promise.resolve();
+  return updateEnhancerPreferences({ notificationLanguage: language }).catch(() => {});
 }
 
 export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>): Promise<void> {
