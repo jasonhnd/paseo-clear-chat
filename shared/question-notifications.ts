@@ -23,28 +23,43 @@
  *      can therefore arrive while the person is holding or sending an answer. It is sent
  *      at most once per reply (rule 4) and changes nothing in the card or the block.
  *
- * 3. Startup baseline. Before the baseline set is sealed, every scan - including one whose
- *    directory was only partly listed or whose reads did not all finish - adds every waiting
- *    reply it sees whose timestamp is at or before the instant the plugin started to the
- *    set, and none of those replies is notified. The set is sealed by the first scan that
- *    both listed the whole directory and read every candidate; a scan with a partial
- *    directory or an unfinished read leaves it open, so an old reply a slow first scan could
- *    not read yet is added to the set before it can be announced. After the seal, every
- *    reply outside the set is new even when its timestamp is earlier than the start instant:
- *    a clock that moved backwards, a provider stamp from another machine, or a turn that
- *    finished just after the plugin started must not be swallowed. This covers a plugin
- *    reload, a daemon restart, and a reply that arrived while the daemon was down. It also
- *    means no history file is needed (rule 4).
+ * 3. Startup baseline. A waiting reply counts as already there when the plugin started, and
+ *    is never notified, when either holds:
+ *    - its own timestamp is at or before the start instant and its conversation's activity
+ *      time - the directory stamp this feature sorts by - is also at or before the start
+ *      instant; or
+ *    - its own timestamp is at or before the start instant and an earlier scan of this
+ *      process already put that same reply in the baseline because its conversation's
+ *      activity was at or before the start instant then.
+ *    Every other waiting reply is new, including one whose timestamp is earlier than the
+ *    start instant but whose conversation first shows activity after start-up and that no
+ *    earlier scan has seen: a clock that moved backwards, a provider stamp from another
+ *    machine, or a turn that finished just after the plugin started must not be swallowed.
+ *    The activity stamp is the later of the last user message and the host's `updatedAt`,
+ *    and the host touches `updatedAt` when a foreground turn finalizes, so a reply that
+ *    lands after start-up moves its conversation to the top of the directory
+ *    (`packages/server/src/server/agent/agent-manager.ts:1273-1280` defines
+ *    `touchUpdatedAt`; `:3815-3859` `finalizeForegroundTurn` calls it at `:3857`;
+ *    `packages/server/src/server/agent/agent-projections.ts:87-95` copies the stamp into
+ *    `updatedAt` and `lastActivityAt`). This covers a plugin reload, a daemon restart, and a
+ *    reply that arrived while the daemon was down; no history file is needed (rule 4).
+ *    One case remains: when the person opens an old conversation that no scan had listed
+ *    before start-up, the host may refresh its activity stamp, so its old question can be
+ *    announced once. The host suppresses the banner while that conversation is on screen.
+ *    The first scan that lists the whole directory reads every candidate, so a reply that
+ *    was already waiting is seen and put in the baseline even when it sits outside the
+ *    steady-state 40-conversation window (rule 10).
  *
  * 4. Once per reply. A reply's identity is `agentId`, the reply timestamp, and a hash of
  *    the reply text (`questionNotificationKey`). One key is sent once while it stays in the
  *    bounded in-memory set (the newest 500 keys); it is put in the set before the host is
  *    asked, so two scans cannot both send it. A reply old enough to be pushed out of that
  *    window can be sent again. Across a restart the set is empty, but rule 3 makes every
- *    reply the first scan saw that existed at start-up a baseline, so a restart cannot repeat
- *    a notification. The set is not written to disk: there is no file to grow, corrupt, or
- *    lock, and a reply whose provider timestamp is later than the start instant is the one
- *    way a restart can repeat a notification.
+ *    reply whose stamp and conversation activity both predate start-up a baseline, so a
+ *    restart cannot repeat a notification. The set is not written to disk: there is no file
+ *    to grow, corrupt, or lock, and a reply whose provider timestamp is later than the start
+ *    instant, or whose conversation first shows activity after start-up without an earlier
+ *    scan having seen it, is the way a restart can repeat a notification.
  *
  * 5. Several at once. One scan sends at most one notification. When more than one
  *    conversation has a new question set, they are merged: the longest wait is named in
@@ -85,11 +100,13 @@
  * 10. Frequency and budget. A scan runs about every minute, and one extra scan is
  *     scheduled two seconds after an agent turn ends (the moment a reply lands), coalesced
  *     so a burst of turns adds at most one; a child or background agent's turn adds none.
- *     Scans never overlap: a scan already running answers a second request with its own
- *     result. One scan may spend 4 seconds reading timelines and reads one latest page per
- *     conversation, never an older page, for at most the 40 most recently active
- *     candidates. The directory is asked for non-archived entries only and the walk stops
- *     at the seven-day edge; its answer is reused for a few seconds, unless a turn just
+ *     Scans never overlap within the notification loop: a scan already running answers a
+ *     second request with its own result. One scan may spend 4 seconds reading timelines and
+ *     reads one latest page per conversation, never an older page. The first scan that lists
+ *     the whole directory reads every candidate, so the startup baseline sees every waiting
+ *     reply (rule 3); after that a scan reads at most the 40 most recently active candidates.
+ *     The directory is asked for non-archived entries only and the walk stops at the
+ *     seven-day edge; its answer is reused for a few seconds, unless a turn just
  *     ended in an agent the reused answer does not carry. A conversation outside the cap
  *     has no new reply by definition (a new reply moves its activity stamp to the top).
  *     Every candidate read has a fixed cap (one second, never past the scan deadline) and at
@@ -209,7 +226,7 @@ export function questionNotificationLanguage(value: unknown): QuestionNotificati
 export function selectNewQuestionRows(
   rows: readonly QuestionNotificationRow[],
   options: {
-    baseline: ReadonlySet<string>;
+    baseline: ReadonlySet<string> | ReadonlyMap<string, number>;
     seen: ReadonlySet<string> | ReadonlyMap<string, number>;
     dismissed?: readonly QuestionNotificationDismissal[];
   },

@@ -62,6 +62,7 @@ export interface QuestionNotificationsOptions {
   startedAt?: number;
   timers?: QuestionNotificationTimers;
   budgetMs?: number;
+  /** Test override: cap one scan's read window even on the first scan (rule 10). */
   maxConversations?: number;
   intervalMs?: number;
   firstDelayMs?: number;
@@ -150,7 +151,7 @@ export function createQuestionNotifications(
   };
   const log = options.log ?? defaultLog;
   const budgetMs = options.budgetMs ?? QUESTION_NOTIFICATION_BUDGET_MS;
-  const maxConversations = options.maxConversations ?? QUESTION_NOTIFICATION_MAX_CONVERSATIONS;
+  const maxConversations = options.maxConversations;
   const intervalMs = options.intervalMs ?? QUESTION_NOTIFICATION_INTERVAL_MS;
   const firstDelayMs = options.firstDelayMs ?? QUESTION_NOTIFICATION_FIRST_DELAY_MS;
   const triggerDelayMs = options.triggerDelayMs ?? QUESTION_NOTIFICATION_TRIGGER_DELAY_MS;
@@ -162,10 +163,10 @@ export function createQuestionNotifications(
   const seen = new Map<string, number>();
   /** Failed send attempts per reply key (rule 9). */
   const attempts = new Map<string, number>();
-  /** Reply identities ever read at or before the start instant (rule 3). */
-  const baseline = new Set<string>();
-  /** True once a scan listed the whole directory and read every candidate (rule 3). */
-  let baselineSealed = false;
+  /** Replies already there at start-up, newest last; bounded like `seen` (rule 3). */
+  const baseline = new Map<string, number>();
+  /** True once a scan listed the whole directory; until then every candidate is read (rule 10). */
+  let startupComplete = false;
   let inFlight: Promise<QuestionNotificationRun> | null = null;
   let started = false;
   let stopped = false;
@@ -182,6 +183,18 @@ export function createQuestionNotifications(
       const oldest = seen.keys().next().value;
       if (oldest === undefined) break;
       seen.delete(oldest);
+    }
+  };
+
+  /** Rule 3: keep a pre-start reply a baseline for the life of the process, newest last. */
+  const rememberBaseline = (row: QuestionNotificationRow): void => {
+    const key = questionNotificationKey(row);
+    baseline.delete(key);
+    baseline.set(key, row.askedAt);
+    while (baseline.size > QUESTION_NOTIFICATION_SEEN_LIMIT) {
+      const oldest = baseline.keys().next().value;
+      if (oldest === undefined) break;
+      baseline.delete(oldest);
     }
   };
 
@@ -264,13 +277,16 @@ export function createQuestionNotifications(
       now,
       budgetMs,
       cache: true,
-      limit: maxConversations,
+      // Rule 10: the first scan that lists the whole directory reads every candidate, so the
+      // baseline can see a reply that was already waiting outside the steady-state window.
+      limit: maxConversations ?? (startupComplete ? QUESTION_NOTIFICATION_MAX_CONVERSATIONS : undefined),
       timers,
       requireAgentId: request?.requireAgentId,
     });
     if (result.unsupported) return { status: "unsupported", waiting: 0, fresh: 0 };
     // Rule 10: stop() landed while the scan was reading; nothing may be sent from here.
     if (stopped) return { status: "idle", waiting: 0, fresh: 0 };
+    if (!result.directoryPartial) startupComplete = true;
     // A directory that only partly listed, or a conversation whose read did not finish, is
     // named once in the log: silence would look like "no questions" instead of "not checked".
     if (result.directoryPartial) {
@@ -279,15 +295,13 @@ export function createQuestionNotifications(
     if (result.unchecked.length > 0) {
       log(`${result.unchecked.length} conversation(s) could not be read this scan`);
     }
-    // Rule 3: while the baseline set is open, every scan contributes the replies it read at
-    // or before the start instant, and none of them is announced. The set is sealed only by
-    // a scan that listed the whole directory and read every candidate, so an old reply the
-    // first slow scan could not read is added here before it could look like news.
-    if (!baselineSealed) {
-      for (const row of result.rows) {
-        if (isStartupBaseline(row.askedAt, startedAt)) baseline.add(questionNotificationKey(row));
+    // Rule 3: a reply whose own stamp and whose conversation's activity both predate start-up
+    // was already there, so it is a baseline for the life of the process - even if the host
+    // later refreshes the conversation's activity stamp. Every other waiting reply is new.
+    for (const row of result.rows) {
+      if (isStartupBaseline(row.askedAt, startedAt) && row.activityAt <= startedAt) {
+        rememberBaseline(row);
       }
-      if (!result.directoryPartial && result.unchecked.length === 0) baselineSealed = true;
     }
     const fresh = selectNewQuestionRows(result.rows, {
       baseline,

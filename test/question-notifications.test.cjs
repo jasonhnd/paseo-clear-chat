@@ -243,9 +243,14 @@ test("rule 2: a card dismissed with Not options is not notified", async () => {
 // Rule 3: startup baseline.
 // ---------------------------------------------------------------------------
 
+const QUIET = {
+  updatedAt: new Date(START - 10 * MINUTE).toISOString(),
+  lastUserMessageAt: new Date(START - 10 * MINUTE).toISOString(),
+};
+
 test("rule 3: a question that was already waiting when the plugin started is a baseline", async () => {
   const when = clock(START + 10 * MINUTE);
-  const paseo = fakePaseo([conversation("agent-a")], new Map([
+  const paseo = fakePaseo([conversation("agent-a", QUIET)], new Map([
     ["agent-a", tail([assistantRow(TWO, START - 5 * MINUTE)])],
   ]));
   const { instance, sent } = service(paseo, { now: when.now });
@@ -258,28 +263,93 @@ test("rule 3: a question that was already waiting when the plugin started is a b
   when.advance(MINUTE);
   assert.equal((await instance.runOnce()).status, "idle");
   assert.equal(sent.length, 0);
+  // A restart has no memory of the first scan; the two timestamps alone make it a baseline.
+  const restarted = service(paseo, { now: when.now });
+  assert.equal((await restarted.instance.runOnce()).status, "idle");
+  assert.equal(restarted.sent.length, 0, "a restart must not repeat an old question");
+});
+
+test("rule 3: a baseline reply stays a baseline after the host refreshes the activity stamp", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const entries = [conversation("agent-a", QUIET)];
+  const paseo = fakePaseo(entries, new Map([
+    ["agent-a", tail([assistantRow(TWO, START - 5 * MINUTE)])],
+  ]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  assert.equal((await instance.runOnce()).status, "idle");
+  // A title, status or mode change touches the host stamp without adding a reply. The reply
+  // was already in the baseline, so it is still not news.
+  const touched = new Date(when.value).toISOString();
+  entries[0].agent.updatedAt = touched;
+  entries[0].agent.lastUserMessageAt = touched;
+  when.advance(MINUTE);
+  const second = await instance.runOnce();
+  assert.equal(second.status, "idle");
+  assert.equal(second.fresh, 0);
+  assert.equal(sent.length, 0, "an activity refresh must not unfreeze a baseline reply");
 });
 
 test("rule 3: a reply outside the first scan is new even with a timestamp before startup", async () => {
   const when = clock(START + 10 * MINUTE);
+  const active = {
+    updatedAt: new Date(START + 2 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 2 * MINUTE).toISOString(),
+  };
   let page = tail([assistantRow("Done. Anything else?", START - 30 * MINUTE)]);
-  const paseo = fakePaseo([conversation("agent-a")], new Map([["agent-a", () => page]]));
+  const paseo = fakePaseo([conversation("agent-a", active)], new Map([["agent-a", () => page]]));
   const { instance, sent } = service(paseo, { now: when.now });
   const first = await instance.runOnce();
   assert.equal(first.status, "idle");
   assert.equal(sent.length, 0, "nothing was waiting in the first scan");
   // The reply only becomes visible now, and its provider stamp is older than the start
-  // instant: a clock that moved backwards, or a turn that finished just after startup.
+  // instant. The conversation is active after start-up, so it is news, not a baseline.
   page = tail([assistantRow(TWO, START - 5 * MINUTE)]);
   when.advance(MINUTE);
   assert.equal((await instance.runOnce()).status, "sent");
-  assert.equal(sent.length, 1, "a reply outside the baseline set is new regardless of its stamp");
+  assert.equal(sent.length, 1, "a reply outside the baseline is new regardless of its stamp");
 });
 
-test("rule 3: a first scan that could not finish a read keeps the old reply it never saw in the baseline", async () => {
+test("rule 3: forty-one conversations do not turn the forty-first's old reply into news", async () => {
+  const when = clock(START + 20 * MINUTE);
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < 41; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    // The first forty were active after start-up; the forty-first was already quiet.
+    const at = index < 40
+      ? new Date(START + (40 - index) * MINUTE).toISOString()
+      : new Date(START - 41 * MINUTE).toISOString();
+    entries.push(conversation(id, { updatedAt: at, lastUserMessageAt: at }));
+    pages.set(id, tail([assistantRow(SINGLE, START - 5 * MINUTE)]));
+  }
+  const paseo = fakePaseo(entries, pages);
+  const { instance, sent } = service(paseo, { now: when.now });
+  const first = await instance.runOnce();
+  assert.equal(paseo.reads.length, 41,
+    "the first scan that lists the whole directory reads every candidate");
+  assert.equal(first.status, "sent", "the forty conversations active after start-up are news");
+  assert.equal(sent.length, 1);
+  // A title or status update makes the forty-first the most recently active conversation.
+  const touched = new Date(when.value).toISOString();
+  entries[40].agent.updatedAt = touched;
+  entries[40].agent.lastUserMessageAt = touched;
+  when.advance(MINUTE);
+  const before = paseo.reads.length;
+  const second = await instance.runOnce();
+  assert.equal(paseo.reads.length - before, 40, "the steady-state window is forty");
+  assert.equal(second.fresh, 0);
+  assert.equal(second.status, "idle");
+  assert.equal(sent.length, 1, "the forty-first's old reply must not be announced");
+});
+
+test("rule 3: an old reply a hung scan never read is news when its conversation was active after start-up", async () => {
   const clock = createVirtualClock(START + 10 * MINUTE);
   let slow = true;
-  const activity = {
+  const quiet = {
+    updatedAt: new Date(START - 10 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START - 10 * MINUTE).toISOString(),
+  };
+  const active = {
     updatedAt: new Date(START + 2 * MINUTE).toISOString(),
     lastUserMessageAt: new Date(START + 2 * MINUTE).toISOString(),
   };
@@ -290,29 +360,31 @@ test("rule 3: a first scan that could not finish a read keeps the old reply it n
       : clock.read(10, tail([assistantRow(SINGLE, START - 4 * MINUTE)])))],
   ]);
   const paseo = fakePaseo([
-    conversation("agent-a", activity),
-    conversation("agent-b", activity),
+    conversation("agent-a", quiet),
+    conversation("agent-b", active),
   ], pages);
   const { instance, sent } = service(paseo, { now: clock.now, timers: clock, budgetMs: 50 });
   const first = await clock.drive(instance.runOnce());
   assert.equal(first.status, "idle");
-  assert.equal(sent.length, 0, "nothing is sent while the baseline is open");
-  // The slow read now answers: its reply existed before startup and must not become news.
+  assert.equal(sent.length, 0, "only the quiet old reply was read, and it is a baseline");
+  // The slow read now answers: its reply existed before startup, but the conversation only
+  // became active after start-up and no earlier scan saw it. Rule 3 calls that news.
   slow = false;
   const second = await clock.drive(instance.runOnce());
-  assert.equal(second.status, "idle");
-  assert.equal(second.waiting, 2);
-  assert.equal(sent.length, 0,
-    "an old reply the first scan could not read is added to the baseline, not announced");
+  assert.equal(second.status, "sent");
+  assert.equal(second.waiting, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].open.agentId, "agent-b",
+    "an old reply in a conversation that was active after start-up is not swallowed");
 });
 
-test("rule 3: a partial directory leaves the baseline open for the next complete scan", async () => {
+test("rule 3: a partial directory does not make an old reply from a quiet conversation news", async () => {
   const clock = createVirtualClock(START + 10 * MINUTE);
   let partial = true;
   let page = 0;
   const activity = (id) => ({
-    updatedAt: new Date(START + (id === "agent-late" ? 3 : 2) * MINUTE).toISOString(),
-    lastUserMessageAt: new Date(START + (id === "agent-late" ? 3 : 2) * MINUTE).toISOString(),
+    updatedAt: new Date(START - (id === "agent-late" ? 8 : 10) * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START - (id === "agent-late" ? 8 : 10) * MINUTE).toISOString(),
   });
   const paseo = {
     agents: {
@@ -351,7 +423,7 @@ test("rule 3: a partial directory leaves the baseline open for the next complete
   clock.advance(6_000);
   const second = await clock.drive(instance.runOnce());
   assert.equal(second.status, "idle");
-  assert.equal(sent.length, 0, "a partial first scan must not turn a late old reply into news");
+  assert.equal(sent.length, 0, "a partial first scan must not turn a quiet old reply into news");
 });
 
 // ---------------------------------------------------------------------------
@@ -641,7 +713,7 @@ test("rule 10: one scan reads only the most recently active conversations", asyn
   assert.equal(sent[0].open.agentId, "agent-b");
 });
 
-test("rule 10: one scan reads at most the forty most recently active conversations", async () => {
+test("rule 10: after the startup scan, one scan reads at most the forty most recently active conversations", async () => {
   const when = clock(START + 20 * MINUTE);
   const entries = [];
   const pages = new Map();
@@ -653,12 +725,18 @@ test("rule 10: one scan reads at most the forty most recently active conversatio
   }
   const paseo = fakePaseo(entries, pages);
   const { instance, sent } = service(paseo, { now: when.now });
+  // The first scan that lists the whole directory reads every candidate for the baseline.
   await instance.runOnce();
   assert.equal(rules.QUESTION_NOTIFICATION_MAX_CONVERSATIONS, 40);
-  assert.equal(paseo.reads.length, 40, "the 41st conversation is outside the cap");
-  assert.ok(!paseo.reads.some(read => read.id === "agent-40"),
+  assert.equal(paseo.reads.length, 41, "the startup scan reads every candidate");
+  const before = paseo.reads.length;
+  when.advance(MINUTE);
+  await instance.runOnce();
+  assert.equal(paseo.reads.length - before, 40, "the steady-state scan reads forty");
+  const steady = paseo.reads.slice(before).map(read => read.id);
+  assert.ok(!steady.includes("agent-40"),
     "the least recently active conversation is the one left out");
-  assert.equal(sent.length, 1, "one scan still sends one notification");
+  assert.equal(sent.length, 1, "the forty-one rows are merged into one notification");
 });
 
 test("rule 10: forty conversations at 120 ms each are all read inside the scan budget", async () => {
