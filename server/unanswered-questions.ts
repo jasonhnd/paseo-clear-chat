@@ -89,6 +89,70 @@ const readCooldown = new Map<string, number>();
 let computed = 0;
 
 /**
+ * The process-wide read lanes (rule 6). The screen's RPC and the notification scan share
+ * them, so two scans that overlap never put more than four timeline reads on the daemon. A
+ * scan waits at most until its own deadline, and the wait counts against that deadline.
+ */
+let lanesInUse = 0;
+interface LaneWaiter {
+  settled: boolean;
+  cancelTimer: () => void;
+  resolve: (release: (() => void) | null) => void;
+}
+let laneWaiters: LaneWaiter[] = [];
+
+function laneRelease(): () => void {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    grantLane();
+  };
+}
+
+/** Hand a free lane to the oldest waiter, or give the slot back to the pool. */
+function grantLane(): void {
+  while (laneWaiters.length > 0) {
+    const waiter = laneWaiters.shift()!;
+    if (waiter.settled) continue;
+    waiter.settled = true;
+    waiter.cancelTimer();
+    waiter.resolve(laneRelease());
+    return;
+  }
+  lanesInUse -= 1;
+}
+
+function acquireLane(
+  deadline: number,
+  now: () => number,
+  timers: DeadlineTimers,
+): Promise<(() => void) | null> {
+  const remaining = deadline - now();
+  if (remaining <= 0) return Promise.resolve(null);
+  if (lanesInUse < UNANSWERED_READ_LANES) {
+    lanesInUse += 1;
+    return Promise.resolve(laneRelease());
+  }
+  return new Promise(resolve => {
+    let timer: unknown = null;
+    const waiter: LaneWaiter = {
+      settled: false,
+      cancelTimer: () => timers.clearTimeout(timer),
+      resolve,
+    };
+    timer = timers.setTimeout(() => {
+      if (waiter.settled) return;
+      waiter.settled = true;
+      const index = laneWaiters.indexOf(waiter);
+      if (index >= 0) laneWaiters.splice(index, 1);
+      resolve(null);
+    }, remaining);
+    laneWaiters.push(waiter);
+  });
+}
+
+/**
  * The directory answer is reused for a moment across scans: the screen's RPC and the
  * background run often ask within seconds of each other, and a turn-end scan a moment after
  * the minute scan has no reason to page the directory again. A caller that just saw a turn
@@ -152,6 +216,8 @@ export function clearUnansweredCache(): void {
   computed = 0;
   directoryEpoch += 1;
   directoryCache = new WeakMap();
+  laneWaiters = [];
+  lanesInUse = 0;
 }
 
 /** Test hook: how many conversations the cache holds and how many pages were parsed. */
@@ -162,6 +228,11 @@ export function unansweredCacheStats(): { conversations: number; computed: numbe
 /** Test hook: how many reads are still shared with a later poll. */
 export function unansweredInflightCount(): number {
   return inflight.size;
+}
+
+/** Test hook: how many of the process-wide read lanes are held and how many scans wait. */
+export function unansweredLaneStats(): { inUse: number; waiting: number } {
+  return { inUse: lanesInUse, waiting: laneWaiters.length };
 }
 
 function itemMessageId(item: PageEntry["item"]): string | null {
@@ -478,51 +549,89 @@ export async function scanUnansweredQuestions(
   const attempt = async (conversation: HistoryConversation): Promise<void> => {
     const left = deadline - now();
     if (left <= 0) return;
-    // Rule 6: one read has a fixed cap, never more than the answer's own deadline.
+    // Rule 6: one read has a fixed cap, never more than the answer's own deadline. Time
+    // spent queued for a shared lane counts against this same deadline.
     const readDeadline = Math.min(deadline, now() + Math.min(UNANSWERED_READ_CAP_MS, left));
-    const pending = sharedLoad(agents, conversation, options.cache, now, budgetMs);
-    let loaded: Loaded | null;
+    let release: (() => void) | null = null;
+    const existing = inflight.get(conversation.id);
+    const shareable = existing !== undefined
+      && !existing.abandoned
+      && now() - existing.startedAt <= budgetMs;
+    if (!shareable) {
+      release = await acquireLane(readDeadline, now, timers);
+      if (release === null) {
+        // The lane queue, not a read, used up this candidate's time; a later scan retries it.
+        outcomes.set(conversation.id, { checked: false, row: null });
+        return;
+      }
+      // Another scan may have started the same read while this one waited for a lane; that
+      // read already owns a lane, so this one gives its own lane back.
+      const started = inflight.get(conversation.id);
+      if (started !== undefined
+        && !started.abandoned
+        && now() - started.startedAt <= budgetMs) {
+        release();
+        release = null;
+      }
+    }
     try {
-      loaded = await withinDeadline(pending.promise, readDeadline, now, timers);
-    } catch {
-      loaded = null;
+      if (readDeadline - now() <= 0) {
+        outcomes.set(conversation.id, { checked: false, row: null });
+        return;
+      }
+      const pending = sharedLoad(agents, conversation, options.cache, now, budgetMs);
+      // The lane belongs to the host read, not to this answer. A read this answer gave up on
+      // still occupies its lane until the host settles it, so two overlapping scans can never
+      // put more than four reads on the daemon; the host's own request timeout bounds the wait.
+      if (release !== null) {
+        pending.promise.then(release, release);
+        release = null;
+      }
+      let loaded: Loaded | null;
+      try {
+        loaded = await withinDeadline(pending.promise, readDeadline, now, timers);
+      } catch {
+        loaded = null;
+      }
+      if (loaded === null) {
+        // The cap won: this read must not be reused by the next poll, a late settle must not
+        // write a cache entry this answer could not vouch for, and the next scans read this
+        // conversation behind the others.
+        abandonRead(pending);
+        readCooldown.set(conversation.id, now() + UNANSWERED_READ_RETRY_MS);
+        outcomes.set(conversation.id, { checked: false, row: null });
+        return;
+      }
+      if (!loaded.checked) {
+        outcomes.set(conversation.id, { checked: false, row: null });
+        return;
+      }
+      if (!loaded.reply) {
+        outcomes.set(conversation.id, { checked: true, row: null });
+        return;
+      }
+      outcomes.set(conversation.id, {
+        checked: true,
+        row: {
+          agentId: conversation.id,
+          title: conversation.title ?? null,
+          askedAt: loaded.reply.at,
+          questionCount: loaded.reply.questionCount,
+          firstQuestionTitle: loaded.reply.firstQuestionTitle,
+          // A waiting reply always has text; the empty string is a guard that never runs.
+          replyFingerprint: loaded.replyFingerprint ?? "",
+          activityAt: conversationActivity(conversation),
+        },
+      });
+    } finally {
+      release?.();
     }
-    if (loaded === null) {
-      // The cap won: this read must not be reused by the next poll, a late settle must not
-      // write a cache entry this answer could not vouch for, and the next scans read this
-      // conversation behind the others.
-      abandonRead(pending);
-      readCooldown.set(conversation.id, now() + UNANSWERED_READ_RETRY_MS);
-      outcomes.set(conversation.id, { checked: false, row: null });
-      return;
-    }
-    if (!loaded.checked) {
-      outcomes.set(conversation.id, { checked: false, row: null });
-      return;
-    }
-    if (!loaded.reply) {
-      outcomes.set(conversation.id, { checked: true, row: null });
-      return;
-    }
-    outcomes.set(conversation.id, {
-      checked: true,
-      row: {
-        agentId: conversation.id,
-        title: conversation.title ?? null,
-        askedAt: loaded.reply.at,
-        questionCount: loaded.reply.questionCount,
-        firstQuestionTitle: loaded.reply.firstQuestionTitle,
-        // A waiting reply always has text; the empty string is a guard that never runs.
-        replyFingerprint: loaded.replyFingerprint ?? "",
-        activityAt: conversationActivity(conversation),
-      },
-    });
   };
-  // Rule 6: at most four reads at once. A read that never settles owns one lane for its cap,
-  // and the other lanes keep walking the candidates behind it.
+  // Rule 6: at most four reads at once across the whole process. A read that never settles
+  // owns one lane for its cap, and the other lanes keep walking the candidates behind it.
+  const workers: Promise<void>[] = [];
   let cursor = 0;
   const lanes = Math.min(UNANSWERED_READ_LANES, limited.length);
-  const workers: Promise<void>[] = [];
   for (let lane = 0; lane < lanes; lane += 1) {
     workers.push((async () => {
       for (;;) {

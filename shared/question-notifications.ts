@@ -110,13 +110,19 @@
  *     ended in an agent the reused answer does not carry. A conversation outside the cap
  *     has no new reply by definition (a new reply moves its activity stamp to the top).
  *     Every candidate read has a fixed cap (one second, never past the scan deadline) and at
- *     most four reads run at once, so one conversation whose read never settles owns one lane
- *     for its cap while the candidates behind it are still read. A read whose cap runs out is
- *     named unchecked and its conversation moves behind the others for a minute, so a later
- *     scan reads it again. A directory that was only partly listed, and the number of reads
- *     that did not finish, are written to the log once per scan. `stop()` ends the plugin's
- *     work at once: a scan already running checks before it asks the host for anything, so no
- *     notification is sent after the plugin stopped, and the loop timer is not rescheduled.
+ *     most four reads run at once across the whole process: the screen's RPC and this scan
+ *     share the same four lanes, and time a scan spends queued for a lane counts against its
+ *     own deadline. A lane belongs to the host read, not to the scan that asked for it: a read
+ *     the scan stopped waiting for keeps its lane until the host answers it or the host's own
+ *     request timeout ends. One conversation whose read never settles occupies one lane while
+ *     the candidates behind it are still read. A read whose cap runs out is named unchecked
+ *     and its conversation moves behind the others for a minute, so a later scan reads it
+ *     again; a candidate the deadline leaves unread, including one the cooldown moved behind
+ *     the others, is named unchecked too. A directory that was only partly listed, and the
+ *     number of reads that did not finish, are written to the log once per scan. `stop()` ends
+ *     the plugin's work at once: a scan already running checks before it asks the host for
+ *     anything, so no notification is sent after the plugin stopped, and the loop timer is not
+ *     rescheduled.
  *
  * 11. Paseo's own notification. The host itself announces a finished agent, and its defaults
  *     are the same on web, desktop and the mobile app: every event is on except

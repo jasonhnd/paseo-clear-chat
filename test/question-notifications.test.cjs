@@ -996,6 +996,56 @@ test("rule 10: a send that never answers is timed out and the loop keeps its min
   instance.stop();
 });
 
+test("rule 10: the screen scan and the notification scan share four read lanes", async () => {
+  const clock = createVirtualClock(START + 20 * MINUTE);
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < 40; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    const activity = new Date(START + (60 - index) * MINUTE).toISOString();
+    entries.push(conversation(id, { updatedAt: activity, lastUserMessageAt: activity }));
+    pages.set(id, () => clock.read(80, tail([assistantRow(TWO, START + MINUTE)])));
+  }
+  const paseo = fakePaseo(entries, pages);
+  let active = 0;
+  let maxActive = 0;
+  const ref = paseo.agents.ref;
+  paseo.agents.ref = id => {
+    const timeline = ref(id).timeline;
+    return {
+      timeline: {
+        async refetch(options) {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          try {
+            return await timeline.refetch(options);
+          } finally {
+            active -= 1;
+          }
+        },
+      },
+    };
+  };
+  let handler = null;
+  unanswered.registerUnansweredQuestions({ handle(_contract, fn) { handler = fn; } }, {
+    now: clock.now,
+    budgetMs: 1500,
+    cache: false,
+    timers: clock,
+  });
+  const { instance, sent } = service(paseo, { now: clock.now, timers: clock, budgetMs: 4000 });
+  // The screen starts first; the notification scan starts in the same tick. Without a shared
+  // lane pool the daemon would see eight reads at once.
+  const [screen, notification] = await clock.drive(Promise.all([
+    handler({}, { paseo }),
+    instance.runOnce(),
+  ]));
+  assert.equal(screen.rows.length, 40);
+  assert.equal(notification.waiting, 40);
+  assert.equal(sent.length, 1);
+  assert.ok(maxActive <= 4, `the daemon saw ${maxActive} timeline reads at once`);
+});
+
 test("rule 10: a cooled conversation stays in the forty-conversation window and is named unchecked", async () => {
   const clock = createVirtualClock(START + 20 * MINUTE);
   const entries = [];
