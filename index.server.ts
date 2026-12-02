@@ -44,9 +44,13 @@ function registerServer(server: PluginServerContext) {
   // hooks simply starts the background run after the first history call instead.
   let removeHook: (() => void) | null = null;
   try {
-    removeHook = server.addHook("agent.turn.after", async (_event, context) => {
+    removeHook = server.addHook("agent.turn.after", async (event, context) => {
       rememberPaseo(context.paseo);
-      notifications.scheduleSoon();
+      // A child or background agent works for its parent conversation: its turn cannot ask
+      // the person a question of its own, so it must not add a scan.
+      const agent = event?.agent;
+      if (agent && (agent.parentAgentId || agent.background)) return;
+      notifications.scheduleSoon(agent?.id);
     });
   } catch {
     // No lifecycle hooks on this host; the RPC path still remembers its own context.

@@ -604,6 +604,22 @@ test("rule 10: a conversation whose read never settles cannot starve the next on
   assert.equal(sent.length, 1, "the same reply is not sent twice");
 });
 
+test("rule 10: a directory that only partly listed is written to the log", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = {
+    agents: {
+      list() { return new Promise(() => {}); },
+      ref() { return { timeline: { async refetch() { return tail([]); } } }; },
+    },
+  };
+  const { instance, logs, sent } = service(paseo, { now: when.now, budgetMs: 20 });
+  const result = await instance.runOnce();
+  assert.equal(result.status, "idle");
+  assert.equal(sent.length, 0);
+  assert.ok(logs.some(([message]) => /partly listed/.test(message)),
+    "a partial directory must not look like a quiet one");
+});
+
 test("rule 10: two calls never run two scans; the second shares the first", async () => {
   const when = clock(START + 10 * MINUTE);
   const paseo = fakePaseo([conversation("agent-a")], new Map([

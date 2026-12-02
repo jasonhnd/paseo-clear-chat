@@ -87,9 +87,9 @@ export interface QuestionNotificationRun {
 
 export interface QuestionNotifications {
   /** One scan; two calls never overlap (the second shares the first answer). */
-  runOnce(): Promise<QuestionNotificationRun>;
+  runOnce(options?: { requireAgentId?: string }): Promise<QuestionNotificationRun>;
   /** Ask for one extra scan shortly after a turn ends; coalesced. */
-  scheduleSoon(): void;
+  scheduleSoon(agentId?: string): void;
   start(): void;
   stop(): void;
   readonly started: boolean;
@@ -129,6 +129,8 @@ export function createQuestionNotifications(
   let stopped = false;
   let loopTimer: unknown = null;
   let triggerTimer: unknown = null;
+  /** The agent whose turn asked for the next scan, when exactly one turn was coalesced. */
+  let triggerAgentId: string | undefined;
 
   const remember = (row: QuestionNotificationRow): void => {
     const key = questionNotificationKey(row);
@@ -190,7 +192,7 @@ export function createQuestionNotifications(
     return { status: "error", waiting: rows.length, fresh: rows.length };
   };
 
-  const scan = async (): Promise<QuestionNotificationRun> => {
+  const scan = async (request?: { requireAgentId?: string }): Promise<QuestionNotificationRun> => {
     const paseo = options.paseo();
     if (!paseo) return { status: "no-host", waiting: 0, fresh: 0 };
     let settings: QuestionNotificationSettings | null;
@@ -209,8 +211,17 @@ export function createQuestionNotifications(
       cache: true,
       limit: maxConversations,
       timers,
+      requireAgentId: request?.requireAgentId,
     });
     if (result.unsupported) return { status: "unsupported", waiting: 0, fresh: 0 };
+    // A directory that only partly listed, or a conversation whose read did not finish, is
+    // named once in the log: silence would look like "no questions" instead of "not checked".
+    if (result.directoryPartial) {
+      log("the conversation directory was only partly listed; some conversations were not checked");
+    }
+    if (result.unchecked.length > 0) {
+      log(`${result.unchecked.length} conversation(s) could not be read this scan`);
+    }
     // Rule 3: baseline rows are recorded, never notified. They stay out of the way even when
     // a clock change later makes them look newer than the start instant.
     for (const row of result.rows) {
@@ -225,11 +236,11 @@ export function createQuestionNotifications(
     return deliver(fresh, settings);
   };
 
-  const runOnce = (): Promise<QuestionNotificationRun> => {
+  const runOnce = (request?: { requireAgentId?: string }): Promise<QuestionNotificationRun> => {
     if (inFlight) return inFlight;
     const run = (async () => {
       try {
-        return await scan();
+        return await scan(request);
       } catch (error) {
         log("the question notification scan failed", error);
         return { status: "error" as const, waiting: 0, fresh: 0 };
@@ -254,11 +265,20 @@ export function createQuestionNotifications(
 
   return {
     runOnce,
-    scheduleSoon() {
-      if (!started || stopped || triggerTimer !== null) return;
+    scheduleSoon(agentId?: string) {
+      if (!started || stopped) return;
+      if (triggerTimer !== null) {
+        // A second turn inside the window: no single agent can be named, so reuse the
+        // directory as it is instead of forcing a fresh listing.
+        triggerAgentId = undefined;
+        return;
+      }
+      triggerAgentId = agentId;
       triggerTimer = timers.setTimeout(() => {
+        const requestedAgent = triggerAgentId;
+        triggerAgentId = undefined;
         triggerTimer = null;
-        void runOnce();
+        void runOnce({ requireAgentId: requestedAgent });
       }, triggerDelayMs);
     },
     start() {

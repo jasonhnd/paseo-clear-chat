@@ -2,6 +2,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { isSystemEnvelope } from "../shared/envelope";
 import {
+  UNANSWERED_ACTIVE_WINDOW_MS,
   UNANSWERED_BUDGET_MS,
   UNANSWERED_CACHE_LIMIT,
   historyUnansweredRpc,
@@ -14,7 +15,7 @@ import {
   type UnansweredTimelineEntry,
 } from "../shared/unanswered-questions";
 import { classifyUserMessage } from "../shared/user-message-kind";
-import { listHistoryConversations } from "./history-conversations";
+import { listHistoryConversations, type HistoryConversationList } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
 import { rememberPaseo } from "./paseo-handle";
 
@@ -82,6 +83,16 @@ const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, PendingRead>();
 let computed = 0;
 
+/**
+ * The directory answer is reused for a moment across scans: the screen's RPC and the
+ * background run often ask within seconds of each other, and a turn-end scan a moment after
+ * the minute scan has no reason to page the directory again. A caller that just saw a turn
+ * from an agent the cached list does not carry asks for a fresh listing instead.
+ */
+const DIRECTORY_REUSE_MS = 5_000;
+let directoryEpoch = 0;
+let directoryCache = new WeakMap<PaseoApi, { epoch: number; at: number; list: HistoryConversationList }>();
+
 interface Loaded {
   /** The question set at the end of the page, or null when the reply is not waiting. */
   reply: ReturnType<typeof unansweredQuestionIn>;
@@ -108,6 +119,8 @@ export interface UnansweredScanOptions {
    */
   limit?: number;
   timers?: DeadlineTimers;
+  /** Force a fresh directory listing when this agent is not in the reused one. */
+  requireAgentId?: string;
 }
 
 /** One waiting conversation, with the identity of the reply that asked. */
@@ -128,6 +141,8 @@ export function clearUnansweredCache(): void {
   cache.clear();
   inflight.clear();
   computed = 0;
+  directoryEpoch += 1;
+  directoryCache = new WeakMap();
 }
 
 /** Test hook: how many conversations the cache holds and how many pages were parsed. */
@@ -389,7 +404,29 @@ export async function scanUnansweredQuestions(
   const deadline = started + budgetMs;
   // The directory listing is part of the answer's ceiling too. If it loses the race, the
   // candidate list is unknown, which the screen already reports as a partial directory.
-  const listed = await withinDeadline(listHistoryConversations(paseo), deadline, now, timers);
+  // Archived conversations are out of scope and an activity window cannot reach them, so
+  // the host is not asked to page through them.
+  const cachedDirectory = directoryCache.get(paseo);
+  const reusable = cachedDirectory !== undefined
+    && cachedDirectory.epoch === directoryEpoch
+    && now() - cachedDirectory.at <= DIRECTORY_REUSE_MS
+    && (options.requireAgentId === undefined
+      || cachedDirectory.list.conversations.some(conversation => conversation.id === options.requireAgentId));
+  let listed: HistoryConversationList | null;
+  if (reusable) {
+    listed = cachedDirectory!.list;
+  } else {
+    listed = await withinDeadline(
+      listHistoryConversations(paseo, {
+        includeArchived: false,
+        notBefore: started - UNANSWERED_ACTIVE_WINDOW_MS,
+      }),
+      deadline,
+      now,
+      timers,
+    );
+    if (listed !== null) directoryCache.set(paseo, { epoch: directoryEpoch, at: now(), list: listed });
+  }
   if (listed === null) {
     return {
       rows: [],

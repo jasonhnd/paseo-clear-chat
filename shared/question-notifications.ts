@@ -68,14 +68,19 @@
  *
  * 10. Frequency and budget. A scan runs about every minute, and one extra scan is
  *     scheduled two seconds after an agent turn ends (the moment a reply lands), coalesced
- *     so a burst of turns adds at most one. Scans never overlap: a scan already running
- *     answers a second request with its own result. One scan may spend 4 seconds reading
- *     timelines and reads one latest page per conversation, never an older page, for at
- *     most the 40 most recently active candidates. A conversation outside that cap has no
- *     new reply by definition (a new reply moves its activity stamp to the top). Every
- *     candidate read gets an equal share of the time left, so one conversation whose read
- *     never settles spends only its own slice and the candidates behind it are still read;
- *     a read whose share runs out is read again by the next scan.
+ *     so a burst of turns adds at most one; a child or background agent's turn adds none.
+ *     Scans never overlap: a scan already running answers a second request with its own
+ *     result. One scan may spend 4 seconds reading timelines and reads one latest page per
+ *     conversation, never an older page, for at most the 40 most recently active
+ *     candidates. The directory is asked for non-archived entries only and the walk stops
+ *     at the seven-day edge; its answer is reused for a few seconds, unless a turn just
+ *     ended in an agent the reused answer does not carry. A conversation outside the cap
+ *     has no new reply by definition (a new reply moves its activity stamp to the top).
+ *     Every candidate read gets an equal share of the time left, so one conversation whose
+ *     read never settles spends only its own slice and the candidates behind it are still
+ *     read; a read whose share runs out is read again by the next scan. A directory that was
+ *     only partly listed, and the number of reads that did not finish, are written to the
+ *     log once per scan.
  *
  * 11. Paseo's own notification. The host itself announces a finished agent: in Paseo 0.18.2
  *     `agentFinished` is off by default (`DEFAULT_NOTIFICATION_PREFERENCES`), and when it is

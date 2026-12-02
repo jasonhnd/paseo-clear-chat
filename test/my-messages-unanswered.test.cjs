@@ -506,6 +506,76 @@ test("a directory that stops at its page cap says so", async () => {
   assert.equal(answer.unchecked.length, 50, "every unread candidate is named");
 });
 
+test("the scan asks for live conversations and stops the walk at the window edge", async () => {
+  let calls = 0;
+  const paseo = {
+    agents: {
+      async list(options) {
+        calls += 1;
+        assert.deepEqual(options.filter, { includeArchived: false },
+          "archived conversations are out of scope, so the host is not asked to page through them");
+        return {
+          entries: [conversation("agent-old", {
+            updatedAt: iso(NOW - 8 * DAY),
+            lastUserMessageAt: iso(NOW - 8 * DAY),
+          })],
+          pageInfo: { hasMore: true, nextCursor: "c1" },
+        };
+      },
+      ref() { return { timeline: { async refetch() { return tail([]); } } }; },
+    },
+  };
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.equal(calls, 1, "a page older than seven days ends the walk");
+  assert.equal(answer.directoryPartial, false);
+  assert.deepEqual(answer.rows, []);
+});
+
+test("a second scan inside the reuse window lists the directory once", async () => {
+  let clock = NOW;
+  let calls = 0;
+  const paseo = {
+    agents: {
+      async list() {
+        calls += 1;
+        return { entries: [conversation("agent-a")], pageInfo: { hasMore: false } };
+      },
+      ref() { return { timeline: { async refetch() { return tail([assistantRow(TWO, NOW - HOUR)]) } } }; },
+    },
+  };
+  const handler = unansweredHandler({ now: () => clock, cache: false });
+  const first = await handler({}, { paseo });
+  const second = await handler({}, { paseo });
+  assert.equal(calls, 1, "the second scan reused the same directory answer");
+  assert.deepEqual(first.rows.map(row => row.agentId), ["agent-a"]);
+  assert.deepEqual(second.rows.map(row => row.agentId), ["agent-a"]);
+  clock += 6_000;
+  await handler({}, { paseo });
+  assert.equal(calls, 2, "a directory answer older than the reuse window is read again");
+});
+
+test("a turn from an agent outside the reused directory asks for a fresh listing", async () => {
+  let calls = 0;
+  const paseo = {
+    agents: {
+      async list() {
+        calls += 1;
+        return { entries: [conversation("agent-a")], pageInfo: { hasMore: false } };
+      },
+      ref() { return { timeline: { async refetch() { return tail([]); } } }; },
+    },
+  };
+  const scan = options => serverModule.scanUnansweredQuestions({
+    paseo, now: () => NOW, budgetMs: 1000, cache: false, ...options,
+  });
+  await scan({});
+  await scan({});
+  assert.equal(calls, 1);
+  await scan({ requireAgentId: "agent-new" });
+  assert.equal(calls, 2, "the new conversation was not in the reused answer, so it was listed again");
+});
+
 // ---------------------------------------------------------------------------
 // The client's source wrapper.
 // ---------------------------------------------------------------------------
