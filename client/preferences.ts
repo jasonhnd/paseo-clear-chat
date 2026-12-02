@@ -395,13 +395,31 @@ export function notificationLanguageFor(locale: string | null | undefined): "en"
 
 /**
  * Remember the current interface language for the daemon's notifications. Best effort: a
- * failed write leaves the previous value, and the next client load tries again.
+ * failed write leaves the previous value.
+ *
+ * A plain call (a client load) may seed a missing value but never overwrites a value that
+ * is already stored: two clients with different interface languages must not flip the
+ * stored language on every connect. An explicit call - the interface language really
+ * changed, or the person opened the settings page - may replace it. This is not an explicit
+ * settings edit, so it must not close the legacy browser import.
  */
-export function rememberNotificationLanguage(locale: string | null | undefined): Promise<void> {
+export function rememberNotificationLanguage(
+  locale: string | null | undefined,
+  options: { explicit?: boolean } = {},
+): Promise<void> {
   if (!ready) return Promise.resolve();
   const language = notificationLanguageFor(locale);
-  if (preferences.notificationLanguage === language) return Promise.resolve();
-  return updateEnhancerPreferences({ notificationLanguage: language }).catch(() => {});
+  const explicit = options.explicit === true;
+  return enqueue((values) => {
+    const stored = values.preferences.notificationLanguage;
+    if (!explicit && stored !== undefined) return values;
+    if (stored === language) return values;
+    return {
+      ...values,
+      preferences: { ...values.preferences, notificationLanguage: language },
+      answerDrafts: values.answerDrafts,
+    };
+  }).catch(() => {});
 }
 
 export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>): Promise<void> {

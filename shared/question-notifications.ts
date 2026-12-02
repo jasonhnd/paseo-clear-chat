@@ -42,9 +42,13 @@
  *    the title and body, and the rest are counted. The count is conversations, not
  *    questions; the named conversation's own question count is written next to it.
  *
- * 6. Title and body. The text follows the interface language stored by the last client
- *    that connected (`preferences.notificationLanguage`: `en`, `zh-CN`, `ja`), and falls
- *    back to English when that value is missing or unknown. The title carries the
+ * 6. Title and body. The text follows the interface language stored in
+ *    `preferences.notificationLanguage`: `en`, `zh-CN`, `ja`, falling back to English when
+ *    the value is missing or unknown. A client load never overwrites a stored language: it
+ *    may seed a missing value, and the stored value is replaced only when the interface
+ *    language actually changes or when the settings page is opened. Two clients with
+ *    different languages therefore do not flip the value on every load, and the last
+ *    explicit choice wins. The title carries the
  *    conversation's title (or a language's "a conversation" when the host has none) or, for
  *    several, the number of conversations. The body carries the number of questions and the
  *    first question's title. The first question's title is cut to 80 code points and the

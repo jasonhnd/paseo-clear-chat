@@ -95,9 +95,32 @@ test("a connected client stores its language once and leaves it alone after that
   const server = host();
   const h = createToolHarness("web", { presentationHost: { rpc: server.rpc } });
   const preferences = h.load("client/preferences.ts");
-  await preferences.initializeEnhancerPreferences(server.rpc);
+  const writes = [];
+  // Install the counting host on the module itself: a separate object that is never passed
+  // to `initializeEnhancerPreferences` would not observe a single write.
+  const counting = {
+    async rpc(contract, input) {
+      if (!contract.name.endsWith(".read")) writes.push(contract.name);
+      return server.rpc(contract, input);
+    },
+  };
+  await preferences.initializeEnhancerPreferences(counting.rpc);
   await preferences.rememberNotificationLanguage("ja-JP");
   assert.equal(server.values.preferences.notificationLanguage, "ja");
+  assert.equal(writes.length, 1);
+  await preferences.rememberNotificationLanguage("ja");
+  assert.equal(writes.length, 1, "an unchanged language writes nothing");
+  // A real language switch is explicit; the daemon reads the new value on its next scan.
+  await preferences.rememberNotificationLanguage("zh-CN", { explicit: true });
+  assert.equal(writes.length, 2);
+  assert.equal(server.values.preferences.notificationLanguage, "zh-CN");
+  h.dispose();
+});
+
+test("a plain client load cannot overwrite the language another client stored", async () => {
+  const server = host({ preferences: { notificationLanguage: "ja" } });
+  const h = createToolHarness("web", { presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
   const writes = [];
   const counting = {
     async rpc(contract, input) {
@@ -105,11 +128,51 @@ test("a connected client stores its language once and leaves it alone after that
       return server.rpc(contract, input);
     },
   };
+  await preferences.initializeEnhancerPreferences(counting.rpc);
+  await preferences.rememberNotificationLanguage("en-US");
+  assert.deepEqual(writes, [], "a plain call must not flip the stored language");
+  assert.equal(server.values.preferences.notificationLanguage, "ja");
+  await preferences.rememberNotificationLanguage("en-US", { explicit: true });
+  assert.equal(writes.length, 1, "an explicit switch may replace it");
+  assert.equal(server.values.preferences.notificationLanguage, "en");
+  h.dispose();
+});
+
+test("a language write leaves the legacy browser import open", async () => {
+  const server = host({ legacyMigrated: false });
+  const h = createToolHarness("web", { presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  await preferences.initializeEnhancerPreferences(server.rpc);
   await preferences.rememberNotificationLanguage("ja");
-  assert.deepEqual(writes, [], "an unchanged language writes nothing");
-  // A different language replaces the stored value; the daemon reads it on its next scan.
-  await preferences.rememberNotificationLanguage("zh-CN");
-  assert.equal(server.values.preferences.notificationLanguage, "zh-CN");
+  assert.equal(server.values.preferences.notificationLanguage, "ja");
+  assert.equal(server.values.legacyMigrated, false,
+    "a language write is not an explicit settings edit");
+  h.dispose();
+});
+
+test("a client that only connects does not rewrite the stored language", async () => {
+  const server = host({ preferences: { notificationLanguage: "ja" } });
+  const h = createToolHarness("web", { locale: "en-US", presentationHost: { rpc: server.rpc } });
+  const writes = [];
+  const stop = h.load("index.client.tsx").default({
+    i18n: h.translations.runtime,
+    paseo: { agents: {} },
+    rpc: async (contract, input) => {
+      if (!contract.name.endsWith(".read")) writes.push(contract.name);
+      return server.rpc(contract, input);
+    },
+    addSettingsScreen() { return () => {}; },
+    addScreen() { return () => {}; },
+    addSidebarHeaderItem() { return () => {}; },
+    addAgentPanel() { return () => {}; },
+    addHeaderButton() { return { remove() {} }; },
+    openPanel() {},
+  });
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.deepEqual(writes, [], "connecting alone must not write the language");
+  assert.equal(server.values.preferences.notificationLanguage, "ja", "the stored value is untouched");
+  stop();
   h.dispose();
 });
 
