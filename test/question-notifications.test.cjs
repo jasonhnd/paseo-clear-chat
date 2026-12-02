@@ -715,6 +715,23 @@ test("rule 4: a write failure is logged once and the in-memory set still suppres
     "one line per failure streak, not one per scan");
 });
 
+test("rule 4: a configured state file name is both read and written", async (t) => {
+  const file = temporaryStateFile(t, "custom-notification-state.json");
+  const timers = { setTimeout: () => 1, clearTimeout: () => {} };
+  const state = new stateModule.QuestionNotificationState({
+    file, writeDebounceMs: 10_000, timers,
+  });
+  state.remember({ agentId: "agent-a", replyFingerprint: "f" });
+  await state.flush();
+  assert.equal(fs.existsSync(file), true, "the writer honours the configured file name");
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).replies.length, 1);
+  // A new instance reads the same file it just wrote: load and write name one path.
+  const reloaded = new stateModule.QuestionNotificationState({ file });
+  await reloaded.load();
+  assert.equal(reloaded.fileExists, true);
+  assert.equal(reloaded.has(rules.questionNotificationKey({ agentId: "agent-a", replyFingerprint: "f" })), true);
+});
+
 test("rule 4: the 500-identity cap never drops a reply that is still waiting", () => {
   const keyOf = index => rules.questionNotificationKey({
     agentId: `agent-${index}`,
@@ -1237,6 +1254,37 @@ test("rule 10: a scan that stop() interrupted sends nothing", async () => {
   const result = await running;
   assert.equal(sent.length, 0, "a stopped plugin must not send an in-flight reply");
   assert.equal(result.status, "idle");
+});
+
+test("rule 10: a stop during the identity flush sends nothing", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let writerEntered = false;
+  const paseo = fakePaseo([conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 4 * MINUTE).toISOString(),
+  })], new Map([["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])]]));
+  const { instance, sent } = service(paseo, {
+    now: when.now,
+    stateFile: file,
+    stateWriteFile: async (path, contents) => {
+      writerEntered = true;
+      await gate;
+      fs.writeFileSync(path, contents);
+    },
+  });
+  const running = instance.runOnce();
+  for (let tick = 0; tick < 200 && !writerEntered; tick += 1) {
+    await new Promise(resolveTick => setImmediate(resolveTick));
+  }
+  assert.equal(writerEntered, true, "the identity write started");
+  instance.stop();
+  release();
+  const result = await running;
+  assert.equal(result.status, "idle");
+  assert.equal(sent.length, 0, "a plugin stopped while writing its identities asks the host for nothing");
 });
 
 test("rule 10: a send that never answers is timed out and the loop keeps its minute", async () => {

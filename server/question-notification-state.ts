@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   QUESTION_NOTIFICATION_SEEN_LIMIT,
   questionNotificationKey,
@@ -363,7 +363,9 @@ export class QuestionNotificationState {
       ...(this.installedAtValue === null ? {} : { installedAt: this.installedAtValue }),
       replies: [...this.entries.values()],
     });
-    const written = await writeAtomic(this.writeText, directory, QUESTION_NOTIFICATION_STATE_FILE, payload);
+    // The file this instance reads is the file it writes: a custom name (a test, a
+    // migration, a different data directory) must never split the two.
+    const written = await writeAtomic(this.writeText, directory, basename(this.file), payload);
     if (!written) {
       this.logWriteError("the question notification state file could not be written; keeping the set in memory");
       return;

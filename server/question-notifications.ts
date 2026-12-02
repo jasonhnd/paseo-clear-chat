@@ -243,6 +243,9 @@ export function createQuestionNotifications(
     // recognises them.
     for (const row of rows) remember(row, waitingKeys);
     await state.flush();
+    // Rule 10: stop() can land while the identity file is being written; the plugin must not
+    // ask the host for a notification after it stopped, so the check is repeated here.
+    if (stopped) return { status: "idle", waiting: rows.length, fresh: 0 };
     const first = rows[0]!;
     const key = `q:${first.agentId}:${first.askedAt}`.slice(0, 128);
     let result: PluginNotificationSendResult | null;
