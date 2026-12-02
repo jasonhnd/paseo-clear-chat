@@ -403,13 +403,35 @@ test("the directory listing is held to the same deadline", async () => {
 });
 
 test("a slow read leaves the later candidates unchecked", async () => {
+  // The deadline is driven by a fake clock and a fake timer, never by elapsed wall time: a
+  // loaded CI machine must not let agent-c finish inside the budget.
+  let clock = NOW;
+  const timers = {
+    pending: [],
+    setTimeout(callback, delayMs) {
+      const handle = { callback, delayMs, cleared: false };
+      this.pending.push(handle);
+      return handle;
+    },
+    clearTimeout(handle) { handle.cleared = true; },
+  };
+  const hang = () => {
+    setImmediate(() => {
+      const handle = [...timers.pending].reverse().find(entry => !entry.cleared);
+      if (!handle) return;
+      handle.cleared = true;
+      clock += handle.delayMs;
+      handle.callback();
+    });
+    return new Promise(() => {});
+  };
   const pages = new Map([
     ["agent-a", tail([assistantRow(TWO, NOW - HOUR)])],
-    ["agent-b", () => new Promise(() => {})],
+    ["agent-b", hang],
     ["agent-c", tail([assistantRow(THREE, NOW - HOUR)])],
   ]);
   const paseo = fakePaseo([recentConversation("agent-a"), recentConversation("agent-b"), recentConversation("agent-c")], pages);
-  const handler = unansweredHandler({ now: Date.now, cache: false, budgetMs: 50 });
+  const handler = unansweredHandler({ now: () => clock, cache: false, budgetMs: 50, timers });
   const answer = await handler({}, { paseo });
   assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
   assert.deepEqual(answer.unchecked.map(row => row.agentId).sort(), ["agent-b", "agent-c"]);
