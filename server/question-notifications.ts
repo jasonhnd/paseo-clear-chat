@@ -13,7 +13,7 @@ import {
   questionNotificationKey,
   questionNotificationLanguage,
   questionNotificationsEnabled,
-  questionWasWaitingAtStartup,
+  questionWasWaitingBefore,
   selectNewQuestionRows,
   type QuestionNotificationLanguage,
   type QuestionNotificationRow,
@@ -323,11 +323,13 @@ export function createQuestionNotifications(
       state.pruneConversation(agentId, waitingByAgent.get(agentId) ?? null);
     }
     const waitingKeys = new Set(waitingByAgent.values());
-    // Rule 3: on a first install (no state file), a waiting reply whose conversation's last
-    // user message is not after start-up was already there; remember it and do not send it.
+    // Rule 3: a waiting reply whose person's message is at or before the install instant was
+    // already there when the plugin was installed; remember it and do not send it. This runs
+    // on every start, not only the first one, so a question the first run never read (the
+    // 41st, or any conversation outside that scan's window) stays a baseline after a restart.
     const candidates: QuestionNotificationRow[] = [];
     for (const row of result.rows) {
-      if (firstInstall === true && questionWasWaitingAtStartup(row.lastUserMessageAt, startedAt)) {
+      if (firstInstall === true && questionWasWaitingBefore(row, startedAt)) {
         remember(row, waitingKeys);
         continue;
       }

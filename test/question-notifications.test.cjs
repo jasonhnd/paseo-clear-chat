@@ -574,6 +574,24 @@ test("rule 3: a first install never announces questions that were already waitin
   assert.equal(sent[0].open.agentId, "agent-00", "a reply to a post-install user message is news");
 });
 
+test("rule 3: a machine message after an old card does not make it news on a first install", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })], new Map([
+    ["agent-a", tail([
+      assistantRow(SINGLE, START - 10 * MINUTE),
+      userRow("[System: coordinator] keep going", START + 5 * MINUTE),
+    ])],
+  ]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  const result = await instance.runOnce();
+  assert.equal(result.status, "idle");
+  assert.equal(sent.length, 0,
+    "the host moves its user-message stamp for automation too; the person's own messages decide");
+});
+
 test("rule 4: answering releases the identity, so the same words asked again notify again", async (t) => {
   const file = temporaryStateFile(t);
   const when = clock(START + 10 * MINUTE);

@@ -23,40 +23,53 @@
  *      can therefore arrive while the person is holding or sending an answer. It is sent
  *      at most once per reply (rule 4) and changes nothing in the card or the block.
  *
- * 3. Startup baseline: identity, never time. A waiting reply's identity is its conversation and
- *    a hash of the reply text (rule 4); its own timestamp and the host's activity stamps are
- *    never compared with the start instant. Two cases decide whether a waiting reply was
- *    already there when the plugin started:
- *    - A state file exists (the normal case after the first run). A reply whose identity is
- *      in the file has been seen and is not notified. A reply whose identity is not in the
- *      file is new and is notified, including one that arrived while the daemon was down;
- *      its identity is put in the file before the notification is sent.
- *    - No state file exists (a first install, or a file that could not be read or parsed).
- *      For the whole life of this process, a waiting reply is treated as already there,
- *      recorded and not notified, when its conversation's `lastUserMessageAt` is null or not
- *      later than the instant the plugin started. Otherwise it is new. This field is a host
- *      fact that only moves when the person sends a message: a live user message sets it
- *      (`packages/server/src/server/agent/agent-manager.ts:5886` and `:6252` in Paseo
- *      v0.18.2), reloading an agent from its stored record restores it unchanged (`:2714`),
- *      and the ACP `session/load` replay goes through the `fromHistory` branch, which
- *      returns before that assignment (`:5875-5886`), so a replay that rewrites the reply
- *      instant and `updatedAt` leaves it alone. The directory projects it unchanged
- *      (`packages/server/src/server/agent/agent-projections.ts:95` for a live agent, `:293`
- *      and `:316` for a stored one).
- *    Known limitation, first install only: a reply that arrives while the daemon is down and
- *    answers a question that was already waiting when the plugin was first installed is
- *    treated as an old reply, so that one reply is not announced. Once the first run has
- *    written the state file, every later start uses the identity set and announces replies
- *    that arrived during downtime.
+ * 3. Startup baseline: identity, never time. A waiting reply's identity is its conversation,
+ *    a hash of the reply text and the person's own message sequence (rule 4); its own
+ *    timestamp and the host's activity stamps are never compared with the start instant. Two
+ *    cases decide whether a waiting reply was already there when the plugin was installed:
+ *    - The identity file (rule 4) names the reply: it has been seen and is not notified. This
+ *      is the normal case across a restart.
+ *    - The file does not name it. The plugin records the instant it was first installed in
+ *      the file: the first scan writes it, and every later start reads it back instead of
+ *      using its own start instant. The reply is old when the last message the person wrote
+ *      before it, read from the latest page, is at or before that instant. When the page
+ *      carries only automation on the user side, the reply is old too: the host moves
+ *      `lastUserMessageAt` for any user message, including one another plugin or a
+ *      coordinator submits (`packages/server/src/server/agent/agent-manager.ts:5886` for a
+ *      live user message and `:6252` for any submitted prompt, Paseo v0.18.2), so that stamp
+ *      alone cannot tell the person's message from automation. A page with no user message at
+ *      all falls back to `lastUserMessageAt` against the install instant. A reply not in the
+ *      file whose person's message is after the install instant is new, including one that
+ *      arrived while the plugin was off; its identity is put in the file before the
+ *      notification is sent.
+ *    `lastUserMessageAt` is a host fact that an ACP `session/load` replay does not touch: the
+ *    replay goes through the `fromHistory` branch, which records the timeline and returns
+ *    before the assignment (`:5875-5886`). A reload restores it from the stored record
+ *    (`packages/server/src/server/agent/agent-loading.ts:116-120` passes
+ *    `extractTimestamps(record)`, `persistence-hooks.ts:146-148` reads
+ *    `record.lastUserMessageAt`, `agent-manager.ts:5046` initialises it), and the projections
+ *    carry it unchanged (`agent-projections.ts:95` for a live agent, `:293` and `:316` for a
+ *    stored one).
+ *    Known limitation: any reply whose person's last message is at or before the install
+ *    instant is treated as old and is never announced, even when the reply itself is newer:
+ *    a turn that was already running when the plugin was installed, or one a schedule
+ *    started while the plugin was off without the person writing during that time. Once the
+ *    identity file names a reply, later starts announce replies that arrived while the
+ *    plugin was off when the person's message is later than the install instant.
  *    The first scan no longer has to read every conversation to build this baseline: with a
- *    state file the identity set decides, and without one the directory field above decides
- *    whenever a conversation is finally read. A conversation outside the steady-state
- *    window is therefore still classified correctly when a later scan reads it.
+ *    state file the identity set decides, and without one the recorded install instant
+ *    decides whenever a conversation is finally read. A conversation outside the
+ *    steady-state window is therefore still classified correctly when a later scan reads it,
+ *    in the same process or after a restart.
  *
  * 4. Once per reply, across restarts. A reply's identity is `agentId` and a hash of the reply
- *    text (`questionNotificationKey`); the reply instant, the conversation's activity and
- *    every other clock value are not part of it, so a replay that rewrites them keeps the
- *    same identity. The newest 500 identities are kept in a small JSON file in the plugin's
+ *    text together with the number of the person's own messages that precede it on the latest
+ *    page (`questionNotificationKey`). That number moves exactly when the person speaks, so
+ *    the same words asked again after an answer are a new question; an ACP replay reproduces
+ *    the message sequence unchanged even though it rewrites the reply instant and the
+ *    activity stamps, so a replay keeps the same identity. The reply instant, the
+ *    conversation's activity and every other clock value are not part of the identity. The
+ *    newest 500 identities are kept in a small JSON file in the plugin's
  *    data directory (`<Paseo home>/plugin-data/clear-chat/question-notifications.json`,
  *    beside the history archive); it is not part of the person's settings. The file is
  *    written through a same-directory temporary file, fsynced and renamed into place, like
@@ -206,6 +219,12 @@ export interface QuestionNotificationRow {
   firstQuestionTitle: string;
   /** Hash of the reply text; with `agentId` it names one reply, whatever its timestamp. */
   replyFingerprint: string;
+  /** The person's last own message before the reply, read from the page (rule 3). */
+  lastHumanMessageAt: number | null;
+  /** The page carries an automation message on the user side (rule 3). */
+  sawMachineMessage: boolean;
+  /** The directory's latest user message, automation included (rule 3). */
+  lastUserMessageAt: number | null;
 }
 
 export type QuestionNotificationLanguage = "en" | "zh-CN" | "ja";
@@ -237,6 +256,32 @@ export function questionWasWaitingAtStartup(
   if (lastUserMessageAt === null || lastUserMessageAt === undefined) return true;
   if (!Number.isFinite(lastUserMessageAt) || !Number.isFinite(startedAt)) return true;
   return lastUserMessageAt <= startedAt;
+}
+
+/**
+ * Rule 3: was this waiting reply already there when the plugin was installed?
+ *
+ * The directory's `lastUserMessageAt` is the host's reply-stable stamp, but the host moves
+ * it for any user message, including one another plugin or a coordinator submits. The
+ * person's own messages read from the page are the only ones that can make an old card new:
+ * when the page carries one, its instant decides; when the page carries only automation, the
+ * card is old; only a page with no user message at all falls back to the directory stamp.
+ */
+export function questionWasWaitingBefore(
+  row: {
+    lastUserMessageAt: number | null | undefined;
+    lastHumanMessageAt: number | null | undefined;
+    sawMachineMessage?: boolean;
+  },
+  installedAt: number,
+): boolean {
+  const human = row.lastHumanMessageAt;
+  if (human !== null && human !== undefined) {
+    if (!Number.isFinite(human) || !Number.isFinite(installedAt)) return true;
+    return human <= installedAt;
+  }
+  if (row.sawMachineMessage === true) return true;
+  return questionWasWaitingAtStartup(row.lastUserMessageAt, installedAt);
 }
 
 /** Rule 8: a missing value is on; only an explicit false turns the notification off. */
