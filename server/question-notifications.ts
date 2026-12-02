@@ -10,6 +10,7 @@ import {
   QUESTION_NOTIFICATION_SEND_TIMEOUT_MS,
   QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
   formatQuestionNotification,
+  isStartupBaseline,
   questionNotificationKey,
   questionNotificationLanguage,
   questionNotificationsEnabled,
@@ -161,6 +162,8 @@ export function createQuestionNotifications(
   const seen = new Map<string, number>();
   /** Failed send attempts per reply key (rule 9). */
   const attempts = new Map<string, number>();
+  /** Reply identities the first complete scan saw at or before the start instant (rule 3). */
+  let baseline: Set<string> | null = null;
   let inFlight: Promise<QuestionNotificationRun> | null = null;
   let started = false;
   let stopped = false;
@@ -274,13 +277,18 @@ export function createQuestionNotifications(
     if (result.unchecked.length > 0) {
       log(`${result.unchecked.length} conversation(s) could not be read this scan`);
     }
-    // Rule 3: baseline rows are recorded, never notified. They stay out of the way even when
-    // a clock change later makes them look newer than the start instant.
-    for (const row of result.rows) {
-      if (row.askedAt <= startedAt) remember(row);
+    // Rule 3: the first complete scan fixes the baseline as a set of reply identities. A
+    // partial directory does not establish one; a reply that was not in that set is new
+    // even when its own timestamp is earlier than the start instant.
+    if (baseline === null) {
+      if (result.directoryPartial) return { status: "idle", waiting: result.rows.length, fresh: 0 };
+      baseline = new Set();
+      for (const row of result.rows) {
+        if (isStartupBaseline(row.askedAt, startedAt)) baseline.add(questionNotificationKey(row));
+      }
     }
     const fresh = selectNewQuestionRows(result.rows, {
-      startedAt,
+      baseline,
       seen,
       dismissed: settings.dismissed,
     });

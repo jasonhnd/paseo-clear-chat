@@ -259,6 +259,22 @@ test("rule 3: a question that was already waiting when the plugin started is a b
   assert.equal(sent.length, 0);
 });
 
+test("rule 3: a reply outside the first scan is new even with a timestamp before startup", async () => {
+  const when = clock(START + 10 * MINUTE);
+  let page = tail([assistantRow("Done. Anything else?", START - 30 * MINUTE)]);
+  const paseo = fakePaseo([conversation("agent-a")], new Map([["agent-a", () => page]]));
+  const { instance, sent } = service(paseo, { now: when.now });
+  const first = await instance.runOnce();
+  assert.equal(first.status, "idle");
+  assert.equal(sent.length, 0, "nothing was waiting in the first scan");
+  // The reply only becomes visible now, and its provider stamp is older than the start
+  // instant: a clock that moved backwards, or a turn that finished just after startup.
+  page = tail([assistantRow(TWO, START - 5 * MINUTE)]);
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 1, "a reply outside the baseline set is new regardless of its stamp");
+});
+
 // ---------------------------------------------------------------------------
 // Rule 4: once per reply.
 // ---------------------------------------------------------------------------
@@ -302,7 +318,7 @@ test("rule 4: the in-memory identity set is bounded", () => {
     rows.push({ ...ROW, agentId: `agent-${index}`, askedAt: START + index, replyFingerprint: `f${index}` });
   }
   const seen = new Set(rows.map(row => rules.questionNotificationKey(row)));
-  assert.equal(rules.selectNewQuestionRows(rows, { startedAt: START - 1, seen }).length, 0);
+  assert.equal(rules.selectNewQuestionRows(rows, { baseline: new Set(), seen }).length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -777,7 +793,7 @@ test("rule 10: a send that never answers is timed out and the loop keeps its min
 // Shared rules: baseline, selector, key bounds.
 // ---------------------------------------------------------------------------
 
-test("rules: a baseline is at or before the start instant; the selector drops it", () => {
+test("rules: the selector drops the baseline set, not a time cut", () => {
   assert.equal(rules.isStartupBaseline(START, START), true);
   assert.equal(rules.isStartupBaseline(START - 1, START), true);
   assert.equal(rules.isStartupBaseline(START + 1, START), false);
@@ -787,14 +803,15 @@ test("rules: a baseline is at or before the start instant; the selector drops it
     { ...ROW, agentId: "new", askedAt: START + 1 },
     { ...ROW, agentId: "seen", askedAt: START + 2 },
   ];
+  const baseline = new Set([rules.questionNotificationKey(rows[0])]);
   const seen = new Set([rules.questionNotificationKey(rows[2])]);
   assert.deepEqual(
-    rules.selectNewQuestionRows(rows, { startedAt: START, seen }).map(row => row.agentId),
+    rules.selectNewQuestionRows(rows, { baseline, seen }).map(row => row.agentId),
     ["new"],
   );
   assert.deepEqual(
     rules.selectNewQuestionRows(rows, {
-      startedAt: 0, seen: new Set(), dismissed: [{ agentId: "new", at: START + 1 }],
+      baseline: new Set(), seen: new Set(), dismissed: [{ agentId: "new", at: START + 1 }],
     }).map(row => row.agentId),
     ["old", "seen"],
   );

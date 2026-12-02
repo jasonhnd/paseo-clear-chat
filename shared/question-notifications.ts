@@ -23,19 +23,26 @@
  *      can therefore arrive while the person is holding or sending an answer. It is sent
  *      at most once per reply (rule 4) and changes nothing in the card or the block.
  *
- * 3. Startup baseline. A reply whose timestamp is at or before the instant the plugin
- *    started was already there when this process began, so it is recorded as seen and not
- *    notified. This covers a plugin reload, a daemon restart, and a reply that arrived
- *    while the daemon was down. It also means no history file is needed (rule 4).
+ * 3. Startup baseline. The first completed scan records every waiting reply it sees whose
+ *    timestamp is at or before the instant the plugin started as a baseline. The baseline
+ *    is a set of reply identities, not a time cut. Those replies are never notified, and
+ *    every reply outside the set is new even when its timestamp is earlier than the start
+ *    instant: a clock that moved backwards, a provider stamp from another machine, or a
+ *    turn that finished just after the plugin started must not be swallowed. A reply the
+ *    first scan could not read is not in the baseline and counts as news if it later turns
+ *    out to be waiting. A scan whose directory was only partly listed does not establish a
+ *    baseline; the next complete scan does. This covers a plugin reload, a daemon restart,
+ *    and a reply that arrived while the daemon was down. It also means no history file is
+ *    needed (rule 4).
  *
  * 4. Once per reply. A reply's identity is `agentId`, the reply timestamp, and a hash of
  *    the reply text (`questionNotificationKey`). One key is sent once: it is put in a
  *    bounded in-memory set (the newest 500 keys) before the host is asked, so two scans
- *    cannot both send it. Across a restart the set is empty, but rule 3 already makes every
- *    reply that existed at start-up a baseline, so a restart cannot repeat a notification.
- *    The set is not written to disk: there is no file to grow, corrupt, or lock, and a
- *    clock that moves backwards is the only way a restart can repeat one (it can also
- *    suppress a new reply as a baseline instead).
+ *    cannot both send it. Across a restart the set is empty, but rule 3 makes every reply
+ *    the first scan saw that existed at start-up a baseline, so a restart cannot repeat a
+ *    notification. The set is not written to disk: there is no file to grow, corrupt, or
+ *    lock, and a reply whose provider timestamp is later than the start instant is the one
+ *    way a restart can repeat a notification.
  *
  * 5. Several at once. One scan sends at most one notification. When more than one
  *    conversation has a new question set, they are merged: the longest wait is named in
@@ -153,7 +160,7 @@ export function questionNotificationKey(row: {
   return `${row.agentId}\u0000${row.askedAt}\u0000${row.replyFingerprint}`;
 }
 
-/** Rule 3: a reply at or before the start instant was already there at start-up. */
+/** Rule 3: a reply seen in the first scan at or before the start instant is a baseline. */
 export function isStartupBaseline(askedAt: number, startedAt: number): boolean {
   return Number.isFinite(askedAt) && Number.isFinite(startedAt) && askedAt <= startedAt;
 }
@@ -170,20 +177,22 @@ export function questionNotificationLanguage(value: unknown): QuestionNotificati
 
 /**
  * Rules 3, 4 and 2: the rows a scan may notify. The caller passes every row the scan
- * found; this keeps the ones that are not a baseline, not already seen, and not dismissed.
+ * found; this keeps the ones that are not in the startup baseline, not already seen, and
+ * not dismissed.
  */
 export function selectNewQuestionRows(
   rows: readonly QuestionNotificationRow[],
   options: {
-    startedAt: number;
+    baseline: ReadonlySet<string>;
     seen: ReadonlySet<string> | ReadonlyMap<string, number>;
     dismissed?: readonly QuestionNotificationDismissal[];
   },
 ): QuestionNotificationRow[] {
   const dismissed = options.dismissed ?? [];
   return rows.filter(row => {
-    if (isStartupBaseline(row.askedAt, options.startedAt)) return false;
-    if (options.seen.has(questionNotificationKey(row))) return false;
+    const key = questionNotificationKey(row);
+    if (options.baseline.has(key)) return false;
+    if (options.seen.has(key)) return false;
     return !dismissed.some(entry => entry.agentId === row.agentId && entry.at === row.askedAt);
   });
 }
