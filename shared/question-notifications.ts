@@ -23,43 +23,52 @@
  *      can therefore arrive while the person is holding or sending an answer. It is sent
  *      at most once per reply (rule 4) and changes nothing in the card or the block.
  *
- * 3. Startup baseline. A waiting reply counts as already there when the plugin started, and
- *    is never notified, when either holds:
- *    - its own timestamp is at or before the start instant and its conversation's activity
- *      time - the directory stamp this feature sorts by - is also at or before the start
- *      instant; or
- *    - its own timestamp is at or before the start instant and an earlier scan of this
- *      process already put that same reply in the baseline because its conversation's
- *      activity was at or before the start instant then.
- *    Every other waiting reply is new, including one whose timestamp is earlier than the
- *    start instant but whose conversation first shows activity after start-up and that no
- *    earlier scan has seen: a clock that moved backwards, a provider stamp from another
- *    machine, or a turn that finished just after the plugin started must not be swallowed.
- *    The activity stamp is the later of the last user message and the host's `updatedAt`,
- *    and the host touches `updatedAt` when a foreground turn finalizes, so a reply that
- *    lands after start-up moves its conversation to the top of the directory
- *    (`packages/server/src/server/agent/agent-manager.ts:1273-1280` defines
- *    `touchUpdatedAt`; `:3815-3859` `finalizeForegroundTurn` calls it at `:3857`;
- *    `packages/server/src/server/agent/agent-projections.ts:87-95` copies the stamp into
- *    `updatedAt` and `lastActivityAt`). This covers a plugin reload, a daemon restart, and a
- *    reply that arrived while the daemon was down; no history file is needed (rule 4).
- *    One case remains: when the person opens an old conversation that no scan had listed
- *    before start-up, the host may refresh its activity stamp, so its old question can be
- *    announced once. The host suppresses the banner while that conversation is on screen.
- *    The first scan that lists the whole directory reads every candidate, so a reply that
- *    was already waiting is seen and put in the baseline even when it sits outside the
- *    steady-state 40-conversation window (rule 10).
+ * 3. Startup baseline: identity, never time. A waiting reply's identity is its conversation and
+ *    a hash of the reply text (rule 4); its own timestamp and the host's activity stamps are
+ *    never compared with the start instant. Two cases decide whether a waiting reply was
+ *    already there when the plugin started:
+ *    - A state file exists (the normal case after the first run). A reply whose identity is
+ *      in the file has been seen and is not notified. A reply whose identity is not in the
+ *      file is new and is notified, including one that arrived while the daemon was down;
+ *      its identity is put in the file before the notification is sent.
+ *    - No state file exists (a first install, or a file that could not be read or parsed).
+ *      For the whole life of this process, a waiting reply is treated as already there,
+ *      recorded and not notified, when its conversation's `lastUserMessageAt` is null or not
+ *      later than the instant the plugin started. Otherwise it is new. This field is a host
+ *      fact that only moves when the person sends a message: a live user message sets it
+ *      (`packages/server/src/server/agent/agent-manager.ts:5886` and `:6252` in Paseo
+ *      v0.18.2), reloading an agent from its stored record restores it unchanged (`:2714`),
+ *      and the ACP `session/load` replay goes through the `fromHistory` branch, which
+ *      returns before that assignment (`:5875-5886`), so a replay that rewrites the reply
+ *      instant and `updatedAt` leaves it alone. The directory projects it unchanged
+ *      (`packages/server/src/server/agent/agent-projections.ts:95` for a live agent, `:293`
+ *      and `:316` for a stored one).
+ *    Known limitation, first install only: a reply that arrives while the daemon is down and
+ *    answers a question that was already waiting when the plugin was first installed is
+ *    treated as an old reply, so that one reply is not announced. Once the first run has
+ *    written the state file, every later start uses the identity set and announces replies
+ *    that arrived during downtime.
+ *    The first scan no longer has to read every conversation to build this baseline: with a
+ *    state file the identity set decides, and without one the directory field above decides
+ *    whenever a conversation is finally read. A conversation outside the steady-state
+ *    window is therefore still classified correctly when a later scan reads it.
  *
- * 4. Once per reply. A reply's identity is `agentId`, the reply timestamp, and a hash of
- *    the reply text (`questionNotificationKey`). One key is sent once while it stays in the
- *    bounded in-memory set (the newest 500 keys); it is put in the set before the host is
- *    asked, so two scans cannot both send it. A reply old enough to be pushed out of that
- *    window can be sent again. Across a restart the set is empty, but rule 3 makes every
- *    reply whose stamp and conversation activity both predate start-up a baseline, so a
- *    restart cannot repeat a notification. The set is not written to disk: there is no file
- *    to grow, corrupt, or lock, and a reply whose provider timestamp is later than the start
- *    instant, or whose conversation first shows activity after start-up without an earlier
- *    scan having seen it, is the way a restart can repeat a notification.
+ * 4. Once per reply, across restarts. A reply's identity is `agentId` and a hash of the reply
+ *    text (`questionNotificationKey`); the reply instant, the conversation's activity and
+ *    every other clock value are not part of it, so a replay that rewrites them keeps the
+ *    same identity. The newest 500 identities are kept in a small JSON file in the plugin's
+ *    data directory (`<Paseo home>/plugin-data/clear-chat/question-notifications.json`,
+ *    beside the history archive); it is not part of the person's settings. The file is
+ *    written through a same-directory temporary file, fsynced and renamed into place, like
+ *    the decision ledger's `decisions-YYYY-MM.json` (`server/history-archive.ts`), and
+ *    writes are debounced within one scan. A write failure is logged once and the in-memory
+ *    set stays authoritative, so a read-only data directory never stops a notification. A
+ *    file whose bytes do not parse, carry another version or shape, or cannot be read at all
+ *    is treated as no file (rule 3) and logged once; it is never half-trusted. When the set
+ *    grows past 500, the oldest identity is dropped first. An identity is put in the set
+ *    before the host is asked to send, so two scans cannot both send it. The file lives in
+ *    the plugin's data directory and has no separate cleanup step; the history archive
+ *    stored there has none either.
  *
  * 5. Several at once. One scan sends at most one notification. When more than one
  *    conversation has a new question set, they are merged: the longest wait is named in
@@ -102,10 +111,11 @@
  *     so a burst of turns adds at most one; a child or background agent's turn adds none.
  *     Scans never overlap within the notification loop: a scan already running answers a
  *     second request with its own result. One scan may spend 4 seconds reading timelines and
- *     reads one latest page per conversation, never an older page. The first scan that lists
- *     the whole directory reads every candidate, so the startup baseline sees every waiting
- *     reply (rule 3); after that a scan reads at most the 40 most recently active candidates.
- *     The directory is asked for non-archived entries only and the walk stops at the
+ *     reads one latest page per conversation, never an older page. Every scan reads at most
+ *     the 40 most recently active candidates; rule 3 no longer needs a special first scan
+ *     that reads every conversation, because an old reply is recognised by identity in the
+ *     state file (or by `lastUserMessageAt` on a first install) whenever its conversation is
+ *     read. The directory is asked for non-archived entries only and the walk stops at the
  *     seven-day edge; its answer is reused for a few seconds, unless a turn just
  *     ended in an agent the reused answer does not carry. A conversation outside the cap
  *     has no new reply by definition (a new reply moves its activity stamp to the top).
@@ -176,7 +186,7 @@ export const QUESTION_NOTIFICATION_BUDGET_MS = 4_000;
 export const QUESTION_NOTIFICATION_SEND_TIMEOUT_MS = 10_000;
 /** The most recently active conversations one scan reads (rule 10). */
 export const QUESTION_NOTIFICATION_MAX_CONVERSATIONS = 40;
-/** Reply identities kept in memory; the oldest is dropped first (rule 4). */
+/** Reply identities kept in the state file; the oldest not-waiting one is dropped first (rule 4). */
 export const QUESTION_NOTIFICATION_SEEN_LIMIT = 500;
 /** Failed sends tolerated per reply before it is marked seen (rule 9). */
 export const QUESTION_NOTIFICATION_MAX_ATTEMPTS = 2;
@@ -189,7 +199,7 @@ export interface QuestionNotificationRow {
   askedAt: number;
   questionCount: number;
   firstQuestionTitle: string;
-  /** Hash of the reply text; with `agentId` and `askedAt` it names one reply. */
+  /** Hash of the reply text; with `agentId` it names one reply, whatever its timestamp. */
   replyFingerprint: string;
 }
 
@@ -201,18 +211,27 @@ export interface QuestionNotificationDismissal {
   at: number;
 }
 
-/** Minutes of wait are not part of the identity: the reply's own instant is. */
+/** Rule 4: the conversation and the reply text hash, never a clock value. */
 export function questionNotificationKey(row: {
   agentId: string;
-  askedAt: number;
   replyFingerprint: string;
 }): string {
-  return `${row.agentId}\u0000${row.askedAt}\u0000${row.replyFingerprint}`;
+  return `${row.agentId}\u0000${row.replyFingerprint}`;
 }
 
-/** Rule 3: a reply seen in the first scan at or before the start instant is a baseline. */
-export function isStartupBaseline(askedAt: number, startedAt: number): boolean {
-  return Number.isFinite(askedAt) && Number.isFinite(startedAt) && askedAt <= startedAt;
+/**
+ * Rule 3, first install only: a waiting reply was already there when this process started
+ * when the conversation's last user message is null or not later than the start instant.
+ * A missing field is treated as "before start-up": the plugin must not announce an old
+ * question because the host could not tell it when the person last spoke.
+ */
+export function questionWasWaitingAtStartup(
+  lastUserMessageAt: number | null | undefined,
+  startedAt: number,
+): boolean {
+  if (lastUserMessageAt === null || lastUserMessageAt === undefined) return true;
+  if (!Number.isFinite(lastUserMessageAt) || !Number.isFinite(startedAt)) return true;
+  return lastUserMessageAt <= startedAt;
 }
 
 /** Rule 8: a missing value is on; only an explicit false turns the notification off. */
@@ -227,21 +246,18 @@ export function questionNotificationLanguage(value: unknown): QuestionNotificati
 
 /**
  * Rules 3, 4 and 2: the rows a scan may notify. The caller passes every row the scan
- * found; this keeps the ones that are not in the startup baseline, not already seen, and
- * not dismissed.
+ * found; this keeps the ones not already in the identity set and not dismissed.
  */
 export function selectNewQuestionRows(
   rows: readonly QuestionNotificationRow[],
   options: {
-    baseline: ReadonlySet<string> | ReadonlyMap<string, number>;
-    seen: ReadonlySet<string> | ReadonlyMap<string, number>;
+    seen: { has(key: string): boolean };
     dismissed?: readonly QuestionNotificationDismissal[];
   },
 ): QuestionNotificationRow[] {
   const dismissed = options.dismissed ?? [];
   return rows.filter(row => {
     const key = questionNotificationKey(row);
-    if (options.baseline.has(key)) return false;
     if (options.seen.has(key)) return false;
     return !dismissed.some(entry => entry.agentId === row.agentId && entry.at === row.askedAt);
   });

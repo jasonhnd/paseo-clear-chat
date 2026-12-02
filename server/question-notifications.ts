@@ -10,14 +10,15 @@ import {
   QUESTION_NOTIFICATION_SEND_TIMEOUT_MS,
   QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
   formatQuestionNotification,
-  isStartupBaseline,
   questionNotificationKey,
   questionNotificationLanguage,
   questionNotificationsEnabled,
+  questionWasWaitingAtStartup,
   selectNewQuestionRows,
   type QuestionNotificationLanguage,
   type QuestionNotificationRow,
 } from "../shared/question-notifications";
+import { QuestionNotificationState } from "./question-notification-state";
 import { scanUnansweredQuestions, type DeadlineTimers } from "./unanswered-questions";
 
 /**
@@ -69,6 +70,16 @@ export interface QuestionNotificationsOptions {
   triggerDelayMs?: number;
   maxAttempts?: number;
   sendTimeoutMs?: number;
+  /**
+   * Rule 4's identity file. Production passes `questionNotificationStateFile()`; null (the
+   * default) keeps the set in memory, which every unit test that does not exercise a restart
+   * wants, and which must never touch the person's real Paseo home.
+   */
+  stateFile?: string | null;
+  /** Coalesce several changes in one scan into one file write. */
+  stateWriteDebounceMs?: number;
+  /** Test hook: the state file's byte writer, so a test can fail a write. */
+  stateWriteFile?: (path: string, contents: string) => Promise<void>;
   log?: (message: string, error?: unknown) => void;
 }
 
@@ -94,6 +105,8 @@ export interface QuestionNotifications {
   runOnce(options?: { requireAgentId?: string }): Promise<QuestionNotificationRun>;
   /** Ask for one extra scan shortly after a turn ends; coalesced. */
   scheduleSoon(agentId?: string): void;
+  /** Write any pending identity change now; a test uses it between two instances. */
+  flushState(): Promise<void>;
   start(): void;
   stop(): void;
   readonly started: boolean;
@@ -159,14 +172,20 @@ export function createQuestionNotifications(
   const sendTimeoutMs = options.sendTimeoutMs ?? QUESTION_NOTIFICATION_SEND_TIMEOUT_MS;
   // Rule 3: every reply at or before this instant was already there when this process began.
   const startedAt = options.startedAt ?? now();
-  /** Replies handled, newest last; bounded to the newest keys (rule 4). */
-  const seen = new Map<string, number>();
+  // Rules 3 and 4: identities seen or notified, kept in the plugin data directory.
+  const state = new QuestionNotificationState({
+    file: options.stateFile ?? null,
+    limit: QUESTION_NOTIFICATION_SEEN_LIMIT,
+    writeDebounceMs: options.stateWriteDebounceMs,
+    writeFile: options.stateWriteFile,
+    log,
+    timers,
+  });
+  /** Set once the state file has been read; null until the first scan. */
+  let firstInstall: boolean | null = null;
+  let stateLoaded: Promise<void> | null = null;
   /** Failed send attempts per reply key (rule 9). */
   const attempts = new Map<string, number>();
-  /** Replies already there at start-up, newest last; bounded like `seen` (rule 3). */
-  const baseline = new Map<string, number>();
-  /** True once a scan listed the whole directory; until then every candidate is read (rule 10). */
-  let startupComplete = false;
   let inFlight: Promise<QuestionNotificationRun> | null = null;
   let started = false;
   let stopped = false;
@@ -175,34 +194,21 @@ export function createQuestionNotifications(
   /** The agent whose turn asked for the next scan, when exactly one turn was coalesced. */
   let triggerAgentId: string | undefined;
 
-  const remember = (row: QuestionNotificationRow): void => {
-    const key = questionNotificationKey(row);
-    seen.delete(key);
-    seen.set(key, row.askedAt);
-    while (seen.size > QUESTION_NOTIFICATION_SEEN_LIMIT) {
-      const oldest = seen.keys().next().value;
-      if (oldest === undefined) break;
-      seen.delete(oldest);
-    }
+  const ensureStateLoaded = async (): Promise<void> => {
+    if (stateLoaded === null) stateLoaded = state.load();
+    await stateLoaded;
+    if (firstInstall === null) firstInstall = !state.fileExists;
   };
 
-  /** Rule 3: keep a pre-start reply a baseline for the life of the process, newest last. */
-  const rememberBaseline = (row: QuestionNotificationRow): void => {
-    const key = questionNotificationKey(row);
-    baseline.delete(key);
-    baseline.set(key, row.askedAt);
-    while (baseline.size > QUESTION_NOTIFICATION_SEEN_LIMIT) {
-      const oldest = baseline.keys().next().value;
-      if (oldest === undefined) break;
-      baseline.delete(oldest);
-    }
+  const remember = (row: QuestionNotificationRow): void => {
+    state.remember(row);
   };
 
   const forget = (row: QuestionNotificationRow): void => {
-    seen.delete(questionNotificationKey(row));
+    state.forget(row);
   };
 
-  const giveUp = (rows: readonly QuestionNotificationRow[]): void => {
+  const giveUp = async (rows: readonly QuestionNotificationRow[]): Promise<void> => {
     for (const row of rows) {
       const key = questionNotificationKey(row);
       const count = (attempts.get(key) ?? 0) + 1;
@@ -215,16 +221,23 @@ export function createQuestionNotifications(
         forget(row);
       }
     }
+    await state.flush();
   };
 
-  const deliver = async (rows: QuestionNotificationRow[], settings: QuestionNotificationSettings): Promise<QuestionNotificationRun> => {
+  const deliver = async (
+    rows: QuestionNotificationRow[],
+    settings: QuestionNotificationSettings,
+  ): Promise<QuestionNotificationRun> => {
     // Rule 10: the plugin may have stopped while this scan was reading; a stopped plugin
     // must not ask the host for a notification, and its memory is gone anyway.
     if (stopped) return { status: "idle", waiting: rows.length, fresh: 0 };
     const notification = formatQuestionNotification(rows, settings.language);
     if (!notification) return { status: "idle", waiting: rows.length, fresh: 0 };
-    // Rule 4: put the identity in before the host is asked, so a second scan cannot send it.
+    // Rule 4: put the identities in before the host is asked, so a second scan cannot send
+    // them; the file is flushed first so a restart between the write and the send still
+    // recognises them.
     for (const row of rows) remember(row);
+    await state.flush();
     const first = rows[0]!;
     const key = `q:${first.agentId}:${first.askedAt}`.slice(0, 128);
     let result: PluginNotificationSendResult | null;
@@ -241,13 +254,13 @@ export function createQuestionNotifications(
       );
     } catch (error) {
       log("a question notification could not be sent", error);
-      giveUp(rows);
+      await giveUp(rows);
       return { status: "error", waiting: rows.length, fresh: rows.length };
     }
     if (result === null) {
       // Rule 9: a host that never answers is a failed attempt, not a stuck loop.
       log("a question notification send did not answer in time");
-      giveUp(rows);
+      await giveUp(rows);
       return { status: "error", waiting: rows.length, fresh: rows.length };
     }
     if (result.status === "sent" || result.status === "deduplicated") {
@@ -256,7 +269,7 @@ export function createQuestionNotifications(
     }
     // Rule 9: one log line, no retry now; a later scan may try once more.
     log(`a question notification was not sent (${result.status})`);
-    giveUp(rows);
+    await giveUp(rows);
     return { status: "error", waiting: rows.length, fresh: rows.length };
   };
 
@@ -272,21 +285,22 @@ export function createQuestionNotifications(
     }
     if (!settings) return { status: "settings", waiting: 0, fresh: 0 };
     if (!settings.enabled) return { status: "disabled", waiting: 0, fresh: 0 };
+    await ensureStateLoaded();
     const result = await scanUnansweredQuestions({
       paseo,
       now,
       budgetMs,
       cache: true,
-      // Rule 10: the first scan that lists the whole directory reads every candidate, so the
-      // baseline can see a reply that was already waiting outside the steady-state window.
-      limit: maxConversations ?? (startupComplete ? QUESTION_NOTIFICATION_MAX_CONVERSATIONS : undefined),
+      // Rule 10: every scan reads at most the 40 most recently active conversations. Rule 3
+      // no longer needs a first scan that reads every candidate: a waiting reply is judged
+      // by identity (state file) or by `lastUserMessageAt` when its conversation is read.
+      limit: maxConversations ?? QUESTION_NOTIFICATION_MAX_CONVERSATIONS,
       timers,
       requireAgentId: request?.requireAgentId,
     });
     if (result.unsupported) return { status: "unsupported", waiting: 0, fresh: 0 };
     // Rule 10: stop() landed while the scan was reading; nothing may be sent from here.
     if (stopped) return { status: "idle", waiting: 0, fresh: 0 };
-    if (!result.directoryPartial) startupComplete = true;
     // A directory that only partly listed, or a conversation whose read did not finish, is
     // named once in the log: silence would look like "no questions" instead of "not checked".
     if (result.directoryPartial) {
@@ -295,20 +309,24 @@ export function createQuestionNotifications(
     if (result.unchecked.length > 0) {
       log(`${result.unchecked.length} conversation(s) could not be read this scan`);
     }
-    // Rule 3: a reply whose own stamp and whose conversation's activity both predate start-up
-    // was already there, so it is a baseline for the life of the process - even if the host
-    // later refreshes the conversation's activity stamp. Every other waiting reply is new.
+    // Rule 3: on a first install (no state file), a waiting reply whose conversation's last
+    // user message is not after start-up was already there; remember it and do not send it.
+    const candidates: QuestionNotificationRow[] = [];
     for (const row of result.rows) {
-      if (isStartupBaseline(row.askedAt, startedAt) && row.activityAt <= startedAt) {
-        rememberBaseline(row);
+      if (firstInstall === true && questionWasWaitingAtStartup(row.lastUserMessageAt, startedAt)) {
+        remember(row);
+        continue;
       }
+      candidates.push(row);
     }
-    const fresh = selectNewQuestionRows(result.rows, {
-      baseline,
-      seen,
+    const fresh = selectNewQuestionRows(candidates, {
+      seen: state,
       dismissed: settings.dismissed,
     });
-    if (fresh.length === 0) return { status: "idle", waiting: result.rows.length, fresh: 0 };
+    if (fresh.length === 0) {
+      await state.flush();
+      return { status: "idle", waiting: result.rows.length, fresh: 0 };
+    }
     return deliver(fresh, settings);
   };
 
@@ -341,6 +359,7 @@ export function createQuestionNotifications(
 
   return {
     runOnce,
+    flushState: () => state.flush(),
     scheduleSoon(agentId?: string) {
       if (!started || stopped) return;
       if (triggerTimer !== null) {
@@ -369,6 +388,7 @@ export function createQuestionNotifications(
       stopped = true;
       started = false;
       triggerAgentId = undefined;
+      state.stop();
       if (loopTimer !== null) {
         timers.clearTimeout(loopTimer);
         loopTimer = null;

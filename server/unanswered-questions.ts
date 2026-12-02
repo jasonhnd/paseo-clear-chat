@@ -197,6 +197,8 @@ export interface UnansweredScanRow extends UnansweredQuestionRow {
   replyFingerprint: string;
   /** The directory's activity stamp for the conversation; rule 3 of the notifier reads it. */
   activityAt: number;
+  /** The directory's latest user message only, never the `updatedAt` fallback (rule 3). */
+  lastUserMessageAt: number | null;
 }
 
 export interface UnansweredScanResult {
@@ -614,6 +616,7 @@ export async function scanUnansweredQuestions(
           // A waiting reply always has text; the empty string is a guard that never runs.
           replyFingerprint: loaded.replyFingerprint ?? "",
           activityAt: conversationActivity(conversation),
+          lastUserMessageAt: conversation.lastUserMessageAt ?? null,
         },
       });
     } finally {

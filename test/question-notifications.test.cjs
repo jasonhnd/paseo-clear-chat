@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
-const { join, resolve } = require("node:path");
+const fs = require("node:fs");
+const os = require("node:os");
+const { join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
@@ -126,6 +128,15 @@ function service(paseo, overrides = {}) {
     ...overrides,
   });
   return { instance, sent, logs };
+}
+
+/** A state file outside the checkout; the test process never touches the real Paseo home. */
+function temporaryStateFile(t, name = "question-notifications.json") {
+  const directory = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-notify-"));
+  assert.equal(resolve(directory).startsWith(`${repositoryRoot}${sep}`), false,
+    "a temporary state directory must live outside the repository");
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  return join(directory, name);
 }
 
 // ---------------------------------------------------------------------------
@@ -263,10 +274,6 @@ test("rule 3: a question that was already waiting when the plugin started is a b
   when.advance(MINUTE);
   assert.equal((await instance.runOnce()).status, "idle");
   assert.equal(sent.length, 0);
-  // A restart has no memory of the first scan; the two timestamps alone make it a baseline.
-  const restarted = service(paseo, { now: when.now });
-  assert.equal((await restarted.instance.runOnce()).status, "idle");
-  assert.equal(restarted.sent.length, 0, "a restart must not repeat an old question");
 });
 
 test("rule 3: a baseline reply stays a baseline after the host refreshes the activity stamp", async () => {
@@ -278,7 +285,7 @@ test("rule 3: a baseline reply stays a baseline after the host refreshes the act
   const { instance, sent } = service(paseo, { now: when.now });
   assert.equal((await instance.runOnce()).status, "idle");
   // A title, status or mode change touches the host stamp without adding a reply. The reply
-  // was already in the baseline, so it is still not news.
+  // was already put in this first-install process's identity set, so it is still not news.
   const touched = new Date(when.value).toISOString();
   entries[0].agent.updatedAt = touched;
   entries[0].agent.lastUserMessageAt = touched;
@@ -286,7 +293,7 @@ test("rule 3: a baseline reply stays a baseline after the host refreshes the act
   const second = await instance.runOnce();
   assert.equal(second.status, "idle");
   assert.equal(second.fresh, 0);
-  assert.equal(sent.length, 0, "an activity refresh must not unfreeze a baseline reply");
+  assert.equal(sent.length, 0, "an activity refresh must not unfreeze a remembered reply");
 });
 
 test("rule 3: a reply outside the first scan is new even with a timestamp before startup", async () => {
@@ -325,14 +332,15 @@ test("rule 3: forty-one conversations do not turn the forty-first's old reply in
   const paseo = fakePaseo(entries, pages);
   const { instance, sent } = service(paseo, { now: when.now });
   const first = await instance.runOnce();
-  assert.equal(paseo.reads.length, 41,
-    "the first scan that lists the whole directory reads every candidate");
+  assert.equal(paseo.reads.length, 40,
+    "every scan, including the first, reads at most forty conversations");
   assert.equal(first.status, "sent", "the forty conversations active after start-up are news");
   assert.equal(sent.length, 1);
   // A title or status update makes the forty-first the most recently active conversation.
+  // It touches `updatedAt` only; `lastUserMessageAt` still says the person last spoke before
+  // start-up, so the old reply is recognised when the scan finally reads it.
   const touched = new Date(when.value).toISOString();
   entries[40].agent.updatedAt = touched;
-  entries[40].agent.lastUserMessageAt = touched;
   when.advance(MINUTE);
   const before = paseo.reads.length;
   const second = await instance.runOnce();
@@ -342,7 +350,7 @@ test("rule 3: forty-one conversations do not turn the forty-first's old reply in
   assert.equal(sent.length, 1, "the forty-first's old reply must not be announced");
 });
 
-test("rule 3: an old reply a hung scan never read is news when its conversation was active after start-up", async () => {
+test("rule 3: a replayed old reply with a new askedAt and a new updatedAt is not news", async () => {
   const clock = createVirtualClock(START + 10 * MINUTE);
   let slow = true;
   let release;
@@ -351,35 +359,32 @@ test("rule 3: an old reply a hung scan never read is news when its conversation 
     updatedAt: new Date(START - 10 * MINUTE).toISOString(),
     lastUserMessageAt: new Date(START - 10 * MINUTE).toISOString(),
   };
-  const active = {
-    updatedAt: new Date(START + 2 * MINUTE).toISOString(),
-    lastUserMessageAt: new Date(START + 2 * MINUTE).toISOString(),
-  };
   const pages = new Map([
     ["agent-a", () => clock.read(10, tail([assistantRow(TWO, START - 5 * MINUTE)]))],
     ["agent-b", () => (slow
       ? gate
-      : clock.read(10, tail([assistantRow(SINGLE, START - 4 * MINUTE)])))],
+      : clock.read(10, tail([assistantRow(SINGLE, START + 9 * MINUTE)])))],
   ]);
-  const paseo = fakePaseo([
+  const entries = [
     conversation("agent-a", quiet),
-    conversation("agent-b", active),
-  ], pages);
+    conversation("agent-b", { ...quiet }),
+  ];
+  const paseo = fakePaseo(entries, pages);
   const { instance, sent } = service(paseo, { now: clock.now, timers: clock, budgetMs: 50 });
   const first = await clock.drive(instance.runOnce());
   assert.equal(first.status, "idle");
-  assert.equal(sent.length, 0, "only the quiet old reply was read, and it is a baseline");
-  // The slow read now answers: its reply existed before startup, but the conversation only
-  // became active after start-up and no earlier scan saw it. Rule 3 calls that news.
+  assert.equal(sent.length, 0, "only the quiet old reply was read, and it is not news");
+  // The slow read now answers. The host's ACP `session/load` replay reports the same old
+  // reply with the load instant as both `askedAt` and live `updatedAt`; `lastUserMessageAt`
+  // is the stored value and stays before start-up. Rule 3 must not call this news.
   slow = false;
-  release(tail([assistantRow(SINGLE, START - 4 * MINUTE)]));
+  entries[1].agent.updatedAt = new Date(START + 9 * MINUTE).toISOString();
+  release(tail([assistantRow(SINGLE, START + 9 * MINUTE)]));
   await new Promise(resolve => setImmediate(resolve));
   const second = await clock.drive(instance.runOnce());
-  assert.equal(second.status, "sent");
-  assert.equal(second.waiting, 1);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].open.agentId, "agent-b",
-    "an old reply in a conversation that was active after start-up is not swallowed");
+  assert.equal(second.status, "idle");
+  assert.equal(second.waiting, 2);
+  assert.equal(sent.length, 0, "a replay that rewrites the reply and activity times is not a new question");
 });
 
 test("rule 3: a partial directory does not make an old reply from a quiet conversation news", async () => {
@@ -449,16 +454,17 @@ test("rule 4: the same reply is sent once, and a later reply in that conversatio
   assert.equal(sent.length, 2, "a later reply is a new question set");
 });
 
-test("rule 4: the key carries the agent, the reply instant and a text hash", () => {
+test("rule 4: the key carries the agent and the reply-text hash, never a time", () => {
   const a = { agentId: "a", askedAt: START, replyFingerprint: "f1" };
-  assert.equal(rules.questionNotificationKey(a), `a\u0000${START}\u0000f1`);
+  assert.equal(rules.questionNotificationKey(a), "a\u0000f1");
   assert.notEqual(
     rules.questionNotificationKey(a),
     rules.questionNotificationKey({ ...a, replyFingerprint: "f2" }),
   );
-  assert.notEqual(
+  assert.equal(
     rules.questionNotificationKey(a),
     rules.questionNotificationKey({ ...a, askedAt: START + 1 }),
+    "a replay that rewrites the reply instant keeps the same identity",
   );
   assert.notEqual(
     rules.questionNotificationKey(a),
@@ -466,14 +472,143 @@ test("rule 4: the key carries the agent, the reply instant and a text hash", () 
   );
 });
 
-test("rule 4: the in-memory identity set is bounded", () => {
+test("rule 4: the identity set is bounded", () => {
   assert.equal(rules.QUESTION_NOTIFICATION_SEEN_LIMIT, 500);
   const rows = [];
   for (let index = 0; index < 3; index += 1) {
     rows.push({ ...ROW, agentId: `agent-${index}`, askedAt: START + index, replyFingerprint: `f${index}` });
   }
   const seen = new Set(rows.map(row => rules.questionNotificationKey(row)));
-  assert.equal(rules.selectNewQuestionRows(rows, { baseline: new Set(), seen }).length, 0);
+  assert.equal(rules.selectNewQuestionRows(rows, { seen }).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Rules 3 and 4: the identity file across restarts, first install, cleanup.
+// ---------------------------------------------------------------------------
+
+test("rule 3: a daemon restart reads the identity file; a replay stays quiet and a downtime reply is news", async (t) => {
+  const file = temporaryStateFile(t);
+  const quiet = {
+    updatedAt: new Date(START - 10 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START - 10 * MINUTE).toISOString(),
+  };
+  const firstPaseo = fakePaseo([conversation("agent-a", { ...quiet })], new Map([
+    ["agent-a", tail([assistantRow(SINGLE, START - 5 * MINUTE)])],
+  ]));
+  const first = service(firstPaseo, {
+    now: () => START + 10 * MINUTE,
+    startedAt: START,
+    stateFile: file,
+  });
+  assert.equal((await first.instance.runOnce()).status, "idle");
+  await first.instance.flushState();
+  assert.equal(fs.existsSync(file), true, "the first run writes the identity file");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(stored.version, 1);
+  assert.equal(stored.replies.length, 1);
+  assert.equal(stored.replies[0].agentId, "agent-a");
+  assert.equal(typeof stored.replies[0].replyFingerprint, "string");
+  assert.ok(stored.replies[0].replyFingerprint.length > 0);
+  assert.deepEqual(Object.keys(stored.replies[0]).sort(), ["agentId", "replyFingerprint"],
+    "the file holds the conversation and the reply-text hash, no time");
+
+  // The daemon comes back. Loading both agents replays their stored replies; the host rewrites
+  // `askedAt` and live `updatedAt` to the load instant, but the identity file still names the
+  // old reply. `agent-b`'s reply arrived while the daemon was down: its identity is new.
+  const replayedAt = START + 20 * MINUTE;
+  const secondPaseo = fakePaseo([
+    conversation("agent-a", { ...quiet, updatedAt: new Date(replayedAt).toISOString() }),
+    conversation("agent-b", {
+      updatedAt: new Date(replayedAt).toISOString(),
+      lastUserMessageAt: new Date(START - 9 * MINUTE).toISOString(),
+    }),
+  ], new Map([
+    ["agent-a", tail([assistantRow(SINGLE, replayedAt)])],
+    ["agent-b", tail([assistantRow(TWO, START + 15 * MINUTE)])],
+  ]));
+  const second = service(secondPaseo, {
+    now: () => replayedAt,
+    startedAt: replayedAt,
+    stateFile: file,
+  });
+  const result = await second.instance.runOnce();
+  assert.equal(result.status, "sent");
+  assert.deepEqual(second.sent.map(item => item.open.agentId), ["agent-b"],
+    "the replayed old reply is suppressed and the downtime reply is announced");
+});
+
+test("rule 3: a first install never announces questions that were already waiting in forty-one conversations", async () => {
+  const when = clock(START + 20 * MINUTE);
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < 41; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    const at = new Date(START - (10 + index) * MINUTE).toISOString();
+    entries.push(conversation(id, { updatedAt: at, lastUserMessageAt: at }));
+    pages.set(id, tail([assistantRow(SINGLE, START - 5 * MINUTE)]));
+  }
+  const paseo = fakePaseo(entries, pages);
+  const { instance, sent } = service(paseo, { now: when.now });
+  await instance.runOnce();
+  assert.equal(sent.length, 0, "the forty conversations read first are all old");
+  // A non-turn update brings the unread forty-first into the forty-conversation window. Its
+  // last user message is still before start-up, so it is old too.
+  entries[40].agent.updatedAt = new Date(when.value).toISOString();
+  when.advance(MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 0, "a first install never announces a pre-start reply, even one read later");
+  // The person now speaks in agent-00 and the agent answers with a new question set.
+  const spokeAt = new Date(when.value + MINUTE).toISOString();
+  entries[0].agent.lastUserMessageAt = spokeAt;
+  entries[0].agent.updatedAt = spokeAt;
+  pages.set("agent-00", tail([assistantRow(TWO, when.value + MINUTE)]));
+  when.advance(2 * MINUTE);
+  const result = await instance.runOnce();
+  assert.equal(result.status, "sent");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].open.agentId, "agent-00", "a reply to a post-install user message is news");
+});
+
+test("rule 4: a corrupt state file is treated as no file, logged once, and replaced by a valid write", async (t) => {
+  const file = temporaryStateFile(t);
+  fs.writeFileSync(file, "{ not json", "utf8");
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a", QUIET)], new Map([
+    ["agent-a", tail([assistantRow(TWO, START - 5 * MINUTE)])],
+  ]));
+  const { instance, sent, logs } = service(paseo, { now: when.now, stateFile: file });
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 0, "the corrupt file is not trusted as an empty seen set");
+  assert.equal(logs.filter(([message]) => /not valid/.test(message)).length, 1);
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(logs.filter(([message]) => /not valid/.test(message)).length, 1,
+    "the read failure is written once, not on every scan");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(stored.version, 1, "the next successful write replaces the corrupt file");
+  assert.equal(stored.replies.length, 1);
+});
+
+test("rule 4: a write failure is logged once and the in-memory set still suppresses repeats", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const paseo = fakePaseo([conversation("agent-a", {
+    updatedAt: new Date(START + 2 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 2 * MINUTE).toISOString(),
+  })], new Map([["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])]]));
+  const { instance, sent, logs } = service(paseo, {
+    now: when.now,
+    stateFile: file,
+    stateWriteFile: async () => { throw new Error("read-only data directory"); },
+  });
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 1, "a failed write does not stop the notification");
+  assert.equal(logs.filter(([message]) => /could not be written/.test(message)).length, 1);
+  when.advance(MINUTE);
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 1, "the in-memory identity still suppresses the same reply");
+  assert.equal(logs.filter(([message]) => /could not be written/.test(message)).length, 1,
+    "one line per failure streak, not one per scan");
 });
 
 // ---------------------------------------------------------------------------
@@ -717,7 +852,7 @@ test("rule 10: one scan reads only the most recently active conversations", asyn
   assert.equal(sent[0].open.agentId, "agent-b");
 });
 
-test("rule 10: after the startup scan, one scan reads at most the forty most recently active conversations", async () => {
+test("rule 10: every scan reads at most the forty most recently active conversations", async () => {
   const when = clock(START + 20 * MINUTE);
   const entries = [];
   const pages = new Map();
@@ -729,10 +864,10 @@ test("rule 10: after the startup scan, one scan reads at most the forty most rec
   }
   const paseo = fakePaseo(entries, pages);
   const { instance, sent } = service(paseo, { now: when.now });
-  // The first scan that lists the whole directory reads every candidate for the baseline.
+  // The first scan applies the same forty-conversation cap as every later scan.
   await instance.runOnce();
   assert.equal(rules.QUESTION_NOTIFICATION_MAX_CONVERSATIONS, 40);
-  assert.equal(paseo.reads.length, 41, "the startup scan reads every candidate");
+  assert.equal(paseo.reads.length, 40, "the first scan reads forty candidates");
   const before = paseo.reads.length;
   when.advance(MINUTE);
   await instance.runOnce();
@@ -1095,25 +1230,25 @@ test("rule 10: a cooled conversation stays in the forty-conversation window and 
 // Shared rules: baseline, selector, key bounds.
 // ---------------------------------------------------------------------------
 
-test("rules: the selector drops the baseline set, not a time cut", () => {
-  assert.equal(rules.isStartupBaseline(START, START), true);
-  assert.equal(rules.isStartupBaseline(START - 1, START), true);
-  assert.equal(rules.isStartupBaseline(START + 1, START), false);
-  assert.equal(rules.isStartupBaseline(0, START), true);
+test("rules: the selector drops seen identities, not a time cut", () => {
+  assert.equal(rules.questionWasWaitingAtStartup(null, START), true);
+  assert.equal(rules.questionWasWaitingAtStartup(undefined, START), true);
+  assert.equal(rules.questionWasWaitingAtStartup(START, START), true);
+  assert.equal(rules.questionWasWaitingAtStartup(START - 1, START), true);
+  assert.equal(rules.questionWasWaitingAtStartup(START + 1, START), false);
   const rows = [
     { ...ROW, agentId: "old", askedAt: START - 1 },
     { ...ROW, agentId: "new", askedAt: START + 1 },
     { ...ROW, agentId: "seen", askedAt: START + 2 },
   ];
-  const baseline = new Set([rules.questionNotificationKey(rows[0])]);
   const seen = new Set([rules.questionNotificationKey(rows[2])]);
   assert.deepEqual(
-    rules.selectNewQuestionRows(rows, { baseline, seen }).map(row => row.agentId),
-    ["new"],
+    rules.selectNewQuestionRows(rows, { seen }).map(row => row.agentId),
+    ["old", "new"],
   );
   assert.deepEqual(
     rules.selectNewQuestionRows(rows, {
-      baseline: new Set(), seen: new Set(), dismissed: [{ agentId: "new", at: START + 1 }],
+      seen: new Set(), dismissed: [{ agentId: "new", at: START + 1 }],
     }).map(row => row.agentId),
     ["old", "seen"],
   );

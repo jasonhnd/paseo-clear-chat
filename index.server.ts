@@ -7,6 +7,7 @@ import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
+import { questionNotificationStateFile } from "./server/question-notification-state";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 
 export default function contribute(server: PluginServerContext) {
@@ -38,6 +39,9 @@ function registerServer(server: PluginServerContext) {
       return state.status === "ready" ? questionNotificationSettings(state.values.preferences) : null;
     },
     send: input => server.notifications.send(input),
+    // Rule 4: the identity set survives a daemon restart in the plugin data directory, next
+    // to the history archive; it is never written into the person's settings.
+    stateFile: questionNotificationStateFile(),
   });
   // A turn is the other place the host hands the plugin its API. Remembering it lets the
   // background run archive without a screen having been opened; a host without lifecycle
