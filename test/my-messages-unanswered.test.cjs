@@ -641,6 +641,33 @@ test("a turn from an agent outside the reused directory asks for a fresh listing
   assert.equal(calls, 2, "the new conversation was not in the reused answer, so it was listed again");
 });
 
+test("a turn-end scan re-lists when the reused directory still says the agent is running", async () => {
+  let clock = NOW;
+  let status = "running";
+  let calls = 0;
+  const paseo = {
+    agents: {
+      async list() {
+        calls += 1;
+        return { entries: [conversation("agent-a", { status })], pageInfo: { hasMore: false } };
+      },
+      ref() { return { timeline: { async refetch() { return tail([assistantRow(TWO, NOW - HOUR)]); } } }; },
+    },
+  };
+  const scan = options => serverModule.scanUnansweredQuestions({
+    paseo, now: () => clock, budgetMs: 1000, cache: false, ...options,
+  });
+  // The minute scan lists while the turn is running; that row is a candidate for nobody.
+  assert.deepEqual((await scan({})).rows, []);
+  assert.equal(calls, 1);
+  // The turn ends one second later; the reused row still says running and must not be trusted.
+  status = "idle";
+  clock += 1_000;
+  const afterTurn = await scan({ requireAgentId: "agent-a" });
+  assert.equal(calls, 2, "the reused directory predates the turn that just ended");
+  assert.deepEqual(afterTurn.rows.map(row => row.agentId), ["agent-a"]);
+});
+
 // ---------------------------------------------------------------------------
 // The client's source wrapper.
 // ---------------------------------------------------------------------------

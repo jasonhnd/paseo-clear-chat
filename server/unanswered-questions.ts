@@ -92,7 +92,8 @@ let computed = 0;
  * The directory answer is reused for a moment across scans: the screen's RPC and the
  * background run often ask within seconds of each other, and a turn-end scan a moment after
  * the minute scan has no reason to page the directory again. A caller that just saw a turn
- * from an agent the cached list does not carry asks for a fresh listing instead.
+ * from an agent the cached list does not carry, or carries as still `running`, asks for a
+ * fresh listing instead: the cached row may predate the very turn that asked.
  */
 const DIRECTORY_REUSE_MS = 5_000;
 let directoryEpoch = 0;
@@ -413,11 +414,14 @@ export async function scanUnansweredQuestions(
   // Archived conversations are out of scope and an activity window cannot reach them, so
   // the host is not asked to page through them.
   const cachedDirectory = directoryCache.get(paseo);
+  const cachedAgent = options.requireAgentId === undefined || cachedDirectory === undefined
+    ? undefined
+    : cachedDirectory.list.conversations.find(conversation => conversation.id === options.requireAgentId);
   const reusable = cachedDirectory !== undefined
     && cachedDirectory.epoch === directoryEpoch
     && now() - cachedDirectory.at <= DIRECTORY_REUSE_MS
     && (options.requireAgentId === undefined
-      || cachedDirectory.list.conversations.some(conversation => conversation.id === options.requireAgentId));
+      || (cachedAgent !== undefined && cachedAgent.status !== "running"));
   let listed: HistoryConversationList | null;
   if (reusable) {
     listed = cachedDirectory!.list;
