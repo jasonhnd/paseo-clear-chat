@@ -415,16 +415,21 @@ export async function scanUnansweredQuestions(
   const unchecked: UnansweredConversation[] = [];
   for (let index = 0; index < limited.length; index += 1) {
     const conversation = limited[index]!;
-    if (now() >= deadline) {
+    const left = deadline - now();
+    if (left <= 0) {
       for (const rest of limited.slice(index)) {
         unchecked.push({ agentId: rest.id, title: rest.title ?? null });
       }
       break;
     }
+    // Every remaining candidate gets an equal share of what is left, so one read that never
+    // settles spends its own slice and the candidates behind it still get read this round.
+    const share = Math.max(1, Math.floor(left / (limited.length - index)));
+    const readDeadline = Math.min(deadline, now() + share);
     const pending = sharedLoad(agents, conversation, options.cache, now, budgetMs);
     let loaded: Loaded | null;
     try {
-      loaded = await withinDeadline(pending.promise, deadline, now, timers);
+      loaded = await withinDeadline(pending.promise, readDeadline, now, timers);
     } catch {
       loaded = null;
     }

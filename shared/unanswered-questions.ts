@@ -48,7 +48,9 @@ import { parseOptionQuestions } from "./option-questions";
  *    known, else the generic partial sentence.
  * 6. Budget: one latest-page read per candidate and 1.5 seconds is a hard ceiling for the
  *    whole answer. The directory listing and every timeline read are raced against the
- *    deadline; a timeline read that loses is named in `unchecked`, and a directory listing
+ *    deadline; each candidate read gets an equal share of the time left, so one read that
+ *    hangs spends only its own slice and the candidates behind it are still attempted. A
+ *    timeline read whose share runs out is named in `unchecked`, and a directory listing
  *    that loses leaves `directoryPartial` true. The cache key is the page fingerprint
  *    (last row's host identity, timestamp, page count and host epoch) plus a hash of the
  *    last agent reply's text, so an unchanged page is not parsed again but an in-place

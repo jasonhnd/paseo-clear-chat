@@ -523,7 +523,7 @@ test("rule 10: one scan reads only the most recently active conversations", asyn
   assert.equal(sent[0].open.agentId, "agent-b");
 });
 
-test("rule 10: a read that takes the whole budget stops the scan before the next conversation", async () => {
+test("rule 10: a read that hangs spends its own slice, so later candidates are still read", async () => {
   const when = clock(START + 20 * MINUTE);
   const timers = {
     pending: [],
@@ -559,8 +559,49 @@ test("rule 10: a read that takes the whole budget stops the scan before the next
   const result = await instance.runOnce();
   assert.equal(result.status, "sent");
   assert.deepEqual(sent.map(item => item.open.agentId), ["agent-a"]);
-  assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a", "agent-b"],
-    "agent-c is not read once the budget is gone");
+  assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a", "agent-b", "agent-c"],
+    "agent-c is read after the hung read spent only its share");
+});
+
+test("rule 10: a conversation whose read never settles cannot starve the next one", async () => {
+  // The first scan used to read only the hanging conversation and send nothing; the second
+  // scan read it again and the waiting conversation behind it was never reached.
+  const when = clock(START + 20 * MINUTE);
+  const timers = {
+    pending: [],
+    setTimeout(callback, delayMs) {
+      const handle = { callback, delayMs, cleared: false };
+      this.pending.push(handle);
+      return handle;
+    },
+    clearTimeout(handle) { handle.cleared = true; },
+  };
+  const hang = () => {
+    setImmediate(() => {
+      const handle = [...timers.pending].reverse().find(entry => !entry.cleared);
+      if (!handle) return;
+      handle.cleared = true;
+      when.advance(handle.delayMs);
+      handle.callback();
+    });
+    return new Promise(() => {});
+  };
+  const pages = new Map([
+    ["agent-a", hang],
+    ["agent-b", tail([assistantRow(SINGLE, START + 5 * MINUTE)])],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-a", { updatedAt: new Date(START + 19 * MINUTE).toISOString(), lastUserMessageAt: new Date(START + 19 * MINUTE).toISOString() }),
+    conversation("agent-b", { updatedAt: new Date(START + 18 * MINUTE).toISOString(), lastUserMessageAt: new Date(START + 18 * MINUTE).toISOString() }),
+  ], pages);
+  const { instance, sent } = service(paseo, { now: when.now, timers, budgetMs: 50 });
+  const first = await instance.runOnce();
+  assert.equal(first.status, "sent", "the waiting conversation behind the hang still notified");
+  assert.deepEqual(sent.map(item => item.open.agentId), ["agent-b"]);
+  assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a", "agent-b"]);
+  const second = await instance.runOnce();
+  assert.equal(second.status, "idle");
+  assert.equal(sent.length, 1, "the same reply is not sent twice");
 });
 
 test("rule 10: two calls never run two scans; the second shares the first", async () => {

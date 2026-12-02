@@ -72,8 +72,10 @@
  *     answers a second request with its own result. One scan may spend 4 seconds reading
  *     timelines and reads one latest page per conversation, never an older page, for at
  *     most the 40 most recently active candidates. A conversation outside that cap has no
- *     new reply by definition (a new reply moves its activity stamp to the top); a read
- *     the budget leaves unfinished is simply read again by the next scan.
+ *     new reply by definition (a new reply moves its activity stamp to the top). Every
+ *     candidate read gets an equal share of the time left, so one conversation whose read
+ *     never settles spends only its own slice and the candidates behind it are still read;
+ *     a read whose share runs out is read again by the next scan.
  *
  * 11. Paseo's own notification. The host itself announces a finished agent: in Paseo 0.18.2
  *     `agentFinished` is off by default (`DEFAULT_NOTIFICATION_PREFERENCES`), and when it is

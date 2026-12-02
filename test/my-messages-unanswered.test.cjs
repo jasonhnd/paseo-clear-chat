@@ -402,7 +402,7 @@ test("the directory listing is held to the same deadline", async () => {
   assert.deepEqual(answer.unchecked, []);
 });
 
-test("a slow read leaves the later candidates unchecked", async () => {
+test("a slow read spends only its own share and the later candidates are still read", async () => {
   // The deadline is driven by a fake clock and a fake timer, never by elapsed wall time: a
   // loaded CI machine must not let agent-c finish inside the budget.
   let clock = NOW;
@@ -435,8 +435,9 @@ test("a slow read leaves the later candidates unchecked", async () => {
   const paseo = fakePaseo([conversation("agent-a"), conversation("agent-b"), conversation("agent-c")], pages);
   const handler = unansweredHandler({ now: () => clock, cache: false, budgetMs: 50, timers });
   const answer = await handler({}, { paseo });
-  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
-  assert.deepEqual(answer.unchecked.map(row => row.agentId).sort(), ["agent-b", "agent-c"]);
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a", "agent-c"],
+    "the hang spent its own slice; the candidate behind it was still read");
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-b"]);
 });
 
 test("an unchanged page fingerprint reuses the answer without parsing it again", async () => {
