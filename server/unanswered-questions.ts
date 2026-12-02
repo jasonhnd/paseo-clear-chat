@@ -5,6 +5,9 @@ import {
   UNANSWERED_ACTIVE_WINDOW_MS,
   UNANSWERED_BUDGET_MS,
   UNANSWERED_CACHE_LIMIT,
+  UNANSWERED_READ_CAP_MS,
+  UNANSWERED_READ_LANES,
+  UNANSWERED_READ_RETRY_MS,
   historyUnansweredRpc,
   sortUnansweredRows,
   unansweredDirectoryCandidate,
@@ -81,6 +84,8 @@ interface PendingRead {
 
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, PendingRead>();
+/** Conversations whose last read hit its cap; the next scans read them last (rule 6). */
+const readCooldown = new Map<string, number>();
 let computed = 0;
 
 /**
@@ -140,6 +145,7 @@ export interface UnansweredScanResult {
 export function clearUnansweredCache(): void {
   cache.clear();
   inflight.clear();
+  readCooldown.clear();
   computed = 0;
   directoryEpoch += 1;
   directoryCache = new WeakMap();
@@ -445,24 +451,28 @@ export async function scanUnansweredQuestions(
     }, started))
     .sort((left, right) => (conversationActivity(right) - conversationActivity(left))
       || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  // Rule 6: a conversation whose last read hit its cap waits behind the others for a
+  // minute, so a host that hangs on one conversation does not keep taking an early lane.
+  const cooling = new Set<string>();
+  for (const [id, retryAt] of readCooldown) {
+    if (retryAt <= started) readCooldown.delete(id);
+    else cooling.add(id);
+  }
+  if (cooling.size > 0) {
+    candidates.sort((left, right) => Number(cooling.has(left.id)) - Number(cooling.has(right.id)));
+  }
   const limited = typeof options.limit === "number" && options.limit >= 0
     ? candidates.slice(0, options.limit)
     : candidates;
   const rows: UnansweredScanRow[] = [];
   const unchecked: UnansweredConversation[] = [];
-  for (let index = 0; index < limited.length; index += 1) {
-    const conversation = limited[index]!;
+  /** One candidate's outcome; a candidate with no entry was never attempted. */
+  const outcomes = new Map<string, { checked: boolean; row: UnansweredScanRow | null }>();
+  const attempt = async (conversation: HistoryConversation): Promise<void> => {
     const left = deadline - now();
-    if (left <= 0) {
-      for (const rest of limited.slice(index)) {
-        unchecked.push({ agentId: rest.id, title: rest.title ?? null });
-      }
-      break;
-    }
-    // Every remaining candidate gets an equal share of what is left, so one read that never
-    // settles spends its own slice and the candidates behind it still get read this round.
-    const share = Math.max(1, Math.floor(left / (limited.length - index)));
-    const readDeadline = Math.min(deadline, now() + share);
+    if (left <= 0) return;
+    // Rule 6: one read has a fixed cap, never more than the answer's own deadline.
+    const readDeadline = Math.min(deadline, now() + Math.min(UNANSWERED_READ_CAP_MS, left));
     const pending = sharedLoad(agents, conversation, options.cache, now, budgetMs);
     let loaded: Loaded | null;
     try {
@@ -471,24 +481,60 @@ export async function scanUnansweredQuestions(
       loaded = null;
     }
     if (loaded === null) {
-      // The deadline won: this read must not be reused by the next poll, and a late
-      // settle must not write a cache entry this answer could not vouch for.
+      // The cap won: this read must not be reused by the next poll, a late settle must not
+      // write a cache entry this answer could not vouch for, and the next scans read this
+      // conversation behind the others.
       abandonRead(pending);
+      readCooldown.set(conversation.id, now() + UNANSWERED_READ_RETRY_MS);
+      outcomes.set(conversation.id, { checked: false, row: null });
+      return;
     }
-    if (loaded === null || !loaded.checked) {
+    if (!loaded.checked) {
+      outcomes.set(conversation.id, { checked: false, row: null });
+      return;
+    }
+    if (!loaded.reply) {
+      outcomes.set(conversation.id, { checked: true, row: null });
+      return;
+    }
+    outcomes.set(conversation.id, {
+      checked: true,
+      row: {
+        agentId: conversation.id,
+        title: conversation.title ?? null,
+        askedAt: loaded.reply.at,
+        questionCount: loaded.reply.questionCount,
+        firstQuestionTitle: loaded.reply.firstQuestionTitle,
+        // A waiting reply always has text; the empty string is a guard that never runs.
+        replyFingerprint: loaded.replyFingerprint ?? "",
+      },
+    });
+  };
+  // Rule 6: at most four reads at once. A read that never settles owns one lane for its cap,
+  // and the other lanes keep walking the candidates behind it.
+  let cursor = 0;
+  const lanes = Math.min(UNANSWERED_READ_LANES, limited.length);
+  const workers: Promise<void>[] = [];
+  for (let lane = 0; lane < lanes; lane += 1) {
+    workers.push((async () => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= limited.length) return;
+        if (deadline - now() <= 0) return;
+        await attempt(limited[index]!);
+      }
+    })());
+  }
+  await Promise.all(workers);
+  for (const conversation of limited) {
+    const outcome = outcomes.get(conversation.id);
+    if (!outcome || !outcome.checked) {
+      // A read that failed, hit its cap, or was never attempted before the deadline.
       unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });
       continue;
     }
-    if (!loaded.reply) continue;
-    rows.push({
-      agentId: conversation.id,
-      title: conversation.title ?? null,
-      askedAt: loaded.reply.at,
-      questionCount: loaded.reply.questionCount,
-      firstQuestionTitle: loaded.reply.firstQuestionTitle,
-      // A waiting reply always has text; the empty string is a guard that never runs.
-      replyFingerprint: loaded.replyFingerprint ?? "",
-    });
+    if (outcome.row) rows.push(outcome.row);
   }
   return {
     rows: sortUnansweredRows(rows),

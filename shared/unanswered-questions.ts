@@ -48,10 +48,12 @@ import { parseOptionQuestions } from "./option-questions";
  *    known, else the generic partial sentence.
  * 6. Budget: one latest-page read per candidate and 1.5 seconds is a hard ceiling for the
  *    whole answer. The directory listing and every timeline read are raced against the
- *    deadline; each candidate read gets an equal share of the time left, so one read that
- *    hangs spends only its own slice and the candidates behind it are still attempted. A
- *    timeline read whose share runs out is named in `unchecked`, and a directory listing
- *    that loses leaves `directoryPartial` true. The cache key is the page fingerprint
+ *    deadline, and at most four reads run at once. One read may take at most one second
+ *    (less when the deadline is nearer), so a read that hangs occupies one lane for its own
+ *    cap while the other lanes keep reading the candidates behind it. A read that hits its
+ *    cap is named in `unchecked`, its conversation moves behind the others for the next
+ *    minute, and the read is abandoned rather than reused. A directory listing that loses
+ *    leaves `directoryPartial` true. The cache key is the page fingerprint
  *    (last row's host identity, timestamp, page count and host epoch) plus a hash of the
  *    last agent reply's text, so an unchanged page is not parsed again but an in-place
  *    rewrite is. A refresh that fails keeps the last rows and marks them stale instead of
@@ -64,6 +66,12 @@ import { parseOptionQuestions } from "./option-questions";
 export const UNANSWERED_ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60_000;
 /** One latest-page read per candidate; the whole answer stops at this budget. */
 export const UNANSWERED_BUDGET_MS = 1500;
+/** Longest one timeline read may take, unless the whole answer's deadline is nearer. */
+export const UNANSWERED_READ_CAP_MS = 1_000;
+/** Timeline reads one scan may run at the same time. */
+export const UNANSWERED_READ_LANES = 4;
+/** A conversation whose read hit its cap is read behind the others for this long. */
+export const UNANSWERED_READ_RETRY_MS = 60_000;
 /** Conversations kept in the fingerprint cache, mirroring the timeline search cache. */
 export const UNANSWERED_CACHE_LIMIT = 64;
 /** Longest first-question title the row shows before an ellipsis. */

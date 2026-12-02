@@ -90,9 +90,11 @@
  *     at the seven-day edge; its answer is reused for a few seconds, unless a turn just
  *     ended in an agent the reused answer does not carry. A conversation outside the cap
  *     has no new reply by definition (a new reply moves its activity stamp to the top).
- *     Every candidate read gets an equal share of the time left, so one conversation whose
- *     read never settles spends only its own slice and the candidates behind it are still
- *     read; a read whose share runs out is read again by the next scan. A directory that was
+ *     Every candidate read has a fixed cap (one second, never past the scan deadline) and at
+ *     most four reads run at once, so one conversation whose read never settles owns one lane
+ *     for its cap while the candidates behind it are still read. A read whose cap runs out is
+ *     named unchecked, is read again by the next scan, and its conversation moves behind the
+ *     others for a minute. A directory that was
  *     only partly listed, and the number of reads that did not finish, are written to the
  *     log once per scan. `stop()` ends the plugin's work at once: a scan already running
  *     checks before it asks the host for anything, so no notification is sent after the

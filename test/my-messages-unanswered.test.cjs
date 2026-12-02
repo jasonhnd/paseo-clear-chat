@@ -3,6 +3,7 @@ const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -402,7 +403,7 @@ test("the directory listing is held to the same deadline", async () => {
   assert.deepEqual(answer.unchecked, []);
 });
 
-test("a slow read spends only its own share and the later candidates are still read", async () => {
+test("a slow read spends only its own cap and the later candidates are still read", async () => {
   // The deadline is driven by a fake clock and a fake timer, never by elapsed wall time: a
   // loaded CI machine must not let agent-c finish inside the budget.
   let clock = NOW;
@@ -430,14 +431,78 @@ test("a slow read spends only its own share and the later candidates are still r
     ["agent-b", hang],
     ["agent-c", tail([assistantRow(THREE, NOW - HOUR)])],
   ]);
-  // Fixed activity stamps, not `recentConversation` (which reads the real clock): the tie is
-  // broken by agent id, so the hang is always read second no matter how loaded the machine is.
+  // Fixed activity stamps, not `recentConversation` (which reads the real clock); the order is
+  // by activity and then by agent id, so the hang is always read among the first lanes no
+  // matter how loaded the machine is.
   const paseo = fakePaseo([conversation("agent-a"), conversation("agent-b"), conversation("agent-c")], pages);
   const handler = unansweredHandler({ now: () => clock, cache: false, budgetMs: 50, timers });
   const answer = await handler({}, { paseo });
   assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a", "agent-c"],
-    "the hang spent its own slice; the candidate behind it was still read");
+    "the hang spent its own cap; the candidate behind it was still read");
   assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-b"]);
+});
+
+// ---------------------------------------------------------------------------
+// Rule 6 against origin/main: every scenario reads at least as many rows.
+// ---------------------------------------------------------------------------
+
+/**
+ * Origin/main's row counts for these exact candidates and latencies, measured with the
+ * review's own probe against `origin/main` (ee1fa8f). The fix must never do worse than the
+ * release this branch replaces.
+ */
+const ORIGIN_ROWS = {
+  /** 10 candidates, 200 ms each, 1500 ms screen budget. */
+  tenAt200: 7,
+  /** 40 candidates, 100 ms each, 1500 ms screen budget. */
+  fortyAt100: 14,
+};
+
+function budgetPaseo(clock, count, latencyMs, hangFirst = false) {
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < count; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    entries.push(conversation(id));
+    pages.set(id, index === 0 && hangFirst
+      ? () => clock.hang()
+      : () => clock.read(latencyMs, tail([assistantRow(TWO, NOW - HOUR)])));
+  }
+  return fakePaseo(entries, pages);
+}
+
+test("budget: ten candidates at 200 ms each are all read inside the screen budget", async () => {
+  const clock = createVirtualClock(NOW);
+  const paseo = budgetPaseo(clock, 10, 200);
+  const handler = unansweredHandler({ now: clock.now, cache: false, budgetMs: 1500, timers: clock });
+  const answer = await clock.drive(handler({}, { paseo }));
+  assert.equal(answer.rows.length, 10, "four lanes read ten 200 ms pages inside 1500 ms");
+  assert.ok(answer.rows.length >= ORIGIN_ROWS.tenAt200,
+    `${answer.rows.length} rows is not fewer than origin/main's ${ORIGIN_ROWS.tenAt200}`);
+  assert.deepEqual(answer.unchecked, []);
+  assert.equal(paseo.reads.length, 10);
+});
+
+test("budget: forty candidates at 100 ms each are all read inside the screen budget", async () => {
+  const clock = createVirtualClock(NOW);
+  const paseo = budgetPaseo(clock, 40, 100);
+  const handler = unansweredHandler({ now: clock.now, cache: false, budgetMs: 1500, timers: clock });
+  const answer = await clock.drive(handler({}, { paseo }));
+  assert.equal(answer.rows.length, 40, "four lanes read forty 100 ms pages inside 1500 ms");
+  assert.ok(answer.rows.length >= ORIGIN_ROWS.fortyAt100,
+    `${answer.rows.length} rows is not fewer than origin/main's ${ORIGIN_ROWS.fortyAt100}`);
+  assert.deepEqual(answer.unchecked, []);
+  assert.equal(paseo.reads.length, 40);
+});
+
+test("budget: the first read never settles and the candidates behind it are still read", async () => {
+  const clock = createVirtualClock(NOW);
+  const paseo = budgetPaseo(clock, 6, 100, true);
+  const handler = unansweredHandler({ now: clock.now, cache: false, budgetMs: 1500, timers: clock });
+  const answer = await clock.drive(handler({}, { paseo }));
+  assert.equal(answer.rows.length, 5, "the five candidates after the hang were all read");
+  assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-00"]);
+  assert.equal(answer.readMs, 1000, "the hang spent its one-second cap, not the whole budget");
 });
 
 test("an unchanged page fingerprint reuses the answer without parsing it again", async () => {

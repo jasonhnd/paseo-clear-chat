@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -580,6 +581,30 @@ test("rule 10: one scan reads at most the forty most recently active conversatio
   assert.ok(!paseo.reads.some(read => read.id === "agent-40"),
     "the least recently active conversation is the one left out");
   assert.equal(sent.length, 1, "one scan still sends one notification");
+});
+
+test("rule 10: forty conversations at 120 ms each are all read inside the scan budget", async () => {
+  // Origin/main read 32 rows of these 40 in the same 4000 ms budget (review probe); the fix
+  // must not read fewer. Four lanes read 40 pages of 120 ms in about 1200 ms.
+  const ORIGIN_ROWS = 32;
+  const clock = createVirtualClock(START + 20 * MINUTE);
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < 40; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    const activity = new Date(START + (100 - index) * MINUTE).toISOString();
+    entries.push(conversation(id, { updatedAt: activity, lastUserMessageAt: activity }));
+    pages.set(id, () => clock.read(120, tail([assistantRow(TWO, START + MINUTE)])));
+  }
+  const paseo = fakePaseo(entries, pages);
+  const { instance, sent } = service(paseo, { now: clock.now, timers: clock, budgetMs: 4000 });
+  const result = await clock.drive(instance.runOnce());
+  assert.equal(result.status, "sent");
+  assert.equal(result.waiting, 40);
+  assert.ok(result.waiting >= ORIGIN_ROWS,
+    `${result.waiting} rows is not fewer than origin/main's ${ORIGIN_ROWS}`);
+  assert.equal(paseo.reads.length, 40, "every candidate answered inside the budget");
+  assert.equal(sent.length, 1, "the forty rows are still merged into one notification");
 });
 
 test("rule 10: a read that hangs spends its own slice, so later candidates are still read", async () => {
