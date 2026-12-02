@@ -189,8 +189,13 @@ export function selectNewQuestionRows(
 }
 
 const FIRST_QUESTION_MAX = 80;
-const TITLE_MAX = 150;
-const BODY_MAX = 480;
+/**
+ * The title and body are cut below the host's own limits (160 and 500 characters). They are
+ * exported so a test can pin them; with one conversation name capped at 80 code points a
+ * normal title never reaches 150, so only the constant itself proves the margin.
+ */
+export const QUESTION_NOTIFICATION_TITLE_MAX = 150;
+export const QUESTION_NOTIFICATION_BODY_MAX = 480;
 
 interface LanguageText {
   titleOne: string;
@@ -284,8 +289,8 @@ export function formatQuestionNotification(
     : (firstQuestion ? text.bodyMany : text.bodyManyNoFirst);
   const body = fill(bodyTemplate, { title: name, questions, first: firstQuestion, more });
   return {
-    title: truncateNotificationText(title, TITLE_MAX),
-    body: truncateNotificationText(body, BODY_MAX),
+    title: truncateNotificationText(title, QUESTION_NOTIFICATION_TITLE_MAX),
+    body: truncateNotificationText(body, QUESTION_NOTIFICATION_BODY_MAX),
     agentId: first.agentId,
   };
 }

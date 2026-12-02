@@ -110,6 +110,8 @@ test("a connected client stores its language once and leaves it alone after that
   assert.equal(writes.length, 1);
   await preferences.rememberNotificationLanguage("ja");
   assert.equal(writes.length, 1, "an unchanged language writes nothing");
+  await preferences.rememberNotificationLanguage("ja", { explicit: true });
+  assert.equal(writes.length, 1, "even an explicit call with the same language writes nothing");
   // A real language switch is explicit; the daemon reads the new value on its next scan.
   await preferences.rememberNotificationLanguage("zh-CN", { explicit: true });
   assert.equal(writes.length, 2);

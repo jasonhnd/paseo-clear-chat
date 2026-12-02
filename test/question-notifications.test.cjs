@@ -385,6 +385,17 @@ test("rule 6: title and body stay under the host's 160 and 500 character limits"
   assert.equal(rules.formatQuestionNotification([], "en"), null);
 });
 
+test("rule 6: the title and body cut points stay below the host's limits", () => {
+  assert.equal(rules.QUESTION_NOTIFICATION_TITLE_MAX, 150);
+  assert.equal(rules.QUESTION_NOTIFICATION_BODY_MAX, 480);
+  const title = rules.truncateNotificationText("x".repeat(400), rules.QUESTION_NOTIFICATION_TITLE_MAX);
+  assert.equal(title.length, 150);
+  assert.ok(title.endsWith("…"));
+  const body = rules.truncateNotificationText("y".repeat(900), rules.QUESTION_NOTIFICATION_BODY_MAX);
+  assert.equal(body.length, 480);
+  assert.ok(body.endsWith("…"));
+});
+
 // ---------------------------------------------------------------------------
 // Rule 7: the tap opens the conversation.
 // ---------------------------------------------------------------------------
@@ -521,6 +532,26 @@ test("rule 10: one scan reads only the most recently active conversations", asyn
   await instance.runOnce();
   assert.deepEqual(paseo.reads.map(read => read.id), ["agent-b"]);
   assert.equal(sent[0].open.agentId, "agent-b");
+});
+
+test("rule 10: one scan reads at most the forty most recently active conversations", async () => {
+  const when = clock(START + 20 * MINUTE);
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < 41; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    const activity = new Date(START + (100 - index) * MINUTE).toISOString();
+    entries.push(conversation(id, { updatedAt: activity, lastUserMessageAt: activity }));
+    pages.set(id, tail([assistantRow(SINGLE, START + MINUTE)]));
+  }
+  const paseo = fakePaseo(entries, pages);
+  const { instance, sent } = service(paseo, { now: when.now });
+  await instance.runOnce();
+  assert.equal(rules.QUESTION_NOTIFICATION_MAX_CONVERSATIONS, 40);
+  assert.equal(paseo.reads.length, 40, "the 41st conversation is outside the cap");
+  assert.ok(!paseo.reads.some(read => read.id === "agent-40"),
+    "the least recently active conversation is the one left out");
+  assert.equal(sent.length, 1, "one scan still sends one notification");
 });
 
 test("rule 10: a read that hangs spends its own slice, so later candidates are still read", async () => {
