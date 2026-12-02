@@ -534,6 +534,9 @@ test("rule 3: a daemon restart reads the identity file; a replay stays quiet and
   });
   const result = await second.instance.runOnce();
   assert.equal(result.status, "sent");
+  assert.equal(result.fresh, 1, "only the reply that arrived during downtime is new");
+  assert.doesNotMatch(second.sent[0].title, /2 conversations/,
+    "the replayed old reply must not be merged into the notification");
   assert.deepEqual(second.sent.map(item => item.open.agentId), ["agent-b"],
     "the replayed old reply is suppressed and the downtime reply is announced");
 });
