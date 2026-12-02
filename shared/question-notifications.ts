@@ -95,12 +95,11 @@
  *     Every candidate read has a fixed cap (one second, never past the scan deadline) and at
  *     most four reads run at once, so one conversation whose read never settles owns one lane
  *     for its cap while the candidates behind it are still read. A read whose cap runs out is
- *     named unchecked, is read again by the next scan, and its conversation moves behind the
- *     others for a minute. A directory that was
- *     only partly listed, and the number of reads that did not finish, are written to the
- *     log once per scan. `stop()` ends the plugin's work at once: a scan already running
- *     checks before it asks the host for anything, so no notification is sent after the
- *     plugin stopped, and the loop timer is not rescheduled.
+ *     named unchecked and its conversation moves behind the others for a minute, so a later
+ *     scan reads it again. A directory that was only partly listed, and the number of reads
+ *     that did not finish, are written to the log once per scan. `stop()` ends the plugin's
+ *     work at once: a scan already running checks before it asks the host for anything, so no
+ *     notification is sent after the plugin stopped, and the loop timer is not rescheduled.
  *
  * 11. Paseo's own notification. The host itself announces a finished agent, and its defaults
  *     are the same on web, desktop and the mobile app: every event is on except
