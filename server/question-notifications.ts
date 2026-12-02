@@ -182,7 +182,6 @@ export function createQuestionNotifications(
     timers,
   });
   /** Set once the state file has been read; null until the first scan. */
-  let firstInstall: boolean | null = null;
   let stateLoaded: Promise<void> | null = null;
   /** Failed send attempts per reply key (rule 9). */
   const attempts = new Map<string, number>();
@@ -197,7 +196,9 @@ export function createQuestionNotifications(
   const ensureStateLoaded = async (): Promise<void> => {
     if (stateLoaded === null) stateLoaded = state.load();
     await stateLoaded;
-    if (firstInstall === null) firstInstall = !state.fileExists;
+    // Rule 3: the install instant is recorded once and read back on every later process, so
+    // an old question the first run never read is still recognised after a restart.
+    if (state.installedAt === null) state.setInstalledAt(startedAt);
   };
 
   const remember = (
@@ -327,9 +328,10 @@ export function createQuestionNotifications(
     // already there when the plugin was installed; remember it and do not send it. This runs
     // on every start, not only the first one, so a question the first run never read (the
     // 41st, or any conversation outside that scan's window) stays a baseline after a restart.
+    const installedAt = state.installedAt ?? startedAt;
     const candidates: QuestionNotificationRow[] = [];
     for (const row of result.rows) {
-      if (firstInstall === true && questionWasWaitingBefore(row, startedAt)) {
+      if (questionWasWaitingBefore(row, installedAt)) {
         remember(row, waitingKeys);
         continue;
       }

@@ -574,6 +574,39 @@ test("rule 3: a first install never announces questions that were already waitin
   assert.equal(sent[0].open.agentId, "agent-00", "a reply to a post-install user message is news");
 });
 
+test("rule 3: an old question first read after a restart is still a baseline", async (t) => {
+  const file = temporaryStateFile(t);
+  const entries = [];
+  const pages = new Map();
+  for (let index = 0; index < 41; index += 1) {
+    const id = `agent-${String(index).padStart(2, "0")}`;
+    const at = new Date(START - (10 + index) * MINUTE).toISOString();
+    entries.push(conversation(id, { updatedAt: at, lastUserMessageAt: at }));
+    pages.set(id, tail([assistantRow(SINGLE, START - 5 * MINUTE)]));
+  }
+  const first = service(fakePaseo(entries, pages), {
+    now: () => START + 10 * MINUTE,
+    startedAt: START,
+    stateFile: file,
+  });
+  assert.equal((await first.instance.runOnce()).status, "idle",
+    "the forty questions read on the first run were all waiting before install");
+  await first.instance.flushState();
+  // A non-turn update lifts the never-read forty-first into the window. The plugin has
+  // restarted, so only the install instant recorded in the state file can say that its
+  // question was already waiting before the plugin existed.
+  entries[40].agent.updatedAt = new Date(START + 20 * MINUTE).toISOString();
+  const second = service(fakePaseo(entries, pages), {
+    now: () => START + 30 * MINUTE,
+    startedAt: START + 30 * MINUTE,
+    stateFile: file,
+  });
+  const result = await second.instance.runOnce();
+  assert.equal(result.status, "idle");
+  assert.equal(result.waiting, 40, "the lifted question was read with the rest of the window");
+  assert.equal(second.sent.length, 0, "an old question the first run never read stays a baseline");
+});
+
 test("rule 3: a machine message after an old card does not make it news on a first install", async () => {
   const when = clock(START + 10 * MINUTE);
   const paseo = fakePaseo([conversation("agent-a", {

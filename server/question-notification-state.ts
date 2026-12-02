@@ -16,11 +16,14 @@ import {
  *
  * The file is `<Paseo home>/plugin-data/clear-chat/question-notifications.json`:
  *
- *   { "version": 1, "replies": [{ "agentId": "...", "replyFingerprint": "..." }] }
+ *   { "version": 1, "installedAt": 1700000000000,
+ *     "replies": [{ "agentId": "...", "replyFingerprint": "..." }] }
  *
- * Newest last. It is written through a same-directory temporary file, fsynced, renamed into
- * place and the directory synced, the way the decision ledger writes `decisions-*.json`
- * (`server/history-archive.ts`). The file is private (0600); the directory is created 0700.
+ * `installedAt` is the instant of the first install (rule 3); a file written before it was
+ * recorded simply omits it. Newest last. It is written through a same-directory temporary file,
+ * fsynced, renamed into place and the directory synced, the way the decision ledger writes
+ * `decisions-*.json` (`server/history-archive.ts`). The file is private (0600); the directory
+ * is created 0700.
  * A write failure is logged once and the in-memory set stays authoritative, so a read-only
  * data directory cannot stop notifications. A file that cannot be read, that is not JSON,
  * or whose shape or version is unknown is treated exactly like no file: the caller sees
@@ -58,6 +61,12 @@ interface StateEntry {
   replyFingerprint: string;
 }
 
+interface ParsedState {
+  entries: StateEntry[];
+  /** The plugin's install instant, or null for a file written before it was recorded. */
+  installedAt: number | null;
+}
+
 function defaultLog(message: string, error?: unknown): void {
   try {
     console.warn(`[clear-chat] ${message}`, error ?? "");
@@ -79,9 +88,11 @@ const processTimers: NonNullable<QuestionNotificationStateOptions["timers"]> = {
 /**
  * Read one file and return its entries, or null when it is not this format. Every entry is
  * validated; a single bad row makes the whole file untrusted, so a half-written file can
- * never suppress or release the wrong replies.
+ * never suppress or release the wrong replies. An absent or unusable `installedAt` is not a
+ * reason to drop the identities: it only means a file written before the install instant
+ * was recorded.
  */
-function parseState(raw: string): StateEntry[] | null {
+function parseState(raw: string): ParsedState | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -89,7 +100,7 @@ function parseState(raw: string): StateEntry[] | null {
     return null;
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const value = parsed as { version?: unknown; replies?: unknown };
+  const value = parsed as { version?: unknown; replies?: unknown; installedAt?: unknown };
   if (value.version !== QUESTION_NOTIFICATION_STATE_VERSION) return null;
   if (!Array.isArray(value.replies)) return null;
   const entries: StateEntry[] = [];
@@ -109,7 +120,12 @@ function parseState(raw: string): StateEntry[] | null {
     seen.add(key);
     entries.push({ agentId: entry.agentId, replyFingerprint: entry.replyFingerprint });
   }
-  return entries;
+  const installedAt = typeof value.installedAt === "number"
+    && Number.isFinite(value.installedAt)
+    && value.installedAt > 0
+    ? value.installedAt
+    : null;
+  return { entries, installedAt };
 }
 
 async function writePrivateFile(path: string, contents: string): Promise<void> {
@@ -180,6 +196,7 @@ export class QuestionNotificationState {
   private readonly entries = new Map<string, StateEntry>();
   private loaded = false;
   private hasFile = false;
+  private installedAtValue: number | null = null;
   private dirty = false;
   private generation = 0;
   private writeTimer: unknown = null;
@@ -214,15 +231,32 @@ export class QuestionNotificationState {
       this.logReadError("the question notification state file is not valid; treating it as absent");
       return;
     }
-    for (const entry of entries) {
+    for (const entry of entries.entries) {
       this.entries.set(questionNotificationKey(entry), entry);
     }
+    this.installedAtValue = entries.installedAt;
     this.hasFile = true;
   }
 
   /** True when a valid file was read; false when there was no file or it was unusable. */
   get fileExists(): boolean {
     return this.hasFile;
+  }
+
+  /**
+   * Rule 3: the instant the plugin was first installed, as recorded in the file. Null means
+   * the file does not carry it (a first run before any write, or an older file); the caller
+   * then records its own start instant.
+   */
+  get installedAt(): number | null {
+    return this.installedAtValue;
+  }
+
+  /** Record the install instant once; the next write persists it (rule 3). */
+  setInstalledAt(value: number): void {
+    if (this.installedAtValue !== null || !Number.isFinite(value) || value <= 0) return;
+    this.installedAtValue = value;
+    this.markDirty();
   }
 
   get size(): number {
@@ -324,6 +358,9 @@ export class QuestionNotificationState {
     const directory = dirname(this.file);
     const payload = JSON.stringify({
       version: QUESTION_NOTIFICATION_STATE_VERSION,
+      // Rule 3: the install instant survives every restart; a file written before it was
+      // recorded simply omits the field.
+      ...(this.installedAtValue === null ? {} : { installedAt: this.installedAtValue }),
       replies: [...this.entries.values()],
     });
     const written = await writeAtomic(this.writeText, directory, QUESTION_NOTIFICATION_STATE_FILE, payload);
