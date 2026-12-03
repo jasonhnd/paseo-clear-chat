@@ -39,6 +39,8 @@ export const preferenceOverridesSchema = z.object({
   autoFillAnswer: z.boolean().optional(),
   showAnswerCard: z.boolean().optional(),
   sendHold: z.boolean().optional(),
+  /** Show whether the agent picked the sent answer up; on unless stored off. */
+  showAnswerReceipt: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
   /** The interface language the notification text follows; written by a connected client. */

@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "Notify me when a reply asks lettered questions",
       "description": "Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked."
+    },
+    "answerReceipt": {
+      "label": "Show whether the agent picked up my answer",
+      "description": "Under a sent card: sent, picked up with the time, or no new activity for ten minutes."
     }
   },
   "startup": {
@@ -75,7 +79,13 @@
     "sendInterrupted": "The last send was interrupted; your answer was not sent.",
     "sendChecking": "Checking whether the answer was sent…",
     "sendUnconfirmed": "The last send may not have gone through. You can send again.",
-    "waitingForReply": "The reply is still running. Answer the card when it finishes."
+    "waitingForReply": "The reply is still running. Answer the card when it finishes.",
+    "receiptSent": "Sent",
+    "receiptPickedUp": "Picked up at {{time}}",
+    "receiptQuiet": "No new activity for 10 minutes",
+    "receiptOpen": "Open conversation",
+    "receiptError": "The agent reported an error",
+    "receiptClosed": "This conversation is closed"
   },
   "answerStyle": {
     "savedRepliesLabel": "Saved replies",

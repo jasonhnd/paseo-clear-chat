@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "選択肢付きの質問がある返信を通知する",
       "description": "回答待ちの返信があると Paseo が通知し、開くとその会話に移動します。確認するのは各会話の最新の返信だけです。"
+    },
+    "answerReceipt": {
+      "label": "エージェントが回答を受け取ったかを表示",
+      "description": "送信済みのカードの下に、送信済み・受け取り時刻・10 分間新しい動きがないことを表示します。"
     }
   },
   "startup": {
@@ -75,7 +79,13 @@
     "sendInterrupted": "前回の送信は中断され、回答は送信されていません。",
     "sendChecking": "送信されたか確認しています……",
     "sendUnconfirmed": "前回の送信は完了していない可能性があります。もう一度送信できます。",
-    "waitingForReply": "返信を生成中です。完了後に回答できます。"
+    "waitingForReply": "返信を生成中です。完了後に回答できます。",
+    "receiptSent": "送信済み",
+    "receiptPickedUp": "受け取りました · {{time}}",
+    "receiptQuiet": "10 分間新しい動きがありません",
+    "receiptOpen": "会話を開く",
+    "receiptError": "エージェントがエラーを報告しました",
+    "receiptClosed": "この会話は閉じられています"
   },
   "answerStyle": {
     "savedRepliesLabel": "よく使う回答",

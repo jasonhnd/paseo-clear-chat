@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "回复里有字母选项题时通知我",
       "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。"
+    },
+    "answerReceipt": {
+      "label": "显示 agent 是否已接上我的回答",
+      "description": "在已发出的卡片下显示：已发送、已接上及时间，或十分钟没有新活动。"
     }
   },
   "startup": {
@@ -75,7 +79,13 @@
     "sendInterrupted": "上次的发送被中断，答案没有发出。",
     "sendChecking": "正在确认是否已发出……",
     "sendUnconfirmed": "上次的发送可能没有发出，可以重新发送。",
-    "waitingForReply": "回复还在生成，结束后才能作答。"
+    "waitingForReply": "回复还在生成，结束后才能作答。",
+    "receiptSent": "已发送",
+    "receiptPickedUp": "已接上 · {{time}}",
+    "receiptQuiet": "10 分钟没有新活动",
+    "receiptOpen": "打开对话",
+    "receiptError": "agent 报了错",
+    "receiptClosed": "这个对话已关闭"
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",

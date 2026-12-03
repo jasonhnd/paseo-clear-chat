@@ -1,0 +1,285 @@
+import { useCallback, useSyncExternalStore } from "react";
+import type { CardSendState } from "./option-session";
+
+/**
+ * What happened after the card's answer left.
+ *
+ * The send lifecycle belongs to `option-session`: a card reaches `sent` only after the
+ * undo window has passed and the host accepted the message, with `sentAt` holding the
+ * local time the send started. The receipt starts exactly there. Nothing is claimed
+ * while the answer is held, and an undone send leaves no receipt.
+ *
+ * Rules:
+ *
+ *  1. `sent` - the send is confirmed and no later activity has been observed. The card
+ *     says "Sent".
+ *  2. `picked-up` - the agent either entered `running` after the send or reported a
+ *     `lastActivityAt` later than `sentAt`. The card says "Picked up at HH:MM" using the
+ *     first such moment it saw. An agent that was already running when the answer left
+ *     is not picked up by its running state: that run predates the answer, so only
+ *     activity newer than `sentAt` counts.
+ *  3. `quiet` - ten minutes after the send with neither signal. The card says "No new
+ *     activity for 10 minutes" and offers "Open conversation". It never claims the
+ *     agent is stuck: a long tool call is silent for longer than that.
+ *  4. `error` / `closed` - the host reports the agent in that state. The card repeats it.
+ *  5. A recorded pickup stands even if the agent later turns idle; a later error or
+ *     closed state is still shown, because it is the agent's current truth.
+ *
+ * Cost and lifetime:
+ *
+ *  - One observation per card render whose agent status or activity changed. Host agent
+ *    updates are the normal signal; there is no polling loop.
+ *  - One timer for every tracked card, armed for the earliest pending ten-minute
+ *    deadline. No card starts a timer of its own.
+ *  - Tracking lives only while the card is mounted. Unmounting the card drops its entry
+ *    and re-arms or clears the shared timer.
+ *
+ * Known limitations:
+ *
+ *  - The receipt cannot see the timeline. An answer the host accepted but never turned
+ *    into a turn stays "Sent" until the agent's status or activity changes.
+ *  - `lastActivityAt` is host time while `sentAt` is client time. A host clock behind the
+ *    client can hide a pickup until the next activity; the running transition covers
+ *    the common case.
+ *  - The receipt is not persisted. A reload restarts it from the saved `sentAt`, so a
+ *    card older than ten minutes shows the quiet note as soon as it is drawn again.
+ *  - A card that unmounts (conversation switched, panel closed, new reply in the
+ *    conversation) stops tracking. Its receipt resumes only when the card is mounted
+ *    again, and starts from the saved send time.
+ *  - The card is mounted in the panel above the message box, and Paseo removes that
+ *    button once the answer is sent (the published rule: a sent card leaves no button).
+ *    The receipt is therefore visible while the panel stays open, and whenever the card
+ *    is drawn again - not in the chat transcript. Keeping the button alive for the
+ *    receipt would change that rule and is not done here.
+ *  - "Open conversation" focuses the conversation's composer through the host. A host
+ *    that exposes no composer for this agent falls back to scrolling the conversation
+ *    to its end.
+ */
+
+/** Ten minutes without a new signal is the point where the card says nothing happened. */
+export const ANSWER_RECEIPT_QUIET_MS = 10 * 60 * 1000;
+
+export type AnswerReceiptPhase = "sent" | "picked-up" | "quiet" | "error" | "closed";
+
+export interface AnswerReceipt {
+  readonly phase: AnswerReceiptPhase;
+  /** Local time of the first activity that showed the answer was picked up. */
+  readonly pickedUpAt: number | null;
+}
+
+export interface AnswerReceiptObservation {
+  agentId: string;
+  at: number;
+  /** The card's own send state; only a held, sending or sent card is observed. */
+  sendState: CardSendState;
+  /** The send's start time, the reference every later signal is compared with. */
+  sentAt?: number;
+  status: string | null;
+  lastActivityAt: number | null;
+}
+
+export interface AnswerReceiptClock {
+  now(): number;
+  setTimeout(callback: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const systemClock: AnswerReceiptClock = {
+  now: () => Date.now(),
+  setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+let clock: AnswerReceiptClock = systemClock;
+
+interface ReceiptEntry {
+  sentAt: number;
+  /** The send was confirmed; only then does the ten-minute deadline mean anything. */
+  confirmed: boolean;
+  /** The agent's status before the send was confirmed; `running` here predates the answer. */
+  baselineStatus: string | null;
+  status: string | null;
+  lastActivityAt: number | null;
+  pickedUpAt: number | null;
+  quiet: boolean;
+}
+
+const entries = new Map<string, ReceiptEntry>();
+const snapshots = new Map<string, AnswerReceipt>();
+const listeners = new Set<() => void>();
+let timer: unknown = null;
+let timerAt = Infinity;
+
+const keyOf = (agentId: string, at: number) => `${agentId}\u0000${at}`;
+
+/** `lastActivityAt` is an ISO string on the host snapshot; anything else is no evidence. */
+export function lastActivityTime(value: string | null | undefined): number | null {
+  if (typeof value !== "string") return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Local wall clock, independent of the app language. */
+export function formatReceiptTime(at: number): string {
+  const date = new Date(at);
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function phaseOf(entry: ReceiptEntry, now: number): AnswerReceiptPhase {
+  if (entry.status === "error") return "error";
+  if (entry.status === "closed") return "closed";
+  if (entry.pickedUpAt !== null) return "picked-up";
+  if (entry.quiet || now - entry.sentAt >= ANSWER_RECEIPT_QUIET_MS) return "quiet";
+  return "sent";
+}
+
+function snapshotFor(key: string): AnswerReceipt | null {
+  const entry = entries.get(key);
+  if (!entry) return null;
+  const phase = phaseOf(entry, clock.now());
+  const previous = snapshots.get(key);
+  // A stable identity between reads: `useSyncExternalStore` compares by reference.
+  if (previous && previous.phase === phase && previous.pickedUpAt === entry.pickedUpAt) return previous;
+  const next: AnswerReceipt = { phase, pickedUpAt: entry.pickedUpAt };
+  snapshots.set(key, next);
+  return next;
+}
+
+function clearTimer(): void {
+  if (timer === null) return;
+  clock.clearTimeout(timer);
+  timer = null;
+  timerAt = Infinity;
+}
+
+function deadlineOf(entry: ReceiptEntry): number | null {
+  if (!entry.confirmed || entry.quiet || entry.pickedUpAt !== null) return null;
+  if (entry.status === "error" || entry.status === "closed") return null;
+  return entry.sentAt + ANSWER_RECEIPT_QUIET_MS;
+}
+
+/** One timer for every card, aimed at the earliest pending deadline. */
+function armTimer(): void {
+  let earliest = Infinity;
+  for (const entry of entries.values()) {
+    const deadline = deadlineOf(entry);
+    if (deadline !== null && deadline > clock.now() && deadline < earliest) earliest = deadline;
+  }
+  if (earliest === Infinity) { clearTimer(); return; }
+  if (timer !== null && timerAt === earliest) return;
+  clearTimer();
+  timerAt = earliest;
+  timer = clock.setTimeout(onQuietDeadline, Math.max(0, earliest - clock.now()));
+  (timer as { unref?: () => void } | null)?.unref?.();
+}
+
+function onQuietDeadline(): void {
+  timer = null;
+  timerAt = Infinity;
+  const now = clock.now();
+  let changed = false;
+  for (const entry of entries.values()) {
+    if (entry.quiet || entry.pickedUpAt !== null) continue;
+    if (now >= entry.sentAt + ANSWER_RECEIPT_QUIET_MS) {
+      entry.quiet = true;
+      changed = true;
+    }
+  }
+  armTimer();
+  if (changed) notify();
+}
+
+function notify(): void {
+  for (const listener of listeners) {
+    try { listener(); } catch { /* One subscriber must not block the rest. */ }
+  }
+}
+
+function subscribeAnswerReceipt(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+/**
+ * Feed one card observation. Called from an effect on the card, so the cost is one call
+ * per render whose agent status or activity actually changed.
+ */
+export function observeAnswerReceipt(input: AnswerReceiptObservation): void {
+  if (input.sendState !== "holding" && input.sendState !== "sending" && input.sendState !== "sent") return;
+  const sentAt = input.sentAt;
+  if (sentAt === undefined || !Number.isFinite(sentAt) || !Number.isFinite(input.at)) return;
+  const key = keyOf(input.agentId, input.at);
+  let entry = entries.get(key);
+  let changed = false;
+  if (!entry) {
+    entry = { sentAt, confirmed: false, baselineStatus: input.status, status: null, lastActivityAt: null, pickedUpAt: null, quiet: false };
+    entries.set(key, entry);
+    changed = true;
+  }
+  if (entry.sentAt !== sentAt) {
+    // A second send on the same card starts a new receipt.
+    entry.sentAt = sentAt;
+    entry.confirmed = false;
+    entry.baselineStatus = input.status;
+    entry.status = null;
+    entry.lastActivityAt = null;
+    entry.pickedUpAt = null;
+    entry.quiet = false;
+    changed = true;
+  }
+  if (input.sendState !== "sent") {
+    // Still held or in flight: this is the state that was showing when Send was pressed.
+    if (entry.baselineStatus !== input.status) { entry.baselineStatus = input.status; changed = true; }
+    if (entry.status !== input.status) { entry.status = input.status; changed = true; }
+    if (entry.lastActivityAt !== input.lastActivityAt) { entry.lastActivityAt = input.lastActivityAt; changed = true; }
+    if (changed) { armTimer(); notify(); }
+    return;
+  }
+  if (entry.status !== input.status) { entry.status = input.status; changed = true; }
+  if (entry.lastActivityAt !== input.lastActivityAt) { entry.lastActivityAt = input.lastActivityAt; changed = true; }
+  if (!entry.confirmed) { entry.confirmed = true; changed = true; }
+  if (entry.pickedUpAt === null) {
+    const newer = input.lastActivityAt !== null && input.lastActivityAt > entry.sentAt;
+    const startedRunning = input.status === "running" && entry.baselineStatus !== "running";
+    if (newer || startedRunning) {
+      entry.pickedUpAt = newer ? input.lastActivityAt! : clock.now();
+      changed = true;
+    }
+  }
+  if (!entry.quiet && entry.pickedUpAt === null && clock.now() - entry.sentAt >= ANSWER_RECEIPT_QUIET_MS) {
+    entry.quiet = true;
+    changed = true;
+  }
+  if (changed) { armTimer(); notify(); }
+}
+
+/** The card went away: stop tracking and let the shared timer go if nothing else needs it. */
+export function forgetAnswerReceipt(agentId: string, at: number): void {
+  const key = keyOf(agentId, at);
+  if (!entries.delete(key)) return;
+  snapshots.delete(key);
+  armTimer();
+}
+
+export function useAnswerReceipt(agentId: string, at: number): AnswerReceipt | null {
+  const read = useCallback(() => snapshotFor(keyOf(agentId, at)), [agentId, at]);
+  return useSyncExternalStore(subscribeAnswerReceipt, read, read);
+}
+
+/** Test-only: how many cards are tracked. */
+export function __answerReceiptTrackingCount(): number {
+  return entries.size;
+}
+
+/** Test-only: at most one shared timer exists, whatever the number of cards. */
+export function __answerReceiptTimerCount(): number {
+  return timer === null ? 0 : 1;
+}
+
+/** Test-only: swap the clock, and drop every entry so cases cannot leak into each other. */
+export function __setAnswerReceiptClockForTests(next: AnswerReceiptClock | null): void {
+  clearTimer();
+  entries.clear();
+  snapshots.clear();
+  clock = next ?? systemClock;
+}

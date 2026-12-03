@@ -18,7 +18,7 @@ Clear Chat is a Paseo plugin for the answer card and the question notification. 
 
 `index.server.ts` checks for `registerSettings` and `handle`, copies a Beautiful Chat settings file on first start when Clear Chat has none (`server/settings-migration.ts`), registers the host settings schema in `shared/settings.ts`, and starts the question-notification loop. That loop reuses the unanswered-questions scan (`server/unanswered-questions.ts`), sends through `server.notifications.send`, and keeps its identity set in the plugin data directory (`server/question-notification-state.ts`). A turn-end hook schedules one extra scan; child and background agents do not. `stop()` ends the loop and forbids a send from a scan already running. Startup does not delete plugin-data files.
 
-The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the question-notification switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard` or `showQuestionNotifications` is absent, the default in `client/preferences.ts` is on. A stored value wins.
+The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the undo switch, the question-notification switch, the answer-receipt switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard` or `showQuestionNotifications` is absent, the default in `client/preferences.ts` is on. A stored value wins.
 
 ## Project structure
 
@@ -40,6 +40,7 @@ clear-chat/
   client/components/option-card.tsx
   client/option-questions.ts
   client/option-session.ts
+  client/answer-receipt.ts  # post-send receipt rules and its one shared timer
   client/answer-feed.ts
   client/locales/            # en, zh-CN, ja
   scripts/install.cjs        # npm ci --include=dev --ignore-scripts, then resolve @getpaseo/plugin and zod
@@ -60,6 +61,10 @@ Run `npm test` with `PASEO_HOME` pointed at an empty directory so the suite does
 The manifest requirement is enforced by Paseo before plugin code runs. After load, the client checks `rpc` and `addSettingsScreen`. The server checks `registerSettings` and `handle`. The incompatible-host text names those methods. The SDK does not give the contribution a host version, so the plugin does not guess one.
 
 The question-notification rules live in the header comment of `shared/question-notifications.ts`; read that before changing the scan. A reply's identity is its conversation, a hash of the reply text and the host's record of the conversation's last user message — never a page timestamp — so a host replay that rewrites `askedAt` does not make an old reply new. A waiting reply whose conversation has no user message after the first enable is old and is not announced. `server/question-notification-state.ts` stores the set as version 2, written private (0600) through a same-directory temporary file, with the first-enable instant; a version 1 file or one without `installedAt` is treated as absent and logged once.
+
+## Answer receipt
+
+`client/answer-receipt.ts` keeps one line under a card whose answer left: `Sent`, `Picked up at HH:MM`, `No new activity for 10 minutes`, or the agent's own `error` / `closed` state. The rules and their known limits live in that file's header comment; read it before changing the receipt. The receipt starts only at `option-session`'s `sent`, uses the saved `sentAt` as its reference, and follows the agent snapshot's `status` and `lastActivityAt` — it never reads the timeline and is not persisted. An agent that was already running when the answer left is not counted as a pickup. Every card shares one timer, armed for the earliest pending ten-minute deadline, and an unmounted card stops tracking. `Open conversation` focuses the conversation's composer through `useComposers`; on a host without one it scrolls the conversation to its end. The card is mounted in the pill panel, and a sent card leaves no button, so the receipt is visible while that panel is open and whenever the card is drawn again; it is not in the chat transcript.
 
 ## Version files
 

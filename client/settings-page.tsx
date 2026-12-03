@@ -233,6 +233,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           tokens={tokens}
           first={false}
         />
+        <ToggleRow
+          title={t("settings.answerReceipt.label")}
+          description={t("settings.answerReceipt.description")}
+          value={preferences.showAnswerReceipt !== false}
+          onChange={(showAnswerReceipt) => updateEnhancerPreferences({ showAnswerReceipt })}
+          tokens={tokens}
+          first={false}
+        />
         <SavedRepliesEditor value={preferences.savedReplies} tokens={tokens} />
       </View>
 
