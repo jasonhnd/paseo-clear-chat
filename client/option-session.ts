@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { parseOptionQuestions, questionNumber } from "./option-questions";
-import type { OptionQuestionSet } from "./option-questions";
+import { formatPartialAnswers, parseOptionQuestions, questionNumber } from "./option-questions";
+import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
 import type { ConfirmedOptionAnswer } from "./option-custom-answer";
 import { parseCustomAnswerHistory } from "./option-custom-history";
@@ -1352,6 +1352,45 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
   if (!session || session.readOnly || session.sending || session.sendState === "sending" || session.holdUntil !== null) return false;
   const text = sessionAnswerText(session);
   if (text === null) return false;
+  return beginSendHold(agentId, session, text, delayMs);
+}
+
+/**
+ * The message for a partial send: only the questions that already have an answer, in the
+ * card's own `1A 3C` shape, with a written answer keeping its block layout. Null when
+ * nothing is answered.
+ */
+export function partialAnswerText(agentId: string, at?: number): string | null {
+  const session = sessionForOperation(agentId, at);
+  if (!session) return null;
+  const answers: Record<number, PartialAnswerChoice> = {};
+  session.set.questions.forEach((_, index) => {
+    const letter = session.choices[index];
+    if (letter === undefined) return;
+    const content = session.customConfirmed[index];
+    answers[index] = content !== undefined
+      ? { letter, content }
+      : { letter, ...(session.notes[index]?.trim() ? { note: session.notes[index] } : {}) };
+  });
+  const text = formatPartialAnswers(session.set, answers);
+  return text || null;
+}
+
+/**
+ * Start the same five-second undo window for a partial send. Only a card with at least one
+ * answer and at least one open question qualifies: an empty card has nothing to send, and a
+ * fully answered card goes through Send. The unanswered questions stay off the message.
+ */
+export function startPartialSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS): boolean {
+  const session = sessionForOperation(agentId, at);
+  if (!session || session.readOnly || session.sending || session.sendState === "sending" || session.holdUntil !== null) return false;
+  if (missingQuestion(agentId, session.at) === null) return false;
+  const text = partialAnswerText(agentId, session.at);
+  if (text === null) return false;
+  return beginSendHold(agentId, session, text, delayMs);
+}
+
+function beginSendHold(agentId: string, session: OptionSession, text: string, delayMs: number): boolean {
   const key = sendHoldKey(agentId, session.at);
   if (sendHolds.has(key)) return false;
   const delay = Math.max(0, delayMs);
@@ -1440,6 +1479,22 @@ export function sendHoldRemaining(agentId: string, at: number, now = Date.now())
   const deadline = getOptionSessionAt(agentId, at)?.holdUntil;
   if (deadline === null || deadline === undefined) return null;
   return Math.max(0, Math.ceil((deadline - now) / 1000));
+}
+
+/** Send only the answered questions at once, for a reader who turned the undo window off. */
+export async function sendPartialAnswer(agentId: string, at?: number): Promise<void> {
+  const snapshot = sessionForOperation(agentId, at);
+  if (!snapshot || snapshot.readOnly || snapshot.sending || snapshot.sendState === "sending" || snapshot.holdUntil !== null || queuedSends.has(agentId)) return;
+  if (missingQuestion(agentId, snapshot.at) === null) return;
+  const text = partialAnswerText(agentId, snapshot.at);
+  if (text === null) return;
+  queuedSends.add(agentId);
+  markSending(agentId, snapshot.at, text, Object.fromEntries(Object.entries(snapshot.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")));
+  try {
+    await queueSend(agentId, () => runSend(agentId, snapshot.at, text));
+  } finally {
+    queuedSends.delete(agentId);
+  }
 }
 
 export async function sendAnswer(agentId: string, at?: number): Promise<void> {

@@ -70,6 +70,8 @@
     "error": "Could not send: {{reason}}",
     "send": "Send {{answer}}",
     "missing": "Choose an answer for Q{{question}}",
+    "sendAnswered": "Send answered ({{chosen}}/{{total}})",
+    "partialNote": "Unanswered: {{questions}}. Only the questions you answered are sent; the agent may decide the rest itself.",
     "hintMove": "↑ ↓ move",
     "hintPick": "A B C D choose",
     "hintSend": "Tab → Send",

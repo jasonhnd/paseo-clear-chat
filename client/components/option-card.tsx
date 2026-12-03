@@ -5,7 +5,7 @@ import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
-import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startSendHold, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
@@ -654,6 +654,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const draftReady = customOpen && customConfirmed === undefined && !!session.customDrafts[index]?.trim();
   const sendDisabled = disabled || (answer === null && !draftReady);
   const number = (i: number) => questionNumber(session.set, i);
+  // A partial send needs at least one answer and at least one open question. The note names
+  // the open questions so the reader sees, before pressing, what the agent will not get.
+  const unansweredList = session.set.questions
+    .map((_, i) => i)
+    .filter(i => session.choices[i] === undefined)
+    .map(i => `Q${number(i)}`)
+    .join(", ");
+  const partialCapable = !readOnly && !session.sending && session.sendState !== "sending" && status !== "running" && answeredCount > 0 && missing !== null;
+  const partialAvailable = partialCapable && !holding;
   const firstCustomIndex = session.set.questions.findIndex((_, i) => session.customConfirmed[i] !== undefined);
   const firstCustomContent = firstCustomIndex >= 0 ? session.customConfirmed[firstCustomIndex] : undefined;
   const customPreviewLine = firstCustomContent === undefined ? null
@@ -1134,6 +1143,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if (cancelSendHold(agentId, at)) focus("option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
           <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" onPress={() => { void sendHeldAnswer(agentId, at); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent }, focusStyle("option-hold-send")]}><Text style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{t("answerCard.holdSendNow")}</Text></Pressable>
         </View>;
+        // The secondary exit. It never replaces Send and is styled as an outline: the main
+        // Send still means "every question is answered", this button means "only these are".
+        const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={() => {
+          const current = getOptionSessionAt(agentId, at);
+          if (!current || current.at !== at) return;
+          if (sendHoldEnabled) {
+            if (startPartialSendHold(agentId, at)) focus("option-hold-undo");
+            return;
+          }
+          pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
+          void sendPartialAnswer(agentId, at).catch(() => {});
+        }} style={[{ minHeight: 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 8, borderRadius: 8, backgroundColor: "transparent" }, focusStyle("option-send-answered")]}>
+          <Text style={{ ...label, color: tokens.foregroundMuted }}>{t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>
+        </Pressable> : null;
+        // The confirmation strip names the questions that stay unanswered. It stays visible
+        // during the countdown too, so the reader can still take the send back.
+        const partialNote = partialCapable ? <Text testID="option-partial-note" style={{ ...muted, lineHeight: tokens.fs(16) }}>{t("answerCard.partialNote", { questions: unansweredList, count: session.set.questions.length - answeredCount })}</Text> : null;
         const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
         const hint = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined) ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight, minHeight: hintHeight, fontFamily: customOpen && customConfirmed === undefined ? tokens.fontUi : tokens.fontMono, flexShrink: 1 }}>{customOpen && customConfirmed === undefined
           ? t("answerCard.hintCustom")
@@ -1142,12 +1168,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           : `${t("answerCard.hintMove").replace(/^↑\s*↓/, "↑↓")} · ↵ ${t("answerCard.hintPick").replace(/^A B C D\s*/, "")}`}</Text> : <View testID="option-hint-slot" style={{ minHeight: hintHeight }} />;
         if (!pinnedPopover) return <View style={{ flexDirection: hasCustomAnswer ? "column" : "row", alignItems: hasCustomAnswer ? "stretch" : "center", justifyContent: "space-between", gap: 8, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: tokens.surface2 }}>
           {preview}
-          {holding ? holdRow : <>{hint}{sendButton}</>}
+          {partialNote}
+          {holding ? holdRow : <>{hint}<View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>{partialButton}{sendButton}</View></>}
         </View>;
         // One bottom row: progress on the left, Send on the right, and no keyboard hint. A written
         // answer may take its own line above that row. This leaves the question body the height.
         return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent" }}>
           {preview}
+          {partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 12 }}>{partialNote}</View> : null}
+          {partialButton ? <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingTop: 8 }}>{partialButton}</View> : null}
           <View testID="option-footer-row" style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 12 }}>
             {holding ? holdRow : <><Text testID="option-progress" style={{ ...muted, flexShrink: 1 }}>{progressText}</Text>{sendButton}</>}
           </View>

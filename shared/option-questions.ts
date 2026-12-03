@@ -287,3 +287,52 @@ export function formatPartialOptionAnswer(set: OptionQuestionSet, choices: Recor
   });
   return answers.length ? answers.join(' ') + ' ' : '';
 }
+
+/** One answered question for a partial send: an option (with its note) or a custom answer. */
+export interface PartialAnswerChoice {
+  letter: string;
+  note?: string;
+  /** A written answer's body. Unlike an option letter alone it needs the card's block layout. */
+  content?: string;
+}
+
+/**
+ * The card's message when only some questions are answered.
+ *
+ * `formatPartialOptionAnswer` already writes the plain `1A 3C` run; this wrapper adds the two
+ * shapes it cannot express on its own: a written answer, which needs the card's
+ * `token\n\n1I：\ntext` block layout, and a mix of written and ordinary answers. Nothing is
+ * invented for an unanswered question: it is simply absent, and `parseAnswerText` reads the
+ * message back with exactly the answers that were sent.
+ */
+export function formatPartialAnswers(set: OptionQuestionSet, choices: Record<number, PartialAnswerChoice | undefined>): string {
+  const answered = set.questions
+    .map((question, index) => ({ question, index, choice: choices[index] }))
+    .filter((entry): entry is { question: OptionQuestion; index: number; choice: PartialAnswerChoice } => {
+      const choice = entry.choice;
+      if (!choice) return false;
+      if (choice.content !== undefined) {
+        const last = entry.question.options[entry.question.options.length - 1];
+        return !!last && choice.letter === String.fromCharCode(last.letter.charCodeAt(0) + 1) && !!choice.content.trim();
+      }
+      return entry.question.options.some(option => option.letter === choice.letter);
+    });
+  if (!answered.some(({ choice }) => choice.content !== undefined)) {
+    const optionChoices: Record<number, OptionChoice | undefined> = {};
+    for (const { index, choice } of answered) optionChoices[index] = { letter: choice.letter, ...(choice.note ? { note: choice.note } : {}) };
+    return formatPartialOptionAnswer(set, optionChoices).trim();
+  }
+  const tokens: string[] = [];
+  const blocks: string[] = [];
+  for (const { question, index, choice } of answered) {
+    const token = `${questionNumber(set, index)}${choice.letter}`;
+    const note = choice.note?.replace(/\r\n|\r|\n/g, ' ').trim();
+    if (choice.content === undefined) {
+      tokens.push(note ? `${token} (${note})` : token);
+      continue;
+    }
+    tokens.push(token);
+    blocks.push(`${token}：\n${choice.content.replace(/\r\n|\r|\n/g, '\n').trim()}`);
+  }
+  return tokens.length ? `${tokens.join(' ')}\n\n${blocks.join('\n\n')}` : '';
+}
