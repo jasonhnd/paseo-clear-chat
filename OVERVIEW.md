@@ -73,7 +73,7 @@ Settings are saved on the host and shared by every client connected to it.
 - **This week** reads up to seven days one at a time; a failed day is named and the week is not called empty. The CSV header stays in English because the column names are a fixed contract. A question answered more than once in one conversation appears once per answer.
 - Turning **Show unanswered counts in the sidebar** off hides the numbers only after the open page is reloaded; the **Unanswered questions** list keeps updating while the switch is off.
 - The receipt's **Sent** line can be too brief to see on a fast agent, which goes straight to **Picked up at**.
-- The checks behind this version used a synthetic agent and the Paseo 0.18.2 web interface only; a desktop app, an operating-system banner, a phone, a real agent provider and a clean restart were not checked.
+- The checks behind this version used a synthetic agent and the Paseo 0.18.2 web interface only; a desktop app, an operating-system banner, a phone and a real agent provider were not checked; two clean daemon restarts repeated no notification.
 - Clear Chat does not draw the conversation. Use Better Paseo for that view.
 - Paseo's own **Agent finished** notice is separate and can add a second banner. The checks read Paseo's notification frames in the web interface, not an operating-system banner or a phone.
 - Removing the plugin deletes its settings and its data directory. Back them up first.

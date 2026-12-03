@@ -24,7 +24,7 @@
 - The last-answer hint matches by text, not meaning. Reworded questions or options, and records written before this release, can miss; a miss is preferred to a wrong pairing.
 - A reminder is merged into one message per scan and follows the notification scan's limits: at most the 40 most recently active conversations, a four-second read budget; a conversation outside that set or without a workspace id gets no reminder until a later read. A reminder the host delivered but reported as timed out can be sent again after the host's 60-second window. A card dismissed with **Not options** before a daemon restart can still be reminded.
 - **No more reminders today** covers the whole workspace until local midnight, so it also holds reminders for other waiting conversations there; a new question still gets its first notification. If both reminder levels are due, only the higher unsent level is sent.
-- The checks for this release ran with a synthetic agent on the web interface of an isolated Paseo 0.18.2 daemon. An operating-system banner, a physical phone, the Paseo 0.18.2 desktop app and a real agent provider were not checked, and a clean daemon restart was not run.
+- The checks for this release ran with a synthetic agent on the web interface of an isolated Paseo 0.18.2 daemon. An operating-system banner, a physical phone, the Paseo 0.18.2 desktop app and a real agent provider were not checked; two clean daemon restarts repeated no notification.
 
 ### Upgrade notes
 
