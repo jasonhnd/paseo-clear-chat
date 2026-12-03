@@ -56,18 +56,18 @@ function setup(t, options = {}) {
 
 const badgeProps = workspaceId => ({ workspaceId, host: HOST, layout: LAYOUT, theme: THEME });
 
-test("a workspace badge shows the questions waiting in that workspace", async t => {
+test("a workspace badge shows the conversations waiting in that workspace", async t => {
   const { h, badges } = setup(t);
   await badges.unansweredBadgesReady();
   const Badge = h.load("client/components/unanswered-badges.tsx").WorkspaceUnansweredBadge;
   const w1 = h.draw({ type: Badge, props: badgeProps("w1") }, "badge-w1");
   assert.equal(w1.type, "WorkspaceRowBadge");
-  assert.equal(w1.props.label, "3");
+  assert.equal(w1.props.label, "2", "one conversation counts once, however many questions it asks");
   assert.equal(w1.props.tone, "warning");
-  assert.equal(w1.props.accessibilityLabel, "3 questions waiting");
+  assert.equal(w1.props.accessibilityLabel, "2 conversations waiting");
   const w2 = h.draw({ type: Badge, props: badgeProps("w2") }, "badge-w2");
   assert.equal(w2.props.label, "1");
-  assert.equal(w2.props.accessibilityLabel, "1 question waiting");
+  assert.equal(w2.props.accessibilityLabel, "1 conversation waiting");
 });
 
 test("a workspace with no waiting questions draws no badge", async t => {
@@ -83,7 +83,7 @@ test("a waiting conversation with no known workspace stays in the sidebar total 
   await badges.unansweredBadgesReady();
   const Badge = h.load("client/components/unanswered-badges.tsx").WorkspaceUnansweredBadge;
   const w1 = h.draw({ type: Badge, props: badgeProps("w1") }, "badge-w1");
-  assert.equal(w1.props.label, "2");
+  assert.equal(w1.props.label, "1");
 
   const Sidebar = h.load("client/my-messages-screen-registration.tsx").MyMessagesSidebarItem;
   const tree = h.draw({
@@ -93,8 +93,8 @@ test("a waiting conversation with no known workspace stays in the sidebar total 
   const row = h.nodes(tree, node => node.type === "SidebarRow")[0];
   assert.ok(row);
   const count = h.nodes(tree, node => node.props.testID === "unanswered-sidebar-count")[0];
-  assert.equal(count.props.children, "6");
-  assert.equal(count.props.accessibilityLabel, "6 unanswered questions");
+  assert.equal(count.props.children, "2");
+  assert.equal(count.props.accessibilityLabel, "2 unanswered conversations");
 });
 
 test("the sidebar row hides its total when the workspace list has no waiting question", async t => {
@@ -157,5 +157,54 @@ test("drawing five workspace badges does not add a second history call", async t
   for (const workspaceId of ["w1", "w2", "w3", "w4", "w5"]) {
     h.draw({ type: Badge, props: badgeProps(workspaceId) }, `badge-${workspaceId}`);
   }
+  // A badge that rendered would fire its refresh in a microtask; assert after it, otherwise
+  // the test passes even when every render starts its own request.
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(requests(), 1);
+});
+
+test("the title, sidebar total and workspace badge count the same conversations", async t => {
+  // One conversation, two questions: every surface counts one conversation.
+  const { h, badges } = setup(t, {
+    rows: [ROW("a", 2)],
+    agents: [{ agent: { id: "a", workspaceId: "w1", status: "idle" } }],
+  });
+  await badges.unansweredBadgesReady();
+
+  const Badge = h.load("client/components/unanswered-badges.tsx").WorkspaceUnansweredBadge;
+  const workspace = h.draw({ type: Badge, props: badgeProps("w1") }, "badge-w1");
+  assert.equal(workspace.props.label, "1");
+
+  const Sidebar = h.load("client/my-messages-screen-registration.tsx").MyMessagesSidebarItem;
+  const sidebarTree = h.draw({
+    type: Sidebar,
+    props: { openScreen() {}, currentScreen: null, host: HOST, layout: LAYOUT, theme: THEME },
+  });
+  const sidebar = h.nodes(sidebarTree, node => node.props.testID === "unanswered-sidebar-count")[0];
+  assert.equal(sidebar.props.children, "1");
+
+  const resources = require("../client/locales/en.json");
+  const translate = (key, params = {}) => {
+    const raw = key.split(".").reduce((value, part) => value?.[part], resources);
+    return String(raw ?? key).replace(/\{\{(\w+)\}\}/g, (_, name) => String(params[name] ?? ""));
+  };
+  const Component = h.load("client/components/my-messages-unanswered.tsx").MyMessagesUnanswered;
+  const feed = {
+    mount({ publish }) {
+      publish({ status: "ready", rows: [ROW("a", 2)], unchecked: [], directoryPartial: false, stale: false });
+      return { ready: Promise.resolve(), stop() {} };
+    },
+    stop() {},
+  };
+  const blockTree = h.draw({
+    type: Component,
+    props: { feed, tokens: h.tokens, t: translate, compact: false },
+  }, "block");
+  await new Promise(resolve => setImmediate(resolve));
+  const text = h.text(h.draw({
+    type: Component,
+    props: { feed, tokens: h.tokens, t: translate, compact: false },
+  }, "block"));
+  assert.ok(text.includes("Unanswered question (1)"), text);
+  assert.ok(text.includes("2 questions"), "the row still says how many questions it asks");
 });

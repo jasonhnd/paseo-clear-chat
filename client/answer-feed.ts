@@ -2,7 +2,7 @@ import { useCallback, useSyncExternalStore } from "react";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isSystemEnvelope } from "../shared/envelope";
-import { buildCardContexts, publishCardContexts, type ContextEntry } from "./answer-context";
+import { buildCardContexts, clearCardContexts, publishCardContexts, type ContextEntry } from "./answer-context";
 import {
   hasNewerAnswerCard,
   listOptionSessions,
@@ -285,6 +285,8 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       wakeSleep?.();
       wakeSleep = null;
       current();
+      // The conversation is no longer on screen; do not keep its message text in memory.
+      clearCardContexts(input.agentId);
     },
     currentCard: () => currentAnswerCard(input.agentId),
   };

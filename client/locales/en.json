@@ -85,7 +85,7 @@
     "sendUnconfirmed": "The last send may not have gone through. You can send again.",
     "waitingForReply": "The reply is still running. Answer the card when it finishes.",
     "context": {
-      "asked": "You asked: {{text}}",
+      "asked": "Your last message: {{text}}",
       "turn": "This turn: {{parts}}",
       "toolCalls": "{{count}} tool calls",
       "toolCallsOne": "1 tool call",
@@ -232,9 +232,9 @@
   },
   "unansweredBadge": {
     "itemTitle": "Unanswered questions",
-    "workspace": "{{count}} questions waiting",
-    "workspaceOne": "1 question waiting",
-    "sidebar": "{{count}} unanswered questions",
-    "sidebarOne": "1 unanswered question"
+    "workspace": "{{count}} conversations waiting",
+    "workspaceOne": "1 conversation waiting",
+    "sidebar": "{{count}} unanswered conversations",
+    "sidebarOne": "1 unanswered conversation"
   }
 }

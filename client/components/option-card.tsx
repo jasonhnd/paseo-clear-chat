@@ -945,7 +945,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             testID="option-context-asked"
             accessibilityRole="button"
             accessibilityState={{ expanded: contextOpen }}
-            accessibilityLabel={contextOpen ? t("answerCard.context.collapse") : t("answerCard.context.expand")}
+            accessibilityHint={contextOpen ? t("answerCard.context.collapse") : t("answerCard.context.expand")}
             onPress={() => setContextOpen(open => !open)}
             style={focusStyle("option-context-asked")}
           >

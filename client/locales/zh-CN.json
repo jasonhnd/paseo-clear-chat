@@ -85,7 +85,7 @@
     "sendUnconfirmed": "上次的发送可能没有发出，可以重新发送。",
     "waitingForReply": "回复还在生成，结束后才能作答。",
     "context": {
-      "asked": "你问的是：{{text}}",
+      "asked": "你最后说：{{text}}",
       "turn": "这一轮：{{parts}}",
       "toolCalls": "{{count}} 次工具调用",
       "toolCallsOne": "1 次工具调用",
@@ -232,9 +232,9 @@
   },
   "unansweredBadge": {
     "itemTitle": "未回答的问题",
-    "workspace": "{{count}} 道题等待回答",
-    "workspaceOne": "1 道题等待回答",
-    "sidebar": "{{count}} 道题未回答",
-    "sidebarOne": "1 道题未回答"
+    "workspace": "{{count}} 个对话等待回答",
+    "workspaceOne": "1 个对话等待回答",
+    "sidebar": "{{count}} 个对话未回答",
+    "sidebarOne": "1 个对话未回答"
   }
 }

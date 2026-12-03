@@ -166,6 +166,15 @@ const DIRECTORY_REUSE_MS = 5_000;
 let directoryEpoch = 0;
 let directoryCache = new WeakMap<PaseoApi, { epoch: number; at: number; list: HistoryConversationList }>();
 
+/**
+ * The whole screen answer is reused for a moment too. Several windows or surfaces can ask
+ * within the same minute; without this each one repeats every timeline read. A caller that
+ * just saw a turn end passes `fresh` and always scans. Only a complete listing is kept, so
+ * a partial answer is retried on the next request instead of being served for the window.
+ */
+export const UNANSWERED_ANSWER_REUSE_MS = 30_000;
+let answerCache = new WeakMap<PaseoApi, { at: number; result: UnansweredQuestionsResult }>();
+
 interface Loaded {
   /** The question set at the end of the page, or null when the reply is not waiting. */
   reply: ReturnType<typeof unansweredQuestionIn>;
@@ -233,7 +242,7 @@ export interface UnansweredScanResult {
   listedAt: number | null;
 }
 
-/** Test hook: drop every cached conversation and in-flight read. */
+/** Test hook: drop every cached conversation, cached answer and in-flight read. */
 export function clearUnansweredCache(): void {
   cache.clear();
   inflight.clear();
@@ -241,6 +250,7 @@ export function clearUnansweredCache(): void {
   computed = 0;
   directoryEpoch += 1;
   directoryCache = new WeakMap();
+  answerCache = new WeakMap();
   laneWaiters = [];
   lanesInUse = 0;
 }
@@ -761,17 +771,23 @@ export function registerUnansweredQuestions(
   const useCache = options.cache !== false;
   const log = options.log ?? defaultLog;
   try {
-    server.handle(historyUnansweredRpc, async (_input, context): Promise<UnansweredQuestionsResult> => {
+    server.handle(historyUnansweredRpc, async (input, context): Promise<UnansweredQuestionsResult> => {
       rememberPaseo(context.paseo);
+      const fresh = input?.fresh === true;
+      if (useCache && !fresh) {
+        const cached = answerCache.get(context.paseo);
+        if (cached && now() - cached.at <= UNANSWERED_ANSWER_REUSE_MS) return cached.result;
+      }
       const scan = await scanUnansweredQuestions({
         paseo: context.paseo,
         now,
         budgetMs: options.budgetMs ?? UNANSWERED_BUDGET_MS,
         cache: useCache,
         timers: options.timers,
+        freshDirectory: fresh,
       });
       // The reply's text hash is an internal identity; it never crosses to the screen.
-      return {
+      const result: UnansweredQuestionsResult = {
         rows: scan.rows.map(row => ({
           agentId: row.agentId,
           title: row.title,
@@ -780,10 +796,17 @@ export function registerUnansweredQuestions(
           firstQuestionTitle: row.firstQuestionTitle,
         })),
         unchecked: scan.unchecked,
+        checkedConversations: scan.checkedConversations,
         directoryPartial: scan.directoryPartial,
         unsupported: scan.unsupported,
         readMs: scan.readMs,
       };
+      // A partial answer is not cached: the next request should retry the listing, not keep
+      // serving an answer that already knows it is short.
+      if (useCache && !fresh && !result.directoryPartial) {
+        answerCache.set(context.paseo, { at: now(), result });
+      }
+      return result;
     });
     return true;
   } catch (error) {

@@ -6,9 +6,10 @@ import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-
  *
  * The card shows two lines above the question:
  *
- * 1. "You asked: …" — the last message the person sent before this reply. A user-side row
- *    that `shared/user-message-kind.ts` classifies as machine text never becomes the
- *    question, and neither does a blank one.
+ * 1. "Your last message: …" — the last message the person sent before this reply. A
+ *    user-side row that `shared/user-message-kind.ts` classifies as machine text never
+ *    becomes the question, and neither does a blank one. The text is kept truncated to
+ *    `ASKED_MAX_CHARS` code points; the collapsed line is the shorter preview.
  * 2. "This turn: …" — facts a reader can check without a model: how many `tool_call` rows
  *    the turn contains, how many distinct files their details name (`edit` or `write` with
  *    a non-empty `filePath`; nothing else counts), and the first non-empty line of a
@@ -23,6 +24,10 @@ import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-
  * where the page starts and is therefore not recorded. A sub-agent's inner actions are not
  * separate `tool_call` rows and are not counted. Nothing here calls a model or judges what
  * the tools did.
+ *
+ * The store is bounded twice: per conversation and across all conversations. A feed that
+ * stops removes its conversation's entries, so a conversation that is no longer visible
+ * does not keep text in memory.
  */
 
 export interface CardTurnContext {
@@ -45,7 +50,11 @@ export interface ContextEntry {
 }
 
 export const ASKED_PREVIEW_CHARS = 120;
+/** Longest asked text kept for the expandable line, in code points. */
+export const ASKED_MAX_CHARS = 4_000;
 const CONTEXTS_PER_AGENT = 50;
+/** Entries kept across every conversation; the oldest are dropped first. */
+export const CONTEXT_TOTAL_LIMIT = 500;
 
 /** The first non-empty line of a block of text, trimmed. */
 export function firstLine(text: string): string | null {
@@ -66,6 +75,12 @@ export function previewAsked(text: string, maxChars: number = ASKED_PREVIEW_CHAR
   const points = Array.from(line);
   if (points.length <= maxChars) return { line, truncated: false };
   return { line: `${points.slice(0, maxChars).join("").trimEnd()}…`, truncated: true };
+}
+
+/** The longest asked text the store keeps; the expanded line shows at most this much. */
+export function storeAsked(text: string, maxChars: number = ASKED_MAX_CHARS): string {
+  const points = Array.from(text);
+  return points.length <= maxChars ? text : points.slice(0, maxChars).join("");
 }
 
 function contextFor(turn: { asked: string; toolCalls: number; files: Set<string>; plan: string | null }): CardTurnContext {
@@ -92,7 +107,7 @@ export function buildCardContexts(entries: readonly ContextEntry[]): Map<number,
       if (isEmptyMessageText(text)) continue;
       const message = classifyUserMessage(text);
       if (message.kind !== "human" || isEmptyMessageText(message.text)) continue;
-      turn = { asked: message.text, toolCalls: 0, files: new Set(), plan: null };
+      turn = { asked: storeAsked(message.text), toolCalls: 0, files: new Set(), plan: null };
       continue;
     }
     if (!turn) continue;
@@ -140,8 +155,35 @@ export function publishCardContexts(agentId: string, incoming: ReadonlyMap<numbe
     const times = [...stored.keys()].sort((a, b) => a - b);
     for (const at of times.slice(0, stored.size - CONTEXTS_PER_AGENT)) stored.delete(at);
   }
+  pruneContexts();
   for (const listener of listeners) {
     try { listener(); } catch { /* One subscriber must not block the rest. */ }
+  }
+}
+
+/** Drops the oldest entries across all conversations once the total cap is exceeded. */
+function pruneContexts(): void {
+  let total = 0;
+  for (const stored of contexts.values()) total += stored.size;
+  if (total <= CONTEXT_TOTAL_LIMIT) return;
+  const entries: { agentId: string; at: number }[] = [];
+  for (const [agentId, stored] of contexts) {
+    for (const at of stored.keys()) entries.push({ agentId, at });
+  }
+  entries.sort((left, right) => left.at - right.at);
+  for (const entry of entries.slice(0, total - CONTEXT_TOTAL_LIMIT)) {
+    const stored = contexts.get(entry.agentId);
+    stored?.delete(entry.at);
+    if (stored && stored.size === 0) contexts.delete(entry.agentId);
+  }
+}
+
+/** A conversation is no longer on screen: its context text is not kept in memory. */
+export function clearCardContexts(agentId: string): void {
+  if (contexts.delete(agentId)) {
+    for (const listener of listeners) {
+      try { listener(); } catch { /* One subscriber must not block the rest. */ }
+    }
   }
 }
 

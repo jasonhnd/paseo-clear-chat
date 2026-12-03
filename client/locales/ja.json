@@ -85,7 +85,7 @@
     "sendUnconfirmed": "前回の送信は完了していない可能性があります。もう一度送信できます。",
     "waitingForReply": "返信を生成中です。完了後に回答できます。",
     "context": {
-      "asked": "あなたの依頼：{{text}}",
+      "asked": "最後に送ったメッセージ：{{text}}",
       "turn": "このターン：{{parts}}",
       "toolCalls": "ツール呼び出し {{count}} 回",
       "toolCallsOne": "ツール呼び出し 1 回",
@@ -232,9 +232,9 @@
   },
   "unansweredBadge": {
     "itemTitle": "未回答の質問",
-    "workspace": "{{count}} 件の質問が回答待ちです",
-    "workspaceOne": "1 件の質問が回答待ちです",
-    "sidebar": "未回答の質問 {{count}} 件",
-    "sidebarOne": "未回答の質問 1 件"
+    "workspace": "{{count}} 件の会話が回答待ちです",
+    "workspaceOne": "1 件の会話が回答待ちです",
+    "sidebar": "未回答の会話 {{count}} 件",
+    "sidebarOne": "未回答の会話 1 件"
   }
 }

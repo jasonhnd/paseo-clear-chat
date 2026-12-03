@@ -59,12 +59,12 @@ function createStore(overrides = {}) {
   return { store, timers };
 }
 
-test("counts add each question to its workspace and keep unmapped rows in the total", () => {
+test("counts add each conversation to its workspace and keep unmapped rows in the total", () => {
   const rows = [ROW("a", 2), ROW("b", 1), ROW("c", 3)];
   const workspaces = new Map([["a", "w1"], ["b", "w1"]]);
   const counts = badges.countUnansweredQuestions(rows, workspaces);
-  assert.equal(counts.total, 6);
-  assert.deepEqual([...counts.byWorkspace.entries()], [["w1", 3]]);
+  assert.equal(counts.total, 3, "one conversation is one, however many questions it asks");
+  assert.deepEqual([...counts.byWorkspace.entries()], [["w1", 2]]);
 });
 
 test("starting one shared store asks the daemon once however many badges subscribe", async () => {
@@ -218,5 +218,209 @@ test("the setting switch pauses the scan and turning it back on refreshes at onc
   for (const listener of switches) listener();
   await store.idle();
   assert.equal(requests, 1);
+  store.stop();
+});
+
+// ---------------------------------------------------------------------------
+// Partial answers keep the rows they could not check.
+// ---------------------------------------------------------------------------
+
+const PARTIAL_ROW = (agentId, questionCount = 2) => ({
+  agentId,
+  title: agentId,
+  askedAt: 1_000,
+  questionCount,
+  firstQuestionTitle: "Question",
+});
+
+const ANSWER = (rows, extras = {}) => ({
+  rows,
+  unchecked: [],
+  checkedConversations: rows.map(row => row.agentId),
+  directoryPartial: false,
+  unsupported: false,
+  readMs: 0,
+  ...extras,
+});
+
+test("a partial answer keeps the rows of conversations it did not check and drops only checked-empty ones", async () => {
+  const answers = [
+    ANSWER([PARTIAL_ROW("a"), PARTIAL_ROW("b")]),
+    // a was read and has no waiting reply, b was not checked at all.
+    ANSWER([], { unchecked: [{ agentId: "b", title: "b" }], checkedConversations: ["a"] }),
+    // the directory itself was short: nothing was checked, both rows keep their last answer.
+    ANSWER([], { checkedConversations: [], directoryPartial: true }),
+    // b is read now and has no waiting reply.
+    ANSWER([], { checkedConversations: ["b"] }),
+  ];
+  let index = 0;
+  const { store } = createStore({
+    request: async () => answers[Math.min(index++, answers.length - 1)],
+  });
+  await store.start();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a", "b"]);
+  assert.equal(store.getSnapshot().stale, false);
+
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["b"],
+    "only the conversation read successfully lost its row");
+  assert.deepEqual(store.getSnapshot().unchecked.map(row => row.agentId), ["b"]);
+  assert.equal(store.getSnapshot().stale, true, "a partial answer is marked stale");
+
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["b"],
+    "a partial directory never deletes a row");
+  assert.equal(store.getSnapshot().directoryPartial, true);
+  assert.equal(store.getSnapshot().stale, true);
+
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows, [], "a checked-empty conversation is removed");
+  assert.equal(store.getSnapshot().stale, false);
+  store.stop();
+});
+
+test("a partial answer never zeroes the previous count", async () => {
+  const answers = [
+    ANSWER([PARTIAL_ROW("a"), PARTIAL_ROW("b", 3)]),
+    ANSWER([], { unchecked: [{ agentId: "a", title: "a" }, { agentId: "b", title: "b" }], checkedConversations: [] }),
+  ];
+  let index = 0;
+  const { store } = createStore({
+    request: async () => answers[Math.min(index++, answers.length - 1)],
+    agents: { list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1" } }, { agent: { id: "b", workspaceId: "w1" } }] }) },
+  });
+  await store.start();
+  const before = badges.countUnansweredQuestions(store.getSnapshot().rows, store.getSnapshot().workspaces);
+  assert.equal(before.total, 2);
+  await store.refresh();
+  const after = badges.countUnansweredQuestions(store.getSnapshot().rows, store.getSnapshot().workspaces);
+  assert.equal(after.total, 2, "the badge keeps the conversations it could not check");
+  assert.equal(after.byWorkspace.get("w1"), 2);
+  store.stop();
+});
+
+// ---------------------------------------------------------------------------
+// A hidden page does not scan on a turn end, and catches up when visible.
+// ---------------------------------------------------------------------------
+
+test("a turn ending while the page is hidden waits instead of scanning, then scans once when visible", async () => {
+  let requests = 0;
+  let visible = false;
+  const visibility = new Set();
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      requests += 1;
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1", status: "running" } }] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+    isDocumentVisible: () => visible,
+    subscribeVisibility(listener) {
+      visibility.add(listener);
+      return () => visibility.delete(listener);
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  handler({ kind: "upsert", agent: { id: "a", status: "idle" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(requests, 1, "a hidden page must not scan when a turn ends");
+
+  visible = true;
+  for (const listener of visibility) listener();
+  await store.idle();
+  assert.equal(requests, 2, "the deferred turn-end scan runs once when the page is visible");
+  assert.deepEqual(seen[1], { fresh: true }, "the catch-up scan re-lists the directory");
+  store.stop();
+});
+
+test("a visible turn end scans with a fresh directory", async () => {
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1", status: "running" } }] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  handler({ kind: "upsert", agent: { id: "a", status: "idle" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].fresh, true);
+  store.stop();
+});
+
+test("a child or background agent turn end does not spend a scan", async () => {
+  let requests = 0;
+  let handler = null;
+  const { store, timers } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({
+        entries: [
+          { agent: { id: "parent", workspaceId: "w1", status: "running" } },
+          { agent: { id: "child", workspaceId: "w1", status: "running", labels: { "paseo.parent-agent-id": "parent" } } },
+          { agent: { id: "bg", workspaceId: "w1", status: "running", background: true } },
+        ],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  handler({ kind: "upsert", agent: { id: "child", status: "idle", labels: { "paseo.parent-agent-id": "parent" } } });
+  handler({ kind: "upsert", agent: { id: "bg", status: "idle", background: true } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(requests, 1, "a child or background turn is not a conversation's turn");
+  store.stop();
+});
+
+test("a short directory answer merges the workspace map instead of replacing it", async () => {
+  let requests = 0;
+  const lists = [
+    [{ agent: { id: "a", workspaceId: "w1" } }],
+    [{ agent: { id: "b", workspaceId: "w2" } }],
+  ];
+  let listIndex = 0;
+  const { store } = createStore({
+    request: async () => {
+      requests += 1;
+      return ANSWER([PARTIAL_ROW("a")]);
+    },
+    agents: {
+      list: async () => ({ entries: lists[Math.min(listIndex++, lists.length - 1)] }),
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  assert.equal(store.getSnapshot().workspaces.get("a"), "w1");
+  await store.refresh();
+  assert.equal(store.getSnapshot().workspaces.get("a"), "w1", "a later short page keeps the old mapping");
+  assert.equal(store.getSnapshot().workspaces.get("b"), "w2");
   store.stop();
 });

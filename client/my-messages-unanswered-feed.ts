@@ -1,20 +1,30 @@
 import type { UnansweredConversation, UnansweredQuestionRow } from "../shared/unanswered-questions";
 import type { HistoryUnansweredState } from "./history-source";
 import { currentTimers } from "./my-messages-clock";
+import {
+  activeUnansweredBadgeStore,
+  type UnansweredBadgeSnapshot,
+} from "./unanswered-badges";
 
 /**
  * The "Unanswered questions" block's data loop.
  *
- * The page asks once when the block mounts and again every sixty seconds while it stays
- * open; leaving the page stops the timer. There is no background schedule: a daemon that
- * nobody is looking at does no work. The next poll is anchored to the start of the current
- * one, so a slow read does not stretch the cadence.
+ * On a host that registers the shared unanswered badge store (every host with the sidebar
+ * workspace badge), the block reads that store and subscribes to it. There is then exactly
+ * one `history.unanswered` source per client: opening the page adds no second sixty-second
+ * poll, and a scan the badges already made shows here immediately.
+ *
+ * On an older host without the badge API the block keeps its own loop: it asks once when it
+ * mounts and again every sixty seconds while it stays open; leaving the page stops the
+ * timer. There is no background schedule: a daemon that nobody is looking at does no work.
+ * The next poll is anchored to the start of the current one, so a slow read does not stretch
+ * the cadence.
  *
  * A refresh keeps the last good rows visible until the new answer arrives, so the block does
- * not blink empty every minute. A failed refresh keeps them too but marks the snapshot
- * `stale`, and the block says it may not be current; the next tick retries. A first read
- * that fails leaves no rows and an error snapshot, which the block reports as a failed read
- * rather than hiding: an unfinished answer must never look like an empty one.
+ * not blink empty every minute. A failed or partial refresh keeps them too but marks the
+ * snapshot `stale`, and the block says it may not be current; the next tick retries. A first
+ * read that fails leaves no rows and an error snapshot, which the block reports as a failed
+ * read rather than hiding: an unfinished answer must never look like an empty one.
  */
 
 export const UNANSWERED_REFRESH_MS = 60_000;
@@ -30,6 +40,20 @@ export interface UnansweredSnapshot {
 
 export function emptyUnansweredSnapshot(): UnansweredSnapshot {
   return { status: "reading", rows: [], unchecked: [], directoryPartial: false, stale: false };
+}
+
+/** The block's shape from the shared badge store's snapshot. */
+function fromBadgeSnapshot(snapshot: UnansweredBadgeSnapshot): UnansweredSnapshot {
+  if (snapshot.unsupported) {
+    return { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
+  }
+  return {
+    status: "ready",
+    rows: snapshot.rows,
+    unchecked: snapshot.unchecked,
+    directoryPartial: snapshot.directoryPartial,
+    stale: snapshot.stale,
+  };
 }
 
 export interface UnansweredFeedMount {
@@ -63,6 +87,25 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
   return {
     mount(input: UnansweredFeedMount): UnansweredFeedSession {
       if (active) stopSession(active);
+      const shared = activeUnansweredBadgeStore();
+      if (shared) {
+        // One source per client: the badges' store feeds this block too, with no timer of
+        // its own. Its snapshot already carries the unchecked and partial-directory state.
+        active = null;
+        let stopped = false;
+        const publish = (): void => {
+          if (!stopped) input.publish(fromBadgeSnapshot(shared.getSnapshot()));
+        };
+        publish();
+        const unsubscribe = shared.subscribe(publish);
+        return {
+          ready: Promise.resolve(),
+          stop() {
+            stopped = true;
+            unsubscribe();
+          },
+        };
+      }
       const session: Session = { stopped: false, timer: null };
       active = session;
       if (!request) {

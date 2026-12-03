@@ -38,9 +38,11 @@ import { parseOptionQuestions } from "./option-questions";
  *    waiting again.
  * 5. Display: one row per conversation with the conversation title, the number of
  *    questions, the first question's title (shortened for display) and how long it has
- *    waited, measured from the reply that asked. Rows sort longest wait first. N in the
- *    title counts conversations, not questions. The wait label follows the answer card's
- *    own one-minute clock and its thirty-minute danger emphasis while the page stays open.
+ *    waited, measured from the reply that asked. Rows sort longest wait first. Every count
+ *    surface - the row title, the sidebar total and the workspace badge - counts
+ *    conversations, not questions: one conversation is one, however many questions it
+ *    carries. The wait label follows the answer card's own one-minute clock and its
+ *    thirty-minute danger emphasis while the page stays open.
  *    The block is drawn when it has a row, an unchecked conversation, a partial directory,
  *    a failed read, or a stale refresh. With no rows and nothing unfinished it is absent.
  *    With no rows but something unfinished it is one sentence: the failed-read sentence,
@@ -249,7 +251,13 @@ export function unansweredTitlePreview(text: string, max: number = UNANSWERED_TI
  * states only it can know (a dismissed card and a card still counting down), so they are
  * not in this answer.
  */
-export const unansweredQuestionsInputSchema = z.object({});
+export const unansweredQuestionsInputSchema = z.object({
+  /**
+   * The caller just saw a turn end and needs the directory listed again: a reused snapshot
+   * can still say the agent is `running`, which would hide the reply that just finished.
+   */
+  fresh: z.boolean().optional(),
+});
 
 export const unansweredQuestionRowSchema = z.object({
   agentId: z.string(),
@@ -273,6 +281,11 @@ export const unansweredQuestionsResultSchema = z.object({
   rows: z.array(unansweredQuestionRowSchema),
   /** Candidates the budget, a failed read or a stale page left unchecked. */
   unchecked: z.array(unansweredConversationSchema).default([]),
+  /**
+   * Conversations whose latest page was read successfully. A conversation named here
+   * without a row has no waiting reply any more; the client may drop its last row.
+   */
+  checkedConversations: z.array(z.string()).default([]),
   /** The directory stopped at its page cap, so even the candidate list may be short. */
   directoryPartial: z.boolean().default(false),
   /** The host has no timeline API. */

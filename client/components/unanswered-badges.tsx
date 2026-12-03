@@ -17,7 +17,7 @@ import {
 import { historyUnansweredRpc } from "../../shared/unanswered-questions";
 
 /**
- * The workspace row badge: the number of lettered questions still waiting in that
+ * The workspace row badge: the number of conversations waiting for an answer in that
  * workspace. `WorkspaceRowBadge` has no press handler in plugin 0.18.2, so this badge is
  * not a button; the "What I said" row is the way into the list.
  */
@@ -75,7 +75,7 @@ export function registerUnansweredBadges(client: PluginClientContext): () => voi
   if (typeof client.addWorkspaceRowBadgeItem !== "function") return () => {};
   const agents = (client.paseo as unknown as { agents?: UnansweredBadgeAgentDirectory }).agents ?? null;
   const stopStore = startUnansweredBadges({
-    request: () => client.rpc(historyUnansweredRpc, {}),
+    request: options => client.rpc(historyUnansweredRpc, options?.fresh === true ? { fresh: true } : {}),
     agents,
   });
   const removeBadge = client.addWorkspaceRowBadgeItem({

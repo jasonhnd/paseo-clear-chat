@@ -74,9 +74,9 @@ test("the card names the last message the person sent before this reply", t => {
   const tree = f.draw();
   const block = byId(f.h, tree, "option-context");
   assert.ok(block, "the context block is missing");
-  assert.equal(f.h.text(byId(f.h, tree, "option-context-asked")), "You asked: Compare the two storage plans");
+  assert.equal(f.h.text(byId(f.h, tree, "option-context-asked")), "Your last message: Compare the two storage plans");
   // It sits above the question stem, at the very top of the card.
-  assert.ok(f.h.text(byId(f.h, tree, "option-card")).startsWith("You asked:"));
+  assert.ok(f.h.text(byId(f.h, tree, "option-card")).startsWith("Your last message:"));
 });
 
 test("a machine message never becomes the asked line", t => {
@@ -273,4 +273,26 @@ test("the feed publishes the turn context with the card it belongs to", async t 
   assert.equal(context.asked, "Ship the parser change");
   assert.equal(context.toolCalls, 2);
   assert.equal(context.files, 1);
+});
+
+test("the stored asked text is capped, and clearing the conversation frees it", t => {
+  const long = "x".repeat(10_000);
+  const contexts = scan([user(long, 1), reply(questions, 20)]);
+  assert.equal(contexts.get(20).asked.length, 4000, "the expandable line keeps at most 4 KB of text");
+
+  const f = cardFixture(t, { entries: [user("Short question", 1), reply(questions, 20)] });
+  assert.ok(f.contexts.getCardContext("a", 20), "the context is published");
+  f.contexts.clearCardContexts("a");
+  assert.equal(f.contexts.getCardContext("a", 20), null,
+    "a conversation that is no longer visible keeps no message text");
+});
+
+test("the context toggle labels the action without hiding the message from a screen reader", t => {
+  const f = cardFixture(t, { entries: [user("Compare the plans", 1), reply(questions, 20)] });
+  const tree = f.draw();
+  const toggle = byId(f.h, tree, "option-context-asked");
+  assert.equal(toggle.props.accessibilityLabel, undefined,
+    "a label on the pressable would replace the message text");
+  assert.equal(toggle.props.accessibilityHint, "Show the full message");
+  assert.ok(f.h.text(toggle).includes("Your last message: Compare the plans"));
 });
