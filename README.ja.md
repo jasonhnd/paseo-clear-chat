@@ -1,4 +1,4 @@
-<p align="right"><a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | <b>日本語</b></p>
+<p align="right"><a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.md">English</a> | <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.zh-CN.md">简体中文</a> | <b>日本語</b></p>
 
 <p align="center">
   <img width="96" height="96" alt="Clear Chat のアイコン" src="images/icon.png">
@@ -45,7 +45,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.3
 paseo plugin update clear-chat --ref v0.18.2.3 --yes
 ```
 
-古い Paseo、ロールバック、Beautiful Chat からの移行は[ガイド](docs/GUIDE.ja.md#インストール)にあります。
+古い Paseo、ロールバック、Beautiful Chat からの移行は[ガイド](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#インストール)にあります。
 
 <details>
 <summary><b>古い Paseo（0.13 / 0.12）を使っている場合</b></summary>
@@ -62,7 +62,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.13.2.2
 paseo plugin update clear-chat --ref v0.13.2.2 --yes
 ```
 
-Paseo 0.12 では Clear Chat 0.12.0.1 を入れてください。コマンドとロールバックの手順は[ガイド](docs/GUIDE.ja.md#インストール)にあります。
+Paseo 0.12 では Clear Chat 0.12.0.1 を入れてください。コマンドとロールバックの手順は[ガイド](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#インストール)にあります。
 
 </details>
 
@@ -113,17 +113,17 @@ Paseo 0.12 では Clear Chat 0.12.0.1 を入れてください。コマンドと
 
 ## 設定
 
-スイッチは **Settings → Plugins → Clear Chat** にまとまっています。回答カード、5 秒の取り消し、通知と再通知、サイドバーの未回答数、カードの上の経緯、受領表示、前回の答え。**2 時間後にもう一度通知する** だけが既定でオフで、ほかは既定でオンです。設定はホストに保存され、そのホストにつないだクライアントで共有されます。全表は[ガイド](docs/GUIDE.ja.md#設定)にあります。
+スイッチは **Settings → Plugins → Clear Chat** にまとまっています。回答カード、5 秒の取り消し、通知と再通知、サイドバーの未回答数、カードの上の経緯、受領表示、前回の答え。**2 時間後にもう一度通知する** だけが既定でオフで、ほかは既定でオンです。設定はホストに保存され、そのホストにつないだクライアントで共有されます。全表は[ガイド](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#設定)にあります。
 
 ## もっと見る
 
-- [ガイド](docs/GUIDE.ja.md)：回答カードと **自分の発言** の詳しい使い方、設定の全表、インストールの詳細
-- [既知の制限](docs/GUIDE.ja.md#既知の制限)
-- [プライバシーとホスト上のデータ](docs/GUIDE.ja.md#プライバシーとホスト上のデータ)
-- [よくある質問](docs/GUIDE.ja.md#よくある質問)
-- [トラブルシューティング](docs/GUIDE.ja.md#トラブルシューティング)
-- [Beautiful Chat からのアップグレード](docs/GUIDE.ja.md#beautiful-chat-からのアップグレード)
-- [変更履歴](CHANGELOG.md)
+- [ガイド](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md)：回答カードと **自分の発言** の詳しい使い方、設定の全表、インストールの詳細
+- [既知の制限](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#既知の制限)
+- [プライバシーとホスト上のデータ](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#プライバシーとホスト上のデータ)
+- [よくある質問](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#よくある質問)
+- [トラブルシューティング](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#トラブルシューティング)
+- [Beautiful Chat からのアップグレード](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#beautiful-chat-からのアップグレード)
+- [変更履歴](https://github.com/jasonhnd/paseo-clear-chat/blob/main/CHANGELOG.md)
 - [問題の報告](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose)
 - [ライセンス（MIT）](LICENSE)
 

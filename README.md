@@ -1,4 +1,4 @@
-<p align="right"><b>English</b> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a></p>
+<p align="right"><b>English</b> | <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.zh-CN.md">简体中文</a> | <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.ja.md">日本語</a></p>
 
 <p align="center">
   <img width="96" height="96" alt="Clear Chat icon" src="images/icon.png">
@@ -45,7 +45,7 @@ To update later, with settings and data kept:
 paseo plugin update clear-chat --ref v0.18.2.3 --yes
 ```
 
-Older Paseo versions, a rollback and upgrading from Beautiful Chat are in the [guide](docs/GUIDE.md#install).
+Older Paseo versions, a rollback and upgrading from Beautiful Chat are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#install).
 
 <details>
 <summary><b>Still on an older Paseo (0.13 or 0.12)</b></summary>
@@ -62,7 +62,7 @@ If Clear Chat is already installed, switch with:
 paseo plugin update clear-chat --ref v0.13.2.2 --yes
 ```
 
-On Paseo 0.12, install Clear Chat 0.12.0.1 instead; the command and the rollback steps are in the [guide](docs/GUIDE.md#install).
+On Paseo 0.12, install Clear Chat 0.12.0.1 instead; the command and the rollback steps are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#install).
 
 </details>
 
@@ -113,17 +113,17 @@ When a reply is waiting for an answer, Paseo can send one notification that name
 
 ## Settings
 
-Everything is in **Settings → Plugins → Clear Chat**: the answer card, the five-second undo, notifications and reminders, the sidebar counts, the context lines above the card, the receipt and the last-answer hint. Every switch is on unless you turn it off, except **And again after 2 hours**, which is off by default. Settings are saved on the host and shared by every client connected to it. The full table is in the [guide](docs/GUIDE.md#settings).
+Everything is in **Settings → Plugins → Clear Chat**: the answer card, the five-second undo, notifications and reminders, the sidebar counts, the context lines above the card, the receipt and the last-answer hint. Every switch is on unless you turn it off, except **And again after 2 hours**, which is off by default. Settings are saved on the host and shared by every client connected to it. The full table is in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#settings).
 
 ## More
 
-- [Guide](docs/GUIDE.md) — using the card and **What I said**, the full settings table, install details
-- [Known limitations](docs/GUIDE.md#known-limitations)
-- [Privacy and data on the host](docs/GUIDE.md#privacy-and-data-on-the-host)
-- [FAQ](docs/GUIDE.md#faq)
-- [Troubleshooting](docs/GUIDE.md#troubleshooting)
-- [Upgrading from Beautiful Chat](docs/GUIDE.md#upgrading-from-beautiful-chat)
-- [Changelog](CHANGELOG.md)
+- [Guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md) — using the card and **What I said**, the full settings table, install details
+- [Known limitations](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#known-limitations)
+- [Privacy and data on the host](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#privacy-and-data-on-the-host)
+- [FAQ](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#faq)
+- [Troubleshooting](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#troubleshooting)
+- [Upgrading from Beautiful Chat](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#upgrading-from-beautiful-chat)
+- [Changelog](https://github.com/jasonhnd/paseo-clear-chat/blob/main/CHANGELOG.md)
 - [Report a problem](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose)
 - [License (MIT)](LICENSE)
 

@@ -1,4 +1,4 @@
-<p align="right"><a href="GUIDE.md">English</a> | <b>简体中文</b> | <a href="GUIDE.ja.md">日本語</a></p>
+<p align="right"><a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md">English</a> | <b>简体中文</b> | <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md">日本語</a></p>
 
 <p align="center">
   <img width="72" height="72" alt="Clear Chat 图标" src="../images/icon.png">
@@ -6,7 +6,7 @@
 
 <h1 align="center">Clear Chat 使用指南</h1>
 
-<p align="center">回答卡片、<b>我说的话</b> 和各项设置怎么用，连同安装细节、已知限制和常见问题。想看简介，请回到 <a href="../README.md">README</a>。</p>
+<p align="center">回答卡片、<b>我说的话</b> 和各项设置怎么用，连同安装细节、已知限制和常见问题。想看简介，请回到 <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.md">README</a>。</p>
 
 ## 回答卡片
 
@@ -395,7 +395,7 @@ Clear Chat 自己的文字跟随 Paseo 的应用语言：英文、简体中文�
 
 **卸载插件后设置会怎样？** 会跟插件一起删掉。请先备份。见[从 Beautiful Chat 升级](#从-beautiful-chat-升级)。
 
-**Clear Chat 会把对话发到别处吗？** 不会，除了你自己发出的答案，那和手打的消息一样经 Paseo 发出。完整说明见 [OVERVIEW](../OVERVIEW.zh-CN.md)。
+**Clear Chat 会把对话发到别处吗？** 不会，除了你自己发出的答案，那和手打的消息一样经 Paseo 发出。完整说明见 [OVERVIEW](https://github.com/jasonhnd/paseo-clear-chat/blob/main/OVERVIEW.zh-CN.md)。
 
 ## 常见问题
 
@@ -491,7 +491,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref 2bf25e8
 
 ## 反馈问题
 
-遇到问题或有想法？请[在 GitHub 上提问题](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose)。也可以点设置页最下面的 **报告问题**。每个版本的变化都记在 [变更记录](../CHANGELOG.md) 里。
+遇到问题或有想法？请[在 GitHub 上提问题](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose)。也可以点设置页最下面的 **报告问题**。每个版本的变化都记在 [变更记录](https://github.com/jasonhnd/paseo-clear-chat/blob/main/CHANGELOG.md) 里。
 
 故障表单要求界面问题提供已去掉隐私的截图或视频；无法提供时请说明原因。非界面问题如无需图片，请填写 `N/A — not a UI issue`。知道已安装的产品版本就请填写。功能建议表单会询问使用场景和期望结果。GitHub 表单的实际显示和提交尚未测试。
 
@@ -499,7 +499,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref 2bf25e8
 
 Clear Chat 基于 [Beautiful Chat](https://github.com/ABorakati/beautiful-chat)（作者 ABorakati），按 MIT 许可证使用。原作的版权声明保留在 [LICENSE](../LICENSE) 里。
 
-开发者请看 [docs/DEVELOPMENT.md](DEVELOPMENT.md)（英文）：构建步骤和项目结构。
+开发者请看 [docs/DEVELOPMENT.md](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/DEVELOPMENT.md)（英文）：构建步骤和项目结构。
 
 ## 许可证
 

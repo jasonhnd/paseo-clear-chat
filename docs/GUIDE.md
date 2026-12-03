@@ -1,4 +1,4 @@
-<p align="right"><b>English</b> | <a href="GUIDE.zh-CN.md">简体中文</a> | <a href="GUIDE.ja.md">日本語</a></p>
+<p align="right"><b>English</b> | <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md">简体中文</a> | <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md">日本語</a></p>
 
 <p align="center">
   <img width="72" height="72" alt="Clear Chat icon" src="../images/icon.png">
@@ -6,7 +6,7 @@
 
 <h1 align="center">Clear Chat — Guide</h1>
 
-<p align="center">How the answer card, <b>What I said</b> and the settings work, with install details, known limitations and answers to common questions. For the short introduction, see the <a href="../README.md">README</a>.</p>
+<p align="center">How the answer card, <b>What I said</b> and the settings work, with install details, known limitations and answers to common questions. For the short introduction, see the <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.md">README</a>.</p>
 
 ## Answer card
 
@@ -396,7 +396,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 
 **What happens to my settings if I remove the plugin?** They are deleted with the plugin. Back them up first. See [Upgrading from Beautiful Chat](#upgrading-from-beautiful-chat).
 
-**Does Clear Chat send my conversation anywhere?** No, except the answer you send yourself, which goes through Paseo like any message you type. The full statement is in [OVERVIEW](../OVERVIEW.md).
+**Does Clear Chat send my conversation anywhere?** No, except the answer you send yourself, which goes through Paseo like any message you type. The full statement is in [OVERVIEW](https://github.com/jasonhnd/paseo-clear-chat/blob/main/OVERVIEW.md).
 
 ## Troubleshooting
 
@@ -492,7 +492,7 @@ Changes made in Clear Chat do not sync back to Beautiful Chat. Keep both backups
 
 ## Reporting problems
 
-Something wrong, or an idea? [Open an issue on GitHub](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose). You can also use **Report a problem** at the bottom of the settings page. Chinese and Japanese are welcome too. Every release is listed in the [changelog](../CHANGELOG.md).
+Something wrong, or an idea? [Open an issue on GitHub](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose). You can also use **Report a problem** at the bottom of the settings page. Chinese and Japanese are welcome too. Every release is listed in the [changelog](https://github.com/jasonhnd/paseo-clear-chat/blob/main/CHANGELOG.md).
 
 The bug form asks for a redacted screenshot or video for a UI problem; if you cannot provide one, say why. For a non-UI problem, enter `N/A — not a UI issue` if no image is relevant. Give the installed product version if known; an installed Git revision is a commit, not a product version. The feature form asks for the use case and the expected result. The forms' live GitHub rendering and submission have not been tested.
 
@@ -500,7 +500,7 @@ The bug form asks for a redacted screenshot or video for a UI problem; if you ca
 
 Clear Chat is based on [Beautiful Chat](https://github.com/ABorakati/beautiful-chat) by ABorakati, under the MIT License. The original copyright notice is kept in [LICENSE](../LICENSE).
 
-For developers: build steps and project layout are in [docs/DEVELOPMENT.md](DEVELOPMENT.md).
+For developers: build steps and project layout are in [docs/DEVELOPMENT.md](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/DEVELOPMENT.md).
 
 ## License
 
