@@ -4,7 +4,7 @@
 
 Contributor notes. Installing and using Clear Chat is in the [README](../README.md).
 
-Clear Chat is a Paseo plugin for the answer card, the question notification and the sidebar's unanswered counts. It does not register timeline transformers, timeline renderers, or a provider.
+Clear Chat is a Paseo plugin for the answer card, **What I said**, the question notification and the sidebar counts. It does not register timeline transformers, timeline renderers, or a provider.
 
 ## Requirements
 
@@ -12,7 +12,7 @@ Clear Chat is a Paseo plugin for the answer card, the question notification and 
 
 ## What the entries register
 
-`index.client.tsx` checks for plugin RPC and `addSettingsScreen`, then registers one settings screen (`chat-presentation`) whose title comes from `settings.title` (**Answer card** in English) and, when the host exposes `addComposerPill`, the answer card as a composer pill above the input. It stores unfinished answer drafts in host settings and writes answer progress onto the current composer metadata when that API is present. The card itself is mounted in the pill popover (`client/components/answer-pill-content.tsx`); nothing else mounts it. On load the client seeds `preferences.notificationLanguage` when no value is stored, and it writes the value again when the app language changes or the settings page is opened; a plain connect never overwrites a stored language.
+`index.client.tsx` checks for plugin RPC and `addSettingsScreen`, then registers one settings screen (`chat-presentation`) whose title comes from `settings.title` (**Answer card** in English) and, when the host exposes `addComposerPill`, the answer card as a composer pill above the input. It stores unfinished answer drafts in host settings and writes answer progress onto the current composer metadata when that API is present. The card itself is mounted in the pill popover (`client/components/answer-pill-content.tsx`); nothing else mounts it. On load the client seeds `preferences.notificationLanguage` when no value is stored, and it writes the value again when the app language changes or the settings page is opened; a plain connect never overwrites a stored language. `registerUnansweredBadges` adds one workspace-row badge item and one shared count store; the **What I said** sidebar row draws the total from the same store.
 
 `client/components/option-card.tsx` is the card. `client/option-questions.ts` decides which replies are questions. `client/option-session.ts` keeps choices, drafts, and whether a later user message counts as an answer. `client/answer-feed.ts` publishes timeline rows into that session, and the plugin entry calls `startAnswerFeed` for the conversation in front of the user (`history: "tail"`: the pill only needs the newest reply). The same page also feeds `client/answer-context.ts`, which keeps the two grey lines the card shows above the question (see below).
 
@@ -42,9 +42,11 @@ clear-chat/
   server/unanswered-questions.ts   # one latest page per conversation, four read lanes
   server/question-notifications.ts # scan, merge, send, retry budget
   server/question-notification-state.ts
+  server/decision-recall.ts        # per-project index over the decision archive
   shared/question-notifications.ts # rules, identity, text in en / zh-CN / ja
   shared/unanswered-questions.ts
   shared/decision-week.ts    # one local week: grouping, Markdown and CSV
+  shared/decision-recall.ts  # question matching for the "last time" hint
   client/unanswered-badges.ts       # shared count store, workspace mapping, hooks
   client/components/unanswered-badges.tsx
   shared/settings.ts         # host settings schema
@@ -52,6 +54,8 @@ clear-chat/
   client/settings-page.tsx
   client/preferences.ts
   client/components/option-card.tsx
+  client/components/last-decision-hint.tsx
+  client/components/answer-pill-content.tsx
   client/my-messages-decision-week.ts          # one week of decisions, one day read per day
   client/components/my-messages-decision-week.tsx
   client/option-questions.ts
