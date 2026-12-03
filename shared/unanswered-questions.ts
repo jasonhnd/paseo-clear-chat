@@ -290,12 +290,25 @@ export const unansweredQuestionsResultSchema = z.object({
    * without a row has no waiting reply any more; the client may drop its last row.
    */
   checkedConversations: z.array(z.string()).default([]),
+  /**
+   * Every conversation in this answer's candidate window (not archived, not running,
+   * inside the seven-day activity window). A complete answer names the whole window, so a
+   * client row whose conversation is not named has left the directory. Absent on daemons
+   * that predate the field; such an answer must not delete anything.
+   */
+  listedConversations: z.array(z.string()).optional(),
   /** The directory stopped at its page cap, so even the candidate list may be short. */
   directoryPartial: z.boolean().default(false),
   /** The host has no timeline API. */
   unsupported: z.boolean().default(false),
   /** Milliseconds the reads took. */
   readMs: z.number().nonnegative().default(0),
+  /**
+   * The instant (daemon clock) the scan behind this answer started. An answer older than
+   * the one a client already holds must not replace it: a reused or late answer could
+   * otherwise bring back a question the person already answered. Absent on older daemons.
+   */
+  generatedAt: z.number().finite().optional(),
 });
 
 export const historyUnansweredRpc = defineRpc({

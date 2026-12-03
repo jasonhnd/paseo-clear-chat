@@ -171,9 +171,14 @@ let directoryCache = new WeakMap<PaseoApi, { epoch: number; at: number; list: Hi
  * within the same minute; without this each one repeats every timeline read. A caller that
  * just saw a turn end passes `fresh` and always scans. Only a complete listing is kept, so
  * a partial answer is retried on the next request instead of being served for the window.
+ *
+ * A fresh answer replaces the reused one: before that, a turn-end scan removed an answered
+ * question and the next plain poll served the pre-answer copy from this cache, bringing the
+ * question back for up to thirty seconds. Each entry also carries the instant its scan
+ * started, so an older scan that finishes later never overwrites a newer answer.
  */
 export const UNANSWERED_ANSWER_REUSE_MS = 30_000;
-let answerCache = new WeakMap<PaseoApi, { at: number; result: UnansweredQuestionsResult }>();
+let answerCache = new WeakMap<PaseoApi, { at: number; generatedAt: number; result: UnansweredQuestionsResult }>();
 
 interface Loaded {
   /** The question set at the end of the page, or null when the reply is not waiting. */
@@ -233,6 +238,11 @@ export interface UnansweredScanResult {
    * absent has no waiting reply any more; a notifier may release its old identities.
    */
   checkedConversations: string[];
+  /**
+   * Every conversation in this scan's candidate window. A client row whose conversation is
+   * not named here has left the directory (archived, deleted, or older than the window).
+   */
+  listedConversations: string[];
   directoryPartial: boolean;
   unsupported: boolean;
   readMs: number;
@@ -242,6 +252,15 @@ export interface UnansweredScanResult {
    * snapshot; a notifier re-stamps such a reply from a later listing (rule 4).
    */
   listedAt: number | null;
+}
+
+/**
+ * Drop the reused whole answer for one daemon. A turn ending or a person sending a message
+ * makes the cached answer stale at once: the next poll must scan instead of serving the
+ * pre-turn copy.
+ */
+export function invalidateUnansweredAnswerCache(paseo: PaseoApi | null | undefined): void {
+  if (paseo) answerCache.delete(paseo);
 }
 
 /** Test hook: drop every cached conversation, cached answer and in-flight read. */
@@ -520,7 +539,7 @@ export async function scanUnansweredQuestions(
   const agents = paseo?.agents;
   if (!agents || typeof agents.ref !== "function") {
     return {
-      rows: [], unchecked: [], checkedConversations: [],
+      rows: [], unchecked: [], checkedConversations: [], listedConversations: [],
       directoryPartial: false, unsupported: true, readMs: 0, listedAt: null,
     };
   }
@@ -568,6 +587,7 @@ export async function scanUnansweredQuestions(
       rows: [],
       unchecked: [],
       checkedConversations: [],
+      listedConversations: [],
       directoryPartial: true,
       unsupported: false,
       readMs: Math.max(0, now() - started),
@@ -711,6 +731,7 @@ export async function scanUnansweredQuestions(
     rows: sortUnansweredRows(rows),
     unchecked,
     checkedConversations,
+    listedConversations: candidates.map(conversation => conversation.id),
     directoryPartial,
     unsupported: false,
     readMs: Math.max(0, now() - started),
@@ -776,6 +797,9 @@ export function registerUnansweredQuestions(
   try {
     server.handle(historyUnansweredRpc, async (input, context): Promise<UnansweredQuestionsResult> => {
       rememberPaseo(context.paseo);
+      // The instant this answer's scan starts is its freshness stamp. A caller receives the
+      // stamp and a cache hit keeps the stamp of the scan it reuses.
+      const startedAt = now();
       const fresh = input?.fresh === true;
       if (useCache && !fresh) {
         const cached = answerCache.get(context.paseo);
@@ -802,14 +826,22 @@ export function registerUnansweredQuestions(
         })),
         unchecked: scan.unchecked,
         checkedConversations: scan.checkedConversations,
+        listedConversations: scan.listedConversations,
         directoryPartial: scan.directoryPartial,
         unsupported: scan.unsupported,
         readMs: scan.readMs,
+        generatedAt: startedAt,
       };
       // A partial answer is not cached: the next request should retry the listing, not keep
-      // serving an answer that already knows it is short.
-      if (useCache && !fresh && !result.directoryPartial) {
-        answerCache.set(context.paseo, { at: now(), result });
+      // serving an answer that already knows it is short. A fresh answer is cached too: it is
+      // the newest truth, and a plain poll right after it must not serve the pre-answer copy.
+      // Two overlapping scans may finish out of order; only a scan that started after the
+      // stored one may replace it.
+      if (useCache && !result.directoryPartial) {
+        const previous = answerCache.get(context.paseo);
+        if (!previous || previous.generatedAt <= startedAt) {
+          answerCache.set(context.paseo, { at: now(), generatedAt: startedAt, result });
+        }
       }
       return result;
     });

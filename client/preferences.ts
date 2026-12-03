@@ -418,6 +418,16 @@ export function retryEnhancerPreferences(): Promise<void> {
 }
 
 /**
+ * Re-read the host settings without writing anything. A plugin client has no settings
+ * subscription, so a switch another window wrote reaches this one only when it reads again;
+ * the page calls this when it becomes visible. A failed read keeps the last values.
+ */
+export function refreshEnhancerPreferences(): Promise<void> {
+  if (!invoke) return Promise.resolve();
+  return enqueue(values => values);
+}
+
+/**
  * The language a daemon-side notification should be written in, from the app's locale.
  * Paseo has no server-side locale, so a connected client stores this value on the host and
  * the daemon reads it; an unknown locale reads as English.

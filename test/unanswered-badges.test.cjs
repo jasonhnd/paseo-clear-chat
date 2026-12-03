@@ -424,3 +424,159 @@ test("a short directory answer merges the workspace map instead of replacing it"
   assert.equal(store.getSnapshot().workspaces.get("b"), "w2");
   store.stop();
 });
+
+// ---------------------------------------------------------------------------
+// A complete answer names the candidate window; a row whose conversation left it
+// (archived, deleted, or older than seven days) does not survive.
+// ---------------------------------------------------------------------------
+
+test("a complete answer drops a row whose conversation has left the directory", () => {
+  const previous = [PARTIAL_ROW("archived-a")];
+  const merged = badges.mergeUnansweredAnswer(previous, ANSWER([], {
+    checkedConversations: [],
+    listedConversations: [],
+  }));
+  assert.deepEqual(merged.rows, []);
+  assert.equal(merged.stale, false, "a complete answer is not stale");
+});
+
+test("a short directory keeps a row it cannot prove has left", () => {
+  const previous = [PARTIAL_ROW("archived-a")];
+  const merged = badges.mergeUnansweredAnswer(previous, ANSWER([], {
+    checkedConversations: [],
+    listedConversations: [],
+    directoryPartial: true,
+  }));
+  assert.deepEqual(merged.rows.map(row => row.agentId), ["archived-a"]);
+  assert.equal(merged.stale, true);
+});
+
+test("a daemon without a listed set keeps the previous row", () => {
+  const previous = [PARTIAL_ROW("archived-a")];
+  const merged = badges.mergeUnansweredAnswer(previous, ANSWER([], { checkedConversations: [] }));
+  assert.deepEqual(merged.rows.map(row => row.agentId), ["archived-a"]);
+});
+
+test("a listed but unread conversation keeps its row and stays unchecked", () => {
+  const previous = [PARTIAL_ROW("b")];
+  const merged = badges.mergeUnansweredAnswer(previous, ANSWER([], {
+    unchecked: [{ agentId: "b", title: "b" }],
+    checkedConversations: [],
+    listedConversations: ["b"],
+  }));
+  assert.deepEqual(merged.rows.map(row => row.agentId), ["b"]);
+  assert.equal(merged.stale, true);
+});
+
+// ---------------------------------------------------------------------------
+// The scan loop follows the surfaces that show it, not only the sidebar switch.
+// ---------------------------------------------------------------------------
+
+test("the list keeps the store scanning while the sidebar switch is off", async () => {
+  let requests = 0;
+  let enabled = false;
+  const { store, timers } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([ROW("a", 1)]);
+    },
+    isEnabled: () => enabled,
+  });
+  await store.start();
+  assert.equal(requests, 0, "with nothing shown the switch still pauses the scan");
+  const release = store.retain();
+  await store.idle();
+  assert.equal(requests, 1, "a visible unanswered list scans with the switch off");
+  timers.advance(60_000);
+  await store.idle();
+  assert.equal(requests, 2, "the interval keeps running while the list is open");
+  release();
+  timers.advance(60_000);
+  await store.idle();
+  assert.equal(requests, 2, "with no list and the switch off the scan stops");
+  store.stop();
+});
+
+test("turning the switch on after a pause clears frozen rows before the catch-up answer", async () => {
+  let enabled = true;
+  let requests = 0;
+  let gated = false;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const switches = new Set();
+  const { store } = createStore({
+    request: async () => {
+      requests += 1;
+      if (gated) await gate;
+      return RESULT([ROW("a", 1)]);
+    },
+    isEnabled: () => enabled,
+    subscribeEnabled(listener) {
+      switches.add(listener);
+      return () => switches.delete(listener);
+    },
+  });
+  await store.start();
+  assert.equal(store.getSnapshot().rows.length, 1);
+  enabled = false;
+  for (const listener of switches) listener();
+  assert.equal(store.getSnapshot().rows.length, 1, "a paused store keeps its last rows for the hidden counts");
+  gated = true;
+  enabled = true;
+  for (const listener of switches) listener();
+  assert.equal(store.getSnapshot().rows.length, 0, "a frozen count is not shown after the switch comes back");
+  release();
+  await store.idle();
+  assert.equal(store.getSnapshot().rows.length, 1, "the catch-up answer fills the count");
+  assert.equal(requests, 2);
+  store.stop();
+});
+
+test("a visible minute re-reads the settings so a switch written elsewhere hides the counts", async () => {
+  let synced = 0;
+  let enabled = true;
+  const switches = new Set();
+  const { store, timers } = createStore({
+    request: async () => RESULT([ROW("a", 1)]),
+    isEnabled: () => enabled,
+    subscribeEnabled(listener) {
+      switches.add(listener);
+      return () => switches.delete(listener);
+    },
+    async syncPreferences() {
+      synced += 1;
+      enabled = false;
+      for (const listener of switches) listener();
+    },
+  });
+  await store.start();
+  assert.equal(synced, 0, "no settings read on the ordinary scan");
+  timers.advance(60_000);
+  await new Promise(resolve => setImmediate(resolve));
+  await store.idle();
+  assert.equal(synced, 1, "the visible minute picks up a switch written by another window");
+  timers.advance(60_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(synced, 1, "a paused store stops re-reading the settings");
+  store.stop();
+});
+
+test("an answer older than the last one is ignored", async () => {
+  const answers = [
+    { ...RESULT([ROW("a")]), generatedAt: 2_000 },
+    { ...RESULT([ROW("b")]), generatedAt: 1_000 },
+    { ...RESULT([ROW("c")]), generatedAt: 3_000 },
+  ];
+  let index = 0;
+  const { store } = createStore({
+    request: async () => answers[Math.min(index++, answers.length - 1)],
+  });
+  await store.start();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"]);
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"],
+    "a cached answer from before the last one must not bring a row back");
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["c"]);
+  store.stop();
+});

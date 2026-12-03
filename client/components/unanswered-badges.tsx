@@ -14,6 +14,7 @@ import {
   useUnansweredWorkspaceCount,
   type UnansweredBadgeAgentDirectory,
 } from "../unanswered-badges";
+import { refreshEnhancerPreferences } from "../preferences";
 import { historyUnansweredRpc } from "../../shared/unanswered-questions";
 
 /**
@@ -77,6 +78,9 @@ export function registerUnansweredBadges(client: PluginClientContext): () => voi
   const stopStore = startUnansweredBadges({
     request: options => client.rpc(historyUnansweredRpc, options?.fresh === true ? { fresh: true } : {}),
     agents,
+    // A switch written by another window is picked up when this page becomes visible; the
+    // badge then hides without a reload. Same-window toggles already publish at once.
+    syncPreferences: refreshEnhancerPreferences,
   });
   const removeBadge = client.addWorkspaceRowBadgeItem({
     id: "unanswered-questions",

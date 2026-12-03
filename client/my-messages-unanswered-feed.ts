@@ -91,6 +91,9 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       if (shared) {
         // One source per client: the badges' store feeds this block too, with no timer of
         // its own. Its snapshot already carries the unchecked and partial-directory state.
+        // Holding the store keeps its scan alive even when the sidebar switch is off: the
+        // switch hides the counts, not this list.
+        const release = shared.retain();
         active = null;
         let stopped = false;
         const publish = (): void => {
@@ -103,6 +106,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
           stop() {
             stopped = true;
             unsubscribe();
+            release();
           },
         };
       }

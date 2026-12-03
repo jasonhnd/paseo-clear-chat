@@ -51,10 +51,12 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  *    a turn that ended while hidden is remembered and scanned once when the page becomes
  *    visible again. A slow scan does not stack: a refresh requested while one runs is
  *    coalesced into one follow-up.
- * 5. The setting `showUnansweredCounts` (default on) gates both surfaces. While the
- *    settings read is still running nothing is shown and no scan is spent; a failed read
- *    keeps the default. Turning the switch off hides both and stops the interval scan;
- *    turning it on scans once immediately.
+ * 5. The setting `showUnansweredCounts` (default on) gates the two count surfaces only. The
+ *    scan itself follows the surfaces that show it: the switch on, or the "What I said"
+ *    unanswered list mounted (`retain`). With the switch off and no list open the scan stops;
+ *    turning the switch on scans at once and never shows a count frozen from before the
+ *    pause. While the settings read is still running nothing is shown and no scan is spent;
+ *    a failed read keeps the default.
  *
  * Known limits, all inherited from the shared list unless noted:
  *
@@ -183,8 +185,11 @@ export interface MergedUnansweredAnswer {
 /**
  * Merge one answer into the last good rows. A conversation whose page was read successfully
  * and now has no waiting reply is the only one that loses its row; a conversation the answer
- * did not check (budget, failed read, partial directory) keeps the row it had. An answer from
- * a daemon that does not name checked conversations is treated as complete, as before.
+ * did not check (budget, failed read, partial directory) keeps the row it had. When a
+ * complete answer names its candidate window, a row whose conversation is not named has left
+ * the directory - archived, deleted, or outside the seven-day window - and is dropped. An
+ * answer from a daemon that does not name checked conversations is treated as complete, as
+ * before; one that does not name a listed set never deletes anything.
  */
 export function mergeUnansweredAnswer(
   previous: readonly UnansweredQuestionRow[],
@@ -194,10 +199,16 @@ export function mergeUnansweredAnswer(
   const checked = Array.isArray(result.checkedConversations)
     ? new Set(result.checkedConversations)
     : null;
+  const listed = !result.directoryPartial && Array.isArray(result.listedConversations)
+    ? new Set(result.listedConversations)
+    : null;
   const merged: UnansweredQuestionRow[] = [...result.rows];
   if (checked !== null) {
     for (const row of previous) {
       if (incomingIds.has(row.agentId) || checked.has(row.agentId)) continue;
+      // A complete answer names every conversation in its candidate window. A row it does
+      // not name belongs to a conversation that is no longer in the directory.
+      if (listed !== null && !listed.has(row.agentId)) continue;
       merged.push(row);
     }
   }
@@ -220,6 +231,12 @@ export interface UnansweredBadgeStoreOptions {
   /** The switch, read at every decision; defaults to the stored preference. */
   isEnabled?: () => boolean;
   subscribeEnabled?: (listener: () => void) => () => void;
+  /**
+   * Re-reads the host settings when the page becomes visible. The host has no settings
+   * subscription, so a switch written by another window is otherwise invisible here until
+   * a reload; the next visible moment is the cheap place to pick it up.
+   */
+  syncPreferences?: () => Promise<void>;
   timers?: FeedTimers;
   isDocumentVisible?: () => boolean;
   subscribeVisibility?: (listener: () => void) => () => void;
@@ -232,6 +249,12 @@ export interface UnansweredBadgeStore {
   idle(): Promise<void>;
   /** One scan now, shared with a scan already running. */
   refresh(options?: { fresh?: boolean }): Promise<void>;
+  /**
+   * Registers a surface that shows the unanswered list itself. While at least one is held,
+   * the store keeps scanning even with the sidebar switch off: the switch only hides its
+   * counts, it does not stop the list from following the answers. Returns the release.
+   */
+  retain(): () => void;
   stop(): void;
   subscribe(listener: () => void): () => void;
   getSnapshot(): UnansweredBadgeSnapshot;
@@ -275,6 +298,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   const timers = options.timers ?? currentTimers();
   const visible = options.isDocumentVisible ?? documentIsVisible;
   const subscribeVisibility = options.subscribeVisibility ?? subscribeDocumentVisibility;
+  const syncPreferences = options.syncPreferences ?? null;
   const hasAgentStream = typeof agents?.subscribe === "function";
 
   let snapshot: UnansweredBadgeSnapshot = EMPTY_SNAPSHOT;
@@ -295,6 +319,12 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   let stopVisibilityListener: () => void = () => {};
   /** The last switch value acted on; an unrelated settings write must not trigger a scan. */
   let enabledState = false;
+  /** Surfaces that show the list itself; their presence keeps the scan alive with the switch off. */
+  let demand = 0;
+  /** The scan loop is allowed to run right now (`enabled()` or a held list). */
+  let scanActive = false;
+  /** The freshness stamp of the last answer this store accepted. */
+  let lastAnswerAt = 0;
 
   function emit(
     rows: readonly UnansweredQuestionRow[],
@@ -310,6 +340,20 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       && stale === snapshot.stale && unsupported === snapshot.unsupported) return;
     snapshot = Object.freeze({ rows, unchecked, directoryPartial, workspaces, stale, unsupported });
     for (const listener of [...listeners]) listener();
+  }
+
+  /** The scan runs while its counts are on, or while a surface that shows the list is held. */
+  function scanning(): boolean {
+    return enabled() || demand > 0;
+  }
+
+  /**
+   * Stop showing what a paused store last saw. A count from before the pause is not current:
+   * the switch coming back must not paint it while the catch-up scan runs.
+   */
+  function resetForCatchUp(): void {
+    scanActive = true;
+    emit([], [], false, snapshot.workspaces, false, snapshot.unsupported);
   }
 
   function scheduleTurnEnd(): void {
@@ -403,6 +447,15 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     if (answer.status === "fulfilled") {
       const result = answer.value as UnansweredQuestionsResult | null | undefined;
       if (result && Array.isArray(result.rows)) {
+        const generatedAt = typeof result.generatedAt === "number" && Number.isFinite(result.generatedAt)
+          ? result.generatedAt
+          : null;
+        if (generatedAt !== null && generatedAt < lastAnswerAt) {
+          // An answer older than the one already held is a reused copy, or a scan that
+          // started earlier and finished later. It must not bring an answered question back.
+          return;
+        }
+        if (generatedAt !== null) lastAnswerAt = generatedAt;
         unsupported = result.unsupported === true;
         if (unsupported) {
           rows = [];
@@ -428,7 +481,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
 
   function refresh(options?: { fresh?: boolean }): Promise<void> {
     const fresh = options?.fresh === true;
-    if (!started || stopped || !enabled()) return Promise.resolve();
+    if (!started || stopped || !scanning()) return Promise.resolve();
     if (inFlight !== null) {
       queued = true;
       if (fresh) queuedFresh = true;
@@ -440,7 +493,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
         queued = false;
         const nextFresh = queuedFresh;
         queuedFresh = false;
-        if (!stopped && enabled()) void refresh(nextFresh ? { fresh: true } : undefined);
+        if (!stopped && scanning()) void refresh(nextFresh ? { fresh: true } : undefined);
       }
     });
     inFlight = run;
@@ -454,14 +507,21 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   }
 
   function arm(): void {
-    if (timer !== null || !started || stopped || !enabled()) return;
+    if (timer !== null || !started || stopped || !scanning()) return;
     timer = timers.set(() => {
       timer = null;
       if (stopped) return;
-      if (enabled() && visible()) void refresh();
-      // Keep the cadence even while the page is hidden: the next visible tick scans, and a
-      // visibility change scans immediately.
-      arm();
+      const tick = (): void => {
+        if (stopped) return;
+        if (scanning() && visible()) void refresh();
+        // Keep the cadence even while the page is hidden: the next visible tick scans, and a
+        // visibility change scans immediately.
+        arm();
+      };
+      // A switch another window wrote has no subscription to reach this client. Re-reading
+      // the settings on the visible minute makes the counts disappear without a reload.
+      if (syncPreferences !== null && visible()) void syncPreferences().catch(() => {}).then(tick);
+      else tick();
     }, UNANSWERED_BADGE_REFRESH_MS);
   }
 
@@ -481,19 +541,29 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     if (started) return idle();
     started = true;
     enabledState = enabled();
+    // A list may already be held when a re-registered client starts; its scan begins now.
+    scanActive = scanning();
     stopEnabledListener = subscribeEnabled(() => {
       if (stopped) return;
       const next = enabled();
       if (next === enabledState) return;
       enabledState = next;
       if (!next) {
-        clearTimer();
+        // The counts are hidden, but a mounted list still needs current rows.
+        if (demand === 0) {
+          scanActive = false;
+          clearTimer();
+        }
         return;
       }
-      void refresh();
+      // Turning the switch on must not paint a count frozen from before the pause. If a
+      // mounted list kept scanning, the rows are current and stay.
+      if (!scanActive) resetForCatchUp();
+      scanActive = true;
+      void refresh({ fresh: true });
       arm();
     });
-    stopVisibilityListener = subscribeVisibility(() => {
+    const resumeVisible = (): void => {
       if (stopped || !visible()) return;
       // A turn that ended while hidden is scanned once, with a fresh directory, the moment
       // the page is visible again.
@@ -503,19 +573,52 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
         return;
       }
       void refresh();
+    };
+    stopVisibilityListener = subscribeVisibility(() => {
+      if (stopped || !visible()) return;
+      // A switch written by another window is not visible to this client until it re-reads
+      // the host settings; the moment the page returns is when that write matters. Without
+      // the reader the catch-up scan starts synchronously, so callers can await it.
+      if (syncPreferences === null) {
+        resumeVisible();
+        return;
+      }
+      void syncPreferences().catch(() => {}).then(resumeVisible);
     });
     // Listen before the first listing so a turn that ends during it is not lost. A host that
     // only delivers updates while its own list stream is held still needs the listing below.
     attachAgentEvents();
-    const first = refresh();
+    const first = scanActive ? refresh() : Promise.resolve();
     arm();
     return first;
+  }
+
+  function retain(): () => void {
+    demand += 1;
+    if (started && !stopped && !scanActive) {
+      // The list was mounted after a pause: its first frame must not show pre-pause rows.
+      resetForCatchUp();
+      void refresh({ fresh: true });
+      arm();
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      demand = Math.max(0, demand - 1);
+      if (demand === 0 && !enabled()) {
+        scanActive = false;
+        clearTimer();
+      }
+    };
   }
 
   function stop(): void {
     if (stopped) return;
     stopped = true;
     started = false;
+    demand = 0;
+    scanActive = false;
     clearTimer();
     if (turnEndTimer !== null) {
       timers.clear(turnEndTimer);
@@ -541,6 +644,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     start,
     idle,
     refresh,
+    retain,
     stop,
     subscribe,
     getSnapshot: () => snapshot,

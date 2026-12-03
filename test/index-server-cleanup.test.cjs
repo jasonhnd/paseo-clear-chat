@@ -45,9 +45,9 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   // A migration on a fresh home is expected to say what it did; keep the run quiet.
   console.warn = () => {};
 
-  let removed = false;
+  let removed = 0;
   const hooks = [];
-  let hookHandler = null;
+  const hookHandlers = new Map();
   const cleanup = server.default({
     registerSettings: () => ({
       read: async () => ({ status: "invalid", revision: "0", error: "not read here" }),
@@ -55,19 +55,25 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
     handle: () => {},
     addHook(name, handler) {
       hooks.push(name);
-      hookHandler = handler;
-      return () => { removed = true; };
+      hookHandlers.set(name, handler);
+      return () => { removed += 1; };
     },
   });
 
-  assert.deepEqual(hooks, ["agent.turn.after"]);
+  assert.deepEqual(hooks, ["agent.turn.before", "agent.turn.after", "agent.archive.after"],
+    "a turn start, a turn end and an archive each drop the reused answer");
   assert.deepEqual(scheduled, [60_000, 15_000],
     "the archive waits a minute and the first question scan fifteen seconds");
   assert.equal(typeof cleanup, "function");
 
   // A child or background agent's turn adds no scan; a top-level turn adds one 2s scan.
   const turnContext = { paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } } };
+  const hookHandler = hookHandlers.get("agent.turn.after");
   assert.equal(typeof hookHandler, "function");
+  // A turn start also invalidates the reused answer; it cannot take this test down.
+  await hookHandlers.get("agent.turn.before")({ agent: { id: "top" }, turnId: null }, turnContext);
+  await hookHandlers.get("agent.archive.after")({ agent: { id: "top" }, archivedAt: new Date().toISOString() }, turnContext);
+  assert.equal(scheduled.length, 2, "neither invalidation schedules a scan");
   await hookHandler({ agent: { id: "child", parentAgentId: "parent", background: false } }, turnContext);
   assert.equal(scheduled.length, 2, "a child agent's turn does not schedule a scan");
   await hookHandler({ agent: { id: "helper", parentAgentId: null, background: true } }, turnContext);
@@ -81,7 +87,7 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   assert.notEqual(handle.currentPaseo(), null);
 
   cleanup();
-  assert.equal(removed, true, "the hook registration was removed");
+  assert.equal(removed, 3, "all three hook registrations were removed");
   assert.deepEqual(cleared, [{ stub: 1 }, { stub: 2 }, { stub: 3 }],
     "the archive timer, the loop timer and the turn-end timer were all cleared");
   assert.equal(handle.currentPaseo(), null, "the host handle did not outlive the plugin");

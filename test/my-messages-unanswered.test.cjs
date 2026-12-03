@@ -1511,3 +1511,51 @@ test("the narrow layout keeps the block at the top without changing the page mod
   assert.ok(fixture.one(tree, "my-messages-calendar-page-scroll"));
   assert.ok(fixture.one(tree, "my-messages-calendar-body"));
 });
+
+// ---------------------------------------------------------------------------
+// The answer names the candidate window, and a fresh scan replaces the reused one.
+// ---------------------------------------------------------------------------
+
+test("a complete answer names the candidate window so rows that left it can be dropped", async () => {
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-old", tail([assistantRow(TWO, NOW - 8 * DAY)])],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-a"),
+    conversation("agent-old", { updatedAt: iso(NOW - 8 * DAY), lastUserMessageAt: iso(NOW - 8 * DAY) }),
+  ], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.listedConversations, ["agent-a"],
+    "the window names only the conversations this answer considered");
+  assert.equal(answer.directoryPartial, false);
+  assert.equal(typeof answer.generatedAt, "number");
+});
+
+test("a fresh answer replaces the reused one, so an answered question cannot come back", async () => {
+  let pageValue = tail([assistantRow(SINGLE, NOW - 5 * MINUTE)]);
+  const pages = new Map([["agent-a", () => pageValue]]);
+  const paseo = fakePaseo([conversation("agent-a")], pages);
+  let clock = NOW;
+  const handler = unansweredHandler({ now: () => clock, cache: true });
+
+  const first = await handler({}, { paseo });
+  assert.equal(first.rows.length, 1);
+  const firstGeneratedAt = first.generatedAt;
+
+  // The person answers; the host page now ends with their message.
+  pageValue = tail([
+    assistantRow(SINGLE, NOW - 5 * MINUTE),
+    userRow("1A", NOW - MINUTE),
+  ]);
+  clock = NOW + 2_000;
+  const fresh = await handler({ fresh: true }, { paseo });
+  assert.equal(fresh.rows.length, 0, "the turn-end scan sees the answer");
+  assert.ok(fresh.generatedAt > firstGeneratedAt);
+
+  clock = NOW + 12_000;
+  const later = await handler({}, { paseo });
+  assert.equal(later.rows.length, 0, "the reused answer is the fresh one, not the pre-answer one");
+  assert.equal(later.generatedAt, fresh.generatedAt, "a cache hit keeps the answering scan's instant");
+});

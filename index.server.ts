@@ -5,6 +5,7 @@ import { archiveRecent } from "./server/background-archive";
 import { startArchiveScheduler } from "./server/archive-scheduler";
 import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
+import { invalidateUnansweredAnswerCache } from "./server/unanswered-questions";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { questionNotificationStateFile } from "./server/question-notification-state";
@@ -46,18 +47,38 @@ function registerServer(server: PluginServerContext) {
   // A turn is the other place the host hands the plugin its API. Remembering it lets the
   // background run archive without a screen having been opened; a host without lifecycle
   // hooks simply starts the background run after the first history call instead.
-  let removeHook: (() => void) | null = null;
+  //
+  // The same hooks drop the reused `history.unanswered` answer: a message the person sends
+  // or a turn that ends changes what is waiting, so the next poll must scan rather than
+  // serve the copy from before that turn. An archive removes a conversation from scope too.
+  const removeHooks: (() => void)[] = [];
   try {
-    removeHook = server.addHook("agent.turn.after", async (event, context) => {
+    removeHooks.push(server.addHook("agent.turn.before", async (_event, context) => {
       rememberPaseo(context.paseo);
+      invalidateUnansweredAnswerCache(context.paseo);
+    }));
+  } catch {
+    // No lifecycle hooks on this host; the RPC path still remembers its own context.
+  }
+  try {
+    removeHooks.push(server.addHook("agent.turn.after", async (event, context) => {
+      rememberPaseo(context.paseo);
+      invalidateUnansweredAnswerCache(context.paseo);
       // A child or background agent works for its parent conversation: its turn cannot ask
       // the person a question of its own, so it must not add a scan.
       const agent = event?.agent;
       if (agent && (agent.parentAgentId || agent.background)) return;
       notifications.scheduleSoon(agent?.id);
-    });
+    }));
   } catch {
     // No lifecycle hooks on this host; the RPC path still remembers its own context.
+  }
+  try {
+    removeHooks.push(server.addHook("agent.archive.after", async (_event, context) => {
+      invalidateUnansweredAnswerCache(context.paseo);
+    }));
+  } catch {
+    // No archive hook on this host; the next scan still omits the archived conversation.
   }
   // Scheduling only: nothing is read while the plugin is still starting, and a failure inside
   // a run is logged by the scheduler rather than thrown into the host.
@@ -71,7 +92,7 @@ function registerServer(server: PluginServerContext) {
   return () => {
     scheduler.stop();
     notifications.stop();
-    if (typeof removeHook === "function") {
+    for (const removeHook of removeHooks) {
       try {
         removeHook();
       } catch {
