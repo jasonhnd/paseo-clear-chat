@@ -1045,10 +1045,15 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
       else delete choices[questionIndex];
       const customConfirmed = { ...snapshot.customConfirmed };
       delete customConfirmed[questionIndex];
-      const cleared = clearedDraftChoices.get(answerDraftKey(agentId, snapshot.at));
-      if (next.length && cleared) {
+      const draftKey = answerDraftKey(agentId, snapshot.at);
+      const cleared = clearedDraftChoices.get(draftKey) ?? new Set<number>();
+      if (next.length) {
         cleared.delete(questionIndex);
-        if (cleared.size === 0) clearedDraftChoices.delete(answerDraftKey(agentId, snapshot.at));
+        if (cleared.size === 0) clearedDraftChoices.delete(draftKey);
+      } else {
+        // The last letter was unticked. A late draft must not paint it back.
+        cleared.add(questionIndex);
+        clearedDraftChoices.set(draftKey, cleared);
       }
       return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false } };
     }

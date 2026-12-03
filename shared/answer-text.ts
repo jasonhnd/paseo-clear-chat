@@ -6,7 +6,10 @@
  * Summary (the full statement is "Answer text grammar" in `docs/DEVELOPMENT.md`):
  *
  * - An answer token is a question number (1–2 digits, ASCII or full-width), an optional
- *   list-punctuation gap, and one A–Z letter. The letter ends at the next character.
+ *   list-punctuation gap, and one A–Z letter. Full-width digits (U+FF10–U+FF19) and
+ *   full-width Latin letters fold to ASCII before the card or the ledger reads them,
+ *   the same fold main's ledger already uses: `２` is 2 and `Ｂ` is B. A full-width
+ *   comma does not become an ASCII comma. The letter ends at the next character.
  *   A following Latin letter means the letter started a word (`1A,Cs`, `1About`): not an answer.
  * - Between tokens the ledger still accepts main's separators, including the ideographic
  *   space U+3000, newlines, and `1A, 2B`.
@@ -18,9 +21,14 @@
  *   `1A, B is better`, `1A, B 是更好的选择`, `1A, Cost matters` and `1A,Cs` are a single
  *   letter plus a note. A duplicate letter aborts the run. Without a card (no option
  *   list) a comma run is never multiple.
- * - The card restores a hand-typed message only when it is nothing but those tokens.
- *   A parenthetical, trailing prose, or other punctuation leaves the card unselected,
- *   exactly as main did. `1A, 2B` / `1A,2B` and a conservative run are the two extensions.
+ * - The card restores a hand-typed message only when it is nothing but those tokens,
+ *   full-width digits and letters included, so `１Ａ ２Ｂ` and `1A,C ２Ｂ` select the
+ *   same answers the ledger records. Main's card matched ASCII only and left a
+ *   full-width number unselected. A parenthetical, trailing prose, or other punctuation
+ *   leaves the card unselected, exactly as main did. `1A, 2B` / `1A,2B` and a
+ *   conservative run are the two extensions. A conservative run is an answer shape
+ *   only when this tokenizer restores the whole message. Leftover text (`1A,C hello`)
+ *   is not an answer shape, and a prefix run cannot lock an empty card.
  * - A note in parentheses uses main's depth scan (a backslash is an ordinary character).
  *   The formatter escapes a note only when its parentheses are unbalanced, and the reader
  *   decodes that form only when it closes later than main's scan and re-encodes to the
@@ -288,8 +296,14 @@ function readCardToken(value: string, index: number, questions: readonly CardQue
  * Extensions main's split does not restore: a comma before the next question number,
  * and a conservative multiple run. Anything else returns null so the caller keeps main.
  */
+/** Full-width digits and Latin letters fold to ASCII. A full-width comma is left alone. */
+function foldFullWidth(text: string): string {
+  return text.replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10))
+    .replace(/[Ａ-Ｚａ-ｚ]/g, letter => normalizedLetter(letter));
+}
+
 function extendedCardChoices(text: string, questions: readonly CardQuestionRef[]): Record<number, string> | null {
-  const value = text.trim().toUpperCase();
+  const value = foldFullWidth(text.trim()).toUpperCase();
   if (!value) return null;
   const choices: Record<number, string> = {};
   let cursor = 0;
@@ -325,12 +339,13 @@ export function matchCardChoices(text: string, questions: readonly CardQuestionR
 }
 
 /**
- * Main's answer-shape test, byte for byte, plus a conservative run main's punctuation
- * strip does not see (`1A,C`). A comma-prose sentence stays shaped exactly when main shaped it.
+ * Main's answer-shape test, byte for byte. A conservative run is a shape only when
+ * `questions` are supplied and this tokenizer restores the whole message. A prefix
+ * such as `1A,C` inside `1A,C hello` is not a shape, so it cannot lock an empty card.
  */
-export function containsAnswerShape(text: string): boolean {
+export function containsAnswerShape(text: string, questions?: readonly CardQuestionRef[]): boolean {
   const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
   if (/^(?:[A-Z]?\d+[A-H](?:\s+|$))+/i.test(firstLine.trim())) return true;
   if (text.split(/\s+/).some(raw => /^[A-Z]?[0-9]+[A-H]$/i.test(raw.replace(/^[.,;:!?()[\]"']+|[.,;:!?()[\]"']+$/g, "")))) return true;
-  return /(?:^|\s)[0-9]{1,2}[A-H](?:, ?[A-H])+(?=$|[\s(（])/i.test(text.trim());
+  return questions !== undefined && questions.length > 0 && Object.keys(matchCardChoices(text, questions)).length > 0;
 }

@@ -226,6 +226,31 @@ test("the decision card in \"What I said\" shows both letters", t => {
   assert.equal(h.text(byId(h, tree, "my-messages-decision-choice")), "You chose A, C: Build; Tests");
 });
 
+test("unticking the last letter blocks a late draft from painting it back", t => {
+  const h = createToolHarness("web", { width: 390, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  let ready = false;
+  const stored = { schema: 1, choices: { 0: "C", 1: "A" }, customDrafts: {}, customOpen: {}, activeQuestion: 0, multi: { 0: true } };
+  s.setAnswerDraftStore({
+    read: () => { if (!ready) throw new Error("not ready"); return stored; },
+    write: () => {},
+    clear: () => {},
+  });
+  t.after(() => s.setAnswerDraftStore(null));
+  s.publishAssistantReply("a", { at: 10, text: plain });
+  s.toggleMulti("a", 0, 10);
+  s.choose("a", 0, "A", 10);
+  s.choose("a", 0, "A", 10);
+  assert.equal(s.getOptionSessionAt("a", 10).choices[0], undefined);
+  ready = true;
+  s.publishAssistantReply("a", { at: 11, text: "later" });
+  const card = s.getOptionSessionAt("a", 10);
+  assert.equal(card.choices[0], undefined, "a late draft must not paint the cleared letter back");
+  assert.equal(card.choices[1], "A", "an untouched question is still restored");
+  assert.equal(card.readOnly, false);
+});
+
 test("the last-time hint names every letter of a multiple answer", async t => {
   const h = createToolHarness("ios", {
     width: 390,

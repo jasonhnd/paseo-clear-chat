@@ -7,6 +7,7 @@ const { createTsModules } = require("./helpers/ts-modules.cjs");
 const repositoryRoot = resolve(__dirname, "..");
 const modules = createTsModules();
 const ledger = modules.load(join(repositoryRoot, "shared/decision-ledger.ts"));
+const answer = modules.load(join(repositoryRoot, "shared/answer-text.ts"));
 const questions = modules.load(join(repositoryRoot, "shared/option-questions.ts"));
 const history = modules.load(join(repositoryRoot, "client/option-custom-history.ts"));
 
@@ -130,6 +131,9 @@ const rows = [
   { n: 61, card: "plain", text: "1A, B\n是更好的选择", ledger: [[1, "A", null, "B\n是更好的选择"]], choices: {} },
   { n: 62, card: "mixed", text: "2A,C 1B", ledger: [[2, "A", ["A", "C"], null], [1, "B", null, null]], choices: { 1: "A,C", 0: "B" }, multiOn: [1] },
   { n: 63, card: "plain", text: "1A,C (cheap) 2B", ledger: [[1, "A", ["A", "C"], "cheap"], [2, "B", null, null]], choices: {} },
+  { n: 64, card: "plain", text: "1A,C ２Ｂ", ledger: [[1, "A", ["A", "C"], null], [2, "B", null, null]], choices: { 0: "A,C", 1: "B" }, multiOn: [0] },
+  { n: 65, card: "plain", text: "１Ａ,C", ledger: [[1, "A", ["A", "C"], null]], choices: { 0: "A,C" }, multiOn: [0] },
+  { n: 66, card: "plain", text: "１Ａ ２Ｂ", ledger: [[1, "A", null, null], [2, "B", null, null]], choices: { 0: "A", 1: "B" } },
 ];
 
 function ledgerOf(reply, text) {
@@ -231,4 +235,18 @@ test("single mode sends the first letter and an echo does not paint an unsent ch
   assert.equal(settled.choices[0], "A");
   assert.equal(settled.choices[1], undefined);
   assert.equal(settled.answeredText, "1A");
+});
+
+test("a comma run is an answer shape only when the tokenizer restores the whole message", () => {
+  const offered = [
+    { identifier: "1", letters: ["A", "B", "C"] },
+    { identifier: "2", letters: ["A", "B"] },
+  ];
+  assert.equal(answer.containsAnswerShape("1A,C hello"), false);
+  assert.equal(answer.containsAnswerShape("1A,C ２Ｂ"), false, "a prefix run is not a shape until the whole message restores");
+  assert.equal(answer.containsAnswerShape("1A,C ２Ｂ", offered), true);
+  assert.equal(answer.containsAnswerShape("use 1A for now"), true);
+  assert.deepEqual(answer.matchCardChoices("1A,C ２Ｂ", offered), { 0: "A,C", 1: "B" });
+  assert.deepEqual(answer.matchCardChoices("１Ａ,C", offered), { 0: "A,C" });
+  assert.deepEqual(answer.matchCardChoices("１Ａ ２Ｂ", offered), { 0: "A", 1: "B" });
 });
