@@ -3,6 +3,7 @@ import {
   optionLine,
   parseOptionQuestions,
   questionNumber,
+  unescapeCustomContent,
   type OptionChoice,
   type OptionQuestionSet,
 } from "./option-questions";
@@ -232,16 +233,31 @@ function parenthesized(value: string, index: number): { note: string; next: numb
   }
   const open = value[cursor];
   if (open !== "(" && open !== "（") return null;
-  const close = open === "(" ? ")" : "）";
   // The note may hold brackets of its own (`(keep (old) plan)`); the one that closes the
   // note is the one that takes the depth back to zero, not the first one after the letter.
+  // A backslash escapes `(`, `)`, `（`, `）` or `\`, so a note's own parentheses survive
+  // without ending it early (the card writes notes that way).
   let depth = 0;
+  let note = "";
   for (let end = cursor; end < value.length; end += 1) {
-    const char = value[end];
-    if (char === "(" || char === "（") depth += 1;
-    else if (char === ")" || char === "）") {
+    const char = value[end]!;
+    if (char === "\\" && end + 1 < value.length) {
+      const next = value[end + 1]!;
+      if (next === "(" || next === ")" || next === "（" || next === "）" || next === "\\") {
+        note += next;
+        end += 1;
+        continue;
+      }
+    }
+    if (char === "(" || char === "（") {
+      depth += 1;
+      if (depth > 1) note += char;
+    } else if (char === ")" || char === "）") {
       depth -= 1;
-      if (depth === 0) return { note: value.slice(cursor + 1, end).trim(), next: end + 1 };
+      if (depth === 0) return { note: note.trim(), next: end + 1 };
+      note += char;
+    } else if (end > cursor) {
+      note += char;
     }
   }
   return null;
@@ -260,7 +276,7 @@ function customBlocksOf(value: string): Map<string, string> | null {
   const blocks = new Map<string, string>();
   for (const match of body.matchAll(pattern)) {
     const number = match[1]!.replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10));
-    const content = match[3]!.trim();
+    const content = unescapeCustomContent(match[3]!.trim());
     if (content) blocks.set(`${Number(number)}${normalizedLetter(match[2]!)}`, content);
   }
   return blocks.size > 0 ? blocks : null;
@@ -290,6 +306,8 @@ function scanAnswers(value: string, blocks: Map<string, string> | null): { parts
     const letter = letterAt(value, letterStart);
     if (!letter) break;
     // A multiple answer writes `1A,C`: a comma run of letters after the question number.
+    // A comma followed by a letter that starts a word is prose (`1A, Cost matters`,
+    // `1A,Cs`), so that comma stays in the message instead of being consumed.
     const letters = [letter];
     let after = letterStart + 1;
     while (value[after] === ",") {
@@ -297,7 +315,9 @@ function scanAnswers(value: string, blocks: Map<string, string> | null): { parts
       while (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\u3000") cursor += 1;
       const next = letterAt(value, cursor);
       if (!next) break;
-      letters.push(next);
+      const afterNext = value[cursor + 1];
+      if (afterNext !== undefined && LATIN.test(afterNext)) break;
+      if (!letters.includes(next)) letters.push(next);
       after = cursor + 1;
     }
     // Rule 2: the letter may not run into another Latin letter - that is the start of a word.

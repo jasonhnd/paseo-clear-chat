@@ -1,4 +1,4 @@
-import { choiceLetters, formatOptionAnswer, questionNumber, type OptionChoice, type OptionQuestion, type OptionQuestionSet } from './option-questions';
+import { choiceLetters, escapeCustomContent, formatOptionAnswer, questionNumber, type OptionChoice, type OptionQuestion, type OptionQuestionSet } from './option-questions';
 
 export type ConfirmedOptionAnswer =
   | ({ kind: 'option' } & OptionChoice)
@@ -38,7 +38,7 @@ export function formatCustomAnswers(
       if (answer.note?.trim()) hasOrdinaryNote = true;
     } else if (answer.kind === 'custom') {
       if (answer.letter !== customAnswerLetter(question) || typeof answer.content !== 'string' || !answer.content.trim()) return null;
-      blocks.push(`${token}：\n${answer.content}`);
+      blocks.push(`${token}：\n${escapeCustomContent(answer.content)}`);
     } else {
       return null;
     }

@@ -172,6 +172,7 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
   for (const section of sections) {
     const options: OptionQuestion['options'] = [];
     const before: string[] = [];
+    const after: string[] = [];
     const optionLines: string[][] = [];
     let optionStarted = false;
     let continuation = false;
@@ -195,17 +196,23 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
         continuation = false;
       } else if (continuation) {
         optionLines[optionLines.length - 1]!.push(line.text.trim());
+      } else {
+        // A standalone line after the options may be this question's instruction
+        // (`Select all that apply.`), not an option continuation.
+        after.push(line.text.trim());
       }
     }
     if (invalid || options.length < 2) continue;
     for (let index = 0; index < options.length; index++) options[index]!.text = optionLines[index]!.join('\n');
     const questionText = before.join('\n').trim();
+    const instruction = after.find(line => /^(?:[-*]\s*)?(?:please\s+)?(?:select|choose|check|tick|pick)\b/i.test(line)
+      || /^(?:可多选|多选|複数選択|すべて選んで|いくつでも選)/.test(line));
     const question: OptionQuestion = {
       number: section.number,
       title: firstSentence(questionText),
       text: questionText,
       options,
-      multi: multiSelectQuestion(questionText),
+      multi: multiSelectQuestion(instruction ? `${questionText}\n${instruction}` : questionText),
     };
     let recommended = options.find((_, index) => optionLines[index]!.some(line => /(?:(?<!不)推荐|推奨|(?<!\bnot[ \t]+)(?<![\w-])recommended\b)(?=[ \t]*(?:[)）,，.。!！]|$))/i.test(line)));
     if (!recommended) {
@@ -264,10 +271,22 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
  * Question wording that asks for more than one option. This is only a default: the card also
  * offers a per-question Multiple switch, because real agents do not use one fixed phrase.
  * The patterns are deliberately whole-phrase: `all of these` or a bare `all` is not enough.
+ * A negated phrase (`Do not select multiple options`, `不要多选`) is an instruction not to,
+ * so it does not turn Multiple on.
  */
+const MULTI_WORDING = /select all that apply|choose all that apply|check all that apply|tick all that apply|all that apply|choose all\b|select all\b|select multiple|multiple (?:answers|choices|options)|multi-?select|可多选|多选|多项选择|複数選択|複数回答|すべて選んで|いくつでも選/;
+
 export function multiSelectQuestion(text: string): boolean {
   const value = text.normalize("NFKC").toLowerCase();
-  return /select all that apply|choose all that apply|check all that apply|tick all that apply|all that apply|choose all\b|select all\b|select multiple|multiple (?:answers|choices|options)|multi-?select|可多选|多选|多项选择|複数選択|複数回答|すべて選んで|いくつでも選/.test(value);
+  const pattern = new RegExp(MULTI_WORDING.source, "g");
+  for (const match of value.matchAll(pattern)) {
+    const before = value.slice(Math.max(0, match.index - 32), match.index);
+    // Only a negation in the same sentence suppresses the phrase; an earlier sentence
+    // (`… not want? Select all that apply.`) still asks for several answers.
+    if (/(?:\b(?:do not|don't|doesn't|never|avoid|not)\b|不要|请勿|不能|不得|禁止|别)[^.!?\n]{0,24}$/i.test(before)) continue;
+    return true;
+  }
+  return false;
 }
 
 export function questionNumber(set: OptionQuestionSet, index: number): number {
@@ -293,6 +312,50 @@ function offeredLetters(question: OptionQuestion, value: string): string[] | nul
   return letters.every(letter => question.options.some(option => option.letter === letter)) ? letters : null;
 }
 
+/** A note is free text: escape its parentheses only when they are unbalanced or a
+ * backslash could be mistaken for an escape, so an ordinary balanced note stays verbatim. */
+function escapeNote(note: string): string {
+  let depth = 0;
+  let safe = !note.includes('\\');
+  for (const char of note) {
+    if (char === '(' || char === '（') depth += 1;
+    else if (char === ')' || char === '）') {
+      depth -= 1;
+      if (depth < 0) safe = false;
+    }
+  }
+  if (depth !== 0) safe = false;
+  if (safe) return note;
+  return note.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')
+    .replace(/（/g, '\\（').replace(/）/g, '\\）');
+}
+
+/** ` (note)` with line breaks collapsed; empty when there is no note. */
+function noteSuffix(note?: string): string {
+  const value = note?.replace(/\r\n|\r|\n/g, ' ').trim();
+  return value ? ` (${escapeNote(value)})` : '';
+}
+
+/**
+ * A written answer's body is free text inside a block. A block-looking line
+ * (`2B：` at the start or after a blank line) would start a second answer, so its
+ * full-width colon is escaped. The decoder restores it.
+ */
+const CUSTOM_BLOCK_LINE = /(^|\n\n)([0-9０-９]{1,2}[A-ZＡ-Ｚ])：/g;
+
+export function escapeCustomContent(content: string): string {
+  return content.replace(CUSTOM_BLOCK_LINE, '$1$2\\：');
+}
+
+export function unescapeCustomContent(content: string): string {
+  return content.replace(/(^|\n\n)([0-9０-９]{1,2}[A-ZＡ-Ｚ])\\：/g, '$1$2：');
+}
+
+/** Undo `escapeNote`: backslash-escaped parentheses and backslashes return to themselves. */
+export function unescapeNote(note: string): string {
+  return note.replace(/\\([()（）\\])/g, '$1');
+}
+
 export function formatOptionAnswer(set: OptionQuestionSet, choices: Record<number, OptionChoice | undefined>, legacyIdentifiers = false): string | null {
   const answers: string[] = [];
   for (let index = 0; index < set.questions.length; index++) {
@@ -301,8 +364,7 @@ export function formatOptionAnswer(set: OptionQuestionSet, choices: Record<numbe
     const letters = choice ? offeredLetters(question, choice.letter) : null;
     if (!choice || !letters) return null;
     const prefix = legacyIdentifiers ? String(question.number ?? '') : String(questionNumber(set, index));
-    const note = choice.note?.replace(/\r\n|\r|\n/g, ' ').trim();
-    answers.push(`${prefix}${letters.join(',')}${note ? ` (${note})` : ''}`);
+    answers.push(`${prefix}${letters.join(',')}${noteSuffix(choice.note)}`);
   }
   return answers.join(' ');
 }
@@ -313,8 +375,7 @@ export function formatPartialOptionAnswer(set: OptionQuestionSet, choices: Recor
     const choice = choices[index];
     const letters = choice ? offeredLetters(question, choice.letter) : null;
     if (!choice || !letters) return;
-    const note = choice.note?.replace(/\r\n|\r|\n/g, ' ').trim();
-    answers.push(`${questionNumber(set, index)}${letters.join(',')}${note ? ` (${note})` : ''}`);
+    answers.push(`${questionNumber(set, index)}${letters.join(',')}${noteSuffix(choice.note)}`);
   });
   return answers.length ? answers.join(' ') + ' ' : '';
 }
@@ -357,13 +418,12 @@ export function formatPartialAnswers(set: OptionQuestionSet, choices: Record<num
   const blocks: string[] = [];
   for (const { question, index, choice } of answered) {
     const token = `${questionNumber(set, index)}${choice.letter}`;
-    const note = choice.note?.replace(/\r\n|\r|\n/g, ' ').trim();
     if (choice.content === undefined) {
-      tokens.push(note ? `${token} (${note})` : token);
+      tokens.push(`${token}${noteSuffix(choice.note)}`);
       continue;
     }
     tokens.push(token);
-    blocks.push(`${token}：\n${choice.content.replace(/\r\n|\r|\n/g, '\n').trim()}`);
+    blocks.push(`${token}：\n${escapeCustomContent(choice.content.replace(/\r\n|\r|\n/g, '\n').trim())}`);
   }
   return tokens.length ? `${tokens.join(' ')}\n\n${blocks.join('\n\n')}` : '';
 }

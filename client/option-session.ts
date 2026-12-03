@@ -121,17 +121,15 @@ function booleanRecord(value: unknown): Record<string, boolean> | null {
   return out;
 }
 
-/** A stored Multiple switch record: true entries only, absent when no question is multi. */
+/** A stored Multiple switch record: explicit true and false entries survive a reload. */
 function multiRecordFromDraft(value: unknown): Record<string, boolean> | null {
   if (value === undefined) return {};
-  const record = booleanRecord(value);
-  if (!record) return null;
-  return Object.fromEntries(Object.entries(record).filter(([, on]) => on));
+  return booleanRecord(value);
 }
 
-/** The Multiple switches worth storing: questions that are on, keyed by index. */
+/** The Multiple switches worth storing: every explicit on/off choice, keyed by index. */
 function multiRecord(session: OptionSession): Record<string, boolean> | undefined {
-  const entries = Object.entries(session.multi).filter(([, on]) => on === true).map(([index]) => [index, true] as const);
+  const entries = Object.entries(session.multi).filter(([, on]) => typeof on === "boolean").map(([index, on]) => [index, on] as const);
   return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
@@ -203,20 +201,30 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
     const sent = draft.sentAnswer;
     const choices: Record<number, string | undefined> = {};
     const customConfirmed: Record<number, string> = {};
+    const multi = { ...session.multi };
+    for (const [index, on] of Object.entries(draft.multi ?? {})) {
+      const i = Number(index);
+      if (session.set.questions[i]) multi[i] = on;
+    }
     for (const [index, letter] of Object.entries(sent.choices)) {
       const i = Number(index);
       const question = session.set.questions[i];
       if (!question) continue;
-      const custom = customAnswerLetter(question) === letter && draft.customDrafts[index] !== undefined;
-      if (!custom && !question.options.some(option => option.letter === letter)) continue;
-      choices[i] = letter;
+      const letters = choiceLetters(letter);
+      const custom = letters.length === 1 && customAnswerLetter(question) === letters[0] && draft.customDrafts[index] !== undefined;
       if (custom) {
+        choices[i] = letters[0];
         customConfirmed[i] = draft.customDrafts[index]!;
+        continue;
       }
+      if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) continue;
+      choices[i] = letters.join(",");
+      if (letters.length > 1) multi[i] = true;
     }
     return {
       ...session,
       choices,
+      multi,
       customDrafts: { ...session.customDrafts, ...draft.customDrafts },
       customOpen: { ...session.customOpen, ...draft.customOpen },
       customConfirmed,
@@ -239,6 +247,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   let touched = false;
   const choices = { ...session.choices };
   const multi = { ...session.multi };
+  const customConfirmed = { ...session.customConfirmed };
   for (const [index, letter] of Object.entries(draft.choices)) {
     const i = Number(index);
     if (skipChoices?.has(i) || choices[i] !== undefined || !session.set.questions[i]) continue;
@@ -247,13 +256,14 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
     const letters = choiceLetters(letter);
     if (!custom && (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate)))) continue;
     choices[i] = custom ? letter : letters.join(",");
+    if (custom) customConfirmed[i] = draft.customDrafts[index]!;
     if (!custom && letters.length > 1 && multi[i] !== true) { multi[i] = true; touched = true; }
     touched = true;
   }
   for (const [index, on] of Object.entries(draft.multi ?? {})) {
     const i = Number(index);
-    if (!on || !session.set.questions[i] || multi[i] === true) continue;
-    multi[i] = true;
+    if (!session.set.questions[i] || multi[i] === on) continue;
+    multi[i] = on;
     touched = true;
   }
   const customDrafts = { ...session.customDrafts };
@@ -284,7 +294,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       ? Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([index, letter]) => [Number(index), letter]))
       : undefined;
   return {
-    ...session, choices, multi, customDrafts, customOpen, activeQuestion: active,
+    ...session, choices, multi, customConfirmed, customDrafts, customOpen, activeQuestion: active,
     ...(draft.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: draft.ignoredAnswerTimes } : {}),
     ...(interruptedSend ? {
       interruptedSend: true as const,
@@ -389,8 +399,7 @@ export function setAnswerStatePublisher(publisher: AnswerStatePublisher | null):
 function publishAnswerState(agentId: string, session: OptionSession): void {
   if (!answerStatePublisher) return;
   const total = session.set.questions.length;
-  let answered = 0;
-  for (let i = 0; i < total; i += 1) if (session.choices[i] !== undefined || session.customConfirmed[i] !== undefined) answered += 1;
+  const answered = Object.keys(partialAnswers(session)).length;
   try { answerStatePublisher.publish(agentId, Math.max(0, total - answered), total); } catch { /* A hint must never break the card. */ }
 }
 
@@ -399,7 +408,7 @@ export function initializeAnswerState(agentId: string, at: number): void {
   const session = getOptionSessionAt(agentId, at);
   if (!session || session.readOnly || session.dismissed || !answerStatePublisher?.initialize) return;
   const total = session.set.questions.length;
-  const answered = session.set.questions.filter((_, i) => session.choices[i] !== undefined || session.customConfirmed[i] !== undefined).length;
+  const answered = Object.keys(partialAnswers(session)).length;
   try { answerStatePublisher.initialize(agentId, Math.max(0, total - answered), total); } catch { /* A hint must not break rendering. */ }
 }
 
@@ -714,19 +723,74 @@ function matchTypedChoices(set: OptionQuestionSet, text: string, legacyIdentifie
   const identifiers = set.questions.map((question, i) => String(legacyIdentifiers ? question.number ?? '' : questionNumber(set, i)).toUpperCase());
   if (legacyIdentifiers && (identifiers.some(identifier => !/^(?:[0-9]+|[A-Z][0-9]+)$/.test(identifier))
     || new Set(identifiers).size !== identifiers.length)) return {};
-  const parts = text.trim().toUpperCase().split(/\s+/);
+  const tokens = scanTypedChoiceRun(text);
+  if (!tokens?.length) return {};
   const choices: Record<number, string> = {};
-  for (const part of parts) {
-    const match = /^([A-Z]?[0-9]+)?([A-H](?:,[A-H])*)$/.exec(part);
-    if (!match) return {};
-    const index = match[1] === undefined && set.questions.length === 1 ? 0
-      : identifiers.indexOf(match[1] ?? '');
-    const letters = match[2]!.split(',');
-    if (index < 0 || choices[index] !== undefined || new Set(letters).size !== letters.length
-      || letters.some(letter => !set.questions[index]!.options.some(option => option.letter === letter))) return {};
-    choices[index] = letters.join(',');
+  for (const token of tokens) {
+    const index = token.identifier === undefined && set.questions.length === 1 ? 0
+      : identifiers.indexOf(token.identifier ?? '');
+    if (index < 0 || choices[index] !== undefined
+      || token.letters.some(letter => !set.questions[index]!.options.some(option => option.letter === letter))) return {};
+    choices[index] = token.letters.join(',');
   }
   return choices;
+}
+
+interface TypedChoiceToken {
+  identifier: string | undefined;
+  letters: string[];
+  next: number;
+  /** The token consumed a comma run (`1A,C`), so a following word is a note after it. */
+  commaRun: boolean;
+}
+
+/**
+ * One answer token at `index`: an optional question number (`2`, `A1`), one letter, then
+ * any comma run (`A,C` or `A, C`). A comma followed by a letter that starts a word stays
+ * prose, matching the decision ledger: `1A, Cost matters` is A plus words, not A and C.
+ */
+function readTypedChoiceToken(value: string, index: number): TypedChoiceToken | null {
+  let cursor = index;
+  const identifier = /^(?:[A-Z][0-9]+|[0-9]+)/.exec(value.slice(cursor));
+  if (identifier) cursor += identifier[0].length;
+  const first = /^[A-H]/.exec(value.slice(cursor));
+  if (!first) return null;
+  const letters = [first[0]];
+  cursor += 1;
+  let commaRun = false;
+  while (value[cursor] === ',') {
+    let probe = cursor + 1;
+    while (value[probe] === ' ' || value[probe] === '\t') probe += 1;
+    const next = /^[A-H]/.exec(value.slice(probe));
+    if (!next) break;
+    const after = value[probe + 1];
+    if (after !== undefined && /[A-Za-z]/.test(after)) break;
+    if (!letters.includes(next[0])) letters.push(next[0]);
+    cursor = probe + 1;
+    commaRun = true;
+  }
+  return { identifier: identifier?.[0], letters, next: cursor, commaRun };
+}
+
+/** Read the leading run of answer tokens. Prose after a comma or a comma run is allowed. */
+function scanTypedChoiceRun(text: string): TypedChoiceToken[] | null {
+  const value = text.trim().toUpperCase();
+  const tokens: TypedChoiceToken[] = [];
+  let rest = value;
+  while (rest.length) {
+    const token = readTypedChoiceToken(rest, 0);
+    if (!token) {
+      if (tokens.length && rest.startsWith(',')) break;
+      return null;
+    }
+    const next = rest[token.next];
+    if (next !== undefined && next !== ' ' && next !== '\t' && next !== ',') return null;
+    tokens.push(token);
+    rest = rest.slice(token.next).replace(/^[ \t]+/, '');
+    if (!rest || rest.startsWith(',')) break;
+    if (tokens[tokens.length - 1]!.commaRun && !/^[A-Z]?[0-9]+[A-H]/.test(rest)) break;
+  }
+  return tokens;
 }
 
 /** Detect answer-shaped tokens without guessing intent.
@@ -734,7 +798,8 @@ function matchTypedChoices(set: OptionQuestionSet, text: string, legacyIdentifie
  * 1A or Q2b still counts, including when common punctuation hugs it. */
 function containsAnswerShape(text: string): boolean {
   const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
-  if (/^(?:[A-Z]?\d+[A-H](?:,[A-H])*(?:\s+|$))+/i.test(firstLine.trim())) return true;
+  const run = scanTypedChoiceRun(firstLine);
+  if (run?.some(token => token.identifier !== undefined)) return true;
   return text.split(/\s+/).some(raw => /^[A-Z]?[0-9]+[A-H](?:,[A-H])*$/i.test(raw.replace(/^[.,;:!?()[\]"']+|[.,;:!?()[\]"']+$/g, "")));
 }
 
@@ -1053,8 +1118,9 @@ export function toggleMulti(agentId: string, questionIndex: number, at?: number)
     if (isCardLocked(snapshot) || !question) return snapshot;
     const on = snapshot.multi[questionIndex] === true;
     const multi = { ...snapshot.multi };
-    if (on) delete multi[questionIndex];
-    else multi[questionIndex] = true;
+    // Keep an explicit switch value both ways: a keyword question turned off must not
+    // come back on after a reload, and a plain question turned on must stay on.
+    multi[questionIndex] = !on;
     const choices = { ...snapshot.choices };
     if (on) {
       const chosen = choiceLetters(choices[questionIndex] ?? "");
@@ -1173,11 +1239,38 @@ export function dismiss(agentId: string, at?: number): void {
   void saveDismissedOptionReply(agentId, session.at);
 }
 
+/** The answers a partial send would carry, validated once for the count, the note and the payload. */
+function partialAnswers(snapshot: OptionSession): Record<number, PartialAnswerChoice> {
+  const answers: Record<number, PartialAnswerChoice> = {};
+  snapshot.set.questions.forEach((question, index) => {
+    const letter = snapshot.choices[index];
+    if (letter === undefined) return;
+    const content = snapshot.customConfirmed[index];
+    if (content !== undefined) {
+      const last = question.options[question.options.length - 1];
+      if (!last || letter !== String.fromCharCode(last.letter.charCodeAt(0) + 1) || !content.trim()) return;
+      answers[index] = { letter, content };
+      return;
+    }
+    const letters = choiceLetters(letter);
+    if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) return;
+    answers[index] = { letter, ...(snapshot.notes[index]?.trim() ? { note: snapshot.notes[index] } : {}) };
+  });
+  return answers;
+}
+
 export function missingQuestion(agentId: string, at?: number): number | null {
   const snapshot = sessionForOperation(agentId, at);
   if (!snapshot) return null;
-  const index = snapshot.set.questions.findIndex((_, i) => snapshot.choices[i] === undefined);
+  const answers = partialAnswers(snapshot);
+  const index = snapshot.set.questions.findIndex((_, i) => answers[i] === undefined);
   return index < 0 ? null : index;
+}
+
+/** How many questions a partial send would carry, from the same validated answers. */
+export function answeredQuestionCount(agentId: string, at?: number): number {
+  const snapshot = sessionForOperation(agentId, at);
+  return snapshot ? Object.keys(partialAnswers(snapshot)).length : 0;
 }
 
 function sessionAnswer(snapshot: OptionSession): ReturnType<typeof formatCustomAnswers> {
@@ -1447,16 +1540,7 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
 export function partialAnswerText(agentId: string, at?: number): string | null {
   const session = sessionForOperation(agentId, at);
   if (!session) return null;
-  const answers: Record<number, PartialAnswerChoice> = {};
-  session.set.questions.forEach((_, index) => {
-    const letter = session.choices[index];
-    if (letter === undefined) return;
-    const content = session.customConfirmed[index];
-    answers[index] = content !== undefined
-      ? { letter, content }
-      : { letter, ...(session.notes[index]?.trim() ? { note: session.notes[index] } : {}) };
-  });
-  const text = formatPartialAnswers(session.set, answers);
+  const text = formatPartialAnswers(session.set, partialAnswers(session));
   return text || null;
 }
 

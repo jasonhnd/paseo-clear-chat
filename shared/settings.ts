@@ -79,6 +79,8 @@ export const answerDraftSchema = z.object({
   choices: z.record(z.string(), z.string()).default({}),
   customDrafts: z.record(z.string(), z.string()).default({}),
   customOpen: z.record(z.string(), z.boolean()).default({}),
+  /** Per-question Multiple overrides, explicit `true` and `false`; absent entries use the question's wording. */
+  multi: z.record(z.string(), z.boolean()).optional(),
   activeQuestion: z.number().int().min(0).default(0),
   block: z.string().optional(),
   resumed: z.literal(true).optional(),

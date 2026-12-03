@@ -120,7 +120,7 @@ test("the Multiple switch flips a plain question and keeps the first letter when
   byId(h, tree, "option-row-C").props.onPress();
   assert.equal(s.getOptionSession("a").choices[0], "A,C");
   byId(h, draw(), "option-multi-toggle").props.onPress();
-  assert.equal(s.getOptionSession("a").multi[0], undefined);
+  assert.equal(s.getOptionSession("a").multi[0], false, "the off switch is stored explicitly so a reload cannot turn it back on");
   assert.equal(s.getOptionSession("a").choices[0], "A", "turning Multiple off keeps one valid answer");
 });
 
