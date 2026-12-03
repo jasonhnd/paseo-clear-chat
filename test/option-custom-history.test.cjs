@@ -42,6 +42,9 @@ test("rejects malformed headers, incorrect letters and ordinary-only answers", (
     "1C 2E 3A\n\n2E：\ntext", "1B 2F 3A\n\n2F：\ntext",
     "1B 2E 3A\r\n\r\n2E：\ntext", "1B 2E 3A\n\n2E：\n \t\n　",
   ]) assert.equal(decode(mixed, message), null, message);
+  // A full header with an extra block marker stays rejected; the partial fallback must not swallow it.
+  assert.equal(decode(mixed, "1B 2E 3A\n\n2E：\ntext\n\nA3I：\nextra"), null);
+  assert.equal(decode(mixed, "1B 2E\n\n2E：\ntext\n\nA3I：\nextra"), null);
   // A subset header with a matching block is a partial send: it decodes by question number.
   assert.deepEqual(decode(mixed, "1B 2E\n\n2E：\ntext"), {
     0: { kind: "option", letter: "B" },

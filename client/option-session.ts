@@ -211,10 +211,12 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       const question = session.set.questions[i];
       if (!question) continue;
       const letters = choiceLetters(letter);
-      const custom = letters.length === 1 && customAnswerLetter(question) === letters[0] && draft.customDrafts[index] !== undefined;
+      const draftText = draft.customDrafts[index];
+      const custom = letters.length === 1 && customAnswerLetter(question) === letters[0] && draftText !== undefined;
       if (custom) {
+        if (!draftText.trim()) continue;
         choices[i] = letters[0];
-        customConfirmed[i] = draft.customDrafts[index]!;
+        customConfirmed[i] = draftText;
         continue;
       }
       if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) continue;
@@ -252,12 +254,19 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
     const i = Number(index);
     if (skipChoices?.has(i) || choices[i] !== undefined || !session.set.questions[i]) continue;
     const question = session.set.questions[i]!;
-    const custom = customAnswerLetter(question) === letter && draft.customDrafts[index] !== undefined;
+    const draftText = draft.customDrafts[index];
+    const custom = customAnswerLetter(question) === letter && draftText !== undefined;
     const letters = choiceLetters(letter);
-    if (!custom && (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate)))) continue;
-    choices[i] = custom ? letter : letters.join(",");
-    if (custom) customConfirmed[i] = draft.customDrafts[index]!;
-    if (!custom && letters.length > 1 && multi[i] !== true) { multi[i] = true; touched = true; }
+    if (custom) {
+      if (!draftText.trim()) continue;
+      choices[i] = letter;
+      customConfirmed[i] = draftText;
+      touched = true;
+      continue;
+    }
+    if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) continue;
+    choices[i] = letters.join(",");
+    if (letters.length > 1 && multi[i] !== true) { multi[i] = true; touched = true; }
     touched = true;
   }
   for (const [index, on] of Object.entries(draft.multi ?? {})) {
@@ -763,8 +772,8 @@ function readTypedChoiceToken(value: string, index: number): TypedChoiceToken | 
     while (value[probe] === ' ' || value[probe] === '\t') probe += 1;
     const next = /^[A-H]/.exec(value.slice(probe));
     if (!next) break;
-    const after = value[probe + 1];
-    if (after !== undefined && /[A-Za-z]/.test(after)) break;
+    // `1A,C` and `1A, C` are several letters. `1A,Cs` and `1A, B is better` are a letter plus words.
+    if (commaLetterIsProse(value, probe)) break;
     if (!letters.includes(next[0])) letters.push(next[0]);
     cursor = probe + 1;
     commaRun = true;
@@ -772,7 +781,17 @@ function readTypedChoiceToken(value: string, index: number): TypedChoiceToken | 
   return { identifier: identifier?.[0], letters, next: cursor, commaRun };
 }
 
-/** Read the leading run of answer tokens. Prose after a comma or a comma run is allowed. */
+/** A comma letter that starts a word is prose. A letter, end, or punctuation stays a choice. */
+function commaLetterIsProse(value: string, letterIndex: number): boolean {
+  const after = value[letterIndex + 1];
+  if (after !== undefined && /[A-Za-z]/.test(after)) return true;
+  if (after !== ' ' && after !== '\t' && after !== '\n' && after !== '\r') return false;
+  let cursor = letterIndex + 1;
+  while (value[cursor] === ' ' || value[cursor] === '\t' || value[cursor] === '\n' || value[cursor] === '\r') cursor += 1;
+  return /^[A-Z]{2}/.test(value.slice(cursor));
+}
+
+/** Read the leading run of answer tokens. A newline separates tokens, the same as a space. */
 function scanTypedChoiceRun(text: string): TypedChoiceToken[] | null {
   const value = text.trim().toUpperCase();
   const tokens: TypedChoiceToken[] = [];
@@ -784,11 +803,20 @@ function scanTypedChoiceRun(text: string): TypedChoiceToken[] | null {
       return null;
     }
     const next = rest[token.next];
-    if (next !== undefined && next !== ' ' && next !== '\t' && next !== ',') return null;
+    if (next !== undefined && !/[ \t\r\n,]/.test(next)) return null;
     tokens.push(token);
-    rest = rest.slice(token.next).replace(/^[ \t]+/, '');
-    if (!rest || rest.startsWith(',')) break;
-    if (tokens[tokens.length - 1]!.commaRun && !/^[A-Z]?[0-9]+[A-H]/.test(rest)) break;
+    rest = rest.slice(token.next).replace(/^[ \t\r\n]+/, '');
+    if (!rest) break;
+    // `1A, 2B` is the next question. `1A, Cost matters` stops so the words stay a note.
+    if (rest.startsWith(',')) {
+      const afterComma = rest.slice(1).replace(/^[ \t\r\n]+/, '');
+      if (/^(?:[A-Z][0-9]+|[0-9]+)[A-H]/.test(afterComma)) {
+        rest = afterComma;
+        continue;
+      }
+      break;
+    }
+    if (tokens[tokens.length - 1]!.commaRun && !/^(?:[A-Z][0-9]+|[0-9]+)[A-H]/.test(rest)) break;
   }
   return tokens;
 }
@@ -980,6 +1008,7 @@ function reconcileAnswers(agentId: string): boolean {
       const choices: Record<number, string> = {};
       const customConfirmed: Record<number, string> = {};
       const customOpen: Record<number, boolean> = {};
+      const notes: Record<number, string> = {};
       if (restored) {
         for (const [index, value] of Object.entries(restored)) {
           const i = Number(index);
@@ -987,6 +1016,8 @@ function reconcileAnswers(agentId: string): boolean {
           if (value.kind === "custom") {
             customConfirmed[i] = value.content;
             customOpen[i] = true;
+          } else if (value.note) {
+            notes[i] = value.note;
           }
         }
       }
@@ -999,7 +1030,7 @@ function reconcileAnswers(agentId: string): boolean {
         ...session,
         choices: sent ? session.choices : restoredChoices,
         multi: { ...session.multi, ...answerMulti },
-        notes: restored ? {} : session.notes,
+        notes: restored ? notes : session.notes,
         customConfirmed: sent ? session.customConfirmed : customConfirmed,
         customDrafts: sent ? session.customDrafts : restored ? { ...customConfirmed } : session.answerAt === null && session.answeredText === null ? session.customDrafts : {},
         customOpen: sent ? session.customOpen : customOpen,
@@ -1259,6 +1290,11 @@ function partialAnswers(snapshot: OptionSession): Record<number, PartialAnswerCh
   return answers;
 }
 
+/** Choices a send may freeze: the same validated answers the count and the message use. */
+function validatedChoices(snapshot: OptionSession): Record<number, string> {
+  return Object.fromEntries(Object.entries(partialAnswers(snapshot)).map(([index, choice]) => [Number(index), choice.letter]));
+}
+
 export function missingQuestion(agentId: string, at?: number): number | null {
   const snapshot = sessionForOperation(agentId, at);
   if (!snapshot) return null;
@@ -1271,6 +1307,14 @@ export function missingQuestion(agentId: string, at?: number): number | null {
 export function answeredQuestionCount(agentId: string, at?: number): number {
   const snapshot = sessionForOperation(agentId, at);
   return snapshot ? Object.keys(partialAnswers(snapshot)).length : 0;
+}
+
+/** Question numbers a partial send would leave off, from the same validated answers. */
+export function unansweredQuestionNumbers(agentId: string, at?: number): number[] {
+  const snapshot = sessionForOperation(agentId, at);
+  if (!snapshot) return [];
+  const answers = partialAnswers(snapshot);
+  return snapshot.set.questions.map((_, index) => index).filter(index => answers[index] === undefined).map(index => questionNumber(snapshot.set, index));
 }
 
 function sessionAnswer(snapshot: OptionSession): ReturnType<typeof formatCustomAnswers> {
@@ -1457,7 +1501,7 @@ function setSendError(agentId: string, at: number, error: unknown): void {
 }
 
 /** Move a card into `sending` and persist the snapshot before the host call can race a reload. */
-function markSending(agentId: string, at: number, text: string, choices?: Record<number, string>): void {
+function markSending(agentId: string, at: number, text: string): void {
   const now = Date.now();
   replaceSession(agentId, at, current => ({
     ...current,
@@ -1466,9 +1510,7 @@ function markSending(agentId: string, at: number, text: string, choices?: Record
     sendState: "sending",
     sentText: text,
     sentAt: now,
-    sentChoices: choices
-      ? Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
-      : current.sentChoices ?? Object.fromEntries(Object.entries(current.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+    sentChoices: validatedChoices(current),
     restoredSendCheck: false,
     interruptedSend: true,
     sendUnconfirmed: false,
@@ -1572,7 +1614,7 @@ function beginSendHold(agentId: string, session: OptionSession, text: string, de
     sendState: "holding",
     sentText: text,
     sentAt: Date.now(),
-    sentChoices: Object.fromEntries(Object.entries(session.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+    sentChoices: validatedChoices(session),
     restoredSendCheck: false,
     ignoredAnswerTimes: undefined,
     interruptedSend: true,
@@ -1657,7 +1699,7 @@ export async function sendPartialAnswer(agentId: string, at?: number): Promise<v
   const text = partialAnswerText(agentId, snapshot.at);
   if (text === null) return;
   queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text, Object.fromEntries(Object.entries(snapshot.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")));
+  markSending(agentId, snapshot.at, text);
   try {
     await queueSend(agentId, () => runSend(agentId, snapshot.at, text));
   } finally {
@@ -1671,7 +1713,7 @@ export async function sendAnswer(agentId: string, at?: number): Promise<void> {
   if (!snapshot || snapshot.readOnly || snapshot.sendState === "sending" || text === null || queuedSends.has(agentId)) return;
   if (snapshot.holdUntil !== null || snapshot.sendState === "holding") return;
   queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text, Object.fromEntries(Object.entries(snapshot.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")));
+  markSending(agentId, snapshot.at, text);
   try {
     await queueSend(agentId, () => runSend(agentId, snapshot.at, text));
   } finally {

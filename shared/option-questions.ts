@@ -341,14 +341,31 @@ function noteSuffix(note?: string): string {
  * (`2B：` at the start or after a blank line) would start a second answer, so its
  * full-width colon is escaped. The decoder restores it.
  */
-const CUSTOM_BLOCK_LINE = /(^|\n\n)([0-9０-９]{1,2}[A-ZＡ-Ｚ])：/g;
+const CUSTOM_BLOCK_LINE = /(^|\n\n)([0-9０-９]{1,2}[A-ZＡ-Ｚ])(\\*)：/g;
 
+/**
+ * Escape a block-looking line so it cannot start another answer.
+ * Backslashes already sitting in front of that colon are doubled first, then a bare colon
+ * gains one backslash. Decoding pairs the backslashes, so `2C：` and `2C\：` stay distinct.
+ */
 export function escapeCustomContent(content: string): string {
-  return content.replace(CUSTOM_BLOCK_LINE, '$1$2\\：');
+  return content.replace(CUSTOM_BLOCK_LINE, (_match, lead: string, token: string, slashes: string) => {
+    const doubled = slashes.replace(/\\/g, '\\\\');
+    return `${lead}${token}${doubled}${slashes.length === 0 ? '\\' : ''}：`;
+  });
 }
 
 export function unescapeCustomContent(content: string): string {
-  return content.replace(/(^|\n\n)([0-9０-９]{1,2}[A-ZＡ-Ｚ])\\：/g, '$1$2：');
+  return content.replace(/(^|\n\n)([0-9０-９]{1,2}[A-ZＡ-Ｚ])(\\+)：/g, (_match, lead: string, token: string, slashes: string) => {
+    let kept = '';
+    for (let index = 0; index < slashes.length; index += 1) {
+      if (index + 1 < slashes.length) {
+        kept += '\\';
+        index += 1;
+      }
+    }
+    return `${lead}${token}${kept}：`;
+  });
 }
 
 /** Undo `escapeNote`: backslash-escaped parentheses and backslashes return to themselves. */

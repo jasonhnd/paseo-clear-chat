@@ -361,6 +361,7 @@ test("a partial written answer rebuilds from chat without its draft", t => {
   const card = s.getOptionSessionAt("a", 10);
   assert.equal(card.readOnly, true);
   assert.equal(card.choices[0], "B");
+  assert.equal(card.notes[0], "cheap");
   assert.equal(card.choices[1], "C");
   assert.equal(card.customConfirmed[1], "Osaka or Kyoto");
   assert.equal(s.missingQuestion("a", 10), 2, "only Q3 is open");

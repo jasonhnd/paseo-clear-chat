@@ -120,24 +120,21 @@ function partialTokenAnswer(set: OptionQuestionSet, token: string, legacyIdentif
   return found.length === 1 ? found[0]! : null;
 }
 
-/** One block body keyed by `questionNumber + letter`, with escaped markers restored. */
+/** One block body keyed by its marker, using the same labels the full parser rejects. */
 function partialBlocks(body: string): Map<string, string> | null {
-  const pattern = /(?:^|\n\n)([0-9０-９]{1,2})([A-ZＡ-Ｚ])：\n/g;
-  const matches = [...body.matchAll(pattern)];
-  if (!matches.length) return null;
+  const marker = /(?:^|\n\n)([A-Z]?[0-9]*[A-Z])：\n/g;
+  const matches = [...body.matchAll(marker)];
+  if (!matches.length || matches[0]!.index !== 0) return null;
   const blocks = new Map<string, string>();
   for (let i = 0; i < matches.length; i += 1) {
-    const number = Number(matches[i]![1]!.replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10)));
-    const rawLetter = matches[i]![2]!;
-    const code = rawLetter.charCodeAt(0);
-    const letter = code >= 0xff21 ? String.fromCharCode(code - 0xff21 + 65) : rawLetter;
+    const token = matches[i]![1]!;
     const start = matches[i]!.index! + matches[i]![0].length;
     const end = i + 1 < matches.length ? matches[i + 1]!.index! : body.length;
-    const content = unescapeCustomContent(body.slice(start, end).trim());
-    if (!content) return null;
-    const key = `${number}${letter}`;
-    if (blocks.has(key)) return null;
-    blocks.set(key, content);
+    const raw = body.slice(start, end);
+    if (!raw.trim() || /^[A-Z]?[0-9]*[A-Z]：\n/.test(raw)) return null;
+    const content = unescapeCustomContent(raw).trim();
+    if (!content || blocks.has(token)) return null;
+    blocks.set(token, content);
   }
   return blocks;
 }
@@ -180,5 +177,7 @@ function parsePartialHistory(set: OptionQuestionSet, message: string, legacyIden
     };
   }
   for (const key of blocks.keys()) if (!customKeys.has(key)) return null;
+  // A header that already names every question belongs to the strict parser above.
+  if (Object.keys(answers).length === set.questions.length) return null;
   return formatPartialAnswers(set, answers) === message ? answers : null;
 }

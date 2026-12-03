@@ -5,7 +5,7 @@ import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
@@ -656,11 +656,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const number = (i: number) => questionNumber(session.set, i);
   // A partial send needs at least one answer and at least one open question. The note names
   // the open questions so the reader sees, before pressing, what the agent will not get.
-  const unansweredList = session.set.questions
-    .map((_, i) => i)
-    .filter(i => session.choices[i] === undefined)
-    .map(i => `Q${number(i)}`)
-    .join(", ");
+  const unansweredList = unansweredQuestionNumbers(agentId, at).map(n => `Q${n}`).join(", ");
   const partialCapable = !readOnly && !session.sending && session.sendState !== "sending" && status !== "running" && answeredCount > 0 && missing !== null;
   const partialAvailable = partialCapable && !holding;
   const firstCustomIndex = session.set.questions.findIndex((_, i) => session.customConfirmed[i] !== undefined);
@@ -919,11 +915,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
-      // A held letter key repeats keydown; one physical press must tick once, not toggle back.
-      if (event.repeat) return;
       const target = event.target as HTMLElement;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
       if (event.key.length === 1 && (/^[a-h]$/i.test(event.key) || event.key.toUpperCase() === customLetter)) {
+        // A held letter key repeats keydown; one physical press must tick once, not toggle back.
+        if (event.repeat) return;
         if (target.isContentEditable || target.closest("input, textarea")) return;
         const letter = event.key.toUpperCase();
         if (letter === customLetter) {

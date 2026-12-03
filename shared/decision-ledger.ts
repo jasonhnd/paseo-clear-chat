@@ -317,6 +317,8 @@ function scanAnswers(value: string, blocks: Map<string, string> | null): { parts
       if (!next) break;
       const afterNext = value[cursor + 1];
       if (afterNext !== undefined && LATIN.test(afterNext)) break;
+      // `1A, B is better`: the letter starts a word, so it stays in the note.
+      if (letterStartsWord(value, cursor)) break;
       if (!letters.includes(next)) letters.push(next);
       after = cursor + 1;
     }
@@ -345,6 +347,15 @@ function scanAnswers(value: string, blocks: Map<string, string> | null): { parts
     end = next;
   }
   return parts.length > 0 ? { parts, end } : null;
+}
+
+/** `1A, B is better`: whitespace and then a word, so the letter is not another choice. */
+function letterStartsWord(value: string, letterIndex: number): boolean {
+  const after = value[letterIndex + 1];
+  if (after !== " " && after !== "\t" && after !== "\n" && after !== "\r" && after !== "\u3000") return false;
+  let cursor = letterIndex + 1;
+  while (cursor < value.length && (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\n" || value[cursor] === "\r" || value[cursor] === "\u3000")) cursor += 1;
+  return /^[A-Za-z]{2}/.test(value.slice(cursor));
 }
 
 /** A space, then a word of Latin letters: what makes `1 a lot` an English sentence. */
