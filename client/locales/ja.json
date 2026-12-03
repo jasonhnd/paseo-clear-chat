@@ -85,7 +85,8 @@
     "receiptQuiet": "10 分間新しい動きがありません",
     "receiptOpen": "会話を開く",
     "receiptError": "エージェントがエラーを報告しました",
-    "receiptClosed": "この会話は閉じられています"
+    "receiptClosed": "この会話は閉じられています",
+    "receiptDismiss": "通知を閉じる"
   },
   "answerStyle": {
     "savedRepliesLabel": "よく使う回答",

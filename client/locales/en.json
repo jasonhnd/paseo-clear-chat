@@ -85,7 +85,8 @@
     "receiptQuiet": "No new activity for 10 minutes",
     "receiptOpen": "Open conversation",
     "receiptError": "The agent reported an error",
-    "receiptClosed": "This conversation is closed"
+    "receiptClosed": "This conversation is closed",
+    "receiptDismiss": "Dismiss the receipt"
   },
   "answerStyle": {
     "savedRepliesLabel": "Saved replies",

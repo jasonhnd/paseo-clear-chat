@@ -11,28 +11,32 @@ import type { CardSendState } from "./option-session";
  *
  * Rules:
  *
- *  1. `sent` - the send is confirmed and no later activity has been observed. The card
- *     says "Sent".
+ *  1. `sent` - the send is confirmed and no later activity has been observed. The
+ *     receipt says "Sent".
  *  2. `picked-up` - the agent either entered `running` after the send or reported a
- *     `lastActivityAt` later than `sentAt`. The card says "Picked up at HH:MM" using the
- *     first such moment it saw. An agent that was already running when the answer left
- *     is not picked up by its running state: that run predates the answer, so only
- *     activity newer than `sentAt` counts.
- *  3. `quiet` - ten minutes after the send with neither signal. The card says "No new
- *     activity for 10 minutes" and offers "Open conversation". It never claims the
- *     agent is stuck: a long tool call is silent for longer than that.
- *  4. `error` / `closed` - the host reports the agent in that state. The card repeats it.
+ *     `lastActivityAt` later than `sentAt`. The receipt says "Picked up at HH:MM" using
+ *     the first such moment it saw. An agent that was already running when the answer
+ *     left is not picked up by its running state: that run predates the answer, so only
+ *     activity newer than `sentAt` counts. The receipt hides ten seconds after this
+ *     moment, so a normal answer does not leave a strip above the message box.
+ *  3. `quiet` - ten minutes after the send with neither signal. The receipt says "No new
+ *     activity for 10 minutes" and offers "Open conversation". It stays until new agent
+ *     activity arrives, the reader closes it, or a newer answer card takes the button.
+ *     It never claims the agent is stuck: a long tool call is silent for longer than
+ *     that.
+ *  4. `error` / `closed` - the host reports the agent in that state. The receipt repeats
+ *     it and stays until the reader closes it.
  *  5. A recorded pickup stands even if the agent later turns idle; a later error or
  *     closed state is still shown, because it is the agent's current truth.
  *
  * Cost and lifetime:
  *
- *  - One observation per card render whose agent status or activity changed. Host agent
- *    updates are the normal signal; there is no polling loop.
- *  - One timer for every tracked card, armed for the earliest pending ten-minute
+ *  - One observation per focused card, fed by the composer pin from the host's pushed
+ *    agent status and activity. There is no polling loop of its own.
+ *  - One timer for every tracked card, armed for the earliest pending quiet or pickup-hide
  *    deadline. No card starts a timer of its own.
- *  - Tracking lives only while the card is mounted. Unmounting the card drops its entry
- *    and re-arms or clears the shared timer.
+ *  - Tracking ends when the reader closes the receipt or the pickup-hide deadline passes.
+ *    A new send on the same card starts a new receipt.
  *
  * Known limitations:
  *
@@ -42,22 +46,18 @@ import type { CardSendState } from "./option-session";
  *    client can hide a pickup until the next activity; the running transition covers
  *    the common case.
  *  - The receipt is not persisted. A reload restarts it from the saved `sentAt`, so a
- *    card older than ten minutes shows the quiet note as soon as it is drawn again.
- *  - A card that unmounts (conversation switched, panel closed, new reply in the
- *    conversation) stops tracking. Its receipt resumes only when the card is mounted
- *    again, and starts from the saved send time.
- *  - The card is mounted in the panel above the message box, and Paseo removes that
- *    button once the answer is sent (the published rule: a sent card leaves no button).
- *    The receipt is therefore visible while the panel stays open, and whenever the card
- *    is drawn again - not in the chat transcript. Keeping the button alive for the
- *    receipt would change that rule and is not done here.
+ *    card older than ten minutes shows the quiet note as soon as the pin observes it.
+ *  - A receipt dismissed with its close control stays dismissed for that card. It comes
+ *    back only when a new answer is sent on the same card or a newer answer card appears.
  *  - "Open conversation" focuses the conversation's composer through the host. A host
- *    that exposes no composer for this agent falls back to scrolling the conversation
- *    to its end.
+ *    that exposes no composer for this agent has no open action from the receipt.
  */
 
-/** Ten minutes without a new signal is the point where the card says nothing happened. */
+/** Ten minutes without a new signal is the point where the receipt says nothing happened. */
 export const ANSWER_RECEIPT_QUIET_MS = 10 * 60 * 1000;
+
+/** A pickup is shown briefly; the receipt must not become permanent chrome. */
+export const ANSWER_RECEIPT_PICKUP_MS = 10 * 1000;
 
 export type AnswerReceiptPhase = "sent" | "picked-up" | "quiet" | "error" | "closed";
 
@@ -102,6 +102,10 @@ interface ReceiptEntry {
   lastActivityAt: number | null;
   pickedUpAt: number | null;
   quiet: boolean;
+  /** The reader closed the receipt; it stays closed for this card. */
+  dismissed: boolean;
+  /** The pickup note has had its ten seconds; the strip goes away. */
+  hidden: boolean;
 }
 
 const entries = new Map<string, ReceiptEntry>();
@@ -133,10 +137,20 @@ function phaseOf(entry: ReceiptEntry, now: number): AnswerReceiptPhase {
   return "sent";
 }
 
+/** A closed receipt, or one whose pickup note has had its ten seconds, draws nothing. */
+function visibleAt(entry: ReceiptEntry, now: number): boolean {
+  if (!entry.confirmed || entry.dismissed || entry.hidden) return false;
+  if (entry.pickedUpAt === null) return true;
+  if (entry.status === "error" || entry.status === "closed") return true;
+  return now < entry.pickedUpAt + ANSWER_RECEIPT_PICKUP_MS;
+}
+
 function snapshotFor(key: string): AnswerReceipt | null {
   const entry = entries.get(key);
   if (!entry) return null;
-  const phase = phaseOf(entry, clock.now());
+  const now = clock.now();
+  if (!visibleAt(entry, now)) return null;
+  const phase = phaseOf(entry, now);
   const previous = snapshots.get(key);
   // A stable identity between reads: `useSyncExternalStore` compares by reference.
   if (previous && previous.phase === phase && previous.pickedUpAt === entry.pickedUpAt) return previous;
@@ -153,12 +167,14 @@ function clearTimer(): void {
 }
 
 function deadlineOf(entry: ReceiptEntry): number | null {
-  if (!entry.confirmed || entry.quiet || entry.pickedUpAt !== null) return null;
+  if (entry.dismissed || entry.hidden) return null;
   if (entry.status === "error" || entry.status === "closed") return null;
+  if (entry.pickedUpAt !== null) return entry.pickedUpAt + ANSWER_RECEIPT_PICKUP_MS;
+  if (!entry.confirmed || entry.quiet) return null;
   return entry.sentAt + ANSWER_RECEIPT_QUIET_MS;
 }
 
-/** One timer for every card, aimed at the earliest pending deadline. */
+/** One timer for every card, aimed at the earliest pending quiet or pickup-hide deadline. */
 function armTimer(): void {
   let earliest = Infinity;
   for (const entry of entries.values()) {
@@ -169,18 +185,26 @@ function armTimer(): void {
   if (timer !== null && timerAt === earliest) return;
   clearTimer();
   timerAt = earliest;
-  timer = clock.setTimeout(onQuietDeadline, Math.max(0, earliest - clock.now()));
+  timer = clock.setTimeout(onReceiptDeadline, Math.max(0, earliest - clock.now()));
   (timer as { unref?: () => void } | null)?.unref?.();
 }
 
-function onQuietDeadline(): void {
+function onReceiptDeadline(): void {
   timer = null;
   timerAt = Infinity;
   const now = clock.now();
   let changed = false;
   for (const entry of entries.values()) {
-    if (entry.quiet || entry.pickedUpAt !== null) continue;
-    if (now >= entry.sentAt + ANSWER_RECEIPT_QUIET_MS) {
+    if (entry.dismissed || entry.hidden) continue;
+    if (entry.status === "error" || entry.status === "closed") continue;
+    if (entry.pickedUpAt !== null) {
+      if (now >= entry.pickedUpAt + ANSWER_RECEIPT_PICKUP_MS) {
+        entry.hidden = true;
+        changed = true;
+      }
+      continue;
+    }
+    if (!entry.quiet && now >= entry.sentAt + ANSWER_RECEIPT_QUIET_MS) {
       entry.quiet = true;
       changed = true;
     }
@@ -195,14 +219,14 @@ function notify(): void {
   }
 }
 
-function subscribeAnswerReceipt(listener: () => void): () => void {
+export function subscribeAnswerReceipt(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 
 /**
- * Feed one card observation. Called from an effect on the card, so the cost is one call
- * per render whose agent status or activity actually changed.
+ * Feed one card observation. Called by the composer pin for the focused conversation, so
+ * the receipt survives the answer button's removal.
  */
 export function observeAnswerReceipt(input: AnswerReceiptObservation): void {
   if (input.sendState !== "holding" && input.sendState !== "sending" && input.sendState !== "sent") return;
@@ -212,7 +236,7 @@ export function observeAnswerReceipt(input: AnswerReceiptObservation): void {
   let entry = entries.get(key);
   let changed = false;
   if (!entry) {
-    entry = { sentAt, confirmed: false, baselineStatus: input.status, status: null, lastActivityAt: null, pickedUpAt: null, quiet: false };
+    entry = { sentAt, confirmed: false, baselineStatus: input.status, status: null, lastActivityAt: null, pickedUpAt: null, quiet: false, dismissed: false, hidden: false };
     entries.set(key, entry);
     changed = true;
   }
@@ -225,6 +249,8 @@ export function observeAnswerReceipt(input: AnswerReceiptObservation): void {
     entry.lastActivityAt = null;
     entry.pickedUpAt = null;
     entry.quiet = false;
+    entry.dismissed = false;
+    entry.hidden = false;
     changed = true;
   }
   if (input.sendState !== "sent") {
@@ -250,15 +276,28 @@ export function observeAnswerReceipt(input: AnswerReceiptObservation): void {
     entry.quiet = true;
     changed = true;
   }
+  if (entry.pickedUpAt !== null && entry.status !== "error" && entry.status !== "closed"
+    && clock.now() >= entry.pickedUpAt + ANSWER_RECEIPT_PICKUP_MS && !entry.hidden) {
+    entry.hidden = true;
+    changed = true;
+  }
   if (changed) { armTimer(); notify(); }
 }
 
-/** The card went away: stop tracking and let the shared timer go if nothing else needs it. */
-export function forgetAnswerReceipt(agentId: string, at: number): void {
+/** The store's view of one card, for a caller that is not a React render. */
+export function answerReceiptFor(agentId: string, at: number): AnswerReceipt | null {
+  return snapshotFor(keyOf(agentId, at));
+}
+
+/** The reader closed the receipt: it stays closed for this card and its timer is dropped. */
+export function dismissAnswerReceipt(agentId: string, at: number): void {
   const key = keyOf(agentId, at);
-  if (!entries.delete(key)) return;
+  const entry = entries.get(key);
+  if (!entry || entry.dismissed) return;
+  entry.dismissed = true;
   snapshots.delete(key);
   armTimer();
+  notify();
 }
 
 export function useAnswerReceipt(agentId: string, at: number): AnswerReceipt | null {

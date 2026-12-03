@@ -85,7 +85,8 @@
     "receiptQuiet": "10 分钟没有新活动",
     "receiptOpen": "打开对话",
     "receiptError": "agent 报了错",
-    "receiptClosed": "这个对话已关闭"
+    "receiptClosed": "这个对话已关闭",
+    "receiptDismiss": "关闭回执"
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",

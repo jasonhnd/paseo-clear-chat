@@ -16,6 +16,7 @@ function pillHarness(t, options = {}) {
   session.setAnswerDraftStore({ read: key => data[key], write: (key, value) => { data[key] = value; }, clear: key => { delete data[key]; } });
   const registrations = [];
   const feeds = [];
+  const activity = options.activity ?? { status: null, lastActivityAt: null };
   let focus = options.focus ?? null;
   const deps = {
     focusedAgent: () => focus,
@@ -31,6 +32,7 @@ function pillHarness(t, options = {}) {
       return record;
     },
     showAnswerCard: () => (options.showCard ? options.showCard() : true),
+    showAnswerReceipt: () => (options.showReceipt ? options.showReceipt() : true),
     startFeed(agentId) {
       feeds.push(agentId);
       return () => feeds.push(`stop:${agentId}`);
@@ -39,13 +41,19 @@ function pillHarness(t, options = {}) {
     title: card => `Answer card · ${card.answeredCount}/${card.questionCount} answered`,
     content: () => null,
     subscribe: session.subscribeOptionSession,
+    agentStatus: () => activity.status,
+    agentActivity: () => activity,
+    receiptLabel: receipt => (options.receiptLabel ? options.receiptLabel(receipt) : `Receipt ${receipt.phase}`),
+    receiptTitle: receipt => (options.receiptTitle ? options.receiptTitle(receipt) : `Receipt ${receipt.phase}`),
   };
   const controller = pill.createAnswerPill(deps);
   t.after(() => { controller.stop(); session.setAnswerDraftStore(null); h.unmount(); h.dispose(); });
   return {
-    h, session, pill, controller, registrations, feeds,
+    h, session, pill, controller, registrations, feeds, activity,
     focus(next) { focus = next; },
     live() { return registrations.filter(record => !record.removed); },
+    label(record) { return record.patches.at(-1)?.label ?? record.input.button.label; },
+    icon(record) { return record.patches.at(-1)?.icon ?? record.input.button.icon; },
   };
 }
 
@@ -88,7 +96,7 @@ test("the pill appears above the composer with the answered count", async t => {
   assert.equal(f.registrations.length, 1, "the same registration is updated, not re-added");
 });
 
-test("answering and sending removes the pill and keeps the conversation feed", async t => {
+test("answering and sending replaces the pill with the receipt and keeps the conversation feed", async t => {
   const f = pillHarness(t, { focus: { workspaceId: "w1", agentId: "a" } });
   const sent = [];
   f.session.setOptionSender(async (agentId, text) => { sent.push([agentId, text]); });
@@ -100,13 +108,51 @@ test("answering and sending removes the pill and keeps the conversation feed", a
   await f.session.sendAnswer("a");
   assert.equal(f.session.getOptionSessionAt("a", 10).readOnly, true);
   await f.controller.refresh();
-  assert.equal(f.live().length, 0, "a sent card leaves no pill");
-  assert.equal(f.registrations[0].removed, true);
+  assert.equal(f.live().length, 1, "a sent card leaves the receipt strip in the same pill");
+  assert.equal(f.label(f.live()[0]), "Receipt sent");
+  assert.equal(f.icon(f.live()[0]), "Check");
+  assert.equal(f.registrations.length, 1, "the same registration is kept, not replaced");
   assert.deepEqual(f.feeds, ["a"], "the conversation keeps its feed: a later card must appear without a switch");
   f.session.publishAssistantReply("a", { at: 30, text: questions });
   await f.controller.refresh();
-  assert.equal(f.live().length, 1, "the next card in the same conversation brings the pill back");
-  assert.equal(f.live()[0].input.button.label, "Answer card 0/2");
+  assert.equal(f.live().length, 1, "the next card in the same conversation takes the pill back");
+  assert.equal(f.label(f.live()[0]), "Answer card 0/2");
+  assert.equal(f.icon(f.live()[0]), "ListChecks");
+  f.session.setOptionSender(null);
+});
+
+test("switching the receipt off leaves a sent card with no pill, as before", async t => {
+  const f = pillHarness(t, { focus: { workspaceId: "w1", agentId: "a" }, showReceipt: () => false });
+  f.session.setOptionSender(async () => {});
+  f.session.publishAssistantReply("a", { at: 10, text: questions });
+  await f.controller.refresh();
+  f.session.choose("a", 0, "A");
+  f.session.choose("a", 1, "B");
+  await f.session.sendAnswer("a");
+  await f.controller.refresh();
+  assert.equal(f.live().length, 0, "with the receipt switched off the sent card leaves no button");
+  assert.equal(f.registrations[0].removed, true);
+  f.session.setOptionSender(null);
+});
+
+test("a receipt never follows another conversation", async t => {
+  const f = pillHarness(t, { focus: { workspaceId: "w1", agentId: "a" } });
+  f.session.setOptionSender(async () => {});
+  f.session.publishAssistantReply("a", { at: 10, text: questions });
+  f.session.choose("a", 0, "A");
+  f.session.choose("a", 1, "B");
+  await f.session.sendAnswer("a");
+  await f.controller.refresh();
+  assert.equal(f.live().length, 1);
+  assert.equal(f.live()[0].input.agentId, "a");
+  f.focus({ workspaceId: "w1", agentId: "b" });
+  await f.controller.refresh();
+  assert.equal(f.live().length, 0, "b has no receipt of a's answer");
+  f.focus({ workspaceId: "w1", agentId: "a" });
+  await f.controller.refresh();
+  assert.equal(f.live().length, 1);
+  assert.equal(f.live()[0].input.agentId, "a");
+  assert.equal(f.label(f.live()[0]), "Receipt sent");
   f.session.setOptionSender(null);
 });
 

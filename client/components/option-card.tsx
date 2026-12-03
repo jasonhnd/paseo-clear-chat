@@ -10,7 +10,7 @@ import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
-import { formatReceiptTime, forgetAnswerReceipt, lastActivityTime, observeAnswerReceipt, useAnswerReceipt } from "../answer-receipt";
+import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
 import { optionShortName } from "../option-short-name";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -32,33 +32,6 @@ function sameAgentActivity(
   right: { status: string | null; lastActivityAt: string | null } | null,
 ): boolean {
   return left?.status === right?.status && left?.lastActivityAt === right?.lastActivityAt;
-}
-
-/**
- * The receipt line under a sent card. It only reads the shared store; the observation
- * that feeds the store lives on the card, so an unmounted card stops tracking.
- */
-function AnswerReceiptLine({ agentId, at, tokens, onOpen }: {
-  agentId: string;
-  at: number;
-  tokens: ExtendedThemeTokens;
-  onOpen(): void;
-}) {
-  const { t } = useTranslation(messages);
-  const receipt = useAnswerReceipt(agentId, at);
-  if (!receipt) return null;
-  const label = receipt.phase === "picked-up"
-    ? t("answerCard.receiptPickedUp", { time: formatReceiptTime(receipt.pickedUpAt ?? at) })
-    : receipt.phase === "quiet" ? t("answerCard.receiptQuiet")
-    : receipt.phase === "error" ? t("answerCard.receiptError")
-    : receipt.phase === "closed" ? t("answerCard.receiptClosed")
-    : t("answerCard.receiptSent");
-  return <View testID="option-receipt" style={{ marginTop: 8, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-    <Text testID="option-receipt-status" accessibilityLiveRegion="polite" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) }}>{label}</Text>
-    {receipt.phase === "quiet" ? <Pressable testID="option-receipt-open" accessibilityRole="button" onPress={onOpen} style={{ minHeight: 44, justifyContent: "center" }}>
-      <Text style={{ color: tokens.accent, fontFamily: tokens.fontUi, fontSize: tokens.fs(12), fontWeight: "700" }}>{t("answerCard.receiptOpen")}</Text>
-    </Pressable> : null}
-  </View>;
 }
 
 const pendingSendFocusAgents = new Map<string, number>();
@@ -113,11 +86,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
-  // Every card feeds one shared receipt store. Host agent updates are the normal signal;
-  // the store owns the single ten-minute timer, not this card.
+  // The card feeds the shared receipt store while it is open; the composer pin keeps
+  // feeding it after the send. The store owns the single timer, not this card.
   const showAnswerReceipt = preferences.showAnswerReceipt !== false;
   useEffect(() => {
-    if (!showAnswerReceipt) { forgetAnswerReceipt(agentId, at); return; }
+    if (!showAnswerReceipt) return;
     observeAnswerReceipt({
       agentId, at,
       sendState: session?.sendState ?? "idle",
@@ -126,22 +99,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       lastActivityAt: lastActivityTime(agentActivity?.lastActivityAt),
     });
   }, [agentId, at, showAnswerReceipt, session?.sendState, session?.sentAt, status, agentActivity?.lastActivityAt]);
-  useEffect(() => () => { forgetAnswerReceipt(agentId, at); }, [agentId, at]);
   const root = useRef<HTMLElement | null>(null);
-  /** Focus this conversation's composer; the host opens the tab when it is not on screen. */
-  const openConversation = () => {
-    const target = latestComposer.current;
-    if (typeof target?.focus === "function") {
-      try {
-        const result = target.focus();
-        if (result && typeof (result as Promise<void>).catch === "function") void (result as Promise<void>).catch(() => {});
-      } catch { /* The host may already have closed the conversation. */ }
-      return;
-    }
-    const scroller = root.current?.closest?.('[data-testid="agent-chat-scroll"]') as HTMLElement | null;
-    if (scroller && typeof scroller.scrollTo === "function") scroller.scrollTo({ top: scroller.scrollHeight });
-    else if (scroller) scroller.scrollTop = scroller.scrollHeight;
-  };
   const mountedFocusKey = useRef(focusCardKey(agentId, at));
   mountedFocusKey.current = focusCardKey(agentId, at);
   const customInput = useRef<NativeTextInput | null>(null);
@@ -1061,7 +1019,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       {pinnedPopover ? null : savedRepliesRow}
       {readOnly ? <View style={{ padding: 16, borderTopWidth: 1, borderColor: tokens.border }}>
         <Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text>
-        {showAnswerReceipt && session.sendState === "sent" ? <AnswerReceiptLine agentId={agentId} at={at} tokens={tokens} onOpen={openConversation} /> : null}
       </View> : (() => {
         const sendButton = <Pressable {...focusProps("option-send")} testID="option-send" accessibilityRole="button" accessibilityState={{ disabled: sendDisabled }} disabled={sendDisabled} focusable={!sendDisabled} onPress={() => {
           const current = getOptionSessionAt(agentId, at);
