@@ -1084,7 +1084,16 @@ test("rule 8: a missing value is on, only false turns it off", () => {
   assert.equal(rules.questionNotificationsEnabled(false), false);
   assert.deepEqual(
     server.questionNotificationSettings({}),
-    { enabled: true, language: "en", dismissed: [] },
+    {
+      enabled: true,
+      language: "en",
+      dismissed: [],
+      remindAfter30Minutes: true,
+      remindAfter2Hours: false,
+      quietStart: null,
+      quietEnd: null,
+      snoozes: [],
+    },
   );
   assert.equal(server.questionNotificationSettings({ showQuestionNotifications: false }).enabled, false);
   assert.equal(server.questionNotificationSettings({ showQuestionNotifications: true }).enabled, true);
@@ -1562,8 +1571,10 @@ test("rule 4: a replay that restamps the page after the listing keeps the identi
   await live.instance.flushState();
 
   // The daemon restarts: the host replays the conversation and stamps every page row with the
-  // load instant, which is after this scan's listing. The directory stamp is untouched.
-  const listedAt = START + 40 * MINUTE;
+  // load instant, which is after this scan's listing. The directory stamp is untouched. The
+  // restart is twenty minutes after the first notification, before the reminder level exists,
+  // so this test still measures the identity alone.
+  const listedAt = START + 30 * MINUTE;
   const loadAt = listedAt + 1_500;
   const when = clock(listedAt);
   let listCalls = 0;

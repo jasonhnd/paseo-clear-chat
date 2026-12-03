@@ -63,6 +63,8 @@ export interface HistoryConversation {
   archivedAt?: number | null;
   /** The host's agent status at directory time (`idle`, `running`, ...); null when absent. */
   status?: string | null;
+  /** The workspace the conversation belongs to; a snooze is keyed by it (rule 13). */
+  workspaceId?: string | null;
 }
 
 export interface HistoryReaderOptions {

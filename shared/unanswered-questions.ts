@@ -199,6 +199,8 @@ export interface UnansweredQuestionRow {
   askedAt: number;
   questionCount: number;
   firstQuestionTitle: string;
+  /** The host workspace of the conversation; the reminder snooze is keyed by it (rule 13). */
+  workspaceId?: string | null;
 }
 
 /** A conversation that could not be read inside the budget. */
@@ -260,6 +262,8 @@ export const unansweredQuestionRowSchema = z.object({
   questionCount: z.number().int().positive(),
   /** The first question's title, uncut; the client shortens it for display. */
   firstQuestionTitle: z.string(),
+  /** The workspace a "Snooze today" would mute; null when the host did not name one. */
+  workspaceId: z.string().nullable().optional(),
 });
 
 export const unansweredConversationSchema = z.object({
