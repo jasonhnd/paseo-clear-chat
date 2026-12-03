@@ -71,6 +71,7 @@
     "send": "{{answer}} を送信",
     "missing": "質問 {{question}} を選択して送信",
     "sendAnswered": "回答済みを送信（{{chosen}}/{{total}}）",
+    "multiple": "複数選択",
     "partialNote": "未回答: {{questions}}。回答済みのみを送信します。残りは agent が自分で決める場合があります。",
     "hintMove": "↑ ↓ 移動",
     "hintPick": "A B C D 選択",

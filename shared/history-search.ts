@@ -546,6 +546,7 @@ function toHistoryDecision(record: DecisionRecord): HistoryDecision {
     question: record.question,
     questionTitle: record.questionTitle,
     letter: record.letter,
+    ...(record.letters ? { letters: record.letters } : {}),
     optionText: record.optionText,
     note: record.note,
     source: record.source,

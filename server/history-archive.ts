@@ -1080,6 +1080,7 @@ function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
     && (left.ambiguousQuestions ?? null) === (right.ambiguousQuestions ?? null)
     && left.questionTitle === right.questionTitle
     && left.letter === right.letter
+    && JSON.stringify(left.letters ?? null) === JSON.stringify(right.letters ?? null)
     && left.optionText === right.optionText
     && JSON.stringify(left.cardQuestion ?? null) === JSON.stringify(right.cardQuestion ?? null)
     && left.note === right.note
@@ -1199,6 +1200,10 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
       || (Number.isInteger(record.ambiguousQuestions) && (record.ambiguousQuestions as number) >= 2))
     && nullableString(record.questionTitle)
     && typeof record.letter === "string" && /^[A-Z]$/.test(record.letter)
+    && (record.letters === undefined
+      || (Array.isArray(record.letters) && record.letters.length >= 2 && record.letters.length <= 26
+        && record.letters.every(letter => typeof letter === "string" && /^[A-Z]$/.test(letter))
+        && record.letters[0] === record.letter))
     && nullableString(record.optionText)
     && (record.project === undefined || nullableString(record.project))
     && (record.cardQuestion === undefined || record.cardQuestion === null

@@ -1,6 +1,6 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
-import { formatDecisionCopy } from "../../shared/decision-ledger";
+import { decisionAnswerLabel, decisionLetterLabel, formatDecisionCopy } from "../../shared/decision-ledger";
 import type { HistoryDecision } from "../../shared/history-rpc";
 import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -43,7 +43,8 @@ export function DecisionCard({
   const title = decision.title?.trim() ? decision.title : untitled;
   const option = decision.optionText ?? "";
   const long = option.length > LONG_OPTION || option.includes("\n");
-  const answer = `${decision.question}${decision.letter}`;
+  const answer = decisionAnswerLabel(decision);
+  const letters = decisionLetterLabel(decision);
   const copyText = formatDecisionCopy(decision, day, time, title, {
     chose: (letter, text) => t("myMessages.decisions.copyChoice", { letter, text }),
     unmatched: value => t("myMessages.decisions.copyUnmatched", { answer: value }),
@@ -68,9 +69,9 @@ export function DecisionCard({
         accessibilityRole="button"
         accessibilityLabel={`${time}, ${title}, ${decision.unmatched
           ? (decision.ambiguousQuestions
-            ? t("myMessages.decisions.ambiguous", { answer: decision.letter, count: decision.ambiguousQuestions })
+            ? t("myMessages.decisions.ambiguous", { answer: letters, count: decision.ambiguousQuestions })
             : t("myMessages.decisions.unmatched", { answer }))
-          : t("myMessages.decisions.choice", { letter: decision.letter, text: option })}${decision.note?.trim()
+          : t("myMessages.decisions.choice", { letter: letters, text: option })}${decision.note?.trim()
           ? `, ${t("myMessages.decisions.note", { note: decision.note.trim() })}`
           : ""}`}
         accessibilityHint={onOpen ? t("myMessages.screenOpenHint") : t("myMessages.copy")}
@@ -89,12 +90,12 @@ export function DecisionCard({
         {decision.unmatched ? (
           <Text testID="my-messages-decision-unmatched" style={body}>
             {decision.ambiguousQuestions
-              ? t("myMessages.decisions.ambiguous", { answer: decision.letter, count: decision.ambiguousQuestions })
+              ? t("myMessages.decisions.ambiguous", { answer: letters, count: decision.ambiguousQuestions })
               : t("myMessages.decisions.unmatched", { answer })}
           </Text>
         ) : (
           <Text testID="my-messages-decision-choice" style={body} numberOfLines={expanded ? undefined : 2}>
-            {t("myMessages.decisions.choice", { letter: decision.letter, text: option })}
+            {t("myMessages.decisions.choice", { letter: letters, text: option })}
           </Text>
         )}
         {decision.note?.trim() ? (

@@ -120,6 +120,9 @@ export const historyDecisionSchema = z.object({
   ambiguousQuestions: z.number().int().positive().nullable().optional(),
   questionTitle: z.string().nullable(),
   letter: z.string().min(1).max(1),
+  /** A multiple answer's letters in the order written; absent on single answers and on
+   * records written before multiple selection existed. */
+  letters: z.array(z.string().regex(/^[A-Z]$/)).min(2).max(26).optional(),
   optionText: z.string().nullable(),
   note: z.string().nullable(),
   source: z.enum(["card", "typed"]),

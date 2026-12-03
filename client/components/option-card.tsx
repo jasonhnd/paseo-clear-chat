@@ -5,13 +5,13 @@ import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
-import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { useLastDecisions } from "../last-decision";
 import { LastDecisionHint } from "./last-decision-hint";
-import { questionNumber } from "../option-questions";
+import { choiceLetters, questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
@@ -804,6 +804,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const select = (letter: string) => {
     const before = getOptionSessionAt(agentId, at);
     if (!before || before.at !== at || before.readOnly || before.sending || status === "running") return;
+    // Multiple: a letter ticks or unticks and the card stays where it is, no advance, no focus move.
+    if (before.multi[index] === true) { choose(agentId, index, letter, at); return; }
     const wasAnswered = before.choices[index] !== undefined;
     const previewPending = !wasAnswered && Object.keys(before.customConfirmed).length > 0 && before.set.questions.every((_, i) => i === index || before.choices[i] !== undefined) && preparePreview();
     if (!wasAnswered && !previewPending) prepareQuestionSwitch();
@@ -946,31 +948,43 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
     const customOpen = !!session.customOpen[index];
     const customConfirmed = session.customConfirmed[index];
+    const multi = session.multi[index] === true;
+    const chosenLetters = choiceLetters(session.choices[index] ?? "");
+    const multiToggle = readOnly
+      ? (multi ? <Text testID={measure ? undefined : "option-multi-flag"} style={muted}>{t("answerCard.multiple")}</Text> : null)
+      : <Pressable {...focusProps("option-multi-toggle")} testID={measure ? undefined : "option-multi-toggle"} accessibilityRole="checkbox" accessibilityState={{ checked: multi, disabled }} accessibilityLabel={t("answerCard.multiple")} disabled={disabled} onPress={() => toggleMulti(agentId, index, at)} style={[{ minHeight: 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: multi ? tokens.accent : tokens.border, backgroundColor: multi ? tokens.accentBg : "transparent" }, focusStyle("option-multi-toggle")]}>
+        <Text style={{ ...muted, color: multi ? tokens.accent : tokens.foregroundMuted, fontWeight: multi ? "700" : "400" }}>{multi ? `✓ ${t("answerCard.multiple")}` : t("answerCard.multiple")}</Text>
+      </Pressable>;
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
-          <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4 }}>{question.text}</Text>
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1 }}>{question.text}</Text>
+            {multiToggle}
+          </View>
           {previousDecisions.get(index) ? (
             <LastDecisionHint
               match={previousDecisions.get(index)!}
               chosenText={session.choices[index] === undefined || session.customConfirmed[index] !== undefined
                 ? undefined
-                : question.options.find(option => option.letter === session.choices[index])?.text}
+                : chosenLetters.map(letter => question.options.find(option => option.letter === letter)?.text).filter((text): text is string => !!text).join("; ")}
               tokens={tokens}
             />
           ) : null}
           {question.options.map(option => {
-            const selected = session.choices[index] === option.letter;
+            const selected = chosenLetters.includes(option.letter);
             const [first, ...rest] = option.text.split("\n");
             const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: readOnly ? tokens.surface2 : selected ? tokens.accentBg : tokens.surface1 };
             const contents = <>
+              {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
               <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
               <View style={{ flex: 1 }}><Text style={label}>{first}</Text>{rest.length ? <Text style={muted}>{rest.join("\n")}</Text> : null}</View>
               {option.recommended ? <Text style={{ ...muted, color: readOnly ? tokens.foregroundMuted : recommendedBadgeColor(tokens), overflow: "hidden", borderRadius: 10, backgroundColor: readOnly ? "transparent" : tokens.accentBg, paddingHorizontal: 8, paddingVertical: 3 }}>{t("answerCard.recommended")}</Text> : null}
-              {selected ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
+              {selected && !multi ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
             </>;
+            const state = multi ? { checked: selected, disabled } : { selected, disabled };
             return readOnly
-              ? <View key={option.letter} testID={measure ? undefined : `option-row-${option.letter}`} accessibilityState={{ selected, disabled: true }} style={rowStyle}>{contents}</View>
-              : <Pressable key={option.letter} {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole="button" accessibilityState={{ selected, disabled }} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: option.text })} disabled={disabled} onPress={() => select(option.letter)} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
+              ? <View key={option.letter} testID={measure ? undefined : `option-row-${option.letter}`} accessibilityState={multi ? { checked: selected, disabled: true } : { selected, disabled: true }} style={rowStyle}>{contents}</View>
+              : <Pressable key={option.letter} {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: option.text })} disabled={disabled} onPress={() => select(option.letter)} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
           })}
           {(() => {
             const rowId = `option-row-${customLetter}`;
@@ -1025,8 +1039,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {(() => {
           const tabs = <>
           {session.set.questions.map((q, i) => {
-            const chosen = q.options.find(option => option.letter === session.choices[i]);
-            const chosenText = chosen?.text.replace(/\s+/g, " ").trim();
+            const chosenText = choiceLetters(session.choices[i] ?? "")
+              .map(letter => q.options.find(option => option.letter === letter)?.text)
+              .filter((text): text is string => !!text)
+              .join("; ")
+              .replace(/\s+/g, " ")
+              .trim();
             const customText = session.customConfirmed[i];
             const customPoints = customText === undefined ? [] : Array.from(customText);
             const tabText = customText !== undefined

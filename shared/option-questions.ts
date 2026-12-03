@@ -3,6 +3,8 @@ export interface OptionQuestion {
   title: string;
   text: string;
   options: { letter: string; text: string; recommended: boolean }[];
+  /** The question says it takes more than one option; the card starts with Multiple on. */
+  multi?: boolean;
 }
 
 export interface OptionQuestionSet {
@@ -203,6 +205,7 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
       title: firstSentence(questionText),
       text: questionText,
       options,
+      multi: multiSelectQuestion(questionText),
     };
     let recommended = options.find((_, index) => optionLines[index]!.some(line => /(?:(?<!不)推荐|推奨|(?<!\bnot[ \t]+)(?<![\w-])recommended\b)(?=[ \t]*(?:[)）,，.。!！]|$))/i.test(line)));
     if (!recommended) {
@@ -257,6 +260,16 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
   return hint || recommendedFound ? { questions, hint, recommendedFound } : null;
 }
 
+/**
+ * Question wording that asks for more than one option. This is only a default: the card also
+ * offers a per-question Multiple switch, because real agents do not use one fixed phrase.
+ * The patterns are deliberately whole-phrase: `all of these` or a bare `all` is not enough.
+ */
+export function multiSelectQuestion(text: string): boolean {
+  const value = text.normalize("NFKC").toLowerCase();
+  return /select all that apply|choose all that apply|check all that apply|tick all that apply|all that apply|choose all\b|select all\b|select multiple|multiple (?:answers|choices|options)|multi-?select|可多选|多选|多项选择|複数選択|複数回答|すべて選んで|いくつでも選/.test(value);
+}
+
 export function questionNumber(set: OptionQuestionSet, index: number): number {
   const numbers = set.questions.map(question => question.number);
   const valid = numbers.every(number => typeof number === 'number' && Number.isSafeInteger(number) && number > 0)
@@ -264,15 +277,32 @@ export function questionNumber(set: OptionQuestionSet, index: number): number {
   return valid ? numbers[index] as number : index + 1;
 }
 
+/**
+ * The letters of one choice value: `A` or a multi-select run such as `A,C` or `A, C`.
+ * Duplicates collapse; an empty value has no letters.
+ */
+export function choiceLetters(value: string): string[] {
+  const letters = value.split(',').map(part => part.trim().toUpperCase()).filter(Boolean);
+  return [...new Set(letters)];
+}
+
+/** The choice's letters when every one is an option the question offers, else null. */
+function offeredLetters(question: OptionQuestion, value: string): string[] | null {
+  const letters = choiceLetters(value);
+  if (!letters.length) return null;
+  return letters.every(letter => question.options.some(option => option.letter === letter)) ? letters : null;
+}
+
 export function formatOptionAnswer(set: OptionQuestionSet, choices: Record<number, OptionChoice | undefined>, legacyIdentifiers = false): string | null {
   const answers: string[] = [];
   for (let index = 0; index < set.questions.length; index++) {
     const question = set.questions[index]!;
     const choice = choices[index];
-    if (!choice || !question.options.some(option => option.letter === choice.letter)) return null;
+    const letters = choice ? offeredLetters(question, choice.letter) : null;
+    if (!choice || !letters) return null;
     const prefix = legacyIdentifiers ? String(question.number ?? '') : String(questionNumber(set, index));
     const note = choice.note?.replace(/\r\n|\r|\n/g, ' ').trim();
-    answers.push(`${prefix}${choice.letter}${note ? ` (${note})` : ''}`);
+    answers.push(`${prefix}${letters.join(',')}${note ? ` (${note})` : ''}`);
   }
   return answers.join(' ');
 }
@@ -281,9 +311,10 @@ export function formatPartialOptionAnswer(set: OptionQuestionSet, choices: Recor
   const answers: string[] = [];
   set.questions.forEach((question, index) => {
     const choice = choices[index];
-    if (!choice || !question.options.some(option => option.letter === choice.letter)) return;
+    const letters = choice ? offeredLetters(question, choice.letter) : null;
+    if (!choice || !letters) return;
     const note = choice.note?.replace(/\r\n|\r|\n/g, ' ').trim();
-    answers.push(`${questionNumber(set, index)}${choice.letter}${note ? ` (${note})` : ''}`);
+    answers.push(`${questionNumber(set, index)}${letters.join(',')}${note ? ` (${note})` : ''}`);
   });
   return answers.length ? answers.join(' ') + ' ' : '';
 }
@@ -315,7 +346,7 @@ export function formatPartialAnswers(set: OptionQuestionSet, choices: Record<num
         const last = entry.question.options[entry.question.options.length - 1];
         return !!last && choice.letter === String.fromCharCode(last.letter.charCodeAt(0) + 1) && !!choice.content.trim();
       }
-      return entry.question.options.some(option => option.letter === choice.letter);
+      return offeredLetters(entry.question, choice.letter) !== null;
     });
   if (!answered.some(({ choice }) => choice.content !== undefined)) {
     const optionChoices: Record<number, OptionChoice | undefined> = {};

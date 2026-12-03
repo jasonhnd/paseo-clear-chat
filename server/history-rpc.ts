@@ -310,6 +310,7 @@ function decisionsOnDay(
         : { ambiguousQuestions: record.ambiguousQuestions }),
       questionTitle: record.questionTitle,
       letter: record.letter,
+      ...(record.letters ? { letters: record.letters } : {}),
       optionText: record.optionText,
       note: record.note,
       source: record.source,

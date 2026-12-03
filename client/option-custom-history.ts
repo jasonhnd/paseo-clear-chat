@@ -1,5 +1,5 @@
 import { customAnswerLetter, formatCustomAnswers, type ConfirmedOptionAnswer } from './option-custom-answer';
-import { questionNumber, type OptionQuestionSet } from './option-questions';
+import { choiceLetters, questionNumber, type OptionQuestionSet } from './option-questions';
 
 /**
  * Decode a formatter message into question-indexed ConfirmedOptionAnswer values.
@@ -40,8 +40,10 @@ function parseHistory(set: OptionQuestionSet, message: string, legacyIdentifiers
     const token = tokens[index]!;
     const letter = token.slice(identifier.length);
     if (token !== identifier + letter) return null;
-    if (letters.includes(letter)) answers[index] = { kind: 'option', letter };
-    else if (letter === synthetic) custom.push({ index, token, letter });
+    const chosen = choiceLetters(letter);
+    if (chosen.length && chosen.join(',') === letter && chosen.every(candidate => letters.includes(candidate))) {
+      answers[index] = { kind: 'option', letter: chosen.join(',') };
+    } else if (letter === synthetic) custom.push({ index, token, letter });
     else return null;
   }
   if (!custom.length) return null;

@@ -83,6 +83,7 @@ export function recallMatches(
       agentId: row.agentId,
       title: row.title,
       letter: row.letter,
+      ...(row.letters ? { letters: row.letters } : {}),
       optionText: row.optionText,
       questionText: row.cardQuestion.text,
       options: row.cardQuestion.options.map(option => ({ letter: option.letter, text: option.text })),

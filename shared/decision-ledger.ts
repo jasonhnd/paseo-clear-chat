@@ -62,6 +62,8 @@ export interface AnswerPart {
   /** The question number as written, or null for a bare letter. */
   number: number | null;
   letter: string;
+  /** Every letter of a multiple answer (`1A,C`), first letter included. */
+  letters?: string[];
   /** True when a space sat between the number and the letter: `1 I …`, not the card's `1I`. */
   spaced: boolean;
   /** Text in parentheses right after the letter, as the card writes a note. */
@@ -111,8 +113,13 @@ export interface DecisionRow {
   /** Set when a bare letter answered a card with several questions and none can be chosen. */
   ambiguousQuestions?: number | null;
   questionTitle: string | null;
+  /** The first letter; a single answer's only letter. */
   letter: string;
-  /** The option's own text, or a custom answer's body. Null when unmatched. */
+  /** A multiple answer's letters in the order written (`1A,C` -> `["A","C"]`). Absent on
+   * single answers and on records written before multiple selection existed. */
+  letters?: string[];
+  /** The option's own text, or a custom answer's body. A multiple answer joins each chosen
+   * option's text with `"; "`. Null when unmatched. */
   optionText: string | null;
   /** The question as the card showed it, for the "last time" hint. Null when unmatched. */
   cardQuestion?: DecisionQuestion | null;
@@ -282,7 +289,17 @@ function scanAnswers(value: string, blocks: Map<string, string> | null): { parts
     const letterStart = skipNumberGap(value, gapStart);
     const letter = letterAt(value, letterStart);
     if (!letter) break;
-    const after = letterStart + 1;
+    // A multiple answer writes `1A,C`: a comma run of letters after the question number.
+    const letters = [letter];
+    let after = letterStart + 1;
+    while (value[after] === ",") {
+      let cursor = after + 1;
+      while (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\u3000") cursor += 1;
+      const next = letterAt(value, cursor);
+      if (!next) break;
+      letters.push(next);
+      after = cursor + 1;
+    }
     // Rule 2: the letter may not run into another Latin letter - that is the start of a word.
     const nextChar = value[after];
     if (nextChar !== undefined && LATIN.test(nextChar)) break;
@@ -303,7 +320,7 @@ function scanAnswers(value: string, blocks: Map<string, string> | null): { parts
       next = parenthetical.next;
     }
     const key = `${number.number}${letter}`;
-    parts.push({ number: number.number, letter, spaced, note, custom: blocks?.get(key) ?? null });
+    parts.push({ number: number.number, letter, ...(letters.length > 1 ? { letters } : {}), spaced, note, custom: blocks?.get(key) ?? null });
     index = next;
     end = next;
   }
@@ -364,6 +381,7 @@ function unmatchedWithoutCard(parsed: ParsedAnswer, input: ExchangeInput): Decis
       question: part.number,
       questionTitle: null,
       letter: part.letter,
+      ...(part.letters ? { letters: part.letters } : {}),
       optionText: null,
       note: part.note ?? (index === last ? parsed.prose ?? null : null),
       source: "typed",
@@ -451,6 +469,7 @@ interface ResolvedPart {
   question: number;
   questionTitle: string | null;
   letter: string;
+  letters?: string[];
   optionText: string | null;
   note: string | null;
   unmatched: boolean;
@@ -497,6 +516,7 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
         question: part.number ?? 1,
         questionTitle: null,
         letter: part.letter,
+        ...(part.letters ? { letters: part.letters } : {}),
         optionText: null,
         // The person's own words stay with an unmatched answer too: a bracket note is theirs.
         note: part.note,
@@ -508,22 +528,28 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
     }
     if (used.has(index)) continue;
     const question = set.questions[index]!;
-    const option = question.options.find(candidate => candidate.letter === part.letter);
+    const letters = part.letters ?? [part.letter];
+    const options = letters
+      .map(letter => question.options.find(candidate => candidate.letter === letter))
+      .filter((option): option is OptionQuestionSet["questions"][number]["options"][number] => option !== undefined);
+    const allOffered = options.length === letters.length;
     // The "write my own" slot is only an answer in the card's own block layout; the same letter
     // in a plain sentence is prose.
-    const custom = part.letter === customAnswerLetter(question) && part.custom !== null;
-    if (!option && !custom) {
+    const custom = letters.length === 1 && part.letter === customAnswerLetter(question) && part.custom !== null;
+    if (!allOffered && !custom) {
       // A letter no question offers names nothing: `1 I think …` and a bare `i` are prose, and
       // only a tightly written `1H` is kept as an unmistakable answer to something.
       if (part.spaced || part.number === null) continue;
     }
-    if (option) {
+    if (allOffered) {
       used.add(index);
       resolved.push({
         question: questionNumber(set, index),
         questionTitle: null,
-        letter: part.letter,
-        optionText: option.text,
+        letter: letters[0]!,
+        ...(letters.length > 1 ? { letters } : {}),
+        // `chose A, C: Option A text; Option C text`: each chosen option's own text, in order.
+        optionText: options.map(option => option.text).join("; "),
         note: part.note,
         unmatched: false,
         index,
@@ -550,6 +576,7 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
       question: questionNumber(set, index),
       questionTitle: null,
       letter: part.letter,
+      ...(part.letters ? { letters: part.letters } : {}),
       optionText: null,
       note: part.note,
       unmatched: true,
@@ -568,7 +595,7 @@ function cardLayout(set: OptionQuestionSet, resolved: readonly ResolvedPart[], m
   const choices: Record<number, OptionChoice> = {};
   for (const part of answered) {
     if (part.index < 0) return false;
-    choices[part.index] = { letter: part.letter, note: part.note ?? undefined };
+    choices[part.index] = { letter: part.letters ? part.letters.join(",") : part.letter, note: part.note ?? undefined };
   }
   const canonical = formatOptionAnswer(set, choices);
   if (canonical !== null && canonical === text) return true;
@@ -620,6 +647,7 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
     ...(part.ambiguous === undefined ? {} : { ambiguousQuestions: part.ambiguous }),
     questionTitle: part.index >= 0 ? titles[part.index] ?? set.questions[part.index]!.title : null,
     letter: part.letter,
+    ...(part.letters ? { letters: part.letters } : {}),
     optionText: part.optionText,
     cardQuestion: part.index >= 0 && !part.unmatched
       ? {
@@ -636,6 +664,22 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
   }));
 }
 
+/** Every letter of a decision: a multiple answer's run, or the single letter it always had. */
+export function decisionLetters(decision: { letter: string; letters?: string[] }): string[] {
+  return decision.letters?.length ? decision.letters : [decision.letter];
+}
+
+/** `A` or `A, C`, the way a person reads a multiple answer aloud. */
+export function decisionLetterLabel(decision: { letter: string; letters?: string[] }): string {
+  return decisionLetters(decision).join(", ");
+}
+
+/** `1A` or `1A,C`; a bare letter stays bare. */
+export function decisionAnswerLabel(decision: { question: number; letter: string; letters?: string[] }): string {
+  const letters = decisionLetters(decision).join(",");
+  return decision.question === 0 ? letters : `${decision.question}${letters}`;
+}
+
 /** The copy text for one decision: date, clock, conversation, question and what was picked. */
 export interface DecisionCopyWords {
   /** "选了 A：Basic" and its translations. */
@@ -649,7 +693,7 @@ export interface DecisionCopyWords {
 }
 
 export function formatDecisionCopy(
-  decision: Pick<DecisionRow, "letter" | "optionText" | "note" | "questionTitle" | "unmatched" | "question" | "ambiguousQuestions">,
+  decision: Pick<DecisionRow, "letter" | "letters" | "optionText" | "note" | "questionTitle" | "unmatched" | "question" | "ambiguousQuestions">,
   day: string,
   clock: string,
   conversationTitle: string,
@@ -657,7 +701,7 @@ export function formatDecisionCopy(
 ): string {
   const head = `${day} ${clock} 〈${conversationTitle}〉`;
   if (decision.unmatched) {
-    const answer = decision.question === 0 ? decision.letter : `${decision.question}${decision.letter}`;
+    const answer = decisionAnswerLabel(decision);
     const said = decision.ambiguousQuestions && words.ambiguous
       ? words.ambiguous(answer, decision.ambiguousQuestions)
       : words.unmatched(answer);
@@ -665,7 +709,7 @@ export function formatDecisionCopy(
     return decision.note?.trim() ? `${unmatched} ${words.note(decision.note.trim())}` : unmatched;
   }
   const title = decision.questionTitle?.trim();
-  const choice = words.chose(decision.letter, decision.optionText ?? "");
+  const choice = words.chose(decisionLetterLabel(decision), decision.optionText ?? "");
   const parts = [head, title ? `${title} ${choice}` : choice];
   if (decision.note?.trim()) parts.push(words.note(decision.note.trim()));
   return parts.join(" ");

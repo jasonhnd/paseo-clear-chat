@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { formatPartialAnswers, parseOptionQuestions, questionNumber } from "./option-questions";
+import { choiceLetters, formatPartialAnswers, parseOptionQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
 import type { ConfirmedOptionAnswer } from "./option-custom-answer";
@@ -77,6 +77,8 @@ export interface AnswerDraftV1 {
   sentAnswer?: SentAnswerRecord;
   /** A restored send waited out its confirmation window without finding the answer. */
   sendUnconfirmed?: true;
+  /** Questions the reader switched to Multiple; absent in drafts from before it existed. */
+  multi?: Record<string, boolean>;
 }
 
 export interface AnswerDraftStore {
@@ -119,6 +121,20 @@ function booleanRecord(value: unknown): Record<string, boolean> | null {
   return out;
 }
 
+/** A stored Multiple switch record: true entries only, absent when no question is multi. */
+function multiRecordFromDraft(value: unknown): Record<string, boolean> | null {
+  if (value === undefined) return {};
+  const record = booleanRecord(value);
+  if (!record) return null;
+  return Object.fromEntries(Object.entries(record).filter(([, on]) => on));
+}
+
+/** The Multiple switches worth storing: questions that are on, keyed by index. */
+function multiRecord(session: OptionSession): Record<string, boolean> | undefined {
+  const entries = Object.entries(session.multi).filter(([, on]) => on === true).map(([index]) => [index, true] as const);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
 /** A shape we do not recognise is dropped, never migrated and never guessed at. */
 function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -150,8 +166,11 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     }
   }
   const sendUnconfirmed = value.sendUnconfirmed === true ? true as const : undefined;
+  const multi = multiRecordFromDraft(value.multi);
+  if (!multi) return null;
   return {
     schema: 1, choices, customDrafts, customOpen, activeQuestion,
+    ...(Object.keys(multi).length ? { multi } : {}),
     ...(resumed ? { resumed } : {}),
     ...(interruptedSend ? { interruptedSend } : {}),
     ...(pendingSendText !== undefined ? { pendingSendText } : {}),
@@ -219,13 +238,22 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   }
   let touched = false;
   const choices = { ...session.choices };
+  const multi = { ...session.multi };
   for (const [index, letter] of Object.entries(draft.choices)) {
     const i = Number(index);
     if (skipChoices?.has(i) || choices[i] !== undefined || !session.set.questions[i]) continue;
     const question = session.set.questions[i]!;
     const custom = customAnswerLetter(question) === letter && draft.customDrafts[index] !== undefined;
-    if (!custom && !question.options.some(option => option.letter === letter)) continue;
-    choices[i] = letter;
+    const letters = choiceLetters(letter);
+    if (!custom && (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate)))) continue;
+    choices[i] = custom ? letter : letters.join(",");
+    if (!custom && letters.length > 1 && multi[i] !== true) { multi[i] = true; touched = true; }
+    touched = true;
+  }
+  for (const [index, on] of Object.entries(draft.multi ?? {})) {
+    const i = Number(index);
+    if (!on || !session.set.questions[i] || multi[i] === true) continue;
+    multi[i] = true;
     touched = true;
   }
   const customDrafts = { ...session.customDrafts };
@@ -256,7 +284,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       ? Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([index, letter]) => [Number(index), letter]))
       : undefined;
   return {
-    ...session, choices, customDrafts, customOpen, activeQuestion: active,
+    ...session, choices, multi, customDrafts, customOpen, activeQuestion: active,
     ...(draft.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: draft.ignoredAnswerTimes } : {}),
     ...(interruptedSend ? {
       interruptedSend: true as const,
@@ -397,10 +425,12 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
       ...(session.answerAt !== null ? { answerAt: session.answerAt } : {}),
     }
     : undefined;
+  const multi = multiRecord(session);
   const draft: AnswerDraftV1 = {
     schema: 1,
     choices: writtenChoices,
     customDrafts: { ...session.customDrafts }, customOpen: { ...session.customOpen }, activeQuestion: session.activeQuestion,
+    ...(multi ? { multi } : {}),
     ...(session.resumed ? { resumed: true as const } : {}),
     ...(session.interruptedSend ? { interruptedSend: true as const } : {}),
     ...(session.interruptedSend && session.sentText !== undefined ? { pendingSendText: session.sentText } : {}),
@@ -433,7 +463,7 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
 
 function canonicalDraft(draft: AnswerDraftV1): string {
   function sort<T>(obj: Record<string, T>) { return Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b))); }
-  return JSON.stringify({ schema: draft.schema, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendAt: draft.pendingSendAt, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, choices: sort(draft.sentAnswer.choices) } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
+  return JSON.stringify({ schema: draft.schema, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendAt: draft.pendingSendAt, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, choices: sort(draft.sentAnswer.choices) } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
 }
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
@@ -472,7 +502,8 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
   if (after.kind !== "valid") return false;
   if (!pending && (before.kind !== "valid" || canonicalDraft(before.value) !== canonicalDraft(after.value))) return false;
   if (pending) {
-    const expected: AnswerDraftV1 = { schema: 1, choices: Object.fromEntries(Object.entries(original.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")), customDrafts: { ...original.customDrafts }, customOpen: { ...original.customOpen }, activeQuestion: original.activeQuestion, ...(original.interruptedSend ? { interruptedSend: true as const, ...(original.sentText !== undefined ? { pendingSendText: original.sentText } : {}), ...(original.sendState === "holding" || original.sendState === "sending" ? { pendingSendPhase: original.sendState } : {}), ...(original.sentAt !== undefined ? { pendingSendAt: original.sentAt } : {}), ...(original.sentChoices ? { pendingSendChoices: Object.fromEntries(Object.entries(original.sentChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string")) } : {}) } : {}), ...(original.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: original.ignoredAnswerTimes } : {}), ...(original.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}) };
+    const expectedMulti = multiRecord(original);
+    const expected: AnswerDraftV1 = { schema: 1, choices: Object.fromEntries(Object.entries(original.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")), customDrafts: { ...original.customDrafts }, customOpen: { ...original.customOpen }, activeQuestion: original.activeQuestion, ...(expectedMulti ? { multi: expectedMulti } : {}), ...(original.interruptedSend ? { interruptedSend: true as const, ...(original.sentText !== undefined ? { pendingSendText: original.sentText } : {}), ...(original.sendState === "holding" || original.sendState === "sending" ? { pendingSendPhase: original.sendState } : {}), ...(original.sentAt !== undefined ? { pendingSendAt: original.sentAt } : {}), ...(original.sentChoices ? { pendingSendChoices: Object.fromEntries(Object.entries(original.sentChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string")) } : {}) } : {}), ...(original.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: original.ignoredAnswerTimes } : {}), ...(original.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}) };
     if (canonicalDraft(expected) !== canonicalDraft(after.value)) return false;
   }
   const sessions = snapshots.get(agentId);
@@ -491,9 +522,9 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
         const now = inspectDraft(agentId, at);
         // Only the value this call just wrote may be replaced, and only while the card is still locked.
         if (now.kind === "valid" && sameWrittenDraft(now.value, written)) {
-          const rollback = preImage.resumed === true
+          const rollback: AnswerDraftV1 = preImage.resumed === true
             ? preImage
-            : { schema: preImage.schema, choices: preImage.choices, customDrafts: preImage.customDrafts, customOpen: preImage.customOpen, activeQuestion: preImage.activeQuestion, ...(preImage.interruptedSend ? { interruptedSend: true as const, ...(preImage.pendingSendText !== undefined ? { pendingSendText: preImage.pendingSendText } : {}), ...(preImage.pendingSendPhase ? { pendingSendPhase: preImage.pendingSendPhase } : {}), ...(preImage.pendingSendAt !== undefined ? { pendingSendAt: preImage.pendingSendAt } : {}), ...(preImage.pendingSendChoices ? { pendingSendChoices: preImage.pendingSendChoices } : {}) } : {}), ...(preImage.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: preImage.ignoredAnswerTimes } : {}), ...(preImage.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}), ...(preImage.sentAnswer ? { sentAnswer: preImage.sentAnswer } : {}) };
+            : { schema: preImage.schema, choices: preImage.choices, customDrafts: preImage.customDrafts, customOpen: preImage.customOpen, activeQuestion: preImage.activeQuestion, ...(preImage.multi ? { multi: preImage.multi } : {}), ...(preImage.interruptedSend ? { interruptedSend: true as const, ...(preImage.pendingSendText !== undefined ? { pendingSendText: preImage.pendingSendText } : {}), ...(preImage.pendingSendPhase ? { pendingSendPhase: preImage.pendingSendPhase } : {}), ...(preImage.pendingSendAt !== undefined ? { pendingSendAt: preImage.pendingSendAt } : {}), ...(preImage.pendingSendChoices ? { pendingSendChoices: preImage.pendingSendChoices } : {}) } : {}), ...(preImage.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: preImage.ignoredAnswerTimes } : {}), ...(preImage.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}), ...(preImage.sentAnswer ? { sentAnswer: preImage.sentAnswer } : {}) };
           await store.write(key, rollback);
         }
       } catch { /* A failed rollback must not surface. */ }
@@ -525,7 +556,10 @@ export type CardSendState = "idle" | "holding" | "sending" | "sent" | "undone";
 export interface OptionSession {
   at: number;
   set: OptionQuestionSet;
+  /** One letter, or a comma run (`A,C`) when the question is Multiple. */
   choices: Record<number, string | undefined>;
+  /** Questions the reader switched to multiple answers; absent means single. */
+  multi: Record<number, boolean>;
   notes: Record<number, string | undefined>;
   customDrafts: Record<number, string>;
   customConfirmed: Record<number, string>;
@@ -683,12 +717,14 @@ function matchTypedChoices(set: OptionQuestionSet, text: string, legacyIdentifie
   const parts = text.trim().toUpperCase().split(/\s+/);
   const choices: Record<number, string> = {};
   for (const part of parts) {
-    const match = /^([A-Z]?[0-9]+)?([A-H])$/.exec(part);
+    const match = /^([A-Z]?[0-9]+)?([A-H](?:,[A-H])*)$/.exec(part);
     if (!match) return {};
     const index = match[1] === undefined && set.questions.length === 1 ? 0
       : identifiers.indexOf(match[1] ?? '');
-    if (index < 0 || choices[index] !== undefined || !set.questions[index]!.options.some(option => option.letter === match[2])) return {};
-    choices[index] = match[2]!;
+    const letters = match[2]!.split(',');
+    if (index < 0 || choices[index] !== undefined || new Set(letters).size !== letters.length
+      || letters.some(letter => !set.questions[index]!.options.some(option => option.letter === letter))) return {};
+    choices[index] = letters.join(',');
   }
   return choices;
 }
@@ -698,8 +734,8 @@ function matchTypedChoices(set: OptionQuestionSet, text: string, legacyIdentifie
  * 1A or Q2b still counts, including when common punctuation hugs it. */
 function containsAnswerShape(text: string): boolean {
   const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
-  if (/^(?:[A-Z]?\d+[A-H](?:\s+|$))+/i.test(firstLine.trim())) return true;
-  return text.split(/\s+/).some(raw => /^[A-Z]?[0-9]+[A-H]$/i.test(raw.replace(/^[.,;:!?()[\]"']+|[.,;:!?()[\]"']+$/g, "")));
+  if (/^(?:[A-Z]?\d+[A-H](?:,[A-H])*(?:\s+|$))+/i.test(firstLine.trim())) return true;
+  return text.split(/\s+/).some(raw => /^[A-Z]?[0-9]+[A-H](?:,[A-H])*$/i.test(raw.replace(/^[.,;:!?()[\]"']+|[.,;:!?()[\]"']+$/g, "")));
 }
 
 /** A message that names a choice for at least one question of this card. */
@@ -889,9 +925,15 @@ function reconcileAnswers(agentId: string): boolean {
           }
         }
       }
+      const restoredChoices = restored ? choices : typedChoices(session.set, answer[1]);
+      // A comma run in the person's own message is a multiple answer even when the question
+      // was not marked Multiple: the card rebuilds with those options ticked and the switch on.
+      const answerMulti: Record<number, boolean> = {};
+      for (const [index, value] of Object.entries(restoredChoices)) if (value.includes(",")) answerMulti[Number(index)] = true;
       sessions.set(at, {
         ...session,
-        choices: sent ? session.choices : restored ? choices : typedChoices(session.set, answer[1]),
+        choices: sent ? session.choices : restoredChoices,
+        multi: { ...session.multi, ...answerMulti },
         notes: restored ? {} : session.notes,
         customConfirmed: sent ? session.customConfirmed : customConfirmed,
         customDrafts: sent ? session.customDrafts : restored ? { ...customConfirmed } : session.answerAt === null && session.answeredText === null ? session.customDrafts : {},
@@ -928,7 +970,10 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     let sessions = snapshots.get(agentId);
     if (!sessions) snapshots.set(agentId, sessions = new Map());
     sessions.set(reply.at, {
-      at: reply.at, set, choices: {}, notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, activeQuestion: 0,
+      at: reply.at, set,
+      choices: {},
+      multi: Object.fromEntries(set.questions.map((question, index) => [index, question.multi === true]).filter(([, on]) => on)) as Record<number, boolean>,
+      notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, activeQuestion: 0,
       cursor: set.questions.map(question => Math.max(0, question.options.findIndex(option => option.recommended))),
       dismissed: false, readOnly: false, holdUntil: null, sendState: "idle", interruptedSend: false, sending: false, error: null, answeredText: null, answerAt: null,
     });
@@ -963,7 +1008,25 @@ function update(agentId: string, change: (snapshot: OptionSession) => OptionSess
 
 export function choose(agentId: string, questionIndex: number, letter: string, at?: number): void {
   update(agentId, snapshot => {
-    if (isCardLocked(snapshot) || !snapshot.set.questions[questionIndex]?.options.some(option => option.letter === letter) || snapshot.choices[questionIndex] === letter) return snapshot;
+    const question = snapshot.set.questions[questionIndex];
+    if (isCardLocked(snapshot) || !question?.options.some(option => option.letter === letter)) return snapshot;
+    if (snapshot.multi[questionIndex] === true) {
+      // Multiple: a letter ticks or unticks its option and the card stays on this question.
+      const chosen = choiceLetters(snapshot.customConfirmed[questionIndex] !== undefined ? "" : snapshot.choices[questionIndex] ?? "");
+      const next = chosen.includes(letter) ? chosen.filter(candidate => candidate !== letter) : [...chosen, letter].sort();
+      const choices = { ...snapshot.choices };
+      if (next.length) choices[questionIndex] = next.join(",");
+      else delete choices[questionIndex];
+      const customConfirmed = { ...snapshot.customConfirmed };
+      delete customConfirmed[questionIndex];
+      const cleared = clearedDraftChoices.get(answerDraftKey(agentId, snapshot.at));
+      if (next.length && cleared) {
+        cleared.delete(questionIndex);
+        if (cleared.size === 0) clearedDraftChoices.delete(answerDraftKey(agentId, snapshot.at));
+      }
+      return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false } };
+    }
+    if (snapshot.choices[questionIndex] === letter) return snapshot;
     const cleared = clearedDraftChoices.get(answerDraftKey(agentId, snapshot.at));
     if (cleared) {
       cleared.delete(questionIndex);
@@ -977,6 +1040,27 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
     const customConfirmed = { ...snapshot.customConfirmed };
     delete customConfirmed[questionIndex];
     return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: wasAnswered || next < 0 ? snapshot.activeQuestion : next };
+  }, at);
+}
+
+/**
+ * Switch one question between a single answer and several. Turning Multiple off keeps the
+ * first chosen letter, so the card never holds an answer its own radio layout cannot show.
+ */
+export function toggleMulti(agentId: string, questionIndex: number, at?: number): void {
+  update(agentId, snapshot => {
+    const question = snapshot.set.questions[questionIndex];
+    if (isCardLocked(snapshot) || !question) return snapshot;
+    const on = snapshot.multi[questionIndex] === true;
+    const multi = { ...snapshot.multi };
+    if (on) delete multi[questionIndex];
+    else multi[questionIndex] = true;
+    const choices = { ...snapshot.choices };
+    if (on) {
+      const chosen = choiceLetters(choices[questionIndex] ?? "");
+      if (chosen.length > 1) choices[questionIndex] = chosen[0]!;
+    }
+    return { ...snapshot, multi, choices };
   }, at);
 }
 
