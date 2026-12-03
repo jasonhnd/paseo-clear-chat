@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "Notify me when a reply asks lettered questions",
       "description": "Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked."
+    },
+    "lastDecision": {
+      "label": "Show how I answered the same question last time",
+      "description": "Looks for the same question in the same project within the last 90 days. It shows an earlier answer as a fact, never as advice."
     }
   },
   "startup": {
@@ -75,7 +79,14 @@
     "sendInterrupted": "The last send was interrupted; your answer was not sent.",
     "sendChecking": "Checking whether the answer was sent…",
     "sendUnconfirmed": "The last send may not have gone through. You can send again.",
-    "waitingForReply": "The reply is still running. Answer the card when it finishes."
+    "waitingForReply": "The reply is still running. Answer the card when it finishes.",
+    "lastTime": "Last time ({{date}}, “{{title}}”): {{letter}} — {{text}}",
+    "lastTimeDifferent": "Different from last time",
+    "lastTimeExpand": "Show the earlier question and options",
+    "lastTimeCollapse": "Hide the earlier question and options",
+    "lastTimeQuestion": "Earlier question",
+    "lastTimeChosen": "Your answer then: {{letter}}",
+    "lastTimeUntitled": "Untitled conversation"
   },
   "answerStyle": {
     "savedRepliesLabel": "Saved replies",

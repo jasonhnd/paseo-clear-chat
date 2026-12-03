@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "回复里有字母选项题时通知我",
       "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。"
+    },
+    "lastDecision": {
+      "label": "显示上次我是怎么答同一道题的",
+      "description": "只在同一个项目的最近 90 天里找同一道题。显示的是当时的选择，是事实，不是建议。"
     }
   },
   "startup": {
@@ -75,7 +79,14 @@
     "sendInterrupted": "上次的发送被中断，答案没有发出。",
     "sendChecking": "正在确认是否已发出……",
     "sendUnconfirmed": "上次的发送可能没有发出，可以重新发送。",
-    "waitingForReply": "回复还在生成，结束后才能作答。"
+    "waitingForReply": "回复还在生成，结束后才能作答。",
+    "lastTime": "上次（{{date}}，「{{title}}」）：{{letter}} — {{text}}",
+    "lastTimeDifferent": "和上次的选择不同",
+    "lastTimeExpand": "查看当时的原题与选项",
+    "lastTimeCollapse": "收起当时的原题与选项",
+    "lastTimeQuestion": "当时的原题",
+    "lastTimeChosen": "你当时的选择：{{letter}}",
+    "lastTimeUntitled": "未命名对话"
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",

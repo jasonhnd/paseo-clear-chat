@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "選択肢付きの質問がある返信を通知する",
       "description": "回答待ちの返信があると Paseo が通知し、開くとその会話に移動します。確認するのは各会話の最新の返信だけです。"
+    },
+    "lastDecision": {
+      "label": "同じ質問に前回どう答えたかを表示",
+      "description": "同じプロジェクトの直近 90 日で同じ質問を探します。表示するのは前回の回答という事実で、提案ではありません。"
     }
   },
   "startup": {
@@ -75,7 +79,14 @@
     "sendInterrupted": "前回の送信は中断され、回答は送信されていません。",
     "sendChecking": "送信されたか確認しています……",
     "sendUnconfirmed": "前回の送信は完了していない可能性があります。もう一度送信できます。",
-    "waitingForReply": "返信を生成中です。完了後に回答できます。"
+    "waitingForReply": "返信を生成中です。完了後に回答できます。",
+    "lastTime": "前回（{{date}}、「{{title}}」）：{{letter}} — {{text}}",
+    "lastTimeDifferent": "前回と違う選択です",
+    "lastTimeExpand": "前回の質問と選択肢を表示",
+    "lastTimeCollapse": "前回の質問と選択肢を閉じる",
+    "lastTimeQuestion": "前回の質問",
+    "lastTimeChosen": "前回の回答：{{letter}}",
+    "lastTimeUntitled": "無題の会話"
   },
   "answerStyle": {
     "savedRepliesLabel": "よく使う回答",

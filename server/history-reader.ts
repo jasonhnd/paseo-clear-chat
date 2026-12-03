@@ -63,6 +63,11 @@ export interface HistoryConversation {
   archivedAt?: number | null;
   /** The host's agent status at directory time (`idle`, `running`, ...); null when absent. */
   status?: string | null;
+  /**
+   * The agent's working directory from the host snapshot (`AgentSnapshotPayload.cwd`); null
+   * when the directory sent none. The decision ledger records it as the project identity.
+   */
+  cwd?: string | null;
 }
 
 export interface HistoryReaderOptions {

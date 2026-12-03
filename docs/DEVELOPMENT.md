@@ -18,7 +18,15 @@ Clear Chat is a Paseo plugin for the answer card and the question notification. 
 
 `index.server.ts` checks for `registerSettings` and `handle`, copies a Beautiful Chat settings file on first start when Clear Chat has none (`server/settings-migration.ts`), registers the host settings schema in `shared/settings.ts`, and starts the question-notification loop. That loop reuses the unanswered-questions scan (`server/unanswered-questions.ts`), sends through `server.notifications.send`, and keeps its identity set in the plugin data directory (`server/question-notification-state.ts`). A turn-end hook schedules one extra scan; child and background agents do not. `stop()` ends the loop and forbids a send from a scan already running. Startup does not delete plugin-data files.
 
-The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the question-notification switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard` or `showQuestionNotifications` is absent, the default in `client/preferences.ts` is on. A stored value wins.
+The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the question-notification switch, the "last time" switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard`, `showQuestionNotifications` or `showLastDecision` is absent, the default in `client/preferences.ts` is on. A stored value wins.
+
+## The "last time" hint
+
+`decisions.recall` is registered after the calendar RPCs and is additive: a host that refuses it loses only the line under the question. One call carries every question on the card (`project`, `agentId`, the reply instant and the questions); the daemon keeps one copy of the decision archive and a per-project index, both invalidated by the archive's `decisionRevision`, so a card open re-reads the month files only after a decision was written.
+
+The rules live in the header comment of `shared/decision-recall.ts`; read it before changing the match. In short: the project is the agent's `cwd` from the host snapshot (`PluginAgentSnapshot.cwd`), compared exactly, so a git worktree is its own project; the question text is normalized with NFKC, one leading answer number removed, lower-cased, and all punctuation and whitespace removed; at least half of the larger option set must be identical after the same normalization; only answers inside the last 90 days count, the most recent wins, and a decision from this conversation at or after the card's own reply instant is never shown as "last time". A record whose letter matched no option, or that predates these fields, never matches.
+
+Known limits: old records carry no project or question text, so hints start only as answers are recorded; reworded options can push a real repeat below the half-overlap bar; two genuinely different questions that normalize to the same words and share half their options are treated as one. A miss is chosen over a wrong match on purpose. The line shows the earlier date and conversation name as a fact, and the difference line compares option text, not letters. An unreadable ledger or a missing RPC draws no line and reports no error.
 
 ## Project structure
 

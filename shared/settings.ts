@@ -39,6 +39,8 @@ export const preferenceOverridesSchema = z.object({
   autoFillAnswer: z.boolean().optional(),
   showAnswerCard: z.boolean().optional(),
   sendHold: z.boolean().optional(),
+  /** The "last time you answered this" line on an answer card; on unless stored off. */
+  showLastDecision: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
   /** The interface language the notification text follows; written by a connected client. */

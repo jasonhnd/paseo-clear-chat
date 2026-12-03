@@ -233,6 +233,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           tokens={tokens}
           first={false}
         />
+        <ToggleRow
+          title={t("settings.lastDecision.label")}
+          description={t("settings.lastDecision.description")}
+          value={preferences.showLastDecision !== false}
+          onChange={(showLastDecision) => updateEnhancerPreferences({ showLastDecision })}
+          tokens={tokens}
+          first={false}
+        />
         <SavedRepliesEditor value={preferences.savedReplies} tokens={tokens} />
       </View>
 
