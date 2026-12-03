@@ -18,6 +18,10 @@
       "label": "Notify me when a reply asks lettered questions",
       "description": "Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked."
     },
+    "answerContext": {
+      "label": "Show what led to the question above the card",
+      "description": "The last message you sent before the reply, and what that turn did. The compact sheet shows the last message only."
+    },
     "unansweredCounts": {
       "label": "Show unanswered counts in the sidebar",
       "description": "Counts the lettered questions still waiting in each workspace's conversations. It refreshes on start, once a minute while the app is open, and when a turn ends."
@@ -79,7 +83,18 @@
     "sendInterrupted": "The last send was interrupted; your answer was not sent.",
     "sendChecking": "Checking whether the answer was sent…",
     "sendUnconfirmed": "The last send may not have gone through. You can send again.",
-    "waitingForReply": "The reply is still running. Answer the card when it finishes."
+    "waitingForReply": "The reply is still running. Answer the card when it finishes.",
+    "context": {
+      "asked": "You asked: {{text}}",
+      "turn": "This turn: {{parts}}",
+      "toolCalls": "{{count}} tool calls",
+      "toolCallsOne": "1 tool call",
+      "files": "{{count}} files edited",
+      "filesOne": "1 file edited",
+      "plan": "Plan: {{text}}",
+      "expand": "Show the full message",
+      "collapse": "Collapse the message"
+    }
   },
   "answerStyle": {
     "savedRepliesLabel": "Saved replies",

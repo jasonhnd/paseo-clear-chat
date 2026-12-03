@@ -18,6 +18,10 @@
       "label": "選択肢付きの質問がある返信を通知する",
       "description": "回答待ちの返信があると Paseo が通知し、開くとその会話に移動します。確認するのは各会話の最新の返信だけです。"
     },
+    "answerContext": {
+      "label": "質問に至った経緯をカードの上に表示",
+      "description": "この返信の前にあなたが送った最後のメッセージと、このターンに行ったこと。コンパクト表示では最後のメッセージだけを表示します。"
+    },
     "unansweredCounts": {
       "label": "未回答の質問数をサイドバーに表示",
       "description": "各ワークスペースの会話で回答待ちの選択式質問を数えます。起動時、アプリを開いている間は 1 分に 1 回、ターン終了時にも更新します。"
@@ -79,7 +83,18 @@
     "sendInterrupted": "前回の送信は中断され、回答は送信されていません。",
     "sendChecking": "送信されたか確認しています……",
     "sendUnconfirmed": "前回の送信は完了していない可能性があります。もう一度送信できます。",
-    "waitingForReply": "返信を生成中です。完了後に回答できます。"
+    "waitingForReply": "返信を生成中です。完了後に回答できます。",
+    "context": {
+      "asked": "あなたの依頼：{{text}}",
+      "turn": "このターン：{{parts}}",
+      "toolCalls": "ツール呼び出し {{count}} 回",
+      "toolCallsOne": "ツール呼び出し 1 回",
+      "files": "{{count}} ファイルを変更",
+      "filesOne": "1 ファイルを変更",
+      "plan": "計画：{{text}}",
+      "expand": "メッセージ全体を表示",
+      "collapse": "メッセージを折りたたむ"
+    }
   },
   "answerStyle": {
     "savedRepliesLabel": "よく使う回答",
