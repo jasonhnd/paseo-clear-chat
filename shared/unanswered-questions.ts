@@ -66,8 +66,9 @@ import { parseOptionQuestions } from "./option-questions";
  *    last agent reply's text, so an unchanged page is not parsed again but an in-place
  *    rewrite is. A refresh that fails keeps the last rows and marks them stale instead of
  *    presenting them as current.
- * 7. Not in this feature: an ignore control, notifications, sidebar counts, or answering
- *    from this list.
+ * 7. Not in this feature: an ignore control, notifications, or answering from this list.
+ *    Sidebar counts are a separate client surface (`client/unanswered-badges.ts`) that
+ *    reads this answer unchanged.
  */
 
 /** Seven days of activity, measured as a rolling window from the daemon's clock. */
