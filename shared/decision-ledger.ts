@@ -1,4 +1,9 @@
 import {
+  readConservativeMulti,
+  readParenthetical,
+  type LetterOffered,
+} from "./answer-text";
+import {
   formatOptionAnswer,
   optionLine,
   parseOptionQuestions,
@@ -220,47 +225,9 @@ function letterAt(value: string, index: number): string | null {
   return raw !== undefined && LETTER.test(raw) ? normalizedLetter(raw) : null;
 }
 
-/** The note in parentheses directly after a letter, and where it ends. */
+/** The note in parentheses directly after a letter. See `readParenthetical`. */
 function parenthesized(value: string, index: number): { note: string; next: number } | null {
-  let cursor = index;
-  // `1A！（预算有限）`: the closing mark may sit between the letter and the note.
-  while (cursor < value.length
-    && (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\u3000"
-      || value[cursor] === "." || value[cursor] === "。" || value[cursor] === "!"
-      || value[cursor] === "！" || value[cursor] === "?" || value[cursor] === "？"
-      || value[cursor] === "…")) {
-    cursor += 1;
-  }
-  const open = value[cursor];
-  if (open !== "(" && open !== "（") return null;
-  // The note may hold brackets of its own (`(keep (old) plan)`); the one that closes the
-  // note is the one that takes the depth back to zero, not the first one after the letter.
-  // A backslash escapes `(`, `)`, `（`, `）` or `\`, so a note's own parentheses survive
-  // without ending it early (the card writes notes that way).
-  let depth = 0;
-  let note = "";
-  for (let end = cursor; end < value.length; end += 1) {
-    const char = value[end]!;
-    if (char === "\\" && end + 1 < value.length) {
-      const next = value[end + 1]!;
-      if (next === "(" || next === ")" || next === "（" || next === "）" || next === "\\") {
-        note += next;
-        end += 1;
-        continue;
-      }
-    }
-    if (char === "(" || char === "（") {
-      depth += 1;
-      if (depth > 1) note += char;
-    } else if (char === ")" || char === "）") {
-      depth -= 1;
-      if (depth === 0) return { note: note.trim(), next: end + 1 };
-      note += char;
-    } else if (end > cursor) {
-      note += char;
-    }
-  }
-  return null;
+  return readParenthetical(value, index);
 }
 
 /**
@@ -292,7 +259,7 @@ function customBlocksOf(value: string): Map<string, string> | null {
  * Returns where the run of answers ends so the rest of the message can be read as the
  * person's own words.
  */
-function scanAnswers(value: string, blocks: Map<string, string> | null): { parts: AnswerPart[]; end: number } | null {
+function scanAnswers(value: string, blocks: Map<string, string> | null, offered?: LetterOffered): { parts: AnswerPart[]; end: number } | null {
   const parts: AnswerPart[] = [];
   let index = 0;
   let end = 0;
@@ -305,23 +272,13 @@ function scanAnswers(value: string, blocks: Map<string, string> | null): { parts
     const letterStart = skipNumberGap(value, gapStart);
     const letter = letterAt(value, letterStart);
     if (!letter) break;
-    // A multiple answer writes `1A,C`: a comma run of letters after the question number.
-    // A comma followed by a letter that starts a word is prose (`1A, Cost matters`,
-    // `1A,Cs`), so that comma stays in the message instead of being consumed.
-    const letters = [letter];
-    let after = letterStart + 1;
-    while (value[after] === ",") {
-      let cursor = after + 1;
-      while (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\u3000") cursor += 1;
-      const next = letterAt(value, cursor);
-      if (!next) break;
-      const afterNext = value[cursor + 1];
-      if (afterNext !== undefined && LATIN.test(afterNext)) break;
-      // `1A, B is better`: the letter starts a word, so it stays in the note.
-      if (letterStartsWord(value, cursor)) break;
-      if (!letters.includes(next)) letters.push(next);
-      after = cursor + 1;
-    }
+    // Multiple only in the conservative form, and only when every letter is an option
+    // the question offers. Otherwise the comma stays a separator, as it does on main.
+    const multi = offered
+      ? readConservativeMulti(value, letterStart, letter, candidate => offered(number.number, candidate))
+      : null;
+    const letters = multi ? multi.letters : [letter];
+    const after = multi ? multi.after : letterStart + 1;
     // Rule 2: the letter may not run into another Latin letter - that is the start of a word.
     const nextChar = value[after];
     if (nextChar !== undefined && LATIN.test(nextChar)) break;
@@ -349,15 +306,6 @@ function scanAnswers(value: string, blocks: Map<string, string> | null): { parts
   return parts.length > 0 ? { parts, end } : null;
 }
 
-/** `1A, B is better`: whitespace and then a word, so the letter is not another choice. */
-function letterStartsWord(value: string, letterIndex: number): boolean {
-  const after = value[letterIndex + 1];
-  if (after !== " " && after !== "\t" && after !== "\n" && after !== "\r" && after !== "\u3000") return false;
-  let cursor = letterIndex + 1;
-  while (cursor < value.length && (value[cursor] === " " || value[cursor] === "\t" || value[cursor] === "\n" || value[cursor] === "\r" || value[cursor] === "\u3000")) cursor += 1;
-  return /^[A-Za-z]{2}/.test(value.slice(cursor));
-}
-
 /** A space, then a word of Latin letters: what makes `1 a lot` an English sentence. */
 function latinWordAfterSpace(value: string, index: number): boolean {
   let cursor = index;
@@ -377,12 +325,12 @@ function latinWordAfterSpace(value: string, index: number): boolean {
  * punctuation beside it (`a`, `a.`, `a！`), is rule 5's bare letter; anything else - `a (note)`,
  * `a bit.` - is prose.
  */
-export function parseAnswerText(text: string): ParsedAnswer | null {
+export function parseAnswerText(text: string, offered?: LetterOffered): ParsedAnswer | null {
   const value = text.trim();
   if (!value) return null;
   const blocks = customBlocksOf(value);
   const head = blocks ? value.slice(0, value.indexOf("\n\n")) : value;
-  const scanned = scanAnswers(head, blocks);
+  const scanned = scanAnswers(head, blocks, offered);
   if (scanned) {
     const prose = head.slice(scanned.end).replace(/^[\s\p{P}]+/u, "").trim();
     return { parts: scanned.parts, prose: prose.length > 0 ? prose : null, bare: false };
@@ -659,14 +607,19 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
   }
   if (!set || reply === null) {
     // No card in reach. An answer that names a question is still the person's decision, so it
-    // is kept unmatched; a bare letter without a card is ordinary chat.
+    // is kept unmatched; a bare letter without a card is ordinary chat. Without an option
+    // list a comma run is not multiple.
     return parsed.bare ? [] : unmatchedWithoutCard(parsed, input);
   }
-  const resolved = resolveParts(set, parsed);
+  const withOptions = parseAnswerText(input.messageText, (question, letter) => {
+    const index = set!.questions.findIndex((_, candidate) => questionNumber(set!, candidate) === question);
+    return index >= 0 && set!.questions[index]!.options.some(option => option.letter === letter);
+  }) ?? parsed;
+  const resolved = resolveParts(set, withOptions);
   if (resolved.length === 0) return [];
   const titles = questionTitles(reply, set);
   const source: DecisionSource = cardLayout(set, resolved, input.messageText) ? "card" : "typed";
-  const prose = parsed.prose;
+  const prose = withOptions.prose;
   const last = resolved.length - 1;
   return resolved.map((part, index) => ({
     at: input.at,

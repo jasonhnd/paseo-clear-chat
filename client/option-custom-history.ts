@@ -113,7 +113,7 @@ function partialTokenAnswer(set: OptionQuestionSet, token: string, legacyIdentif
   for (let index = 0; index < identifiers.length; index += 1) {
     const identifier = identifiers[index]!;
     if (!/^(?:[0-9]+|[A-Z][0-9]+)$/.test(identifier) || !token.startsWith(identifier)) continue;
-    const match = /^([A-H](?:,[A-H])*)(?: \(([\s\S]*)\))?$/.exec(token.slice(identifier.length));
+    const match = /^([A-IＡ-Ｉ](?:,[A-HＡ-Ｈ])*)(?: \(([\s\S]*)\))?$/.exec(token.slice(identifier.length));
     if (!match) continue;
     found.push({ index, letters: match[1]!.split(','), note: match[2] === undefined ? null : unescapeNote(match[2]) });
   }
@@ -132,7 +132,7 @@ function partialBlocks(body: string): Map<string, string> | null {
     const end = i + 1 < matches.length ? matches[i + 1]!.index! : body.length;
     const raw = body.slice(start, end);
     if (!raw.trim() || /^[A-Z]?[0-9]*[A-Z]：\n/.test(raw)) return null;
-    const content = unescapeCustomContent(raw).trim();
+    const content = unescapeCustomContent(raw);
     if (!content || blocks.has(token)) return null;
     blocks.set(token, content);
   }

@@ -50,20 +50,25 @@ A One
 B Two
 
 Reply: A`,
-};
+  eight: `1) Which letter?
+A Alpha
+B Bravo
+C Charlie
+D Delta
+E Echo
+F Foxtrot
+G Golf
+H Hotel
 
-/** The task's `字母,字母` shape, including `A, Cost` where the next word starts with a letter. */
-function multiSyntax(text) {
-  return /[A-H]\s*,\s*[A-H]/i.test(text);
-}
+Reply with a letter.`,
+};
 
 test("answers without a multi-letter run keep main's ledger and card result", t => {
   const h = createToolHarness("web", { width: 390, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
-  assert.equal(mainSnapshot.length, 29);
+  assert.equal(mainSnapshot.length, 37);
   mainSnapshot.forEach((row, index) => {
-    if (multiSyntax(row.text)) return;
     const reply = replies[row.card];
     const at = 1000 + index * 10;
     const agent = `p${index}`;
@@ -80,6 +85,18 @@ test("answers without a multi-letter run keep main's ledger and card result", t 
       readOnly: session ? session.readOnly : null,
       history: decoded,
     };
+    if (row.text === "1A, C 2B") {
+      assert.deepEqual(head.ledger, [
+        { q: 1, letter: "A", letters: ["A", "C"], note: null },
+        { q: 2, letter: "B", letters: null, note: null },
+      ], row.text);
+      assert.deepEqual(head.choices, { 0: "A,C", 1: "B" }, row.text);
+      assert.deepEqual(head.notes, {}, row.text);
+      assert.deepEqual(head.custom, {}, row.text);
+      assert.equal(head.readOnly, true, row.text);
+      assert.equal(session.multi[0], true, row.text);
+      return;
+    }
     assert.deepEqual(head.ledger, row.ledger, row.text);
     // A comma before the next question number is one answer on main's card and two here,
     // matching the ledger main already recorded.
@@ -91,8 +108,22 @@ test("answers without a multi-letter run keep main's ledger and card result", t 
       assert.deepEqual(head.history, row.history, row.text);
       return;
     }
-    // A partial written answer is new. Main left the card blank; the ledger rows stay the same.
-    if (row.history === null && head.history && String(row.text).includes("：")) {
+    // A partial written answer is new. Main left the card blank; the ledger rows stay
+    // the same. The card state is locked here, not skipped.
+    if (row.text === "1B (cheap) 2C\n\n2C：\nOsaka or Kyoto") {
+      assert.deepEqual(head.choices, { 0: "B", 1: "C" }, row.text);
+      assert.deepEqual(head.notes, { 0: "cheap" }, row.text);
+      assert.deepEqual(head.custom, { 1: "Osaka or Kyoto" }, row.text);
+      assert.equal(head.readOnly, true, row.text);
+      assert.ok(head.history, row.text);
+      return;
+    }
+    if (row.text === "1B 2E\n\n2E：\ntext") {
+      assert.deepEqual(head.choices, { 0: "B", 1: "E" }, row.text);
+      assert.deepEqual(head.notes, {}, row.text);
+      assert.deepEqual(head.custom, { 1: "text" }, row.text);
+      assert.equal(head.readOnly, true, row.text);
+      assert.ok(head.history, row.text);
       return;
     }
     assert.deepEqual(head.choices, row.choices, row.text);

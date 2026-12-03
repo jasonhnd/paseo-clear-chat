@@ -67,10 +67,10 @@ test("a comma before the next question number restores both questions", t => {
   assert.deepEqual(cardChoices(tight.s, "1A,2B").choices, { 0: "A", 1: "B" });
   const prose = fixture(t);
   const cost = cardChoices(prose.s, "1A, Cost matters");
-  assert.equal(cost.choices[0], "A");
+  assert.equal(cost.choices[0], undefined);
   assert.equal(cost.choices[1], undefined);
   const tightProse = fixture(t);
-  assert.equal(cardChoices(tightProse.s, "1A,Cs").choices[0], "A");
+  assert.equal(cardChoices(tightProse.s, "1A,Cs").choices[0], undefined);
 });
 
 test("a comma before a word is a note, not a second letter", t => {
@@ -78,7 +78,7 @@ test("a comma before a word is a note, not a second letter", t => {
   assert.deepEqual(rows.map(row => [row.question, row.letter, row.letters ?? null, row.note]), [[1, "A", null, "B is better"]]);
   const { s } = fixture(t);
   const card = cardChoices(s, "1A, B is better");
-  assert.equal(card.choices[0], "A");
+  assert.equal(card.choices[0], undefined);
   assert.equal(card.choices[1], undefined);
   assert.notEqual(card.multi[0], true);
   const other = ledger.decisionsFromExchange({ replyText: plainReply, messageText: "1A, D and E", at: 1, agentId: "a", title: null, messageId: null });

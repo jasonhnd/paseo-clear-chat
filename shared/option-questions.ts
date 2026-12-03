@@ -1,3 +1,6 @@
+import { escapeCustomContent, escapeNote } from "./answer-text";
+export { escapeCustomContent, unescapeCustomContent, unescapeNote } from "./answer-text";
+
 export interface OptionQuestion {
   number: number | string | null;
   title: string;
@@ -312,65 +315,10 @@ function offeredLetters(question: OptionQuestion, value: string): string[] | nul
   return letters.every(letter => question.options.some(option => option.letter === letter)) ? letters : null;
 }
 
-/** A note is free text: escape its parentheses only when they are unbalanced or a
- * backslash could be mistaken for an escape, so an ordinary balanced note stays verbatim. */
-function escapeNote(note: string): string {
-  let depth = 0;
-  let safe = !note.includes('\\');
-  for (const char of note) {
-    if (char === '(' || char === '（') depth += 1;
-    else if (char === ')' || char === '）') {
-      depth -= 1;
-      if (depth < 0) safe = false;
-    }
-  }
-  if (depth !== 0) safe = false;
-  if (safe) return note;
-  return note.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')
-    .replace(/（/g, '\\（').replace(/）/g, '\\）');
-}
-
 /** ` (note)` with line breaks collapsed; empty when there is no note. */
 function noteSuffix(note?: string): string {
   const value = note?.replace(/\r\n|\r|\n/g, ' ').trim();
   return value ? ` (${escapeNote(value)})` : '';
-}
-
-/**
- * A written answer's body is free text inside a block. A block-looking line
- * (`2B：` at the start or after a blank line) would start a second answer, so its
- * full-width colon is escaped. The decoder restores it.
- */
-const CUSTOM_BLOCK_LINE = /(^|\n\n)([0-9０-９]{1,2}[A-ZＡ-Ｚ])(\\*)：/g;
-
-/**
- * Escape a block-looking line so it cannot start another answer.
- * Backslashes already sitting in front of that colon are doubled first, then a bare colon
- * gains one backslash. Decoding pairs the backslashes, so `2C：` and `2C\：` stay distinct.
- */
-export function escapeCustomContent(content: string): string {
-  return content.replace(CUSTOM_BLOCK_LINE, (_match, lead: string, token: string, slashes: string) => {
-    const doubled = slashes.replace(/\\/g, '\\\\');
-    return `${lead}${token}${doubled}${slashes.length === 0 ? '\\' : ''}：`;
-  });
-}
-
-export function unescapeCustomContent(content: string): string {
-  return content.replace(/(^|\n\n)([0-9０-９]{1,2}[A-ZＡ-Ｚ])(\\+)：/g, (_match, lead: string, token: string, slashes: string) => {
-    let kept = '';
-    for (let index = 0; index < slashes.length; index += 1) {
-      if (index + 1 < slashes.length) {
-        kept += '\\';
-        index += 1;
-      }
-    }
-    return `${lead}${token}${kept}：`;
-  });
-}
-
-/** Undo `escapeNote`: backslash-escaped parentheses and backslashes return to themselves. */
-export function unescapeNote(note: string): string {
-  return note.replace(/\\([()（）\\])/g, '$1');
 }
 
 export function formatOptionAnswer(set: OptionQuestionSet, choices: Record<number, OptionChoice | undefined>, legacyIdentifiers = false): string | null {
@@ -440,7 +388,7 @@ export function formatPartialAnswers(set: OptionQuestionSet, choices: Record<num
       continue;
     }
     tokens.push(token);
-    blocks.push(`${token}：\n${escapeCustomContent(choice.content.replace(/\r\n|\r|\n/g, '\n').trim())}`);
+    blocks.push(`${token}：\n${escapeCustomContent(choice.content)}`);
   }
   return tokens.length ? `${tokens.join(' ')}\n\n${blocks.join('\n\n')}` : '';
 }

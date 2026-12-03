@@ -140,7 +140,7 @@ test("a single answer followed by comma prose still rebuilds its letter", t => {
   s.publishUserMessage("a", 11, "1A, Cost matters");
   const card = s.getOptionSessionAt("a", 10);
   assert.equal(card.readOnly, true);
-  assert.equal(card.choices[0], "A", "the comma prose does not swallow the answer");
+  assert.equal(card.choices[0], undefined, "comma prose is not a pure answer token, so the card stays unselected like main");
   assert.equal(card.choices[1], undefined, "prose is not read as a second answer");
 });
 
@@ -380,17 +380,17 @@ test("a partial written answer rebuilds from chat without its draft", t => {
 });
 
 // S3: duplicate letters read the same everywhere.
-test("duplicate letters collapse in the ledger and the card", t => {
+test("a repeated letter is not a multiple run", t => {
   const rows = ledger.decisionsFromExchange({ replyText: multiReply, messageText: "1A,A 2B", at: 1, agentId: "a", title: null, messageId: null });
-  assert.equal(rows.length, 2);
+  assert.equal(rows.length, 1);
   assert.equal(rows[0].letter, "A");
   assert.equal(rows[0].letters, undefined, "a repeated letter is one answer, not a multiple run");
-  assert.equal(rows[0].optionText, "Build");
+  assert.equal(rows[0].note, "A 2B");
 
   const { s } = fixture(t);
   s.publishAssistantReply("a", { at: 10, text: multiReply });
   s.publishUserMessage("a", 11, "1A,A 2B");
-  assert.deepEqual(s.getOptionSessionAt("a", 10).choices, { 0: "A", 1: "B" });
+  assert.deepEqual(s.getOptionSessionAt("a", 10).choices, {});
 });
 
 test("a letters-only change is a different archived decision", () => {

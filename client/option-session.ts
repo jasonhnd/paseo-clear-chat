@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
+import { containsAnswerShape, matchCardChoices } from "../shared/answer-text";
 import { choiceLetters, formatPartialAnswers, parseOptionQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
@@ -265,13 +266,21 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       continue;
     }
     if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) continue;
-    choices[i] = letters.join(",");
-    if (letters.length > 1 && multi[i] !== true) { multi[i] = true; touched = true; }
+    const allowMulti = draft.multi?.[index] === true || (draft.multi?.[index] === undefined && multi[i] === true);
+    choices[i] = letters.length > 1 && !allowMulti ? letters[0]! : letters.join(",");
+    if (letters.length > 1 && allowMulti && multi[i] !== true) { multi[i] = true; touched = true; }
     touched = true;
   }
   for (const [index, on] of Object.entries(draft.multi ?? {})) {
     const i = Number(index);
-    if (!session.set.questions[i] || multi[i] === on) continue;
+    if (!session.set.questions[i]) continue;
+    const localComma = session.choices[i] !== undefined && choiceLetters(session.choices[i] ?? "").length > 1;
+    if (on === false && localComma) continue;
+    if (on === false) {
+      const current = choiceLetters(choices[i] ?? "");
+      if (current.length > 1) choices[i] = current[0];
+    }
+    if (multi[i] === on) continue;
     multi[i] = on;
     touched = true;
   }
@@ -298,7 +307,21 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   if (!touched) return null;
   const restoredPhase = draft.sendUnconfirmed ? "idle" as const : draft.pendingSendPhase === "sending" ? "sending" as const : "idle" as const;
   const snapshotChoices: Record<number, string> | undefined = draft.pendingSendChoices
-    ? Object.fromEntries(Object.entries(draft.pendingSendChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([index, letter]) => [Number(index), letter]))
+    ? Object.fromEntries(Object.entries(draft.pendingSendChoices).flatMap(([index, letter]) => {
+        if (typeof letter !== "string") return [];
+        const i = Number(index);
+        const question = session.set.questions[i];
+        if (!question) return [];
+        const picked = choiceLetters(letter);
+        const draftText = draft.customDrafts[index];
+        if (picked.length === 1 && customAnswerLetter(question) === picked[0] && draftText !== undefined) {
+          return draftText.trim() ? [[i, picked[0]!]] : [];
+        }
+        if (!picked.length || picked.some(candidate => !question.options.some(option => option.letter === candidate))) return [];
+        const on = draft.multi?.[index];
+        const kept = picked.length > 1 && on !== true ? picked[0]! : picked.join(",");
+        return [[i, kept]];
+      }))
     : restoredPhase === "idle" && !draft.sendUnconfirmed
       ? Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([index, letter]) => [Number(index), letter]))
       : undefined;
@@ -729,106 +752,13 @@ function typedChoices(set: OptionQuestionSet, text: string): Record<number, stri
 }
 
 function matchTypedChoices(set: OptionQuestionSet, text: string, legacyIdentifiers: boolean): Record<number, string> {
-  const identifiers = set.questions.map((question, i) => String(legacyIdentifiers ? question.number ?? '' : questionNumber(set, i)).toUpperCase());
-  if (legacyIdentifiers && (identifiers.some(identifier => !/^(?:[0-9]+|[A-Z][0-9]+)$/.test(identifier))
-    || new Set(identifiers).size !== identifiers.length)) return {};
-  const tokens = scanTypedChoiceRun(text);
-  if (!tokens?.length) return {};
-  const choices: Record<number, string> = {};
-  for (const token of tokens) {
-    const index = token.identifier === undefined && set.questions.length === 1 ? 0
-      : identifiers.indexOf(token.identifier ?? '');
-    if (index < 0 || choices[index] !== undefined
-      || token.letters.some(letter => !set.questions[index]!.options.some(option => option.letter === letter))) return {};
-    choices[index] = token.letters.join(',');
-  }
-  return choices;
-}
-
-interface TypedChoiceToken {
-  identifier: string | undefined;
-  letters: string[];
-  next: number;
-  /** The token consumed a comma run (`1A,C`), so a following word is a note after it. */
-  commaRun: boolean;
-}
-
-/**
- * One answer token at `index`: an optional question number (`2`, `A1`), one letter, then
- * any comma run (`A,C` or `A, C`). A comma followed by a letter that starts a word stays
- * prose, matching the decision ledger: `1A, Cost matters` is A plus words, not A and C.
- */
-function readTypedChoiceToken(value: string, index: number): TypedChoiceToken | null {
-  let cursor = index;
-  const identifier = /^(?:[A-Z][0-9]+|[0-9]+)/.exec(value.slice(cursor));
-  if (identifier) cursor += identifier[0].length;
-  const first = /^[A-H]/.exec(value.slice(cursor));
-  if (!first) return null;
-  const letters = [first[0]];
-  cursor += 1;
-  let commaRun = false;
-  while (value[cursor] === ',') {
-    let probe = cursor + 1;
-    while (value[probe] === ' ' || value[probe] === '\t') probe += 1;
-    const next = /^[A-H]/.exec(value.slice(probe));
-    if (!next) break;
-    // `1A,C` and `1A, C` are several letters. `1A,Cs` and `1A, B is better` are a letter plus words.
-    if (commaLetterIsProse(value, probe)) break;
-    if (!letters.includes(next[0])) letters.push(next[0]);
-    cursor = probe + 1;
-    commaRun = true;
-  }
-  return { identifier: identifier?.[0], letters, next: cursor, commaRun };
-}
-
-/** A comma letter that starts a word is prose. A letter, end, or punctuation stays a choice. */
-function commaLetterIsProse(value: string, letterIndex: number): boolean {
-  const after = value[letterIndex + 1];
-  if (after !== undefined && /[A-Za-z]/.test(after)) return true;
-  if (after !== ' ' && after !== '\t' && after !== '\n' && after !== '\r') return false;
-  let cursor = letterIndex + 1;
-  while (value[cursor] === ' ' || value[cursor] === '\t' || value[cursor] === '\n' || value[cursor] === '\r') cursor += 1;
-  return /^[A-Z]{2}/.test(value.slice(cursor));
-}
-
-/** Read the leading run of answer tokens. A newline separates tokens, the same as a space. */
-function scanTypedChoiceRun(text: string): TypedChoiceToken[] | null {
-  const value = text.trim().toUpperCase();
-  const tokens: TypedChoiceToken[] = [];
-  let rest = value;
-  while (rest.length) {
-    const token = readTypedChoiceToken(rest, 0);
-    if (!token) {
-      if (tokens.length && rest.startsWith(',')) break;
-      return null;
-    }
-    const next = rest[token.next];
-    if (next !== undefined && !/[ \t\r\n,]/.test(next)) return null;
-    tokens.push(token);
-    rest = rest.slice(token.next).replace(/^[ \t\r\n]+/, '');
-    if (!rest) break;
-    // `1A, 2B` is the next question. `1A, Cost matters` stops so the words stay a note.
-    if (rest.startsWith(',')) {
-      const afterComma = rest.slice(1).replace(/^[ \t\r\n]+/, '');
-      if (/^(?:[A-Z][0-9]+|[0-9]+)[A-H]/.test(afterComma)) {
-        rest = afterComma;
-        continue;
-      }
-      break;
-    }
-    if (tokens[tokens.length - 1]!.commaRun && !/^(?:[A-Z][0-9]+|[0-9]+)[A-H]/.test(rest)) break;
-  }
-  return tokens;
-}
-
-/** Detect answer-shaped tokens without guessing intent.
- * A bare letter inside a sentence is ordinary prose. A numbered token such as
- * 1A or Q2b still counts, including when common punctuation hugs it. */
-function containsAnswerShape(text: string): boolean {
-  const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
-  const run = scanTypedChoiceRun(firstLine);
-  if (run?.some(token => token.identifier !== undefined)) return true;
-  return text.split(/\s+/).some(raw => /^[A-Z]?[0-9]+[A-H](?:,[A-H])*$/i.test(raw.replace(/^[.,;:!?()[\]"']+|[.,;:!?()[\]"']+$/g, "")));
+  const questions = set.questions.map((question, i) => ({
+    identifier: String(legacyIdentifiers ? question.number ?? "" : questionNumber(set, i)).toUpperCase(),
+    letters: question.options.map(option => option.letter),
+  }));
+  if (legacyIdentifiers && (questions.some(question => !/^(?:[0-9]+|[A-Z][0-9]+)$/.test(question.identifier))
+    || new Set(questions.map(question => question.identifier)).size !== questions.length)) return {};
+  return matchCardChoices(text, questions);
 }
 
 /** A message that names a choice for at least one question of this card. */
@@ -1285,7 +1215,8 @@ function partialAnswers(snapshot: OptionSession): Record<number, PartialAnswerCh
     }
     const letters = choiceLetters(letter);
     if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) return;
-    answers[index] = { letter, ...(snapshot.notes[index]?.trim() ? { note: snapshot.notes[index] } : {}) };
+    const sentLetter = letters.length > 1 && snapshot.multi[index] !== true ? letters[0]! : letters.join(",");
+    answers[index] = { letter: sentLetter, ...(snapshot.notes[index]?.trim() ? { note: snapshot.notes[index] } : {}) };
   });
   return answers;
 }

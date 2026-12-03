@@ -664,5 +664,193 @@
     "custom": {},
     "readOnly": true,
     "history": null
+  },
+  {
+    "card": "plain",
+    "text": "1A　2B",
+    "multi": false,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "A",
+        "letters": null,
+        "note": null
+      },
+      {
+        "q": 2,
+        "letter": "B",
+        "letters": null,
+        "note": null
+      }
+    ],
+    "choices": {
+      "0": "A",
+      "1": "B"
+    },
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null
+  },
+  {
+    "card": "plain",
+    "text": "1A\t2B",
+    "multi": false,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "A",
+        "letters": null,
+        "note": null
+      },
+      {
+        "q": 2,
+        "letter": "B",
+        "letters": null,
+        "note": null
+      }
+    ],
+    "choices": {
+      "0": "A",
+      "1": "B"
+    },
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null
+  },
+  {
+    "card": "plain",
+    "text": "1A, B 是更好的选择",
+    "multi": true,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "A",
+        "letters": null,
+        "note": "B 是更好的选择"
+      }
+    ],
+    "choices": {},
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null
+  },
+  {
+    "card": "plain",
+    "text": "1A (C:\\temp\\) 2B",
+    "multi": false,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "A",
+        "letters": null,
+        "note": "C:\\temp\\"
+      },
+      {
+        "q": 2,
+        "letter": "B",
+        "letters": null,
+        "note": null
+      }
+    ],
+    "choices": {},
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null
+  },
+  {
+    "card": "plain",
+    "text": "1A (see C:\\temp) 2B",
+    "multi": false,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "A",
+        "letters": null,
+        "note": "see C:\\temp"
+      },
+      {
+        "q": 2,
+        "letter": "B",
+        "letters": null,
+        "note": null
+      }
+    ],
+    "choices": {},
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null
+  },
+  {
+    "card": "eight",
+    "text": "1H",
+    "multi": false,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "H",
+        "letters": null,
+        "note": null
+      }
+    ],
+    "choices": {
+      "0": "H"
+    },
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null
+  },
+  {
+    "card": "eight",
+    "text": "1A　2H",
+    "multi": false,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "A",
+        "letters": null,
+        "note": null
+      },
+      {
+        "q": 2,
+        "letter": "H",
+        "letters": null,
+        "note": null
+      }
+    ],
+    "choices": {},
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null
+  },
+  {
+    "card": "eight",
+    "text": "1A (C:\\temp\\) 2B",
+    "multi": false,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "A",
+        "letters": null,
+        "note": "C:\\temp\\"
+      },
+      {
+        "q": 2,
+        "letter": "B",
+        "letters": null,
+        "note": null
+      }
+    ],
+    "choices": {},
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null
   }
 ]
