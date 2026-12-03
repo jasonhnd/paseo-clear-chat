@@ -41,6 +41,8 @@ export const preferenceOverridesSchema = z.object({
   sendHold: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
+  /** Two grey lines above the card; on unless stored off. */
+  showAnswerContext: z.boolean().optional(),
   /** The interface language the notification text follows; written by a connected client. */
   notificationLanguage: z.enum(["en", "zh-CN", "ja"]).optional(),
   showJumpChips: z.boolean().optional(),

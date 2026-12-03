@@ -8,6 +8,7 @@ import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startSendHold, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
+import { previewAsked, useCardContext } from "../answer-context";
 import { questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { withAlpha } from "./theme-tokens";
@@ -72,6 +73,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const latestComposer = useRef(composer);
   latestComposer.current = composer;
   const session = useOptionSession(agentId, at);
+  const context = useCardContext(agentId, at);
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const status = useAgent(agentId, agent => agent.status);
   const root = useRef<HTMLElement | null>(null);
@@ -95,6 +97,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const { width, height } = useWindowDimensions();
   const [viewed, setViewed] = useState<{ agentId: string; at: number; index: number } | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
+  const [contextOpen, setContextOpen] = useState(false);
   const [resumeRetry, setResumeRetry] = useState(false);
   const [inputState, setInputState] = useState({ agentId, at, index: 0, height: 0, empty: false });
   const [now, setNow] = useState(() => Date.now());
@@ -614,6 +617,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const previewAnswer = pinnedPopover && customPreviewLine ? `${answerIndex(agentId, at) ?? ""}\n${customPreviewLine}` : answer;
   const label = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(13) };
   const muted = { ...label, color: tokens.foregroundMuted, fontSize: tokens.fs(12) };
+  // Two grey lines above the question: what the person asked, and what this turn did.
+  // Only facts the page proves go in the second line; a compact sheet keeps the first only.
+  const showContext = context !== null && preferences.showAnswerContext !== false;
+  const askedView = context ? previewAsked(context.asked) : null;
+  const contextLine = { ...muted, lineHeight: tokens.fs(16) };
+  const turnParts = context ? [
+    context.toolCalls === 0 ? null
+      : context.toolCalls === 1 ? t("answerCard.context.toolCallsOne")
+      : t("answerCard.context.toolCalls", { count: context.toolCalls }),
+    context.files === null ? null
+      : context.files === 1 ? t("answerCard.context.filesOne")
+      : t("answerCard.context.files", { count: context.files }),
+    context.plan ? t("answerCard.context.plan", { text: context.plan }) : null,
+  ].filter((part): part is string => part !== null) : [];
+  const turnLine = turnParts.length > 0 ? t("answerCard.context.turn", { parts: turnParts.join(" · ") }) : null;
   // Reserve one hint row so the card does not jump when the hint appears or clears.
   // A hint that needs a second line grows once, on purpose.
   const hintHeight = tokens.fs(16);
@@ -921,6 +939,22 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   return (
     <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly }} style={{ marginTop: surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, opacity: readOnly && !session.followupStatus ? 0.55 : 1, ...(pinnedPopover ? { maxHeight: popoverCardMaxHeight(height), overflow: "hidden" } : {}) }}>
       <View style={{ padding: pinnedPopover ? 12 : 16, gap: pinnedPopover ? 8 : 12, ...(pinnedPopover ? { flexShrink: 1, minHeight: 0 } : {}) }}>
+        {showContext ? <View testID="option-context" style={{ gap: 2 }}>
+          <Pressable
+            {...focusProps("option-context-asked")}
+            testID="option-context-asked"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: contextOpen }}
+            accessibilityLabel={contextOpen ? t("answerCard.context.collapse") : t("answerCard.context.expand")}
+            onPress={() => setContextOpen(open => !open)}
+            style={focusStyle("option-context-asked")}
+          >
+            <Text style={contextLine} numberOfLines={contextOpen ? undefined : 1} ellipsizeMode="tail">
+              {t("answerCard.context.asked", { text: contextOpen ? context.asked : askedView!.line })}
+            </Text>
+          </Pressable>
+          {compact || !turnLine ? null : <Text testID="option-context-turn" style={contextLine} numberOfLines={2} ellipsizeMode="tail">{turnLine}</Text>}
+        </View> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusWaiting", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "ended" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusEnded", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-saved-position" style={muted}>{t("answerCard.savedPosition", { question: number(session.activeQuestion) })}</Text> : null}

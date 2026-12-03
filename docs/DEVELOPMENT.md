@@ -14,11 +14,11 @@ Clear Chat is a Paseo plugin for the answer card and the question notification. 
 
 `index.client.tsx` checks for plugin RPC and `addSettingsScreen`, then registers one settings screen (`chat-presentation`) whose title comes from `settings.title` (**Answer card** in English) and, when the host exposes `addComposerPill`, the answer card as a composer pill above the input. It stores unfinished answer drafts in host settings and writes answer progress onto the current composer metadata when that API is present. The card itself is mounted in the pill popover (`client/components/answer-pill-content.tsx`); nothing else mounts it. On load the client seeds `preferences.notificationLanguage` when no value is stored, and it writes the value again when the app language changes or the settings page is opened; a plain connect never overwrites a stored language.
 
-`client/components/option-card.tsx` is the card. `client/option-questions.ts` decides which replies are questions. `client/option-session.ts` keeps choices, drafts, and whether a later user message counts as an answer. `client/answer-feed.ts` publishes timeline rows into that session, and the plugin entry calls `startAnswerFeed` for the conversation in front of the user (`history: "tail"`: the pill only needs the newest reply).
+`client/components/option-card.tsx` is the card. `client/option-questions.ts` decides which replies are questions. `client/option-session.ts` keeps choices, drafts, and whether a later user message counts as an answer. `client/answer-feed.ts` publishes timeline rows into that session, and the plugin entry calls `startAnswerFeed` for the conversation in front of the user (`history: "tail"`: the pill only needs the newest reply). The same page also feeds `client/answer-context.ts`, which keeps the two grey lines the card shows above the question (see below).
 
 `index.server.ts` checks for `registerSettings` and `handle`, copies a Beautiful Chat settings file on first start when Clear Chat has none (`server/settings-migration.ts`), registers the host settings schema in `shared/settings.ts`, and starts the question-notification loop. That loop reuses the unanswered-questions scan (`server/unanswered-questions.ts`), sends through `server.notifications.send`, and keeps its identity set in the plugin data directory (`server/question-notification-state.ts`). A turn-end hook schedules one extra scan; child and background agents do not. `stop()` ends the loop and forbids a send from a scan already running. Startup does not delete plugin-data files.
 
-The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the question-notification switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard` or `showQuestionNotifications` is absent, the default in `client/preferences.ts` is on. A stored value wins.
+The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the what-led-to-the-question switch, the question-notification switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard`, `showAnswerContext` or `showQuestionNotifications` is absent, the default in `client/preferences.ts` is on. A stored value wins.
 
 ## Project structure
 
@@ -41,6 +41,7 @@ clear-chat/
   client/option-questions.ts
   client/option-session.ts
   client/answer-feed.ts
+  client/answer-context.ts   # asked + turn lines above the card
   client/locales/            # en, zh-CN, ja
   scripts/install.cjs        # npm ci --include=dev --ignore-scripts, then resolve @getpaseo/plugin and zod
 ```
@@ -60,6 +61,17 @@ Run `npm test` with `PASEO_HOME` pointed at an empty directory so the suite does
 The manifest requirement is enforced by Paseo before plugin code runs. After load, the client checks `rpc` and `addSettingsScreen`. The server checks `registerSettings` and `handle`. The incompatible-host text names those methods. The SDK does not give the contribution a host version, so the plugin does not guess one.
 
 The question-notification rules live in the header comment of `shared/question-notifications.ts`; read that before changing the scan. A reply's identity is its conversation, a hash of the reply text and the host's record of the conversation's last user message — never a page timestamp — so a host replay that rewrites `askedAt` does not make an old reply new. A waiting reply whose conversation has no user message after the first enable is old and is not announced. `server/question-notification-state.ts` stores the set as version 2, written private (0600) through a same-directory temporary file, with the first-enable instant; a version 1 file or one without `installedAt` is treated as absent and logged once.
+
+## What the card says above the question
+
+`client/answer-context.ts` scans the same timeline page as the reply and keeps one summary per reply. `option-card.tsx` draws two grey lines above the question, and the settings switch `showAnswerContext` (`settings.answerContext`, on unless stored off) hides them. The lines are display only: they never change what Send writes.
+
+- **Asked line.** The last human user row before the reply, classified by `shared/user-message-kind.ts`: envelopes, bracketed automation, `CONTEXT:` headers and the other machine prefixes are skipped, and so is a blank row. Runs of whitespace collapse to one space and the line is cut at 120 code points with an ellipsis. Pressing the line expands the message exactly as typed; pressing again collapses it.
+- **Turn line.** Only facts the page proves: the number of `tool_call` rows after that user message, the number of distinct files whose `edit` or `write` detail names a non-empty `filePath`, and the first non-empty line of a `plan` detail. A turn with no tool call has no second line. A turn with tool calls but no recognizable file edit shows no file count. Nothing calls a model or says what a tool achieved.
+- **Where a turn starts.** A human user message starts a turn and resets its counters. A machine message neither starts a turn nor resets one. A reply whose turn has no human user message in the page records nothing, and the card shows no context block instead of a count that cannot be checked.
+- **Compact layouts.** The composer sheet (`client/components/answer-pill-content.tsx`, `layout.compact`) draws the asked line only, so the question and its options keep their room. The turn line belongs to the wide popover and the inline card.
+
+Known limits: the counts describe one timeline page, so a turn longer than the page is not summarized; a sub-agent's inner actions are not separate `tool_call` rows and are not counted; a tool call whose detail names no file counts as a call but never as a file; the turn line is capped at two lines; an expanded asked message can be as tall as the message itself; and a page that starts mid-turn leaves the card without context rather than guessing.
 
 ## Version files
 

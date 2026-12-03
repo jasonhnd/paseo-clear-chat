@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "回复里有字母选项题时通知我",
       "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。"
+    },
+    "answerContext": {
+      "label": "在卡片上方显示这个问题是怎么问出来的",
+      "description": "显示这条回复之前你发的最后一条消息，以及这一轮做了什么。窄屏只显示最后一条消息。"
     }
   },
   "startup": {
@@ -75,7 +79,18 @@
     "sendInterrupted": "上次的发送被中断，答案没有发出。",
     "sendChecking": "正在确认是否已发出……",
     "sendUnconfirmed": "上次的发送可能没有发出，可以重新发送。",
-    "waitingForReply": "回复还在生成，结束后才能作答。"
+    "waitingForReply": "回复还在生成，结束后才能作答。",
+    "context": {
+      "asked": "你问的是：{{text}}",
+      "turn": "这一轮：{{parts}}",
+      "toolCalls": "{{count}} 次工具调用",
+      "toolCallsOne": "1 次工具调用",
+      "files": "改了 {{count}} 个文件",
+      "filesOne": "改了 1 个文件",
+      "plan": "计划：{{text}}",
+      "expand": "展开完整消息",
+      "collapse": "收起消息"
+    }
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",
