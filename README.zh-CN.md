@@ -85,9 +85,11 @@ paseo plugin update clear-chat --ref v0.13.2.2 --yes
 
 发送之后，按钮变成一条回执：先写 **已发送**，agent 开始处理时写 **已接上 · 13:24**。十分钟没有动静，就写 **10 分钟没有新活动**，并给出 **打开对话**。
 
+<img width="800" alt="发送之后出现在输入框上方的回执" src="docs/images/readme/receipt.png">
+
 ### 上次这道题你是怎么答的
 
-同一项目里答过的题再出现时，题目下面一行灰字写上次的答案，例如 **上次（12月3日，「Release plan」）：B — SQLite, one file**。点开能看到当时的问题和全部选项；不会替你预选。
+同一项目里答过的题再出现时，题目下面一行灰字写上次的答案，例如 **上次（12月2日，「Move orders to Postgres」）：A — Yes — one window, no dual writes**。点开能看到当时的问题和全部选项；不会替你预选。
 
 <img width="800" alt="重复出现的题目下面写着上次的答案" src="docs/images/readme/last-time.png">
 
