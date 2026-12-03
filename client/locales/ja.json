@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "選択肢付きの質問がある返信を通知する",
       "description": "回答待ちの返信があると Paseo が通知し、開くとその会話に移動します。確認するのは各会話の最新の返信だけです。"
+    },
+    "unansweredCounts": {
+      "label": "未回答の質問数をサイドバーに表示",
+      "description": "各ワークスペースの会話で回答待ちの選択式質問を数えます。起動時、アプリを開いている間は 1 分に 1 回、ターン終了時にも更新します。"
     }
   },
   "startup": {
@@ -210,5 +214,12 @@
       "dayUnreconciled": "この日の件数と表示できるメッセージが突き合わせられていません。一覧が足りない場合や、件数に表示できないメッセージが含まれる場合があります。",
       "monthPanelPartialRanking": "読み取れた分だけを並べています。この月は他にも会話がある可能性があります。"
     }
+  },
+  "unansweredBadge": {
+    "itemTitle": "未回答の質問",
+    "workspace": "{{count}} 件の質問が回答待ちです",
+    "workspaceOne": "1 件の質問が回答待ちです",
+    "sidebar": "未回答の質問 {{count}} 件",
+    "sidebarOne": "未回答の質問 1 件"
   }
 }

@@ -1,11 +1,7 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
-import type { UnansweredQuestionRow } from "../../shared/unanswered-questions";
-import {
-  unansweredTitlePreview,
-  visibleUnansweredRows,
-  type UnansweredCardKey,
-} from "../../shared/unanswered-questions";
+import { unansweredTitlePreview } from "../../shared/unanswered-questions";
+import { countableUnansweredRows } from "../unanswered-badges";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { currentTimers, nowMs } from "../my-messages-clock";
 import {
@@ -14,11 +10,9 @@ import {
   type UnansweredSnapshot,
 } from "../my-messages-unanswered-feed";
 import {
-  listOptionSessions,
   optionSessionVersion,
   subscribeOptionSession,
 } from "../option-session";
-import { getEnhancerPreferences } from "../preferences";
 import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
@@ -41,24 +35,6 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 
 export const UNANSWERED_VISIBLE_ROWS = 5;
 const WAIT_TICK_MS = 60_000;
-
-/** The send lifecycle states that mean a card's answer is already on its way. */
-function cardIsSending(row: UnansweredQuestionRow): boolean {
-  return listOptionSessions(row.agentId).some(session => session.at === row.askedAt
-    // A live undo countdown holds a deadline; a countdown a reload stopped holds none and
-    // nothing will leave, so that card is waiting again. `sending` is the answer leaving or
-    // being checked against the timeline.
-    && (session.holdUntil !== null || session.sendState === "sending"));
-}
-
-function excludedRows(rows: readonly UnansweredQuestionRow[]): UnansweredQuestionRow[] {
-  const dismissed = getEnhancerPreferences().dismissedOptionReplies;
-  const pending: UnansweredCardKey[] = [];
-  for (const row of rows) {
-    if (cardIsSending(row)) pending.push({ agentId: row.agentId, at: row.askedAt });
-  }
-  return visibleUnansweredRows(rows, dismissed, pending);
-}
 
 export function formatWaitText(t: Translate, at: number, now: number = nowMs()): string | null {
   const age = waitAge(at, now);
@@ -95,7 +71,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     return () => session.stop();
   }, [feed]);
 
-  const rows = snapshot.status === "unsupported" ? [] : excludedRows(snapshot.rows);
+  const rows = snapshot.status === "unsupported" ? [] : countableUnansweredRows(snapshot.rows);
   const uncheckedCount = snapshot.unchecked.length;
   const partial = snapshot.directoryPartial;
   const failed = snapshot.status === "error";

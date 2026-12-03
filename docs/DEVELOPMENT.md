@@ -4,7 +4,7 @@
 
 Contributor notes. Installing and using Clear Chat is in the [README](../README.md).
 
-Clear Chat is a Paseo plugin for the answer card and the question notification. It does not register timeline transformers, timeline renderers, a sidebar, or a provider.
+Clear Chat is a Paseo plugin for the answer card, the question notification and the sidebar's unanswered counts. It does not register timeline transformers, timeline renderers, or a provider.
 
 ## Requirements
 
@@ -18,7 +18,9 @@ Clear Chat is a Paseo plugin for the answer card and the question notification. 
 
 `index.server.ts` checks for `registerSettings` and `handle`, copies a Beautiful Chat settings file on first start when Clear Chat has none (`server/settings-migration.ts`), registers the host settings schema in `shared/settings.ts`, and starts the question-notification loop. That loop reuses the unanswered-questions scan (`server/unanswered-questions.ts`), sends through `server.notifications.send`, and keeps its identity set in the plugin data directory (`server/question-notification-state.ts`). A turn-end hook schedules one extra scan; child and background agents do not. `stop()` ends the loop and forbids a send from a scan already running. Startup does not delete plugin-data files.
 
-The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the question-notification switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard` or `showQuestionNotifications` is absent, the default in `client/preferences.ts` is on. A stored value wins.
+The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the question-notification switch, the sidebar-count switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard`, `showQuestionNotifications` or `showUnansweredCounts` is absent, the default in `client/preferences.ts` is on. A stored value wins.
+
+`client/unanswered-badges.ts` is the one shared count source. It asks `history.unanswered` once at client start, once a minute while the plugin is loaded, and once after a turn ends, then maps each row's agent to a workspace from the agent directory. `client/components/unanswered-badges.tsx` renders one `WorkspaceRowBadge` per workspace row (the question count, hidden at zero) and the total in the "What I said" row's `trailing` slot. Every reader subscribes to the same store, so N badges cost one RPC, and a failed scan keeps the previous count. See the header comment of `client/unanswered-badges.ts` for the rules and limits.
 
 ## Project structure
 
@@ -33,6 +35,8 @@ clear-chat/
   server/question-notification-state.ts
   shared/question-notifications.ts # rules, identity, text in en / zh-CN / ja
   shared/unanswered-questions.ts
+  client/unanswered-badges.ts       # shared count store, workspace mapping, hooks
+  client/components/unanswered-badges.tsx
   shared/settings.ts         # host settings schema
   shared/startup-diagnostics.ts
   client/settings-page.tsx
@@ -60,6 +64,14 @@ Run `npm test` with `PASEO_HOME` pointed at an empty directory so the suite does
 The manifest requirement is enforced by Paseo before plugin code runs. After load, the client checks `rpc` and `addSettingsScreen`. The server checks `registerSettings` and `handle`. The incompatible-host text names those methods. The SDK does not give the contribution a host version, so the plugin does not guess one.
 
 The question-notification rules live in the header comment of `shared/question-notifications.ts`; read that before changing the scan. A reply's identity is its conversation, a hash of the reply text and the host's record of the conversation's last user message — never a page timestamp — so a host replay that rewrites `askedAt` does not make an old reply new. A waiting reply whose conversation has no user message after the first enable is old and is not announced. `server/question-notification-state.ts` stores the set as version 2, written private (0600) through a same-directory temporary file, with the first-enable instant; a version 1 file or one without `installedAt` is treated as absent and logged once.
+
+## Unanswered sidebar counts
+
+The rules and known limits are the header comment of `client/unanswered-badges.ts`; read that before changing a count. In short: the number is lettered questions, not conversations; the source is the same `history.unanswered` answer the "What I said" block already shows, so the seven-day activity window, the latest-reply rule, the not-running rule and the "no human message after it" rule are inherited unchanged. The two client-only exclusions (a card dismissed with "Not options", a card whose send is counting down or in flight) apply to the counts as well.
+
+One store per client serves every workspace row badge and the "What I said" sidebar row. It scans at start, every `UNANSWERED_BADGE_REFRESH_MS` (60 s), and once after a turn ends; several turn ends inside `UNANSWERED_BADGE_TURN_END_DELAY_MS` share one scan, and a refresh requested while one runs becomes one follow-up. A hidden page skips the interval scan and scans when it returns. A failed RPC keeps the last rows and marks them stale; it never shows zero. Rows are mapped to a workspace through the agent directory's `workspaceId`; a row whose agent is not in that page counts in the total only. The `showUnansweredCounts` setting (default on) hides both surfaces and stops the interval scan when off.
+
+Known limits: an unchecked conversation is absent from the RPC's `rows`, so a count can be low until a later scan; the workspace badge is a `WorkspaceRowBadge`, which has no press handler in plugin 0.18.2, so it does not open the list (the sidebar row itself does); and a directory page that omits an agent leaves that agent's rows out of the per-workspace counts. The 40-conversation cap belongs to the separate question-notification scan, not to this RPC.
 
 ## Version files
 

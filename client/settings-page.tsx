@@ -233,6 +233,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           tokens={tokens}
           first={false}
         />
+        <ToggleRow
+          title={t("settings.unansweredCounts.label")}
+          description={t("settings.unansweredCounts.description")}
+          value={preferences.showUnansweredCounts !== false}
+          onChange={(showUnansweredCounts) => updateEnhancerPreferences({ showUnansweredCounts })}
+          tokens={tokens}
+          first={false}
+        />
         <SavedRepliesEditor value={preferences.savedReplies} tokens={tokens} />
       </View>
 

@@ -17,6 +17,10 @@
     "questionNotifications": {
       "label": "Notify me when a reply asks lettered questions",
       "description": "Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked."
+    },
+    "unansweredCounts": {
+      "label": "Show unanswered counts in the sidebar",
+      "description": "Counts the lettered questions still waiting in each workspace's conversations. It refreshes on start, once a minute while the app is open, and when a turn ends."
     }
   },
   "startup": {
@@ -210,5 +214,12 @@
       "dayUnreconciled": "This day’s count and the messages it can list were not matched, so the list may be short and the total may include messages it cannot show.",
       "monthPanelPartialRanking": "Only what has been read is ranked. This month may have more conversations."
     }
+  },
+  "unansweredBadge": {
+    "itemTitle": "Unanswered questions",
+    "workspace": "{{count}} questions waiting",
+    "workspaceOne": "1 question waiting",
+    "sidebar": "{{count}} unanswered questions",
+    "sidebarOne": "1 unanswered question"
   }
 }

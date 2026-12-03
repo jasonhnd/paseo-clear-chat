@@ -7,6 +7,7 @@ import { ClearChatSettingsPage } from "./client/settings-page";
 import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds } from "./client/option-session";
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
+import { registerUnansweredBadges } from "./client/components/unanswered-badges";
 import { createAnswerPill, type AnswerPillFocus } from "./client/answer-pill";
 import type { AnswerCardSummary } from "./client/answer-feed";
 import { waitAge, waitBucket } from "./client/answer-wait";
@@ -125,12 +126,14 @@ function registerClient(client: PluginClientContext) {
   });
 
   const stopAnswerPill = registerAnswerPill(client);
+  const stopUnansweredBadges = registerUnansweredBadges(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client);
 
   return () => {
     stopNotificationLanguage();
     discardPendingNotificationLanguage();
     stopAnswerPill();
+    stopUnansweredBadges();
     abortSendHolds();
     setOptionSender(null);
     return stopMyMessagesScreen();

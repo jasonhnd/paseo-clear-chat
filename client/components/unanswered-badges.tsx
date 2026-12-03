@@ -1,0 +1,91 @@
+import React from "react";
+import { Text } from "react-native";
+import {
+  useTranslation,
+  type PluginClientContext,
+  type PluginSidebarItemProps,
+  type PluginWorkspaceRowBadgeItemProps,
+} from "@getpaseo/plugin/client";
+import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
+import { messages } from "../messages";
+import {
+  startUnansweredBadges,
+  useUnansweredTotalCount,
+  useUnansweredWorkspaceCount,
+  type UnansweredBadgeAgentDirectory,
+} from "../unanswered-badges";
+import { historyUnansweredRpc } from "../../shared/unanswered-questions";
+
+/**
+ * The workspace row badge: the number of lettered questions still waiting in that
+ * workspace. `WorkspaceRowBadge` has no press handler in plugin 0.18.2, so this badge is
+ * not a button; the "What I said" row is the way into the list.
+ */
+export type UnansweredWorkspaceBadgeProps = PluginWorkspaceRowBadgeItemProps;
+
+export function WorkspaceUnansweredBadge({ workspaceId }: UnansweredWorkspaceBadgeProps) {
+  const count = useUnansweredWorkspaceCount(workspaceId);
+  const { t } = useTranslation(messages);
+  if (count <= 0) return null;
+  return (
+    <WorkspaceRowBadge
+      label={String(count)}
+      tone="warning"
+      accessibilityLabel={count === 1
+        ? t("unansweredBadge.workspaceOne")
+        : t("unansweredBadge.workspace", { count })}
+    />
+  );
+}
+
+/**
+ * The right-hand total on the "What I said" sidebar row. It draws nothing at zero, so a
+ * quiet host keeps the plain row.
+ */
+export function UnansweredSidebarCount({ theme }: Pick<PluginSidebarItemProps, "theme">) {
+  const count = useUnansweredTotalCount();
+  const { t } = useTranslation(messages);
+  if (count <= 0) return null;
+  return (
+    <Text
+      testID="unanswered-sidebar-count"
+      accessibilityLabel={count === 1
+        ? t("unansweredBadge.sidebarOne")
+        : t("unansweredBadge.sidebar", { count })}
+      style={{
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        fontWeight: "600",
+        fontVariant: ["tabular-nums"],
+      }}
+    >
+      {String(count)}
+    </Text>
+  );
+}
+
+/**
+ * Register the one shared count source and the workspace row badge item. The sidebar row
+ * lives in the "What I said" registration and reads the same store. A host without
+ * `addWorkspaceRowBadgeItem` registers neither surface.
+ */
+export function registerUnansweredBadges(client: PluginClientContext): () => void {
+  // Both surfaces read the one store; a host without the badge API (which predates the
+  // sidebar total as well) registers neither rather than polling for a count nobody draws.
+  if (typeof client.addWorkspaceRowBadgeItem !== "function") return () => {};
+  const agents = (client.paseo as unknown as { agents?: UnansweredBadgeAgentDirectory }).agents ?? null;
+  const stopStore = startUnansweredBadges({
+    request: () => client.rpc(historyUnansweredRpc, {}),
+    agents,
+  });
+  const removeBadge = client.addWorkspaceRowBadgeItem({
+    id: "unanswered-questions",
+    title: messages.message("unansweredBadge.itemTitle"),
+    icon: "MessageCircleQuestion",
+    Component: WorkspaceUnansweredBadge,
+  });
+  return () => {
+    void removeBadge();
+    stopStore();
+  };
+}
