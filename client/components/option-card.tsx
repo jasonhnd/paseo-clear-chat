@@ -8,8 +8,12 @@ import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startSendHold, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
+import { previewAsked, useCardContext } from "../answer-context";
+import { useLastDecisions } from "../last-decision";
+import { LastDecisionHint } from "./last-decision-hint";
 import { questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
+import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
 import { optionShortName } from "../option-short-name";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -20,8 +24,18 @@ interface Composer {
   readonly prompt: string;
   readonly selection?: { readonly start: number };
   insertText(text: string): void;
+  /** Puts the cursor in the conversation's composer; the host opens the tab when needed. */
+  focus?(): Promise<void> | void;
 }
 const useComposers = (pluginClient as unknown as { useComposers?: (selector: { agentId: string }) => readonly Composer[] }).useComposers;
+
+/** Two reads of the same agent are equal while its status and last activity stay put. */
+function sameAgentActivity(
+  left: { status: string | null; lastActivityAt: string | null } | null,
+  right: { status: string | null; lastActivityAt: string | null } | null,
+): boolean {
+  return left?.status === right?.status && left?.lastActivityAt === right?.lastActivityAt;
+}
 
 const pendingSendFocusAgents = new Map<string, number>();
 const focusCardKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
@@ -72,8 +86,41 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const latestComposer = useRef(composer);
   latestComposer.current = composer;
   const session = useOptionSession(agentId, at);
+  const context = useCardContext(agentId, at);
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
-  const status = useAgent(agentId, agent => agent.status);
+  const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
+  const status = agentActivity?.status ?? null;
+  // The card feeds the shared receipt store while it is open; the composer pin keeps
+  // feeding it after the send. The store owns the single timer, not this card.
+  const showAnswerReceipt = preferences.showAnswerReceipt !== false;
+  useEffect(() => {
+    if (!showAnswerReceipt) return;
+    observeAnswerReceipt({
+      agentId, at,
+      sendState: session?.sendState ?? "idle",
+      sentAt: session?.sentAt,
+      status,
+      lastActivityAt: lastActivityTime(agentActivity?.lastActivityAt),
+    });
+  }, [agentId, at, showAnswerReceipt, session?.sendState, session?.sentAt, status, agentActivity?.lastActivityAt]);
+  // The project identity is the agent's working directory from the host snapshot (`cwd`).
+  // A conversation whose snapshot has none never asks for a previous decision.
+  const project = useAgent(agentId, agent => agent.cwd) ?? null;
+  // One request per card open, carrying every question; a redraw reuses the cached answer.
+  const previousDecisions = useLastDecisions(
+    session && preferences.showLastDecision !== false && project
+      ? {
+        project,
+        agentId,
+        at,
+        questions: session.set.questions.map(item => ({
+          text: item.text,
+          options: item.options.map(option => ({ letter: option.letter, text: option.text })),
+        })),
+      }
+      : null,
+  );
+
   const root = useRef<HTMLElement | null>(null);
   const mountedFocusKey = useRef(focusCardKey(agentId, at));
   mountedFocusKey.current = focusCardKey(agentId, at);
@@ -95,6 +142,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const { width, height } = useWindowDimensions();
   const [viewed, setViewed] = useState<{ agentId: string; at: number; index: number } | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
+  const [contextOpen, setContextOpen] = useState(false);
   const [resumeRetry, setResumeRetry] = useState(false);
   const [inputState, setInputState] = useState({ agentId, at, index: 0, height: 0, empty: false });
   const [now, setNow] = useState(() => Date.now());
@@ -614,6 +662,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const previewAnswer = pinnedPopover && customPreviewLine ? `${answerIndex(agentId, at) ?? ""}\n${customPreviewLine}` : answer;
   const label = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(13) };
   const muted = { ...label, color: tokens.foregroundMuted, fontSize: tokens.fs(12) };
+  // Two grey lines above the question: what the person asked, and what this turn did.
+  // Only facts the page proves go in the second line; a compact sheet keeps the first only.
+  const showContext = context !== null && preferences.showAnswerContext !== false;
+  const askedView = context ? previewAsked(context.asked) : null;
+  const contextLine = { ...muted, lineHeight: tokens.fs(16) };
+  const turnParts = context ? [
+    context.toolCalls === 0 ? null
+      : context.toolCalls === 1 ? t("answerCard.context.toolCallsOne")
+      : t("answerCard.context.toolCalls", { count: context.toolCalls }),
+    context.files === null ? null
+      : context.files === 1 ? t("answerCard.context.filesOne")
+      : t("answerCard.context.files", { count: context.files }),
+    context.plan ? t("answerCard.context.plan", { text: context.plan }) : null,
+  ].filter((part): part is string => part !== null) : [];
+  const turnLine = turnParts.length > 0 ? t("answerCard.context.turn", { parts: turnParts.join(" · ") }) : null;
   // Reserve one hint row so the card does not jump when the hint appears or clears.
   // A hint that needs a second line grows once, on purpose.
   const hintHeight = tokens.fs(16);
@@ -877,6 +940,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
           <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4 }}>{question.text}</Text>
+          {previousDecisions.get(index) ? (
+            <LastDecisionHint
+              match={previousDecisions.get(index)!}
+              chosenText={session.choices[index] === undefined || session.customConfirmed[index] !== undefined
+                ? undefined
+                : question.options.find(option => option.letter === session.choices[index])?.text}
+              tokens={tokens}
+            />
+          ) : null}
           {question.options.map(option => {
             const selected = session.choices[index] === option.letter;
             const [first, ...rest] = option.text.split("\n");
@@ -921,6 +993,22 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   return (
     <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly }} style={{ marginTop: surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, opacity: readOnly && !session.followupStatus ? 0.55 : 1, ...(pinnedPopover ? { maxHeight: popoverCardMaxHeight(height), overflow: "hidden" } : {}) }}>
       <View style={{ padding: pinnedPopover ? 12 : 16, gap: pinnedPopover ? 8 : 12, ...(pinnedPopover ? { flexShrink: 1, minHeight: 0 } : {}) }}>
+        {showContext ? <View testID="option-context" style={{ gap: 2 }}>
+          <Pressable
+            {...focusProps("option-context-asked")}
+            testID="option-context-asked"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: contextOpen }}
+            accessibilityHint={contextOpen ? t("answerCard.context.collapse") : t("answerCard.context.expand")}
+            onPress={() => setContextOpen(open => !open)}
+            style={focusStyle("option-context-asked")}
+          >
+            <Text style={contextLine} numberOfLines={contextOpen ? undefined : 1} ellipsizeMode="tail">
+              {t("answerCard.context.asked", { text: contextOpen ? context.asked : askedView!.line })}
+            </Text>
+          </Pressable>
+          {compact || !turnLine ? null : <Text testID="option-context-turn" style={contextLine} numberOfLines={2} ellipsizeMode="tail">{turnLine}</Text>}
+        </View> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusWaiting", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "ended" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusEnded", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-saved-position" style={muted}>{t("answerCard.savedPosition", { question: number(session.activeQuestion) })}</Text> : null}
@@ -992,7 +1080,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {session.error ? <Text testID="option-send-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.error", { reason: session.error })}</Text> : null}
       </View>
       {pinnedPopover ? null : savedRepliesRow}
-      {readOnly ? <View style={{ padding: 16, borderTopWidth: 1, borderColor: tokens.border }}><Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text></View> : (() => {
+      {readOnly ? <View style={{ padding: 16, borderTopWidth: 1, borderColor: tokens.border }}>
+        <Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text>
+      </View> : (() => {
         const sendButton = <Pressable {...focusProps("option-send")} testID="option-send" accessibilityRole="button" accessibilityState={{ disabled: sendDisabled }} disabled={sendDisabled} focusable={!sendDisabled} onPress={() => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || sendDisabled) return;

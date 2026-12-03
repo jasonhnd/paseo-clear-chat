@@ -38,9 +38,11 @@ import { parseOptionQuestions } from "./option-questions";
  *    waiting again.
  * 5. Display: one row per conversation with the conversation title, the number of
  *    questions, the first question's title (shortened for display) and how long it has
- *    waited, measured from the reply that asked. Rows sort longest wait first. N in the
- *    title counts conversations, not questions. The wait label follows the answer card's
- *    own one-minute clock and its thirty-minute danger emphasis while the page stays open.
+ *    waited, measured from the reply that asked. Rows sort longest wait first. Every count
+ *    surface - the row title, the sidebar total and the workspace badge - counts
+ *    conversations, not questions: one conversation is one, however many questions it
+ *    carries. The wait label follows the answer card's own one-minute clock and its
+ *    thirty-minute danger emphasis while the page stays open.
  *    The block is drawn when it has a row, an unchecked conversation, a partial directory,
  *    a failed read, or a stale refresh. With no rows and nothing unfinished it is absent.
  *    With no rows but something unfinished it is one sentence: the failed-read sentence,
@@ -66,8 +68,9 @@ import { parseOptionQuestions } from "./option-questions";
  *    last agent reply's text, so an unchanged page is not parsed again but an in-place
  *    rewrite is. A refresh that fails keeps the last rows and marks them stale instead of
  *    presenting them as current.
- * 7. Not in this feature: an ignore control, notifications, sidebar counts, or answering
- *    from this list.
+ * 7. Not in this feature: an ignore control, notifications, or answering from this list.
+ *    Sidebar counts are a separate client surface (`client/unanswered-badges.ts`) that
+ *    reads this answer unchanged.
  */
 
 /** Seven days of activity, measured as a rolling window from the daemon's clock. */
@@ -199,6 +202,8 @@ export interface UnansweredQuestionRow {
   askedAt: number;
   questionCount: number;
   firstQuestionTitle: string;
+  /** The host workspace of the conversation; the reminder snooze is keyed by it (rule 13). */
+  workspaceId?: string | null;
 }
 
 /** A conversation that could not be read inside the budget. */
@@ -248,7 +253,13 @@ export function unansweredTitlePreview(text: string, max: number = UNANSWERED_TI
  * states only it can know (a dismissed card and a card still counting down), so they are
  * not in this answer.
  */
-export const unansweredQuestionsInputSchema = z.object({});
+export const unansweredQuestionsInputSchema = z.object({
+  /**
+   * The caller just saw a turn end and needs the directory listed again: a reused snapshot
+   * can still say the agent is `running`, which would hide the reply that just finished.
+   */
+  fresh: z.boolean().optional(),
+});
 
 export const unansweredQuestionRowSchema = z.object({
   agentId: z.string(),
@@ -260,6 +271,8 @@ export const unansweredQuestionRowSchema = z.object({
   questionCount: z.number().int().positive(),
   /** The first question's title, uncut; the client shortens it for display. */
   firstQuestionTitle: z.string(),
+  /** The workspace a reminder snooze is keyed by; null when the host did not name one. */
+  workspaceId: z.string().nullable().optional(),
 });
 
 export const unansweredConversationSchema = z.object({
@@ -272,12 +285,30 @@ export const unansweredQuestionsResultSchema = z.object({
   rows: z.array(unansweredQuestionRowSchema),
   /** Candidates the budget, a failed read or a stale page left unchecked. */
   unchecked: z.array(unansweredConversationSchema).default([]),
+  /**
+   * Conversations whose latest page was read successfully. A conversation named here
+   * without a row has no waiting reply any more; the client may drop its last row.
+   */
+  checkedConversations: z.array(z.string()).default([]),
+  /**
+   * Every conversation in this answer's candidate window (not archived, not running,
+   * inside the seven-day activity window). A complete answer names the whole window, so a
+   * client row whose conversation is not named has left the directory. Absent on daemons
+   * that predate the field; such an answer must not delete anything.
+   */
+  listedConversations: z.array(z.string()).optional(),
   /** The directory stopped at its page cap, so even the candidate list may be short. */
   directoryPartial: z.boolean().default(false),
   /** The host has no timeline API. */
   unsupported: z.boolean().default(false),
   /** Milliseconds the reads took. */
   readMs: z.number().nonnegative().default(0),
+  /**
+   * The instant (daemon clock) the scan behind this answer started. An answer older than
+   * the one a client already holds must not replace it: a reused or late answer could
+   * otherwise bring back a question the person already answered. Absent on older daemons.
+   */
+  generatedAt: z.number().finite().optional(),
 });
 
 export const historyUnansweredRpc = defineRpc({

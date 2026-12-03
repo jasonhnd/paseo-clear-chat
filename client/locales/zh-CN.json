@@ -16,7 +16,31 @@
     },
     "questionNotifications": {
       "label": "回复里有字母选项题时通知我",
-      "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。"
+      "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。",
+      "remind30Label": "30 分钟后还没答就再提醒一次",
+      "remind30Description": "回复还在等的时候多发一条通知。首条通知照常发送。",
+      "remind2hLabel": "2 小时后再提醒一次",
+      "remind2hDescription": "到两小时再发一条提醒。默认关闭。",
+      "quietLabel": "静音时段",
+      "quietDescription": "这段时间（本机时间）不发再提醒，首条通知不受影响。两栏都留空即关闭。",
+      "quietStart": "静音开始",
+      "quietEnd": "静音结束"
+    },
+    "answerContext": {
+      "label": "在卡片上方显示这个问题是怎么问出来的",
+      "description": "显示这条回复之前你发的最后一条消息，以及这一轮做了什么。窄屏只显示最后一条消息。"
+    },
+    "lastDecision": {
+      "label": "显示上次我是怎么答同一道题的",
+      "description": "只在同一个项目的最近 90 天里找同一道题。显示的是当时的选择，是事实，不是建议。"
+    },
+    "answerReceipt": {
+      "label": "显示 agent 是否已接上我的回答",
+      "description": "在已发出的卡片下显示：已发送、已接上及时间，或十分钟没有新活动。"
+    },
+    "unansweredCounts": {
+      "label": "在侧栏显示未回答的题数",
+      "description": "统计各工作区对话中还没回答的字母题。启动时、应用打开期间每分钟一次、以及回合结束时都会刷新。"
     }
   },
   "startup": {
@@ -75,7 +99,32 @@
     "sendInterrupted": "上次的发送被中断，答案没有发出。",
     "sendChecking": "正在确认是否已发出……",
     "sendUnconfirmed": "上次的发送可能没有发出，可以重新发送。",
-    "waitingForReply": "回复还在生成，结束后才能作答。"
+    "waitingForReply": "回复还在生成，结束后才能作答。",
+    "context": {
+      "asked": "你最后说：{{text}}",
+      "turn": "这一轮：{{parts}}",
+      "toolCalls": "{{count}} 次工具调用",
+      "toolCallsOne": "1 次工具调用",
+      "files": "改了 {{count}} 个文件",
+      "filesOne": "改了 1 个文件",
+      "plan": "计划：{{text}}",
+      "expand": "展开完整消息",
+      "collapse": "收起消息"
+    },
+    "receiptSent": "已发送",
+    "receiptPickedUp": "已接上 · {{time}}",
+    "receiptQuiet": "10 分钟没有新活动",
+    "receiptOpen": "打开对话",
+    "receiptError": "agent 报了错",
+    "receiptClosed": "这个对话已关闭",
+    "receiptDismiss": "关闭回执",
+    "lastTime": "上次（{{date}}，「{{title}}」）：{{letter}} — {{text}}",
+    "lastTimeDifferent": "和上次的选择不同",
+    "lastTimeExpand": "查看当时的原题与选项",
+    "lastTimeCollapse": "收起当时的原题与选项",
+    "lastTimeQuestion": "当时的原题",
+    "lastTimeChosen": "你当时的选择：{{letter}}",
+    "lastTimeUntitled": "未命名对话"
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",
@@ -117,7 +166,9 @@
       "failed": "这次没能读取，稍后再试",
       "stale": "刚才没刷新成功，可能不是最新",
       "collapse": "收起还没答的题",
-      "expand": "展开还没答的题"
+      "expand": "展开还没答的题",
+      "snooze": "今天不再提醒",
+      "snoozed": "今天已不再提醒"
     },
     "search": {
       "placeholder": "搜索我说过的话",
@@ -156,7 +207,17 @@
       "unknown": "暂时读不到决定记录。",
       "copyChoice": "选了 {{letter}}：{{text}}",
       "copyUnmatched": "回了 {{answer}}（题目没对上）",
-      "copyNote": "补充：{{note}}"
+      "copyNote": "补充：{{note}}",
+      "week": "这一周",
+      "weekPrev": "上一周",
+      "weekNext": "下一周",
+      "weekCount": "这周定了 {{count}} 件",
+      "weekEmpty": "这周还没有定过的事",
+      "weekLoading": "正在读这一周……",
+      "weekPartial": "有些日子没读全，这周的清单可能不全。",
+      "copyMarkdown": "复制为 Markdown",
+      "copyCsv": "复制为 CSV",
+      "markdownTitle": "这一周：{{range}}"
     },
     "calendar": {
       "today": "今天",
@@ -210,5 +271,12 @@
       "dayUnreconciled": "这一天的条数和能列出的消息没能对上，列表可能不全，总数里也可能有列不出来的消息。",
       "monthPanelPartialRanking": "只排了已经读到的部分，这个月的对话可能不止这些。"
     }
+  },
+  "unansweredBadge": {
+    "itemTitle": "未回答的问题",
+    "workspace": "{{count}} 个对话等待回答",
+    "workspaceOne": "1 个对话等待回答",
+    "sidebar": "{{count}} 个对话未回答",
+    "sidebarOne": "1 个对话未回答"
   }
 }

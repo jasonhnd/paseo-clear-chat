@@ -189,7 +189,7 @@ export async function readTurns(
 export const REPLY_LOOKBACK = MAX_REPLY_LOOKBACK;
 
 export function decisionsOfConversation(
-  conversation: { id: string; title?: string | null },
+  conversation: { id: string; title?: string | null; cwd?: string | null },
   turns: readonly Turn[],
   from: number,
   until: number,
@@ -229,6 +229,7 @@ export function decisionsOfConversation(
         messageText: classified.text,
         at: turn.at,
         agentId: conversation.id,
+        project: conversation.cwd ?? null,
         title: conversation.title ?? null,
         messageId: turn.messageId,
       })) {

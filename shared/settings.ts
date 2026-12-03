@@ -39,10 +39,30 @@ export const preferenceOverridesSchema = z.object({
   autoFillAnswer: z.boolean().optional(),
   showAnswerCard: z.boolean().optional(),
   sendHold: z.boolean().optional(),
+  /** Show whether the agent picked the sent answer up; on unless stored off. */
+  showAnswerReceipt: z.boolean().optional(),
+  /** The "last time you answered this" line on an answer card; on unless stored off. */
+  showLastDecision: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
+  /** Sidebar unanswered counts; on unless stored off. */
+  showUnansweredCounts: z.boolean().optional(),
+  /** Two grey lines above the card; on unless stored off. */
+  showAnswerContext: z.boolean().optional(),
   /** The interface language the notification text follows; written by a connected client. */
   notificationLanguage: z.enum(["en", "zh-CN", "ja"]).optional(),
+  /** Remind again after 30 minutes; on unless stored off. */
+  questionNudgeAfter30Minutes: z.boolean().optional(),
+  /** Remind again after 2 hours; off unless stored on. */
+  questionNudgeAfter2Hours: z.boolean().optional(),
+  /** Local `HH:MM`; both ends must parse and differ for quiet hours to apply. */
+  questionNudgeQuietStart: z.string().max(5).optional(),
+  questionNudgeQuietEnd: z.string().max(5).optional(),
+  /** Workspaces muted for the rest of one local day. */
+  questionNudgeSnoozes: z.array(z.object({
+    workspaceId: z.string().min(1),
+    day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  })).max(100).optional(),
   showJumpChips: z.boolean().optional(),
   keepItemLineBreaks: z.boolean().optional(),
   dismissedOptionReplies: z.array(z.object({ agentId: z.string(), at: z.number().finite() })).max(100).optional(),

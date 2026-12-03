@@ -1,7 +1,7 @@
 {
   "id": "clear-chat",
   "name": "Clear Chat",
-  "description": "v0.18.2.2 · Answer an agent's lettered questions with a card, get one Paseo notification when a reply is waiting for an answer, list the ones still unanswered, and open What I said: a searchable calendar of what you typed and decided, where a message can be copied or quoted from its row.",
+  "description": "v0.18.2.3 · Answer an agent's lettered questions with a card, count the conversations still waiting in the sidebar, show what led to the question, list the week's decisions as Markdown or CSV, keep a receipt after you answer, show how you answered the same question last time, and remind you while a question is still waiting.",
   "requirements": {
     "paseo": ">=0.18.0"
   },

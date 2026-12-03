@@ -248,7 +248,7 @@ test("the handlers answer days and one day from the real reader against a tempor
   const server = { handle(contract, handler) { handlers.set(contract.name, handler); } };
   const home = createHome(t);
   assert.equal(rpcModule.registerHistoryHandlers(server, { root: hermes, home }), true);
-  assert.deepEqual([...handlers.keys()].sort(), ["history.day", "history.days", "history.search", "history.unanswered"]);
+  assert.deepEqual([...handlers.keys()].sort(), ["decisions.recall", "history.day", "history.days", "history.search", "history.unanswered"]);
 
   const paseo = fakePaseo([{
     entries: [

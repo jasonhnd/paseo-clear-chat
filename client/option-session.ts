@@ -625,6 +625,30 @@ export function listOptionSessions(agentId: string): OptionSession[] {
   return [...(snapshots.get(agentId)?.values() ?? [])];
 }
 
+/**
+ * The reply time of the newest card whose answer the host accepted, or null. The composer
+ * pin uses it to keep a receipt where the answer button was; a newer answer card wins.
+ */
+export function latestSentAnswerAt(agentId: string): number | null {
+  let best: number | null = null;
+  for (const session of listOptionSessions(agentId)) {
+    if (session.dismissed || session.superseded) continue;
+    if (session.sendState !== "sent" || session.sentAt === undefined || !Number.isFinite(session.sentAt)) continue;
+    if (best === null || session.at > best) best = session.at;
+  }
+  return best;
+}
+
+export function useLatestSentAnswer(agentId: string): number | null {
+  const read = useCallback(() => latestSentAnswerAt(agentId), [agentId]);
+  return useSyncExternalStore(subscribeOptionSession, read, read);
+}
+
+/** The newest assistant reply recorded for this conversation, or null. */
+export function latestAssistantReplyAt(agentId: string): number | null {
+  return replies.get(agentId) ?? null;
+}
+
 function isDismissed(agentId: string, at: number): boolean {
   return getEnhancerPreferences().dismissedOptionReplies.some(entry => entry.agentId === agentId && entry.at === at);
 }

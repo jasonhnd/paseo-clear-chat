@@ -1,0 +1,739 @@
+import React, { useSyncExternalStore } from "react";
+import type {
+  UnansweredConversation,
+  UnansweredQuestionRow,
+  UnansweredQuestionsResult,
+} from "../shared/unanswered-questions";
+import { visibleUnansweredRows, sortUnansweredRows, type UnansweredCardKey } from "../shared/unanswered-questions";
+import { listOptionSessions, optionSessionVersion, subscribeOptionSession } from "./option-session";
+import {
+  areEnhancerPreferencesReady,
+  getEnhancerPreferences,
+  getEnhancerPreferencesError,
+  subscribeEnhancerPreferences,
+  useEnhancerPreferences,
+  useEnhancerPreferencesError,
+} from "./preferences";
+import { currentTimers, type FeedTimers } from "./my-messages-clock";
+
+/**
+ * Sidebar "unanswered questions" counts (v1).
+ *
+ * The count is the number of conversations still waiting, not the number of lettered
+ * questions: one conversation is one, however many questions its reply asks. The "What I
+ * said" block and every badge read the same number.
+ *
+ * 1. Source: the existing `history.unanswered` answer, unchanged. That method already
+ *    decides what a waiting question is (latest reply asks lettered questions, the turn
+ *    has ended, no human message after it, top-level conversation active in the last seven
+ *    days). This module adds no question detection of its own. The two client-only
+ *    exclusions the "What I said" block applies - a card dismissed with "Not options" and
+ *    a card whose send is counting down or in flight - apply here too, so both surfaces
+ *    agree while the page is open.
+ * 2. One shared source per client. The store below is created once at client registration;
+ *    every workspace row badge, the sidebar row and any other reader subscribe to its
+ *    snapshot. Rendering N badges never costs N RPC calls. A partial answer never replaces
+ *    a good count with zero: rows of conversations the answer did not check stay, and only
+ *    a conversation read successfully with no waiting reply loses its row.
+ * 3. Workspace mapping: the daemon's rows carry no workspace id. The store reads the
+ *    agent directory (`agents.list`) and maps each row's `agentId` through the agent's
+ *    `workspaceId`. A row whose agent is not in that directory is counted in the sidebar
+ *    total and in no workspace badge. Directory answers are merged, so a short page or a
+ *    failed read never erases a mapping already known. Agents that move between workspaces
+ *    are re-mapped when the directory or an `agent_update` says so.
+ * 4. Refresh: once at start, at most once every `UNANSWERED_BADGE_REFRESH_MS` while the
+ *    plugin is loaded, and once after a turn ends. A turn end is seen on the
+ *    `agent_update` stream (`running` to any other status); several ends inside
+ *    `UNANSWERED_BADGE_TURN_END_DELAY_MS` share one scan, and the scan asks the daemon to
+ *    list the directory again so a reply that just finished is not hidden behind a reused
+ *    `running` snapshot. A host without that stream falls back to status changes between
+ *    directory reads. A hidden page skips both the interval scan and the turn-end scan;
+ *    a turn that ended while hidden is remembered and scanned once when the page becomes
+ *    visible again. A slow scan does not stack: a refresh requested while one runs is
+ *    coalesced into one follow-up.
+ * 5. The setting `showUnansweredCounts` (default on) gates the two count surfaces only. The
+ *    scan itself follows the surfaces that show it: the switch on, or the "What I said"
+ *    unanswered list mounted (`retain`). With the switch off and no list open the scan stops;
+ *    turning the switch on scans at once and never shows a count frozen from before the
+ *    pause. While the settings read is still running nothing is shown and no scan is spent;
+ *    a failed read keeps the default.
+ *
+ * Known limits, all inherited from the shared list unless noted:
+ *
+ * - Only the seven-day activity window is counted; an older waiting reply is not.
+ * - The RPC reads candidates within its 1.5-second budget and four read lanes. A
+ *   conversation it could not check (budget, a hung read, a capped page) is named in
+ *   `unchecked`; its last known row is kept and marked stale. Unlike the separate
+ *   question-notification scan there is no 40-conversation cap here; the directory page
+ *   walk and the read budget are the practical limits.
+ * - A dismissed card and a card being sent are removed immediately on this client, but
+ *   another client's dismissal reaches this one only through the shared settings read.
+ * - The workspace badge is a `WorkspaceRowBadge`, which has no press handler in plugin
+ *   0.18.2, so pressing it does nothing. The "What I said" sidebar row itself opens the
+ *   page.
+ * - Agent mapping reads one directory page per refresh. An agent missing from that page
+ *   keeps its last known mapping; an agent never seen is counted in the total only.
+ */
+
+export const UNANSWERED_BADGE_REFRESH_MS = 60_000;
+/** Several turns ending together share one scan. */
+export const UNANSWERED_BADGE_TURN_END_DELAY_MS = 400;
+
+/** One agent as the directory or an update reports it; only these fields are read. */
+export interface UnansweredBadgeAgentEntry {
+  readonly id?: string;
+  readonly workspaceId?: string;
+  readonly status?: string;
+  readonly background?: boolean;
+  readonly labels?: Readonly<Record<string, string>>;
+}
+
+export interface UnansweredBadgeAgentUpdate {
+  readonly kind?: string;
+  readonly agent?: UnansweredBadgeAgentEntry;
+}
+
+/**
+ * The part of `PaseoApi["agents"]` this store uses. The real object is structurally wider;
+ * it is cast at registration so the store stays testable without a daemon.
+ */
+export interface UnansweredBadgeAgentDirectory {
+  list?(options?: { subscribe?: Record<string, never> }): Promise<{
+    entries?: readonly { agent?: UnansweredBadgeAgentEntry }[];
+    subscription?: { release?: () => Promise<void> } | null;
+  } | null | undefined>;
+  subscribe?(listener: (update: UnansweredBadgeAgentUpdate) => void): () => void;
+}
+
+export interface UnansweredBadgeSnapshot {
+  /** The last good rows. Empty before the first answer and when the host has no method. */
+  readonly rows: readonly UnansweredQuestionRow[];
+  /** Conversations the last answer could not check; their last known rows are in `rows`. */
+  readonly unchecked: readonly UnansweredConversation[];
+  /** The directory listing behind the last answer was short. */
+  readonly directoryPartial: boolean;
+  /** agentId to workspaceId, merged from every directory answer and update. */
+  readonly workspaces: ReadonlyMap<string, string>;
+  /** The last refresh was partial or failed; the fields above are the last good answer. */
+  readonly stale: boolean;
+  /** The host has no `history.unanswered` method. */
+  readonly unsupported: boolean;
+}
+
+const EMPTY_SNAPSHOT: UnansweredBadgeSnapshot = Object.freeze({
+  rows: Object.freeze([]) as readonly UnansweredQuestionRow[],
+  unchecked: Object.freeze([]) as readonly UnansweredConversation[],
+  directoryPartial: false,
+  workspaces: new Map<string, string>(),
+  stale: false,
+  unsupported: false,
+});
+
+export interface UnansweredBadgeCounts {
+  /** Every waiting question, including rows whose workspace is unknown. */
+  readonly total: number;
+  /** Sums per workspace; unmapped rows are absent from this map. */
+  readonly byWorkspace: ReadonlyMap<string, number>;
+}
+
+/**
+ * Add one to each row's workspace and to the total. A conversation counts once, however
+ * many questions it asks. A row whose agent has no workspace is still part of the total;
+ * it cannot be attributed to a row badge.
+ */
+export function countUnansweredQuestions(
+  rows: readonly UnansweredQuestionRow[],
+  workspaces: ReadonlyMap<string, string>,
+): UnansweredBadgeCounts {
+  const byWorkspace = new Map<string, number>();
+  let total = 0;
+  for (const row of rows) {
+    total += 1;
+    const workspaceId = workspaces.get(row.agentId);
+    if (!workspaceId) continue;
+    byWorkspace.set(workspaceId, (byWorkspace.get(workspaceId) ?? 0) + 1);
+  }
+  return { total, byWorkspace };
+}
+
+/**
+ * The rows both count surfaces show: the daemon's rows minus a card dismissed with
+ * "Not options" and minus a card whose send is counting down or in flight. This is the
+ * same pair of client-only states the "What I said" block removes.
+ */
+export function countableUnansweredRows(
+  rows: readonly UnansweredQuestionRow[],
+): UnansweredQuestionRow[] {
+  const dismissed = getEnhancerPreferences().dismissedOptionReplies;
+  const pending: UnansweredCardKey[] = [];
+  for (const row of rows) {
+    if (listOptionSessions(row.agentId).some(session => session.at === row.askedAt
+      && (session.holdUntil !== null || session.sendState === "sending"))) {
+      pending.push({ agentId: row.agentId, at: row.askedAt });
+    }
+  }
+  return visibleUnansweredRows(rows, dismissed, pending);
+}
+
+export interface MergedUnansweredAnswer {
+  rows: UnansweredQuestionRow[];
+  unchecked: readonly UnansweredConversation[];
+  directoryPartial: boolean;
+  stale: boolean;
+}
+
+/**
+ * Merge one answer into the last good rows. A conversation whose page was read successfully
+ * and now has no waiting reply is the only one that loses its row; a conversation the answer
+ * did not check (budget, failed read, partial directory) keeps the row it had. When a
+ * complete answer names its candidate window, a row whose conversation is not named has left
+ * the directory - archived, deleted, or outside the seven-day window - and is dropped. An
+ * answer from a daemon that does not name checked conversations is treated as complete, as
+ * before; one that does not name a listed set never deletes anything.
+ */
+export function mergeUnansweredAnswer(
+  previous: readonly UnansweredQuestionRow[],
+  result: UnansweredQuestionsResult,
+): MergedUnansweredAnswer {
+  const incomingIds = new Set(result.rows.map(row => row.agentId));
+  const checked = Array.isArray(result.checkedConversations)
+    ? new Set(result.checkedConversations)
+    : null;
+  const listed = !result.directoryPartial && Array.isArray(result.listedConversations)
+    ? new Set(result.listedConversations)
+    : null;
+  const merged: UnansweredQuestionRow[] = [...result.rows];
+  if (checked !== null) {
+    for (const row of previous) {
+      if (incomingIds.has(row.agentId) || checked.has(row.agentId)) continue;
+      // A complete answer names every conversation in its candidate window. A row it does
+      // not name belongs to a conversation that is no longer in the directory.
+      if (listed !== null && !listed.has(row.agentId)) continue;
+      merged.push(row);
+    }
+  }
+  return {
+    rows: sortUnansweredRows(merged),
+    unchecked: result.unchecked,
+    directoryPartial: result.directoryPartial,
+    stale: result.directoryPartial || result.unchecked.length > 0,
+  };
+}
+
+export interface UnansweredBadgeStoreOptions {
+  /**
+   * The `history.unanswered` call, already bound to the client's RPC. `fresh` asks the
+   * daemon to list the directory again instead of reusing a snapshot that may still say an
+   * agent is running.
+   */
+  request: (options?: { fresh?: boolean }) => Promise<UnansweredQuestionsResult>;
+  agents?: UnansweredBadgeAgentDirectory | null;
+  /** The switch, read at every decision; defaults to the stored preference. */
+  isEnabled?: () => boolean;
+  subscribeEnabled?: (listener: () => void) => () => void;
+  /**
+   * Re-reads the host settings when the page becomes visible. The host has no settings
+   * subscription, so a switch written by another window is otherwise invisible here until
+   * a reload; the next visible moment is the cheap place to pick it up.
+   */
+  syncPreferences?: () => Promise<void>;
+  timers?: FeedTimers;
+  isDocumentVisible?: () => boolean;
+  subscribeVisibility?: (listener: () => void) => () => void;
+}
+
+export interface UnansweredBadgeStore {
+  /** Starts the first scan and the interval; resolves when the first scan settles. */
+  start(): Promise<void>;
+  /** Waits for the current scan and any coalesced follow-up. */
+  idle(): Promise<void>;
+  /** One scan now, shared with a scan already running. */
+  refresh(options?: { fresh?: boolean }): Promise<void>;
+  /**
+   * Registers a surface that shows the unanswered list itself. While at least one is held,
+   * the store keeps scanning even with the sidebar switch off: the switch only hides its
+   * counts, it does not stop the list from following the answers. Returns the release.
+   */
+  retain(): () => void;
+  stop(): void;
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): UnansweredBadgeSnapshot;
+}
+
+/** The settings read is authoritative once it answers; otherwise the default is on. */
+function defaultEnabled(): boolean {
+  if (!areEnhancerPreferencesReady() && getEnhancerPreferencesError() === null) return false;
+  return getEnhancerPreferences().showUnansweredCounts !== false;
+}
+
+function documentIsVisible(): boolean {
+  const document = (globalThis as { document?: { visibilityState?: string } }).document;
+  return document === undefined || document.visibilityState !== "hidden";
+}
+
+function subscribeDocumentVisibility(listener: () => void): () => void {
+  const document = (globalThis as {
+    document?: {
+      addEventListener?: (type: string, handler: () => void) => void;
+      removeEventListener?: (type: string, handler: () => void) => void;
+    };
+  }).document;
+  if (typeof document?.addEventListener !== "function") return () => {};
+  document.addEventListener("visibilitychange", listener);
+  return () => document.removeEventListener?.("visibilitychange", listener);
+}
+
+let activeStore: UnansweredBadgeStore | null = null;
+let activeReady: Promise<void> = Promise.resolve();
+
+/**
+ * Create the client's one shared source. Every badge surface subscribes to this store;
+ * nothing else calls `history.unanswered` for a count.
+ */
+export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions): UnansweredBadgeStore {
+  const request = options.request;
+  const agents = options.agents ?? null;
+  const enabled = options.isEnabled ?? defaultEnabled;
+  const subscribeEnabled = options.subscribeEnabled ?? subscribeEnhancerPreferences;
+  const timers = options.timers ?? currentTimers();
+  const visible = options.isDocumentVisible ?? documentIsVisible;
+  const subscribeVisibility = options.subscribeVisibility ?? subscribeDocumentVisibility;
+  const syncPreferences = options.syncPreferences ?? null;
+  const hasAgentStream = typeof agents?.subscribe === "function";
+
+  let snapshot: UnansweredBadgeSnapshot = EMPTY_SNAPSHOT;
+  const listeners = new Set<() => void>();
+  const statuses = new Map<string, string>();
+  let started = false;
+  let stopped = false;
+  let timer: unknown = null;
+  let turnEndTimer: unknown = null;
+  let inFlight: Promise<void> | null = null;
+  let queued = false;
+  let queuedFresh = false;
+  /** A turn ended while the page was hidden; the next visible moment scans once. */
+  let pendingVisibleRefresh = false;
+  let stopAgentEvents: (() => void) | null = null;
+  let directorySubscription: { release?: () => Promise<void> } | null = null;
+  let stopEnabledListener: () => void = () => {};
+  let stopVisibilityListener: () => void = () => {};
+  /** The last switch value acted on; an unrelated settings write must not trigger a scan. */
+  let enabledState = false;
+  /** Surfaces that show the list itself; their presence keeps the scan alive with the switch off. */
+  let demand = 0;
+  /** The scan loop is allowed to run right now (`enabled()` or a held list). */
+  let scanActive = false;
+  /** The freshness stamp of the last answer this store accepted. */
+  let lastAnswerAt = 0;
+
+  function emit(
+    rows: readonly UnansweredQuestionRow[],
+    unchecked: readonly UnansweredConversation[],
+    directoryPartial: boolean,
+    workspaces: ReadonlyMap<string, string>,
+    stale: boolean,
+    unsupported: boolean,
+  ): void {
+    if (rows === snapshot.rows && unchecked === snapshot.unchecked
+      && directoryPartial === snapshot.directoryPartial
+      && workspaces === snapshot.workspaces
+      && stale === snapshot.stale && unsupported === snapshot.unsupported) return;
+    snapshot = Object.freeze({ rows, unchecked, directoryPartial, workspaces, stale, unsupported });
+    for (const listener of [...listeners]) listener();
+  }
+
+  /** The scan runs while its counts are on, or while a surface that shows the list is held. */
+  function scanning(): boolean {
+    return enabled() || demand > 0;
+  }
+
+  /**
+   * Stop showing what a paused store last saw. A count from before the pause is not current:
+   * the switch coming back must not paint it while the catch-up scan runs.
+   */
+  function resetForCatchUp(): void {
+    scanActive = true;
+    emit([], [], false, snapshot.workspaces, false, snapshot.unsupported);
+  }
+
+  function scheduleTurnEnd(): void {
+    if (turnEndTimer !== null || stopped) return;
+    turnEndTimer = timers.set(() => {
+      turnEndTimer = null;
+      if (stopped) return;
+      // A hidden page does no background scan. The end is not lost: becoming visible scans.
+      if (!visible()) {
+        pendingVisibleRefresh = true;
+        return;
+      }
+      void refresh({ fresh: true });
+    }, UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  }
+
+  function noteStatus(agentId: string, status: string, fromStream: boolean): void {
+    const previous = statuses.get(agentId);
+    statuses.set(agentId, status);
+    // A host with the stream is driven by the stream; listing every minute would otherwise
+    // schedule a redundant scan right after the scan that observed the same change.
+    if (previous === "running" && status !== "running" && (fromStream || !hasAgentStream)) {
+      scheduleTurnEnd();
+    }
+  }
+
+  function noteAgent(agent: UnansweredBadgeAgentEntry): void {
+    if (!agent.id) return;
+    if (agent.workspaceId && snapshot.workspaces.get(agent.id) !== agent.workspaceId) {
+      const next = new Map(snapshot.workspaces);
+      next.set(agent.id, agent.workspaceId);
+      emit(snapshot.rows, snapshot.unchecked, snapshot.directoryPartial, next, snapshot.stale, snapshot.unsupported);
+    }
+    // A child or background agent's turn is not a conversation's turn: the unanswered list
+    // never includes it, so its end must not spend a whole scan.
+    if (agent.background === true || agent.labels?.["paseo.parent-agent-id"]) return;
+    if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
+  }
+
+  function attachAgentEvents(): void {
+    if (stopAgentEvents !== null || stopped || !agents?.subscribe) return;
+    try {
+      const stop = agents.subscribe(update => {
+        if (update?.kind !== "upsert" || !update.agent) return;
+        noteAgent(update.agent);
+      });
+      if (typeof stop === "function") stopAgentEvents = stop;
+    } catch {
+      // The directory read still maps agents; only turn-end pushes are lost.
+    }
+  }
+
+  async function readAgents(): Promise<ReadonlyMap<string, string> | null> {
+    if (!agents?.list) return null;
+    try {
+      const result = await agents.list(directorySubscription === null ? { subscribe: {} } : undefined);
+      if (result?.subscription && directorySubscription === null && !stopped) {
+        directorySubscription = result.subscription;
+        attachAgentEvents();
+      }
+      const found = new Map<string, string>();
+      for (const entry of result?.entries ?? []) {
+        const agent = entry?.agent;
+        if (!agent?.id) continue;
+        if (agent.workspaceId) found.set(agent.id, agent.workspaceId);
+        if (typeof agent.status === "string") noteStatus(agent.id, agent.status, false);
+      }
+      return found;
+    } catch {
+      return null;
+    }
+  }
+
+  async function runRefresh(fresh: boolean): Promise<void> {
+    const [directory, answer] = await Promise.allSettled([
+      readAgents(),
+      Promise.resolve().then(() => request(fresh ? { fresh: true } : undefined)),
+    ]);
+    if (stopped) return;
+    // Directory answers are merged, never replace the map: one short page (the listing reads
+    // a single page) must not erase workspaces already known.
+    const workspaces = new Map(snapshot.workspaces);
+    if (directory.status === "fulfilled" && directory.value !== null) {
+      for (const [agentId, workspaceId] of directory.value) workspaces.set(agentId, workspaceId);
+    }
+    let rows = snapshot.rows;
+    let unchecked = snapshot.unchecked;
+    let directoryPartial = snapshot.directoryPartial;
+    let stale = false;
+    let unsupported = snapshot.unsupported;
+    if (answer.status === "fulfilled") {
+      const result = answer.value as UnansweredQuestionsResult | null | undefined;
+      if (result && Array.isArray(result.rows)) {
+        const generatedAt = typeof result.generatedAt === "number" && Number.isFinite(result.generatedAt)
+          ? result.generatedAt
+          : null;
+        if (generatedAt !== null && generatedAt < lastAnswerAt) {
+          // An answer older than the one already held is a reused copy, or a scan that
+          // started earlier and finished later. It must not bring an answered question back.
+          return;
+        }
+        if (generatedAt !== null) lastAnswerAt = generatedAt;
+        unsupported = result.unsupported === true;
+        if (unsupported) {
+          rows = [];
+          unchecked = [];
+          directoryPartial = false;
+        } else {
+          const merged = mergeUnansweredAnswer(snapshot.rows, result);
+          rows = merged.rows;
+          unchecked = merged.unchecked;
+          directoryPartial = merged.directoryPartial;
+          stale = merged.stale;
+        }
+      } else {
+        // A malformed answer must not replace good rows with an empty list.
+        stale = true;
+      }
+    } else {
+      // A failed refresh keeps the last counts visible; the next scan retries.
+      stale = true;
+    }
+    emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported);
+  }
+
+  function refresh(options?: { fresh?: boolean }): Promise<void> {
+    const fresh = options?.fresh === true;
+    if (!started || stopped || !scanning()) return Promise.resolve();
+    if (inFlight !== null) {
+      queued = true;
+      if (fresh) queuedFresh = true;
+      return inFlight;
+    }
+    const run = runRefresh(fresh).finally(() => {
+      if (inFlight === run) inFlight = null;
+      if (queued) {
+        queued = false;
+        const nextFresh = queuedFresh;
+        queuedFresh = false;
+        if (!stopped && scanning()) void refresh(nextFresh ? { fresh: true } : undefined);
+      }
+    });
+    inFlight = run;
+    return run;
+  }
+
+  function clearTimer(): void {
+    if (timer === null) return;
+    timers.clear(timer);
+    timer = null;
+  }
+
+  function arm(): void {
+    if (timer !== null || !started || stopped || !scanning()) return;
+    timer = timers.set(() => {
+      timer = null;
+      if (stopped) return;
+      const tick = (): void => {
+        if (stopped) return;
+        if (scanning() && visible()) void refresh();
+        // Keep the cadence even while the page is hidden: the next visible tick scans, and a
+        // visibility change scans immediately.
+        arm();
+      };
+      // A switch another window wrote has no subscription to reach this client. Re-reading
+      // the settings on the visible minute makes the counts disappear without a reload.
+      if (syncPreferences !== null && visible()) void syncPreferences().catch(() => {}).then(tick);
+      else tick();
+    }, UNANSWERED_BADGE_REFRESH_MS);
+  }
+
+  async function idle(): Promise<void> {
+    for (;;) {
+      const current = inFlight;
+      if (current === null) {
+        if (!queued) return;
+        await Promise.resolve();
+        continue;
+      }
+      await current.catch(() => {});
+    }
+  }
+
+  function start(): Promise<void> {
+    if (started) return idle();
+    started = true;
+    enabledState = enabled();
+    // A list may already be held when a re-registered client starts; its scan begins now.
+    scanActive = scanning();
+    stopEnabledListener = subscribeEnabled(() => {
+      if (stopped) return;
+      const next = enabled();
+      if (next === enabledState) return;
+      enabledState = next;
+      if (!next) {
+        // The counts are hidden, but a mounted list still needs current rows.
+        if (demand === 0) {
+          scanActive = false;
+          clearTimer();
+        }
+        return;
+      }
+      // Turning the switch on must not paint a count frozen from before the pause. If a
+      // mounted list kept scanning, the rows are current and stay.
+      if (!scanActive) resetForCatchUp();
+      scanActive = true;
+      void refresh({ fresh: true });
+      arm();
+    });
+    const resumeVisible = (): void => {
+      if (stopped || !visible()) return;
+      // A turn that ended while hidden is scanned once, with a fresh directory, the moment
+      // the page is visible again.
+      if (pendingVisibleRefresh) {
+        pendingVisibleRefresh = false;
+        void refresh({ fresh: true });
+        return;
+      }
+      void refresh();
+    };
+    stopVisibilityListener = subscribeVisibility(() => {
+      if (stopped || !visible()) return;
+      // A switch written by another window is not visible to this client until it re-reads
+      // the host settings; the moment the page returns is when that write matters. Without
+      // the reader the catch-up scan starts synchronously, so callers can await it.
+      if (syncPreferences === null) {
+        resumeVisible();
+        return;
+      }
+      void syncPreferences().catch(() => {}).then(resumeVisible);
+    });
+    // Listen before the first listing so a turn that ends during it is not lost. A host that
+    // only delivers updates while its own list stream is held still needs the listing below.
+    attachAgentEvents();
+    const first = scanActive ? refresh() : Promise.resolve();
+    arm();
+    return first;
+  }
+
+  function retain(): () => void {
+    demand += 1;
+    if (started && !stopped && !scanActive) {
+      // The list was mounted after a pause: its first frame must not show pre-pause rows.
+      resetForCatchUp();
+      void refresh({ fresh: true });
+      arm();
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      demand = Math.max(0, demand - 1);
+      if (demand === 0 && !enabled()) {
+        scanActive = false;
+        clearTimer();
+      }
+    };
+  }
+
+  function stop(): void {
+    if (stopped) return;
+    stopped = true;
+    started = false;
+    demand = 0;
+    scanActive = false;
+    clearTimer();
+    if (turnEndTimer !== null) {
+      timers.clear(turnEndTimer);
+      turnEndTimer = null;
+    }
+    stopEnabledListener();
+    stopVisibilityListener();
+    stopEnabledListener = () => {};
+    stopVisibilityListener = () => {};
+    stopAgentEvents?.();
+    stopAgentEvents = null;
+    const subscription = directorySubscription;
+    directorySubscription = null;
+    if (subscription?.release) void subscription.release().catch(() => {});
+  }
+
+  function subscribe(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  }
+
+  return {
+    start,
+    idle,
+    refresh,
+    retain,
+    stop,
+    subscribe,
+    getSnapshot: () => snapshot,
+  };
+}
+
+/**
+ * Start the client's shared store, replacing one left by an earlier registration (a host
+ * that re-contributes the plugin). The returned cleanup stops it and removes the badge.
+ */
+export function startUnansweredBadges(options: UnansweredBadgeStoreOptions): () => void {
+  activeStore?.stop();
+  const store = createUnansweredBadgeStore(options);
+  activeStore = store;
+  activeReady = store.start();
+  return () => {
+    store.stop();
+    if (activeStore === store) {
+      activeStore = null;
+      activeReady = Promise.resolve();
+    }
+  };
+}
+
+/** Resolves when the first scan of the current store settled; used by tests and callers. */
+export function unansweredBadgesReady(): Promise<void> {
+  return activeReady;
+}
+
+/** One scan now on the current store; a no-op when no client is registered. */
+export function refreshUnansweredBadges(options?: { fresh?: boolean }): Promise<void> {
+  return activeStore?.refresh(options) ?? Promise.resolve();
+}
+
+/** The store this client registered, or null; a page without its own polling reads it. */
+export function activeUnansweredBadgeStore(): UnansweredBadgeStore | null {
+  return activeStore;
+}
+
+/** Subscribe to the active store; a no-op unsubscribe when no client is registered. */
+export function subscribeUnansweredBadgeStore(listener: () => void): () => void {
+  return activeStore?.subscribe(listener) ?? (() => {});
+}
+
+/** The active store's snapshot; the empty snapshot when no client is registered. */
+export function activeUnansweredBadgeSnapshot(): UnansweredBadgeSnapshot {
+  return activeStore?.getSnapshot() ?? EMPTY_SNAPSHOT;
+}
+
+const NO_STORE_SUBSCRIBE = () => () => {};
+const NO_STORE_SNAPSHOT = () => EMPTY_SNAPSHOT;
+
+export function useUnansweredBadgeSnapshot(): UnansweredBadgeSnapshot {
+  return useSyncExternalStore(
+    activeStore?.subscribe ?? NO_STORE_SUBSCRIBE,
+    activeStore?.getSnapshot ?? NO_STORE_SNAPSHOT,
+    activeStore?.getSnapshot ?? NO_STORE_SNAPSHOT,
+  );
+}
+
+function countsAllowed(
+  preferences: ReturnType<typeof useEnhancerPreferences>,
+  error: string | null,
+): boolean {
+  if (!areEnhancerPreferencesReady() && error === null) return false;
+  return preferences.showUnansweredCounts !== false;
+}
+
+/** The questions waiting in one workspace; 0 hides the row badge. */
+export function useUnansweredWorkspaceCount(workspaceId: string): number {
+  const snapshot = useUnansweredBadgeSnapshot();
+  const preferences = useEnhancerPreferences();
+  const error = useEnhancerPreferencesError();
+  const sessionVersion = useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
+  return React.useMemo(() => {
+    if (!countsAllowed(preferences, error) || snapshot.unsupported) return 0;
+    const rows = countableUnansweredRows(snapshot.rows);
+    return countUnansweredQuestions(rows, snapshot.workspaces).byWorkspace.get(workspaceId) ?? 0;
+  }, [snapshot, preferences, error, sessionVersion, workspaceId]);
+}
+
+/** Every waiting question on this host; 0 hides the sidebar total. */
+export function useUnansweredTotalCount(): number {
+  const snapshot = useUnansweredBadgeSnapshot();
+  const preferences = useEnhancerPreferences();
+  const error = useEnhancerPreferencesError();
+  const sessionVersion = useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
+  return React.useMemo(() => {
+    if (!countsAllowed(preferences, error) || snapshot.unsupported) return 0;
+    return countUnansweredQuestions(countableUnansweredRows(snapshot.rows), snapshot.workspaces).total;
+  }, [snapshot, preferences, error, sessionVersion]);
+}

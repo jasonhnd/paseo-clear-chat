@@ -36,6 +36,13 @@ test("the question notification switch is on by default", () => {
   const { DEFAULT_PREFERENCES } = h.load("client/preferences.ts");
   assert.equal(DEFAULT_PREFERENCES.showQuestionNotifications, true);
   assert.equal(DEFAULT_PREFERENCES.notificationLanguage, "en");
+  assert.equal(DEFAULT_PREFERENCES.questionNudgeAfter30Minutes, true,
+    "the thirty-minute reminder is on by default");
+  assert.equal(DEFAULT_PREFERENCES.questionNudgeAfter2Hours, false,
+    "the two-hour reminder is off by default");
+  assert.equal(DEFAULT_PREFERENCES.questionNudgeQuietStart, "");
+  assert.equal(DEFAULT_PREFERENCES.questionNudgeQuietEnd, "");
+  assert.deepEqual(DEFAULT_PREFERENCES.questionNudgeSnoozes, []);
   h.dispose();
 });
 
@@ -53,10 +60,33 @@ test("the settings page shows the question notification switch in every language
     const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
     assert.ok(h.text(tree).includes(label), `${locale}: ${label}`);
     const switches = h.nodes(tree, node => node.props.accessibilityRole === "switch");
-    assert.equal(switches.length, 3, `${locale}: three switches`);
+    assert.equal(switches.length, 9, `${locale}: nine switches`);
     const question = switches.filter(node => node.props.accessibilityLabel === label);
     assert.equal(question.length, 1, `${locale}: the question switch`);
     assert.equal(question[0].props["aria-checked"], true, `${locale}: on by default`);
+    const r = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
+    for (const expected of [
+      r.settings.questionNotifications.remind30Label,
+      r.settings.questionNotifications.remind2hLabel,
+      r.settings.questionNotifications.quietLabel,
+    ]) {
+      assert.ok(h.text(tree).includes(expected), `${locale}: ${expected}`);
+    }
+    for (const expected of [
+      r.settings.questionNotifications.quietStart,
+      r.settings.questionNotifications.quietEnd,
+    ]) {
+      assert.equal(h.nodes(tree, node => node.props.accessibilityLabel === expected).length, 1,
+        `${locale}: ${expected}`);
+    }
+    const reminder = switches.filter(node =>
+      node.props.accessibilityLabel === r.settings.questionNotifications.remind30Label);
+    const second = switches.filter(node =>
+      node.props.accessibilityLabel === r.settings.questionNotifications.remind2hLabel);
+    assert.equal(reminder.length, 1, `${locale}: the thirty-minute switch`);
+    assert.equal(second.length, 1, `${locale}: the two-hour switch`);
+    assert.equal(reminder[0].props["aria-checked"], true, `${locale}: thirty minutes on`);
+    assert.equal(second[0].props["aria-checked"], false, `${locale}: two hours off`);
     h.unmount();
     h.dispose();
   }
@@ -249,11 +279,35 @@ test("a language call queued before the first read is dropped when the client is
     "the language stays at its default because nothing was written");
 });
 
+test("a snooze stores one workspace and local day, replacing that workspace's earlier day", async () => {
+  const server = host();
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  await preferences.initializeEnhancerPreferences(server.rpc);
+  await preferences.snoozeQuestionNudges("ws-1", "2026-12-03");
+  assert.deepEqual(server.values.preferences.questionNudgeSnoozes,
+    [{ workspaceId: "ws-1", day: "2026-12-03" }]);
+  await preferences.snoozeQuestionNudges("ws-1", "2026-12-04");
+  assert.deepEqual(server.values.preferences.questionNudgeSnoozes,
+    [{ workspaceId: "ws-1", day: "2026-12-04" }],
+    "a second snooze for the same workspace replaces its day");
+  await preferences.snoozeQuestionNudges("ws-2", "2026-12-04");
+  assert.deepEqual(server.values.preferences.questionNudgeSnoozes.map(entry => entry.workspaceId),
+    ["ws-1", "ws-2"]);
+  h.dispose();
+});
+
 test("all locales carry the question notification keys", () => {
   for (const locale of ["en", "zh-CN", "ja"]) {
     const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
     assert.equal(typeof resources.settings.questionNotifications.label, "string", `${locale}: label`);
     assert.equal(typeof resources.settings.questionNotifications.description, "string", `${locale}: description`);
+    for (const key of ["remind30Label", "remind30Description", "remind2hLabel", "remind2hDescription", "quietLabel", "quietDescription", "quietStart", "quietEnd"]) {
+      assert.equal(typeof resources.settings.questionNotifications[key], "string", `${locale}: ${key}`);
+    }
+    for (const key of ["snooze", "snoozed"]) {
+      assert.equal(typeof resources.myMessages.unanswered[key], "string", `${locale}: ${key}`);
+    }
   }
 });
 
@@ -267,8 +321,23 @@ test("the settings schema accepts the new keys and still rejects an unknown lang
   const parsed = settings.preferenceOverridesSchema.parse({
     showQuestionNotifications: false,
     notificationLanguage: "ja",
+    questionNudgeAfter30Minutes: false,
+    questionNudgeAfter2Hours: true,
+    questionNudgeQuietStart: "22:00",
+    questionNudgeQuietEnd: "08:00",
+    questionNudgeSnoozes: [{ workspaceId: "ws-1", day: "2026-12-03" }],
   });
-  assert.deepEqual(parsed, { showQuestionNotifications: false, notificationLanguage: "ja" });
+  assert.deepEqual(parsed, {
+    showQuestionNotifications: false,
+    notificationLanguage: "ja",
+    questionNudgeAfter30Minutes: false,
+    questionNudgeAfter2Hours: true,
+    questionNudgeQuietStart: "22:00",
+    questionNudgeQuietEnd: "08:00",
+    questionNudgeSnoozes: [{ workspaceId: "ws-1", day: "2026-12-03" }],
+  });
   assert.equal(settings.preferenceOverridesSchema.safeParse({ notificationLanguage: "de" }).success, false);
+  assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeQuietStart: "22:000" }).success, false);
+  assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeSnoozes: [{ workspaceId: "ws-1", day: "today" }] }).success, false);
   h.dispose();
 });

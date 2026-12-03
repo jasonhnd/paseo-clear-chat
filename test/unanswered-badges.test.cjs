@@ -1,0 +1,582 @@
+const assert = require("node:assert/strict");
+const { join, resolve } = require("node:path");
+const test = require("node:test");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
+
+const root = resolve(__dirname, "..");
+const modules = createTsModules();
+const badges = modules.load(join(root, "client/unanswered-badges.ts"));
+
+const ROW = (agentId, questionCount = 1, askedAt = 1_000) => ({
+  agentId,
+  title: null,
+  askedAt,
+  questionCount,
+  firstQuestionTitle: "Question",
+});
+
+const RESULT = rows => ({ rows, unchecked: [], directoryPartial: false, unsupported: false, readMs: 0 });
+
+/** A timer table the test advances by hand; nothing here reads the wall clock. */
+function fakeTimers() {
+  let nextId = 0;
+  const pending = new Map();
+  return {
+    set(callback, ms) {
+      const id = ++nextId;
+      pending.set(id, { callback, ms });
+      return id;
+    },
+    clear(id) {
+      pending.delete(id);
+    },
+    get pending() {
+      return pending.size;
+    },
+    advance(ms) {
+      const due = [...pending.entries()];
+      pending.clear();
+      for (const [, item] of due) {
+        if (item.ms <= ms) item.callback();
+        else pending.set(++nextId, item);
+      }
+    },
+  };
+}
+
+function createStore(overrides = {}) {
+  const timers = overrides.timers ?? fakeTimers();
+  const store = badges.createUnansweredBadgeStore({
+    request: async () => RESULT([]),
+    agents: { list: async () => ({ entries: [] }) },
+    isEnabled: () => true,
+    subscribeEnabled: () => () => {},
+    timers,
+    isDocumentVisible: () => true,
+    subscribeVisibility: () => () => {},
+    ...overrides,
+  });
+  return { store, timers };
+}
+
+test("counts add each conversation to its workspace and keep unmapped rows in the total", () => {
+  const rows = [ROW("a", 2), ROW("b", 1), ROW("c", 3)];
+  const workspaces = new Map([["a", "w1"], ["b", "w1"]]);
+  const counts = badges.countUnansweredQuestions(rows, workspaces);
+  assert.equal(counts.total, 3, "one conversation is one, however many questions it asks");
+  assert.deepEqual([...counts.byWorkspace.entries()], [["w1", 2]]);
+});
+
+test("starting one shared store asks the daemon once however many badges subscribe", async () => {
+  let requests = 0;
+  const { store } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([ROW("a", 2)]);
+    },
+    agents: {
+      list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1", status: "idle" } }] }),
+    },
+  });
+  const seen = [];
+  const stops = [0, 1, 2].map(() => store.subscribe(() => seen.push(store.getSnapshot())));
+  await store.start();
+  assert.equal(requests, 1);
+  assert.equal(store.getSnapshot().rows.length, 1);
+  assert.ok(seen.length >= 1);
+  for (const stop of stops) stop();
+  store.stop();
+});
+
+test("a failed refresh keeps the last rows and marks them stale instead of zeroing", async () => {
+  let fail = false;
+  let requests = 0;
+  const { store } = createStore({
+    request: async () => {
+      requests += 1;
+      if (fail) throw new Error("daemon unavailable");
+      return RESULT([ROW("a", 2)]);
+    },
+    agents: { list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1" } }] }) },
+  });
+  await store.start();
+  assert.equal(store.getSnapshot().rows.length, 1);
+  assert.equal(store.getSnapshot().stale, false);
+  fail = true;
+  await store.refresh();
+  assert.equal(requests, 2);
+  assert.equal(store.getSnapshot().rows.length, 1);
+  assert.equal(store.getSnapshot().stale, true);
+  fail = false;
+  await store.refresh();
+  assert.equal(store.getSnapshot().rows.length, 1);
+  assert.equal(store.getSnapshot().stale, false);
+  store.stop();
+});
+
+test("the refresh interval is driven by the injected timer, not the wall clock", async () => {
+  let requests = 0;
+  const { store, timers } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([ROW("a", requests)]);
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  assert.equal(badges.UNANSWERED_BADGE_REFRESH_MS, 60_000);
+  timers.advance(60_000);
+  await store.idle();
+  assert.equal(requests, 2);
+  assert.equal(store.getSnapshot().rows[0].questionCount, 2);
+  timers.advance(60_000);
+  await store.idle();
+  assert.equal(requests, 3);
+  store.stop();
+});
+
+test("a turn that stops running asks for one more scan, and several ends share it", async () => {
+  let requests = 0;
+  let handler = null;
+  const { store, timers } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({
+        entries: [
+          { agent: { id: "a", workspaceId: "w1", status: "running" } },
+          { agent: { id: "b", workspaceId: "w1", status: "running" } },
+        ],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  handler({ kind: "upsert", agent: { id: "a", status: "idle" } });
+  handler({ kind: "upsert", agent: { id: "b", status: "idle" } });
+  assert.equal(requests, 1);
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(requests, 2);
+  store.stop();
+});
+
+test("a hidden page does not refresh on the interval and refreshes when it returns", async () => {
+  let requests = 0;
+  let visible = false;
+  const visibility = new Set();
+  const { store, timers } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([]);
+    },
+    isDocumentVisible: () => visible,
+    subscribeVisibility(listener) {
+      visibility.add(listener);
+      return () => visibility.delete(listener);
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  timers.advance(60_000);
+  await store.idle();
+  assert.equal(requests, 1);
+  visible = true;
+  for (const listener of visibility) listener();
+  await store.idle();
+  assert.equal(requests, 2);
+  store.stop();
+});
+
+test("the setting switch pauses the scan and turning it back on refreshes at once", async () => {
+  let requests = 0;
+  let enabled = false;
+  const switches = new Set();
+  const { store, timers } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([ROW("a", 1)]);
+    },
+    isEnabled: () => enabled,
+    subscribeEnabled(listener) {
+      switches.add(listener);
+      return () => switches.delete(listener);
+    },
+  });
+  await store.start();
+  assert.equal(requests, 0);
+  timers.advance(60_000);
+  await store.idle();
+  assert.equal(requests, 0);
+  enabled = true;
+  for (const listener of switches) listener();
+  await store.idle();
+  assert.equal(requests, 1);
+  store.stop();
+});
+
+// ---------------------------------------------------------------------------
+// Partial answers keep the rows they could not check.
+// ---------------------------------------------------------------------------
+
+const PARTIAL_ROW = (agentId, questionCount = 2) => ({
+  agentId,
+  title: agentId,
+  askedAt: 1_000,
+  questionCount,
+  firstQuestionTitle: "Question",
+});
+
+const ANSWER = (rows, extras = {}) => ({
+  rows,
+  unchecked: [],
+  checkedConversations: rows.map(row => row.agentId),
+  directoryPartial: false,
+  unsupported: false,
+  readMs: 0,
+  ...extras,
+});
+
+test("a partial answer keeps the rows of conversations it did not check and drops only checked-empty ones", async () => {
+  const answers = [
+    ANSWER([PARTIAL_ROW("a"), PARTIAL_ROW("b")]),
+    // a was read and has no waiting reply, b was not checked at all.
+    ANSWER([], { unchecked: [{ agentId: "b", title: "b" }], checkedConversations: ["a"] }),
+    // the directory itself was short: nothing was checked, both rows keep their last answer.
+    ANSWER([], { checkedConversations: [], directoryPartial: true }),
+    // b is read now and has no waiting reply.
+    ANSWER([], { checkedConversations: ["b"] }),
+  ];
+  let index = 0;
+  const { store } = createStore({
+    request: async () => answers[Math.min(index++, answers.length - 1)],
+  });
+  await store.start();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a", "b"]);
+  assert.equal(store.getSnapshot().stale, false);
+
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["b"],
+    "only the conversation read successfully lost its row");
+  assert.deepEqual(store.getSnapshot().unchecked.map(row => row.agentId), ["b"]);
+  assert.equal(store.getSnapshot().stale, true, "a partial answer is marked stale");
+
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["b"],
+    "a partial directory never deletes a row");
+  assert.equal(store.getSnapshot().directoryPartial, true);
+  assert.equal(store.getSnapshot().stale, true);
+
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows, [], "a checked-empty conversation is removed");
+  assert.equal(store.getSnapshot().stale, false);
+  store.stop();
+});
+
+test("a partial answer never zeroes the previous count", async () => {
+  const answers = [
+    ANSWER([PARTIAL_ROW("a"), PARTIAL_ROW("b", 3)]),
+    ANSWER([], { unchecked: [{ agentId: "a", title: "a" }, { agentId: "b", title: "b" }], checkedConversations: [] }),
+  ];
+  let index = 0;
+  const { store } = createStore({
+    request: async () => answers[Math.min(index++, answers.length - 1)],
+    agents: { list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1" } }, { agent: { id: "b", workspaceId: "w1" } }] }) },
+  });
+  await store.start();
+  const before = badges.countUnansweredQuestions(store.getSnapshot().rows, store.getSnapshot().workspaces);
+  assert.equal(before.total, 2);
+  await store.refresh();
+  const after = badges.countUnansweredQuestions(store.getSnapshot().rows, store.getSnapshot().workspaces);
+  assert.equal(after.total, 2, "the badge keeps the conversations it could not check");
+  assert.equal(after.byWorkspace.get("w1"), 2);
+  store.stop();
+});
+
+// ---------------------------------------------------------------------------
+// A hidden page does not scan on a turn end, and catches up when visible.
+// ---------------------------------------------------------------------------
+
+test("a turn ending while the page is hidden waits instead of scanning, then scans once when visible", async () => {
+  let requests = 0;
+  let visible = false;
+  const visibility = new Set();
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      requests += 1;
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1", status: "running" } }] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+    isDocumentVisible: () => visible,
+    subscribeVisibility(listener) {
+      visibility.add(listener);
+      return () => visibility.delete(listener);
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  handler({ kind: "upsert", agent: { id: "a", status: "idle" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(requests, 1, "a hidden page must not scan when a turn ends");
+
+  visible = true;
+  for (const listener of visibility) listener();
+  await store.idle();
+  assert.equal(requests, 2, "the deferred turn-end scan runs once when the page is visible");
+  assert.deepEqual(seen[1], { fresh: true }, "the catch-up scan re-lists the directory");
+  store.stop();
+});
+
+test("a visible turn end scans with a fresh directory", async () => {
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1", status: "running" } }] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  handler({ kind: "upsert", agent: { id: "a", status: "idle" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].fresh, true);
+  store.stop();
+});
+
+test("a child or background agent turn end does not spend a scan", async () => {
+  let requests = 0;
+  let handler = null;
+  const { store, timers } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({
+        entries: [
+          { agent: { id: "parent", workspaceId: "w1", status: "running" } },
+          { agent: { id: "child", workspaceId: "w1", status: "running", labels: { "paseo.parent-agent-id": "parent" } } },
+          { agent: { id: "bg", workspaceId: "w1", status: "running", background: true } },
+        ],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  handler({ kind: "upsert", agent: { id: "child", status: "idle", labels: { "paseo.parent-agent-id": "parent" } } });
+  handler({ kind: "upsert", agent: { id: "bg", status: "idle", background: true } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(requests, 1, "a child or background turn is not a conversation's turn");
+  store.stop();
+});
+
+test("a short directory answer merges the workspace map instead of replacing it", async () => {
+  let requests = 0;
+  const lists = [
+    [{ agent: { id: "a", workspaceId: "w1" } }],
+    [{ agent: { id: "b", workspaceId: "w2" } }],
+  ];
+  let listIndex = 0;
+  const { store } = createStore({
+    request: async () => {
+      requests += 1;
+      return ANSWER([PARTIAL_ROW("a")]);
+    },
+    agents: {
+      list: async () => ({ entries: lists[Math.min(listIndex++, lists.length - 1)] }),
+    },
+  });
+  await store.start();
+  assert.equal(requests, 1);
+  assert.equal(store.getSnapshot().workspaces.get("a"), "w1");
+  await store.refresh();
+  assert.equal(store.getSnapshot().workspaces.get("a"), "w1", "a later short page keeps the old mapping");
+  assert.equal(store.getSnapshot().workspaces.get("b"), "w2");
+  store.stop();
+});
+
+// ---------------------------------------------------------------------------
+// A complete answer names the candidate window; a row whose conversation left it
+// (archived, deleted, or older than seven days) does not survive.
+// ---------------------------------------------------------------------------
+
+test("a complete answer drops a row whose conversation has left the directory", () => {
+  const previous = [PARTIAL_ROW("archived-a")];
+  const merged = badges.mergeUnansweredAnswer(previous, ANSWER([], {
+    checkedConversations: [],
+    listedConversations: [],
+  }));
+  assert.deepEqual(merged.rows, []);
+  assert.equal(merged.stale, false, "a complete answer is not stale");
+});
+
+test("a short directory keeps a row it cannot prove has left", () => {
+  const previous = [PARTIAL_ROW("archived-a")];
+  const merged = badges.mergeUnansweredAnswer(previous, ANSWER([], {
+    checkedConversations: [],
+    listedConversations: [],
+    directoryPartial: true,
+  }));
+  assert.deepEqual(merged.rows.map(row => row.agentId), ["archived-a"]);
+  assert.equal(merged.stale, true);
+});
+
+test("a daemon without a listed set keeps the previous row", () => {
+  const previous = [PARTIAL_ROW("archived-a")];
+  const merged = badges.mergeUnansweredAnswer(previous, ANSWER([], { checkedConversations: [] }));
+  assert.deepEqual(merged.rows.map(row => row.agentId), ["archived-a"]);
+});
+
+test("a listed but unread conversation keeps its row and stays unchecked", () => {
+  const previous = [PARTIAL_ROW("b")];
+  const merged = badges.mergeUnansweredAnswer(previous, ANSWER([], {
+    unchecked: [{ agentId: "b", title: "b" }],
+    checkedConversations: [],
+    listedConversations: ["b"],
+  }));
+  assert.deepEqual(merged.rows.map(row => row.agentId), ["b"]);
+  assert.equal(merged.stale, true);
+});
+
+// ---------------------------------------------------------------------------
+// The scan loop follows the surfaces that show it, not only the sidebar switch.
+// ---------------------------------------------------------------------------
+
+test("the list keeps the store scanning while the sidebar switch is off", async () => {
+  let requests = 0;
+  let enabled = false;
+  const { store, timers } = createStore({
+    request: async () => {
+      requests += 1;
+      return RESULT([ROW("a", 1)]);
+    },
+    isEnabled: () => enabled,
+  });
+  await store.start();
+  assert.equal(requests, 0, "with nothing shown the switch still pauses the scan");
+  const release = store.retain();
+  await store.idle();
+  assert.equal(requests, 1, "a visible unanswered list scans with the switch off");
+  timers.advance(60_000);
+  await store.idle();
+  assert.equal(requests, 2, "the interval keeps running while the list is open");
+  release();
+  timers.advance(60_000);
+  await store.idle();
+  assert.equal(requests, 2, "with no list and the switch off the scan stops");
+  store.stop();
+});
+
+test("turning the switch on after a pause clears frozen rows before the catch-up answer", async () => {
+  let enabled = true;
+  let requests = 0;
+  let gated = false;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const switches = new Set();
+  const { store } = createStore({
+    request: async () => {
+      requests += 1;
+      if (gated) await gate;
+      return RESULT([ROW("a", 1)]);
+    },
+    isEnabled: () => enabled,
+    subscribeEnabled(listener) {
+      switches.add(listener);
+      return () => switches.delete(listener);
+    },
+  });
+  await store.start();
+  assert.equal(store.getSnapshot().rows.length, 1);
+  enabled = false;
+  for (const listener of switches) listener();
+  assert.equal(store.getSnapshot().rows.length, 1, "a paused store keeps its last rows for the hidden counts");
+  gated = true;
+  enabled = true;
+  for (const listener of switches) listener();
+  assert.equal(store.getSnapshot().rows.length, 0, "a frozen count is not shown after the switch comes back");
+  release();
+  await store.idle();
+  assert.equal(store.getSnapshot().rows.length, 1, "the catch-up answer fills the count");
+  assert.equal(requests, 2);
+  store.stop();
+});
+
+test("a visible minute re-reads the settings so a switch written elsewhere hides the counts", async () => {
+  let synced = 0;
+  let enabled = true;
+  const switches = new Set();
+  const { store, timers } = createStore({
+    request: async () => RESULT([ROW("a", 1)]),
+    isEnabled: () => enabled,
+    subscribeEnabled(listener) {
+      switches.add(listener);
+      return () => switches.delete(listener);
+    },
+    async syncPreferences() {
+      synced += 1;
+      enabled = false;
+      for (const listener of switches) listener();
+    },
+  });
+  await store.start();
+  assert.equal(synced, 0, "no settings read on the ordinary scan");
+  timers.advance(60_000);
+  await new Promise(resolve => setImmediate(resolve));
+  await store.idle();
+  assert.equal(synced, 1, "the visible minute picks up a switch written by another window");
+  timers.advance(60_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(synced, 1, "a paused store stops re-reading the settings");
+  store.stop();
+});
+
+test("an answer older than the last one is ignored", async () => {
+  const answers = [
+    { ...RESULT([ROW("a")]), generatedAt: 2_000 },
+    { ...RESULT([ROW("b")]), generatedAt: 1_000 },
+    { ...RESULT([ROW("c")]), generatedAt: 3_000 },
+  ];
+  let index = 0;
+  const { store } = createStore({
+    request: async () => answers[Math.min(index++, answers.length - 1)],
+  });
+  await store.start();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"]);
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"],
+    "a cached answer from before the last one must not bring a row back");
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["c"]);
+  store.stop();
+});

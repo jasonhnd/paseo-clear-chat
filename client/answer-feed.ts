@@ -2,6 +2,7 @@ import { useCallback, useSyncExternalStore } from "react";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isSystemEnvelope } from "../shared/envelope";
+import { buildCardContexts, clearCardContexts, publishCardContexts, type ContextEntry } from "./answer-context";
 import {
   hasNewerAnswerCard,
   listOptionSessions,
@@ -86,8 +87,35 @@ export function useCurrentAnswerCard(agentId: string): AnswerCardSummary | null 
   return useSyncExternalStore(subscribeOptionSession, read, read);
 }
 
+/**
+ * Maps one timeline row onto the scan shape. Only a `tool_call` detail carries a file path
+ * or a plan; every other row contributes its type and text.
+ */
+function contextEntry(entry: TimelineEntry): ContextEntry {
+  const at = Date.parse(entry.timestamp);
+  const item = entry.item;
+  if (item.type === "user_message" || item.type === "assistant_message") {
+    return { at, type: item.type, text: item.text };
+  }
+  if (item.type === "tool_call") {
+    const detail = item.detail as { type?: string; filePath?: unknown; text?: unknown } | null | undefined;
+    return {
+      at,
+      type: "tool_call",
+      detail: {
+        type: detail?.type,
+        filePath: typeof detail?.filePath === "string" ? detail.filePath : undefined,
+        text: typeof detail?.text === "string" ? detail.text : undefined,
+      },
+    };
+  }
+  return { at, type: item.type };
+}
+
 function publishEntries(agentId: string, entries: readonly TimelineEntry[], streamingTurnId: string | null): void {
   const ordered = [...entries].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.seqStart - b.seqStart);
+  // Publish the context first, so a card that appears on this pass already has its lines.
+  publishCardContexts(agentId, buildCardContexts(ordered.map(contextEntry)));
   for (const entry of ordered) {
     const at = Date.parse(entry.timestamp);
     const item = entry.item;
@@ -257,6 +285,8 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       wakeSleep?.();
       wakeSleep = null;
       current();
+      // The conversation is no longer on screen; do not keep its message text in memory.
+      clearCardContexts(input.agentId);
     },
     currentCard: () => currentAnswerCard(input.agentId),
   };

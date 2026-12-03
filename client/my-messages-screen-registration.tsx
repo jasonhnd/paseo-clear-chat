@@ -5,6 +5,7 @@ import { historyDayRpc, historyDaysRpc } from "../shared/history-rpc";
 import { historySearchRpc } from "../shared/history-search";
 import { historyUnansweredRpc } from "../shared/unanswered-questions";
 import { createHistorySource } from "./history-source";
+import { UnansweredSidebarCount } from "./components/unanswered-badges";
 import { MyMessagesScreen } from "./components/my-messages-screen";
 import { messages } from "./messages";
 import type { MyMessagesComposerHost } from "./my-messages-actions";
@@ -14,12 +15,13 @@ import { createMyMessagesScreenFeed } from "./my-messages-screen-feed";
 const SCREEN_ID = "my-messages-today";
 let warnedMissingApis = false;
 
-function MyMessagesSidebarItem({ openScreen, currentScreen }: PluginSidebarItemProps) {
+export function MyMessagesSidebarItem({ openScreen, currentScreen, theme }: PluginSidebarItemProps) {
   const { t } = useTranslation(messages);
   return (
     <SidebarRow icon="MessageSquare" label={t("myMessages.title")}
       active={currentScreen?.screenId === SCREEN_ID}
       onPress={() => openScreen({ screenId: SCREEN_ID })}
+      trailing={<UnansweredSidebarCount theme={theme} />}
     />
   );
 }

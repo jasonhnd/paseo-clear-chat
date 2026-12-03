@@ -269,6 +269,7 @@ export class HistoryArchive {
   private readonly linkFile: NonNullable<ArchiveFileHooks["link"]>;
   private readonly writeText: NonNullable<ArchiveFileHooks["writeFile"]>;
   private queue: Promise<unknown> = Promise.resolve();
+  private decisionsWritten = 0;
 
   constructor(options: HistoryArchiveOptions = {}) {
     this.options = options;
@@ -277,6 +278,16 @@ export class HistoryArchive {
     this.readText = options.files?.readFile ?? (path => readFile(path, "utf8"));
     this.linkFile = options.files?.link ?? link;
     this.writeText = options.files?.writeFile ?? writePrivateFile;
+  }
+
+  /**
+   * How many times this instance has written at least one changed decision to disk. Readers
+   * that cache an index of the decision ledger compare this number to their own copy instead
+   * of re-reading every month file; the archive is the only writer inside the daemon, so a
+   * changed number is exactly a changed ledger.
+   */
+  get decisionRevision(): number {
+    return this.decisionsWritten;
   }
 
   /**
@@ -584,6 +595,7 @@ export class HistoryArchive {
         ))) writeError = true;
       }
       if (writeError) return { decisions: [...incoming], cacheError: true };
+      if (applied.changed.size > 0) this.decisionsWritten += 1;
       return { decisions: [...applied.records.values()], cacheError: false };
     } finally {
       await this.releaseLock(directory, lock.token);
@@ -1061,6 +1073,7 @@ export function applyDecisions(
 function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
   return left.agentId === right.agentId
     && left.at === right.at
+    && (left.project ?? null) === (right.project ?? null)
     && left.messageId === right.messageId
     && left.title === right.title
     && left.question === right.question
@@ -1068,6 +1081,7 @@ function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
     && left.questionTitle === right.questionTitle
     && left.letter === right.letter
     && left.optionText === right.optionText
+    && JSON.stringify(left.cardQuestion ?? null) === JSON.stringify(right.cardQuestion ?? null)
     && left.note === right.note
     && left.source === right.source
     && left.unmatched === right.unmatched
@@ -1186,6 +1200,9 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
     && nullableString(record.questionTitle)
     && typeof record.letter === "string" && /^[A-Z]$/.test(record.letter)
     && nullableString(record.optionText)
+    && (record.project === undefined || nullableString(record.project))
+    && (record.cardQuestion === undefined || record.cardQuestion === null
+      || isDecisionQuestion(record.cardQuestion))
     && nullableString(record.note)
     && (record.source === "card" || record.source === "typed")
     && typeof record.unmatched === "boolean"
@@ -1198,6 +1215,18 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
  */
 function isArchiveInstant(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && !Number.isNaN(new Date(value).getTime());
+}
+
+function isDecisionQuestion(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  if (typeof record.text !== "string" || !Array.isArray(record.options)) return false;
+  return record.options.every(option => {
+    if (!option || typeof option !== "object") return false;
+    const entry = option as Record<string, unknown>;
+    return typeof entry.letter === "string" && /^[A-Z]$/.test(entry.letter)
+      && typeof entry.text === "string";
+  });
 }
 
 function isArchivedMessage(value: unknown): value is ArchivedMessage {

@@ -166,6 +166,20 @@ const DIRECTORY_REUSE_MS = 5_000;
 let directoryEpoch = 0;
 let directoryCache = new WeakMap<PaseoApi, { epoch: number; at: number; list: HistoryConversationList }>();
 
+/**
+ * The whole screen answer is reused for a moment too. Several windows or surfaces can ask
+ * within the same minute; without this each one repeats every timeline read. A caller that
+ * just saw a turn end passes `fresh` and always scans. Only a complete listing is kept, so
+ * a partial answer is retried on the next request instead of being served for the window.
+ *
+ * A fresh answer replaces the reused one: before that, a turn-end scan removed an answered
+ * question and the next plain poll served the pre-answer copy from this cache, bringing the
+ * question back for up to thirty seconds. Each entry also carries the instant its scan
+ * started, so an older scan that finishes later never overwrites a newer answer.
+ */
+export const UNANSWERED_ANSWER_REUSE_MS = 30_000;
+let answerCache = new WeakMap<PaseoApi, { at: number; generatedAt: number; result: UnansweredQuestionsResult }>();
+
 interface Loaded {
   /** The question set at the end of the page, or null when the reply is not waiting. */
   reply: ReturnType<typeof unansweredQuestionIn>;
@@ -212,6 +226,8 @@ export interface UnansweredScanRow extends UnansweredQuestionRow {
   activityAt: number;
   /** The directory's latest user message only, never the `updatedAt` fallback (rule 3). */
   lastUserMessageAt: number | null;
+  /** The host workspace of the conversation; rule 13's snooze is keyed by it. */
+  workspaceId?: string | null;
 }
 
 export interface UnansweredScanResult {
@@ -222,6 +238,11 @@ export interface UnansweredScanResult {
    * absent has no waiting reply any more; a notifier may release its old identities.
    */
   checkedConversations: string[];
+  /**
+   * Every conversation in this scan's candidate window. A client row whose conversation is
+   * not named here has left the directory (archived, deleted, or older than the window).
+   */
+  listedConversations: string[];
   directoryPartial: boolean;
   unsupported: boolean;
   readMs: number;
@@ -233,7 +254,16 @@ export interface UnansweredScanResult {
   listedAt: number | null;
 }
 
-/** Test hook: drop every cached conversation and in-flight read. */
+/**
+ * Drop the reused whole answer for one daemon. A turn ending or a person sending a message
+ * makes the cached answer stale at once: the next poll must scan instead of serving the
+ * pre-turn copy.
+ */
+export function invalidateUnansweredAnswerCache(paseo: PaseoApi | null | undefined): void {
+  if (paseo) answerCache.delete(paseo);
+}
+
+/** Test hook: drop every cached conversation, cached answer and in-flight read. */
 export function clearUnansweredCache(): void {
   cache.clear();
   inflight.clear();
@@ -241,6 +271,7 @@ export function clearUnansweredCache(): void {
   computed = 0;
   directoryEpoch += 1;
   directoryCache = new WeakMap();
+  answerCache = new WeakMap();
   laneWaiters = [];
   lanesInUse = 0;
 }
@@ -508,7 +539,7 @@ export async function scanUnansweredQuestions(
   const agents = paseo?.agents;
   if (!agents || typeof agents.ref !== "function") {
     return {
-      rows: [], unchecked: [], checkedConversations: [],
+      rows: [], unchecked: [], checkedConversations: [], listedConversations: [],
       directoryPartial: false, unsupported: true, readMs: 0, listedAt: null,
     };
   }
@@ -556,6 +587,7 @@ export async function scanUnansweredQuestions(
       rows: [],
       unchecked: [],
       checkedConversations: [],
+      listedConversations: [],
       directoryPartial: true,
       unsupported: false,
       readMs: Math.max(0, now() - started),
@@ -660,6 +692,7 @@ export async function scanUnansweredQuestions(
           replyFingerprint: loaded.replyFingerprint ?? "",
           activityAt: conversationActivity(conversation),
           lastUserMessageAt: conversation.lastUserMessageAt ?? null,
+          workspaceId: conversation.workspaceId ?? null,
         },
       });
     } finally {
@@ -698,6 +731,7 @@ export async function scanUnansweredQuestions(
     rows: sortUnansweredRows(rows),
     unchecked,
     checkedConversations,
+    listedConversations: candidates.map(conversation => conversation.id),
     directoryPartial,
     unsupported: false,
     readMs: Math.max(0, now() - started),
@@ -761,29 +795,55 @@ export function registerUnansweredQuestions(
   const useCache = options.cache !== false;
   const log = options.log ?? defaultLog;
   try {
-    server.handle(historyUnansweredRpc, async (_input, context): Promise<UnansweredQuestionsResult> => {
+    server.handle(historyUnansweredRpc, async (input, context): Promise<UnansweredQuestionsResult> => {
       rememberPaseo(context.paseo);
+      // The instant this answer's scan starts is its freshness stamp. A caller receives the
+      // stamp and a cache hit keeps the stamp of the scan it reuses.
+      const startedAt = now();
+      const fresh = input?.fresh === true;
+      if (useCache && !fresh) {
+        const cached = answerCache.get(context.paseo);
+        if (cached && now() - cached.at <= UNANSWERED_ANSWER_REUSE_MS) return cached.result;
+      }
       const scan = await scanUnansweredQuestions({
         paseo: context.paseo,
         now,
         budgetMs: options.budgetMs ?? UNANSWERED_BUDGET_MS,
         cache: useCache,
         timers: options.timers,
+        freshDirectory: fresh,
       });
       // The reply's text hash is an internal identity; it never crosses to the screen.
-      return {
+      const result: UnansweredQuestionsResult = {
         rows: scan.rows.map(row => ({
           agentId: row.agentId,
           title: row.title,
           askedAt: row.askedAt,
           questionCount: row.questionCount,
           firstQuestionTitle: row.firstQuestionTitle,
+          // Rule 13: the unanswered list's "No more reminders today" needs the workspace id.
+          workspaceId: row.workspaceId ?? null,
         })),
         unchecked: scan.unchecked,
+        checkedConversations: scan.checkedConversations,
+        listedConversations: scan.listedConversations,
         directoryPartial: scan.directoryPartial,
         unsupported: scan.unsupported,
         readMs: scan.readMs,
+        generatedAt: startedAt,
       };
+      // A partial answer is not cached: the next request should retry the listing, not keep
+      // serving an answer that already knows it is short. A fresh answer is cached too: it is
+      // the newest truth, and a plain poll right after it must not serve the pre-answer copy.
+      // Two overlapping scans may finish out of order; only a scan that started after the
+      // stored one may replace it.
+      if (useCache && !result.directoryPartial) {
+        const previous = answerCache.get(context.paseo);
+        if (!previous || previous.generatedAt <= startedAt) {
+          answerCache.set(context.paseo, { at: now(), generatedAt: startedAt, result });
+        }
+      }
+      return result;
     });
     return true;
   } catch (error) {

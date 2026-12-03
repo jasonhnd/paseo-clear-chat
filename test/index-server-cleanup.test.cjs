@@ -45,9 +45,9 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   // A migration on a fresh home is expected to say what it did; keep the run quiet.
   console.warn = () => {};
 
-  let removed = false;
+  let removed = 0;
   const hooks = [];
-  let hookHandler = null;
+  const hookHandlers = new Map();
   const cleanup = server.default({
     registerSettings: () => ({
       read: async () => ({ status: "invalid", revision: "0", error: "not read here" }),
@@ -55,19 +55,25 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
     handle: () => {},
     addHook(name, handler) {
       hooks.push(name);
-      hookHandler = handler;
-      return () => { removed = true; };
+      hookHandlers.set(name, handler);
+      return () => { removed += 1; };
     },
   });
 
-  assert.deepEqual(hooks, ["agent.turn.after"]);
+  assert.deepEqual(hooks, ["agent.turn.before", "agent.turn.after", "agent.archive.after"],
+    "a turn start, a turn end and an archive each drop the reused answer");
   assert.deepEqual(scheduled, [60_000, 15_000],
     "the archive waits a minute and the first question scan fifteen seconds");
   assert.equal(typeof cleanup, "function");
 
   // A child or background agent's turn adds no scan; a top-level turn adds one 2s scan.
   const turnContext = { paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } } };
+  const hookHandler = hookHandlers.get("agent.turn.after");
   assert.equal(typeof hookHandler, "function");
+  // A turn start also invalidates the reused answer; it cannot take this test down.
+  await hookHandlers.get("agent.turn.before")({ agent: { id: "top" }, turnId: null }, turnContext);
+  await hookHandlers.get("agent.archive.after")({ agent: { id: "top" }, archivedAt: new Date().toISOString() }, turnContext);
+  assert.equal(scheduled.length, 2, "neither invalidation schedules a scan");
   await hookHandler({ agent: { id: "child", parentAgentId: "parent", background: false } }, turnContext);
   assert.equal(scheduled.length, 2, "a child agent's turn does not schedule a scan");
   await hookHandler({ agent: { id: "helper", parentAgentId: null, background: true } }, turnContext);
@@ -81,8 +87,75 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   assert.notEqual(handle.currentPaseo(), null);
 
   cleanup();
-  assert.equal(removed, true, "the hook registration was removed");
+  assert.equal(removed, 3, "all three hook registrations were removed");
   assert.deepEqual(cleared, [{ stub: 1 }, { stub: 2 }, { stub: 3 }],
     "the archive timer, the loop timer and the turn-end timer were all cleared");
   assert.equal(handle.currentPaseo(), null, "the host handle did not outlive the plugin");
+});
+
+test("each lifecycle hook drops the reused answer, so the next plain poll rescans", async t => {
+  const home = createHome(t);
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+  });
+  const originalWarn = console.warn;
+  t.after(() => { console.warn = originalWarn; });
+  console.warn = () => {};
+  const tsModules = createTsModules();
+  const server = tsModules.load(join(repositoryRoot, "index.server.ts"));
+
+  const handlers = new Map();
+  const hookHandlers = new Map();
+  const cleanup = server.default({
+    registerSettings: () => ({
+      read: async () => ({ status: "invalid", revision: "0", error: "not read here" }),
+    }),
+    handle(contract, handler) { handlers.set(contract.name, handler); },
+    notifications: { send: async () => "sent" },
+    addHook(name, handler) { hookHandlers.set(name, handler); return () => {}; },
+  });
+  t.after(() => cleanup());
+  const rpc = handlers.get("history.unanswered");
+  assert.equal(typeof rpc, "function");
+
+  const MIN = 60_000;
+  const question = ["**1) Deploy now?**", "A. Yes", "B. No", "", "Recommended: B"].join("\n");
+  let seq = 0;
+  const entry = (item, at) => ({ timestamp: new Date(at).toISOString(), seqStart: ++seq, item });
+  const tail = entries => ({ entries, hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null, epoch: "e" });
+
+  for (const hook of ["agent.turn.before", "agent.turn.after", "agent.archive.after"]) {
+    const now = Date.now();
+    const state = { refetches: 0, page: [entry({ type: "assistant_message", text: question }, now - 5 * MIN)] };
+    const at = new Date(now - 5 * MIN).toISOString();
+    const paseo = {
+      agents: {
+        async list() {
+          return {
+            entries: [{
+              agent: { id: "agent-a", provider: "hermes", title: "agent-a", updatedAt: at, lastUserMessageAt: at,
+                labels: {}, runtimeInfo: { sessionId: null }, status: "idle", workspaceId: "ws-1" },
+              project: {},
+            }],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+        ref() { return { timeline: { async refetch() { state.refetches += 1; return tail(state.page); } } }; },
+      },
+    };
+    const first = await rpc({}, { paseo });
+    const reused = await rpc({}, { paseo });
+    assert.equal(first.rows.length, 1, `${hook}: the question is counted`);
+    assert.equal(reused.rows.length, 1, `${hook}: a second poll inside 30 s reuses the answer`);
+    assert.equal(state.refetches, 1, `${hook}: the reused answer did not read the page again`);
+    // The person answers; the page now ends with their own message.
+    state.page = [...state.page, entry({ type: "user_message", text: "1A" }, now - MIN)];
+    await hookHandlers.get(hook)({ agent: { id: "agent-a" }, turnId: null, archivedAt: new Date().toISOString() }, { paseo });
+    const after = await rpc({}, { paseo });
+    assert.equal(state.refetches, 2, `${hook}: the next plain poll read the page again`);
+    assert.equal(after.rows.length, 0, `${hook}: the answered question is gone`);
+  }
 });

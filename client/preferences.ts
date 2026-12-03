@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { STARTUP_MESSAGES } from "../shared/startup-diagnostics";
+import { localDateKey } from "../shared/local-day";
 import {
   preferenceOverridesSchema,
   presentationSettings,
@@ -92,10 +93,27 @@ export interface EnhancerPreferences {
   showAnswerCard: boolean;
   /** Keep a sent answer on the card for five seconds so it can be undone. */
   sendHold: boolean;
+  /** Show whether the agent picked the sent answer up, and when nothing new happened. */
+  showAnswerReceipt: boolean;
+  /** Add "Last time (date, conversation): B — option" under a repeated question. */
+  showLastDecision: boolean;
   /** One Paseo notification when a reply asks lettered questions. */
   showQuestionNotifications: boolean;
+  /** Counts of waiting questions on workspace rows and on the "What I said" row. */
+  showUnansweredCounts: boolean;
+  /** Two grey lines above the card: the last message sent and this turn's tool calls. */
+  showAnswerContext: boolean;
   /** The language the notification text follows; written from the connected app's locale. */
   notificationLanguage: "en" | "zh-CN" | "ja";
+  /** Remind again after 30 minutes while the reply is still waiting. */
+  questionNudgeAfter30Minutes: boolean;
+  /** Remind again after 2 hours; off by default. */
+  questionNudgeAfter2Hours: boolean;
+  /** Local `HH:MM`; empty turns quiet hours off. */
+  questionNudgeQuietStart: string;
+  questionNudgeQuietEnd: string;
+  /** Workspaces muted for the rest of one local day. */
+  questionNudgeSnoozes: NonNullable<PreferenceOverrides["questionNudgeSnoozes"]>;
   showJumpChips: boolean;
   keepItemLineBreaks: boolean;
   dismissedOptionReplies: NonNullable<PreferenceOverrides["dismissedOptionReplies"]>;
@@ -131,8 +149,17 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   autoFillAnswer: true,
   showAnswerCard: true,
   sendHold: true,
+  showAnswerReceipt: true,
+  showLastDecision: true,
   showQuestionNotifications: true,
+  showUnansweredCounts: true,
+  showAnswerContext: true,
   notificationLanguage: "en",
+  questionNudgeAfter30Minutes: true,
+  questionNudgeAfter2Hours: false,
+  questionNudgeQuietStart: "",
+  questionNudgeQuietEnd: "",
+  questionNudgeSnoozes: [],
   showJumpChips: false,
   keepItemLineBreaks: false,
   dismissedOptionReplies: [],
@@ -178,7 +205,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     const valid: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showQuestionNotifications", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showLastDecision", "showAnswerReceipt", "showQuestionNotifications", "showUnansweredCounts", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }
@@ -391,6 +418,16 @@ export function retryEnhancerPreferences(): Promise<void> {
 }
 
 /**
+ * Re-read the host settings without writing anything. A plugin client has no settings
+ * subscription, so a switch another window wrote reaches this one only when it reads again;
+ * the page calls this when it becomes visible. A failed read keeps the last values.
+ */
+export function refreshEnhancerPreferences(): Promise<void> {
+  if (!invoke) return Promise.resolve();
+  return enqueue(values => values);
+}
+
+/**
  * The language a daemon-side notification should be written in, from the app's locale.
  * Paseo has no server-side locale, so a connected client stores this value on the host and
  * the daemon reads it; an unknown locale reads as English.
@@ -458,6 +495,37 @@ export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>):
     legacyMigrated: true,
     answerDrafts: values.answerDrafts,
   }));
+}
+
+/**
+ * Rule 13: hold question reminders in one workspace for the rest of the local day. The first
+ * notification for a new waiting question is not affected; only the reminder ladder is held.
+ * The current day is passed in so the unanswered list can use its own clock; the daemon
+ * compares the stored `YYYY-MM-DD` with its local date and drops the entry after midnight.
+ */
+export function snoozeQuestionNudges(
+  workspaceId: string,
+  day: string = localDateKey(Date.now()),
+): Promise<void> {
+  if (!workspaceId) return Promise.resolve();
+  const version = localVersion;
+  const reset = resetVersion;
+  pending = pending.then(async () => {
+    const values = await savePreferences((current) => ({
+      ...current,
+      preferences: {
+        ...current.preferences,
+        questionNudgeSnoozes: [
+          ...(current.preferences.questionNudgeSnoozes ?? [])
+            .filter(entry => entry.workspaceId !== workspaceId),
+          { workspaceId, day },
+        ].slice(-100),
+      },
+      legacyMigrated: true,
+    }));
+    applySavedPreferences(values, version, reset);
+  }).catch(() => { /* A failed write leaves the row unsnoozed; the next attempt can retry. */ });
+  return pending;
 }
 
 export function saveDismissedOptionReply(agentId: string, at: number): Promise<void> {

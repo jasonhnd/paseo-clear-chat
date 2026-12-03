@@ -1,0 +1,462 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const { join, resolve, sep } = require("node:path");
+const test = require("node:test");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
+
+const repositoryRoot = resolve(__dirname, "..");
+const tsModules = createTsModules();
+const server = tsModules.load(join(repositoryRoot, "server/question-notifications.ts"));
+const unanswered = tsModules.load(join(repositoryRoot, "server/unanswered-questions.ts"));
+const localDay = tsModules.load(join(repositoryRoot, "shared/local-day.ts"));
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const START = Date.UTC(2026, 2, 15, 12, 0, 0);
+
+const SINGLE = [
+  "**1）Deploy now?**",
+  "A. Yes",
+  "B. No",
+  "",
+  "Recommended: B",
+].join("\n");
+
+const TWO = [
+  "**1）Which plan?**",
+  "A. Ship today",
+  "B. Wait",
+  "",
+  "**2）Which day?**",
+  "A. Monday",
+  "B. Tuesday",
+  "",
+  "Reply with 1A 2B.",
+].join("\n");
+
+let sequence = 0;
+
+function timelineEntry(item, at) {
+  sequence += 1;
+  return { timestamp: new Date(at).toISOString(), seqStart: sequence, item };
+}
+
+function assistantRow(text, at) {
+  return timelineEntry({ type: "assistant_message", text }, at);
+}
+
+function userRow(text, at) {
+  return timelineEntry({ type: "user_message", text }, at);
+}
+
+function tail(entries) {
+  return {
+    entries, hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
+    epoch: "epoch-1",
+  };
+}
+
+function conversation(id, overrides = {}) {
+  return {
+    agent: {
+      id,
+      provider: "hermes",
+      title: id,
+      updatedAt: new Date(START + MINUTE).toISOString(),
+      lastUserMessageAt: new Date(START + MINUTE).toISOString(),
+      labels: {},
+      runtimeInfo: { sessionId: null },
+      status: "idle",
+      workspaceId: "ws-1",
+      ...overrides,
+    },
+    project: {},
+  };
+}
+
+function fakePaseo(entries, pages) {
+  return {
+    agents: {
+      async list() {
+        return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch() {
+              const value = pages.get(id);
+              return typeof value === "function" ? value() : value ?? tail([]);
+            },
+          },
+        };
+      },
+    },
+  };
+}
+
+/** A controllable clock: `now` reads it; the test sets it explicitly. */
+function clock(at = START) {
+  const state = { at };
+  return {
+    now: () => state.at,
+    set(value) {
+      state.at = value;
+      return state.at;
+    },
+    advance(ms) {
+      state.at += ms;
+      return state.at;
+    },
+    get value() {
+      return state.at;
+    },
+  };
+}
+
+function service(paseo, overrides = {}) {
+  const sent = [];
+  const logs = [];
+  const instance = server.createQuestionNotifications({
+    paseo: () => paseo,
+    readSettings: async () => ({ enabled: true, language: "en", dismissed: [] }),
+    send: async input => {
+      sent.push(input);
+      return { status: "sent", notificationId: `n${sent.length}` };
+    },
+    now: () => START,
+    startedAt: START,
+    log: (message, error) => logs.push([message, error]),
+    ...overrides,
+  });
+  return { instance, sent, logs };
+}
+
+/** A state file outside the checkout; the test never touches the real Paseo home. */
+function temporaryStateFile(t, name = "question-notifications.json") {
+  const directory = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-nudge-"));
+  assert.equal(resolve(directory).startsWith(`${repositoryRoot}${sep}`), false,
+    "a temporary state directory must live outside the repository");
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  return join(directory, name);
+}
+
+/** A local wall-clock instant, built with the machine's own zone. */
+function localAt(dayOffset, hour, minute) {
+  return new Date(2026, 2, 15 + dayOffset, hour, minute, 0, 0).getTime();
+}
+
+function settings(overrides = {}) {
+  return {
+    enabled: true,
+    language: "en",
+    dismissed: [],
+    ...overrides,
+  };
+}
+
+/** The fixture where one reply asked at START+5m and the first notification went out at START+10m. */
+function liveQuestion() {
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])]]);
+  return fakePaseo(entries, pages);
+}
+
+test.beforeEach(() => unanswered.clearUnansweredCache());
+
+test("nudge: 29:59 after the first notification sends nothing, 30:00 sends one", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const { instance, sent } = service(liveQuestion(), { now: when.now });
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 1, "the first notification");
+
+  when.set(START + 10 * MINUTE + 30 * MINUTE - 1_000);
+  assert.equal((await instance.runOnce()).status, "idle");
+  assert.equal(sent.length, 1, "29:59 is not yet the reminder");
+
+  when.set(START + 10 * MINUTE + 30 * MINUTE);
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 2, "30:00 is the reminder");
+  assert.equal(sent[1].open.agentId, "agent-a");
+  assert.notEqual(sent[1].key, sent[0].key, "the reminder key must differ from the first key");
+  assert.match(sent[1].key, /^n1:/);
+  assert.equal(sent[1].title, "Still waiting for an answer");
+  assert.match(sent[1].body, /waiting 35 min/);
+
+  when.advance(MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 2, "one identity is reminded at level one only once");
+});
+
+test("nudge: two waiting conversations merge into one reminder naming the longest wait", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const entries = [
+    conversation("agent-a", {
+      updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+      lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+    }),
+    conversation("agent-b", {
+      updatedAt: new Date(START + 8 * MINUTE).toISOString(),
+      lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+    }),
+  ];
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])],
+    ["agent-b", tail([assistantRow(TWO, START + 8 * MINUTE)])],
+  ]);
+  const { instance, sent } = service(fakePaseo(entries, pages), { now: when.now });
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 1);
+
+  when.advance(30 * MINUTE);
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 2, "one reminder covers both conversations");
+  assert.equal(sent[1].open.agentId, "agent-a", "the tap opens the conversation waiting longest");
+  assert.equal(sent[1].body, "Still 2 conversations waiting · longest 35 min");
+
+  when.advance(MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 2, "both identities were covered by the one reminder");
+});
+
+test("nudge: the two-hour level is off by default and sends when switched on", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const off = service(liveQuestion(), { now: when.now });
+  await off.instance.runOnce();
+  when.advance(30 * MINUTE);
+  await off.instance.runOnce();
+  assert.equal(off.sent.length, 2, "the thirty-minute reminder");
+  when.advance(2 * HOUR);
+  await off.instance.runOnce();
+  assert.equal(off.sent.length, 2, "the two-hour level is off by default");
+
+  unanswered.clearUnansweredCache();
+  const secondWhen = clock(START + 10 * MINUTE);
+  const on = service(liveQuestion(), {
+    now: secondWhen.now,
+    readSettings: async () => settings({ remindAfter2Hours: true }),
+  });
+  await on.instance.runOnce();
+  secondWhen.advance(30 * MINUTE);
+  await on.instance.runOnce();
+  secondWhen.advance(2 * HOUR);
+  assert.equal((await on.instance.runOnce()).status, "sent");
+  assert.equal(on.sent.length, 3, "the two-hour level sends when enabled");
+  assert.match(on.sent[2].key, /^n2:/);
+  assert.match(on.sent[2].title, /2 hours/);
+});
+
+test("nudge: an answered question is never reminded", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])]]);
+  const { instance, sent } = service(fakePaseo(entries, pages), { now: when.now });
+  await instance.runOnce();
+  assert.equal(sent.length, 1);
+
+  const answeredAt = START + 15 * MINUTE;
+  entries[0].agent.lastUserMessageAt = new Date(answeredAt).toISOString();
+  entries[0].agent.updatedAt = new Date(answeredAt).toISOString();
+  pages.set("agent-a", tail([
+    assistantRow(SINGLE, START + 5 * MINUTE), userRow("1A", answeredAt),
+  ]));
+  when.set(START + 41 * MINUTE);
+  const result = await instance.runOnce();
+  assert.equal(result.waiting, 0);
+  assert.equal(sent.length, 1, "no reminder for a question the person already answered");
+});
+
+test("nudge: a restart does not repeat a reminder that was already sent", async t => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const first = service(liveQuestion(), { now: when.now, startedAt: START, stateFile: file });
+  await first.instance.runOnce();
+  when.advance(30 * MINUTE);
+  await first.instance.runOnce();
+  assert.equal(first.sent.length, 2);
+  await first.instance.flushState();
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(typeof stored.replies[0].notifiedAt, "number");
+  assert.equal(typeof stored.replies[0].remindedAt, "number");
+  assert.equal(stored.replies[0].remindedAt, when.value);
+
+  // The daemon restarts: the page is replayed and every row carries the load instant.
+  const restartAt = when.value + MINUTE;
+  const replayEntries = [conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })];
+  const replayPage = new Map([["agent-a", tail([assistantRow(SINGLE, restartAt)])]]);
+  const second = service(fakePaseo(replayEntries, replayPage), {
+    now: () => restartAt, startedAt: restartAt, stateFile: file,
+  });
+  assert.equal((await second.instance.runOnce()).status, "idle");
+  assert.equal(second.sent.length, 0, "the persisted reminder is not sent again");
+});
+
+test("nudge: an upgraded state file with no reminder clock does not burst", async t => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const first = service(liveQuestion(), { now: when.now, startedAt: START, stateFile: file });
+  await first.instance.runOnce();
+  await first.instance.flushState();
+
+  // Rewrite the entry the way the previous release stored it: no reminder fields at all.
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete stored.replies[0].notifiedAt;
+  delete stored.replies[0].waitingSince;
+  delete stored.replies[0].remindedAt;
+  delete stored.replies[0].reminded2At;
+  fs.writeFileSync(file, JSON.stringify(stored));
+
+  const upgraded = service(liveQuestion(), {
+    now: () => START + 45 * MINUTE, startedAt: START, stateFile: file,
+  });
+  await upgraded.instance.runOnce();
+  assert.equal(upgraded.sent.length, 0, "an identity from the old file never reminds");
+
+  // A reply that arrives after the upgrade is a new identity and still gets the ladder.
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(START + 50 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 50 * MINUTE).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([
+    userRow("q2", START + 50 * MINUTE), assistantRow(SINGLE, START + 51 * MINUTE),
+  ])]]);
+  const later = service(fakePaseo(entries, pages), {
+    now: () => START + 51 * MINUTE, startedAt: START, stateFile: file,
+  });
+  await later.instance.runOnce();
+  assert.equal(later.sent.length, 1, "a new reply is a first notification");
+  await later.instance.flushState();
+  later.instance.stop();
+  const at = START + 51 * MINUTE + 30 * MINUTE;
+  const reminder = service(fakePaseo(entries, pages), { now: () => at, startedAt: START, stateFile: file });
+  await reminder.instance.runOnce();
+  assert.equal(reminder.sent.length, 1, "the new identity gets its reminder");
+});
+
+test("nudge: quiet hours, including a segment across midnight, hold reminders and send one after", async () => {
+  const install = localAt(0, 21, 0);
+  const firstAt = localAt(0, 21, 40);
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(localAt(0, 21, 35)).toISOString(),
+    lastUserMessageAt: new Date(localAt(0, 21, 35)).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, localAt(0, 21, 36))])]]);
+  const when = clock(firstAt);
+  const { instance, sent } = service(fakePaseo(entries, pages), {
+    now: when.now,
+    startedAt: install,
+    readSettings: async () => settings({ quietStart: "22:00", quietEnd: "08:00" }),
+  });
+  await instance.runOnce();
+  assert.equal(sent.length, 1);
+
+  for (const at of [localAt(0, 22, 10), localAt(0, 23, 59), localAt(1, 0, 30), localAt(1, 7, 59)]) {
+    when.set(at);
+    await instance.runOnce();
+    assert.equal(sent.length, 1, `quiet at ${new Date(at).toString()}`);
+  }
+  when.set(localAt(1, 8, 0));
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 2, "one reminder after the quiet period, not one per missed scan");
+  assert.match(sent[1].body, /waiting 10 h 25 min/);
+
+  when.set(localAt(1, 8, 1));
+  await instance.runOnce();
+  assert.equal(sent.length, 2, "the reminder is not repeated after the quiet period");
+});
+
+test("nudge: a snoozed workspace is quiet today and comes back after local midnight", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const day = localDay.localDateKey(when.value);
+  let snoozes = [];
+  const { instance, sent } = service(liveQuestion(), {
+    now: when.now,
+    readSettings: async () => settings({ snoozes }),
+  });
+  await instance.runOnce();
+  assert.equal(sent.length, 1, "the first notification is not a reminder and was already sent");
+  snoozes = [{ workspaceId: "ws-1", day }];
+  when.advance(30 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 1, "no reminder while the workspace is snoozed today");
+
+  when.set(localAt(1, 0, 1));
+  await instance.runOnce();
+  assert.equal(sent.length, 2, "the snooze expired at local midnight");
+});
+
+test("nudge: a snooze today leaves the first notification alone and only holds reminders", async () => {
+  const firstAt = localAt(0, 23, 0);
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(localAt(0, 22, 55)).toISOString(),
+    lastUserMessageAt: new Date(localAt(0, 22, 55)).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, localAt(0, 22, 56))])]]);
+  const when = clock(firstAt);
+  const { instance, sent } = service(fakePaseo(entries, pages), {
+    now: when.now,
+    startedAt: localAt(0, 22, 0),
+    readSettings: async () => settings({
+      snoozes: [{ workspaceId: "ws-1", day: localDay.localDateKey(firstAt) }],
+    }),
+  });
+  await instance.runOnce();
+  assert.equal(sent.length, 1, "the first notification is not affected by the snooze");
+  when.advance(30 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 1, "no reminder while the workspace is snoozed today");
+  when.set(localAt(1, 0, 1));
+  await instance.runOnce();
+  assert.equal(sent.length, 2, "the waiting question is reminded once the snooze has expired");
+});
+
+test("nudge: the master switch off stops both the first notification and the reminder", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const { instance, sent } = service(liveQuestion(), {
+    now: when.now,
+    readSettings: async () => settings({ enabled: false }),
+  });
+  await instance.runOnce();
+  when.advance(45 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 0);
+});
+
+test("nudge: an ACP replay that restamps the page does not restart the reminder clock", async t => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const first = service(liveQuestion(), { now: when.now, startedAt: START, stateFile: file });
+  await first.instance.runOnce();
+  assert.equal(first.sent.length, 1);
+  await first.instance.flushState();
+
+  const restartAt = START + 30 * MINUTE;
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })];
+  const replayed = new Map([["agent-a", tail([assistantRow(SINGLE, restartAt)])]]);
+  const second = service(fakePaseo(entries, replayed), {
+    now: () => restartAt, startedAt: restartAt, stateFile: file,
+  });
+  await second.instance.runOnce();
+  assert.equal(second.sent.length, 0, "20 minutes of real waiting is not 30");
+  second.instance.stop();
+
+  // The original notification was sent at START+10m, so the reminder is due at START+40m.
+  const due = service(fakePaseo(entries, replayed), {
+    now: () => START + 40 * MINUTE, startedAt: restartAt, stateFile: file,
+  });
+  await due.instance.runOnce();
+  assert.equal(due.sent.length, 1, "the reminder follows the plugin's own first-send instant");
+  assert.match(due.sent[0].key, /^n1:/);
+});

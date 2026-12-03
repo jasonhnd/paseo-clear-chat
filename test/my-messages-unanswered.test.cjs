@@ -10,6 +10,7 @@ const tsModules = createTsModules();
 const rules = tsModules.load(join(repositoryRoot, "shared/unanswered-questions.ts"));
 const serverModule = tsModules.load(join(repositoryRoot, "server/unanswered-questions.ts"));
 const feedModule = tsModules.load(join(repositoryRoot, "client/my-messages-unanswered-feed.ts"));
+const badgesModule = tsModules.load(join(repositoryRoot, "client/unanswered-badges.ts"));
 const clockModule = tsModules.load(join(repositoryRoot, "client/my-messages-clock.ts"));
 const sourceModule = tsModules.load(join(repositoryRoot, "client/history-source.ts"));
 
@@ -367,12 +368,14 @@ test("a timed-out read is shared with the next poll, not duplicated", async () =
   assert.deepEqual(first.unchecked.map(row => row.agentId), ["agent-a"]);
   assert.equal(serverModule.unansweredInflightCount(), 1,
     "the abandoned read stays shared so the next poll does not duplicate it");
-  const second = await handler({}, { paseo });
+  // A fresh request bypasses the short whole-answer reuse, which is what a real turn-end or
+  // a later poll after the reuse window does; the shared read must still be reused.
+  const second = await handler({ fresh: true }, { paseo });
   assert.deepEqual(second.unchecked.map(row => row.agentId), ["agent-a"]);
   assert.equal(paseo.reads.length, 1, "the next poll waited on the same host read");
   release();
   await new Promise(resolve => setImmediate(resolve));
-  const third = await handler({}, { paseo });
+  const third = await handler({ fresh: true }, { paseo });
   assert.deepEqual(third.rows.map(row => row.agentId), ["agent-a"],
     "once the host answers, the next poll reads the page");
   assert.equal(serverModule.unansweredInflightCount(), 0);
@@ -538,21 +541,25 @@ test("budget: the cooldown rotates the tail so every candidate is read within th
 });
 
 test("an unchanged page fingerprint reuses the answer without parsing it again", async () => {
+  let clock = NOW;
   let page = tail([assistantRow(TWO, NOW - HOUR)]);
   const pages = new Map([["agent-a", () => page]]);
   const paseo = fakePaseo([conversation("agent-a")], pages);
-  const handler = unansweredHandler({ now: () => NOW });
+  const handler = unansweredHandler({ now: () => clock });
 
   const first = await handler({}, { paseo });
   assert.deepEqual(first.rows.map(row => row.questionCount), [2]);
   assert.deepEqual(serverModule.unansweredCacheStats(), { conversations: 1, computed: 1 });
 
+  // Past the whole-answer reuse window: this poll really reads the page again.
+  clock += serverModule.UNANSWERED_ANSWER_REUSE_MS + 1;
   const second = await handler({}, { paseo });
   assert.deepEqual(second.rows.map(row => row.questionCount), [2]);
   assert.deepEqual(serverModule.unansweredCacheStats(), { conversations: 1, computed: 1 },
     "the same fingerprint must not parse the reply again");
-  assert.equal(paseo.reads.length, 2, "each poll still reads the latest page to compare");
+  assert.equal(paseo.reads.length, 2, "each poll past the reuse window reads the latest page to compare");
 
+  clock += serverModule.UNANSWERED_ANSWER_REUSE_MS + 1;
   page = tail([assistantRow(TWO, NOW - HOUR), userRow("thanks", NOW - 10 * MINUTE)]);
   const third = await handler({}, { paseo });
   assert.deepEqual(third.rows, []);
@@ -560,15 +567,17 @@ test("an unchanged page fingerprint reuses the answer without parsing it again",
 });
 
 test("an in-place rewrite of the same page is parsed again", async () => {
+  let clock = NOW;
   const entry = assistantRow("Done. Anything else?", NOW - HOUR);
   const page = tail([entry]);
   const paseo = fakePaseo([conversation("agent-a")], new Map([["agent-a", page]]));
-  const handler = unansweredHandler({ now: () => NOW });
+  const handler = unansweredHandler({ now: () => clock });
   const first = await handler({}, { paseo });
   assert.deepEqual(first.rows, []);
   assert.equal(serverModule.unansweredCacheStats().computed, 1);
 
   entry.item.text = TWO;
+  clock += serverModule.UNANSWERED_ANSWER_REUSE_MS + 1;
   const second = await handler({}, { paseo });
   assert.deepEqual(second.rows.map(row => row.questionCount), [2]);
   assert.equal(serverModule.unansweredCacheStats().computed, 2,
@@ -650,6 +659,46 @@ test("a second scan inside the reuse window lists the directory once", async () 
   clock += 6_000;
   await handler({}, { paseo });
   assert.equal(calls, 2, "a directory answer older than the reuse window is read again");
+});
+
+test("a screen answer is reused for thirty seconds, and a turn-end request bypasses it", async () => {
+  let clock = NOW;
+  const reads = [];
+  let lists = 0;
+  const paseo = {
+    agents: {
+      async list() {
+        lists += 1;
+        return { entries: [conversation("agent-a")], pageInfo: { hasMore: false } };
+      },
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              reads.push(clock);
+              return tail([assistantRow(TWO, NOW - HOUR)]);
+            },
+          },
+        };
+      },
+    },
+  };
+  const handler = unansweredHandler({ now: () => clock });
+  const first = await handler({}, { paseo });
+  assert.deepEqual(first.rows.map(row => row.agentId), ["agent-a"]);
+  assert.equal(reads.length, 1);
+  assert.equal(lists, 1);
+
+  clock += serverModule.UNANSWERED_ANSWER_REUSE_MS - 1;
+  const second = await handler({}, { paseo });
+  assert.deepEqual(second.rows, first.rows, "the same answer is served without reading again");
+  assert.equal(reads.length, 1, "a second client inside the window costs no timeline read");
+  assert.equal(lists, 1);
+
+  const afterTurn = await handler({ fresh: true }, { paseo });
+  assert.deepEqual(afterTurn.rows.map(row => row.agentId), ["agent-a"]);
+  assert.equal(reads.length, 2, "a turn-end request always reads again");
+  assert.equal(lists, 2, "and always re-lists the directory");
 });
 
 test("a turn from an agent outside the reused directory asks for a fresh listing", async () => {
@@ -870,6 +919,44 @@ test("a slow read shortens the next wait so the cadence stays sixty seconds", as
   assert.ok(timers.scheduled[0].ms > 59_000, `next wait ${timers.scheduled[0].ms} ms`);
 });
 
+test("the page block reads the shared badge store and opens no second poll", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  fakeTimers();
+  let storeRequests = 0;
+  const stopStore = badgesModule.startUnansweredBadges({
+    request: async () => {
+      storeRequests += 1;
+      return {
+        rows: [ROW], unchecked: [], checkedConversations: [ROW.agentId],
+        directoryPartial: false, unsupported: false, readMs: 0,
+      };
+    },
+    agents: { list: async () => ({ entries: [{ agent: { id: "agent-a", workspaceId: "w1" } }] }) },
+    isEnabled: () => true,
+    subscribeEnabled: () => () => {},
+    timers: { set() { return 1; }, clear() {} },
+    isDocumentVisible: () => true,
+    subscribeVisibility: () => () => {},
+  });
+  t.after(stopStore);
+  await badgesModule.unansweredBadgesReady();
+
+  let ownRequests = 0;
+  const feed = feedModule.createMyMessagesUnansweredFeed(async () => {
+    ownRequests += 1;
+    return { status: "error" };
+  });
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  await session.ready;
+  assert.equal(storeRequests, 1);
+  assert.equal(ownRequests, 0, "the block must not open its own history source");
+  assert.deepEqual(published.at(-1).rows, [ROW]);
+  assert.equal(published.at(-1).status, "ready");
+  assert.equal(published.at(-1).stale, false);
+  session.stop();
+});
+
 // ---------------------------------------------------------------------------
 // The screen block.
 // ---------------------------------------------------------------------------
@@ -1033,6 +1120,29 @@ test("pressing a row opens its conversation with the host id", async t => {
   const row = fixture.all(tree, "my-messages-unanswered-row")[0];
   row.props.onPress();
   assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
+});
+
+test("a row with a workspace offers No more reminders today and stores the local day", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([{ ...screenRow(0), workspaceId: "ws-1" }]),
+  });
+  let tree = await readyScreen(fixture);
+  const snooze = fixture.one(tree, "my-messages-unanswered-snooze");
+  assert.ok(snooze, "the workspace row can be snoozed");
+  assert.ok(fixture.h.text(snooze).includes("No more reminders today"));
+  snooze.props.onPress();
+  await flush();
+  tree = fixture.draw();
+  const after = fixture.one(tree, "my-messages-unanswered-snooze");
+  assert.ok(fixture.h.text(after).includes("Reminders off for today"));
+  assert.deepEqual(fixture.h.preferences.questionNudgeSnoozes,
+    [{ workspaceId: "ws-1", day: dayKey() }]);
+});
+
+test("a row without a workspace has no snooze control", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
+  const tree = await readyScreen(fixture);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-snooze"), undefined);
 });
 
 test("five rows show by default and the rest open with the more control", async t => {
@@ -1400,4 +1510,52 @@ test("the narrow layout keeps the block at the top without changing the page mod
   assert.ok(fixture.one(tree, "my-messages-unanswered"));
   assert.ok(fixture.one(tree, "my-messages-calendar-page-scroll"));
   assert.ok(fixture.one(tree, "my-messages-calendar-body"));
+});
+
+// ---------------------------------------------------------------------------
+// The answer names the candidate window, and a fresh scan replaces the reused one.
+// ---------------------------------------------------------------------------
+
+test("a complete answer names the candidate window so rows that left it can be dropped", async () => {
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-old", tail([assistantRow(TWO, NOW - 8 * DAY)])],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-a"),
+    conversation("agent-old", { updatedAt: iso(NOW - 8 * DAY), lastUserMessageAt: iso(NOW - 8 * DAY) }),
+  ], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.listedConversations, ["agent-a"],
+    "the window names only the conversations this answer considered");
+  assert.equal(answer.directoryPartial, false);
+  assert.equal(typeof answer.generatedAt, "number");
+});
+
+test("a fresh answer replaces the reused one, so an answered question cannot come back", async () => {
+  let pageValue = tail([assistantRow(SINGLE, NOW - 5 * MINUTE)]);
+  const pages = new Map([["agent-a", () => pageValue]]);
+  const paseo = fakePaseo([conversation("agent-a")], pages);
+  let clock = NOW;
+  const handler = unansweredHandler({ now: () => clock, cache: true });
+
+  const first = await handler({}, { paseo });
+  assert.equal(first.rows.length, 1);
+  const firstGeneratedAt = first.generatedAt;
+
+  // The person answers; the host page now ends with their message.
+  pageValue = tail([
+    assistantRow(SINGLE, NOW - 5 * MINUTE),
+    userRow("1A", NOW - MINUTE),
+  ]);
+  clock = NOW + 2_000;
+  const fresh = await handler({ fresh: true }, { paseo });
+  assert.equal(fresh.rows.length, 0, "the turn-end scan sees the answer");
+  assert.ok(fresh.generatedAt > firstGeneratedAt);
+
+  clock = NOW + 12_000;
+  const later = await handler({}, { paseo });
+  assert.equal(later.rows.length, 0, "the reused answer is the fresh one, not the pre-answer one");
+  assert.equal(later.generatedAt, fresh.generatedAt, "a cache hit keeps the answering scan's instant");
 });

@@ -7,6 +7,7 @@ import { ClearChatSettingsPage } from "./client/settings-page";
 import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds } from "./client/option-session";
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
+import { registerUnansweredBadges } from "./client/components/unanswered-badges";
 import { createAnswerPill, type AnswerPillFocus } from "./client/answer-pill";
 import type { AnswerCardSummary } from "./client/answer-feed";
 import { waitAge, waitBucket } from "./client/answer-wait";
@@ -24,6 +25,9 @@ import {
   subscribeEnhancerPreferences,
 } from "./client/preferences";
 import { subscribeOptionSession } from "./client/option-session";
+import { formatReceiptTime, lastActivityTime, type AnswerReceipt } from "./client/answer-receipt";
+import { setLastDecisionReader } from "./client/last-decision";
+import { decisionRecallRpc } from "./shared/decision-recall";
 
 /**
  * How often the plugin looks for the conversation in front of the user.
@@ -68,6 +72,28 @@ function pillWaitCopy(card: AnswerCardSummary): { label: unknown; title: unknown
   };
 }
 
+/** The strip that replaces the answer button after the send; label and title are the same. */
+function pillReceiptCopy(receipt: AnswerReceipt): { label: unknown; title: unknown } {
+  if (receipt.phase === "picked-up") {
+    const text = messages.message("answerCard.receiptPickedUp", { time: formatReceiptTime(receipt.pickedUpAt ?? Date.now()) });
+    return { label: text, title: text };
+  }
+  if (receipt.phase === "quiet") {
+    const text = messages.message("answerCard.receiptQuiet");
+    return { label: text, title: text };
+  }
+  if (receipt.phase === "error") {
+    const text = messages.message("answerCard.receiptError");
+    return { label: text, title: text };
+  }
+  if (receipt.phase === "closed") {
+    const text = messages.message("answerCard.receiptClosed");
+    return { label: text, title: text };
+  }
+  const text = messages.message("answerCard.receiptSent");
+  return { label: text, title: text };
+}
+
 export default function contribute(client: PluginClientContext) {
   initializeClientTranslations(client);
   try {
@@ -81,6 +107,9 @@ export default function contribute(client: PluginClientContext) {
 
 function registerClient(client: PluginClientContext) {
   setOptionSender((agentId, text) => client.paseo.agents.ref(agentId).send(text));
+  // The "last time" hint asks the daemon once per card open. A host without the RPC reports it
+  // as unavailable on the first call; the card then draws without the line.
+  setLastDecisionReader(input => client.rpc(decisionRecallRpc, input));
   // A connected client seeds a missing notification language with its own interface
   // language; a stored value is never overwritten here (rule 6). The seed waits for the
   // first settings read so it sees the stored value it must not replace, and a failed read
@@ -125,14 +154,17 @@ function registerClient(client: PluginClientContext) {
   });
 
   const stopAnswerPill = registerAnswerPill(client);
+  const stopUnansweredBadges = registerUnansweredBadges(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client);
 
   return () => {
     stopNotificationLanguage();
     discardPendingNotificationLanguage();
     stopAnswerPill();
+    stopUnansweredBadges();
     abortSendHolds();
     setOptionSender(null);
+    setLastDecisionReader(null);
     return stopMyMessagesScreen();
   };
 }
@@ -190,6 +222,12 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     if (getEnhancerPreferencesError() === null) return false;
     warnOnce("preferences-failed", "Clear Chat answer pin keeps the default because the settings read failed");
     return getEnhancerPreferences().showAnswerCard !== false;
+  };
+  /** The receipt switch. While the settings are loading the pin asks for no receipt. */
+  const showAnswerReceipt = () => {
+    if (areEnhancerPreferencesReady()) return getEnhancerPreferences().showAnswerReceipt !== false;
+    if (getEnhancerPreferencesError() === null) return false;
+    return getEnhancerPreferences().showAnswerReceipt !== false;
   };
   const focusedComposer = (): unknown | null => {
     try { return composers({ focused: true })[0] ?? null; } catch { return null; }
@@ -326,12 +364,16 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     label: card => pillWaitCopy(card)?.label ?? messages.message("answerCard.pillLabel", { chosen: card.answeredCount, total: card.questionCount }),
     waitBucket: card => waitBucket(card.at),
     content: AnswerPillContent,
+    showAnswerReceipt,
+    receiptLabel: receipt => pillReceiptCopy(receipt).label,
+    receiptTitle: receipt => pillReceiptCopy(receipt).title,
     subscribe: listener => {
       const stopSessions = subscribeOptionSession(listener);
       const stopPreferences = subscribeEnhancerPreferences(listener);
       return () => { stopSessions(); stopPreferences(); };
     },
     agentStatus: watchAgentStatus,
+    agentActivity: watchAgentActivity,
   });
 
   // `useAgent` is React-only. The pin reads the same status from the agent handle, and
@@ -339,39 +381,57 @@ function registerAnswerPill(client: PluginClientContext): () => void {
   // A focus change drops the cached string and always refreshes; an unknown status
   // leaves the button visible until that refresh answers.
   const agentStatuses = new Map<string, string>();
+  const agentActivities = new Map<string, string>();
+  const agentHandles = new Map<string, AgentStatusHandle>();
   const agentListeners = new Map<string, () => void>();
   stopAgentListeners = () => {
     for (const stop of agentListeners.values()) stop();
     agentListeners.clear();
+    agentHandles.clear();
   };
-  clearCachedStatus = () => { agentStatuses.clear(); };
+  clearCachedStatus = () => { agentStatuses.clear(); agentActivities.clear(); };
   let watchedAgentId: string | null = null;
   let refreshGeneration = 0;
   interface AgentStatusHandle {
     readonly status?: string | null;
-    current?: () => { readonly status?: string | null } | null;
-    refresh?: () => Promise<{ agent?: { readonly status?: string | null } } | null>;
-    subscribe?: (handler: (update: { agent?: { readonly status?: string | null } }) => void) => () => void;
+    readonly lastActivityAt?: string | null;
+    current?: () => { readonly status?: string | null; readonly lastActivityAt?: string | null } | null;
+    refresh?: () => Promise<{ agent?: { readonly status?: string | null; readonly lastActivityAt?: string | null } } | null>;
+    subscribe?: (handler: (update: { agent?: { readonly status?: string | null; readonly lastActivityAt?: string | null } }) => void) => () => void;
   }
-  function rememberStatus(agentId: string, status: string): void {
-    if (agentStatuses.get(agentId) === status) return;
-    agentStatuses.set(agentId, status);
-    if (agentId === watchedAgentId) void pill.refresh();
+  function handleFor(agentId: string): AgentStatusHandle | null {
+    if (agentHandles.has(agentId)) return agentHandles.get(agentId)!;
+    let handle: AgentStatusHandle | null = null;
+    try { handle = client.paseo.agents.ref(agentId) as AgentStatusHandle; } catch { handle = null; }
+    if (handle) agentHandles.set(agentId, handle);
+    return handle;
   }
-  function noteFromStream(agentId: string, status: string): void {
+  function rememberStatus(agentId: string, status: string, lastActivityAt?: string | null): void {
+    let changed = false;
+    if (agentStatuses.get(agentId) !== status) {
+      agentStatuses.set(agentId, status);
+      changed = true;
+    }
+    if (typeof lastActivityAt === "string" && agentActivities.get(agentId) !== lastActivityAt) {
+      agentActivities.set(agentId, lastActivityAt);
+      changed = true;
+    }
+    if (changed && agentId === watchedAgentId) void pill.refresh();
+  }
+  function noteFromStream(agentId: string, status: string, lastActivityAt?: string | null): void {
     streamSeen.add(agentId);
-    rememberStatus(agentId, status);
+    rememberStatus(agentId, status, lastActivityAt);
   }
   function attachAgentEvents(): void {
     if (stopAgentEvents) return;
     const subscribe = (client.paseo.agents as unknown as {
-      subscribe?: (handler: (update: { kind?: string; agent?: { id?: string; status?: string } }) => void) => () => void;
+      subscribe?: (handler: (update: { kind?: string; agent?: { id?: string; status?: string; lastActivityAt?: string } }) => void) => () => void;
     }).subscribe;
     if (!subscribe) return;
     try {
       const stop = subscribe(update => {
         if (update?.kind === "upsert" && update.agent?.id && typeof update.agent.status === "string") {
-          noteFromStream(update.agent.id, update.agent.status);
+          noteFromStream(update.agent.id, update.agent.status, update.agent.lastActivityAt);
         }
       });
       if (typeof stop === "function") stopAgentEvents = stop;
@@ -381,34 +441,42 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     const switched = watchedAgentId !== agentId || statusNeedsRefresh;
     statusNeedsRefresh = false;
     watchedAgentId = agentId;
-    if (!agentListeners.has(agentId)) {
-      let handle: AgentStatusHandle | null = null;
-      try { handle = client.paseo.agents.ref(agentId) as AgentStatusHandle; } catch { handle = null; }
-      if (handle) {
-        try {
-          const stop = handle.subscribe?.(update => {
-            // Keep this listener after the reader leaves, so a running update in the
-            // background is already stored when they come back.
-            if (typeof update?.agent?.status === "string") noteFromStream(agentId, update.agent.status);
-          });
-          if (typeof stop === "function") agentListeners.set(agentId, stop);
-        } catch { /* refresh below still answers when the stream has not. */ }
-      }
+    const handle = handleFor(agentId);
+    if (handle && !agentListeners.has(agentId)) {
+      try {
+        const stop = handle.subscribe?.(update => {
+          // Keep this listener after the reader leaves, so a running update in the
+          // background is already stored when they come back.
+          if (typeof update?.agent?.status === "string") noteFromStream(agentId, update.agent.status, update.agent.lastActivityAt);
+        });
+        if (typeof stop === "function") agentListeners.set(agentId, stop);
+      } catch { /* refresh below still answers when the stream has not. */ }
     }
+    // The receipt needs the host's activity time as well as the status; a handle that is
+    // already open answers both without a round trip.
+    let current: { readonly status?: string | null; readonly lastActivityAt?: string | null } | null = null;
+    try { current = handle?.current?.() ?? null; } catch { current = null; }
+    if (typeof current?.status === "string") rememberStatus(agentId, current.status, current.lastActivityAt);
     if (switched && !streamSeen.has(agentId)) {
       refreshGeneration += 1;
       const generation = refreshGeneration;
-      let handle: AgentStatusHandle | null = null;
-      try { handle = client.paseo.agents.ref(agentId) as AgentStatusHandle; } catch { handle = null; }
       if (handle?.refresh) {
         void handle.refresh().then(result => {
           if (watchedAgentId !== agentId || refreshGeneration !== generation || streamSeen.has(agentId)) return;
-          const status = result?.agent?.status ?? handle?.current?.()?.status;
-          if (typeof status === "string") rememberStatus(agentId, status);
+          let snapshot: { readonly status?: string | null; readonly lastActivityAt?: string | null } | null = null;
+          try { snapshot = result?.agent ?? handle?.current?.() ?? null; } catch { snapshot = null; }
+          if (typeof snapshot?.status === "string") rememberStatus(agentId, snapshot.status, snapshot.lastActivityAt);
         }).catch(() => {});
       }
     }
     return agentStatuses.get(agentId) ?? null;
+  }
+  /** The same snapshot the receipt follows: host status plus its last activity. */
+  function watchAgentActivity(agentId: string): { status: string | null; lastActivityAt: number | null } {
+    return {
+      status: agentStatuses.get(agentId) ?? null,
+      lastActivityAt: lastActivityTime(agentActivities.get(agentId)),
+    };
   }
 
   let timer: ReturnType<typeof setTimeout> | null = null;
