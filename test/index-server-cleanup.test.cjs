@@ -92,3 +92,70 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
     "the archive timer, the loop timer and the turn-end timer were all cleared");
   assert.equal(handle.currentPaseo(), null, "the host handle did not outlive the plugin");
 });
+
+test("each lifecycle hook drops the reused answer, so the next plain poll rescans", async t => {
+  const home = createHome(t);
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+  });
+  const originalWarn = console.warn;
+  t.after(() => { console.warn = originalWarn; });
+  console.warn = () => {};
+  const tsModules = createTsModules();
+  const server = tsModules.load(join(repositoryRoot, "index.server.ts"));
+
+  const handlers = new Map();
+  const hookHandlers = new Map();
+  const cleanup = server.default({
+    registerSettings: () => ({
+      read: async () => ({ status: "invalid", revision: "0", error: "not read here" }),
+    }),
+    handle(contract, handler) { handlers.set(contract.name, handler); },
+    notifications: { send: async () => "sent" },
+    addHook(name, handler) { hookHandlers.set(name, handler); return () => {}; },
+  });
+  t.after(() => cleanup());
+  const rpc = handlers.get("history.unanswered");
+  assert.equal(typeof rpc, "function");
+
+  const MIN = 60_000;
+  const question = ["**1) Deploy now?**", "A. Yes", "B. No", "", "Recommended: B"].join("\n");
+  let seq = 0;
+  const entry = (item, at) => ({ timestamp: new Date(at).toISOString(), seqStart: ++seq, item });
+  const tail = entries => ({ entries, hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null, epoch: "e" });
+
+  for (const hook of ["agent.turn.before", "agent.turn.after", "agent.archive.after"]) {
+    const now = Date.now();
+    const state = { refetches: 0, page: [entry({ type: "assistant_message", text: question }, now - 5 * MIN)] };
+    const at = new Date(now - 5 * MIN).toISOString();
+    const paseo = {
+      agents: {
+        async list() {
+          return {
+            entries: [{
+              agent: { id: "agent-a", provider: "hermes", title: "agent-a", updatedAt: at, lastUserMessageAt: at,
+                labels: {}, runtimeInfo: { sessionId: null }, status: "idle", workspaceId: "ws-1" },
+              project: {},
+            }],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+        ref() { return { timeline: { async refetch() { state.refetches += 1; return tail(state.page); } } }; },
+      },
+    };
+    const first = await rpc({}, { paseo });
+    const reused = await rpc({}, { paseo });
+    assert.equal(first.rows.length, 1, `${hook}: the question is counted`);
+    assert.equal(reused.rows.length, 1, `${hook}: a second poll inside 30 s reuses the answer`);
+    assert.equal(state.refetches, 1, `${hook}: the reused answer did not read the page again`);
+    // The person answers; the page now ends with their own message.
+    state.page = [...state.page, entry({ type: "user_message", text: "1A" }, now - MIN)];
+    await hookHandlers.get(hook)({ agent: { id: "agent-a" }, turnId: null, archivedAt: new Date().toISOString() }, { paseo });
+    const after = await rpc({}, { paseo });
+    assert.equal(state.refetches, 2, `${hook}: the next plain poll read the page again`);
+    assert.equal(after.rows.length, 0, `${hook}: the answered question is gone`);
+  }
+});
