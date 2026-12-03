@@ -33,11 +33,14 @@ clear-chat/
   server/question-notification-state.ts
   shared/question-notifications.ts # rules, identity, text in en / zh-CN / ja
   shared/unanswered-questions.ts
+  shared/decision-week.ts    # one local week: grouping, Markdown and CSV
   shared/settings.ts         # host settings schema
   shared/startup-diagnostics.ts
   client/settings-page.tsx
   client/preferences.ts
   client/components/option-card.tsx
+  client/my-messages-decision-week.ts          # one week of decisions, one day read per day
+  client/components/my-messages-decision-week.tsx
   client/option-questions.ts
   client/option-session.ts
   client/answer-feed.ts
@@ -60,6 +63,20 @@ Run `npm test` with `PASEO_HOME` pointed at an empty directory so the suite does
 The manifest requirement is enforced by Paseo before plugin code runs. After load, the client checks `rpc` and `addSettingsScreen`. The server checks `registerSettings` and `handle`. The incompatible-host text names those methods. The SDK does not give the contribution a host version, so the plugin does not guess one.
 
 The question-notification rules live in the header comment of `shared/question-notifications.ts`; read that before changing the scan. A reply's identity is its conversation, a hash of the reply text and the host's record of the conversation's last user message — never a page timestamp — so a host replay that rewrites `askedAt` does not make an old reply new. A waiting reply whose conversation has no user message after the first enable is old and is not announced. `server/question-notification-state.ts` stores the set as version 2, written private (0600) through a same-directory temporary file, with the first-enable instant; a version 1 file or one without `installedAt` is treated as absent and logged once.
+
+## Decision week
+
+The **Only decisions** row on the What I said screen also carries a **This week** switch. It opens the local Monday–Sunday ledger in the day-list column: a week line, the week's decisions grouped by day and then by conversation, and the week's count. The arrows move one week at a time; the next arrow is disabled on the current week, so a future week is never shown, and opening the view always lands on the current week. A row opens its conversation the same way a day's decision card does and keeps that card's own copy control.
+
+`shared/decision-week.ts` holds the rules and both exports. Weeks are computed on local day keys (`YYYY-MM-DD`) with UTC calendar arithmetic, so a boundary is the reader's own Monday midnight whatever the host zone or a daylight-saving change does. The screen supplies "today"; nothing in the module reads a clock. Only days up to today are read. Days run oldest first and a day with no decisions is left out; within a day, conversations are ordered by their earliest decision and each conversation's decisions by time.
+
+The week reads the same `history.day` method the day list already uses, once per day, rather than adding a range RPC. A day whose answer failed is named under the count and the week is not called empty. A host that answers without the `decisions` field shows the same "not available" line the day view uses. When the slow decision sweep still covers one of the week's days, the panel shows the existing "still recording" line.
+
+**Copy as Markdown** writes one `#` week line, one `##` day line, and one `-` item per decision; the week title, day headings, and the "chose", "answered" and "added" words come from the interface language. Line breaks inside an option or note become spaces so an item cannot split. **Copy as CSV** writes the fixed header `date,time,conversation,question,letter,option,note`; a field is quoted when it contains a comma, a double quote or a line break, and its quotes are doubled. Full-width characters such as `，` are ordinary text and are not separators. Both controls use the plugin's `copyText` and the page's existing "Copied" toast; they never write a file.
+
+An empty settled week says nothing has been decided and disables both copy controls.
+
+Known limits: the week is assembled from up to seven day reads, so moving between weeks costs up to seven archive reads; the exports carry only what the day answers returned, so a failed day or a conversation the day read could not reach is missing from the copy while the panel says the list may be short; Markdown flattens line breaks; the CSV header stays in English because the column names are a fixed contract; a decision whose question could not be matched keeps its letter and note and leaves the question and option empty.
 
 ## Version files
 

@@ -156,7 +156,17 @@
       "unknown": "暂时读不到决定记录。",
       "copyChoice": "选了 {{letter}}：{{text}}",
       "copyUnmatched": "回了 {{answer}}（题目没对上）",
-      "copyNote": "补充：{{note}}"
+      "copyNote": "补充：{{note}}",
+      "week": "这一周",
+      "weekPrev": "上一周",
+      "weekNext": "下一周",
+      "weekCount": "这周定了 {{count}} 件",
+      "weekEmpty": "这周还没有定过的事",
+      "weekLoading": "正在读这一周……",
+      "weekPartial": "有些日子没读全，这周的清单可能不全。",
+      "copyMarkdown": "复制为 Markdown",
+      "copyCsv": "复制为 CSV",
+      "markdownTitle": "这一周：{{range}}"
     },
     "calendar": {
       "today": "今天",
