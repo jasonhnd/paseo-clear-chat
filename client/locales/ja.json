@@ -175,7 +175,17 @@
       "unknown": "決定を今は読み取れません。",
       "copyChoice": "{{letter}}：{{text}} を選択",
       "copyUnmatched": "{{answer}} と回答（設問と一致しません）",
-      "copyNote": "補足：{{note}}"
+      "copyNote": "補足：{{note}}",
+      "week": "今週",
+      "weekPrev": "前の週",
+      "weekNext": "次の週",
+      "weekCount": "今週決めたこと {{count}} 件",
+      "weekEmpty": "今週はまだ何も決めていません",
+      "weekLoading": "今週を読み込んでいます…",
+      "weekPartial": "読めなかった日があり、今週の一覧は欠けている可能性があります。",
+      "copyMarkdown": "Markdown としてコピー",
+      "copyCsv": "CSV としてコピー",
+      "markdownTitle": "今週：{{range}}"
     },
     "calendar": {
       "today": "今日",

@@ -3,8 +3,10 @@ import { FlatList, Platform, Pressable, ScrollView, Text, View } from "react-nat
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { formatClock, localDateKey } from "../../shared/local-day";
 import { formatDecisionCopy } from "../../shared/decision-ledger";
+import { weekStartOf } from "../../shared/decision-week";
 import type { HistorySearchHit } from "../../shared/history-search";
 import { messages } from "../messages";
+import type { HistorySource } from "../history-source";
 import { useMyMessageActions, type MyMessagesComposerHost } from "../my-messages-actions";
 import {
   addDays,
@@ -32,6 +34,7 @@ import { isEmptyMessageText, messagePreview } from "../../shared/user-message-ki
 import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill } from "./my-messages-calendar-views";
 import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
 import { DecisionCard } from "./my-messages-decision-card";
+import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
 import { MyMessagesUnanswered } from "./my-messages-unanswered";
@@ -47,6 +50,7 @@ export interface CalendarScreenActions {
 type CalendarProps = PluginScreenProps & {
   snapshot: MyMessagesCalendarSnapshot;
   actions: CalendarScreenActions;
+  history: HistorySource;
   composerHost?: MyMessagesComposerHost;
   search: MyMessagesSearch;
   searchAvailable: boolean;
@@ -58,7 +62,7 @@ type CalendarView = "month" | "year";
 const LEGEND_SIZE = 12;
 
 export function MyMessagesCalendarScreen({
-  theme, layout, host, navigation, composerHost, snapshot, actions, search, searchAvailable, unansweredFeed,
+  theme, layout, host, navigation, composerHost, snapshot, actions, history, search, searchAvailable, unansweredFeed,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
   const { copy, quote } = useMyMessageActions(t, composerHost);
@@ -75,6 +79,11 @@ export function MyMessagesCalendarScreen({
   const [expanded, setExpanded] = React.useState(true);
   const [filterAgentId, setFilterAgentId] = React.useState<string | null>(null);
   const [onlyDecisions, setOnlyDecisions] = React.useState(false);
+  // The week view replaces the day list with the local Monday-Sunday ledger. It opens on
+  // the current week every time, and its own arrows move between weeks.
+  const [weekOpen, setWeekOpen] = React.useState(false);
+  const [weekStart, setWeekStart] = React.useState(() => weekStartOf(today));
+  const [weekReload, setWeekReload] = React.useState(0);
   // The draft is what the field shows; the controller's state is what the daemon answered.
   const [searchDraft, setSearchDraft] = React.useState("");
   const searchState = React.useSyncExternalStore(search.subscribe, search.getState);
@@ -321,9 +330,16 @@ export function MyMessagesCalendarScreen({
     setFilterAgentId(current => (current === agentId ? null : agentId));
   }
 
+  /** Opening the week always lands on the current week; the arrows move from there. */
+  function toggleWeek() {
+    if (!weekOpen) setWeekStart(weekStartOf(today));
+    setWeekOpen(open => !open);
+  }
+
   function goToday() {
     showMonth(monthKeyOfDay(today));
     setView("month");
+    if (weekOpen) setWeekStart(weekStartOf(today));
     actions.select(today);
   }
 
@@ -620,9 +636,78 @@ export function MyMessagesCalendarScreen({
     </ScrollView>
   );
 
+  const decisionControls = (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+      <Pressable
+        testID="my-messages-decisions-toggle"
+        accessibilityRole="switch"
+        accessibilityState={{ checked: onlyDecisions }}
+        accessibilityLabel={t("myMessages.decisions.only")}
+        onPress={() => setOnlyDecisions(value => !value)}
+        style={{
+          ...button,
+          borderColor: onlyDecisions ? tokens.accent : tokens.border,
+          backgroundColor: onlyDecisions ? tokens.accentBg : "transparent",
+          minHeight: 32,
+          justifyContent: "center",
+        }}
+      >
+        {/* A switch keeps one label; the check mark and the accent fill say it is on. */}
+        <Text style={body}>{onlyDecisions ? `✓ ${t("myMessages.decisions.only")}` : t("myMessages.decisions.only")}</Text>
+      </Pressable>
+      <Pressable
+        testID="my-messages-week-toggle"
+        accessibilityRole="switch"
+        accessibilityState={{ checked: weekOpen }}
+        accessibilityLabel={t("myMessages.decisions.week")}
+        onPress={toggleWeek}
+        style={{
+          ...button,
+          borderColor: weekOpen ? tokens.accent : tokens.border,
+          backgroundColor: weekOpen ? tokens.accentBg : "transparent",
+          minHeight: 32,
+          justifyContent: "center",
+        }}
+      >
+        <Text style={body}>{weekOpen ? `✓ ${t("myMessages.decisions.week")}` : t("myMessages.decisions.week")}</Text>
+      </Pressable>
+    </View>
+  );
+
+  const weekPanel = (
+    <MyMessagesDecisionWeek
+      history={history}
+      today={today}
+      weekStart={weekStart}
+      onWeekChange={setWeekStart}
+      tokens={tokens}
+      t={t}
+      locale={locale}
+      compact={layout.compact}
+      untitled={t("myMessages.screenUntitled")}
+      backfill={snapshot.decisionBackfill}
+      reloadToken={weekReload}
+      onOpen={openAgent ? agentId => openAgent({ agentId, serverId: host.id }) : undefined}
+      onCopy={text => { void copy(text, false); }}
+    />
+  );
+
   const listColumn = searchActive ? (
     <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
       {searchScroller}
+    </View>
+  ) : weekOpen ? (
+    <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
+      {decisionControls}
+      {layout.compact ? weekPanel : (
+        <ScrollView
+          testID="my-messages-week-scroll"
+          style={{ flex: 1, minHeight: 0 }}
+          contentContainerStyle={{ paddingBottom: padding }}
+        >
+          {weekPanel}
+        </ScrollView>
+      )}
     </View>
   ) : (
     <View testID="my-messages-calendar-list-column" style={layout.compact ? { gap: 6 } : { flex: 1, gap: 6, minHeight: 200 }}>
@@ -645,25 +730,7 @@ export function MyMessagesCalendarScreen({
           <Text style={{ ...body, fontSize: tokens.fs(12) }}>×</Text>
         </Pressable>
       ) : null}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-        <Pressable
-          testID="my-messages-decisions-toggle"
-          accessibilityRole="switch"
-          accessibilityState={{ checked: onlyDecisions }}
-          accessibilityLabel={t("myMessages.decisions.only")}
-          onPress={() => setOnlyDecisions(value => !value)}
-          style={{
-            ...button,
-            borderColor: onlyDecisions ? tokens.accent : tokens.border,
-            backgroundColor: onlyDecisions ? tokens.accentBg : "transparent",
-            minHeight: 32,
-            justifyContent: "center",
-          }}
-        >
-          {/* A switch keeps one label; the check mark and the accent fill say it is on. */}
-          <Text style={body}>{onlyDecisions ? `✓ ${t("myMessages.decisions.only")}` : t("myMessages.decisions.only")}</Text>
-        </Pressable>
-      </View>
+      {decisionControls}
       <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
       {detail.status === "reading" ? (
         <Text testID="my-messages-screen-progress" style={muted}>
@@ -829,7 +896,8 @@ export function MyMessagesCalendarScreen({
         <Pressable testID="my-messages-calendar-today" accessibilityRole="button" style={button} onPress={goToday}>
           <Text style={body}>{t("myMessages.calendar.today")}</Text>
         </Pressable>
-        <Pressable testID="my-messages-screen-refresh" accessibilityRole="button" style={button} onPress={actions.refresh}>
+        <Pressable testID="my-messages-screen-refresh" accessibilityRole="button" style={button}
+          onPress={() => { actions.refresh(); setWeekReload(value => value + 1); }}>
           <Text style={body}>{t("myMessages.screenRefresh")}</Text>
         </Pressable>
       </View>

@@ -35,6 +35,7 @@ clear-chat/
   server/question-notification-state.ts
   shared/question-notifications.ts # rules, identity, text in en / zh-CN / ja
   shared/unanswered-questions.ts
+  shared/decision-week.ts    # one local week: grouping, Markdown and CSV
   client/unanswered-badges.ts       # shared count store, workspace mapping, hooks
   client/components/unanswered-badges.tsx
   shared/settings.ts         # host settings schema
@@ -42,6 +43,8 @@ clear-chat/
   client/settings-page.tsx
   client/preferences.ts
   client/components/option-card.tsx
+  client/my-messages-decision-week.ts          # one week of decisions, one day read per day
+  client/components/my-messages-decision-week.tsx
   client/option-questions.ts
   client/option-session.ts
   client/answer-feed.ts
@@ -84,6 +87,20 @@ The rules and known limits are the header comment of `client/unanswered-badges.t
 One store per client serves every workspace row badge, the "What I said" sidebar row, and the "What I said" unanswered block. It scans at start, every `UNANSWERED_BADGE_REFRESH_MS` (60 s), and once after a turn ends; several turn ends inside `UNANSWERED_BADGE_TURN_END_DELAY_MS` share one scan, and a refresh requested while one runs becomes one follow-up. A turn-end scan asks the daemon to re-list the directory, so a reply that just finished is not hidden behind a reused `running` snapshot. A hidden page skips both the interval and the turn-end scan and catches up once when it returns. A failed or partial RPC keeps the last rows and marks them stale; it never shows zero. Rows are mapped to a workspace through the agent directory's `workspaceId`; directory answers are merged, so a short page keeps the mappings already known. The `showUnansweredCounts` setting (default on) hides both surfaces and stops the interval scan when off. The screen RPC reuses one whole answer for `UNANSWERED_ANSWER_REUSE_MS` (30 s); a call carrying `fresh` always scans.
 
 Known limits: a conversation the RPC could not check is named in `unchecked`; its last known row stays and the snapshot is marked stale. The workspace badge is a `WorkspaceRowBadge`, which has no press handler in plugin 0.18.2, so it does not open the list (the sidebar row itself does); and a directory page that omits an agent keeps that agent's last known workspace mapping. The 40-conversation cap belongs to the separate question-notification scan, not to this RPC.
+
+## Decision week
+
+The **Only decisions** row on the What I said screen also carries a **This week** switch. It opens the local Monday–Sunday ledger in the day-list column: a week line, the week's decisions grouped by day and then by conversation, and the week's count. The arrows move one week at a time; the next arrow is disabled on the current week, so a future week is never shown, and opening the view always lands on the current week. A row opens its conversation the same way a day's decision card does and keeps that card's own copy control.
+
+`shared/decision-week.ts` holds the rules and both exports. Weeks are computed on local day keys (`YYYY-MM-DD`) with UTC calendar arithmetic, so a boundary is the reader's own Monday midnight whatever the host zone or a daylight-saving change does. The screen supplies "today"; nothing in the module reads a clock. Only days up to today are read. Days run oldest first and a day with no decisions is left out; within a day, conversations are ordered by their earliest decision and each conversation's decisions by time.
+
+The week reads the same `history.day` method the day list already uses, once per day, rather than adding a range RPC. A day whose answer failed is named under the count and the week is not called empty. A host that answers without the `decisions` field shows the same "not available" line the day view uses. When the slow decision sweep still covers one of the week's days, the panel shows the existing "still recording" line.
+
+**Copy as Markdown** writes one `#` week line, one `##` day line, and one `-` item per decision; the week title, day headings, and the "chose", "answered" and "added" words come from the interface language. Line breaks inside an option or note become spaces so an item cannot split. **Copy as CSV** writes the fixed header `date,time,conversation,question,letter,option,note`; a field is quoted when it contains a comma, a double quote or a line break, and its quotes are doubled. Full-width characters such as `，` are ordinary text and are not separators. Both controls use the plugin's `copyText` and the page's existing "Copied" toast; they never write a file.
+
+An empty settled week says nothing has been decided and disables both copy controls.
+
+Known limits: the week is assembled from up to seven day reads, so moving between weeks costs up to seven archive reads; the exports carry only what the day answers returned, so a failed day or a conversation the day read could not reach is missing from the copy while the panel says the list may be short; Markdown flattens line breaks; the CSV header stays in English because the column names are a fixed contract; a decision whose question could not be matched keeps its letter and note and leaves the question and option empty.
 
 ## Version files
 

@@ -175,7 +175,17 @@
       "unknown": "Decisions are not available right now.",
       "copyChoice": "chose {{letter}}: {{text}}",
       "copyUnmatched": "answered {{answer}} (question not matched)",
-      "copyNote": "added: {{note}}"
+      "copyNote": "added: {{note}}",
+      "week": "This week",
+      "weekPrev": "Previous week",
+      "weekNext": "Next week",
+      "weekCount": "Decisions this week: {{count}}",
+      "weekEmpty": "Nothing has been decided this week yet",
+      "weekLoading": "Reading this week…",
+      "weekPartial": "Some days could not be read, so this week's list may be short.",
+      "copyMarkdown": "Copy as Markdown",
+      "copyCsv": "Copy as CSV",
+      "markdownTitle": "Week of {{range}}"
     },
     "calendar": {
       "today": "Today",
