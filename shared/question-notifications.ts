@@ -212,6 +212,46 @@
  *     in-app banner, a notification for a reply without lettered questions, or a guarantee
  *     that a reply edited in place never sends a second notification (the reply text is
  *     part of the identity, so an edit is a new key).
+ *
+ * 13. Reminders for a reply that is still waiting (the nudge ladder). One reply gets the
+ *     first notification (rule 4); a reminder is a second, differently worded notification
+ *     while the reply is still waiting. Two levels: level 1 at 30 minutes after the first
+ *     notification (`preferences.questionNudgeAfter30Minutes`, on by default), level 2 at
+ *     2 hours (`preferences.questionNudgeAfter2Hours`, off by default). The clock is the
+ *     plugin's own record of when it sent the first notification (`notifiedAt` in the state
+ *     file), never a page timestamp: an ACP replay that rewrites `askedAt`/`updatedAt` cannot
+ *     move it. A reply whose state entry has no `notifiedAt` (a file written before this
+ *     version) is never reminded, so upgrading does not release a burst of old reminders.
+ *     At most one reminder leaves a scan: every due conversation is merged into that one
+ *     message, the conversation that has waited longest is named and opened, and its wait is
+ *     measured from the directory's user message recorded when the first notification was
+ *     sent (`waitingSince`), not from a page clock. A scan that sends a first notification
+ *     does not also send a reminder; the next scan handles it. Each level is sent at most once
+ *     per identity and is persisted before the host is asked, so a restart does not repeat it.
+ *     If both levels are already due (the plugin was stopped), only the higher unsent level is
+ *     sent. A reminder uses its own host key (`n1:`/`n2:` plus a digest) so the host's
+ *     60-second window can never confuse it with the first notification.
+ *     Quiet hours: `preferences.questionNudgeQuietStart`/`questionNudgeQuietEnd` are local
+ *     `HH:MM` values; both must parse and differ, otherwise quiet hours are off. A reminder
+ *     is not sent while the local clock is inside the window (a window that starts after it
+ *     ends crosses midnight). The first notification is not affected. When the window ends,
+ *     nothing is replayed: the next scan that finds a due reminder sends one merged message.
+ *     Snooze: the unanswered list offers "Snooze today" per row. Tapping it stores
+ *     `preferences.questionNudgeSnoozes` as `{ workspaceId, day }` for the local date; the
+ *     daemon suppresses every question notification (first and reminder) in that workspace
+ *     while the day matches, and the entry stops matching after local midnight. The button
+ *     lives in the list because `client.onNotificationOpen` receives only an event and
+ *     navigation actions; it has no rendering surface for a button. The master switch
+ *     (rule 8) off stops reminders too. A reminder send follows rule 9: `sent`/`deduplicated`
+ *     count, any other answer is logged and retried by a later scan, and after two failed
+ *     attempts that level is given up.
+ *     Known limitations: a workspace snooze hides new questions in that workspace until
+ *     midnight; a reminder that was actually delivered but timed out may be sent again by a
+ *     later scan after the host's 60-second window; a conversation the scan does not read
+ *     this time (outside the 40-conversation window, unchecked, or not naming a workspace)
+ *     gets no reminder until a later read; and a card dismissed with "Not options" before a
+ *     daemon restart can still be reminded afterwards, because the stored dismissal is keyed
+ *     by the page's reply instant, which the replay rewrites.
  */
 
 /** One scan about every minute (rule 10). */
@@ -230,6 +270,11 @@ export const QUESTION_NOTIFICATION_MAX_CONVERSATIONS = 40;
 export const QUESTION_NOTIFICATION_SEEN_LIMIT = 500;
 /** Failed sends tolerated per reply before it is marked seen (rule 9). */
 export const QUESTION_NOTIFICATION_MAX_ATTEMPTS = 2;
+/** Level 1 of the reminder ladder: the reply is still waiting this long after its first
+ * notification (rule 13). */
+export const QUESTION_NUDGE_FIRST_LEVEL_MS = 30 * 60_000;
+/** Level 2 of the reminder ladder, off by default (rule 13). */
+export const QUESTION_NUDGE_SECOND_LEVEL_MS = 2 * 60 * 60_000;
 
 /** One conversation's new question set, as the daemon scan reports it. */
 export interface QuestionNotificationRow {
@@ -243,6 +288,8 @@ export interface QuestionNotificationRow {
   replyFingerprint: string;
   /** The directory's latest user message, automation included (rules 3 and 4). */
   lastUserMessageAt: number | null;
+  /** The workspace the conversation belongs to; a snooze is keyed by it (rule 13). */
+  workspaceId?: string | null;
 }
 
 export type QuestionNotificationLanguage = "en" | "zh-CN" | "ja";
@@ -302,6 +349,136 @@ export function questionNotificationDismissed(
   return (dismissed ?? []).some(entry => entry.agentId === row.agentId && entry.at === row.askedAt);
 }
 
+/** One workspace's snooze for one local calendar day (rule 13). */
+export interface QuestionNudgeSnooze {
+  workspaceId: string;
+  /** `YYYY-MM-DD` on the daemon's local calendar. */
+  day: string;
+}
+
+/** The reminder settings a scan reads (rule 13). */
+export interface QuestionNudgeSettings {
+  after30Minutes: boolean;
+  after2Hours: boolean;
+  /** Local `HH:MM`; empty or invalid with the end means quiet hours are off. */
+  quietStart: string | null;
+  quietEnd: string | null;
+  snoozes: readonly QuestionNudgeSnooze[];
+}
+
+/** The state file's reminder clocks for one identity (rule 13). */
+export interface QuestionReminderClock {
+  /** When this plugin sent the first notification; null for a pre-upgrade identity. */
+  notifiedAt: number | null;
+  /** The directory's user message when the first notification was sent; display only. */
+  waitingSince: number | null;
+  /** When the 30-minute reminder was sent, or null. */
+  remindedAt: number | null;
+  /** When the 2-hour reminder was sent, or null. */
+  reminded2At: number | null;
+}
+
+/** `HH:MM` (or `H:MM`) on a 24-hour clock, in minutes after local midnight. */
+export function parseQuietClock(value: string | null | undefined): number | null {
+  if (typeof value !== "string") return null;
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value.trim());
+  if (!match) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+/**
+ * Rule 13: true while the local clock is inside the quiet window. Both ends must parse and
+ * differ; a start later than the end is a window that crosses midnight. An end equal to the
+ * start is an empty window (off), never a whole day.
+ */
+export function quietHoursActive(
+  start: string | null | undefined,
+  end: string | null | undefined,
+  at: number,
+): boolean {
+  const from = parseQuietClock(start);
+  const to = parseQuietClock(end);
+  if (from === null || to === null || from === to) return false;
+  const date = new Date(at);
+  if (!Number.isFinite(date.getTime())) return false;
+  const minute = date.getHours() * 60 + date.getMinutes();
+  return from < to ? minute >= from && minute < to : minute >= from || minute < to;
+}
+
+/** Rule 13: the workspace was snoozed for this local day. A missing id never matches. */
+export function questionNudgeSnoozed(
+  workspaceId: string | null | undefined,
+  snoozes: readonly QuestionNudgeSnooze[] | undefined,
+  day: string,
+): boolean {
+  if (!workspaceId) return false;
+  return (snoozes ?? []).some(entry => entry.workspaceId === workspaceId && entry.day === day);
+}
+
+/**
+ * Rule 13: the highest reminder level that is due and not yet sent for one identity, or null.
+ * The 2-hour level wins when both marks are already past, so a plugin that was stopped sends
+ * one escalation rather than two.
+ */
+export function questionReminderLevel(
+  clock: QuestionReminderClock | null | undefined,
+  settings: Pick<QuestionNudgeSettings, "after30Minutes" | "after2Hours">,
+  now: number,
+): 1 | 2 | null {
+  const notifiedAt = clock?.notifiedAt;
+  if (typeof notifiedAt !== "number" || !Number.isFinite(notifiedAt) || notifiedAt <= 0) return null;
+  if (!Number.isFinite(now)) return null;
+  const waited = now - notifiedAt;
+  if (settings.after2Hours && !clock?.reminded2At && waited >= QUESTION_NUDGE_SECOND_LEVEL_MS) {
+    return 2;
+  }
+  if (settings.after30Minutes && !clock?.remindedAt && waited >= QUESTION_NUDGE_FIRST_LEVEL_MS) {
+    return 1;
+  }
+  return null;
+}
+
+/** One due conversation, as the scan and the reminder text need it. */
+export interface QuestionReminderCandidate {
+  row: QuestionNotificationRow;
+  level: 1 | 2;
+  /** The stable waiting start used for display and ordering. */
+  waitingSince: number;
+}
+
+/**
+ * Rule 13: the reminders one scan may merge into its single message, longest wait first.
+ * Quiet hours, a workspace snooze and a dismissed card are filtered here; a row without a
+ * first-send clock (an upgraded state file) is never returned.
+ */
+export function selectQuestionReminders(
+  rows: readonly QuestionNotificationRow[],
+  options: {
+    clockFor: (row: QuestionNotificationRow) => QuestionReminderClock | null;
+    settings: QuestionNudgeSettings;
+    now: number;
+    /** The daemon's local `YYYY-MM-DD`. */
+    day: string;
+    dismissed?: readonly QuestionNotificationDismissal[];
+  },
+): QuestionReminderCandidate[] {
+  if (quietHoursActive(options.settings.quietStart, options.settings.quietEnd, options.now)) {
+    return [];
+  }
+  const found: QuestionReminderCandidate[] = [];
+  for (const row of rows) {
+    if (questionNotificationDismissed(row, options.dismissed)) continue;
+    if (questionNudgeSnoozed(row.workspaceId, options.settings.snoozes, options.day)) continue;
+    const clock = options.clockFor(row);
+    const level = questionReminderLevel(clock, options.settings, options.now);
+    if (level === null || !clock) continue;
+    const waitingSince = clock.waitingSince ?? clock.notifiedAt ?? 0;
+    found.push({ row, level, waitingSince });
+  }
+  return found.sort((left, right) => left.waitingSince - right.waitingSince
+    || (left.row.agentId < right.row.agentId ? -1 : left.row.agentId > right.row.agentId ? 1 : 0));
+}
+
 /**
  * Rules 3, 4 and 2: the rows a scan may notify. The caller passes every row the scan
  * found; this keeps the ones not already in the identity set and not dismissed.
@@ -339,6 +516,13 @@ interface LanguageText {
   untitled: string;
   questionOne: string;
   questionMany: string;
+  reminderTitle: string;
+  reminderTitleSecond: string;
+  reminderOne: string;
+  reminderMany: string;
+  minuteShort: string;
+  hourShort: string;
+  hourMinuteShort: string;
 }
 
 const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
@@ -352,6 +536,13 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
     untitled: "a conversation",
     questionOne: "1 question",
     questionMany: "{count} questions",
+    reminderTitle: "Still waiting for an answer",
+    reminderTitleSecond: "Still waiting after 2 hours",
+    reminderOne: "“{title}” · {questions} · waiting {waited}",
+    reminderMany: "Still {count} conversations waiting · longest {longest}",
+    minuteShort: "{count} min",
+    hourShort: "{count} h",
+    hourMinuteShort: "{hours} h {minutes} min",
   },
   "zh-CN": {
     titleOne: "「{title}」有题在等你回答",
@@ -363,6 +554,13 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
     untitled: "一个对话",
     questionOne: "1 道题",
     questionMany: "{count} 道题",
+    reminderTitle: "还在等你回答",
+    reminderTitleSecond: "等了 2 小时还没答",
+    reminderOne: "「{title}」· {questions} · 已等 {waited}",
+    reminderMany: "还有 {count} 个对话在等你回答 · 最久 {longest}",
+    minuteShort: "{count} 分钟",
+    hourShort: "{count} 小时",
+    hourMinuteShort: "{hours} 小时 {minutes} 分钟",
   },
   ja: {
     titleOne: "「{title}」に回答待ちの質問があります",
@@ -374,6 +572,13 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
     untitled: "ある会話",
     questionOne: "質問 1 件",
     questionMany: "質問 {count} 件",
+    reminderTitle: "まだ回答を待っています",
+    reminderTitleSecond: "2 時間たっても回答待ちです",
+    reminderOne: "「{title}」· {questions} · 待ち時間 {waited}",
+    reminderMany: "まだ {count} 件の会話が回答待ちです · 最長 {longest}",
+    minuteShort: "{count} 分",
+    hourShort: "{count} 時間",
+    hourMinuteShort: "{hours} 時間 {minutes} 分",
   },
 };
 
@@ -404,6 +609,49 @@ function conversationName(row: QuestionNotificationRow, text: LanguageText): str
 
 function questionPhrase(row: QuestionNotificationRow, text: LanguageText): string {
   return fill(row.questionCount === 1 ? text.questionOne : text.questionMany, { count: row.questionCount });
+}
+
+/**
+ * Rule 13: "32 min", "2 h", "2 h 5 min" in the notification's language. Whole minutes,
+ * rounded down, never below one.
+ */
+export function formatReminderWait(ms: number, language: QuestionNotificationLanguage): string {
+  const text = TEXT[language] ?? TEXT.en;
+  const minutes = Math.max(1, Math.floor(Math.max(0, ms) / 60_000));
+  if (minutes < 60) return fill(text.minuteShort, { count: minutes });
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (rest === 0) return fill(text.hourShort, { count: hours });
+  return fill(text.hourMinuteShort, { hours, minutes: rest });
+}
+
+/**
+ * Rule 13. The reminder text is deliberately different from the first notification: it says
+ * that the wait continues and gives the longest wait. `rows` is expected longest wait first
+ * (`selectQuestionReminders`); `longestMs` is that first row's wait. Returns null for an
+ * empty list.
+ */
+export function formatQuestionReminder(
+  rows: readonly QuestionNotificationRow[],
+  language: QuestionNotificationLanguage,
+  level: 1 | 2,
+  longestMs: number,
+): { title: string; body: string; agentId: string } | null {
+  const first = rows[0];
+  if (!first) return null;
+  const text = TEXT[language] ?? TEXT.en;
+  const name = conversationName(first, text);
+  const questions = questionPhrase(first, text);
+  const waited = formatReminderWait(longestMs, language);
+  const title = level === 2 ? text.reminderTitleSecond : text.reminderTitle;
+  const body = rows.length === 1
+    ? fill(text.reminderOne, { title: name, questions, waited })
+    : fill(text.reminderMany, { count: rows.length, longest: waited });
+  return {
+    title: truncateNotificationText(title, QUESTION_NOTIFICATION_TITLE_MAX),
+    body: truncateNotificationText(body, QUESTION_NOTIFICATION_BODY_MAX),
+    agentId: first.agentId,
+  };
 }
 
 /**

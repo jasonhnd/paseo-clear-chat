@@ -1122,6 +1122,29 @@ test("pressing a row opens its conversation with the host id", async t => {
   assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
 });
 
+test("a row with a workspace offers Snooze today and stores the local day", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([{ ...screenRow(0), workspaceId: "ws-1" }]),
+  });
+  let tree = await readyScreen(fixture);
+  const snooze = fixture.one(tree, "my-messages-unanswered-snooze");
+  assert.ok(snooze, "the workspace row can be snoozed");
+  assert.ok(fixture.h.text(snooze).includes("Snooze today"));
+  snooze.props.onPress();
+  await flush();
+  tree = fixture.draw();
+  const after = fixture.one(tree, "my-messages-unanswered-snooze");
+  assert.ok(fixture.h.text(after).includes("Snoozed today"));
+  assert.deepEqual(fixture.h.preferences.questionNudgeSnoozes,
+    [{ workspaceId: "ws-1", day: dayKey() }]);
+});
+
+test("a row without a workspace has no snooze control", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
+  const tree = await readyScreen(fixture);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-snooze"), undefined);
+});
+
 test("five rows show by default and the rest open with the more control", async t => {
   const rows = Array.from({ length: 7 }, (_, index) => screenRow(index));
   const fixture = screenFixture(t, { unanswered: async () => unansweredResult(rows) });

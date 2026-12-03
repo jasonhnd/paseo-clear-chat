@@ -16,7 +16,15 @@
     },
     "questionNotifications": {
       "label": "Notify me when a reply asks lettered questions",
-      "description": "Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked."
+      "description": "Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked.",
+      "remind30Label": "Remind me again after 30 minutes",
+      "remind30Description": "One more notification while the reply is still waiting. The first notification is always sent.",
+      "remind2hLabel": "And again after 2 hours",
+      "remind2hDescription": "A second reminder at the two-hour mark. Off by default.",
+      "quietLabel": "Quiet hours",
+      "quietDescription": "No reminders between these local times. The first notification is not affected. Leave both empty to turn this off.",
+      "quietStart": "Quiet hours start",
+      "quietEnd": "Quiet hours end"
     },
     "answerContext": {
       "label": "Show what led to the question above the card",
@@ -158,7 +166,9 @@
       "failed": "The list could not be read. Try again in a moment.",
       "stale": "The last refresh failed; this may not be current.",
       "collapse": "Collapse unanswered questions",
-      "expand": "Expand unanswered questions"
+      "expand": "Expand unanswered questions",
+      "snooze": "Snooze today",
+      "snoozed": "Snoozed today"
     },
     "search": {
       "placeholder": "Search what I said",

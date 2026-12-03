@@ -16,7 +16,15 @@
     },
     "questionNotifications": {
       "label": "回复里有字母选项题时通知我",
-      "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。"
+      "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。",
+      "remind30Label": "30 分钟后还没答就再提醒一次",
+      "remind30Description": "回复还在等的时候多发一条通知。首条通知照常发送。",
+      "remind2hLabel": "2 小时后再提醒一次",
+      "remind2hDescription": "到两小时再发一条提醒。默认关闭。",
+      "quietLabel": "静音时段",
+      "quietDescription": "这段时间（本机时间）不发再提醒，首条通知不受影响。两栏都留空即关闭。",
+      "quietStart": "静音开始",
+      "quietEnd": "静音结束"
     },
     "answerContext": {
       "label": "在卡片上方显示这个问题是怎么问出来的",
@@ -158,7 +166,9 @@
       "failed": "这次没能读取，稍后再试",
       "stale": "刚才没刷新成功，可能不是最新",
       "collapse": "收起还没答的题",
-      "expand": "展开还没答的题"
+      "expand": "展开还没答的题",
+      "snooze": "今天别再提醒",
+      "snoozed": "今天已静音"
     },
     "search": {
       "placeholder": "搜索我说过的话",

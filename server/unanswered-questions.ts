@@ -221,6 +221,8 @@ export interface UnansweredScanRow extends UnansweredQuestionRow {
   activityAt: number;
   /** The directory's latest user message only, never the `updatedAt` fallback (rule 3). */
   lastUserMessageAt: number | null;
+  /** The host workspace of the conversation; rule 13's snooze is keyed by it. */
+  workspaceId?: string | null;
 }
 
 export interface UnansweredScanResult {
@@ -670,6 +672,7 @@ export async function scanUnansweredQuestions(
           replyFingerprint: loaded.replyFingerprint ?? "",
           activityAt: conversationActivity(conversation),
           lastUserMessageAt: conversation.lastUserMessageAt ?? null,
+          workspaceId: conversation.workspaceId ?? null,
         },
       });
     } finally {
@@ -794,6 +797,8 @@ export function registerUnansweredQuestions(
           askedAt: row.askedAt,
           questionCount: row.questionCount,
           firstQuestionTitle: row.firstQuestionTitle,
+          // Rule 13: the unanswered list's "Snooze today" needs the workspace id.
+          workspaceId: row.workspaceId ?? null,
         })),
         unchecked: scan.unchecked,
         checkedConversations: scan.checkedConversations,

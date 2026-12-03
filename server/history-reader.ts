@@ -68,6 +68,8 @@ export interface HistoryConversation {
    * when the directory sent none. The decision ledger records it as the project identity.
    */
   cwd?: string | null;
+  /** The workspace the conversation belongs to; a snooze is keyed by it (rule 13). */
+  workspaceId?: string | null;
 }
 
 export interface HistoryReaderOptions {

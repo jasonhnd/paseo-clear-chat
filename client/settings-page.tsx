@@ -161,6 +161,64 @@ function ToggleRow({
   );
 }
 
+/** A row with two local `HH:MM` fields; an empty pair leaves quiet hours off. */
+function QuietHoursEditor({
+  start,
+  end,
+  tokens,
+}: {
+  start: string;
+  end: string;
+  tokens: ExtendedThemeTokens;
+}) {
+  const { t } = useTranslation(messages);
+  const [draftStart, setDraftStart] = useState(start);
+  const [draftEnd, setDraftEnd] = useState(end);
+  useEffect(() => { setDraftStart(start); }, [start]);
+  useEffect(() => { setDraftEnd(end); }, [end]);
+  const save = () => {
+    void updateEnhancerPreferences({
+      questionNudgeQuietStart: draftStart.trim(),
+      questionNudgeQuietEnd: draftEnd.trim(),
+    });
+  };
+  return (
+    <View style={[styles.row, { borderTopColor: tokens.borderSubtle }]}>
+      <Text style={[styles.rowTitle, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
+        {t("settings.questionNotifications.quietLabel")}
+      </Text>
+      <Text style={[styles.rowDescription, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}>
+        {t("settings.questionNotifications.quietDescription")}
+      </Text>
+      <View style={styles.quietRow}>
+        <TextInput
+          testID="question-quiet-start"
+          accessibilityLabel={t("settings.questionNotifications.quietStart")}
+          value={draftStart}
+          onChangeText={setDraftStart}
+          onBlur={save}
+          placeholder="22:00"
+          maxLength={5}
+          autoCorrect={false}
+          style={[styles.quietInput, { color: tokens.foreground, borderColor: tokens.border, fontFamily: tokens.fontUi }]}
+        />
+        <Text style={[styles.rowDescription, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}>–</Text>
+        <TextInput
+          testID="question-quiet-end"
+          accessibilityLabel={t("settings.questionNotifications.quietEnd")}
+          value={draftEnd}
+          onChangeText={setDraftEnd}
+          onBlur={save}
+          placeholder="08:00"
+          maxLength={5}
+          autoCorrect={false}
+          style={[styles.quietInput, { color: tokens.foreground, borderColor: tokens.border, fontFamily: tokens.fontUi }]}
+        />
+      </View>
+    </View>
+  );
+}
+
 /** Settings content mounted by Paseo under the selected host's Plugin settings. */
 export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
   const { t, locale } = useTranslation(messages);
@@ -226,14 +284,6 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           first={false}
         />
         <ToggleRow
-          title={t("settings.questionNotifications.label")}
-          description={t("settings.questionNotifications.description")}
-          value={preferences.showQuestionNotifications !== false}
-          onChange={(showQuestionNotifications) => updateEnhancerPreferences({ showQuestionNotifications })}
-          tokens={tokens}
-          first={false}
-        />
-        <ToggleRow
           title={t("settings.answerContext.label")}
           description={t("settings.answerContext.description")}
           value={preferences.showAnswerContext !== false}
@@ -256,6 +306,35 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           onChange={(showAnswerReceipt) => updateEnhancerPreferences({ showAnswerReceipt })}
           tokens={tokens}
           first={false}
+        />
+        <ToggleRow
+          title={t("settings.questionNotifications.label")}
+          description={t("settings.questionNotifications.description")}
+          value={preferences.showQuestionNotifications !== false}
+          onChange={(showQuestionNotifications) => updateEnhancerPreferences({ showQuestionNotifications })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
+          title={t("settings.questionNotifications.remind30Label")}
+          description={t("settings.questionNotifications.remind30Description")}
+          value={preferences.questionNudgeAfter30Minutes !== false}
+          onChange={(questionNudgeAfter30Minutes) => updateEnhancerPreferences({ questionNudgeAfter30Minutes })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
+          title={t("settings.questionNotifications.remind2hLabel")}
+          description={t("settings.questionNotifications.remind2hDescription")}
+          value={preferences.questionNudgeAfter2Hours === true}
+          onChange={(questionNudgeAfter2Hours) => updateEnhancerPreferences({ questionNudgeAfter2Hours })}
+          tokens={tokens}
+          first={false}
+        />
+        <QuietHoursEditor
+          start={preferences.questionNudgeQuietStart}
+          end={preferences.questionNudgeQuietEnd}
+          tokens={tokens}
         />
         <ToggleRow
           title={t("settings.unansweredCounts.label")}
@@ -310,6 +389,8 @@ const styles = StyleSheet.create({
   firstRow: { borderTopWidth: 0 },
   rowTitle: { fontSize: 14, fontWeight: "600" },
   rowDescription: { fontSize: 12, lineHeight: 17 },
+  quietRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  quietInput: { width: 72, borderWidth: 1, borderRadius: radius.block, paddingHorizontal: 8, paddingVertical: 5, fontSize: 13, textAlign: "center" },
   savedRepliesInput: {
     alignSelf: "stretch", minWidth: 0,
     minHeight: savedRepliesHeight(SAVED_REPLIES_VISIBLE_LINES),

@@ -18,10 +18,15 @@ import {
  *
  *   { "version": 2, "installedAt": 1700000000000,
  *     "replies": [{ "agentId": "...", "replyFingerprint": "...",
- *                   "lastUserMessageAt": 1700000000000 }] }
+ *                   "lastUserMessageAt": 1700000000000,
+ *                   "notifiedAt": 1700000000000, "waitingSince": 1699999000000,
+ *                   "remindedAt": 1700001800000, "reminded2At": 1700007200000 }] }
  *
  * `installedAt` is the instant of the first install (rule 3); a file without it is treated as
- * no file, exactly like a version 1 file. Newest last. It is written through a same-directory
+ * no file, exactly like a version 1 file. Newest last. The four reminder clocks (rule 13) are
+ * optional and appear only after the first notification or a reminder; an entry written
+ * before that feature has none and is never reminded. A present but malformed clock makes the
+ * whole file untrusted, the same as any other field. It is written through a same-directory
  * temporary file, fsynced, renamed into place and the directory synced, the way the decision
  * ledger writes `decisions-*.json` (`server/history-archive.ts`). The file is private (0600);
  * the directory is created 0700.
@@ -62,6 +67,14 @@ interface StateEntry {
   replyFingerprint: string;
   /** The directory's latest user message when the identity was recorded, or null. */
   lastUserMessageAt: number | null;
+  /** Rule 13: when this plugin sent the first notification; absent on a pre-upgrade entry. */
+  notifiedAt?: number;
+  /** Rule 13: the directory's user message at that send; display only. */
+  waitingSince?: number;
+  /** Rule 13: when the 30-minute reminder was sent. */
+  remindedAt?: number;
+  /** Rule 13: when the 2-hour reminder was sent. */
+  reminded2At?: number;
 }
 
 interface ParsedState {
@@ -118,6 +131,10 @@ function parseState(raw: string): ParsedState | null {
       agentId?: unknown;
       replyFingerprint?: unknown;
       lastUserMessageAt?: unknown;
+      notifiedAt?: unknown;
+      waitingSince?: unknown;
+      remindedAt?: unknown;
+      reminded2At?: unknown;
     };
     if (typeof entry.agentId !== "string" || entry.agentId.length === 0) return null;
     if (typeof entry.replyFingerprint !== "string" || entry.replyFingerprint.length === 0) {
@@ -128,11 +145,24 @@ function parseState(raw: string): ParsedState | null {
       && (typeof stamp !== "number" || !Number.isFinite(stamp) || stamp <= 0)) {
       return null;
     }
+    // Rule 13: reminder clocks are optional so a file written before this feature still
+    // loads; an entry without `notifiedAt` is never reminded. A present but malformed clock
+    // makes the whole file untrusted, like every other field.
+    for (const clock of [entry.notifiedAt, entry.waitingSince, entry.remindedAt, entry.reminded2At]) {
+      if (clock !== undefined && clock !== null
+        && (typeof clock !== "number" || !Number.isFinite(clock) || clock <= 0)) {
+        return null;
+      }
+    }
     const stored: StateEntry = {
       agentId: entry.agentId,
       replyFingerprint: entry.replyFingerprint,
       lastUserMessageAt: stamp === undefined ? null : stamp,
     };
+    if (typeof entry.notifiedAt === "number") stored.notifiedAt = entry.notifiedAt;
+    if (typeof entry.waitingSince === "number") stored.waitingSince = entry.waitingSince;
+    if (typeof entry.remindedAt === "number") stored.remindedAt = entry.remindedAt;
+    if (typeof entry.reminded2At === "number") stored.reminded2At = entry.reminded2At;
     const key = questionNotificationKey(stored);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -280,17 +310,111 @@ export class QuestionNotificationState {
     return this.entries.has(key);
   }
 
+  /** Rule 13: the reminder clocks stored for one identity, or null when it is not recorded. */
+  clock(row: { agentId: string; replyFingerprint: string; lastUserMessageAt?: number | null }): {
+    notifiedAt: number | null;
+    waitingSince: number | null;
+    remindedAt: number | null;
+    reminded2At: number | null;
+  } | null {
+    const entry = this.entries.get(questionNotificationKey(row));
+    if (!entry) return null;
+    return {
+      notifiedAt: entry.notifiedAt ?? null,
+      waitingSince: entry.waitingSince ?? null,
+      remindedAt: entry.remindedAt ?? null,
+      reminded2At: entry.reminded2At ?? null,
+    };
+  }
+
+  /**
+   * Rule 13: the first notification has been sent. The instant is this plugin's clock; the
+   * display start is the directory's user message from the same scan, so a later page replay
+   * cannot move either. An existing first-send instant is never replaced.
+   */
+  markNotified(
+    row: { agentId: string; replyFingerprint: string; lastUserMessageAt?: number | null },
+    at: number,
+    waitingSince: number | null,
+  ): void {
+    if (!Number.isFinite(at) || at <= 0) return;
+    const entry = this.entries.get(questionNotificationKey(row));
+    if (!entry) return;
+    if (entry.notifiedAt === undefined) entry.notifiedAt = at;
+    if (entry.waitingSince === undefined && typeof waitingSince === "number"
+      && Number.isFinite(waitingSince) && waitingSince > 0) {
+      entry.waitingSince = waitingSince;
+    }
+    this.markDirty();
+  }
+
+  /**
+   * Rule 13: a reminder level has been sent. Level 2 records both marks, because the ladder
+   * skipped level 1 when the plugin was off; a level-1 mark already present is kept.
+   */
+  markReminded(
+    row: { agentId: string; replyFingerprint: string; lastUserMessageAt?: number | null },
+    level: 1 | 2,
+    at: number,
+  ): void {
+    if (!Number.isFinite(at) || at <= 0) return;
+    const entry = this.entries.get(questionNotificationKey(row));
+    if (!entry) return;
+    if (level === 2) {
+      if (entry.remindedAt === undefined) entry.remindedAt = at;
+      entry.reminded2At = at;
+    } else if (entry.remindedAt === undefined) {
+      entry.remindedAt = at;
+    }
+    this.markDirty();
+  }
+
+  /**
+   * Rule 13: the first notification was given up after repeated host failures. It was never
+   * accepted, so it must not start a reminder clock.
+   */
+  clearNotified(row: { agentId: string; replyFingerprint: string; lastUserMessageAt?: number | null }): void {
+    const entry = this.entries.get(questionNotificationKey(row));
+    if (!entry) return;
+    entry.notifiedAt = undefined;
+    entry.waitingSince = undefined;
+    this.markDirty();
+  }
+
+  /** Rule 13: the host did not send the reminder; let a later scan try that level again. */
+  clearReminded(
+    row: { agentId: string; replyFingerprint: string; lastUserMessageAt?: number | null },
+    level: 1 | 2,
+  ): void {
+    const entry = this.entries.get(questionNotificationKey(row));
+    if (!entry) return;
+    if (level === 2 && entry.reminded2At !== undefined) {
+      entry.reminded2At = undefined;
+      this.markDirty();
+    } else if (level === 1 && entry.remindedAt !== undefined) {
+      entry.remindedAt = undefined;
+      this.markDirty();
+    }
+  }
+
   /** Insert or refresh one identity; the oldest identity that is not still waiting is dropped. */
   remember(
     row: { agentId: string; replyFingerprint: string; lastUserMessageAt?: number | null },
     pinnedKeys?: ReadonlySet<string>,
   ): void {
     const key = questionNotificationKey(row);
+    const existing = this.entries.get(key);
     const entry: StateEntry = {
       agentId: row.agentId,
       replyFingerprint: row.replyFingerprint,
       lastUserMessageAt: row.lastUserMessageAt ?? null,
     };
+    // Rule 13: a baseline or dismissed reply is remembered again on every scan; its reminder
+    // clocks belong to the identity and must survive that refresh.
+    if (existing?.notifiedAt !== undefined) entry.notifiedAt = existing.notifiedAt;
+    if (existing?.waitingSince !== undefined) entry.waitingSince = existing.waitingSince;
+    if (existing?.remindedAt !== undefined) entry.remindedAt = existing.remindedAt;
+    if (existing?.reminded2At !== undefined) entry.reminded2At = existing.reminded2At;
     this.entries.delete(key);
     this.entries.set(key, entry);
     this.trim(pinnedKeys);

@@ -13,6 +13,12 @@ import {
   optionSessionVersion,
   subscribeOptionSession,
 } from "../option-session";
+import {
+  getEnhancerPreferences,
+  snoozeQuestionNudges,
+  subscribeEnhancerPreferences,
+} from "../preferences";
+import { localDateKey } from "../../shared/local-day";
 import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
@@ -63,8 +69,10 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   const [now, setNow] = React.useState(() => nowMs());
   const wasVisible = React.useRef(false);
   // Any answer-card change (draft, dismissal, countdown, send) re-renders the block at once;
-  // the version is the cached snapshot `useSyncExternalStore` compares.
+  // the version is the cached snapshot `useSyncExternalStore` compares. A snooze is also a
+  // preference change, so the row label follows it without waiting for the next poll.
   React.useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
+  React.useSyncExternalStore(subscribeEnhancerPreferences, getEnhancerPreferences, getEnhancerPreferences);
 
   React.useEffect(() => {
     const session = feed.mount({ publish: setSnapshot });
@@ -148,6 +156,8 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
 
   const shown = showAll ? rows : rows.slice(0, UNANSWERED_VISIBLE_ROWS);
   const hiddenCount = rows.length - shown.length;
+  const today = localDateKey(displayNow);
+  const snoozes = getEnhancerPreferences().questionNudgeSnoozes ?? [];
   const title = rows.length === 1
     ? t("myMessages.unanswered.titleOne")
     : t("myMessages.unanswered.title", { count: rows.length });
@@ -180,6 +190,10 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
               const waitText = formatWaitText(t, row.askedAt, displayNow);
               const waitLong = waitIsLong(row.askedAt, displayNow);
               const openConversation = openAgent && (() => openAgent(row.agentId));
+              // Rule 13: the snooze is per workspace and per local day; a row without a
+              // workspace id cannot be muted, so no control is drawn.
+              const snoozed = Boolean(row.workspaceId)
+                && snoozes.some(entry => entry.workspaceId === row.workspaceId && entry.day === today);
               return (
                 <Pressable
                   key={`${row.agentId}:${row.askedAt}`}
@@ -207,6 +221,30 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
                   <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
                     <Text style={{ ...body, flex: 1 }} numberOfLines={1}>{firstQuestion}</Text>
                     <Text style={small}>{countText}</Text>
+                    {row.workspaceId ? (
+                      <Pressable
+                        testID="my-messages-unanswered-snooze"
+                        accessibilityRole="button"
+                        accessibilityLabel={snoozed
+                          ? t("myMessages.unanswered.snoozed")
+                          : t("myMessages.unanswered.snooze")}
+                        accessibilityState={{ disabled: snoozed }}
+                        disabled={snoozed}
+                        onPress={(event) => {
+                          // The row itself opens the conversation; the snooze must not.
+                          event?.stopPropagation?.();
+                          if (!row.workspaceId) return;
+                          void snoozeQuestionNudges(row.workspaceId, localDateKey(nowMs()));
+                        }}
+                        style={{ ...button, paddingVertical: compact ? 8 : 3, paddingHorizontal: 8 }}
+                      >
+                        <Text style={small}>
+                          {snoozed
+                            ? t("myMessages.unanswered.snoozed")
+                            : t("myMessages.unanswered.snooze")}
+                        </Text>
+                      </Pressable>
+                    ) : null}
                   </View>
                 </Pressable>
               );

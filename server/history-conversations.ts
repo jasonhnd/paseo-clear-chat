@@ -72,6 +72,7 @@ export async function listHistoryConversations(
         archivedAt: agent.archivedAt ? (Number.isFinite(archived) ? archived : 0) : null,
         status: typeof agent.status === "string" ? agent.status : null,
         cwd: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null,
+        workspaceId: typeof agent.workspaceId === "string" ? agent.workspaceId : null,
       });
     }
     if (!result.pageInfo?.hasMore) break;

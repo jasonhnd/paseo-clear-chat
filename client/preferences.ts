@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { STARTUP_MESSAGES } from "../shared/startup-diagnostics";
+import { localDateKey } from "../shared/local-day";
 import {
   preferenceOverridesSchema,
   presentationSettings,
@@ -104,6 +105,15 @@ export interface EnhancerPreferences {
   showAnswerContext: boolean;
   /** The language the notification text follows; written from the connected app's locale. */
   notificationLanguage: "en" | "zh-CN" | "ja";
+  /** Remind again after 30 minutes while the reply is still waiting. */
+  questionNudgeAfter30Minutes: boolean;
+  /** Remind again after 2 hours; off by default. */
+  questionNudgeAfter2Hours: boolean;
+  /** Local `HH:MM`; empty turns quiet hours off. */
+  questionNudgeQuietStart: string;
+  questionNudgeQuietEnd: string;
+  /** Workspaces muted for the rest of one local day. */
+  questionNudgeSnoozes: NonNullable<PreferenceOverrides["questionNudgeSnoozes"]>;
   showJumpChips: boolean;
   keepItemLineBreaks: boolean;
   dismissedOptionReplies: NonNullable<PreferenceOverrides["dismissedOptionReplies"]>;
@@ -145,6 +155,11 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   showUnansweredCounts: true,
   showAnswerContext: true,
   notificationLanguage: "en",
+  questionNudgeAfter30Minutes: true,
+  questionNudgeAfter2Hours: false,
+  questionNudgeQuietStart: "",
+  questionNudgeQuietEnd: "",
+  questionNudgeSnoozes: [],
   showJumpChips: false,
   keepItemLineBreaks: false,
   dismissedOptionReplies: [],
@@ -470,6 +485,36 @@ export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>):
     legacyMigrated: true,
     answerDrafts: values.answerDrafts,
   }));
+}
+
+/**
+ * Rule 13: mute question notifications in one workspace for the rest of the local day. The
+ * current day is passed in so the unanswered list can use its own clock; the daemon compares
+ * the stored `YYYY-MM-DD` with its local date and drops the entry after midnight.
+ */
+export function snoozeQuestionNudges(
+  workspaceId: string,
+  day: string = localDateKey(Date.now()),
+): Promise<void> {
+  if (!workspaceId) return Promise.resolve();
+  const version = localVersion;
+  const reset = resetVersion;
+  pending = pending.then(async () => {
+    const values = await savePreferences((current) => ({
+      ...current,
+      preferences: {
+        ...current.preferences,
+        questionNudgeSnoozes: [
+          ...(current.preferences.questionNudgeSnoozes ?? [])
+            .filter(entry => entry.workspaceId !== workspaceId),
+          { workspaceId, day },
+        ].slice(-100),
+      },
+      legacyMigrated: true,
+    }));
+    applySavedPreferences(values, version, reset);
+  }).catch(() => { /* A failed write leaves the row unsnoozed; the next attempt can retry. */ });
+  return pending;
 }
 
 export function saveDismissedOptionReply(agentId: string, at: number): Promise<void> {

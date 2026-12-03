@@ -321,7 +321,7 @@ test("the settings page offers the receipt switch in every language", async t =>
     const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
     assert.ok(h.text(tree).includes(label), `${locale}: ${label}`);
     const switches = h.nodes(tree, node => node.props.accessibilityRole === "switch");
-    assert.equal(switches.length, 7, `${locale}: seven switches`);
+    assert.equal(switches.length, 9, `${locale}: nine switches`);
     const receipt = switches.filter(node => node.props.accessibilityLabel === label);
     assert.equal(receipt.length, 1, `${locale}: the receipt switch`);
     assert.equal(receipt[0].props["aria-checked"], true, `${locale}: on by default`);

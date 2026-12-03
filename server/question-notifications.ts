@@ -11,15 +11,22 @@ import {
   QUESTION_NOTIFICATION_SEND_TIMEOUT_MS,
   QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
   formatQuestionNotification,
+  formatQuestionReminder,
   questionNotificationDismissed,
   questionNotificationKey,
   questionNotificationLanguage,
   questionNotificationsEnabled,
+  questionNudgeSnoozed,
   questionWasWaitingBefore,
   selectNewQuestionRows,
+  selectQuestionReminders,
+  type QuestionNudgeSettings,
+  type QuestionNudgeSnooze,
   type QuestionNotificationLanguage,
   type QuestionNotificationRow,
+  type QuestionReminderCandidate,
 } from "../shared/question-notifications";
+import { localDateKey } from "../shared/local-day";
 import { QuestionNotificationState } from "./question-notification-state";
 import {
   relistLastUserMessages,
@@ -42,6 +49,27 @@ export interface QuestionNotificationSettings {
   enabled: boolean;
   language: QuestionNotificationLanguage;
   dismissed: readonly { agentId: string; at: number }[];
+  /** Rule 13: the first reminder level is on unless stored off. */
+  remindAfter30Minutes: boolean;
+  /** Rule 13: the second level is on only when stored on. */
+  remindAfter2Hours: boolean;
+  quietStart: string | null;
+  quietEnd: string | null;
+  snoozes: readonly QuestionNudgeSnooze[];
+}
+
+/** The stored snooze list, keeping only entries the daemon can use. */
+function questionNudgeSnoozes(value: unknown): QuestionNudgeSnooze[] {
+  if (!Array.isArray(value)) return [];
+  const snoozes: QuestionNudgeSnooze[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as { workspaceId?: unknown; day?: unknown };
+    if (typeof record.workspaceId !== "string" || record.workspaceId.length === 0) continue;
+    if (typeof record.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(record.day)) continue;
+    snoozes.push({ workspaceId: record.workspaceId, day: record.day });
+  }
+  return snoozes;
 }
 
 /** The subset of the host settings this feature reads. */
@@ -49,11 +77,35 @@ export function questionNotificationSettings(preferences: {
   showQuestionNotifications?: unknown;
   notificationLanguage?: unknown;
   dismissedOptionReplies?: readonly { agentId: string; at: number }[];
+  questionNudgeAfter30Minutes?: unknown;
+  questionNudgeAfter2Hours?: unknown;
+  questionNudgeQuietStart?: unknown;
+  questionNudgeQuietEnd?: unknown;
+  questionNudgeSnoozes?: unknown;
 } | null | undefined): QuestionNotificationSettings {
   return {
     enabled: questionNotificationsEnabled(preferences?.showQuestionNotifications),
     language: questionNotificationLanguage(preferences?.notificationLanguage),
     dismissed: preferences?.dismissedOptionReplies ?? [],
+    // Rule 13: the first level is on unless stored off; the second is on only when stored on.
+    remindAfter30Minutes: preferences?.questionNudgeAfter30Minutes !== false,
+    remindAfter2Hours: preferences?.questionNudgeAfter2Hours === true,
+    quietStart: typeof preferences?.questionNudgeQuietStart === "string"
+      ? preferences.questionNudgeQuietStart : null,
+    quietEnd: typeof preferences?.questionNudgeQuietEnd === "string"
+      ? preferences.questionNudgeQuietEnd : null,
+    snoozes: questionNudgeSnoozes(preferences?.questionNudgeSnoozes),
+  };
+}
+
+/** Rule 13 defaults, also used when a test's settings object omits the new fields. */
+function nudgeSettings(settings: QuestionNotificationSettings): QuestionNudgeSettings {
+  return {
+    after30Minutes: settings.remindAfter30Minutes !== false,
+    after2Hours: settings.remindAfter2Hours === true,
+    quietStart: settings.quietStart ?? null,
+    quietEnd: settings.quietEnd ?? null,
+    snoozes: settings.snoozes ?? [],
   };
 }
 
@@ -179,6 +231,15 @@ function hostDedupKey(row: QuestionNotificationRow): string {
   return `q:${createHash("sha256").update(questionNotificationKey(row)).digest("hex")}`;
 }
 
+/**
+ * Rule 13: a reminder has its own host key per level, so neither the first notification's
+ * 60-second window nor the other level can absorb it.
+ */
+function hostReminderKey(candidate: QuestionReminderCandidate): string {
+  const prefix = candidate.level === 2 ? "n2" : "n1";
+  return `${prefix}:${createHash("sha256").update(questionNotificationKey(candidate.row)).digest("hex")}`;
+}
+
 export function createQuestionNotifications(
   options: QuestionNotificationsOptions,
 ): QuestionNotifications {
@@ -291,6 +352,7 @@ export function createQuestionNotifications(
       if (count >= maxAttempts) {
         // Keep it seen: a broken sender must not retry this reply forever.
         remember(row);
+        state.clearNotified(row);
         attempts.delete(key);
       } else {
         forget(row);
@@ -311,8 +373,11 @@ export function createQuestionNotifications(
     if (!notification) return { status: "idle", waiting: rows.length, fresh: 0 };
     // Rule 4: put the identities in before the host is asked, so a second scan cannot send
     // them; the file is flushed first so a restart between the write and the send still
-    // recognises them.
+    // recognises them. Rule 13: the same flush records when the first notification left, so
+    // a restart cannot restart the reminder clock.
+    const sentAt = now();
     for (const row of rows) remember(row, waitingKeys);
+    for (const row of rows) state.markNotified(row, sentAt, row.lastUserMessageAt ?? null);
     await state.flush();
     // Rule 10: stop() can land while the identity file is being written; the plugin must not
     // ask the host for a notification after it stopped. Withdraw the identities this send
@@ -356,6 +421,85 @@ export function createQuestionNotifications(
     log(`a question notification was not sent (${result.status})`);
     await giveUp(rows);
     return { status: "error", waiting: rows.length, fresh: rows.length };
+  };
+
+  /** Rule 13: a failed reminder lets a later scan try the same level once more. */
+  const giveUpReminder = async (
+    candidates: readonly QuestionReminderCandidate[],
+  ): Promise<void> => {
+    for (const candidate of candidates) {
+      const attemptKey = `${hostReminderKey(candidate)}:attempt`;
+      const count = (attempts.get(attemptKey) ?? 0) + 1;
+      if (count >= maxAttempts) {
+        // Keep the level marked: a broken sender must not retry this reminder forever.
+        attempts.delete(attemptKey);
+        state.markReminded(candidate.row, candidate.level, now());
+      } else {
+        attempts.set(attemptKey, count);
+        state.clearReminded(candidate.row, candidate.level);
+      }
+    }
+    await state.flush();
+  };
+
+  /**
+   * Rule 13: send the one merged reminder of this scan. Every due identity is marked before
+   * the host is asked and the mark is flushed first, so a restart between the write and the
+   * send does not repeat it. A failed send withdraws the mark and is retried by a later scan.
+   */
+  const deliverReminder = async (
+    candidates: QuestionReminderCandidate[],
+    settings: QuestionNotificationSettings,
+    waiting: number,
+  ): Promise<QuestionNotificationRun> => {
+    if (stopped) return { status: "idle", waiting, fresh: 0 };
+    const first = candidates[0]!;
+    const notification = formatQuestionReminder(
+      candidates.map(candidate => candidate.row),
+      settings.language,
+      first.level,
+      Math.max(0, now() - first.waitingSince),
+    );
+    if (!notification) return { status: "idle", waiting, fresh: 0 };
+    const remindedAt = now();
+    for (const candidate of candidates) {
+      state.markReminded(candidate.row, candidate.level, remindedAt);
+    }
+    await state.flush();
+    if (stopped) {
+      for (const candidate of candidates) state.clearReminded(candidate.row, candidate.level);
+      await state.flush();
+      return { status: "idle", waiting, fresh: 0 };
+    }
+    let result: PluginNotificationSendResult | null;
+    try {
+      result = await withinSendDeadline(
+        options.send({
+          title: notification.title,
+          body: notification.body,
+          key: hostReminderKey(first),
+          open: { type: "agent", agentId: notification.agentId },
+        }),
+        timers,
+        sendTimeoutMs,
+      );
+    } catch (error) {
+      log("a question reminder could not be sent", error);
+      await giveUpReminder(candidates);
+      return { status: "error", waiting, fresh: 0 };
+    }
+    if (result === null) {
+      log("a question reminder send did not answer in time");
+      await giveUpReminder(candidates);
+      return { status: "error", waiting, fresh: 0 };
+    }
+    if (result.status === "sent" || result.status === "deduplicated") {
+      for (const candidate of candidates) attempts.delete(`${hostReminderKey(candidate)}:attempt`);
+      return { status: "sent", waiting, fresh: 0 };
+    }
+    log(`a question reminder was not sent (${result.status})`);
+    await giveUpReminder(candidates);
+    return { status: "error", waiting, fresh: 0 };
   };
 
   const scan = async (request?: QuestionNotificationRequest): Promise<QuestionNotificationRun> => {
@@ -418,6 +562,8 @@ export function createQuestionNotifications(
     // the first run never read (the 41st, or any conversation outside that scan's window)
     // stays a baseline after a restart.
     const installedAt = state.installedAt ?? startedAt;
+    const scanNow = now();
+    const scanDay = localDateKey(scanNow);
     const candidates: QuestionNotificationRow[] = [];
     for (const row of rows) {
       if (questionWasWaitingBefore(row.lastUserMessageAt, installedAt)) {
@@ -431,17 +577,27 @@ export function createQuestionNotifications(
         remember(row, waitingKeys);
         continue;
       }
+      // Rule 13: a workspace snoozed for today is not announced at all. It is not remembered,
+      // so the still-waiting question can be announced once the local day has passed.
+      if (questionNudgeSnoozed(row.workspaceId, settings.snoozes, scanDay)) continue;
       candidates.push(row);
     }
     const fresh = selectNewQuestionRows(candidates, {
       seen: state,
       dismissed: settings.dismissed,
     });
-    if (fresh.length === 0) {
-      await state.flush();
-      return { status: "idle", waiting, fresh: 0 };
-    }
-    return deliver(fresh, settings, waitingKeys);
+    if (fresh.length > 0) return deliver(fresh, settings, waitingKeys);
+    // Rule 13: no first notification is due, so one merged reminder may leave this scan.
+    const reminders = selectQuestionReminders(rows, {
+      clockFor: row => state.clock(row),
+      settings: nudgeSettings(settings),
+      now: scanNow,
+      day: scanDay,
+      dismissed: settings.dismissed,
+    });
+    if (reminders.length > 0) return deliverReminder(reminders, settings, waiting);
+    await state.flush();
+    return { status: "idle", waiting, fresh: 0 };
   };
 
   const runOnce = (request?: QuestionNotificationRequest): Promise<QuestionNotificationRun> => {
