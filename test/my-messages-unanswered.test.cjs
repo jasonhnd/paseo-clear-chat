@@ -1122,19 +1122,19 @@ test("pressing a row opens its conversation with the host id", async t => {
   assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
 });
 
-test("a row with a workspace offers Snooze today and stores the local day", async t => {
+test("a row with a workspace offers No more reminders today and stores the local day", async t => {
   const fixture = screenFixture(t, {
     unanswered: async () => unansweredResult([{ ...screenRow(0), workspaceId: "ws-1" }]),
   });
   let tree = await readyScreen(fixture);
   const snooze = fixture.one(tree, "my-messages-unanswered-snooze");
   assert.ok(snooze, "the workspace row can be snoozed");
-  assert.ok(fixture.h.text(snooze).includes("Snooze today"));
+  assert.ok(fixture.h.text(snooze).includes("No more reminders today"));
   snooze.props.onPress();
   await flush();
   tree = fixture.draw();
   const after = fixture.one(tree, "my-messages-unanswered-snooze");
-  assert.ok(fixture.h.text(after).includes("Snoozed today"));
+  assert.ok(fixture.h.text(after).includes("Reminders off for today"));
   assert.deepEqual(fixture.h.preferences.questionNudgeSnoozes,
     [{ workspaceId: "ws-1", day: dayKey() }]);
 });

@@ -271,7 +271,7 @@ export const unansweredQuestionRowSchema = z.object({
   questionCount: z.number().int().positive(),
   /** The first question's title, uncut; the client shortens it for display. */
   firstQuestionTitle: z.string(),
-  /** The workspace a "Snooze today" would mute; null when the host did not name one. */
+  /** The workspace a reminder snooze is keyed by; null when the host did not name one. */
   workspaceId: z.string().nullable().optional(),
 });
 

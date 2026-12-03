@@ -488,9 +488,10 @@ export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>):
 }
 
 /**
- * Rule 13: mute question notifications in one workspace for the rest of the local day. The
- * current day is passed in so the unanswered list can use its own clock; the daemon compares
- * the stored `YYYY-MM-DD` with its local date and drops the entry after midnight.
+ * Rule 13: hold question reminders in one workspace for the rest of the local day. The first
+ * notification for a new waiting question is not affected; only the reminder ladder is held.
+ * The current day is passed in so the unanswered list can use its own clock; the daemon
+ * compares the stored `YYYY-MM-DD` with its local date and drops the entry after midnight.
  */
 export function snoozeQuestionNudges(
   workspaceId: string,

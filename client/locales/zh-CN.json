@@ -167,8 +167,8 @@
       "stale": "刚才没刷新成功，可能不是最新",
       "collapse": "收起还没答的题",
       "expand": "展开还没答的题",
-      "snooze": "今天别再提醒",
-      "snoozed": "今天已静音"
+      "snooze": "今天不再提醒",
+      "snoozed": "今天已不再提醒"
     },
     "search": {
       "placeholder": "搜索我说过的话",

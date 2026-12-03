@@ -16,7 +16,6 @@ import {
   questionNotificationKey,
   questionNotificationLanguage,
   questionNotificationsEnabled,
-  questionNudgeSnoozed,
   questionWasWaitingBefore,
   selectNewQuestionRows,
   selectQuestionReminders,
@@ -577,9 +576,8 @@ export function createQuestionNotifications(
         remember(row, waitingKeys);
         continue;
       }
-      // Rule 13: a workspace snoozed for today is not announced at all. It is not remembered,
-      // so the still-waiting question can be announced once the local day has passed.
-      if (questionNudgeSnoozed(row.workspaceId, settings.snoozes, scanDay)) continue;
+      // Rule 13: a workspace snooze holds reminders only. The first notification for a new
+      // waiting question is still sent; the snooze is applied when reminders are selected.
       candidates.push(row);
     }
     const fresh = selectNewQuestionRows(candidates, {

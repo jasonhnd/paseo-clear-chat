@@ -236,22 +236,22 @@
  *     is not sent while the local clock is inside the window (a window that starts after it
  *     ends crosses midnight). The first notification is not affected. When the window ends,
  *     nothing is replayed: the next scan that finds a due reminder sends one merged message.
- *     Snooze: the unanswered list offers "Snooze today" per row. Tapping it stores
+ *     Snooze: the unanswered list offers "No more reminders today" per row. Tapping it stores
  *     `preferences.questionNudgeSnoozes` as `{ workspaceId, day }` for the local date; the
- *     daemon suppresses every question notification (first and reminder) in that workspace
- *     while the day matches, and the entry stops matching after local midnight. The button
- *     lives in the list because `client.onNotificationOpen` receives only an event and
- *     navigation actions; it has no rendering surface for a button. The master switch
- *     (rule 8) off stops reminders too. A reminder send follows rule 9: `sent`/`deduplicated`
- *     count, any other answer is logged and retried by a later scan, and after two failed
- *     attempts that level is given up.
- *     Known limitations: a workspace snooze hides new questions in that workspace until
- *     midnight; a reminder that was actually delivered but timed out may be sent again by a
- *     later scan after the host's 60-second window; a conversation the scan does not read
- *     this time (outside the 40-conversation window, unchecked, or not naming a workspace)
- *     gets no reminder until a later read; and a card dismissed with "Not options" before a
- *     daemon restart can still be reminded afterwards, because the stored dismissal is keyed
- *     by the page's reply instant, which the replay rewrites.
+ *     daemon suppresses reminders in that workspace while the day matches, and the entry
+ *     stops matching after local midnight. The first question notification is not affected:
+ *     a new waiting question in a snoozed workspace is still announced, and only its
+ *     reminder ladder is held. The button lives in the list because
+ *     `client.onNotificationOpen` receives only an event and navigation actions; it has no
+ *     rendering surface for a button. The master switch (rule 8) off stops reminders too. A
+ *     reminder send follows rule 9: `sent`/`deduplicated` count, any other answer is logged
+ *     and retried by a later scan, and after two failed attempts that level is given up.
+ *     Known limitations: a reminder that was actually delivered but timed out may be sent
+ *     again by a later scan after the host's 60-second window; a conversation the scan does
+ *     not read this time (outside the 40-conversation window, unchecked, or not naming a
+ *     workspace) gets no reminder until a later read; and a card dismissed with "Not options"
+ *     before a daemon restart can still be reminded afterwards, because the stored dismissal
+ *     is keyed by the page's reply instant, which the replay rewrites.
  */
 
 /** One scan about every minute (rule 10). */

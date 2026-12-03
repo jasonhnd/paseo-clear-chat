@@ -394,7 +394,7 @@ test("nudge: a snoozed workspace is quiet today and comes back after local midni
   assert.equal(sent.length, 2, "the snooze expired at local midnight");
 });
 
-test("nudge: a snooze today suppresses a first notification until the next local day", async () => {
+test("nudge: a snooze today leaves the first notification alone and only holds reminders", async () => {
   const firstAt = localAt(0, 23, 0);
   const entries = [conversation("agent-a", {
     updatedAt: new Date(localAt(0, 22, 55)).toISOString(),
@@ -410,10 +410,13 @@ test("nudge: a snooze today suppresses a first notification until the next local
     }),
   });
   await instance.runOnce();
-  assert.equal(sent.length, 0, "the workspace is snoozed for the rest of this day");
+  assert.equal(sent.length, 1, "the first notification is not affected by the snooze");
+  when.advance(30 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 1, "no reminder while the workspace is snoozed today");
   when.set(localAt(1, 0, 1));
   await instance.runOnce();
-  assert.equal(sent.length, 1, "the waiting question is announced once the snooze has expired");
+  assert.equal(sent.length, 2, "the waiting question is reminded once the snooze has expired");
 });
 
 test("nudge: the master switch off stops both the first notification and the reminder", async () => {

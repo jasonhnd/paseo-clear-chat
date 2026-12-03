@@ -167,8 +167,8 @@
       "stale": "The last refresh failed; this may not be current.",
       "collapse": "Collapse unanswered questions",
       "expand": "Expand unanswered questions",
-      "snooze": "Snooze today",
-      "snoozed": "Snoozed today"
+      "snooze": "No more reminders today",
+      "snoozed": "Reminders off for today"
     },
     "search": {
       "placeholder": "Search what I said",

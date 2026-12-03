@@ -797,7 +797,7 @@ export function registerUnansweredQuestions(
           askedAt: row.askedAt,
           questionCount: row.questionCount,
           firstQuestionTitle: row.firstQuestionTitle,
-          // Rule 13: the unanswered list's "Snooze today" needs the workspace id.
+          // Rule 13: the unanswered list's "No more reminders today" needs the workspace id.
           workspaceId: row.workspaceId ?? null,
         })),
         unchecked: scan.unchecked,
