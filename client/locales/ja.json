@@ -22,6 +22,10 @@
       "label": "質問に至った経緯をカードの上に表示",
       "description": "この返信の前にあなたが送った最後のメッセージと、このターンに行ったこと。コンパクト表示では最後のメッセージだけを表示します。"
     },
+    "lastDecision": {
+      "label": "同じ質問に前回どう答えたかを表示",
+      "description": "同じプロジェクトの直近 90 日で同じ質問を探します。表示するのは前回の回答という事実で、提案ではありません。"
+    },
     "answerReceipt": {
       "label": "エージェントが回答を受け取ったかを表示",
       "description": "送信済みのカードの下に、送信済み・受け取り時刻・10 分間新しい動きがないことを表示します。"
@@ -105,7 +109,14 @@
     "receiptOpen": "会話を開く",
     "receiptError": "エージェントがエラーを報告しました",
     "receiptClosed": "この会話は閉じられています",
-    "receiptDismiss": "通知を閉じる"
+    "receiptDismiss": "通知を閉じる",
+    "lastTime": "前回（{{date}}、「{{title}}」）：{{letter}} — {{text}}",
+    "lastTimeDifferent": "前回と違う選択です",
+    "lastTimeExpand": "前回の質問と選択肢を表示",
+    "lastTimeCollapse": "前回の質問と選択肢を閉じる",
+    "lastTimeQuestion": "前回の質問",
+    "lastTimeChosen": "前回の回答：{{letter}}",
+    "lastTimeUntitled": "無題の会話"
   },
   "answerStyle": {
     "savedRepliesLabel": "よく使う回答",

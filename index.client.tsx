@@ -26,6 +26,8 @@ import {
 } from "./client/preferences";
 import { subscribeOptionSession } from "./client/option-session";
 import { formatReceiptTime, lastActivityTime, type AnswerReceipt } from "./client/answer-receipt";
+import { setLastDecisionReader } from "./client/last-decision";
+import { decisionRecallRpc } from "./shared/decision-recall";
 
 /**
  * How often the plugin looks for the conversation in front of the user.
@@ -105,6 +107,9 @@ export default function contribute(client: PluginClientContext) {
 
 function registerClient(client: PluginClientContext) {
   setOptionSender((agentId, text) => client.paseo.agents.ref(agentId).send(text));
+  // The "last time" hint asks the daemon once per card open. A host without the RPC reports it
+  // as unavailable on the first call; the card then draws without the line.
+  setLastDecisionReader(input => client.rpc(decisionRecallRpc, input));
   // A connected client seeds a missing notification language with its own interface
   // language; a stored value is never overwritten here (rule 6). The seed waits for the
   // first settings read so it sees the stored value it must not replace, and a failed read
@@ -159,6 +164,7 @@ function registerClient(client: PluginClientContext) {
     stopUnansweredBadges();
     abortSendHolds();
     setOptionSender(null);
+    setLastDecisionReader(null);
     return stopMyMessagesScreen();
   };
 }

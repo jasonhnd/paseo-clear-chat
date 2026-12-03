@@ -9,6 +9,8 @@ import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choo
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
+import { useLastDecisions } from "../last-decision";
+import { LastDecisionHint } from "./last-decision-hint";
 import { questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
@@ -101,6 +103,24 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       lastActivityAt: lastActivityTime(agentActivity?.lastActivityAt),
     });
   }, [agentId, at, showAnswerReceipt, session?.sendState, session?.sentAt, status, agentActivity?.lastActivityAt]);
+  // The project identity is the agent's working directory from the host snapshot (`cwd`).
+  // A conversation whose snapshot has none never asks for a previous decision.
+  const project = useAgent(agentId, agent => agent.cwd) ?? null;
+  // One request per card open, carrying every question; a redraw reuses the cached answer.
+  const previousDecisions = useLastDecisions(
+    session && preferences.showLastDecision !== false && project
+      ? {
+        project,
+        agentId,
+        at,
+        questions: session.set.questions.map(item => ({
+          text: item.text,
+          options: item.options.map(option => ({ letter: option.letter, text: option.text })),
+        })),
+      }
+      : null,
+  );
+
   const root = useRef<HTMLElement | null>(null);
   const mountedFocusKey = useRef(focusCardKey(agentId, at));
   mountedFocusKey.current = focusCardKey(agentId, at);
@@ -920,6 +940,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
           <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4 }}>{question.text}</Text>
+          {previousDecisions.get(index) ? (
+            <LastDecisionHint
+              match={previousDecisions.get(index)!}
+              chosenText={session.choices[index] === undefined || session.customConfirmed[index] !== undefined
+                ? undefined
+                : question.options.find(option => option.letter === session.choices[index])?.text}
+              tokens={tokens}
+            />
+          ) : null}
           {question.options.map(option => {
             const selected = session.choices[index] === option.letter;
             const [first, ...rest] = option.text.split("\n");

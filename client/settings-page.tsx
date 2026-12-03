@@ -242,6 +242,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           first={false}
         />
         <ToggleRow
+          title={t("settings.lastDecision.label")}
+          description={t("settings.lastDecision.description")}
+          value={preferences.showLastDecision !== false}
+          onChange={(showLastDecision) => updateEnhancerPreferences({ showLastDecision })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
           title={t("settings.answerReceipt.label")}
           description={t("settings.answerReceipt.description")}
           value={preferences.showAnswerReceipt !== false}

@@ -22,6 +22,10 @@
       "label": "在卡片上方显示这个问题是怎么问出来的",
       "description": "显示这条回复之前你发的最后一条消息，以及这一轮做了什么。窄屏只显示最后一条消息。"
     },
+    "lastDecision": {
+      "label": "显示上次我是怎么答同一道题的",
+      "description": "只在同一个项目的最近 90 天里找同一道题。显示的是当时的选择，是事实，不是建议。"
+    },
     "answerReceipt": {
       "label": "显示 agent 是否已接上我的回答",
       "description": "在已发出的卡片下显示：已发送、已接上及时间，或十分钟没有新活动。"
@@ -105,7 +109,14 @@
     "receiptOpen": "打开对话",
     "receiptError": "agent 报了错",
     "receiptClosed": "这个对话已关闭",
-    "receiptDismiss": "关闭回执"
+    "receiptDismiss": "关闭回执",
+    "lastTime": "上次（{{date}}，「{{title}}」）：{{letter}} — {{text}}",
+    "lastTimeDifferent": "和上次的选择不同",
+    "lastTimeExpand": "查看当时的原题与选项",
+    "lastTimeCollapse": "收起当时的原题与选项",
+    "lastTimeQuestion": "当时的原题",
+    "lastTimeChosen": "你当时的选择：{{letter}}",
+    "lastTimeUntitled": "未命名对话"
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",

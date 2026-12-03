@@ -22,6 +22,10 @@
       "label": "Show what led to the question above the card",
       "description": "The last message you sent before the reply, and what that turn did. The compact sheet shows the last message only."
     },
+    "lastDecision": {
+      "label": "Show how I answered the same question last time",
+      "description": "Looks for the same question in the same project within the last 90 days. It shows an earlier answer as a fact, never as advice."
+    },
     "answerReceipt": {
       "label": "Show whether the agent picked up my answer",
       "description": "Under a sent card: sent, picked up with the time, or no new activity for ten minutes."
@@ -105,7 +109,14 @@
     "receiptOpen": "Open conversation",
     "receiptError": "The agent reported an error",
     "receiptClosed": "This conversation is closed",
-    "receiptDismiss": "Dismiss the receipt"
+    "receiptDismiss": "Dismiss the receipt",
+    "lastTime": "Last time ({{date}}, “{{title}}”): {{letter}} — {{text}}",
+    "lastTimeDifferent": "Different from last time",
+    "lastTimeExpand": "Show the earlier question and options",
+    "lastTimeCollapse": "Hide the earlier question and options",
+    "lastTimeQuestion": "Earlier question",
+    "lastTimeChosen": "Your answer then: {{letter}}",
+    "lastTimeUntitled": "Untitled conversation"
   },
   "answerStyle": {
     "savedRepliesLabel": "Saved replies",

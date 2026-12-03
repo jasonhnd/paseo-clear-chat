@@ -71,6 +71,7 @@ export async function listHistoryConversations(
         // An archive stamp that cannot be read still means archived: it must not re-enter scope.
         archivedAt: agent.archivedAt ? (Number.isFinite(archived) ? archived : 0) : null,
         status: typeof agent.status === "string" ? agent.status : null,
+        cwd: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null,
       });
     }
     if (!result.pageInfo?.hasMore) break;

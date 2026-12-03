@@ -41,6 +41,8 @@ export const preferenceOverridesSchema = z.object({
   sendHold: z.boolean().optional(),
   /** Show whether the agent picked the sent answer up; on unless stored off. */
   showAnswerReceipt: z.boolean().optional(),
+  /** The "last time you answered this" line on an answer card; on unless stored off. */
+  showLastDecision: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
   /** Sidebar unanswered counts; on unless stored off. */

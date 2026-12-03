@@ -78,12 +78,30 @@ export interface ParsedAnswer {
   bare: boolean;
 }
 
+/**
+ * The card question as it was shown. Kept beside the answer so a later card can recognise the
+ * same question and reopen what it asked; the ledger's own display uses the short
+ * `questionTitle`, and this copy is never rewritten from the current reply.
+ */
+export interface DecisionQuestion {
+  /** The question text, as the card showed it above its options. */
+  text: string;
+  options: Array<{ letter: string; text: string }>;
+}
+
 /** A decision as the archive stores it, before its key is computed. */
 export interface DecisionRow {
   /** Milliseconds since the epoch of the person's message. */
   at: number;
   /** The conversation the message belongs to. */
   agentId: string;
+  /**
+   * The agent's working directory from the host snapshot (`PluginAgentSnapshot.cwd`). This is
+   * the project identity the "last time" hint matches on. Null when the caller had no
+   * snapshot; such a record never matches. Optional absence also marks records written
+   * before the field existed.
+   */
+  project?: string | null;
   title: string | null;
   /** The host's message identity when the timeline carried one. */
   messageId: string | null;
@@ -96,6 +114,8 @@ export interface DecisionRow {
   letter: string;
   /** The option's own text, or a custom answer's body. Null when unmatched. */
   optionText: string | null;
+  /** The question as the card showed it, for the "last time" hint. Null when unmatched. */
+  cardQuestion?: DecisionQuestion | null;
   /** The person's note in parentheses, or the prose they added after the answer. */
   note: string | null;
   source: DecisionSource;
@@ -118,6 +138,8 @@ export interface ExchangeInput {
   messageText: string;
   at: number;
   agentId: string;
+  /** The agent's cwd from the host snapshot; the project identity for the recall hint. */
+  project?: string | null;
   title: string | null;
   messageId: string | null;
 }
@@ -336,6 +358,7 @@ function unmatchedWithoutCard(parsed: ParsedAnswer, input: ExchangeInput): Decis
     rows.push({
       at: input.at,
       agentId: input.agentId,
+      project: input.project ?? null,
       title: input.title,
       messageId: input.messageId,
       question: part.number,
@@ -590,6 +613,7 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
   return resolved.map((part, index) => ({
     at: input.at,
     agentId: input.agentId,
+    project: input.project ?? null,
     title: input.title,
     messageId: input.messageId,
     question: part.question,
@@ -597,6 +621,12 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
     questionTitle: part.index >= 0 ? titles[part.index] ?? set.questions[part.index]!.title : null,
     letter: part.letter,
     optionText: part.optionText,
+    cardQuestion: part.index >= 0 && !part.unmatched
+      ? {
+        text: set.questions[part.index]!.text,
+        options: set.questions[part.index]!.options.map(option => ({ letter: option.letter, text: option.text })),
+      }
+      : null,
     // A note in parentheses belongs to its own answer; words typed after the whole run of
     // answers belong to the last one, not to every answer of the message.
     note: part.note ?? (index === last ? prose : null),

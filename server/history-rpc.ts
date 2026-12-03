@@ -14,6 +14,7 @@ import { backfillStatus } from "./decision-backfill";
 import { collectDecisions } from "./decision-scan";
 import { registerHistorySearch } from "./history-search";
 import { registerUnansweredQuestions } from "./unanswered-questions";
+import { registerDecisionRecall } from "./decision-recall";
 import { rememberPaseo } from "./paseo-handle";
 import { listHistoryConversations } from "./history-conversations";
 import { countDaysAndConversationMonths } from "./history-conversation-months";
@@ -213,6 +214,13 @@ export function registerHistoryHandlers(
   // directory and one latest timeline page per candidate, and a host that refuses it keeps
   // the calendar and search working.
   registerUnansweredQuestions(server, {
+    now: options.now,
+    log,
+  });
+  // The "last time" hint is another additive read over the same decision archive. A host that
+  // refuses it keeps every other surface; the card then draws without the line.
+  registerDecisionRecall(server, {
+    archive,
     now: options.now,
     log,
   });
