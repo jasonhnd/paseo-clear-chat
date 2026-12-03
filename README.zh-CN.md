@@ -1,4 +1,4 @@
-<p align="right"><a href="README.md">English</a> | <b>简体中文</b> | <a href="README.ja.md">日本語</a></p>
+<p align="right"><a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.md">English</a> | <b>简体中文</b> | <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.ja.md">日本語</a></p>
 
 <p align="center">
   <img width="96" height="96" alt="Clear Chat 图标" src="images/icon.png">
@@ -45,7 +45,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.3
 paseo plugin update clear-chat --ref v0.18.2.3 --yes
 ```
 
-旧版 Paseo、回退和从 Beautiful Chat 迁移，见[使用指南](docs/GUIDE.zh-CN.md#安装)。
+旧版 Paseo、回退和从 Beautiful Chat 迁移，见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#安装)。
 
 <details>
 <summary><b>还在用旧版 Paseo（0.13 或 0.12）</b></summary>
@@ -62,7 +62,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.13.2.2
 paseo plugin update clear-chat --ref v0.13.2.2 --yes
 ```
 
-还在用 Paseo 0.12 的，改装 Clear Chat 0.12.0.1；命令和回退办法见[使用指南](docs/GUIDE.zh-CN.md#安装)。
+还在用 Paseo 0.12 的，改装 Clear Chat 0.12.0.1；命令和回退办法见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#安装)。
 
 </details>
 
@@ -113,17 +113,17 @@ paseo plugin update clear-chat --ref v0.13.2.2 --yes
 
 ## 设置
 
-开关都在 **Settings → Plugins → Clear Chat** 里：答题卡、5 秒撤销、通知与再提醒、侧栏未答数、卡片上方的来龙去脉、答完的回执、上次怎么答的。除了 **2 小时后再提醒一次** 默认关，其余开关默认都开。设置存在主机上，连到这台主机的客户端共用。完整表格见[使用指南](docs/GUIDE.zh-CN.md#设置)。
+开关都在 **Settings → Plugins → Clear Chat** 里：答题卡、5 秒撤销、通知与再提醒、侧栏未答数、卡片上方的来龙去脉、答完的回执、上次怎么答的。除了 **2 小时后再提醒一次** 默认关，其余开关默认都开。设置存在主机上，连到这台主机的客户端共用。完整表格见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#设置)。
 
 ## 更多
 
-- [使用指南](docs/GUIDE.zh-CN.md)：答题卡和 **我说的话** 的详细用法、设置全表、安装细节
-- [已知限制](docs/GUIDE.zh-CN.md#已知限制)
-- [隐私与主机上的数据](docs/GUIDE.zh-CN.md#隐私与主机上的数据)
-- [大家常问的问题](docs/GUIDE.zh-CN.md#大家常问的问题)
-- [常见问题（排障）](docs/GUIDE.zh-CN.md#常见问题)
-- [从 Beautiful Chat 升级](docs/GUIDE.zh-CN.md#从-beautiful-chat-升级)
-- [更新记录](CHANGELOG.md)
+- [使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md)：答题卡和 **我说的话** 的详细用法、设置全表、安装细节
+- [已知限制](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#已知限制)
+- [隐私与主机上的数据](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#隐私与主机上的数据)
+- [大家常问的问题](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#大家常问的问题)
+- [常见问题（排障）](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#常见问题)
+- [从 Beautiful Chat 升级](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#从-beautiful-chat-升级)
+- [更新记录](https://github.com/jasonhnd/paseo-clear-chat/blob/main/CHANGELOG.md)
 - [反馈问题](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose)
 - [许可（MIT）](LICENSE)
 

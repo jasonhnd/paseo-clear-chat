@@ -1,4 +1,4 @@
-<p align="right"><a href="GUIDE.md">English</a> | <a href="GUIDE.zh-CN.md">简体中文</a> | <b>日本語</b></p>
+<p align="right"><a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md">English</a> | <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md">简体中文</a> | <b>日本語</b></p>
 
 <p align="center">
   <img width="72" height="72" alt="Clear Chat のアイコン" src="../images/icon.png">
@@ -6,7 +6,7 @@
 
 <h1 align="center">Clear Chat ガイド</h1>
 
-<p align="center">回答カード、<b>自分の発言</b>、設定の使い方と、インストールの詳細、既知の制限、よくある質問。短い紹介は <a href="../README.md">README</a> にあります。</p>
+<p align="center">回答カード、<b>自分の発言</b>、設定の使い方と、インストールの詳細、既知の制限、よくある質問。短い紹介は <a href="https://github.com/jasonhnd/paseo-clear-chat/blob/main/README.md">README</a> にあります。</p>
 
 ## 回答カード
 
@@ -391,7 +391,7 @@ Clear Chat 自身の文字は Paseo のアプリの言語（英語、簡体字�
 
 **プラグインを外すと設定はどうなりますか？** プラグインと一緒に削除されます。先にバックアップしてください。[Beautiful Chat からのアップグレード](#beautiful-chat-からのアップグレード) を見てください。
 
-**会話はどこかに送られますか？** 自分で送る答え以外は送られません。その答えは、手で打ったメッセージと同じように Paseo を通ります。全文は [OVERVIEW](../OVERVIEW.md) にあります。
+**会話はどこかに送られますか？** 自分で送る答え以外は送られません。その答えは、手で打ったメッセージと同じように Paseo を通ります。全文は [OVERVIEW](https://github.com/jasonhnd/paseo-clear-chat/blob/main/OVERVIEW.md) にあります。
 
 ## トラブルシューティング
 
@@ -487,7 +487,7 @@ Clear Chat で変えた設定は Beautiful Chat には戻りません。バッ�
 
 ## 問題の報告
 
-不具合や要望は [GitHub の Issue](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose) で知らせてください。設定画面のいちばん下にある **問題を報告** からも開けます。リリースごとの変更は [変更履歴](../CHANGELOG.md) にまとめています。
+不具合や要望は [GitHub の Issue](https://github.com/jasonhnd/paseo-clear-chat/issues/new/choose) で知らせてください。設定画面のいちばん下にある **問題を報告** からも開けます。リリースごとの変更は [変更履歴](https://github.com/jasonhnd/paseo-clear-chat/blob/main/CHANGELOG.md) にまとめています。
 
 不具合フォームでは、画面の問題について、個人情報を除いたスクリーンショットか動画の提出を求めています。提出できない場合は理由を記入してください。画面以外の問題で画像が不要な場合は `N/A — not a UI issue` と記入してください。インストール済みの製品バージョンが分かる場合は記入してください。機能の要望フォームでは、使う場面と期待する結果を尋ねます。GitHub フォームの実際の表示と送信は未確認です。
 
@@ -495,7 +495,7 @@ Clear Chat で変えた設定は Beautiful Chat には戻りません。バッ�
 
 Clear Chat は [Beautiful Chat](https://github.com/ABorakati/beautiful-chat)（作者 ABorakati）をもとに、MIT ライセンスで作っています。元の著作権表示は [LICENSE](../LICENSE) に残しています。
 
-開発者向けのビルド手順と構成は [docs/DEVELOPMENT.md](DEVELOPMENT.md)（英語）にあります。
+開発者向けのビルド手順と構成は [docs/DEVELOPMENT.md](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/DEVELOPMENT.md)（英語）にあります。
 
 ## ライセンス
 
