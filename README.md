@@ -85,8 +85,6 @@ Each workspace row in the sidebar shows how many conversations are waiting for y
 
 After you send, the button turns into a short receipt: **Sent**, then **Picked up at 13:24** once the agent starts on your answer. If nothing happens for ten minutes, it says **No new activity for 10 minutes** and offers **Open conversation**.
 
-<img width="800" alt="The receipt above the message box after an answer is sent" src="docs/images/readme/receipt.png">
-
 ### How you answered last time
 
 When the same question comes back in the same project, a grey line under it shows your earlier answer, for example **Last time (Dec 3, “Release plan”): B — SQLite, one file**. Press it to see the earlier question and all its options; nothing is preselected.
