@@ -242,6 +242,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           first={false}
         />
         <ToggleRow
+          title={t("settings.answerReceipt.label")}
+          description={t("settings.answerReceipt.description")}
+          value={preferences.showAnswerReceipt !== false}
+          onChange={(showAnswerReceipt) => updateEnhancerPreferences({ showAnswerReceipt })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
           title={t("settings.unansweredCounts.label")}
           description={t("settings.unansweredCounts.description")}
           value={preferences.showUnansweredCounts !== false}

@@ -18,7 +18,7 @@ Clear Chat is a Paseo plugin for the answer card, the question notification and 
 
 `index.server.ts` checks for `registerSettings` and `handle`, copies a Beautiful Chat settings file on first start when Clear Chat has none (`server/settings-migration.ts`), registers the host settings schema in `shared/settings.ts`, and starts the question-notification loop. That loop reuses the unanswered-questions scan (`server/unanswered-questions.ts`), sends through `server.notifications.send`, and keeps its identity set in the plugin data directory (`server/question-notification-state.ts`). A turn-end hook schedules one extra scan; child and background agents do not. `stop()` ends the loop and forbids a send from a scan already running. Startup does not delete plugin-data files.
 
-The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the five-second-undo switch, the question-notification switch, the what-led-to-the-question switch, the sidebar-count switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard`, `sendHold`, `showQuestionNotifications`, `showAnswerContext` or `showUnansweredCounts` is absent, the default in `client/preferences.ts` is on. A stored value wins.
+The settings schema still accepts keys from the old conversation view. The settings page (`client/settings-page.tsx`) renders the answer-card switch, the five-second-undo switch, the question-notification switch, the what-led-to-the-question switch, the answer-receipt switch, the sidebar-count switch, saved replies, the installed version, and **Report a problem**. When `showAnswerCard`, `sendHold`, `showQuestionNotifications`, `showAnswerContext`, `showAnswerReceipt` or `showUnansweredCounts` is absent, the default in `client/preferences.ts` is on. A stored value wins.
 
 `client/unanswered-badges.ts` is the one shared count source. It asks `history.unanswered` once at client start, once a minute while the plugin is loaded, and once after a turn ends, then maps each row's agent to a workspace from the agent directory. `client/components/unanswered-badges.tsx` renders one `WorkspaceRowBadge` per workspace row (the waiting-conversation count, hidden at zero) and the total in the "What I said" row's `trailing` slot. The "What I said" block subscribes to the same store, so an open page adds no second poll; every reader costs one RPC, and a failed or partial scan keeps the conversations it could not check. See the header comment of `client/unanswered-badges.ts` for the rules and limits.
 
@@ -47,6 +47,7 @@ clear-chat/
   client/components/my-messages-decision-week.tsx
   client/option-questions.ts
   client/option-session.ts
+  client/answer-receipt.ts  # post-send receipt rules and its one shared timer
   client/answer-feed.ts
   client/answer-context.ts   # asked + turn lines above the card
   client/locales/            # en, zh-CN, ja
@@ -101,6 +102,10 @@ The week reads the same `history.day` method the day list already uses, once per
 An empty settled week says nothing has been decided and disables both copy controls.
 
 Known limits: the week is assembled from up to seven day reads, so moving between weeks costs up to seven archive reads; the exports carry only what the day answers returned, so a failed day or a conversation the day read could not reach is missing from the copy while the panel says the list may be short; Markdown flattens line breaks; the CSV header stays in English because the column names are a fixed contract; a decision whose question could not be matched keeps its letter and note and leaves the question and option empty.
+## Answer receipt
+
+`client/answer-receipt.ts` keeps one line where the answer button was: `Sent`, `Picked up at HH:MM`, `No new activity for 10 minutes`, or the agent's own `error` / `closed` state. The rules and their known limits live in that file's header comment; read it before changing the receipt. The receipt starts only at `option-session`'s `sent`, uses the saved `sentAt` as its reference, and follows the agent snapshot's `status` and `lastActivityAt` — it never reads the timeline and is not persisted. An agent that was already running when the answer left is not counted as a pickup. After a pickup the strip hides ten seconds later; the quiet state stays with `Open conversation` until new activity, the close control, or a newer answer card takes the pill. The composer pin observes the focused conversation and keeps the pill after a send, so the receipt is visible without opening the card; a newer answer card turns the same pill back into the answer button. Every tracked card shares one timer, armed for the earliest quiet or pickup-hide deadline. `Open conversation` focuses the conversation's composer through `useComposers`. With the answer-receipt switch off, a sent card leaves no button, as before. The receipt is not in the chat transcript.
+
 
 ## Version files
 

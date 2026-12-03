@@ -11,6 +11,7 @@ import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
+import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
 import { optionShortName } from "../option-short-name";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -21,8 +22,18 @@ interface Composer {
   readonly prompt: string;
   readonly selection?: { readonly start: number };
   insertText(text: string): void;
+  /** Puts the cursor in the conversation's composer; the host opens the tab when needed. */
+  focus?(): Promise<void> | void;
 }
 const useComposers = (pluginClient as unknown as { useComposers?: (selector: { agentId: string }) => readonly Composer[] }).useComposers;
+
+/** Two reads of the same agent are equal while its status and last activity stay put. */
+function sameAgentActivity(
+  left: { status: string | null; lastActivityAt: string | null } | null,
+  right: { status: string | null; lastActivityAt: string | null } | null,
+): boolean {
+  return left?.status === right?.status && left?.lastActivityAt === right?.lastActivityAt;
+}
 
 const pendingSendFocusAgents = new Map<string, number>();
 const focusCardKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
@@ -75,7 +86,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const session = useOptionSession(agentId, at);
   const context = useCardContext(agentId, at);
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
-  const status = useAgent(agentId, agent => agent.status);
+  const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
+  const status = agentActivity?.status ?? null;
+  // The card feeds the shared receipt store while it is open; the composer pin keeps
+  // feeding it after the send. The store owns the single timer, not this card.
+  const showAnswerReceipt = preferences.showAnswerReceipt !== false;
+  useEffect(() => {
+    if (!showAnswerReceipt) return;
+    observeAnswerReceipt({
+      agentId, at,
+      sendState: session?.sendState ?? "idle",
+      sentAt: session?.sentAt,
+      status,
+      lastActivityAt: lastActivityTime(agentActivity?.lastActivityAt),
+    });
+  }, [agentId, at, showAnswerReceipt, session?.sendState, session?.sentAt, status, agentActivity?.lastActivityAt]);
   const root = useRef<HTMLElement | null>(null);
   const mountedFocusKey = useRef(focusCardKey(agentId, at));
   mountedFocusKey.current = focusCardKey(agentId, at);
@@ -1026,7 +1051,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {session.error ? <Text testID="option-send-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.error", { reason: session.error })}</Text> : null}
       </View>
       {pinnedPopover ? null : savedRepliesRow}
-      {readOnly ? <View style={{ padding: 16, borderTopWidth: 1, borderColor: tokens.border }}><Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text></View> : (() => {
+      {readOnly ? <View style={{ padding: 16, borderTopWidth: 1, borderColor: tokens.border }}>
+        <Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text>
+      </View> : (() => {
         const sendButton = <Pressable {...focusProps("option-send")} testID="option-send" accessibilityRole="button" accessibilityState={{ disabled: sendDisabled }} disabled={sendDisabled} focusable={!sendDisabled} onPress={() => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || sendDisabled) return;

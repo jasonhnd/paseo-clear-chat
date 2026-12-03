@@ -22,6 +22,10 @@
       "label": "Show what led to the question above the card",
       "description": "The last message you sent before the reply, and what that turn did. The compact sheet shows the last message only."
     },
+    "answerReceipt": {
+      "label": "Show whether the agent picked up my answer",
+      "description": "Under a sent card: sent, picked up with the time, or no new activity for ten minutes."
+    },
     "unansweredCounts": {
       "label": "Show unanswered counts in the sidebar",
       "description": "Counts the lettered questions still waiting in each workspace's conversations. It refreshes on start, once a minute while the app is open, and when a turn ends."
@@ -94,7 +98,14 @@
       "plan": "Plan: {{text}}",
       "expand": "Show the full message",
       "collapse": "Collapse the message"
-    }
+    },
+    "receiptSent": "Sent",
+    "receiptPickedUp": "Picked up at {{time}}",
+    "receiptQuiet": "No new activity for 10 minutes",
+    "receiptOpen": "Open conversation",
+    "receiptError": "The agent reported an error",
+    "receiptClosed": "This conversation is closed",
+    "receiptDismiss": "Dismiss the receipt"
   },
   "answerStyle": {
     "savedRepliesLabel": "Saved replies",

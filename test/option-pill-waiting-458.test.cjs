@@ -186,7 +186,7 @@ test("a continued card stays editable and on the button when another plain messa
   assert.equal(f.live().length, 1);
 });
 
-test("sending from a continued card removes the button", async t => {
+test("sending from a continued card leaves no stale receipt when a newer reply exists", async t => {
   const f = pillHarness(t);
   f.data[f.session.answerDraftKey("a", 10)] = structuredClone(draft);
   replay(f);
@@ -197,9 +197,9 @@ test("sending from a continued card removes the button", async t => {
   await f.session.sendAnswer("a", 10);
   const sent = f.session.getOptionSessionAt("a", 10);
   assert.equal(sent.readOnly, true);
-  assert.equal(f.pill.currentPillCard("a"), null, "a sent card leaves no composer button");
+  assert.equal(f.pill.currentPillCard("a"), null, "a sent card no longer opens the answer card");
   await f.controller.refresh();
-  assert.equal(f.live().length, 0);
+  assert.equal(f.live().length, 0, "a newer reply means the sent card's strip would be stale");
   assert.equal(f.registrations[0].removed, true);
 });
 

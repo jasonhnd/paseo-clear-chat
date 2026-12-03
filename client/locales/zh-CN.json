@@ -22,6 +22,10 @@
       "label": "在卡片上方显示这个问题是怎么问出来的",
       "description": "显示这条回复之前你发的最后一条消息，以及这一轮做了什么。窄屏只显示最后一条消息。"
     },
+    "answerReceipt": {
+      "label": "显示 agent 是否已接上我的回答",
+      "description": "在已发出的卡片下显示：已发送、已接上及时间，或十分钟没有新活动。"
+    },
     "unansweredCounts": {
       "label": "在侧栏显示未回答的题数",
       "description": "统计各工作区对话中还没回答的字母题。启动时、应用打开期间每分钟一次、以及回合结束时都会刷新。"
@@ -94,7 +98,14 @@
       "plan": "计划：{{text}}",
       "expand": "展开完整消息",
       "collapse": "收起消息"
-    }
+    },
+    "receiptSent": "已发送",
+    "receiptPickedUp": "已接上 · {{time}}",
+    "receiptQuiet": "10 分钟没有新活动",
+    "receiptOpen": "打开对话",
+    "receiptError": "agent 报了错",
+    "receiptClosed": "这个对话已关闭",
+    "receiptDismiss": "关闭回执"
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",
