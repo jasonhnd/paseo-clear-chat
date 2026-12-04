@@ -15,11 +15,12 @@ import { mapRecalledLetters } from "../../shared/decision-recall";
 import { useDecisionsForAgent } from "../decisions-for-agent";
 import { ConversationDecisions } from "./conversation-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
-import { choiceLetters, questionNumber } from "../option-questions";
+import { answerCardText, choiceLetters, questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
 import { optionShortName } from "../option-short-name";
+import { cardMarkdown, InlineCardMarkdown, plainCardMarkdown } from "./inline-card-markdown";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
 // The answer card only reads the draft and inserts text for saved replies.
@@ -98,6 +99,10 @@ function scrollRowIntoView(node: HTMLElement | null): void {
   else if (row.bottom > view.bottom - fadeInset) next += row.bottom - (view.bottom - fadeInset) + 4;
   const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
   if (next !== scroller.scrollTop) scroller.scrollTop = Math.max(0, Math.min(next, max));
+}
+
+function isInlineLink(target: Element | undefined): boolean {
+  return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
 }
 
 export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, onDock }: {
@@ -981,6 +986,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (decisionsOpen || pickerOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const target = event.target as HTMLElement;
+      if (isInlineLink(target)) return;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
       if (event.key.length === 1 && (/^[a-h]$/i.test(event.key) || event.key.toUpperCase() === customLetter)) {
         // A held letter key repeats keydown; one physical press must tick once, not toggle back.
@@ -1008,6 +1014,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   } : {};
   const renderQuestion = (index: number, measure = false) => {
     const question = session.set.questions[index]!;
+    const display = answerCardText(question);
+    const markdownProps = { tokens, linkHint: t("answerCard.openLinkHint"), interactive: !measure };
     const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
     const customOpen = !!session.customOpen[index];
     const customConfirmed = session.customConfirmed[index];
@@ -1030,7 +1038,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-            <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1 }}>{question.text}</Text>
+            <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(display?.question ?? question.text)} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
           </View>
           {previous ? (
@@ -1045,19 +1053,34 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           ) : null}
           {question.options.map(option => {
             const selected = chosenLetters.includes(option.letter);
-            const [first, ...rest] = option.text.split("\n");
+            const [first, ...rest] = (display?.options[option.letter] ?? option.text).split("\n");
+            const main = cardMarkdown(first!);
+            const continuation = rest.length ? cardMarkdown(rest.join("\n")) : null;
+            const plain = plainCardMarkdown(main) + (continuation ? `\n${plainCardMarkdown(continuation)}` : "");
             const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: readOnly ? tokens.surface2 : selected ? tokens.accentBg : tokens.surface1 };
             const contents = <>
               {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
               <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
-              <View style={{ flex: 1 }}><Text style={label}>{first}</Text>{rest.length ? <Text style={muted}>{rest.join("\n")}</Text> : null}</View>
+              <View style={{ flex: 1, minWidth: 0 }} {...(Platform.OS === "web" ? { dataSet: { optionText: true } } : {})}>
+                <InlineCardMarkdown {...markdownProps} parts={main} style={label} />
+                {continuation ? <InlineCardMarkdown {...markdownProps} parts={continuation} style={muted} /> : null}
+              </View>
               {option.recommended ? <Text style={{ ...muted, color: readOnly ? tokens.foregroundMuted : recommendedBadgeColor(tokens), overflow: "hidden", borderRadius: 10, backgroundColor: readOnly ? "transparent" : tokens.accentBg, paddingHorizontal: 8, paddingVertical: 3 }}>{t("answerCard.recommended")}</Text> : null}
               {selected && !multi ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
             </>;
             const state = multi ? { checked: selected, disabled } : { selected, disabled };
             return readOnly
               ? <View key={option.letter} testID={measure ? undefined : `option-row-${option.letter}`} accessibilityState={multi ? { checked: selected, disabled: true } : { selected, disabled: true }} style={rowStyle}>{contents}</View>
-              : <Pressable key={option.letter} {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: option.text })} disabled={disabled} onPress={() => select(option.letter)} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
+              : <Pressable key={option.letter} {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: plain })} disabled={disabled} onPress={event => {
+                if (Platform.OS === "web") {
+                  const target = event?.target as unknown as Element | undefined;
+                  if (isInlineLink(target)) return;
+                  const text = target?.closest?.('[data-option-text]');
+                  const selection = text && globalThis.getSelection?.();
+                  if (selection && !selection.isCollapsed && text.contains(selection.anchorNode)) return;
+                }
+                select(option.letter);
+              }} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
           })}
           {(() => {
             const rowId = `option-row-${customLetter}`;
@@ -1125,12 +1148,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       const selected = i === index;
       const answered = isAnswered(i);
       const tabStyle = { ...stepStyle, backgroundColor: selected ? tokens.accentBg : "transparent" };
+      const questionText = answerCardText(q)?.question ?? q.text;
+      const plainQuestion = plainCardMarkdown(cardMarkdown(questionText));
       const props = {
         testID: id,
         accessibilityRole: "tab" as const,
         accessibilityState: { selected, disabled: navigationDisabled },
         accessibilityLabel: answered ? t("answerCard.questionPositionAnswered", { position: positionLabel(i) }) : positionLabel(i),
-        accessibilityHint: optionShortName(q.title, number(i)),
+        accessibilityHint: optionShortName(plainQuestion === questionText ? q.title : plainQuestion, number(i)),
       };
       const text = <Text style={{ ...label, color: selected ? tokens.foreground : tokens.foregroundMuted, fontWeight: selected ? "700" : "400", textAlign: "center" }}>
         {markedStep(`Q${number(i)}`, i, !inPicker)}

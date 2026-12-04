@@ -109,7 +109,7 @@ async function fixture(t, options = {}) {
   });
   t.after(async () => { h.unmount(); await h.dispose(); });
   const session = h.load("client/option-session.ts");
-  const publish = (agentId, time = at) => session.publishAssistantReply(agentId, { at: time, text: reply });
+  const publish = (agentId, time = at) => session.publishAssistantReply(agentId, { at: time, text: options.reply ?? reply });
   publish("a");
   await settle();
 
@@ -200,6 +200,21 @@ test("a wide card only offers docking while its conversation is visible in a pan
   assert.ok(f.byId(f.h.currentTree(), "option-dock"));
   f.setChatActive(false);
   assert.equal(f.byId(f.h.currentTree(), "option-dock"), undefined);
+});
+
+test("the dock renders the same inline Markdown as the ordinary card", async t => {
+  const source = "1) Which **build**?\nA. Keep `stable`\n  Read [the guide](https://example.com/guide)\nB. Wait\n\nReply: A";
+  const f = await fixture(t, { reply: source });
+  const popover = f.drawPopover();
+  f.byId(popover, "option-dock").props.onPress();
+  const panel = f.drawPanel();
+  for (const tree of [popover, panel]) {
+    const body = f.byId(tree, "option-question-content");
+    const row = f.byId(body, "option-row-A");
+    assert.doesNotMatch(f.h.text(body), /\*\*|`|\]\(/);
+    assert.equal(row.props.accessibilityLabel, "A: Keep stable\nRead the guide");
+    assert.equal(f.h.nodes(row, node => node.props.accessibilityRole === "link").length, 1);
+  }
 });
 
 test("a wide native tablet keeps the popover without offering a split", async t => {

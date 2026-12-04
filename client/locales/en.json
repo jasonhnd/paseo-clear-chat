@@ -92,6 +92,7 @@
   },
   "answerCard": {
     "optionLabel": "{{letter}}: {{text}}",
+    "openLinkHint": "Opens an external link",
     "other": "Other",
     "otherHint": "Write your own answer",
     "otherEmpty": "Write your answer first",

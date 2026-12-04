@@ -25,7 +25,7 @@ interface DesktopOpener {
   opener?: { openUrl?: (url: string) => unknown };
 }
 
-function allowed(url: string): boolean {
+export function isOpenableLink(url: string): boolean {
   try {
     return ALLOWED.has(new URL(url).protocol);
   } catch {
@@ -34,7 +34,7 @@ function allowed(url: string): boolean {
 }
 
 export async function openLink(url: string): Promise<void> {
-  if (!allowed(url)) return;
+  if (!isOpenableLink(url)) return;
 
   try {
     if (Platform.OS === "web") {

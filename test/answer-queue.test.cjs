@@ -99,6 +99,28 @@ test("a live running update explains the disabled Send and advances after verify
   assert.deepEqual(q.sends, []);
 });
 
+test("the Answer queue renders Markdown and an option link does not choose or send", async t => {
+  const source = "1) Choose **now**?\nA. Check _today_\n  Run `verify` and read [the guide](https://example.com/guide).\nB. Wait\n\nReply: A";
+  const q = fixture(t, { reply: source });
+  await q.settle();
+  const body = q.one("option-question-content");
+  const row = q.one("option-row-A", body);
+  assert.doesNotMatch(q.h.text(body), /\*\*|`|\]\(/);
+  assert.equal(row.props.accessibilityLabel, "A: Check today\nRun verify and read the guide.");
+  const link = q.h.nodes(row, node => node.props.accessibilityRole === "link")[0];
+  let stopped = false;
+  link.props.onPress({ stopPropagation() { stopped = true; }, preventDefault() {} });
+  if (!stopped) row.props.onPress();
+  assert.equal(stopped, true);
+  assert.deepEqual(q.h.links, ["https://example.com/guide"]);
+  assert.deepEqual(q.sends, []);
+  assert.equal(q.one("option-send").props.disabled, true);
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
 test("an inconclusive running check preserves the draft and lets the reader continue", async t => {
   const agents = { amber: { status: "idle" } };
   const q = fixture(t, { agents });
