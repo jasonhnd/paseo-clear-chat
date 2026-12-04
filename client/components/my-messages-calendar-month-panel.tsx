@@ -96,6 +96,8 @@ export function MonthPanel({
     },
   ];
   const top = conversations;
+  // Larger labels need more vertical room than the compact ranking strip allows.
+  const wrapRanking = compact && tokens.textScale > 1;
 
   const row = (entry: ConversationMonthCount) => {
     const selected = entry.agentId === filterAgentId;
@@ -121,7 +123,8 @@ export function MonthPanel({
           borderWidth: 1,
           borderColor: selected ? tokens.accent : "transparent",
           backgroundColor: selected ? tokens.surface2 : "transparent",
-          maxWidth: compact ? 220 : undefined,
+          minHeight: wrapRanking ? 44 : undefined,
+          maxWidth: wrapRanking ? "100%" : compact ? 220 : undefined,
         }}
       >
         <Text style={{ ...body, fontSize: tokens.fs(13), flexShrink: 1 }} numberOfLines={1}>{title}</Text>
@@ -199,7 +202,9 @@ export function MonthPanel({
         </Text>
       ) : null}
       {top.length > 0 ? (
-        compact ? (
+        wrapRanking ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{top.map(row)}</View>
+        ) : compact ? (
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 34 }}>
             <View style={{ flexDirection: "row", gap: 6 }}>{top.map(row)}</View>
           </ScrollView>

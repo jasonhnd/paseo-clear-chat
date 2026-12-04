@@ -9,6 +9,7 @@ import { SettingsFailureNotice } from "./components/settings-failure-notice";
 import { openLink } from "./components/open-link";
 import { radius, buildThemeTokens, type ExtendedThemeTokens } from "./components/theme-tokens";
 import {
+  TEXT_SIZE_OPTIONS,
   retryEnhancerPreferences,
   updateEnhancerPreferences,
   useEnhancerPreferences,
@@ -43,8 +44,44 @@ const SAVED_REPLIES_BORDER = 1;
 const SAVED_REPLIES_VISIBLE_LINES = 4;
 const SAVED_REPLIES_MAX_LINES = 8;
 
-function savedRepliesHeight(lines: number): number {
-  return SAVED_REPLIES_LINE_HEIGHT * lines + SAVED_REPLIES_PADDING * 2 + SAVED_REPLIES_BORDER * 2;
+function savedRepliesHeight(lines: number, lineHeight: number): number {
+  return lineHeight * lines + SAVED_REPLIES_PADDING * 2 + SAVED_REPLIES_BORDER * 2;
+}
+
+function rowTypography(tokens: ExtendedThemeTokens) {
+  return {
+    title: { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14), fontWeight: "600" as const },
+    description: { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12), lineHeight: tokens.fs(17) },
+  };
+}
+
+const textSizeLabels = {
+  "0.9": "settings.textSize.small",
+  "1": "settings.textSize.default",
+  "1.15": "settings.textSize.large",
+  "1.3": "settings.textSize.extraLarge",
+} as const;
+
+function TextSizeRow({ value, tokens }: { value: number; tokens: ExtendedThemeTokens }) {
+  const { t } = useTranslation(messages);
+  const { title } = rowTypography(tokens);
+  return <View style={[styles.row, { borderTopColor: tokens.borderSubtle }]}>
+    <Text style={title}>{t("settings.textSize.label")}</Text>
+    <View testID="settings-text-size" role="group" accessibilityLabel={t("settings.textSize.label")} style={styles.textSizeOptions}>
+      {TEXT_SIZE_OPTIONS.map(option => {
+        const size = Number(option.value);
+        const selected = value === size;
+        return <Pressable key={option.value} testID={`settings-text-size-${option.value}`} accessibilityRole="button"
+          {...(Platform.OS === "web" ? { "aria-pressed": selected } : {})}
+          accessibilityState={{ selected }}
+          onPress={() => { if (!selected) void updateEnhancerPreferences({ textScale: size }); }}
+          style={[styles.textSizeOption, { borderColor: selected ? tokens.accent : tokens.border,
+            backgroundColor: selected ? tokens.accent : tokens.surface1 }]}>
+          <Text style={{ ...title, color: selected ? tokens.accentForeground : tokens.foreground }}>{t(textSizeLabels[option.value])}</Text>
+        </Pressable>;
+      })}
+    </View>
+  </View>;
 }
 
 function SavedRepliesEditor({ value, tokens }: { value: string[]; tokens: ExtendedThemeTokens }) {
@@ -53,10 +90,18 @@ function SavedRepliesEditor({ value, tokens }: { value: string[]; tokens: Extend
   const [draft, setDraft] = useState(joined);
   useEffect(() => { setDraft(joined); }, [joined]);
   const save = () => updateEnhancerPreferences({ savedReplies: draft.split(/\r?\n/).map(item => item.trim()).filter(Boolean) });
+  const { title, description } = rowTypography(tokens);
+  const lineHeight = tokens.fs(SAVED_REPLIES_LINE_HEIGHT);
+  const input = {
+    ...styles.savedRepliesInput,
+    fontSize: tokens.fs(SAVED_REPLIES_FONT_SIZE), lineHeight,
+    minHeight: savedRepliesHeight(SAVED_REPLIES_VISIBLE_LINES, lineHeight),
+    maxHeight: savedRepliesHeight(SAVED_REPLIES_MAX_LINES, lineHeight),
+  };
   return <View style={[styles.row, { borderTopColor: tokens.borderSubtle }]}>
-    <Text style={[styles.rowTitle, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>{t("answerStyle.savedRepliesLabel")}</Text>
-    <Text style={[styles.rowDescription, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}>{t("answerStyle.savedRepliesDescription")}</Text>
-    <TextInput testID="saved-replies-input" accessibilityLabel={t("answerStyle.savedRepliesLabel")} accessibilityHint={t("answerStyle.savedRepliesDescription")} value={draft} onChangeText={setDraft} onBlur={() => { void save(); }} multiline autoCorrect={false} style={[styles.savedRepliesInput, { color: tokens.foreground, borderColor: tokens.border, fontFamily: tokens.fontUi }]} />
+    <Text style={title}>{t("answerStyle.savedRepliesLabel")}</Text>
+    <Text style={description}>{t("answerStyle.savedRepliesDescription")}</Text>
+    <TextInput testID="saved-replies-input" accessibilityLabel={t("answerStyle.savedRepliesLabel")} accessibilityHint={t("answerStyle.savedRepliesDescription")} value={draft} onChangeText={setDraft} onBlur={() => { void save(); }} multiline autoCorrect={false} style={[input, { color: tokens.foreground, borderColor: tokens.border, fontFamily: tokens.fontUi }]} />
   </View>;
 }
 
@@ -147,18 +192,14 @@ function ToggleRow({
   first?: boolean;
   pending?: boolean;
 }) {
+  const typography = rowTypography(tokens);
   return (
     <View style={[styles.row, styles.toggleRow, first ? styles.firstRow : null, { borderTopColor: tokens.borderSubtle }]}>
       <View style={styles.toggleText}>
-        <Text style={[styles.rowTitle, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
+        <Text style={typography.title}>
           {title}
         </Text>
-        <Text
-          style={[
-            styles.rowDescription,
-            { color: tokens.foregroundMuted, fontFamily: tokens.fontUi },
-          ]}
-        >
+        <Text style={typography.description}>
           {description}
         </Text>
       </View>
@@ -182,6 +223,9 @@ function QuietHoursEditor({
   const [draftEnd, setDraftEnd] = useState(end);
   useEffect(() => { setDraftStart(start); }, [start]);
   useEffect(() => { setDraftEnd(end); }, [end]);
+  const { title, description } = rowTypography(tokens);
+  const inputStyle = [styles.quietInput, { color: tokens.foreground, borderColor: tokens.border,
+    fontFamily: tokens.fontUi, fontSize: tokens.fs(13), width: 18 + Math.max(54, tokens.fs(54)) }];
   const save = () => {
     void updateEnhancerPreferences({
       questionNudgeQuietStart: draftStart.trim(),
@@ -190,10 +234,10 @@ function QuietHoursEditor({
   };
   return (
     <View style={[styles.row, { borderTopColor: tokens.borderSubtle }]}>
-      <Text style={[styles.rowTitle, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
+      <Text style={title}>
         {t("settings.questionNotifications.quietLabel")}
       </Text>
-      <Text style={[styles.rowDescription, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}>
+      <Text style={description}>
         {t("settings.questionNotifications.quietDescription")}
       </Text>
       <View style={styles.quietRow}>
@@ -206,9 +250,9 @@ function QuietHoursEditor({
           placeholder="22:00"
           maxLength={5}
           autoCorrect={false}
-          style={[styles.quietInput, { color: tokens.foreground, borderColor: tokens.border, fontFamily: tokens.fontUi }]}
+          style={inputStyle}
         />
-        <Text style={[styles.rowDescription, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}>–</Text>
+        <Text style={description}>–</Text>
         <TextInput
           testID="question-quiet-end"
           accessibilityLabel={t("settings.questionNotifications.quietEnd")}
@@ -218,7 +262,7 @@ function QuietHoursEditor({
           placeholder="08:00"
           maxLength={5}
           autoCorrect={false}
-          style={[styles.quietInput, { color: tokens.foreground, borderColor: tokens.border, fontFamily: tokens.fontUi }]}
+          style={inputStyle}
         />
       </View>
     </View>
@@ -241,6 +285,7 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
   );
   const [versionPrefix, versionSuffix] = t("settings.version", { version: "__VERSION__" }).split("__VERSION__");
   const notificationSentenceSpace = /^(?:zh|ja)(?:-|$)/i.test(locale ?? "") ? "" : " ";
+  const introDescription = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), lineHeight: tokens.fs(18) };
 
   return (
     <View {...hostFontEscape} style={[styles.container, { backgroundColor: tokens.surface0 }]}>
@@ -250,18 +295,16 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           { borderColor: tokens.borderSubtle, backgroundColor: tokens.surface1 },
         ]}
       >
-        <Text style={[styles.title, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
+        <Text style={{ color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(16), fontWeight: "700" }}>
           {t("settings.title")}
         </Text>
-        <Text
-          style={[styles.description, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}
-        >
+        <Text style={introDescription}>
           {t("settings.intro")}
         </Text>
-        <Text testID="installed-version" style={[styles.version, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}>
-          {versionPrefix}<Text style={[styles.versionValue, { color: tokens.foreground, fontFamily: tokens.fontMono }]}>{installedVersion ?? t("hub.unknown").replace(/^./, letter => letter.toUpperCase())}</Text>{versionSuffix}
+        <Text testID="installed-version" style={{ ...introDescription, fontSize: tokens.fs(11), marginTop: 8 }}>
+          {versionPrefix}<Text style={[styles.versionValue, { color: tokens.foreground, fontFamily: tokens.fontMono, fontSize: tokens.fs(13) }]}>{installedVersion ?? t("hub.unknown").replace(/^./, letter => letter.toUpperCase())}</Text>{versionSuffix}
         </Text>
-        <Text testID="installed-version-note" style={[styles.description, styles.versionNote, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}>
+        <Text testID="installed-version-note" style={[introDescription, styles.versionNote]}>
           {t("settings.versionNote")}
         </Text>
       </View>
@@ -283,6 +326,7 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           onChange={(showAnswerCard) => updateEnhancerPreferences({ showAnswerCard })}
           tokens={tokens}
         />
+        <TextSizeRow value={preferences.textScale} tokens={tokens} />
         <ToggleRow
           title={t("settings.sendHold.label")}
           description={t("settings.sendHold.description")}
@@ -385,7 +429,7 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           { borderColor: tokens.borderSubtle, backgroundColor: tokens.surfaceGlass },
         ]}
       >
-        <Text style={[styles.rowTitle, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
+        <Text style={rowTypography(tokens).title}>
           {t("settings.report")}
         </Text>
       </Pressable>
@@ -407,24 +451,18 @@ const styles = StyleSheet.create({
   },
   knob: { width: KNOB, height: KNOB, borderRadius: KNOB / 2 },
   intro: { padding: 14, borderWidth: 1, borderRadius: radius.card, gap: 4 },
-  title: { fontSize: 16, fontWeight: "700" },
-  description: { fontSize: 13, lineHeight: 18 },
-  version: { fontSize: 11, lineHeight: 18, marginTop: 8 },
-  versionValue: { fontSize: 13, fontWeight: "600" },
+  versionValue: { fontWeight: "600" },
   versionNote: { maxWidth: 380, marginTop: 4 },
   card: { borderWidth: 1, borderRadius: radius.card, overflow: "hidden" },
   row: { padding: 14, gap: 8, borderTopWidth: 1 },
   firstRow: { borderTopWidth: 0 },
-  rowTitle: { fontSize: 14, fontWeight: "600" },
-  rowDescription: { fontSize: 12, lineHeight: 17 },
-  quietRow: { flexDirection: "row", alignItems: "center", gap: 8 },
-  quietInput: { width: 72, borderWidth: 1, borderRadius: radius.block, paddingHorizontal: 8, paddingVertical: 5, fontSize: 13, textAlign: "center" },
+  textSizeOptions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  textSizeOption: { minHeight: 44, minWidth: 44, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 10, borderWidth: 1, borderRadius: radius.block },
+  quietRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+  quietInput: { borderWidth: 1, borderRadius: radius.block, paddingHorizontal: 8, paddingVertical: 5, textAlign: "center" },
   savedRepliesInput: {
     alignSelf: "stretch", minWidth: 0,
-    minHeight: savedRepliesHeight(SAVED_REPLIES_VISIBLE_LINES),
-    maxHeight: savedRepliesHeight(SAVED_REPLIES_MAX_LINES),
     borderWidth: SAVED_REPLIES_BORDER, borderRadius: radius.block,
     paddingHorizontal: 10, paddingVertical: SAVED_REPLIES_PADDING,
-    fontSize: SAVED_REPLIES_FONT_SIZE, lineHeight: SAVED_REPLIES_LINE_HEIGHT,
   },
 });

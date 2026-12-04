@@ -647,6 +647,35 @@ test("the screen renders progressive rows and queues Try again for an incomplete
   assert.equal(readIds(host).filter(id => id === "next").length, 1);
 });
 
+test("the 390 px today-only What I said view scales text and keeps wrapping touch-sized actions", async t => {
+  const title = "A conversation with a long title that can wrap on a phone";
+  const host = fakeHost([[agent("a", at(0, 11), { title })]]);
+  host.histories.set("a", [[message("A saved message", at(0, 9, 5), 1)]]);
+  const base = screenCase(t, host, { width: 390 });
+  const large = screenCase(t, host, { width: 390, preferences: { textScale: 1.3 } });
+  base.draw();
+  large.draw();
+  await settle();
+  const view = large.draw();
+  assert.equal(large.h.dimensions.width, 390);
+  assert.equal(large.h.nodes(view, node => node.props.horizontal === true).length, 0);
+  assert.equal(large.node(view, "summary").props.style.fontSize, 18);
+  const row = large.node(view, "row");
+  const heading = large.h.nodes(row, node => node.type === "Text" && large.h.text(node) === title)[0];
+  assert.equal(heading.props.style.fontSize, 15.5);
+  assert.equal(heading.props.style.minWidth, 0);
+  assert.equal(heading.props.numberOfLines, undefined);
+  for (const id of ["my-message-copy", "my-message-quote"]) {
+    const find = (h, tree) => h.nodes(tree, node => node.props.testID === id)[0];
+    const action = find(large.h, view);
+    assert.equal(action.props.style.minHeight, 44);
+    assert.equal(action.props.style.minHeight, find(base.h, base.draw()).props.style.minHeight);
+    assert.equal(large.h.nodes(action, node => node.type === "Text")[0].props.style.fontSize, 15.5);
+  }
+  assert.ok(large.h.nodes(view, node => node.props.style?.flexWrap === "wrap"
+    && large.h.nodes(node, child => child.props.testID === "my-message-copy").length).length);
+});
+
 test("the compact screen wraps titles, shows local times, and copies an original or explains image-only rows", async t => {
   const host = fakeHost([[agent("a", at(0, 11), { title: "A conversation with a long title that can wrap on a phone" }), agent("b", at(0, 10), { title: null })]]);
   const original = "  first line\r\nsecond line\r\nthird line\r\nfourth line  ";

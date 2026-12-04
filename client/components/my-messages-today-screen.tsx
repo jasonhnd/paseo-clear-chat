@@ -144,7 +144,7 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
                 style={{ gap: 3 }}
               >
                 <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                  <Text style={{ ...muted, flex: 1 }}>{title}</Text>
+                  <Text style={{ ...muted, flex: 1, minWidth: 0 }}>{title}</Text>
                   <Text style={muted}>{time}</Text>
                 </View>
                 <Text style={body} numberOfLines={3}>{label}</Text>

@@ -1050,7 +1050,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             const contents = <>
               {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
               <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
-              <View style={{ flex: 1 }}><Text style={label}>{first}</Text>{rest.length ? <Text style={muted}>{rest.join("\n")}</Text> : null}</View>
+              <View style={{ flex: 1, minWidth: 0 }}><Text style={label}>{first}</Text>{rest.length ? <Text style={muted}>{rest.join("\n")}</Text> : null}</View>
               {option.recommended ? <Text style={{ ...muted, color: readOnly ? tokens.foregroundMuted : recommendedBadgeColor(tokens), overflow: "hidden", borderRadius: 10, backgroundColor: readOnly ? "transparent" : tokens.accentBg, paddingHorizontal: 8, paddingVertical: 3 }}>{t("answerCard.recommended")}</Text> : null}
               {selected && !multi ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
             </>;
@@ -1230,7 +1230,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               const first = active.set.questions[active.activeQuestion]?.options[0];
               if (first) card?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`)?.focus({ preventScroll: true });
             }, 0);
-          }).catch(() => setResumeRetry(true)); }} style={{ minHeight: 44, justifyContent: "center" }}><Text>{t("answerCard.continueAnswering")}</Text></Pressable> : null}
+          }).catch(() => setResumeRetry(true)); }} style={{ minHeight: 44, justifyContent: "center" }}><Text style={{ ...label, fontSize: tokens.fs(14) }}>{t("answerCard.continueAnswering")}</Text></Pressable> : null}
           {resumeRetry ? <Text testID="option-resume-retry" accessibilityRole="alert">{t("answerCard.tryAgain")}</Text> : null}
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
           {!readOnly && !session.sending && session.sendState !== "sending" && !holding ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
@@ -1319,8 +1319,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             }
           };
           void sendAnswer(agentId, at, queue?.send).then(finishSend).catch(finishSend);
-        }} style={[{ minHeight: queue ? 50 : 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
-          <Text style={{ ...label, color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700", textAlign: queue ? "center" : undefined }} numberOfLines={queue ? 2 : undefined}>{queue
+        }} style={[{ minHeight: queue ? 50 : 44, maxWidth: "100%", flexShrink: 1, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
+          <Text style={{ ...label, maxWidth: "100%", color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700", textAlign: queue ? "center" : undefined }} numberOfLines={queue ? 2 : undefined}>{queue
             ? blockedLabel ?? (draftReady
               ? unansweredNumbers.some(question => question !== number(index))
                 ? t("answerQueue.confirmContinue", { question: number(index) })
@@ -1383,7 +1383,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         // secondary button's own width: at a larger text scale that squeeze let the
         // button overlap Send. With no shrink, the row's wrap moves the whole block
         // to its own line instead.
-        const partialContent = partialButton ? <>{sendButton}<View testID="option-partial-block" style={{ flexGrow: 1, flexShrink: 0, flexBasis: "auto", minWidth: 0 }}>
+        const partialContent = partialButton ? <>{sendButton}<View testID="option-partial-block" style={{ flexGrow: 1, flexShrink: 0, flexBasis: "auto", minWidth: 0, maxWidth: "100%" }}>
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{partialButton}</View>
         </View></> : null;
         const hintVisible = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined);

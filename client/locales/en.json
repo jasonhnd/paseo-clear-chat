@@ -4,6 +4,7 @@
     "agentArchived": "Conversation archived",
     "confirmContinue": "Confirm Q{{question}} and continue",
     "title": "Answer queue",
+    "keywords": { "answer": "answer", "question": "question", "queue": "queue" },
     "showList": "Waiting ({{count}}) ▾",
     "hideList": "Waiting ({{count}}) ▴",
     "loading": "Looking for questions…",
@@ -32,8 +33,15 @@
     "report": "Report a problem",
     "retry": "Retry",
     "answerCard": {
-      "label": "Show an answer card under replies that ask lettered questions",
-      "description": "Reload the chat to update existing replies."
+      "label": "Show an answer button above the message box",
+      "description": "It appears after a reply asks lettered questions; press it to open the answer card. Answered questions are recorded in What I said on the left."
+    },
+    "textSize": {
+      "label": "Text size",
+      "small": "Small",
+      "default": "Default",
+      "large": "Large",
+      "extraLarge": "Extra large"
     },
     "sendHold": {
       "label": "Hold sends for 5 seconds so you can undo",

@@ -54,7 +54,7 @@ function fixture(t, options = {}) {
       if (state.failure) throw new Error("offline");
       return { rows: state.rows, unchecked: state.unchecked, checkedConversations: state.rows.map(row => row.agentId), listedConversations: [...state.rows, ...state.unchecked].map(row => row.agentId), directoryPartial: false };
     } },
-    preferences: { sendHold: options.hold ?? false },
+    preferences: { sendHold: options.hold ?? false, textScale: options.textScale ?? 1 },
   });
   const session = h.load("client/option-session.ts");
   const Screen = h.load("client/components/answer-queue-screen.tsx").AnswerQueueScreen;
@@ -473,6 +473,30 @@ test("the compact queue exposes Q3 directly and uses the jump dialog for longer 
     assert.deepEqual(q.session.getOptionSessionAt("amber", FIRST).choices, {});
     assert.ok(q.one("option-send", q.one("answer-queue-footer")));
   }
+});
+
+test("the 390 px queue scales its controls and card without smaller targets or a horizontal list", async t => {
+  const base = fixture(t, { width: 390, reply: two });
+  const large = fixture(t, { width: 390, reply: two, textScale: 1.3 });
+  large.state.rows = [blue, { ...amber, title: "A long conversation title with enough words to fill the entire compact queue" }];
+  await base.settle();
+  await large.settle();
+  large.press("answer-queue-list-toggle");
+  large.press("option-row-A");
+  const tree = await large.settle();
+  assert.equal(large.h.dimensions.width, 390);
+  assert.ok(large.one("answer-queue-list", tree));
+  assert.equal(large.h.nodes(tree, node => node.props.horizontal === true).length, 0);
+  for (const [id, size] of [["answer-queue-list-toggle", 19.5], ["answer-queue-refresh", 17], ["option-send", 17]]) {
+    const node = large.one(id, tree);
+    const normal = base.one(id);
+    const minHeight = item => [item.props.style].flat().find(style => style?.minHeight).minHeight;
+    assert.equal(minHeight(node), minHeight(normal), id);
+    assert.ok(minHeight(node) >= 44, id);
+    assert.equal(large.h.nodes(node, child => child.type === "Text")[0].props.style.fontSize, size, id);
+  }
+  assert.equal(large.one("option-send-answered", tree).props.style[0].minHeight, 44);
+  assert.equal(large.one("option-send", tree).props.style[0].maxWidth, "100%");
 });
 
 test("the queue keeps touch-sized question steps and partial Send and names the missing question", async t => {

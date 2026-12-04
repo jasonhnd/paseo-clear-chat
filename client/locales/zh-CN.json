@@ -4,6 +4,7 @@
     "agentArchived": "对话已归档",
     "confirmContinue": "确认第 {{question}} 题并继续",
     "title": "答题队列",
+    "keywords": { "answer": "答题", "question": "问题", "queue": "队列" },
     "showList": "待答（{{count}}）▾",
     "hideList": "待答（{{count}}）▴",
     "loading": "正在查找待答问题…",
@@ -32,8 +33,15 @@
     "report": "报告问题",
     "retry": "重试",
     "answerCard": {
-      "label": "在包含字母选项问题的回复下显示回答卡片",
-      "description": "重新加载聊天以更新现有回复。"
+      "label": "在消息输入框上方显示答题按钮",
+      "description": "回复提出带字母选项的问题后，按钮就会出现。点击打开答题卡，已答的问题会记录在左侧的「我说的话」里。"
+    },
+    "textSize": {
+      "label": "字号",
+      "small": "小",
+      "default": "默认",
+      "large": "大",
+      "extraLarge": "特大"
     },
     "sendHold": {
       "label": "发送前留 5 秒撤销",
