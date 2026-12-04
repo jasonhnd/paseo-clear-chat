@@ -23,6 +23,7 @@ B No
 Reply with a letter for each.`;
 
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
+const inside = (h, root, id) => h.nodes(root, node => node.props.testID === id)[0];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function cardFixture(t, platform = "web") {
@@ -31,7 +32,7 @@ function cardFixture(t, platform = "web") {
   const s = h.load("client/option-session.ts");
   const Card = h.load("client/components/option-card.tsx").OptionCard;
   s.publishAssistantReply("a", { at: 10, text: reply });
-  const draw = () => h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens } });
+  const draw = (extra = {}) => h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, ...extra } });
   return { h, s, draw };
 }
 
@@ -48,8 +49,9 @@ test("the partial button appears only between one answer and all of them", t => 
   assert.ok(partial, "one answer is enough to offer the secondary exit");
   assert.equal(h.text(partial), "Send answered (1/3)");
   assert.equal(partial.props.accessibilityRole, "button");
-  assert.equal(partial.props.style[0].backgroundColor, "transparent", "the secondary exit carries no fill");
+  assert.equal(partial.props.style[0].backgroundColor, undefined, "the secondary exit carries no fill");
   assert.equal(partial.props.style[0].borderWidth, undefined, "and no outline of its own");
+  assert.equal(partial.props.style[0].borderRadius, undefined, "it is a text button, not a boxed control");
   assert.match(h.text(byId(h, tree, "option-partial-note")), /Unanswered: Q2, Q3/);
   assert.match(h.text(byId(h, tree, "option-send")), /Choose an answer for Q2/, "Send still names the open question");
   assert.equal(byId(h, tree, "option-send").props.disabled, true);
@@ -65,6 +67,43 @@ test("the partial button appears only between one answer and all of them", t => 
   assert.equal(byId(h, tree, "option-partial-note"), undefined);
   assert.equal(h.text(byId(h, tree, "option-send")), "Send 1A 2A 3B");
   assert.equal(byId(h, tree, "option-send").props.style[0].backgroundColor, h.tokens.accent, "Send is the only filled action");
+});
+
+test("the footer keeps both send actions on one row and the unanswered note on one line", t => {
+  const { h, s, draw } = cardFixture(t);
+  s.choose("a", 0, "A");
+  // Desktop popover: Send, the secondary text button and the one-line note share a single row.
+  let tree = draw({ surface: "popover", compact: false });
+  let row = byId(h, tree, "option-footer-row");
+  assert.ok(row, "the pinned footer keeps its action row");
+  assert.equal(row.props.style.flexDirection, "row-reverse", "Send is laid out first so a wrap cannot push it down");
+  assert.equal(row.props.style.flexWrap, "wrap");
+  assert.ok(inside(h, row, "option-send-answered"), "Send answered shares the pinned footer row with Send");
+  assert.ok(inside(h, row, "option-send"), "the main Send stays in the same pinned footer row");
+  const block = byId(h, tree, "option-partial-block");
+  assert.ok(block, "the note and the secondary button share one block in Send's row");
+  assert.ok(inside(h, block, "option-partial-note"));
+  assert.ok(inside(h, block, "option-send-answered"));
+  let note = byId(h, tree, "option-partial-note");
+  assert.ok(note, "the unanswered note is still shown in the answered state");
+  assert.equal(note.props.numberOfLines, 1, "a wrapped note would grow the footer again");
+  assert.equal(note.props.ellipsizeMode, "tail");
+  assert.match(note.props.accessibilityLabel, /Only the questions you answered are sent/, "the full sentence stays available to screen readers");
+  assert.equal(byId(h, tree, "option-progress"), undefined, "the secondary button carries the count in the answered state");
+
+  // Compact sheet: the same single-row block, without a separate note line.
+  tree = draw({ surface: "popover", compact: true });
+  row = h.nodes(tree, node => node.props?.style?.flexDirection === "row-reverse" && node.props?.style?.flexWrap === "wrap")[0];
+  assert.ok(row, "the compact footer keeps one action row");
+  assert.ok(inside(h, row, "option-send-answered"), "Send answered shares the compact action row with Send");
+  assert.ok(inside(h, row, "option-send"), "the main Send stays in the same compact action row");
+  const compactBlock = inside(h, row, "option-partial-block");
+  assert.ok(compactBlock, "the compact row keeps the note and the secondary button together");
+  assert.ok(inside(h, compactBlock, "option-partial-note"));
+  note = byId(h, tree, "option-partial-note");
+  assert.ok(note);
+  assert.equal(note.props.numberOfLines, 1, "the compact note is a single truncated line");
+  assert.equal(note.props.ellipsizeMode, "tail");
 });
 
 test("a partial send holds for five seconds, sends only the answers, and Undo keeps them", async t => {
@@ -94,7 +133,7 @@ test("a partial send holds for five seconds, sends only the answers, and Undo ke
   assert.equal(s.missingQuestion("a", 10), 1);
   await sleep(30);
   assert.deepEqual(sent, [], "an undone partial send never leaves");
-  assert.match(h.text(byId(h, draw(), "option-progress")), /2 of 3 answered/);
+  assert.equal(h.text(byId(h, draw(), "option-send-answered")), "Send answered (2/3)", "the secondary button carries the restored count");
 
   assert.equal(s.startPartialSendHold("a", 10, 20), true);
   await sleep(300);

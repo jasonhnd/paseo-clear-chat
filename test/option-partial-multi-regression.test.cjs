@@ -317,40 +317,44 @@ test("a written answer cannot forge another answer block", () => {
   assert.equal(parsed.parts[1].custom, "second");
 });
 
-// C: the compact footer must stack the unanswered note above the actions.
-test("the compact footer stacks the unanswered note above the actions", t => {
+// C: the compact footer keeps the note and both send actions in one row.
+test("the compact footer keeps the unanswered note and both actions in one row", t => {
   const { h, s, Card } = fixture(t);
   s.publishAssistantReply("a", { at: 10, text: threeReply });
   s.choose("a", 0, "A");
   const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface: "popover", compact: true } });
   const note = byId(h, tree, "option-partial-note");
   const send = byId(h, tree, "option-send");
+  const partial = byId(h, tree, "option-send-answered");
   assert.ok(note, "the unanswered note is drawn");
   assert.ok(send, "the primary action is drawn");
-  const footer = ancestorWith(tree, "option-partial-note", node => node.props?.style?.borderTopWidth === 1);
-  assert.ok(footer);
-  assert.equal(footer.props.style.flexDirection, "column", "a narrow footer stacks instead of one unwrapping row");
-  assert.equal(footer.props.style.alignItems, "stretch");
-  const actionRow = ancestorWith(tree, "option-send", node => node.props?.style?.flexWrap === "wrap");
-  assert.ok(actionRow, "the action row may wrap rather than overflow");
+  assert.ok(partial, "the secondary action is drawn");
+  const actionRow = ancestorWith(tree, "option-send", node => node.props?.style?.flexDirection === "row-reverse" && node.props?.style?.flexWrap === "wrap");
+  assert.ok(actionRow, "the compact footer is one row that may wrap rather than overflow");
+  assert.ok(h.nodes(actionRow, node => node.props.testID === "option-send-answered").length, "the secondary button sits in that row");
+  const block = ancestorWith(tree, "option-partial-note", node => node.props?.testID === "option-partial-block");
+  assert.ok(block, "the note and the secondary button share one block");
+  assert.equal(note.props.numberOfLines, 1, "the note is a single truncated line");
 });
 
-test("the wide pinned footer still puts the note on its own row", t => {
+test("the wide pinned footer keeps the note and both actions in one row", t => {
   const { h, s, Card } = fixture(t);
   s.publishAssistantReply("a", { at: 10, text: threeReply });
   s.choose("a", 0, "A");
   const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface: "popover", compact: false } });
   const note = byId(h, tree, "option-partial-note");
   const send = byId(h, tree, "option-send");
+  const footerRow = byId(h, tree, "option-footer-row");
   assert.ok(note);
   assert.ok(send);
-  const noteRow = parentOf(tree, "option-partial-note");
-  const footerRow = byId(h, tree, "option-footer-row");
-  assert.ok(noteRow);
   assert.ok(footerRow, "the wide footer keeps its one bottom row");
-  assert.notEqual(noteRow, footerRow, "the wide footer keeps the note out of the button row");
-  assert.equal(noteRow.props.style.paddingHorizontal, 12);
-  assert.equal(footerRow.props.style.flexDirection, "row");
+  assert.equal(footerRow.props.style.flexDirection, "row-reverse");
+  assert.ok(h.nodes(footerRow, node => node.props.testID === "option-send-answered").length, "the secondary button sits in the footer row");
+  assert.ok(h.nodes(footerRow, node => node.props.testID === "option-partial-note").length, "the note sits in the footer row");
+  assert.equal(byId(h, tree, "option-progress"), undefined, "the answered state has no second progress line");
+  const block = ancestorWith(tree, "option-partial-note", node => node.props?.testID === "option-partial-block");
+  assert.ok(block);
+  assert.equal(note.props.numberOfLines, 1);
 });
 
 // S1: a partial written answer rebuilds from chat without its local draft.

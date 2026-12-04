@@ -1159,8 +1159,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if (cancelSendHold(agentId, at)) focus(partialCapable ? "option-send-answered" : "option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
           <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" onPress={() => { void sendHeldAnswer(agentId, at); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent }, focusStyle("option-hold-send")]}><Text style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{t("answerCard.holdSendNow")}</Text></Pressable>
         </View>;
-        // The secondary exit. It never replaces Send and is styled as an outline: the main
-        // Send still means "every question is answered", this button means "only these are".
+        // The secondary exit. It never replaces Send: the main Send still means "every
+        // question is answered", this one means "only these are". It is a compact text
+        // button, not a boxed control, so it fits beside Send without adding a row.
         const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={() => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at) return;
@@ -1170,31 +1171,41 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }
           pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
           void sendPartialAnswer(agentId, at).catch(() => {});
-        }} style={[{ minHeight: 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 8, borderRadius: 8, backgroundColor: "transparent" }, focusStyle("option-send-answered")]}>
-          <Text style={{ ...label, color: tokens.foregroundMuted }}>{t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>
+        }} style={[{ minHeight: 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
+          <Text style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>
         </Pressable> : null;
-        // The confirmation strip names the questions that stay unanswered. It stays visible
-        // during the countdown too, so the reader can still take the send back.
-        const partialNote = partialCapable ? <Text testID="option-partial-note" style={{ ...muted, lineHeight: tokens.fs(16) }}>{t("answerCard.partialNote", { questions: unansweredList, count: session.set.questions.length - answeredCount })}</Text> : null;
+        // The confirmation strip names the questions that stay unanswered in one line. The
+        // ellipsis is visual only; the full sentence stays on the label for screen readers.
+        // It stays visible during the countdown too, so the reader can still take the send back.
+        const partialNoteText = t("answerCard.partialNote", { questions: unansweredList, count: session.set.questions.length - answeredCount });
+        const partialNote = partialCapable ? <Text testID="option-partial-note" numberOfLines={1} ellipsizeMode="tail" accessibilityLabel={partialNoteText} style={{ ...muted, lineHeight: tokens.fs(16) }}>{partialNoteText}</Text> : null;
         const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
         const hint = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined) ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight, minHeight: hintHeight, fontFamily: customOpen && customConfirmed === undefined ? tokens.fontUi : tokens.fontMono, flexShrink: 1 }}>{customOpen && customConfirmed === undefined
           ? t("answerCard.hintCustom")
           : focused === "option-send"
           ? t("answerCard.hintSend").replace(/^Tab →\s*/, "↵ ").toLowerCase()
           : `${t("answerCard.hintMove").replace(/^↑\s*↓/, "↑↓")} · ↵ ${t("answerCard.hintPick").replace(/^A B C D\s*/, "")}`}</Text> : <View testID="option-hint-slot" style={{ minHeight: hintHeight }} />;
-        if (!pinnedPopover) return <View style={{ flexDirection: hasCustomAnswer || partialNote ? "column" : "row", alignItems: hasCustomAnswer || partialNote ? "stretch" : "center", justifyContent: "space-between", gap: 8, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: tokens.surface2 }}>
-          {preview}
+        // The note and the secondary text button share the left block of Send's row, so the
+        // answered footer keeps exactly the height of the unanswered one. The block is one
+        // flex item: if a narrow locale makes it too wide, the row wraps and only this block
+        // moves to the next line; Send is drawn first in a row-reverse row and stays put.
+        const partialContent = partialButton ? <>{sendButton}<View testID="option-partial-block" style={{ flex: 1, minWidth: 0 }}>
           {partialNote}
-          {holding ? holdRow : <>{hint}<View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>{partialButton}{sendButton}</View></>}
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{partialButton}</View>
+        </View></> : null;
+        if (!pinnedPopover) return <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: tokens.surface2 }}>
+          {preview}
+          {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialContent ?? <>{hint}{sendButton}</>}
         </View>;
         // One bottom row: progress on the left, Send on the right, and no keyboard hint. A written
         // answer may take its own line above that row. This leaves the question body the height.
+        // A partial answer replaces the progress line with a block holding the one-line note and
+        // the secondary text button, still inside that same row.
         return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent" }}>
           {preview}
-          {partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 12 }}>{partialNote}</View> : null}
-          {partialButton ? <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingTop: 8 }}>{partialButton}</View> : null}
-          <View testID="option-footer-row" style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 12 }}>
-            {holding ? holdRow : <><Text testID="option-progress" style={{ ...muted, flexShrink: 1 }}>{progressText}</Text>{sendButton}</>}
+          {holding && partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{partialNote}</View> : null}
+          <View testID="option-footer-row" style={{ flexDirection: partialButton ? "row-reverse" : "row", alignItems: "center", justifyContent: partialButton ? "flex-start" : undefined, gap: 12, flexWrap: partialButton ? "wrap" : undefined, padding: 12 }}>
+            {holding ? holdRow : partialContent ?? <><Text testID="option-progress" style={{ ...muted, flexShrink: 1 }}>{progressText}</Text>{sendButton}</>}
           </View>
         </View>;
       })()}
