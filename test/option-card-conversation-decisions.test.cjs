@@ -7,6 +7,13 @@ const reply = "1) Pick an approach?\nA One\nB Two\n\nReply with 1A.";
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const tick = () => new Promise(setImmediate);
 
+function pressA(h, tree) {
+  byId(h, tree, "option-card").props.onKeyDown({
+    key: "a", nativeEvent: {}, target: { getAttribute: () => null, closest: () => null },
+    preventDefault() {}, stopPropagation() {},
+  });
+}
+
 function row(key, optionText, fields = {}) {
   return { key, at, letter: "A", questionText: "Which option?", optionText, ...fields };
 }
@@ -132,6 +139,102 @@ test("the decision list opens outside the question layout and blocks card shortc
   const after = draw();
   assert.equal(byId(h, after, "option-decisions-detail"), undefined);
   assert.equal(byId(h, after, "option-decisions-toggle").props.accessibilityState.expanded, false);
+  pressA(h, after);
+  assert.equal(session.answeredQuestionCount("a", at), 1, "the same shortcut normally selects an answer");
+});
+
+test("letter shortcuts resume when an open decision list disappears after a failed read", async t => {
+  let failed = false;
+  const { h, draw, agents, session } = fixture(t, { reader: async () => {
+    if (failed) throw new Error("ledger unavailable");
+    return { decisions: [row("1", "SQLite")] };
+  } });
+  draw();
+  await tick();
+  byId(h, draw(), "option-decisions-toggle").props.onPress();
+  assert.ok(byId(h, draw(), "option-decisions-detail"));
+
+  failed = true;
+  agents.a.lastActivityAt = new Date(at + 1).toISOString();
+  draw();
+  await tick();
+  const hidden = draw();
+  assert.equal(byId(h, hidden, "option-decisions-toggle"), undefined);
+  assert.equal(byId(h, hidden, "option-decisions-detail"), undefined);
+  pressA(h, hidden);
+  assert.equal(session.answeredQuestionCount("a", at), 1, "the missing modal must not intercept the letter");
+});
+
+test("the decision list stays closed when rows return after an empty read", async t => {
+  let decisions = [row("1", "SQLite")];
+  const { h, draw, agents } = fixture(t, { reader: async () => ({ decisions }) });
+  draw();
+  await tick();
+  byId(h, draw(), "option-decisions-toggle").props.onPress();
+  assert.ok(byId(h, draw(), "option-decisions-detail"));
+
+  decisions = [];
+  agents.a.lastActivityAt = new Date(at + 1).toISOString();
+  draw();
+  await tick();
+  assert.equal(byId(h, draw(), "option-decisions-toggle"), undefined);
+
+  decisions = [row("2", "Friday")];
+  agents.a.lastActivityAt = new Date(at + 2).toISOString();
+  draw();
+  await tick();
+  const restored = draw();
+  const toggle = byId(h, restored, "option-decisions-toggle");
+  assert.equal(toggle.props.accessibilityState.expanded, false, "restored rows must not reopen the list");
+  assert.equal(byId(h, restored, "option-decisions-detail"), undefined);
+  toggle.props.onPress();
+  assert.match(h.text(byId(h, draw(), "option-decisions-detail")), /Friday/);
+});
+
+test("turning off context closes the decision list and restores letter shortcuts", async t => {
+  const { h, draw, session } = fixture(t, { reader: async () => ({ decisions: [row("1", "SQLite")] }) });
+  draw();
+  await tick();
+  byId(h, draw(), "option-decisions-toggle").props.onPress();
+  assert.ok(byId(h, draw(), "option-decisions-detail"));
+  const { updateEnhancerPreferences } = h.load("client/preferences.ts");
+
+  await updateEnhancerPreferences({ showAnswerContext: false });
+  const hidden = draw();
+  assert.equal(byId(h, hidden, "option-context"), undefined);
+  assert.equal(byId(h, hidden, "option-decisions-detail"), undefined);
+  pressA(h, hidden);
+  assert.equal(session.answeredQuestionCount("a", at), 1, "disabling context must release the keyboard");
+
+  await updateEnhancerPreferences({ showAnswerContext: true });
+  const restored = draw();
+  assert.equal(byId(h, restored, "option-decisions-toggle").props.accessibilityState.expanded, false);
+  assert.equal(byId(h, restored, "option-decisions-detail"), undefined);
+});
+
+test("the custom input cannot confirm on Enter while the decision list is open", async t => {
+  const { h, draw, session } = fixture(t, { reader: async () => ({ decisions: [row("1", "SQLite")] }) });
+  session.openCustom("a", 0, at);
+  session.setCustomDraft("a", 0, "A written answer", at);
+  draw();
+  await tick();
+  const closed = draw();
+  let inputKeyDown;
+  byId(h, closed, "option-custom-input").props.ref({
+    addEventListener(type, fn) { if (type === "keydown") inputKeyDown = fn; },
+    removeEventListener() {},
+  });
+  byId(h, closed, "option-decisions-toggle").props.onPress();
+  const modal = h.nodes(draw(), node => node.type === "SDK.Modal")[0];
+  assert.ok(modal);
+  const pressEnter = () => inputKeyDown({ key: "Enter", preventDefault() {}, stopPropagation() {} });
+  pressEnter();
+  assert.equal(session.answeredQuestionCount("a", at), 0, "an open modal must block custom confirmation");
+
+  modal.props.onOpenChange(false);
+  draw();
+  pressEnter();
+  assert.equal(session.answeredQuestionCount("a", at), 1, "Enter can confirm again after closing the modal");
 });
 
 test("a switched conversation closes the list instead of showing another conversation's rows", async t => {

@@ -10,6 +10,7 @@ const load = file => modules.load(resolve(__dirname, "..", file));
 const { decisionsForAgentRpc: contract } = load("shared/decisions-for-agent.ts");
 const { registerHistoryHandlers } = load("server/history-rpc.ts");
 const { HistoryArchive } = load("server/history-archive.ts");
+const { decisionsFromExchange } = load("shared/decision-ledger.ts");
 const now = Date.UTC(2026, 11, 5);
 
 function record(key, fields = {}) {
@@ -70,6 +71,38 @@ test("the read-only lookup projects only this conversation's rows from multiple 
   assert.equal(archive.decisionRevision, revision);
   assert.deepEqual(fs.readdirSync(directory).sort(), Object.keys(files).sort());
   for (const [name, original] of Object.entries(files)) assert.equal(fs.readFileSync(join(directory, name), "utf8"), original);
+});
+
+test("the real ledger excludes unresolved bare letters before capping but keeps numbered unmatched answers", async t => {
+  const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-agent-decisions-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const directory = join(home, "plugin-data", "clear-chat", "history");
+  fs.mkdirSync(directory, { recursive: true });
+  const exchange = { at: now, agentId: "chat-a", title: null, messageId: null };
+  const [ambiguous] = decisionsFromExchange({
+    ...exchange, messageText: "A",
+    replyText: "1) Which plan?\nA. Basic\nB. Pro\n\n2) Which date?\nA. Monday\nB. Tuesday\n\nReply with 1A 2B.",
+  });
+  const [numbered] = decisionsFromExchange({ ...exchange, at: now - 50, messageText: "2B" });
+  assert.deepEqual([ambiguous.question, ambiguous.unmatched, ambiguous.ambiguousQuestions], [0, true, 2]);
+  assert.deepEqual([numbered.question, numbered.unmatched, numbered.letter], [2, true, "B"]);
+
+  const confirmed = Array.from({ length: 49 }, (_, index) => record(`confirmed-${index}`, { at: now - index - 1 }));
+  const entries = [
+    { ...ambiguous, key: "ambiguous" }, { ...numbered, key: "numbered" }, ...confirmed,
+    { ...ambiguous, key: "ambiguous-only", agentId: "chat-b" },
+  ];
+  fs.writeFileSync(join(directory, "decisions-2026-12.json"), JSON.stringify({ version: 1, decisions: entries }));
+  const archive = new HistoryArchive({ home });
+  const ledger = await archive.readDecisions();
+  assert.equal(ledger.cacheError, false, "the archive accepts the unresolved and numbered rows");
+  assert.equal(ledger.decisions.length, entries.length);
+  const lookup = handlersFor(archive).get(contract.name);
+  assert.deepEqual(await lookup({ agentId: "chat-b" }), { decisions: [] }, "only unresolved answers should produce no decision line");
+  const result = await lookup({ agentId: "chat-a" });
+  assert.deepEqual(result.decisions.map(row => row.key), [...confirmed.map(row => row.key), "numbered"],
+    "the unresolved row does not take a slot from a numbered answer");
+  assert.deepEqual(result.decisions.at(-1), { key: "numbered", at: now - 50, questionText: null, letter: "B", optionText: null });
 });
 
 test("rows without a conversation ID never reach a conversation", async () => {

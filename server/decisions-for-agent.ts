@@ -25,7 +25,8 @@ export function registerDecisionsForAgent(
       if (ledger.cacheError) return { decisions: [] };
       return {
         decisions: ledger.rows
-          .filter(row => row.agentId && row.agentId === agentId)
+          // Question zero is an unresolved bare letter. Keep numbered answers even without a card match.
+          .filter(row => row.agentId && row.agentId === agentId && row.question > 0)
           .sort((left, right) => right.at - left.at || left.question - right.question)
           .slice(0, LIMIT)
           .map(row => ({
