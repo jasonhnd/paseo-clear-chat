@@ -103,7 +103,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   tokens: ExtendedThemeTokens;
   surface?: "timeline" | "popover";
   compact?: boolean;
-  queue?: { title: string; send: GuardedOptionSender };
+  queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; isCurrent(): boolean };
 }) {
   const { t } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
@@ -531,10 +531,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     }, finish);
   }, [session?.readOnly]);
   useEffect(() => {
+    if (queue) return;
     const key = focusCardKey(agentId, at);
     return () => { pendingSendFocusAgents.delete(key); };
-  }, [agentId, at]);
+  }, [agentId, at, !!queue]);
   useCommitEffect(() => {
+    if (queue) return;
     const key = focusCardKey(agentId, at);
     const armedAt = pendingSendFocusAgents.get(key);
     if (!session?.readOnly || !armedAt) return;
@@ -658,7 +660,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       : `linear-gradient(to top, ${withAlpha(fadeBackdrop, 0)}, ${fadeBackdrop})`,
   } as unknown as ViewStyle);
   const holding = session.holdUntil !== null;
-  const disabled = readOnly || session.sending || session.sendState === "sending" || status === "running" || holding;
+  const blocked = queue?.blocked;
+  const blockedLabel = blocked === "running" ? t("answerQueue.agentRunning")
+    : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
+  const disabled = readOnly || session.sending || session.sendState === "sending" || status === "running" || !!blocked || holding;
   const waited = !readOnly && session.answerAt === null && session.sendState !== "sending" ? waitAge(session.at, now) : null;
   const waitedLabel = waited === null ? null
     : waited.unit === "lessThanMinute" ? t("answerCard.waitedLessThanMinute")
@@ -689,7 +694,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ? t("answerCard.partialNoteMany", { count: unansweredNumbers.length })
     : t("answerCard.partialNote", { questions: unansweredList });
   const partialNoteFullText = t("answerCard.partialNoteFull", { note: partialNoteText });
-  const partialCapable = !readOnly && !session.sending && session.sendState !== "sending" && status !== "running" && answeredCount > 0 && missing !== null;
+  const partialCapable = !readOnly && !session.sending && session.sendState !== "sending" && status !== "running" && !blocked && answeredCount > 0 && missing !== null;
   const partialAvailable = partialCapable && !holding;
   const firstCustomIndex = session.set.questions.findIndex((_, i) => session.customConfirmed[i] !== undefined);
   const firstCustomContent = firstCustomIndex >= 0 ? session.customConfirmed[firstCustomIndex] : undefined;
@@ -1143,7 +1148,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       </View> : (() => {
         const sendButton = <Pressable {...focusProps("option-send")} testID="option-send" accessibilityRole="button" accessibilityState={{ disabled: sendDisabled }} disabled={sendDisabled} focusable={!sendDisabled} onPress={() => {
           const current = getOptionSessionAt(agentId, at);
-          if (!current || current.at !== at || sendDisabled) return;
+          if (!current || current.at !== at || sendDisabled || (queue && !queue.isCurrent())) return;
           if (draftReady) {
             if (Platform.OS === "web") root.current?.querySelector<HTMLElement>('[data-testid="option-send"]')?.blur();
             setFocused(null);
@@ -1166,14 +1171,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             if (startSendHold(agentId, at, SEND_HOLD_MS, queue?.send)) focus("option-hold-undo");
             return;
           }
-          if (missingQuestion(agentId, at) === null) {
+          if (!queue && missingQuestion(agentId, at) === null) {
             pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
           }
           if (!queue) prepareSend(draftReady);
           const pending = pendingSend.current;
           const finishSend = () => {
             if (!getOptionSessionAt(agentId, at)?.readOnly) {
-              pendingSendFocusAgents.delete(focusCardKey(agentId, at));
+              if (!queue) pendingSendFocusAgents.delete(focusCardKey(agentId, at));
               if (pendingSend.current === pending) { pending?.stop(); pendingSend.current = null; }
               if (Platform.OS === "web") setTimeout(() => {
                 const current = getOptionSessionAt(agentId, at);
@@ -1186,27 +1191,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           void sendAnswer(agentId, at, queue?.send).then(finishSend).catch(finishSend);
         }} style={[{ minHeight: queue ? 50 : 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
           <Text style={{ ...label, color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700", textAlign: queue ? "center" : undefined }} numberOfLines={queue ? 2 : undefined}>{queue
-            ? draftReady ? t("answerQueue.confirm", { question: number(index), title: queue.title })
+            ? blockedLabel ?? (draftReady
+              ? unansweredNumbers.some(question => question !== number(index))
+                ? t("answerQueue.confirmContinue", { question: number(index) })
+                : t("answerQueue.confirm", { question: number(index), title: queue.title })
               : missing !== null ? t("answerQueue.missing", { question: number(missing), title: queue.title })
-              : t("answerQueue.send", { title: queue.title })
+              : t("answerQueue.send", { title: queue.title }))
             : customOpen && customConfirmed === undefined ? t("answerCard.sendAction") : missing === null ? t("answerCard.send", { answer: answerIndex(agentId, at) ?? "" }) : t("answerCard.missing", { question: number(missing) })}</Text>
         </Pressable>;
         const holdRow = <View testID="option-send-hold" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <Text testID="option-hold-countdown" style={{ ...label, color: tokens.foregroundMuted }}>{t("answerCard.holdCountdown", { seconds: holdSeconds })}</Text>
-          <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if (cancelSendHold(agentId, at)) focus(partialCapable ? "option-send-answered" : "option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
-          <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" onPress={() => { void sendHeldAnswer(agentId, at, queue?.send); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent, ...(queue ? { flexShrink: 1 } : {}) }, focusStyle("option-hold-send")]}><Text numberOfLines={queue ? 2 : undefined} style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{queue ? t("answerQueue.sendNow", { title: queue.title }) : t("answerCard.holdSendNow")}</Text></Pressable>
+          <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if ((!queue || queue.isCurrent()) && cancelSendHold(agentId, at)) focus(partialCapable ? "option-send-answered" : "option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
+          <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" {...(queue ? { disabled: !!blocked, accessibilityState: { disabled: !!blocked } } : {})} onPress={() => { if (!queue || (!blocked && queue.isCurrent())) void sendHeldAnswer(agentId, at, queue?.send); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent, ...(queue ? { flexShrink: 1 } : {}) }, focusStyle("option-hold-send")]}><Text numberOfLines={queue ? 2 : undefined} style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{queue ? blockedLabel ?? t("answerQueue.sendNow", { title: queue.title }) : t("answerCard.holdSendNow")}</Text></Pressable>
         </View>;
         // The secondary exit. It never replaces Send: the main Send still means "every
         // question is answered", this one means "only these are". It is a compact text
         // button, not a boxed control, so it fits beside Send without adding a row.
         const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={() => {
           const current = getOptionSessionAt(agentId, at);
-          if (!current || current.at !== at) return;
+          if (!current || current.at !== at || (queue && !queue.isCurrent())) return;
           if (sendHoldEnabled) {
             if (startPartialSendHold(agentId, at, SEND_HOLD_MS, queue?.send)) focus("option-hold-undo");
             return;
           }
-          pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
+          if (!queue) pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
           void sendPartialAnswer(agentId, at, queue?.send).catch(() => {});
         }} style={[{ minHeight: queue ? 44 : 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
           <Text numberOfLines={queue ? 2 : undefined} style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{queue ? t("answerQueue.sendAnswered", { title: queue.title, chosen: answeredCount, total: session.set.questions.length }) : t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>

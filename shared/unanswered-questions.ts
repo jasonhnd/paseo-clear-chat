@@ -222,6 +222,8 @@ export interface UnansweredQuestionRow {
   askedAt: number;
   questionCount: number;
   firstQuestionTitle: string;
+  /** Exact question identity, returned only for the answer queue. */
+  replyText?: string;
   /** The host workspace of the conversation; the reminder snooze is keyed by it (rule 13). */
   workspaceId?: string | null;
 }
@@ -295,6 +297,7 @@ export const unansweredQuestionRowSchema = z.object({
   questionCount: z.number().int().positive(),
   /** The first question's title, uncut; the client shortens it for display. */
   firstQuestionTitle: z.string(),
+  replyText: z.string().optional(),
   /** The workspace a reminder snooze is keyed by; null when the host did not name one. */
   workspaceId: z.string().nullable().optional(),
 });

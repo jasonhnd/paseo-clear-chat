@@ -339,8 +339,12 @@ test("the queue walks older directory pages without changing the recent-list cac
   };
   const handler = unansweredHandler({ now: () => NOW });
   const ids = answer => answer.rows.map(row => row.agentId);
-  assert.deepEqual(ids(await handler({}, { paseo })), ["recent"]);
-  assert.deepEqual(ids(await handler({ queue: true }, { paseo })), ["oldest", "old", "recent"]);
+  const recentList = await handler({}, { paseo });
+  assert.deepEqual(ids(recentList), ["recent"]);
+  assert.equal(recentList.rows[0].replyText, undefined);
+  const queue = await handler({ queue: true }, { paseo });
+  assert.deepEqual(ids(queue), ["oldest", "old", "recent"]);
+  assert.deepEqual(queue.rows.map(row => row.replyText), [TWO, TWO, TWO]);
   assert.deepEqual(ids(await handler({}, { paseo })), ["recent"]);
   assert.deepEqual(cursors, [null, null, "next"]);
 });

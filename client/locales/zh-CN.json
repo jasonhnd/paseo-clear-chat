@@ -1,5 +1,8 @@
 {
   "answerQueue": {
+    "agentRunning": "正在等待代理…",
+    "agentArchived": "对话已归档",
+    "confirmContinue": "确认第 {{question}} 题并继续",
     "title": "答题队列",
     "showList": "待答（{{count}}）▾",
     "hideList": "待答（{{count}}）▴",

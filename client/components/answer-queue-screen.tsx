@@ -1,12 +1,12 @@
 import React from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import { usePaseo, useRpc, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useAgent, usePaseo, useRpc, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import { historyUnansweredRpc, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
 import { messages } from "../messages";
 import {
-  answerDraftKey, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, optionSessionVersion, publishAssistantReply,
+  cancelQueueSendHold, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, optionSessionVersion, publishAssistantReply,
   subscribeOptionSession, useOptionSession,
 } from "../option-session";
 import { useEnhancerPreferences } from "../preferences";
@@ -14,7 +14,7 @@ import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { OptionCard } from "./option-card";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 
-const rowKey = (row: UnansweredQuestionRow) => answerDraftKey(row.agentId, row.askedAt);
+const rowKey = (row: UnansweredQuestionRow) => JSON.stringify([row.agentId, row.askedAt, row.replyText]);
 const touch = { minHeight: 44, minWidth: 44, paddingHorizontal: 10, justifyContent: "center" as const };
 
 type AdvanceReason = "sent" | "changed" | "dismissed" | "skipped";
@@ -51,7 +51,8 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
       if (result.unsupported) throw new Error("Queue unavailable");
       unchecked.current = result.unchecked.map(row => row.agentId);
       setList(previous => {
-        const merged = mergeUnansweredAnswer(previous.rows, result);
+        const complete = !result.directoryPartial && result.unchecked.length === 0;
+        const merged = mergeUnansweredAnswer(complete ? [] : previous.rows, result);
         return { rows: merged.rows, status: merged.stale ? "partial" : "ready" };
       });
     } catch {
@@ -78,7 +79,9 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
     if (active && rowKey(row) === rowKey(active)) return true;
     if (preferences.dismissedOptionReplies.some(card => card.agentId === row.agentId && card.at === row.askedAt)) return false;
     const session = getOptionSessionAt(row.agentId, row.askedAt);
-    return !session?.readOnly && !session?.dismissed && !session?.holdUntil && session?.sendState !== "sending";
+    if (session?.holdUntil || session?.sending) return false;
+    if (session?.restoredUnboundDraft || (row.replyText !== undefined && session?.replyText !== row.replyText)) return true;
+    return !session?.readOnly && !session?.dismissed && session?.sendState !== "sending";
   });
   const next = rows.find(row => !skipped.has(rowKey(row)));
   // Once a card is shown, a refreshed ordering can only affect which card comes after it.
@@ -123,7 +126,8 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
         {t("answerQueue.changed", { title: changedTitle })}
       </Text> : null}
       {active ? <QueueCard key={rowKey(active)} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
-        hostId={host.id} agents={agents} advance={advance} />
+        hostId={host.id} agents={agents} advance={advance}
+        missingFromScan={list.status === "ready" && !list.rows.some(row => rowKey(row) === rowKey(active))} />
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
         : list.status === "ready" && !next ? <Text testID="answer-queue-empty" accessibilityLiveRegion="polite" style={body}>
           {t(rows.length ? "answerQueue.allSkipped" : "answerQueue.empty")}
@@ -134,9 +138,11 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
 
 type CardLoad =
   | { status: "loading" | "error" }
-  | { status: "ready"; reply: QueueReply; handle: PaseoAgentHandle };
+  | { status: "ready"; row: UnansweredQuestionRow; reply: QueueReply; handle: PaseoAgentHandle };
 
-function QueueCard({ row, title, tokens, compact, hostId, agents, advance }: {
+type AgentBlock = "archived" | "running" | null;
+
+function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missingFromScan }: {
   row: UnansweredQuestionRow;
   title: string;
   tokens: ExtendedThemeTokens;
@@ -144,50 +150,106 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance }: {
   hostId: string;
   agents: ReturnType<typeof usePaseo>["agents"];
   advance(row: UnansweredQuestionRow, reason: AdvanceReason, title: string): void;
+  missingFromScan: boolean;
 }) {
   const { t } = useTranslation(messages);
   const { agentId, askedAt } = row;
   const [load, setLoad] = React.useState<CardLoad>({ status: "loading" });
   const [attempt, setAttempt] = React.useState(0);
-  const mounted = React.useRef(false);
+  const [checkAttempt, setCheckAttempt] = React.useState(0);
+  const [checkFailed, setCheckFailed] = React.useState(false);
+  const lifecycle = React.useMemo(() => ({
+    mounted: false, retired: false, dispatching: false, blocked: null as AgentBlock, missingFromScan: false,
+  }), [row]);
+  const [agentUpdate, setAgentUpdate] = React.useState<{ row: UnansweredQuestionRow; block: AgentBlock } | null>(null);
+  const running = useAgent(agentId, agent => agent.status === "running");
+  const blocked = (agentUpdate?.row === row ? agentUpdate.block : null) ?? (running ? "running" : null);
+  lifecycle.blocked = blocked;
+  lifecycle.missingFromScan = missingFromScan;
   const session = useOptionSession(agentId, askedAt);
-  const ready = load.status === "ready" && load.handle.id === agentId && load.reply.at === askedAt;
-  const sent = ready && session?.sendState === "sent";
+  const ready = load.status === "ready" && load.row === row;
+  const sent = ready && session?.replyText === load.reply.text && session.sendState === "sent";
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
+  const retire = React.useCallback((reason: AdvanceReason) => {
+    if (lifecycle.retired) return;
+    lifecycle.retired = true;
+    cancelQueueSendHold(agentId, askedAt);
+    advance(row, reason, title);
+  }, [agentId, askedAt, advance, row, title, lifecycle]);
   React.useEffect(() => {
     let cancelled = false;
-    mounted.current = true;
+    let unsubscribe: (() => void) | undefined;
+    lifecycle.mounted = true;
     setLoad({ status: "loading" });
     void (async () => {
       try {
         const handle = agents.ref({ kind: "agent", key: agentId, hostId, id: agentId });
         if (handle.id !== agentId) throw new Error("Conversation identity changed");
+        // The plugin snapshot exposes running but not archive state. The bound handle
+        // also sees archive and removal events when the host publishes them.
+        unsubscribe = handle.subscribe?.(update => {
+          if (cancelled || lifecycle.retired) return;
+          const block = update.kind === "remove" || update.agent.archivedAt ? "archived"
+            : update.agent.status === "running" ? "running" : null;
+          lifecycle.blocked = block;
+          setAgentUpdate({ row, block });
+        });
         const reply = await readQueueReply(handle);
-        if (!mounted.current || cancelled) return;
-        if (!reply || reply.at !== askedAt) { advance(row, "changed", title); return; }
-        publishAssistantReply(agentId, reply);
+        if (cancelled || lifecycle.retired) return;
+        if (!reply || reply.at !== askedAt || (row.replyText !== undefined && row.replyText !== reply.text)) {
+          retire("changed");
+          return;
+        }
+        publishAssistantReply(agentId, reply, true);
         const card = getOptionSession(agentId, askedAt);
-        if (!card || card.replyText !== reply.text) { advance(row, "changed", title); return; }
-        setLoad({ status: "ready", handle, reply });
+        if (!card) { retire("changed"); return; }
+        if (!card.queueReply || card.replyText !== reply.text) throw new Error("Could not bind the question");
+        setLoad({ status: "ready", row, handle, reply });
       } catch {
-        if (mounted.current && !cancelled) setLoad({ status: "error" });
+        if (!cancelled && !lifecycle.retired) setLoad({ status: "error" });
       }
     })();
-    return () => { mounted.current = false; cancelled = true; };
-  }, [agents, hostId, row, title, agentId, askedAt, attempt, advance]);
+    return () => { lifecycle.mounted = false; cancelled = true; unsubscribe?.(); };
+  }, [agents, hostId, row, agentId, askedAt, attempt, retire, lifecycle]);
+
+  // A complete scan is authoritative about absent rows. Do not interrupt a dispatch
+  // already handed to the host or hide the resulting receipt.
   React.useEffect(() => {
-    if (!ready || sent) return;
-    if (!session || session.dismissed) advance(row, "dismissed", title);
-    else if (session.readOnly || session.superseded || !getOptionSession(agentId, askedAt)) advance(row, "changed", title);
-  }, [ready, sent, session, row, title, agentId, askedAt, advance]);
+    if (sent || lifecycle.dispatching) return;
+    if (missingFromScan) { retire("changed"); return; }
+    if (!ready) return;
+    if (!session || session.dismissed) retire("dismissed");
+    else if (session.replyText !== load.reply.text || session.readOnly || session.superseded || !getOptionSession(agentId, askedAt)) retire("changed");
+  }, [ready, sent, session, missingFromScan, load, agentId, askedAt, retire, lifecycle]);
+
+  React.useEffect(() => {
+    setCheckFailed(false);
+    if (!ready || !blocked || sent || lifecycle.retired || lifecycle.dispatching) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const fresh = await readQueueReply(load.handle);
+        if (cancelled || lifecycle.retired || lifecycle.dispatching) return;
+        if (!fresh || fresh.at !== load.reply.at || fresh.text !== load.reply.text) { retire("changed"); return; }
+      } catch {
+        // A failed read cannot tell us the question is gone. Keep the answers for retry.
+      }
+      if (!cancelled && !lifecycle.retired && !lifecycle.dispatching) setCheckFailed(true);
+    })();
+    return () => { cancelled = true; };
+  }, [ready, blocked, sent, load, checkAttempt, retire, lifecycle]);
+
   React.useEffect(() => {
     if (!sent) return;
-    const timer = setTimeout(() => advance(row, "sent", title), QUEUE_RECEIPT_MS);
+    const timer = setTimeout(() => retire("sent"), QUEUE_RECEIPT_MS);
     return () => clearTimeout(timer);
-  }, [sent, row, title, advance]);
+  }, [sent, retire]);
+
+  const isCurrent = () => ready && lifecycle.mounted && !lifecycle.retired && !lifecycle.missingFromScan
+    && getOptionSessionAt(agentId, askedAt)?.replyText === load.reply.text;
 
   const send = async (text: string) => {
-    if (!ready) throw new Error(t("answerQueue.checkFailed"));
+    if (!ready || lifecycle.retired || lifecycle.missingFromScan) throw new Error(t("answerQueue.checkFailed"));
     const { handle, reply } = load;
     let fresh: QueueReply | null;
     try { fresh = await readQueueReply(handle); }
@@ -196,21 +258,36 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance }: {
     if (!fresh || fresh.at !== reply.at || fresh.text !== reply.text
       || !card?.sending || card.replyText !== reply.text || !getOptionSession(agentId, askedAt)
       || hasObservedHumanResponse(agentId, askedAt)) {
-      if (mounted.current) advance(row, "changed", title);
+      if (lifecycle.mounted) retire("changed");
       throw new Error(t("answerQueue.changed", { title }));
     }
-    await handle.send(text);
+    if (lifecycle.retired || lifecycle.blocked || lifecycle.missingFromScan) throw new Error(t("answerQueue.checkFailed"));
+    lifecycle.dispatching = true;
+    try { await handle.send(text); }
+    catch (error) { lifecycle.dispatching = false; throw error; }
   };
 
   return <View testID="answer-queue-active" style={{ flex: 1, minHeight: 0, gap: 8 }}>
     <Text accessibilityRole="header" style={{ ...body, fontWeight: "700" }} numberOfLines={2}>{title}</Text>
     {sent ? <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
-      : ready ? <OptionCard agentId={agentId} at={askedAt} compact={compact} tokens={tokens} queue={{ title, send }} />
-      : load.status !== "error" ? <Text style={body}>{t("answerQueue.loadingCard")}</Text>
+      : ready ? <>
+        <OptionCard agentId={agentId} at={askedAt} compact={compact} tokens={tokens} queue={{ title, send, blocked, isCurrent }} />
+        {blocked ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
+          {checkFailed ? <>
+            <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
+            <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setCheckAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
+          </> : null}
+          <Pressable testID="answer-queue-skip" accessibilityRole="button" onPress={() => retire("skipped")} style={touch}><Text style={body}>{t("answerQueue.skip")}</Text></Pressable>
+        </View> : null}
+      </>
+      : load.status !== "error" ? <>
+        <Text style={body}>{t("answerQueue.loadingCard")}</Text>
+        <Pressable testID="answer-queue-skip" accessibilityRole="button" onPress={() => retire("skipped")} style={touch}><Text style={body}>{t("answerQueue.skip")}</Text></Pressable>
+      </>
       : <>
         <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
         <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
-        <Pressable testID="answer-queue-skip" accessibilityRole="button" onPress={() => advance(row, "skipped", title)} style={touch}><Text style={body}>{t("answerQueue.skip")}</Text></Pressable>
+        <Pressable testID="answer-queue-skip" accessibilityRole="button" onPress={() => retire("skipped")} style={touch}><Text style={body}>{t("answerQueue.skip")}</Text></Pressable>
       </>}
   </View>;
 }

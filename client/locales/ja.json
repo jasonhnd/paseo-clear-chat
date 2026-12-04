@@ -1,5 +1,8 @@
 {
   "answerQueue": {
+    "agentRunning": "エージェントの応答を待っています…",
+    "agentArchived": "会話はアーカイブ済みです",
+    "confirmContinue": "Q{{question}} を確定して続ける",
     "title": "回答キュー",
     "showList": "回答待ち（{{count}}）▾",
     "hideList": "回答待ち（{{count}}）▴",

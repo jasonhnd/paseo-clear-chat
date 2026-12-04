@@ -1,5 +1,8 @@
 {
   "answerQueue": {
+    "agentRunning": "Waiting for the agent…",
+    "agentArchived": "Conversation archived",
+    "confirmContinue": "Confirm Q{{question}} and continue",
     "title": "Answer queue",
     "showList": "Waiting ({{count}}) ▾",
     "hideList": "Waiting ({{count}}) ▴",

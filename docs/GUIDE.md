@@ -68,9 +68,9 @@ The hint costs one daemon call per card open. The daemon keeps one copy of the d
 
 ## Question notifications and reminders
 
-When the latest reply of a conversation asks lettered questions and nothing you wrote follows it, Paseo can send one notification that names the conversation, counts the questions and gives the first question's title; pressing it opens that conversation. Several waiting conversations become one notification that names the one that has waited longest and counts the rest. The switch is **Notify me when a reply asks lettered questions**, in the **Answer card** card; it is on when no value is stored.
+When the latest reply of a conversation asks lettered questions and nothing you wrote follows it, Paseo can send one notification that names the conversation, counts the questions and gives the first question's title. Pressing it opens the **Answer queue** and highlights the named conversation when it is still listed. Several waiting conversations become one notification that names the one that has waited longest and counts the rest. The switch is **Notify me when a reply asks lettered questions**, in the **Answer card** card; it is on when no value is stored.
 
-If the reply is still unanswered 30 minutes after that first notification, Paseo sends one more; an optional second reminder follows at the two-hour mark. The reminder names the conversation that has waited longest, counts the others, and opens that conversation.
+If the reply is still unanswered 30 minutes after that first notification, Paseo sends one more; an optional second reminder follows at the two-hour mark. The reminder names the conversation that has waited longest, counts the others, and opens the **Answer queue**.
 
 The switches are **Remind me again after 30 minutes** (on when no value is stored), **And again after 2 hours** (off unless stored on), and **Quiet hours**, two local `HH:MM` fields. Quiet hours need both fields and a start that differs from the end; a window that starts after it ends crosses midnight. They hold reminders only: the first notification is always sent, and nothing is replayed when the window ends.
 
@@ -250,7 +250,7 @@ The page heading is **Clear Chat**; the first settings card is titled **Answer c
 |---|---|
 | Show an answer card under replies that ask lettered questions | On when no value is stored. A stored value still wins. The note under the switch says to reload the chat to update existing replies. |
 | Hold sends for 5 seconds so you can undo | On when no value is stored. **Send** holds the answer for five seconds with **Undo** and **Send now**. Turning it off sends at once; turning it off while a countdown is running does not cancel that countdown. |
-| Notify me when a reply asks lettered questions | On when no value is stored. Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked. |
+| Notify me when a reply asks lettered questions | On when no value is stored. Paseo sends one notification when a reply is waiting for an answer. Opening it shows the **Answer queue**. Only the latest reply of a conversation is checked. |
 | Show unanswered counts in the sidebar | On when no value is stored. A badge on each workspace row and a total on the **What I said** row, counting waiting conversations; hidden at zero. Turning it off hides both; the minute scan stops only while the unanswered list is not open. |
 | Show what led to the question above the card | On when no value is stored. Two grey lines above the question: your last message, and the turn's tool calls, files edited and plan. The compact sheet shows the last message only. |
 | Show whether the agent picked up my answer | On when no value is stored. A receipt where the answer button was: sent, picked up at a time, no new activity for ten minutes, or the agent's error or closed state. |
@@ -388,7 +388,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 
 **Why can’t I find an older message in search?** The search reads the archive and the conversations Hermes still has. A conversation whose timeline stopped before its beginning is named at the top of the results, and its older messages may be missing; a month kept as counts only cannot be searched at all. Both cases are named above the results rather than shown as `No matches`.
 
-**Why did a question notification appear?** An agent reply that asks lettered questions is waiting for your answer, and nothing you wrote follows it. Clear Chat asks Paseo for one notification; opening it shows that conversation. The switch is **Notify me when a reply asks lettered questions** on the settings page, and it is on when no value is stored.
+**Why did a question notification appear?** An agent reply that asks lettered questions is waiting for your answer, and nothing you wrote follows it. Clear Chat asks Paseo for one notification. Opening it shows the **Answer queue**. The switch is **Notify me when a reply asks lettered questions** on the settings page, and it is on when no value is stored.
 
 **Why did two notifications appear for one reply?** Paseo has its own **Agent finished** notice, with its own preferences. Clear Chat cannot read or change them and does not suppress that notice. If it is on, a reply that asks questions can raise a generic banner and this one.
 

@@ -138,9 +138,13 @@ The row in **What I said** and the question notifications open the same full scr
 
 A notification names its conversation above the list and draws that row in bold, and it opens the list even in the compact layout so the row is visible; the name stays above the list after the list is collapsed. The named conversation is not moved: the first card is still the longest wait. Skipping every card leaves the list intact and says the cards were skipped, never that conversations could not be checked.
 
-The queue renders one card at a time and pins its send controls outside the scrolling question body. A refresh can reorder the list but cannot replace the active card. Each send, including a partial answer or Send now, checks a new projected tail from the same agent handle before it dispatches. A reply that changed or was answered is skipped without a receipt. A failed check leaves the answer editable for retry. This is a read followed by a send, not an atomic host operation.
+The queue renders one card at a time and pins its send controls outside the scrolling question body. Reordering keeps the active card. A complete refresh that no longer lists that exact card advances the queue. A running or archived update rechecks the active card immediately. If that check is inconclusive, the reader can retry it or skip for now without dismissing the question or losing the draft.
 
-The countdown uses the existing Undo setting and the same per-card draft and send state as the composer pill. The queue shows a short receipt only after the send succeeds, then advances to the next waiting card. It does not create a queue file or write into a project.
+Each send, including a partial answer or Send now, checks a new projected tail from the same agent handle before it dispatches. A reply that changed or was answered is skipped without a receipt. A failed send check leaves the answer editable for retry. The check and send are separate host operations, not an atomic host operation.
+
+Queue rows and new drafts carry the exact reply text as well as the conversation and timestamp. A replacement at the same timestamp starts with a fresh card. The queue does not prefill older drafts without reply text, even if the composer pill has already restored them. The countdown uses the existing Undo setting and per-card send state. The queue shows a short receipt only after sending succeeds, then advances to the next waiting card. It does not create a queue file or write into a project.
+
+Queue scans share timeline read lanes and cooldowns with the other unanswered scans. Overlapping scans can therefore leave more conversations unchecked within their budgets.
 
 ## Decision week
 

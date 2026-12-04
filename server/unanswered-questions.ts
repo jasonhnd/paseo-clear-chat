@@ -184,6 +184,7 @@ interface Loaded {
   reply: ReturnType<typeof unansweredQuestionIn>;
   /** Hash of the reply text that asked; identifies the reply with its instant. */
   replyFingerprint: string | null;
+  replyText?: string;
   /** The page was read and the answer is trustworthy for this poll. */
   checked: boolean;
 }
@@ -309,10 +310,9 @@ function entryAt(entry: PageEntry): number {
  * directory's last user message (rule 4); the page's own timestamps and row split are not
  * part of the identity, because an ACP replay rewrites them.
  */
-function pageFingerprint(page: Page): Fingerprint {
+function pageFingerprint(page: Page, replyText: string | null): Fingerprint {
   const epoch = typeof page.epoch === "string" && page.epoch.length > 0 ? page.epoch : null;
   const last = page.entries[page.entries.length - 1];
-  const replyText = lastAssistantText(page);
   const replyHash = replyText === null ? null : textHash(replyText);
   if (!last) return { id: null, seq: 0, at: 0, count: 0, epoch, replyHash };
   return {
@@ -396,9 +396,11 @@ async function loadConversation(
   }
   let entries: ReturnType<typeof unansweredTimelineEntry>[];
   let fingerprint: Fingerprint;
+  let replyText: string | null;
   try {
     entries = page.entries.map(unansweredTimelineEntry);
-    fingerprint = pageFingerprint(page);
+    replyText = lastAssistantText(page);
+    fingerprint = pageFingerprint(page, replyText);
   } catch {
     // A malformed page costs this conversation, not the whole answer.
     return unchecked;
@@ -409,7 +411,7 @@ async function loadConversation(
       // Re-insert so the bounded eviction drops the least recently used conversation.
       cache.delete(conversation.id);
       cache.set(conversation.id, cached);
-      return { reply: cached.reply, replyFingerprint: cached.fingerprint.replyHash, checked: true };
+      return { reply: cached.reply, replyFingerprint: cached.fingerprint.replyHash, replyText: replyText ?? undefined, checked: true };
     }
   }
   computed += 1;
@@ -421,7 +423,7 @@ async function loadConversation(
     return unchecked;
   }
   if (useCache && !readState.abandoned) cachePut(conversation.id, { fingerprint, reply });
-  return { reply, replyFingerprint: fingerprint.replyHash, checked: true };
+  return { reply, replyFingerprint: fingerprint.replyHash, replyText: replyText ?? undefined, checked: true };
 }
 
 /**
@@ -666,6 +668,7 @@ export async function scanUnansweredQuestions(
           askedAt: loaded.reply.at,
           questionCount: loaded.reply.questionCount,
           firstQuestionTitle: loaded.reply.firstQuestionTitle,
+          ...(options.queue && loaded.replyText !== undefined ? { replyText: loaded.replyText } : {}),
           // A waiting reply always has text; the empty string is a guard that never runs.
           replyFingerprint: loaded.replyFingerprint ?? "",
           activityAt: conversationActivity(conversation),
@@ -794,7 +797,7 @@ export function registerUnansweredQuestions(
         queue,
         queueUnchecked: input?.queueUnchecked,
       });
-      // The reply's text hash is an internal identity; it never crosses to the screen.
+      // The older notification hash remains internal; the queue checks exact reply text.
       const result: UnansweredQuestionsResult = {
         rows: scan.rows.map(row => ({
           agentId: row.agentId,
@@ -802,6 +805,7 @@ export function registerUnansweredQuestions(
           askedAt: row.askedAt,
           questionCount: row.questionCount,
           firstQuestionTitle: row.firstQuestionTitle,
+          ...(row.replyText !== undefined ? { replyText: row.replyText } : {}),
           // Rule 13: the unanswered list's "No more reminders today" needs the workspace id.
           workspaceId: row.workspaceId ?? null,
         })),

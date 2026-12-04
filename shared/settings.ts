@@ -76,6 +76,7 @@ export const preferenceOverridesSchema = z.object({
 // shape change can drop old entries instead of migrating or guessing.
 export const answerDraftSchema = z.object({
   schema: z.literal(1),
+  replyText: z.string().optional(),
   choices: z.record(z.string(), z.string()).default({}),
   customDrafts: z.record(z.string(), z.string()).default({}),
   customOpen: z.record(z.string(), z.boolean()).default({}),
