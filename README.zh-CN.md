@@ -13,36 +13,37 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.18.2.3"><img alt="版本 0.18.2.3" src="https://img.shields.io/badge/version-0.18.2.3-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.1.1"><img alt="版本 0.19.1.1" src="https://img.shields.io/badge/version-0.19.1.1-blue"></a>
   <a href="LICENSE"><img alt="许可：MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 或更新，已在 0.18.2 上检查" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20tested%200.18.2-5b5bd6"></a>
+  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 或更新，已在 0.19.1 上检查" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20tested%200.19.1-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.3
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ```
 
 <p align="center">需要 Paseo 0.18.0 或更新。Clear Chat 只加回答卡片和回看界面，不重画对话。</p>
 
 ## 为什么用它
 
-- **不用手打答案。** 点 A、B、C，或者选 **自己写** 打一句自己的话；发出去就是一条普通消息，比如 `1B 2A`。
+- **不用手打答案。** 点 A、B、C；一道题允许时能勾好几个；或者选 **自己写** 打一句自己的话。发出去就是一条普通消息，比如 `1B 2A` 或 `1A,C 2B`；还有题没答时，也能先把答好的发出去。
 - **题目不会一直等着。** 侧栏数出哪些对话在等你答；一条通知、可选的再提醒，把你带回那道题。
 - **说过的话找得回来。** 日历看每天说了什么，搜索覆盖全部发言，每行都有 **复制** 和 **引用**，一周的决定能整段复制走。
 
 ## 安装
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.3
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ```
 
 1. 在 Paseo 里打开 **Settings → Plugins → Clear Chat**。第一张卡是 **回答卡片**，回答卡片默认开着。
-2. 刷新对话，已经在那里的回复才会出现答题卡。
+2. 用 Paseo 0.19.1 时，Clear Chat 第一次在某个 app 里运行，Paseo 会问 **Allow plugin in this app?**——选 **Allow**。允许之前，答题卡打不开。**Settings → General → Run plugins without asking** 可以关掉这个提示。 【待核：最终头 0.19.1 真页（设置页路径）】
+3. 刷新对话，已经在那里的回复才会出现答题卡。
 
 以后升级（设置和数据都保留）：
 
 ```bash
-paseo plugin update clear-chat --ref v0.18.2.3 --yes
+paseo plugin update clear-chat --ref v0.19.1.1 --yes
 ```
 
 旧版 Paseo、回退和从 Beautiful Chat 迁移，见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#安装)。
@@ -74,6 +75,18 @@ paseo plugin update clear-chat --ref v0.13.2.2 --yes
 回复里问了带字母选项的题，输入框上方就出现一个按钮。点开，选一项，或者选 **自己写** 自己写，再按 **发送**。答案以一条普通消息发出去，比如 `1B 2A`，你正在写的内容留在输入框里。**不是选项** 用来关掉认错成题目的回复。
 
 <img width="800" alt="带字母选项和发送按钮的回答卡片" src="docs/images/readme/answer-card.png">
+
+### 先发已答的
+
+一张卡有三问、你只想先答两问时，按钮行上方会多一行短句，写明哪几问还空着：`未答：Q3`；空着几问时写作 `未答：Q2、Q3`。连着三题以上折成范围（`未答：Q2–Q6`），再多就变成计数（`未答：4 题`），这行始终很短。按钮行里，主按钮旁边多一个文字按钮 **先发已答的（2/3）**。按它只把已经答好的题发出去，就是一条普通消息，比如 `1A 3A`；和 **发送** 一样先等 5 秒，可以 **撤销**。这行短句只留在卡上，绝不进消息；读屏还会读出「只把已答的题发出去」这层意思。主按钮仍然要等每一问都有答案；agent 还在跑这一轮回复时，两个按钮都等一下。
+
+<img width="800" alt="三问的答题卡答了两问：按钮行上方一行「未答：Q3」，下面是文字按钮「Send answered (2/3)」和一个仍要求先答第 3 题的主按钮。" src="docs/images/readme/send-answered.png">
+
+### 一道题可以选多个
+
+题干说 **select all that apply**、**可多选**、**複数選択** 这类话时，卡片把选项变成复选框，可以勾一个以上。每道题另有 **多选** 开关：卡片没认出来的题可以自己打开，认错的可以关掉。多选的答案发出去是 `1A,C 2B`；单选仍是 `2B`。**我说的话** 里的决定卡、搜索、**这一周**、两种复制和 **上次** 那行都显示成 `A, C`。关掉 **多选** 只保留这一串里的第一个字母，所以卡片不会存着一个单选版式显示不出的答案。
+
+<img width="800" alt="答题卡上「多选」开关打开，勾了 A Type check 和 B Build 两项，发送按钮写着「Send 1A,B」。" src="docs/images/readme/multiple.png">
 
 ### 侧栏里的未答数
 
@@ -114,6 +127,15 @@ paseo plugin update clear-chat --ref v0.13.2.2 --yes
 ## 设置
 
 开关都在 **Settings → Plugins → Clear Chat** 里：答题卡、5 秒撤销、通知与再提醒、侧栏未答数、卡片上方的来龙去脉、答完的回执、上次怎么答的。除了 **2 小时后再提醒一次** 默认关，其余开关默认都开。设置存在主机上，连到这台主机的客户端共用。完整表格见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#设置)。
+
+## 已知限制
+
+- **卡片看的是措辞，不是意思。** 题干出现 **select all that apply**、**可多选**、**複数選択** 这类话时默认多选；卡片认不出的说法要自己按 **多选**，只是顺带提到「多选」的题可以关掉。关掉 **多选** 只保留这一串里的第一个字母。
+- **手打多选只有一种紧凑写法。** 写成 `1A,C` 或 `1A, C`，卡片才会把勾选还原、把 **多选** 打开。逗号后面空了格再跟文字——比如 `1A, B is better`——算单选答案的补充说明；全角逗号（`1A，C`）或逗号后两个空格也一样。
+- **先发已答的，剩下的交给 agent。** 它可能自己答，也可能再问。哪几问没答只写在卡上，消息里只有你发出去的那些答案。
+- **旧版 Clear Chat 只认一个字母。** 这一版之前的版本读到多选记录只显示第一个字母；旧版重扫或重写存档时，后面的字母可能丢。
+
+完整清单（含这一版没有查到的范围）见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#已知限制)。
 
 ## 更多
 

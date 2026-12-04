@@ -1,3 +1,32 @@
+## [0.19.1.1] - 2026-12-04
+
+### Added
+
+- **Send the questions you have already answered.** A card with at least one answered question and at least one still open now shows a line of its own above the buttons naming the open questions: `Not answered: Q3`, or `Not answered: Q2, Q3` with more of them open; a run of three or more folds into a range (`Not answered: Q2–Q6`), and a longer list becomes a count (`Not answered: 4 questions`), so the line stays short. The button row then carries a text button beside the main button: **Send answered (2/3)** on a three-question card with two answers. It sends only the answered questions, in the card's existing message shape (`1A 3A`; a written answer keeps its block layout), and holds the send for the same five seconds with **Undo** and **Send now**; with **Hold sends for 5 seconds so you can undo** off, it sends at once. The main button still waits for every question, and both buttons wait while the agent is still working on its reply. The note stays on the card: the message carries only `1A 3A`, with no unanswered question in it, and screen readers also hear that only the answered questions are sent. The line stays visible during the countdown, and **Undo** leaves the card at `2 of 3 answered · 1 to go` with the answers kept. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+
+- **One question, several answers.** When a question asks for more than one answer — `select all that apply`, `choose all that apply`, `check all that apply`, `tick all that apply`, `all that apply`, `choose all`, `select all`, `select multiple`, `multiple answers`, `multiple choices`, `multiple options`, `multi-select`, `multiselect`, `可多选`, `多选`, `多项选择`, `複数選択`, `複数回答`, `すべて選んで`, `いくつでも選` — the card opens it with checkboxes, and a letter ticks or unticks in place without moving to the next question. Every question also carries a **Multiple** switch, so the wording is only a default: a question the card did not recognise can be switched on, and one it misread can be switched off. A multiple answer is sent as `1A,C 2B`, and a single answer stays `2B`. Every place that reads an answer back shows every letter as `A, C`: the decision cards under **Only decisions**, the search results, the **This week** list, **Copy as Markdown**, **Copy as CSV** (one quoted field, `"A, C"`) and the **Last time** line. Turning **Multiple** off keeps the first letter of the run, so the card never holds an answer its single-choice layout cannot show. A typed `1A,C` or `1A, C` rebuilds the card with the switch on. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+
+### Changed
+
+- **The version is 0.19.1.1.** It is the first Clear Chat release for Paseo 0.19. The development SDK is `@getpaseo/plugin` 0.19.1, whose peer dependencies put `@getpaseo/client` and `@getpaseo/protocol` at 0.19.1 as well. The minimum host is unchanged at Paseo 0.18.0 (`paseo-plugin.json` `requirements.paseo` is still `>=0.18.0`): this release calls no host API that the 0.19 line added. The `description` in `paseo-plugin.json` now starts `v0.19.1.1 · ` and names both new features. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **No setting was added.** Both features live on the card. The settings page and its switches are unchanged. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **The answer draft gains an optional `multi` record** that keeps a hand-set **Multiple** switch, on or off, per question; a draft written before this release still loads and follows the question's wording. **A decision gains an optional `letters` array** (2–26 of A–Z, its first letter equal to `letter`); a record without it reads as one letter, the archive format version is unchanged, and a record written before this release still passes validation. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **One reader now parses every answer message.** The card, the decision ledger and the partial-send formatter call `shared/answer-text.ts` instead of keeping private scanners. Full-width digits and letters in a typed answer (`１Ａ ２Ｂ`) now select the same options the ledger records, and the compact several-answer form is `1A,C` or `1A, C`. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+
+### Known limitations
+
+- The wording only sets the default. An instruction after the options counts only when it starts with `select`, `choose`, `check`, `tick`, `pick` or a CJK phrase such as `可多选` or `複数選択`; any other unusual phrasing stays single until **Multiple** is pressed, and a question that only mentions several answers can be switched back. A negated phrase such as `do not select multiple options` stays single. Turning **Multiple** off keeps the first letter of the run, with no second confirmation.
+- A typed several-answer message has one compact form. Only `1A,C` and `1A, C` restore the ticked options and turn **Multiple** on: a comma followed by a space and a word (`1A, B is better`), a full-width comma (`1A，C`) and two spaces after the comma all read as a note on a single answer.
+- A partial send leaves the open questions to the agent: it can answer them itself or ask again. The card names them; the message does not, so a later reader of the transcript cannot tell which questions were skipped.
+- An older Clear Chat does not read several letters. It shows the first one, and an older release that rescans or rewrites the archive can drop the others; a rollback therefore keeps the data but loses the several-answer part of those records.
+- 【待核：最终头 0.19.1 真页 — 本版检查范围一句待补：跑在哪些宿主／视口／语言，用没用合成 agent，哪些没查。不得沿用 0.19.0 或 0.18.2 的读数。】
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.19.1.1 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host.
+- Clear Chat 0.19.1.1 needs Paseo 0.18.0 or newer and was built against the 0.19.1 plugin SDK. On Paseo 0.19.1, the first run in an app shows Paseo's **Allow plugin in this app?** prompt; until it is allowed, the card cannot be opened. **Settings → General → Run plugins without asking** turns that prompt off. 【待核：最终头 0.19.1 真页（设置页路径）】 The prompt is asked once per client profile, so a new browser profile or device asks again.
+- The settings file, the answer drafts, the message archive, the decision ledger and `question-notifications.json` are kept. The new draft and decision fields are optional and additive. A rollback to the previous release keeps the settings and the data, shows the first letter of a several-answer record, and drops the new fields when it next writes them.
+
 ## [0.18.2.3] - 2026-12-03
 
 ### Added
@@ -1199,6 +1228,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.19.1.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.18.2.3...v0.19.1.1
 [0.18.2.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.18.1.2...v0.18.2.1
 [0.18.1.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.18.1.1...v0.18.1.2
 [0.18.1.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.17.5.2...v0.18.1.1

@@ -8,7 +8,7 @@ Clear Chat is a Paseo plugin for the answer card, **What I said**, the question 
 
 ## Requirements
 
-`paseo-plugin.json` requires Paseo `>=0.18.0`. The development dependency is `@getpaseo/plugin` 0.18.2.
+`paseo-plugin.json` requires Paseo `>=0.18.0`. The development dependency is `@getpaseo/plugin` 0.19.1.
 
 ## What the entries register
 

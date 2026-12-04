@@ -32,4 +32,4 @@ Commit identity is `jasonhnd <3293256+jasonhnd@users.noreply.github.com>`. Do no
 
 ## Compatibility
 
-Requires Paseo >= 0.18.0, as declared in `paseo-plugin.json`. The development SDK is `@getpaseo/plugin` 0.18.2. This is the first host line that offers `server.notifications`, which the plugin uses to announce a reply that asks lettered questions; 0.16 and 0.17 hosts have no such method.
+Requires Paseo >= 0.18.0, as declared in `paseo-plugin.json`. The development SDK is `@getpaseo/plugin` 0.19.1. This is the first host line that offers `server.notifications`, which the plugin uses to announce a reply that asks lettered questions; 0.16 and 0.17 hosts have no such method.
