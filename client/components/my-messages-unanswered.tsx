@@ -88,7 +88,7 @@ function nestedUnansweredRows(rows: readonly UnansweredQuestionRow[]): DisplayRo
 
 type UnansweredEntry =
   | ({ kind: "question"; at: number } & DisplayRow & { row: UnansweredQuestionRow })
-  | { kind: "heading"; agentId: string; title: string | null; depth: number; at: number }
+  | { kind: "heading"; agentId: string; title: string | null; depth: number }
   | { kind: "approval"; row: PendingApprovalRow; at: number };
 
 /**
@@ -107,15 +107,21 @@ function combinedUnansweredEntries(
   const questions: UnansweredEntry[] = nestedUnansweredRows(rows)
     .map(entry => entry.row
       ? { kind: "question" as const, ...entry, row: entry.row, at: entry.row.askedAt }
-      : { kind: "heading" as const, agentId: entry.agentId, title: entry.title, depth: entry.depth, at: Infinity });
+      : { kind: "heading" as const, agentId: entry.agentId, title: entry.title, depth: entry.depth });
   const display: UnansweredEntry[] = [];
+  const headings: UnansweredEntry[] = [];
   let next = 0;
   for (const entry of questions) {
+    if (entry.kind === "heading") {
+      headings.push(entry);
+      continue;
+    }
     while (next < pending.length && (pending[next]!.since ?? Infinity) <= entry.at) {
       const row = pending[next++]!;
       display.push({ kind: "approval", row, at: row.since ?? Infinity });
     }
-    display.push(entry);
+    display.push(...headings, entry);
+    headings.length = 0;
   }
   while (next < pending.length) {
     const row = pending[next++]!;

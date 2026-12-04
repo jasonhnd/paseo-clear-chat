@@ -149,7 +149,7 @@ function registerClient(client: PluginClientContext) {
   // every connect: two clients with different languages must not flip the value on load.
   const stopNotificationLanguage = watchNotificationLanguage(client);
   // Drafts of an unfinished answer card live in host settings, one entry per card.
-  setAnswerDraftStore({ read: getStoredAnswerDraft, write: storeAnswerDraft, clear: clearStoredAnswerDraft });
+  setAnswerDraftStore({ read: getStoredAnswerDraft, write: storeAnswerDraft, clear: clearStoredAnswerDraft, mergeOnWrite: true });
   // Open-question counts are stored on the agent so a later surface can list them.
   setAnswerStatePublisher({
     initialize(agentId, pending, total) {

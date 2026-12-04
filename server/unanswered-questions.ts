@@ -618,9 +618,7 @@ async function listUnansweredDirectory(
       conversations.push(agent);
       continue;
     }
-    if (!unansweredDirectoryCandidate({
-      activityAt: conversationActivity(agent), archivedAt: agent.archivedAt, status: agent.status,
-    }, started)) continue;
+    if (!isScanCandidate(agent, started, queue)) continue;
     const parent = await resolveParent(agent.parentAgentId);
     if (!parent) continue;
     // Follow nested children to the visible workspace. Missing, archived or cyclic
@@ -770,13 +768,7 @@ export async function scanUnansweredQuestions(
     : Promise.resolve();
   const queueUnchecked = new Set(options.queue ? options.queueUnchecked : undefined);
   const candidates = (hasTimeline ? conversations : [])
-    .filter(conversation => options.queue
-      ? conversation.archivedAt == null && conversation.status !== "running"
-      : unansweredDirectoryCandidate({
-      activityAt: conversation.activityAt ?? conversation.lastActiveAt,
-      archivedAt: conversation.archivedAt,
-      status: conversation.status,
-    }, started))
+    .filter(conversation => isScanCandidate(conversation, started, options.queue))
     .sort((left, right) => Number(queueUnchecked.has(right.id)) - Number(queueUnchecked.has(left.id))
       || (conversationActivity(right) - conversationActivity(left)) * (options.queue ? -1 : 1)
       || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
@@ -1045,6 +1037,13 @@ export function registerUnansweredQuestions(
 
 function conversationActivity(conversation: HistoryConversation): number {
   return conversation.activityAt ?? conversation.lastActiveAt;
+}
+
+function isScanCandidate(conversation: HistoryConversation, started: number, queue?: boolean): boolean {
+  const { archivedAt, status } = conversation;
+  return queue
+    ? archivedAt == null && status !== "running"
+    : unansweredDirectoryCandidate({ activityAt: conversationActivity(conversation), archivedAt, status }, started);
 }
 
 function defaultLog(message: string, error?: unknown): void {

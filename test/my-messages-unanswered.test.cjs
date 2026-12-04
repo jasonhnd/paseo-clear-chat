@@ -385,6 +385,33 @@ test("a parent beyond the recent directory is fetched for placement, not for its
   assert.deepEqual(rows[0].parent, { agentId: "old-parent", title: "Planning" });
 });
 
+test("an old foreground child's question appears only in the answer queue", async () => {
+  const old = NOW - 8 * DAY;
+  const parent = conversation("parent", { workspaceId: "parent-workspace" });
+  const child = conversation("child", {
+    workspaceId: "child-workspace", updatedAt: iso(old), lastUserMessageAt: iso(old),
+  });
+  const paseo = fakePaseo([parent], new Map([["child", tail([assistantRow(TWO, old)])]]));
+  paseo.agents.list = async ({ filter }) => ({
+    entries: filter.includeBackground ? [parent, child] : [parent],
+    pageInfo: { hasMore: false },
+  });
+  const handler = unansweredHandler({
+    now: () => NOW, cache: false,
+    agentPlacements: new Map([["child", { parentAgentId: "parent", background: false }]]),
+  });
+
+  const ordinary = await handler({}, { paseo });
+  assert.deepEqual(ordinary.rows, []);
+  assert.equal(ordinary.listedConversations.includes("child"), false);
+  const queue = await handler({ queue: true }, { paseo });
+  assert.equal(queue.directoryPartial, false);
+  assert.deepEqual(queue.rows.map(row => row.agentId), ["child"]);
+  assert.deepEqual(queue.rows[0].parent, { agentId: "parent", title: "parent" });
+  assert.equal(queue.rows[0].workspaceId, "parent-workspace");
+  assert.equal(queue.rows[0].conversationWorkspaceId, "child-workspace");
+});
+
 test("a conversation whose last user message is old but whose update is recent stays in scope", async () => {
   const pages = new Map([["agent-a", tail([assistantRow(TWO, NOW - HOUR)])]]);
   const paseo = fakePaseo([
@@ -1320,6 +1347,26 @@ test("a parent without a question is a heading and does not increase the list co
   assert.ok(rows[0].props.accessibilityLabel.startsWith(childLabel));
   assert.equal(fixture.one(tree, "my-messages-unanswered-toggle").props.accessibilityLabel,
     fixture.h.translations.runtime.resolve(fixture.h.load("client/messages.ts").messages.message("myMessages.unanswered.titleOne")));
+});
+
+test("a parent heading stays with its first child when approvals are ordered by wait time", async t => {
+  const child = { ...screenRow(0), parent: { agentId: "parent", title: "Planning" } };
+  const approvals = [
+    { agentId: "newer", title: "Newer approval", since: child.askedAt + MINUTE, toolName: null, workspaceId: null },
+    { agentId: "older", title: "Older approval", since: child.askedAt - MINUTE, toolName: null, workspaceId: null },
+  ];
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([child], { permissions: approvals }),
+  });
+  const tree = await readyScreen(fixture);
+  const kinds = new Set(["approval", "parent", "row"].map(kind => `my-messages-unanswered-${kind}`));
+  const rows = fixture.h.nodes(tree, node => kinds.has(node.props.testID));
+  assert.deepEqual(rows.map(node => node.props.testID), [
+    "my-messages-unanswered-approval", "my-messages-unanswered-parent",
+    "my-messages-unanswered-row", "my-messages-unanswered-approval",
+  ]);
+  assert.match(fixture.h.text(rows[0]), /Older approval/);
+  assert.match(fixture.h.text(rows[3]), /Newer approval/);
 });
 
 test("a parent below the preview limit is not repeated as a heading when the list expands", async t => {

@@ -95,6 +95,8 @@ export interface AnswerDraftV1 {
 export interface AnswerDraftStore {
   /** Returns whatever was stored; the caller validates before using it. */
   read(key: string): unknown;
+  /** This store can apply a draft merge to each fresh host revision, even on a cache hit. */
+  mergeOnWrite?: true;
   /**
    * A store that reports DraftCacheUnavailable must support merging against a fresh read.
    * The callback may return undefined to leave the stored draft untouched; `false` keeps a
@@ -588,13 +590,16 @@ function draftEdits(key: string): { choices: ReadonlySet<number>; multi: Readonl
 }
 
 function mergeWrittenDraft(session: OptionSession, snapshot: AnswerDraftV1, stored: AnswerDraftV1 | null, edits: ReturnType<typeof draftEdits>): AnswerDraftV1 {
-  const { choices, multi } = mergeDraftQuestions(session, stored, edits.choices, edits.multi);
+  const base = stored && draftMatchesReply(session, stored) ? stored : null;
+  const { choices, multi } = mergeDraftQuestions(session, base, edits.choices, edits.multi);
   const next: AnswerDraftV1 = {
     ...snapshot,
     choices: Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
-    customDrafts: { ...stored?.customDrafts, ...snapshot.customDrafts },
-    customOpen: { ...stored?.customOpen, ...snapshot.customOpen },
+    customDrafts: { ...base?.customDrafts, ...snapshot.customDrafts },
+    customOpen: { ...base?.customOpen, ...snapshot.customOpen },
   };
+  // Ordinary cards can use a legacy draft, but merging it does not establish its identity.
+  if (base && base.replyText === undefined) delete next.replyText;
   if (Object.keys(multi).length) next.multi = multi; else delete next.multi;
   return next;
 }
@@ -651,8 +656,8 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
         written = { value, previous };
         return value;
       };
-      if (stored.kind === "stale") {
-        // This store can read and merge inside the revision-checked host save.
+      if (stored.kind === "stale" || (!sentAnswer && store.mergeOnWrite)) {
+        // Merge again if the host rejects a revision, not just when the local cache is stale.
         await store.write(key, previous => merge(decodeDraft(previous)));
       } else {
         await store.write(key, merge(stored.kind === "valid" ? stored.value : null));
@@ -1268,6 +1273,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     draftTimers.get(key)?.cancel();
     draftTimers.delete(key);
     clearedDraftChoices.delete(key);
+    editedMultiSwitches.delete(key);
     pendingDraftReads.delete(key);
     snapshots.get(agentId)?.delete(reply.at);
   }
