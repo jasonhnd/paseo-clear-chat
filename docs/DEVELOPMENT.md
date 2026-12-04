@@ -58,6 +58,12 @@ The rules live in the header comment of `shared/decision-recall.ts`; read it bef
 
 Known limits: old records carry no project or question text, so hints start only as answers are recorded; reworded options can push a real repeat below the half-overlap bar; two genuinely different questions that normalize to the same words and share half their options are treated as one. A miss is chosen over a wrong match on purpose. The line shows the earlier date and conversation name as a fact, and the difference line compares option text, not letters. An unreadable ledger or a missing RPC draws no line and reports no error.
 
+## Decisions in this conversation
+
+`decisions.for-agent` reads the same archived snapshot as `decisions.recall` without scanning a timeline or writing a file. Paseo's SDK requires lowercase RPC names. The lookup filters by exact conversation ID, leaves out rows without one, and answers with at most the newest 50 matching rows. A read that failed in any month answers with no rows at all: a month that could not be read may hide this conversation's decisions, and a partial list would state it as the whole history. A card reads on open and on new conversation activity. Newly answered questions are available once the existing archive runs have recorded them.
+
+The context area gets one line for up to three short choices and a count of the rest. Pressing it opens a host modal with a scrolling list of dates, questions and choices, without taking space from the question body; on a compact layout the line grows to the host's 44-point touch height. The line belongs to the context area, so turning the context switch off hides it. No rows or an unavailable RPC leave the card unchanged.
+
 
 ## Project structure
 

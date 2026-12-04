@@ -130,7 +130,13 @@
     "lastTimeCollapse": "前回の質問と選択肢を閉じる",
     "lastTimeQuestion": "前回の質問",
     "lastTimeChosen": "前回の回答：{{letter}}",
-    "lastTimeUntitled": "無題の会話"
+    "lastTimeUntitled": "無題の会話",
+    "decisions": {
+      "title": "この会話で決めたこと",
+      "summary": "この会話で決めたこと：{{items}}",
+      "open": "この会話で決めたことを見る",
+      "unknownQuestion": "質問を確認できません"
+    }
   },
   "answerStyle": {
     "savedRepliesLabel": "よく使う回答",

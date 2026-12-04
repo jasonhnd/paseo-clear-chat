@@ -8,37 +8,24 @@ import {
   type DecisionRecallResult,
 } from "../shared/decision-recall";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { readDecisionLedger, type DecisionLedgerArchive } from "./decision-ledger-reader";
 
 /**
  * The daemon side of the "last time" hint.
  *
  * The decision ledger is a set of month files (`decisions-YYYY-MM.json`); reading and parsing
- * all of them per card open would cost more than the hint is worth. This module keeps one
- * in-memory copy of the stored decisions and a per-project index, both keyed by the archive's
- * `decisionRevision`: a merge that wrote anything bumps the revision, the next card open
- * re-reads once, and every other card open in between answers from memory. A read failure
- * answers `{ matches: [] }`; the card then shows nothing, which is the documented fallback,
- * and the RPC itself still succeeds.
+ * all of them per card open would cost more than the hint is worth. The shared reader keeps
+ * one copy per archive revision; the hint indexes that snapshot by project. A read failure
+ * answers `{ matches: [] }` so the card can draw without a hint.
  */
 
-export interface DecisionRecallArchive {
-  readDecisions(): Promise<{ decisions: DecisionRecord[]; cacheError: boolean }>;
-  readonly decisionRevision: number;
-}
-
 export interface DecisionRecallOptions {
-  archive: DecisionRecallArchive;
+  archive: DecisionLedgerArchive;
   /** Injected clock, so tests can pin "90 days" without waiting. */
   now?: () => number;
   /** How far back an answer counts; 90 days unless a test asks for another span. */
   windowMs?: number;
   log?: (message: string, error?: unknown) => void;
-}
-
-interface LedgerCopy {
-  revision: number;
-  rows: DecisionRecord[];
-  cacheError: boolean;
 }
 
 /** The project's matchable rows, newest first. Records without a project never enter. */
@@ -102,37 +89,14 @@ export function createDecisionRecall(options: DecisionRecallOptions) {
       // Logging must never take the plugin down.
     }
   });
-  let copy: LedgerCopy | null = null;
-  let loading: { revision: number; promise: Promise<LedgerCopy> } | null = null;
-  let index: { revision: number; byProject: Map<string, DecisionRecord[]> } | null = null;
-
-  async function ledger(): Promise<LedgerCopy> {
-    const revision = options.archive.decisionRevision;
-    if (copy && copy.revision === revision) return copy;
-    if (loading && loading.revision === revision) return loading.promise;
-    const promise = options.archive.readDecisions().then(
-      (read): LedgerCopy => ({ revision, rows: read.decisions ?? [], cacheError: read.cacheError === true }),
-      (error): LedgerCopy => {
-        log("could not read the decision ledger for the last-time hint", error);
-        return { revision, rows: [], cacheError: true };
-      },
-    );
-    loading = { revision, promise };
-    const settled = await promise;
-    if (loading?.promise === promise) loading = null;
-    // A failed read is not remembered: the next card open tries again instead of keeping the
-    // hint off for the rest of the session. A successful copy is kept until a decision write.
-    if (!settled.cacheError) copy = settled;
-    return settled;
-  }
+  let index: { snapshot: Awaited<ReturnType<typeof readDecisionLedger>>; byProject: Map<string, DecisionRecord[]> } | null = null;
 
   return async function handle(input: DecisionRecallInput): Promise<DecisionRecallResult> {
     try {
-      const store = await ledger();
+      const store = await readDecisionLedger(options.archive);
       if (store.cacheError) return { matches: [] };
-      const revision = store.revision;
-      if (!index || index.revision !== revision) {
-        index = { revision, byProject: buildProjectIndex(store.rows) };
+      if (index?.snapshot !== store) {
+        index = { snapshot: store, byProject: buildProjectIndex(store.rows) };
       }
       return {
         matches: recallMatches(index.byProject, input, {

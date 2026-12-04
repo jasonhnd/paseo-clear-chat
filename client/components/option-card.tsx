@@ -10,6 +10,8 @@ import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { useLastDecisions } from "../last-decision";
+import { useDecisionsForAgent } from "../decisions-for-agent";
+import { ConversationDecisions } from "./conversation-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
 import { choiceLetters, questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
@@ -108,6 +110,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
+  // A host modal keeps focus on its title and close button; no card shortcut may run then.
+  const [decisionsOpen, setDecisionsOpen] = useState(false);
+  const cardVisible = !!session && session.at === at && !session.dismissed && !session.superseded
+    && (session.resumed || !!getOptionSession(agentId, at)) && !answerCardHiddenWhileAgentRuns(session, status);
+  useEffect(() => { setDecisionsOpen(false); }, [agentId, at]);
+  useEffect(() => { if (!cardVisible) setDecisionsOpen(false); }, [cardVisible]);
+  const conversationDecisions = useDecisionsForAgent(cardVisible ? agentId : null, at, agentActivity?.lastActivityAt ?? null);
   // The card feeds the shared receipt store while it is open; the composer pin keeps
   // feeding it after the send. The store owns the single timer, not this card.
   const showAnswerReceipt = preferences.showAnswerReceipt !== false;
@@ -588,7 +597,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     readOnlyTransition.current?.();
     clearScrollSpace();
   }, []);
-  if (!session || session.at !== at || session.dismissed || session.superseded || (!session.resumed && !getOptionSession(agentId, at)) || answerCardHiddenWhileAgentRuns(session, status)) return null;
+  if (!session || !cardVisible) return null;
 
   const question = session.set.questions[index]!;
   const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
@@ -940,6 +949,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const target = event.target as HTMLElement;
+      if (decisionsOpen) return;
+      if (target.closest?.('[data-testid="option-decisions-detail"]')?.getAttribute?.("data-testid") === "option-decisions-detail") return;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
       if (event.key.length === 1 && (/^[a-h]$/i.test(event.key) || event.key.toUpperCase() === customLetter)) {
         // A held letter key repeats keydown; one physical press must tick once, not toggle back.
@@ -1053,6 +1064,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             </Text>
           </Pressable>
           {compact || !turnLine ? null : <Text testID="option-context-turn" style={contextLine} numberOfLines={2} ellipsizeMode="tail">{turnLine}</Text>}
+          {conversationDecisions.length > 0 ? <ConversationDecisions
+            key={focusCardKey(agentId, at)}
+            decisions={conversationDecisions}
+            tokens={tokens}
+            compact={compact}
+            open={decisionsOpen}
+            onOpenChange={setDecisionsOpen}
+            focusProps={focusProps("option-decisions-toggle")}
+            focusStyle={focusStyle("option-decisions-toggle")}
+          /> : null}
         </View> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusWaiting", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "ended" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusEnded", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
