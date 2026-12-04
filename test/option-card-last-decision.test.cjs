@@ -135,6 +135,7 @@ test("reuse applies all moved letters at once without changing another question 
   assert.equal(byId(h, tree, "option-row-C").props.accessibilityState.checked, true);
   assert.equal(byId(h, tree, "option-row-B").props.accessibilityState.checked, false);
   assert.equal(byId(h, tree, "option-last-time-different"), undefined, "reordered option texts are still the same choices");
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined, "the reused set is already selected");
   assert.equal(card.getOptionSessionAt("a", 10).activeQuestion, 0);
   assert.equal(card.answerText("a", 10), "1A,C 2B");
   assert.equal(h.text(byId(h, tree, "option-send")), "Send 1A,C 2B");
@@ -177,7 +178,8 @@ test("choosing a different option adds the difference line, the same one does no
   byId(h, tree, "option-row-B").props.onPress();
   tree = draw();
   assert.equal(byId(h, tree, "option-last-time-different"), undefined, "B is the same answer as last time");
-  assert.ok(byId(h, tree, "option-last-time-reuse"));
+  assert.ok(byId(h, tree, "option-last-time"), "the hint remains visible");
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined, "the matching answer is already selected");
 });
 
 test("the difference is judged by option text, not by letter", async t => {

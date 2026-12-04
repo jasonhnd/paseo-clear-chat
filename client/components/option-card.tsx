@@ -1017,7 +1017,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const recalled = previous ? mapRecalledLetters(previous, question.options) : null;
     const sameChoice = customConfirmed === undefined && recalled !== null
       && recalled.length === chosenLetters.length && recalled.every(letter => chosenLetters.includes(letter));
-    const reuse = !disabled && recalled && customConfirmed === undefined && (!chosenLetters.length || sameChoice) ? () => {
+    const reuse = !disabled && recalled && customConfirmed === undefined && !chosenLetters.length ? () => {
       const current = getOptionSessionAt(agentId, at);
       if (current?.set !== session.set || (!current.resumed && !getOptionSession(agentId, at)) || (queue && !queue.isCurrent())) return;
       reuseOptionAnswer(agentId, index, recalled, at);

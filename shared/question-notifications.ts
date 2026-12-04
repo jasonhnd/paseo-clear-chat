@@ -627,11 +627,38 @@ export function previewQuestionOptions(options: readonly QuestionOptionPreview[]
   return options.slice(0, OPTION_PREVIEW_COUNT).map(({ letter, text }) => {
     const flat = text.replace(/\s+/g, " ").trim();
     const words = flat.split(" ", OPTION_PREVIEW_WORDS + 1);
-    const excerpt = words.length > OPTION_PREVIEW_WORDS
-      ? `${words.slice(0, OPTION_PREVIEW_WORDS).join(" ")}…`
-      : flat;
-    return { letter, text: truncateNotificationText(excerpt, OPTION_PREVIEW_MAX).replace(/ …$/, "…") };
+    if (words.length <= OPTION_PREVIEW_WORDS && flat.length <= OPTION_PREVIEW_MAX) return { letter, text: flat };
+    const budget = Math.min(OPTION_PREVIEW_MAX - 1, words.slice(0, OPTION_PREVIEW_WORDS).join(" ").length);
+    return { letter, text: `${flat.slice(0, optionPreviewEnd(flat, budget))}…` };
   });
+}
+
+const previewSegmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined;
+const previewBase = /^[\x20-\x7e\u3041-\u3096\u30a1-\u30fa\p{Unified_Ideograph}\p{Extended_Pictographic}\p{Regional_Indicator}]$/u;
+const previewExtension = /^[\p{Grapheme_Extend}\p{Emoji_Modifier}]$/u;
+const regionalIndicator = /^\p{Regional_Indicator}$/u;
+
+function optionPreviewEnd(text: string, budget: number): number {
+  let end = 0;
+  if (previewSegmenter) {
+    for (const { index, segment } of previewSegmenter.segment(text)) {
+      if (index + segment.length > budget) break;
+      if (segment !== " ") end = index + segment.length;
+    }
+    return end;
+  }
+  // Only cut at known boundaries on older runtimes. Unknown script runs stay intact.
+  let index = 0, previous = "", regionalRun = 0;
+  for (const next of text) {
+    if (index > budget) break;
+    const regional = regionalIndicator.test(next);
+    if (previous !== " " && previewBase.test(next) && (previewBase.test(previous) || previewExtension.test(previous))
+      && (!regional || regionalRun % 2 === 0)) end = index;
+    regionalRun = regional ? regionalRun + 1 : 0;
+    index += next.length;
+    previous = next;
+  }
+  return end;
 }
 
 /** Fit whole previews in order, keeping the base body and its question title intact. */

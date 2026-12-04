@@ -240,6 +240,7 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
     [preferences, theme.colors],
   );
   const [versionPrefix, versionSuffix] = t("settings.version", { version: "__VERSION__" }).split("__VERSION__");
+  const notificationSentenceSpace = /^(?:zh|ja)(?:-|$)/i.test(locale ?? "") ? "" : " ";
 
   return (
     <View {...hostFontEscape} style={[styles.container, { backgroundColor: tokens.surface0 }]}>
@@ -328,7 +329,7 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
         />
         <ToggleRow
           title={t("settings.questionNotifications.label")}
-          description={`${t("settings.questionNotifications.description")} ${t("settings.questionNotifications.optionPreview")}`}
+          description={`${t("settings.questionNotifications.description")}${notificationSentenceSpace}${t("settings.questionNotifications.optionPreview")}`}
           value={preferences.showQuestionNotifications !== false}
           onChange={(showQuestionNotifications) => updateEnhancerPreferences({ showQuestionNotifications })}
           tokens={tokens}

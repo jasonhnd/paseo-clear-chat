@@ -64,6 +64,7 @@ async function fixture(t, options = {}) {
     },
     close(id) {
       calls.push(["close", id]);
+      if (options.closeThrows) throw new Error("Cannot close a panel");
       if (tab?.id !== id) return;
       tab = undefined;
       if (!focused) focused = shown;
@@ -359,6 +360,33 @@ test("unmounting a restored panel cancels its pending layout retry", async t => 
   f.hydrateLayout();
   t.mock.timers.tick(1000);
   assert.deepEqual(f.calls.map(([operation]) => operation), ["open"]);
+});
+
+test("a restored tab stops retrying after ten seconds if the host cannot close it", async t => {
+  const f = await fixture(t, { closeThrows: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { tabId } = f.restoreTab();
+  assert.equal(f.drawPanel(), null);
+  const closeAttempts = () => f.calls.filter(([operation]) => operation === "close").length;
+  for (let i = 0; i < 40; i++) t.mock.timers.tick(250);
+  const attempts = closeAttempts();
+  assert.ok(attempts > 1, "the host has time to recover from a temporary failure");
+  t.mock.timers.tick(1_000);
+  assert.equal(closeAttempts(), attempts, "no further close attempts after the retry window");
+  assert.equal(f.tab.id, tabId, "the user can still close the tab");
+});
+
+test("plugin shutdown clears the restored tab retry even before the panel unmounts", async t => {
+  const f = await fixture(t, { coldStart: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const schedule = t.mock.method(globalThis, "setTimeout");
+  const cancel = t.mock.method(globalThis, "clearTimeout");
+  f.restoreTab();
+  assert.equal(f.drawPanel(), null);
+  const retry = schedule.mock.calls.find(call => call.arguments[1] === 250)?.result;
+  assert.notEqual(retry, undefined, "the restored panel scheduled a retry");
+  await f.h.dispose();
+  assert.ok(cancel.mock.calls.some(call => call.arguments[0] === retry), "plugin shutdown clears the pending retry");
 });
 
 test("dismissal and an answer typed in chat close the dock without touching the sender", async t => {

@@ -15,6 +15,8 @@ import { OptionCard } from "./option-card";
 import { buildThemeTokens } from "./theme-tokens";
 
 const PANEL_ID = "answer-card";
+const RESTORE_RETRY_MS = 250;
+const RESTORE_RETRY_WINDOW_MS = 10_000;
 
 interface DockedCard extends AnswerPillFocus {
   at: number;
@@ -49,6 +51,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
   const handled = new Map<string, number>();
   const popovers = new Map<string, Set<() => void>>();
   const listeners = new Set<() => void>();
+  const restoredTabRetries = new Set<() => void>();
   let stopped = false;
   const key = ({ workspaceId, agentId }: AnswerPillFocus) => JSON.stringify([workspaceId, agentId]);
   const notify = () => listeners.forEach(listener => listener());
@@ -206,17 +209,27 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
         return;
       }
       // A restored tab is not an opt-in. Its component can mount before the workspace layout is ready.
+      const deadline = Date.now() + RESTORE_RETRY_WINDOW_MS;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const cancelRetry = () => {
+        clearTimeout(timer);
+        restoredTabRetries.delete(cancelRetry);
+      };
       const closeRestored = () => {
-        if (stopped || active.get(workspaceId)?.tabId === id) return;
+        if (stopped || Date.now() > deadline || active.get(workspaceId)?.tabId === id) return;
         const layout = lookup(workspaceId);
         try {
           if (layout?.get().tabs.some(tab => tab.id === id) && closeTab(layout, id)) return;
         } catch { /* The layout can still be loading. */ }
-        timer = setTimeout(closeRestored, 250);
+        if (Date.now() + RESTORE_RETRY_MS > deadline) return;
+        timer = setTimeout(() => {
+          restoredTabRetries.delete(cancelRetry);
+          closeRestored();
+        }, RESTORE_RETRY_MS);
+        restoredTabRetries.add(cancelRetry);
       };
       closeRestored();
-      return () => clearTimeout(timer);
+      return cancelRetry;
     }, [workspaceId, agentId, id, ownsTab, visible]);
     if (!visible) return null;
     return <View testID="answer-dock" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 420, alignSelf: "center", padding: 8 }}>
@@ -238,6 +251,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     stop() {
       if (stopped) return;
       stopped = true;
+      for (const cancelRetry of restoredTabRetries) cancelRetry();
       stopSessions();
       stopPreferences();
       for (const dock of active.values()) release(dock, true);

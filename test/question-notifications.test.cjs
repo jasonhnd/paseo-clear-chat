@@ -1114,6 +1114,28 @@ test("rule 6: previews flatten whitespace, shorten words and cap unspaced text s
     "“Nightly build” · 2 questions · waiting 2 h", "no preview leaves the old reminder body alone");
 });
 
+for (const hasSegmenter of [true, false]) {
+  test(`rule 6: option previews keep whole graphemes (Intl.Segmenter ${hasSegmenter ? "available" : "unavailable"})`, t => {
+    if (!hasSegmenter) {
+      const segmenter = Object.getOwnPropertyDescriptor(Intl, "Segmenter");
+      Object.defineProperty(Intl, "Segmenter", { ...segmenter, value: undefined });
+      t.after(() => Object.defineProperty(Intl, "Segmenter", segmenter));
+    }
+    const { previewQuestionOptions } = createTsModules().load(join(repositoryRoot, "shared/question-notifications.ts"));
+    for (const grapheme of ["👨‍👩‍👧‍👦", "🇯🇵", "👍🏽", "e\u0301"]) {
+      const crossing = "x".repeat(27 - grapheme.length + 1);
+      const fitting = "x".repeat(27 - grapheme.length);
+      assert.deepEqual(previewQuestionOptions([
+        { letter: "A", text: `${crossing}${grapheme}xxxx` },
+        { letter: "B", text: `${fitting}${grapheme}xxxx` },
+      ]), [
+        { letter: "A", text: `${crossing}…` },
+        { letter: "B", text: `${fitting}${grapheme}…` },
+      ], `preview boundary for ${grapheme}`);
+    }
+  });
+}
+
 test("rule 6: the body budget drops whole trailing options before touching the question or batch summary", () => {
   const first = { ...ROW, firstQuestionTitle: "題".repeat(95) };
   const second = { ...ROW, agentId: "agent-b" };

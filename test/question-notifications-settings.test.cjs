@@ -65,8 +65,10 @@ test("the settings page shows the question notification switch in every language
     assert.equal(question.length, 1, `${locale}: the question switch`);
     assert.equal(question[0].props["aria-checked"], true, `${locale}: on by default`);
     const r = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
+    const { description, optionPreview } = r.settings.questionNotifications;
+    assert.ok(h.text(tree).includes(`${description}${locale === "en" ? " " : ""}${optionPreview}`),
+      `${locale}: the two notification sentences use the locale's spacing`);
     for (const expected of [
-      r.settings.questionNotifications.optionPreview,
       r.settings.questionNotifications.remind30Label,
       r.settings.questionNotifications.remind2hLabel,
       r.settings.questionNotifications.quietLabel,
