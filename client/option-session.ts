@@ -273,7 +273,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   }
   for (const [index, on] of Object.entries(draft.multi ?? {})) {
     const i = Number(index);
-    if (!session.set.questions[i]) continue;
+    if (!session.set.questions[i] || skipChoices?.has(i)) continue;
     const localComma = session.choices[i] !== undefined && choiceLetters(session.choices[i] ?? "").length > 1;
     if (on === false && localComma) continue;
     if (on === false) {
@@ -348,8 +348,34 @@ export function __testPendingDraftReadCount(): number {
   return pendingDraftReads.size;
 }
 
-/** Indexes the reader cleared, so a late draft must not put that letter back. */
+/** Questions the reader has edited, so a late draft must not overwrite that question. */
 const clearedDraftChoices = new Map<string, Set<number>>();
+
+/** Remember that the reader now owns this question's answer and switch. */
+function markQuestionEdited(agentId: string, at: number, questionIndex: number): void {
+  const key = answerDraftKey(agentId, at);
+  const edited = clearedDraftChoices.get(key) ?? new Set<number>();
+  edited.add(questionIndex);
+  clearedDraftChoices.set(key, edited);
+}
+
+/**
+ * Delete one question's answer and record the edit. Every path that leaves a question
+ * empty goes through here, so a draft that arrives late cannot paint the letter back.
+ */
+function clearQuestion(
+  snapshot: OptionSession,
+  agentId: string,
+  questionIndex: number,
+  change: Partial<OptionSession> = {},
+): OptionSession {
+  const choices = { ...snapshot.choices };
+  const customConfirmed = { ...snapshot.customConfirmed };
+  delete choices[questionIndex];
+  delete customConfirmed[questionIndex];
+  markQuestionEdited(agentId, snapshot.at, questionIndex);
+  return { ...snapshot, ...change, choices, customConfirmed };
+}
 
 /** The reader has moved this card since it was published, so a late draft must not take their place. */
 function readerHasAnswered(session: OptionSession): boolean {
@@ -761,6 +787,19 @@ function matchTypedChoices(set: OptionQuestionSet, text: string, legacyIdentifie
   return matchCardChoices(text, questions);
 }
 
+/** The card's own questions, as the shared shape test sees them. */
+function cardQuestionRefs(set: OptionQuestionSet) {
+  return set.questions.map((question, index) => ({
+    identifier: String(questionNumber(set, index)).toUpperCase(),
+    letters: question.options.map(option => option.letter),
+  }));
+}
+
+/** Main's shape test; a recognized comma run counts only when the card restores the whole message. */
+function containsCardAnswerShape(set: OptionQuestionSet, text: string): boolean {
+  return containsAnswerShape(text, cardQuestionRefs(set));
+}
+
 /** A message that names a choice for at least one question of this card. */
 function isTypedAnswer(set: OptionSession["set"], text: string): boolean {
   try {
@@ -780,7 +819,7 @@ function isOrdinaryFollowup(session: OptionSession, text: string): boolean {
   const parsed = parseCustomAnswerHistory(session.set, text);
   const typed = typedChoices(session.set, text);
   const sent = (session.sending || (session.answerAt === null && session.answeredText === text)) && sessionAnswerText(session) === text;
-  return !parsed && Object.keys(typed).length === 0 && !sent && !containsAnswerShape(text);
+  return !parsed && Object.keys(typed).length === 0 && !sent && !containsCardAnswerShape(session.set, text);
 }
 
 /** How a card with a later ordinary user message is presented.
@@ -911,7 +950,7 @@ function reconcileAnswers(agentId: string): boolean {
         const parsed = parseCustomAnswerHistory(session.set, answer[1]);
         const typed = typedChoices(session.set, answer[1]);
         const sent = (session.sending || (session.answerAt === null && session.answeredText === answer[1])) && sessionAnswerText(session) === answer[1];
-        if (!parsed && !Object.keys(typed).length && !sent && !containsAnswerShape(answer[1])) {
+        if (!parsed && !Object.keys(typed).length && !sent && !containsCardAnswerShape(session.set, answer[1])) {
           if (session.resumed && !hasNewerAnswerCard(agentId, at)) {
             sessions.set(at, { ...session, readOnly: false, followupStatus: undefined, draftUnread: false, answeredText: answer[1], answerAt: answer[0], error: null });
             changed = true;
@@ -1040,29 +1079,18 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
       // Multiple: a letter ticks or unticks its option and the card stays on this question.
       const chosen = choiceLetters(snapshot.customConfirmed[questionIndex] !== undefined ? "" : snapshot.choices[questionIndex] ?? "");
       const next = chosen.includes(letter) ? chosen.filter(candidate => candidate !== letter) : [...chosen, letter].sort();
-      const choices = { ...snapshot.choices };
-      if (next.length) choices[questionIndex] = next.join(",");
-      else delete choices[questionIndex];
+      if (!next.length) {
+        // The last letter was unticked. A late draft must not paint it back.
+        return clearQuestion(snapshot, agentId, questionIndex, { customOpen: { ...snapshot.customOpen, [questionIndex]: false } });
+      }
+      const choices = { ...snapshot.choices, [questionIndex]: next.join(",") };
       const customConfirmed = { ...snapshot.customConfirmed };
       delete customConfirmed[questionIndex];
-      const draftKey = answerDraftKey(agentId, snapshot.at);
-      const cleared = clearedDraftChoices.get(draftKey) ?? new Set<number>();
-      if (next.length) {
-        cleared.delete(questionIndex);
-        if (cleared.size === 0) clearedDraftChoices.delete(draftKey);
-      } else {
-        // The last letter was unticked. A late draft must not paint it back.
-        cleared.add(questionIndex);
-        clearedDraftChoices.set(draftKey, cleared);
-      }
+      markQuestionEdited(agentId, snapshot.at, questionIndex);
       return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false } };
     }
     if (snapshot.choices[questionIndex] === letter) return snapshot;
-    const cleared = clearedDraftChoices.get(answerDraftKey(agentId, snapshot.at));
-    if (cleared) {
-      cleared.delete(questionIndex);
-      if (cleared.size === 0) clearedDraftChoices.delete(answerDraftKey(agentId, snapshot.at));
-    }
+    markQuestionEdited(agentId, snapshot.at, questionIndex);
     const wasAnswered = snapshot.choices[questionIndex] !== undefined;
     const choices = { ...snapshot.choices, [questionIndex]: letter };
     const count = snapshot.set.questions.length;
@@ -1090,7 +1118,10 @@ export function toggleMulti(agentId: string, questionIndex: number, at?: number)
     const choices = { ...snapshot.choices };
     if (on) {
       const chosen = choiceLetters(choices[questionIndex] ?? "");
-      if (chosen.length > 1) choices[questionIndex] = chosen[0]!;
+      if (chosen.length > 1) {
+        choices[questionIndex] = chosen[0]!;
+        markQuestionEdited(agentId, snapshot.at, questionIndex);
+      }
     }
     return { ...snapshot, multi, choices };
   }, at);
@@ -1100,11 +1131,9 @@ export function openCustom(agentId: string, questionIndex: number, at?: number):
   update(agentId, snapshot => {
     if (isCardLocked(snapshot) || !snapshot.set.questions[questionIndex]) return snapshot;
     if (snapshot.customOpen[questionIndex] && snapshot.choices[questionIndex] === undefined && snapshot.customConfirmed[questionIndex] === undefined) return snapshot;
-    const choices = { ...snapshot.choices };
-    const customConfirmed = { ...snapshot.customConfirmed };
-    delete choices[questionIndex];
-    delete customConfirmed[questionIndex];
-    return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: true } };
+    // Opening the written answer clears the tick or confirmed text; a late draft must
+    // not reselect the old option behind the open input.
+    return clearQuestion(snapshot, agentId, questionIndex, { customOpen: { ...snapshot.customOpen, [questionIndex]: true } });
   }, at);
 }
 
@@ -1113,11 +1142,9 @@ export function setCustomDraft(agentId: string, questionIndex: number, text: str
     if (isCardLocked(snapshot) || !snapshot.set.questions[questionIndex] || snapshot.customDrafts[questionIndex] === text) return snapshot;
     const customDrafts = { ...snapshot.customDrafts, [questionIndex]: text };
     if (snapshot.customConfirmed[questionIndex] === undefined || snapshot.customConfirmed[questionIndex] === text) return { ...snapshot, customDrafts };
-    const customConfirmed = { ...snapshot.customConfirmed };
-    const choices = { ...snapshot.choices };
-    delete customConfirmed[questionIndex];
-    delete choices[questionIndex];
-    return { ...snapshot, customDrafts, customConfirmed, choices };
+    // Editing a confirmed written answer removes that answer; a late draft must not
+    // restore the old confirmation or its letter.
+    return clearQuestion({ ...snapshot, customDrafts }, agentId, questionIndex);
   }, at);
 }
 
@@ -1135,6 +1162,7 @@ export function confirmCustom(agentId: string, questionIndex: number, at?: numbe
       return { ...snapshot, customConfirmed };
     }
     result = "confirmed";
+    markQuestionEdited(agentId, snapshot.at, questionIndex);
     const wasAnswered = snapshot.choices[questionIndex] !== undefined;
     const choices = { ...snapshot.choices, [questionIndex]: customAnswerLetter(question) };
     const count = snapshot.set.questions.length;
@@ -1153,14 +1181,7 @@ export function customLetterFor(agentId: string, questionIndex: number, at?: num
 export function clearChoice(agentId: string, questionIndex: number, at?: number): void {
   update(agentId, snapshot => {
     if (isCardLocked(snapshot) || snapshot.choices[questionIndex] === undefined) return snapshot;
-    const cleared = clearedDraftChoices.get(answerDraftKey(agentId, snapshot.at)) ?? new Set<number>();
-    cleared.add(questionIndex);
-    clearedDraftChoices.set(answerDraftKey(agentId, snapshot.at), cleared);
-    const choices = { ...snapshot.choices };
-    const customConfirmed = { ...snapshot.customConfirmed };
-    delete choices[questionIndex];
-    delete customConfirmed[questionIndex];
-    return { ...snapshot, choices, customConfirmed };
+    return clearQuestion(snapshot, agentId, questionIndex);
   }, at);
 }
 

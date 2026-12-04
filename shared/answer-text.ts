@@ -26,9 +26,15 @@
  *   same answers the ledger records. Main's card matched ASCII only and left a
  *   full-width number unselected. A parenthetical, trailing prose, or other punctuation
  *   leaves the card unselected, exactly as main did. `1A, 2B` / `1A,2B` and a
- *   conservative run are the two extensions. A conservative run is an answer shape
- *   only when this tokenizer restores the whole message. Leftover text (`1A,C hello`)
- *   is not an answer shape, and a prefix run cannot lock an empty card.
+ *   conservative run are the two extensions. A multiple run always names its question:
+ *   `Ａ,Ｃ` on a one-question card is not a multiple answer, and a bare single letter
+ *   keeps main's one-question form. Between tokens the folded path takes only the
+ *   ledger's whitespace (space, tab, the ideographic space U+3000, newlines); a
+ *   nonbreaking space is not a separator, so `１Ａ\u00A0２Ｂ` stays unselected while the
+ *   ledger keeps Q1 and the rest as its note. A conservative run is an answer shape
+ *   only when this tokenizer restores the whole message. Leftover text (`1A,C hello`,
+ *   `1A,C 2B hello`) is not an answer shape, and a prefix run cannot lock an empty
+ *   card.
  * - A note in parentheses uses main's depth scan (a backslash is an ordinary character).
  *   The formatter escapes a note only when its parentheses are unbalanced, and the reader
  *   decodes that form only when it closes later than main's scan and re-encodes to the
@@ -286,6 +292,10 @@ function readCardToken(value: string, index: number, questions: readonly CardQue
   if (questionIndex < 0) return null;
   const offered = (letter: string) => questions[questionIndex]!.letters.includes(letter);
   const multi = readConservativeMulti(value, cursor, raw, offered);
+  // A multiple run always names its question: `Ａ,Ｃ` on a one-question card is not
+  // `A,C` and must not lock the card (main left it unselected too). A bare single
+  // letter keeps main's one-question form.
+  if (multi && identifier === "") return null;
   const letters = multi ? multi.letters : [raw];
   const next = multi ? multi.after : cursor + 1;
   if (!letters.every(offered)) return null;
@@ -302,6 +312,11 @@ function foldFullWidth(text: string): string {
     .replace(/[Ａ-Ｚａ-ｚ]/g, letter => normalizedLetter(letter));
 }
 
+/** The ledger's whitespace between tokens. A nonbreaking space is deliberately not one. */
+function isCardGap(char: string | undefined): boolean {
+  return char === " " || char === "\t" || char === "\u3000" || char === "\r" || char === "\n";
+}
+
 function extendedCardChoices(text: string, questions: readonly CardQuestionRef[]): Record<number, string> | null {
   const value = foldFullWidth(text.trim()).toUpperCase();
   if (!value) return null;
@@ -313,8 +328,8 @@ function extendedCardChoices(text: string, questions: readonly CardQuestionRef[]
     choices[token.index] = token.letters.join(",");
     cursor = token.next;
     if (cursor >= value.length) break;
-    if (isWhitespace(value[cursor])) {
-      while (cursor < value.length && isWhitespace(value[cursor])) cursor += 1;
+    if (isCardGap(value[cursor])) {
+      while (cursor < value.length && isCardGap(value[cursor])) cursor += 1;
       if (cursor >= value.length) break;
       continue;
     }
@@ -339,11 +354,37 @@ export function matchCardChoices(text: string, questions: readonly CardQuestionR
 }
 
 /**
- * Main's answer-shape test, byte for byte. A conservative run is a shape only when
- * `questions` are supplied and this tokenizer restores the whole message. A prefix
- * such as `1A,C` inside `1A,C hello` is not a shape, so it cannot lock an empty card.
+ * Does the message hold a conservative multiple run (`1A,C`)? Syntactic: the letters are
+ * not checked against a card here, because a run only changes the shape decision when
+ * the whole message restores on one. Used by `containsAnswerShape`.
+ */
+export function containsMultipleRun(text: string): boolean {
+  const value = foldFullWidth(text.trim()).toUpperCase();
+  for (let start = 0; start < value.length; start += 1) {
+    if (!DIGIT.test(value[start]!)) continue;
+    let cursor = start;
+    while (cursor < value.length && DIGIT.test(value[cursor]!)) cursor += 1;
+    if (cursor - start > 2) continue;
+    const raw = value[cursor];
+    if (raw === undefined || !/^[A-H]$/.test(raw)) continue;
+    const next = value[cursor + 1];
+    if (next !== undefined && /^[A-Z]$/.test(next)) continue;
+    if (readConservativeMulti(value, cursor, raw, () => true)) return true;
+  }
+  return false;
+}
+
+/**
+ * Main's answer-shape test, byte for byte, for every message without a recognized
+ * multiple run. A run is an answer shape only when `questions` are supplied and this
+ * tokenizer restores the whole message, so on a card `1A,C 2B hello` stays ordinary chat
+ * while `1A,C 2B` locks; `1A, Cost matters` keeps main's prose-with-a-note read. Without
+ * a card's option list the run rule does not apply and main's two checks answer.
  */
 export function containsAnswerShape(text: string, questions?: readonly CardQuestionRef[]): boolean {
+  if (questions !== undefined && questions.length > 0 && containsMultipleRun(text)) {
+    return Object.keys(matchCardChoices(text, questions)).length > 0;
+  }
   const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
   if (/^(?:[A-Z]?\d+[A-H](?:\s+|$))+/i.test(firstLine.trim())) return true;
   if (text.split(/\s+/).some(raw => /^[A-Z]?[0-9]+[A-H]$/i.test(raw.replace(/^[.,;:!?()[\]"']+|[.,;:!?()[\]"']+$/g, "")))) return true;

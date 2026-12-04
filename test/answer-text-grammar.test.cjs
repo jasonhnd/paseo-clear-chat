@@ -134,6 +134,14 @@ const rows = [
   { n: 64, card: "plain", text: "1A,C ２Ｂ", ledger: [[1, "A", ["A", "C"], null], [2, "B", null, null]], choices: { 0: "A,C", 1: "B" }, multiOn: [0] },
   { n: 65, card: "plain", text: "１Ａ,C", ledger: [[1, "A", ["A", "C"], null]], choices: { 0: "A,C" }, multiOn: [0] },
   { n: 66, card: "plain", text: "１Ａ ２Ｂ", ledger: [[1, "A", null, null], [2, "B", null, null]], choices: { 0: "A", 1: "B" } },
+  // A multiple run needs its question number: a bare `Ａ,Ｃ` is not an answer on main
+  // and must not lock a one-question card here.
+  { n: 67, card: "eight", text: "Ａ,Ｃ", ledger: [], choices: {} },
+  // A nonbreaking space is not one of the ledger's separators, so the folded restore must
+  // not split there while the ledger keeps Q1 with the rest as its note.
+  { n: 68, card: "plain", text: "１Ａ\u00A0２Ｂ", ledger: [[1, "A", null, "２Ｂ"]], choices: {} },
+  // Leftover text after a run is prose: the card stays unselected, as it did on main.
+  { n: 69, card: "plain", text: "1A,C 2B hello", ledger: [[1, "A", ["A", "C"], null], [2, "B", null, "hello"]], choices: {} },
 ];
 
 function ledgerOf(reply, text) {
@@ -246,7 +254,26 @@ test("a comma run is an answer shape only when the tokenizer restores the whole 
   assert.equal(answer.containsAnswerShape("1A,C ２Ｂ"), false, "a prefix run is not a shape until the whole message restores");
   assert.equal(answer.containsAnswerShape("1A,C ２Ｂ", offered), true);
   assert.equal(answer.containsAnswerShape("use 1A for now"), true);
+  assert.equal(answer.containsAnswerShape("1A,C 2B hello", offered), false, "trailing prose keeps a run out of the answer branch");
+  assert.equal(answer.containsAnswerShape("1A,C 2B", offered), true);
+  assert.equal(answer.containsAnswerShape("1A, Cost matters", offered), true, "main's prose-with-a-note read stays");
   assert.deepEqual(answer.matchCardChoices("1A,C ２Ｂ", offered), { 0: "A,C", 1: "B" });
   assert.deepEqual(answer.matchCardChoices("１Ａ,C", offered), { 0: "A,C" });
   assert.deepEqual(answer.matchCardChoices("１Ａ ２Ｂ", offered), { 0: "A", 1: "B" });
+});
+
+test("a comma run with trailing prose leaves a saved draft resumable", t => {
+  const h = createToolHarness("web", { width: 390, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const drafts = {};
+  drafts[s.answerDraftKey("d", 10)] = { schema: 1, choices: { 0: "A" }, customDrafts: {}, customOpen: {}, activeQuestion: 0 };
+  s.setAnswerDraftStore({ read: key => drafts[key], write: (_key, value) => { drafts[_key] = value; }, clear: _key => { delete drafts[_key]; } });
+  t.after(() => s.setAnswerDraftStore(null));
+  s.publishAssistantReply("d", { at: 10, text: plain });
+  s.publishUserMessage("d", 11, "1A,C 2B hello");
+  const card = s.getOptionSessionAt("d", 10);
+  assert.equal(card.readOnly, true);
+  assert.equal(card.followupStatus, "waiting", "the saved draft keeps the card resumable");
+  assert.equal(card.choices[0], "A", "the saved draft survives the prose instead of being erased");
 });
