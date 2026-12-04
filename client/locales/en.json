@@ -42,6 +42,7 @@
     "questionNotifications": {
       "label": "Notify me when a reply asks lettered questions",
       "description": "Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked.",
+      "optionPreview": "Notifications can show a few choices from the first question.",
       "remind30Label": "Remind me again after 30 minutes",
       "remind30Description": "One more notification while the reply is still waiting. The first notification is always sent.",
       "remind2hLabel": "And again after 2 hours",

@@ -1,8 +1,9 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { questionTitles } from "./decision-ledger";
-import { parseOptionQuestions } from "./option-questions";
+import { parseOptionQuestions, type OptionQuestion } from "./option-questions";
 import { pendingApprovalRowSchema } from "./pending-approvals";
+import type { QuestionOptionPreview } from "./question-notifications";
 import { isSystemEnvelope } from "./envelope";
 import { classifyUserMessage } from "./user-message-kind";
 
@@ -133,6 +134,8 @@ export interface UnansweredReply {
   questionCount: number;
   /** The first question's title; may be empty when the card had no title line. */
   firstQuestionTitle: string;
+  /** Internal daemon projection, not part of the unanswered RPC. */
+  firstQuestionOptionPreviews?: readonly QuestionOptionPreview[];
 }
 
 /**
@@ -144,6 +147,7 @@ export interface UnansweredReply {
  */
 export function unansweredQuestionIn(
   entries: readonly UnansweredTimelineEntry[],
+  previewOptions?: (options: Readonly<OptionQuestion["options"]>) => readonly QuestionOptionPreview[],
 ): UnansweredReply | null {
   let replyIndex = -1;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -172,6 +176,7 @@ export function unansweredQuestionIn(
     at: reply.at,
     questionCount: set.questions.length,
     firstQuestionTitle: plainTitle(title),
+    ...(previewOptions ? { firstQuestionOptionPreviews: previewOptions(first.options) } : {}),
   };
 }
 

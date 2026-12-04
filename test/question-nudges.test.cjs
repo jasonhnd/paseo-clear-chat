@@ -184,7 +184,7 @@ test("nudge: 29:59 after the first notification sends nothing, 30:00 sends one",
   assert.notEqual(sent[1].key, sent[0].key, "the reminder key must differ from the first key");
   assert.match(sent[1].key, /^n1:/);
   assert.equal(sent[1].title, "Still waiting for an answer");
-  assert.match(sent[1].body, /waiting 35 min/);
+  assert.equal(sent[1].body, "“agent-a” · 1 question · waiting 35 min · Deploy now? · A Yes · B No");
 
   when.advance(MINUTE);
   await instance.runOnce();
@@ -215,7 +215,7 @@ test("nudge: two waiting conversations merge into one reminder naming the longes
   assert.equal((await instance.runOnce()).status, "sent");
   assert.equal(sent.length, 2, "one reminder covers both conversations");
   assert.equal(sent[1].open.params.agentId, "agent-a", "the tap highlights the longest wait in the queue");
-  assert.equal(sent[1].body, "Still 2 conversations waiting · longest 35 min");
+  assert.equal(sent[1].body, "Still 2 conversations waiting · longest 35 min · Deploy now? · A Yes · B No");
 
   when.advance(MINUTE);
   await instance.runOnce();
@@ -247,6 +247,25 @@ test("nudge: the two-hour level is off by default and sends when switched on", a
   assert.equal(on.sent.length, 3, "the two-hour level sends when enabled");
   assert.match(on.sent[2].key, /^n2:/);
   assert.match(on.sent[2].title, /2 hours/);
+  assert.equal(on.sent[2].body, "“agent-a” · 1 question · waiting 2 h 35 min · Deploy now? · A Yes · B No");
+  assert.deepEqual(on.sent[2].open, on.sent[0].open);
+  assert.deepEqual(Object.keys(on.sent[2]).sort(), ["body", "key", "open", "title"]);
+});
+
+test("nudge: a host error that echoes the reminder body is logged without option text", async () => {
+  const when = clock(START + 10 * MINUTE);
+  let calls = 0;
+  const { instance, logs } = service(liveQuestion(), {
+    now: when.now,
+    send: async ({ body }) => {
+      if (++calls === 1) return { status: "sent", notificationId: "n1" };
+      throw new Error(`host rejected ${body}`);
+    },
+  });
+  assert.equal((await instance.runOnce()).status, "sent");
+  when.advance(30 * MINUTE);
+  assert.equal((await instance.runOnce()).status, "error");
+  assert.deepEqual(logs, [["a question reminder could not be sent", undefined]]);
 });
 
 test("nudge: an answered question is never reminded", async () => {

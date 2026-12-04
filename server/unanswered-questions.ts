@@ -2,6 +2,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { isSystemEnvelope } from "../shared/envelope";
 import { pendingApprovalFrom } from "../shared/pending-approvals";
+import { previewQuestionOptions, type QuestionOptionPreview } from "../shared/question-notifications";
 import {
   UNANSWERED_ACTIVE_WINDOW_MS,
   UNANSWERED_BUDGET_MS,
@@ -236,6 +237,8 @@ export interface UnansweredScanOptions {
 
 /** One waiting conversation, with the identity of the reply that asked. */
 export interface UnansweredScanRow extends UnansweredQuestionRow {
+  /** Short previews for notifications only. */
+  firstQuestionOptionPreviews?: readonly QuestionOptionPreview[];
   replyFingerprint: string;
   /** The directory's activity stamp for the conversation; rule 3 of the notifier reads it. */
   activityAt: number;
@@ -448,7 +451,7 @@ async function loadConversation(
   computed += 1;
   let reply: ReturnType<typeof unansweredQuestionIn>;
   try {
-    reply = unansweredQuestionIn(entries);
+    reply = unansweredQuestionIn(entries, previewQuestionOptions);
   } catch {
     // A malformed page or a parser failure costs this conversation, not the whole answer.
     return unchecked;
@@ -857,6 +860,7 @@ export async function scanUnansweredQuestions(
           askedAt: loaded.reply.at,
           questionCount: loaded.reply.questionCount,
           firstQuestionTitle: loaded.reply.firstQuestionTitle,
+          firstQuestionOptionPreviews: loaded.reply.firstQuestionOptionPreviews,
           ...(options.queue && loaded.replyText !== undefined ? { replyText: loaded.replyText } : {}),
           // A waiting reply always has text; the empty string is a guard that never runs.
           replyFingerprint: loaded.replyFingerprint ?? "",
