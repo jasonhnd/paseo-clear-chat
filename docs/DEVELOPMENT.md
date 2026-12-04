@@ -50,6 +50,14 @@ Send failures keep the draft. The main message distinguishes a connection failur
 
 The intro below the header follows the Undo setting and does not appear in the Answer queue or in a conversation with recorded decisions. **Got it** and the first completed card send save `preferences.cardIntroSeen` in host settings.
 
+## Composer answer panel
+
+The web panel focuses the recommended option on open, or the first option if there is no recommendation. A read-only card or a card with a send in progress or on hold does not take option focus.
+
+The narrow web sheet scrolls the question body and keeps Send, Send answered, and Undo outside that scroll. Its height cap follows the window height with room for the host sheet's controls. The Other field grows to about six lines at the selected text size.
+
+Saved replies still insert at the conversation composer's cursor. In the floating panel, the insert closes the panel and reveals the draft without sending it or changing the card's answers.
+
 ## Docked answer card
 
 On a wide web layout with workspace split support, **Dock to the side** moves the popover card into an agent tab beside the conversation. The card shares the same session, timeline feed and sender with the composer pill. The host owns the pane width and the close button. The card uses up to 420 px of that width and keeps the send controls outside the scrolling question body.

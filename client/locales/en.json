@@ -224,6 +224,7 @@
   },
   "answerStyle": {
     "savedRepliesLabel": "Saved replies",
+    "savedReplyInsertAndClose": "{{phrase}} — insert in the message box and close the panel",
     "savedRepliesDescription": "One phrase per line. Replies are inserted without sending."
   },
   "myMessages": {

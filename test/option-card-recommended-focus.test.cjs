@@ -3,6 +3,8 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
+const afterFocus = () => new Promise(resolve => setTimeout(resolve, 10));
+const reply = "1) Pick one?\nA One\nB Two\n\nReply: A";
 
 function fixture(t, text) {
   const h = createToolHarness("web", { width: 1280, agents: { a: { status: "idle" } } });
@@ -24,15 +26,40 @@ test("opening the panel focuses the recommended option", async t => {
   assert.deepEqual(focused, [["option-row-C", { preventScroll: true }]], "the recommended row takes focus, not the first row");
 });
 
-test("the default focus leaves when no option is recommended", async t => {
-  const { h, Card } = fixture(t, "1) Pick one?\nA One\nB Two\n\nReply: A");
+test("opening the panel focuses the first option when none is recommended", async t => {
+  const { h, Card } = fixture(t, reply);
   const focused = [];
-  const card = { querySelector: () => ({ focus: () => focused.push("focused") }) };
+  const card = { querySelector: selector => ({ focus: options => focused.push([selector, options]) }) };
   const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface: "popover" } });
   byId(h, tree, "option-card").props.ref(card);
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.deepEqual(focused, [], "without a recommendation the card does not steal focus");
+  assert.deepEqual(focused, [], "opening waits for the existing focus timer");
+  await afterFocus();
+  assert.deepEqual(focused, [['[data-testid="option-row-A"]', { preventScroll: true }]]);
 });
+
+for (const state of ["read-only", "empty options", "sending", "checking a restored send", "on hold"]) {
+  test(`opening the panel does not focus an option when ${state}`, async t => {
+    const { h, s, Card } = fixture(t, reply);
+    if (state === "read-only") {
+      s.publishUserMessage("a", 11, "1B");
+      assert.equal(s.getOptionSessionAt("a", 10).readOnly, true);
+    } else if (state === "on hold") {
+      s.choose("a", 0, "B");
+      assert.equal(s.startSendHold("a", 10), true);
+      t.after(() => s.cancelSendHold("a", 10));
+    }
+    const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface: "popover" } });
+    let queries = 0;
+    byId(h, tree, "option-card").props.ref({ querySelector: () => { queries++; return { focus() {} }; } });
+    const session = s.getOptionSessionAt("a", 10);
+    // Exercise the timer's live guard after a render, including a question losing its rows.
+    if (state === "empty options") session.set.questions[0].options = [];
+    if (state === "sending") session.sending = true;
+    if (state === "checking a restored send") session.sendState = "sending";
+    await afterFocus();
+    assert.equal(queries, 0);
+  });
+}
 
 test("the default focus scrolls the recommended row into the popover viewport", async t => {
   const { h, Card } = fixture(t, "1) Pick one?\nA One\nB Two\nC Three\nD Four\nE Five\nF Six (recommended)\n\nReply: A");

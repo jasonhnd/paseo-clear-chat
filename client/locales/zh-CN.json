@@ -224,6 +224,7 @@
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",
+    "savedReplyInsertAndClose": "{{phrase}}，填入聊天输入框并关闭面板",
     "savedRepliesDescription": "每行一个短语；插入后不会自动发送。"
   },
   "myMessages": {

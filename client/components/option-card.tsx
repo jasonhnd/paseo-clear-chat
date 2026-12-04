@@ -55,6 +55,13 @@ export function popoverCardMaxHeight(windowHeight: number): number {
   return Math.min(408, Math.max(0, windowHeight - 16 - 32));
 }
 
+// The host sheet can grow to 80% of the window. Leave room for its handle, title,
+// content padding and bottom safe area, and keep the card bounded on tall windows.
+export function compactCardMaxHeight(windowHeight: number): number {
+  if (!Number.isFinite(windowHeight)) return 408;
+  return Math.min(600, Math.max(0, Math.floor(windowHeight * 0.8) - 112));
+}
+
 /**
  * Question labels for the compact unanswered line. A consecutive run of three or more
  * becomes one range (`Q2–Q6`); anything else stays a short list. More than two pieces
@@ -105,13 +112,14 @@ function isInlineLink(target: Element | undefined): boolean {
   return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
 }
 
-export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, onDock }: {
+export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, onDock, onClose }: {
   agentId: string;
   at: number;
   tokens: ExtendedThemeTokens;
   surface?: "timeline" | "popover" | "dock";
   compact?: boolean;
   onDock?(): void;
+  onClose?(): void;
   queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; isCurrent(): boolean };
 }) {
   const { t } = useTranslation(messages);
@@ -223,24 +231,24 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     (timer as unknown as { unref?: () => void }).unref?.();
     return () => clearInterval(timer);
   }, [agentId, at, session?.holdUntil, waitsForAnswer]);
-  // Opening the panel puts keyboard focus on the recommended option of the question on screen.
+  // Focus the recommended option on open, or the first option if none is recommended.
   useEffect(() => {
     if (Platform.OS !== "web" || surface !== "popover" || readOnlyNow) return;
     const timer = setTimeout(() => {
       const current = getOptionSessionAt(agentId, at);
-      if (!current || current.readOnly || current.sending || current.holdUntil !== null) return;
-      const question = current.set.questions[current.activeQuestion];
-      const recommended = question?.options.find(option => option.recommended);
-      if (!recommended) return;
-      const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${recommended.letter}"]`);
+      if (!current || current.readOnly || current.sending || current.sendState === "sending" || current.holdUntil !== null) return;
+      const options = current.set.questions[current.activeQuestion]?.options;
+      const option = options?.find(option => option.recommended) ?? options?.[0];
+      if (!option) return;
+      const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${option.letter}"]`);
       node?.focus({ preventScroll: true });
       scrollRowIntoView(node ?? null);
     }, 0);
     return () => clearTimeout(timer);
   }, [agentId, at, surface, readOnlyNow]);
-  const wantsPinnedSurface = Platform.OS === "web" && surface === "popover" && !compact && !readOnlyNow;
+  const cappedPopover = Platform.OS === "web" && surface === "popover" && !readOnlyNow;
   useEffect(() => {
-    if (!wantsPinnedSurface) { setPopoverBackdrop(null); return; }
+    if (!cappedPopover) { setPopoverBackdrop(null); return; }
     const card = root.current as unknown as HTMLElement | null;
     if (!card?.parentElement || typeof globalThis.getComputedStyle !== "function") return;
     const parse = (value: string) => {
@@ -261,7 +269,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const alpha = own.a;
     const mix = (front: number, back: number) => Math.round(front * alpha + back * (1 - alpha));
     setPopoverBackdrop(`rgb(${mix(own.r, backdrop.r)}, ${mix(own.g, backdrop.g)}, ${mix(own.b, backdrop.b)})`);
-  }, [wantsPinnedSurface, surface, compact, tokens.isDark, tokens.surface1, session?.followupStatus]);
+  }, [cappedPopover, surface, compact, tokens.isDark, tokens.surface1, session?.followupStatus]);
   const clearScrollSpace = () => {
     const space = scrollSpace.current;
     if (!space) return;
@@ -633,16 +641,19 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const customConfirmed = session.customConfirmed[index];
   const currentInputState = inputState.agentId === agentId && inputState.at === at && inputState.index === index
     ? inputState : { agentId, at, index, height: 0, empty: false };
+  const customLineHeight = tokens.fs(20);
+  const customMinHeight = Math.max(44, tokens.fs(44));
+  const customPadding = Math.max(0, (customMinHeight - customLineHeight) / 2);
+  const customMaxHeight = 6 * customLineHeight + 2 * customPadding;
+  const customInputHeight = (value: number) => Math.max(customMinHeight, Math.min(customMaxHeight, value));
   const updateInputState = (change: Partial<Pick<typeof inputState, "height" | "empty">>) => {
     setInputState(state => ({ ...(state.agentId === agentId && state.at === at && state.index === index
       ? state : { agentId, at, index, height: 0, empty: false }), ...change }));
   };
   const readOnly = session.readOnly;
-  // The desktop popover hands the card a 440 px box (the host caps `PluginPopoverSurface` and
-  // pads it by 12 px a side). The dock has the height of its pane instead. Both keep the
-  // send controls outside the question scroll without changing the sheet or timeline.
+  // The popover, compact sheet and dock keep send controls outside their question scroll.
   const docked = surface === "dock";
-  const cappedPopover = Platform.OS === "web" && surface === "popover" && !compact && !readOnly;
+  const compactSheet = cappedPopover && compact;
   const pinnedBody = docked || cappedPopover;
   const cardBackground = session.followupStatus === "waiting" ? (tokens.isDark ? tokens.surface0 : "#ffffff") : session.followupStatus === "ended" ? (tokens.isDark ? tokens.surface1 : "#f0f0f0") : tokens.surface1;
   const updatePopoverScrollCue = (offset: number, viewport: number, content: number) => {
@@ -737,7 +748,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const customPreviewLine = firstCustomContent === undefined ? null
     : `${number(firstCustomIndex)}${customLetterFor(agentId, firstCustomIndex, at) ?? customAnswerLetter(session.set.questions[firstCustomIndex]!)}：${firstCustomContent.replace(/\s+/g, " ").trim()}`;
   // Display only: the sent message still comes from `answerText`/`formatCustomAnswers`.
-  const previewAnswer = pinnedBody && customPreviewLine ? `${answerIndex(agentId, at) ?? ""}\n${customPreviewLine}` : answer;
+  const shortPreview = pinnedBody && !compactSheet;
+  const previewAnswer = shortPreview && customPreviewLine ? `${answerIndex(agentId, at) ?? ""}\n${customPreviewLine}` : answer;
   const label = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(13) };
   const muted = { ...label, color: tokens.foregroundMuted, fontSize: tokens.fs(12) };
   // Two grey lines above the question: what the person asked, and what this turn did.
@@ -951,9 +963,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const resizeCustomInput = (height: number) => {
     const current = getOptionSessionAt(agentId, at);
     if (current?.at !== at || current.activeQuestion !== index) return;
-    const min = Math.max(44, tokens.fs(44));
-    const capped = (value: number) => Math.max(min, Math.min(tokens.fs(72), value));
-    if (capped(height) === capped(currentInputState.height)) return;
+    if (customInputHeight(height) === customInputHeight(currentInputState.height)) return;
     prepareResize(false);
     updateInputState({ height });
   };
@@ -1102,7 +1112,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               <Text style={{ ...label, color: !readOnly && customOpen ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: !readOnly && customOpen ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3, marginTop: customFocused ? 8 : 9 }}>{customLetter}</Text>
               <View style={{ flex: 1, minWidth: 0 }}>
                 {readOnly ? <Text selectable style={label}>{customConfirmed ?? t("answerCard.other")}</Text> : customOpen ? <>
-                  <TextInput ref={setCustomInput} {...(Platform.OS === "web" ? { onFocus: (event: { stopPropagation(): void }) => { event.stopPropagation(); setFocused("option-custom-input"); }, onBlur: (event: { stopPropagation(): void }) => { event.stopPropagation(); setFocused(current => current === "option-custom-input" ? null : current); } } : {})} testID="option-custom-input" accessibilityLabel={t("answerCard.other")} placeholder={t("answerCard.otherHint")} value={session.customDrafts[index] ?? ""} onChangeText={text => { if (getOptionSessionAt(agentId, at)?.at === at) { setCustomDraft(agentId, index, text, at); if (text.trim()) updateInputState({ empty: false }); } }} multiline numberOfLines={1} editable={!disabled} onContentSizeChange={event => resizeCustomInput(event.nativeEvent.contentSize.height)} style={[{ ...label, fontSize: width <= 390 ? Math.max(16, tokens.fs(16)) : label.fontSize, padding: 0, borderWidth: 0, lineHeight: tokens.fs(20), paddingVertical: Math.max(0, (Math.max(44, tokens.fs(44)) - tokens.fs(20)) / 2), minHeight: Math.max(44, tokens.fs(44)), maxHeight: Math.max(44, tokens.fs(72)), height: Math.max(44, tokens.fs(44), Math.min(tokens.fs(72), currentInputState.height)), marginVertical: customFocused ? -2 : -1, textAlignVertical: "top" }, Platform.OS === "web" ? { outlineStyle: "none" } as unknown as ViewStyle : undefined]} />
+                  <TextInput ref={setCustomInput} {...(Platform.OS === "web" ? { onFocus: (event: { stopPropagation(): void }) => { event.stopPropagation(); setFocused("option-custom-input"); }, onBlur: (event: { stopPropagation(): void }) => { event.stopPropagation(); setFocused(current => current === "option-custom-input" ? null : current); } } : {})} testID="option-custom-input" accessibilityLabel={t("answerCard.other")} placeholder={t("answerCard.otherHint")} value={session.customDrafts[index] ?? ""} onChangeText={text => { if (getOptionSessionAt(agentId, at)?.at === at) { setCustomDraft(agentId, index, text, at); if (text.trim()) updateInputState({ empty: false }); } }} multiline numberOfLines={1} editable={!disabled} onContentSizeChange={event => resizeCustomInput(event.nativeEvent.contentSize.height)} style={[{ ...label, fontSize: width <= 390 ? Math.max(16, tokens.fs(16)) : label.fontSize, padding: 0, borderWidth: 0, lineHeight: customLineHeight, paddingVertical: customPadding, minHeight: customMinHeight, maxHeight: customMaxHeight, height: customInputHeight(currentInputState.height), marginVertical: customFocused ? -2 : -1, textAlignVertical: "top" }, Platform.OS === "web" ? { outlineStyle: "none" } as unknown as ViewStyle : undefined]} />
                   {currentInputState.empty ? <Text testID="option-custom-empty" accessibilityLiveRegion="polite" style={{ ...muted, color: tokens.danger }}>{t("answerCard.otherEmpty")}</Text> : null}
                 </> : <><Text style={label}>{t("answerCard.other")}</Text><Text style={muted}>{t("answerCard.otherHint")}</Text></>}
               </View>
@@ -1116,10 +1126,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         </Animated.View>
     );
   };
-  // In a pinned card the saved replies move inside the question body, below the options; on the
-  // timeline and the sheet they keep their own row under the card body.
-  const savedRepliesRow = !queue && !readOnly && preferences.savedReplies.length > 0 ? <View testID="saved-replies-row" accessibilityLabel={t("answerStyle.savedRepliesLabel")} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: pinnedBody ? 0 : 16, paddingBottom: 12, ...(pinnedBody ? { paddingTop: 12 } : {}) }}>
-    {preferences.savedReplies.map((phrase, index) => <Pressable key={index} testID={`saved-reply-${index}`} accessibilityRole="button" accessibilityLabel={phrase} {...(Platform.OS === "web" ? { onMouseDown: (event: React.MouseEvent) => event.preventDefault() } : {})} onPress={() => { const target = latestComposer.current; if (!target) return; const prompt = target.prompt; const selection = target.selection; if (!selection) { const last = prompt.charAt(prompt.length - 1); target.insertText(last !== "" && !/\s/.test(last) ? ` ${phrase}` : phrase); return; } const start = Math.max(0, Math.min(selection.start, prompt.length)); const previous = start > 0 ? prompt.charAt(start - 1) : ""; target.insertText(previous !== "" && !/\s/.test(previous) ? ` ${phrase}` : phrase); }} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: tokens.border, borderRadius: 18 }}><Text style={label}>{phrase}</Text></Pressable>)}
+  const insertSavedReply = (phrase: string) => {
+    const target = latestComposer.current;
+    if (!target) return;
+    const { prompt, selection } = target;
+    const start = selection ? Math.max(0, Math.min(selection.start, prompt.length)) : prompt.length;
+    const previous = start > 0 ? prompt.charAt(start - 1) : "";
+    target.insertText(previous !== "" && !/\s/.test(previous) ? ` ${phrase}` : phrase);
+    onClose?.();
+  };
+  // Pinned cards keep saved replies in the scroll, below the options.
+  const savedRepliesRow = !queue && !readOnly && preferences.savedReplies.length > 0 ? <View testID="saved-replies-row" accessibilityLabel={t("answerStyle.savedRepliesLabel")} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: pinnedBody ? 0 : 16, paddingBottom: 12, ...(pinnedBody && !compactSheet ? { paddingTop: 12 } : {}) }}>
+    {preferences.savedReplies.map((phrase, index) => <Pressable key={index} testID={`saved-reply-${index}`} accessibilityRole="button"
+      accessibilityLabel={onClose ? t("answerStyle.savedReplyInsertAndClose", { phrase }) : phrase}
+      {...(Platform.OS === "web" ? { onMouseDown: (event: React.MouseEvent) => event.preventDefault() } : {})}
+      onPress={() => insertSavedReply(phrase)} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: tokens.border, borderRadius: 18 }}><Text style={label}>{phrase}</Text></Pressable>)}
   </View> : null;
   const positionLabel = (i: number) => t("answerCard.questionPosition", { position: i + 1, total: questionCount });
   const openNumbers = new Set(unansweredNumbers);
@@ -1233,7 +1254,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     </Pressable>
     {errorDetailsOpen ? <Text testID="option-send-error-reason" selectable style={muted}>{session.error}</Text> : null}
   </View> : null;
-  const cardBody = <View style={{ padding: pinnedBody ? 12 : 16, gap: pinnedBody ? 8 : 12, ...(pinnedBody ? { flexShrink: 1, minHeight: 0 } : {}), ...(docked ? { flexGrow: 1 } : {}) }}>
+  const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={shortPreview || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(shortPreview ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
+  const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
+    <ScrollView testID="option-question-scroll" {...popoverScrollProps} keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }}>
+      {body}
+    </ScrollView>
+    {cappedPopover && popoverScrollCue.top ? <View testID="option-scroll-fade-top" pointerEvents="none" style={scrollFade("top")} /> : null}
+    {cappedPopover && popoverScrollCue.bottom ? <View testID="option-scroll-fade-bottom" pointerEvents="none" style={scrollFade("bottom")} /> : null}
+  </View>;
+  const cardBody = <View style={{ padding: pinnedBody ? 12 : 16, gap: pinnedBody ? 8 : 12, ...(pinnedBody && !compactSheet ? { flexShrink: 1, minHeight: 0 } : {}), ...(docked ? { flexGrow: 1 } : {}) }}>
         {showContext ? <View testID="option-context" style={{ gap: 2 }}>
           <Pressable
             {...focusProps("option-context-asked")}
@@ -1329,24 +1358,20 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             {session.set.questions.map((_, i) => i === index ? renderQuestion(i) : <View key={i} testID="option-question-measure" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" {...({ "aria-hidden": true } as object)} style={{ visibility: "hidden", pointerEvents: "none" } as ViewStyle}>{renderQuestion(i, true)}</View>)}
           </View> : renderQuestion(index);
           if (!pinnedBody) return body;
-          // Without an inner scroll the action row at the end of a tall card sits below the fold.
-          return <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
-            <ScrollView testID="option-question-scroll" {...popoverScrollProps} keyboardShouldPersistTaps={docked ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0 }}>
-              {body}
-              {savedRepliesRow}
-            </ScrollView>
-            {cappedPopover && popoverScrollCue.top ? <View testID="option-scroll-fade-top" pointerEvents="none" style={scrollFade("top")} /> : null}
-            {cappedPopover && popoverScrollCue.bottom ? <View testID="option-scroll-fade-bottom" pointerEvents="none" style={scrollFade("bottom")} /> : null}
-          </View>;
+          if (compactSheet) return <>{body}{customOpen && customConfirmed === undefined
+            ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight }}>{t("answerCard.hintCustom")}</Text> : null}{savedRepliesRow}</>;
+          return scrollQuestionBody(<>{body}{savedRepliesRow}</>);
         })()}
         {queue ? null : <>{nextQuestion}{sendError}</>}
+        {/* Keep the full preview in the narrow sheet without expanding its footer. */}
+        {compactSheet ? preview : null}
       </View>;
   return (
-    <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly }} style={{ marginTop: !queue && surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, opacity: readOnly && !session.followupStatus ? 0.55 : 1, ...(cappedPopover ? { maxHeight: popoverCardMaxHeight(height), overflow: "hidden" } : {}), ...(queue || docked ? { flex: 1, minHeight: 0, overflow: "hidden" } : {}) }}>
+    <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly }} style={{ marginTop: !queue && surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, opacity: readOnly && !session.followupStatus ? 0.55 : 1, ...(cappedPopover ? { maxHeight: compactSheet ? compactCardMaxHeight(height) : popoverCardMaxHeight(height), overflow: "hidden" } : {}), ...(queue || docked ? { flex: 1, minHeight: 0, overflow: "hidden" } : {}) }}>
       {onDock ? <Pressable testID="option-dock" accessibilityRole="button" onPress={onDock} style={{ alignSelf: "flex-end", justifyContent: "center", minHeight: 36, paddingHorizontal: 12 }}>
         <Text style={{ ...muted, color: tokens.accent }}>{t("answerCard.dockToSide")}</Text>
       </Pressable> : null}
-      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled">{cardBody}</ScrollView> : cardBody}
+      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled">{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
       {pinnedBody ? null : savedRepliesRow}
       {readOnly ? <View style={{ padding: 16, borderTopWidth: 1, borderColor: tokens.border }}>
         <Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text>
@@ -1436,7 +1461,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialNoteRow = (horizontal: number, top: number) => partialButton && partialNote
           ? <View testID="option-partial-note-row" style={{ paddingHorizontal: horizontal, ...(top ? { paddingTop: top } : {}) }}>{partialNote}</View>
           : null;
-        const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedBody || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedBody ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
         if (queue) return <View testID="answer-queue-footer" style={{ flexShrink: 0, gap: 4, padding: 12, borderTopWidth: 1, borderColor: tokens.border, backgroundColor: tokens.surface2 }}>
           {nextQuestion}
           {sendError}
@@ -1475,8 +1499,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         // answer may take its own line above that row. This leaves the question body the height.
         // A partial answer replaces the progress line with a block holding the one-line note and
         // the secondary text button, still inside that same row.
-        return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent" }}>
-          {preview}
+        return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent", ...(compactSheet ? { flexShrink: 0 } : {}) }}>
+          {compactSheet ? null : preview}
           {partialNoteRow(12, 8)}
           {holding && partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{partialNote}</View> : null}
           <View testID="option-footer-row" style={{ flexDirection: partialButton ? "row-reverse" : "row", alignItems: "center", justifyContent: partialButton ? "flex-start" : undefined, gap: 12, flexWrap: partialButton ? "wrap" : undefined, padding: 12 }}>
