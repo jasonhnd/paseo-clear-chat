@@ -593,6 +593,59 @@ test("a notification waits for a complete scan before declaring a missing target
   assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
 });
 
+for (const status of ["partial", "error"]) {
+  test(`a pending notification allows navigation when refresh ends in ${status} and lands when found`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+    const q = fixture(t, { params: { agentId: "blue" }, platform: "web", hold: true });
+    q.state.rows = [amber, older];
+    q.state.unchecked = [{ agentId: "blue", title: blue.title }];
+    await q.settle();
+
+    q.state.failure = status === "error";
+    q.press("answer-queue-refresh");
+    const screen = await q.settle();
+    assert.deepEqual(q.scans.at(-1).queueUnchecked, ["blue"]);
+    assert.match(q.h.text(screen), status === "error" ? /Couldn’t load the answer queue/ : /Some conversations couldn’t be checked/);
+    assert.equal(q.one("answer-queue-target"), undefined);
+    assert.match(q.h.text(q.one("option-send")), /Older conversation/);
+    assert.equal(q.one("answer-queue-skip").props.disabled, false, `Skip stays enabled when refresh ends in ${status}`);
+    assert.deepEqual(q.listRows().map(row => row.props.disabled), [false, false]);
+
+    q.press("answer-queue-skip");
+    await q.settle();
+    assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+    q.pick(1);
+    await q.settle();
+    assert.match(q.h.text(q.one("option-send")), /Older conversation/);
+    assert.equal(q.key("k"), true);
+    await q.settle();
+    assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+    assert.equal(q.key("j"), true);
+    await q.settle();
+    assert.match(q.h.text(q.one("option-send")), /Older conversation/);
+    assert.equal(q.key("l"), true);
+    await q.settle();
+    assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+    assert.equal(q.one("answer-queue-target"), undefined);
+
+    q.press("option-row-A");
+    q.press("option-send");
+    assert.ok(q.one("option-hold-undo"));
+    q.state.failure = false;
+    q.state.rows = [amber, older, blue];
+    q.state.unchecked = [];
+    q.state.directoryPartial = true;
+    q.press("answer-queue-refresh");
+    await q.settle();
+    assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+    assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+    t.mock.timers.tick(5000);
+    await q.settle();
+    assert.deepEqual(q.sends, []);
+    assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "A");
+  });
+}
+
 test("selecting a row switches the card and keeps a draft when returning to it", async t => {
   const q = fixture(t, { compact: false });
   await q.settle();

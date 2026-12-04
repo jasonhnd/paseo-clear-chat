@@ -112,14 +112,15 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
   const next = waiting[0];
   const notificationAgentId = params.agentId;
   const target = notification?.agentId === notificationAgentId ? notification : null;
-  const landing = !!notificationAgentId && !target;
-  const notifiedRow = landing ? list.rows.find(row => row.agentId === notificationAgentId) : undefined;
+  const notificationPending = !!notificationAgentId && !target;
+  const notifiedRow = notificationPending ? list.rows.find(row => row.agentId === notificationAgentId) : undefined;
+  const landing = notificationPending && (!!notifiedRow || list.status === "ready");
   const locked = navigationLocked(active);
 
   // A display filter can hide a held or sending card. Only a complete scan can
-  // establish that the target is absent. Remember the exact reply once found.
+  // establish that the target is absent. Until then, leave the visible rows usable.
   React.useEffect(() => {
-    if (landing && (notifiedRow || list.status === "ready")) {
+    if (landing) {
       if (locked) return;
       setExpanded(true);
       setNotification({ agentId: notificationAgentId, key: notifiedRow ? rowKey(notifiedRow) : null });
@@ -129,7 +130,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
     } else if (!active && next) {
       setActive(next);
     }
-  }, [landing, locked, list.status, notificationAgentId, notifiedRow, next, active, activeKey]);
+  }, [landing, locked, notificationAgentId, notifiedRow, next, active, activeKey]);
 
   const staleNotification = !!target && !target.sent && (target.key === null
     || (target.key !== activeKey && list.status === "ready" && !list.rows.some(row => rowKey(row) === target.key)));
