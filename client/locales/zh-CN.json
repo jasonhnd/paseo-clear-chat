@@ -104,6 +104,7 @@
     "other": "自己写",
     "otherHint": "写下你自己的回答",
     "otherEmpty": "请先写下你的回答",
+    "extraLetters": "选项 {{letters}} 没有按钮。可选「自己写」，或直接在对话中回复。",
     "readOnlyStatus": "已答 · 只读",
     "recommended": "推荐",
     "waitedLessThanMinute": "等了不到 1 分钟",

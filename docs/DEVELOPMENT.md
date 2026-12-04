@@ -30,6 +30,10 @@ Known limits: an older build that reads and rewrites the settings can strip the 
 
 The ordinary card, dock, and Answer queue share one inline text renderer. It renders bold, italics, selectable monospace code, and links without adding block spacing. Links use the plugin's existing external opener and do not choose an answer. A fenced continuation becomes inline code, and long spans wrap at the card width. The card's display text is kept separate from the parsed question set used for answers and the decision ledger.
 
+## Options after H
+
+When an option-like line labeled I–Z follows H in the same question, the parser keeps its letter in `extraLetters` rather than adding the line to H's text, even across a blank line. The card lists those letters and points to **Other** or the conversation. The usual reply hint or recommendation is still required. Buttons and the decision ledger still match only A–H as offered options, and Other keeps its existing shortcut and message format.
+
 ## Text size and command center
 
 The settings page writes `preferences.textScale` through the selected host's settings store. Small, Default, Large, and Extra large update open plugin surfaces immediately. Text and line heights use the theme scale. Touch and calendar grid minimums stay independent of it. On compact layouts, the calendar's monthly conversation ranking wraps when text is larger than Default.

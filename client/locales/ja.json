@@ -104,6 +104,7 @@
     "other": "自分で書く",
     "otherHint": "自分の回答を書く",
     "otherEmpty": "先に回答を書いてください",
+    "extraLetters": "{{letters}} の選択肢にはボタンがありません。「自分で書く」を使うか、会話で返信してください。",
     "readOnlyStatus": "回答済み · 読み取り専用",
     "recommended": "おすすめ",
     "waitedLessThanMinute": "待ち時間 1 分未満",
