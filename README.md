@@ -37,7 +37,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ```
 
 1. In Paseo, open **Settings → Plugins → Clear Chat**. The first card is **Answer card**, and the answer card is on by default.
-2. On Paseo 0.19.1, the first time Clear Chat runs in an app, Paseo asks **Allow plugin in this app?** — choose **Allow**. Until it is allowed, the card cannot be opened. **Settings → General → Run plugins without asking** turns that prompt off. 【待核：最终头 0.19.1 真页（设置页路径）】
+2. On Paseo 0.19.1, the first time Clear Chat runs in an app, Paseo asks **Allow plugin in this app?** — choose **Allow**. Until it is allowed, the card cannot be opened. **Settings → General → Run plugins without asking** turns that prompt off; on Paseo 0.19.1 that switch sits on the **General** page and asks for confirmation before it turns on.
 3. Reload the chat so replies that are already there pick up the card.
 
 To update later, with settings and data kept:

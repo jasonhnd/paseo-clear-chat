@@ -19,12 +19,12 @@
 - A typed several-answer message has one compact form. Only `1A,C` and `1A, C` restore the ticked options and turn **Multiple** on: a comma followed by a space and a word (`1A, B is better`), a full-width comma (`1A，C`) and two spaces after the comma all read as a note on a single answer.
 - A partial send leaves the open questions to the agent: it can answer them itself or ask again. The card names them; the message does not, so a later reader of the transcript cannot tell which questions were skipped.
 - An older Clear Chat does not read several letters. It shows the first one, and an older release that rescans or rewrites the archive can drop the others; a rollback therefore keeps the data but loses the several-answer part of those records.
-- 【待核：最终头 0.19.1 真页 — 本版检查范围一句待补：跑在哪些宿主／视口／语言，用没用合成 agent，哪些没查。不得沿用 0.19.0 或 0.18.2 的读数。】
+- The checks for this version ran in the web interface of an isolated Paseo 0.19.1 daemon, at 1440×900 and 390×844, in English, with a synthetic agent that used no model and no network; the desktop app, phone notifications, a real agent provider and Paseo 0.18.0/0.18.1 were not checked.
 
 ### Upgrade notes
 
 - Update with `paseo plugin update clear-chat --ref v0.19.1.1 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host.
-- Clear Chat 0.19.1.1 needs Paseo 0.18.0 or newer and was built against the 0.19.1 plugin SDK. On Paseo 0.19.1, the first run in an app shows Paseo's **Allow plugin in this app?** prompt; until it is allowed, the card cannot be opened. **Settings → General → Run plugins without asking** turns that prompt off. 【待核：最终头 0.19.1 真页（设置页路径）】 The prompt is asked once per client profile, so a new browser profile or device asks again.
+- Clear Chat 0.19.1.1 needs Paseo 0.18.0 or newer and was built against the 0.19.1 plugin SDK. On Paseo 0.19.1, the first run in an app shows Paseo's **Allow plugin in this app?** prompt; until it is allowed, the card cannot be opened. **Settings → General → Run plugins without asking** turns that prompt off; on Paseo 0.19.1 that switch sits on the **General** page and asks for confirmation before it turns on. The prompt is asked once per client profile, so a new browser profile or device asks again.
 - The settings file, the answer drafts, the message archive, the decision ledger and `question-notifications.json` are kept. The new draft and decision fields are optional and additive. A rollback to the previous release keeps the settings and the data, shows the first letter of a several-answer record, and drops the new fields when it next writes them.
 
 ## [0.18.2.3] - 2026-12-03

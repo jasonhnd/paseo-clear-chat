@@ -37,7 +37,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ```
 
 1. 在 Paseo 里打开 **Settings → Plugins → Clear Chat**。第一张卡是 **回答卡片**，回答卡片默认开着。
-2. 用 Paseo 0.19.1 时，Clear Chat 第一次在某个 app 里运行，Paseo 会问 **Allow plugin in this app?**——选 **Allow**。允许之前，答题卡打不开。**Settings → General → Run plugins without asking** 可以关掉这个提示。 【待核：最终头 0.19.1 真页（设置页路径）】
+2. 用 Paseo 0.19.1 时，Clear Chat 第一次在某个 app 里运行，Paseo 会问 **Allow plugin in this app?**——选 **Allow**。允许之前，答题卡打不开。**Settings → General → Run plugins without asking** 可以关掉这个提示；0.19.1 上这个开关就在 **General** 页，打开前会再确认一次。
 3. 刷新对话，已经在那里的回复才会出现答题卡。
 
 以后升级（设置和数据都保留）：
