@@ -6,7 +6,8 @@ import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions"
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
 import type { ConfirmedOptionAnswer } from "./option-custom-answer";
 import { parseCustomAnswerHistory } from "./option-custom-history";
-import { DraftCacheUnavailable, getEnhancerPreferences, onEnhancerPreferencesReady, patchStoredAnswerOutcome, saveDismissedOptionReply } from "./preferences";
+import { DraftCacheUnavailable, getEnhancerPreferences, onEnhancerPreferencesReady, patchStoredAnswerOutcome, saveDismissedOptionReply, updateEnhancerPreferences } from "./preferences";
+import { describeSendError } from "./answer-send-error";
 import {
   ANSWER_OUTCOME_HISTORY_LIMIT, answerCardTime, answerMessageId, answerMessageIdSchema, answerTurnOutcomeSchema,
   type AnswerOutcomeEvent, type AnswerTurnOutcome,
@@ -825,6 +826,8 @@ export interface OptionSession {
   superseded?: boolean;
   sending: boolean;
   error: string | null;
+  /** A new failure gets a new disclosure, even if the transport repeats the same error. */
+  sendError?: Omit<ReturnType<typeof describeSendError>, "reason">;
   answeredText: string | null;
   answerAt: number | null;
 }
@@ -1064,6 +1067,7 @@ function reconcileAnswers(agentId: string): boolean {
   const times = [...(replyTimes.get(agentId) ?? [])].sort((a, b) => a - b);
   const userMessages = [...(messages.get(agentId) ?? [])].sort(([a], [b]) => a - b);
   let changed = false;
+  let confirmedSend = false;
   for (const [at, entry] of sessions) {
     let session = entry;
     // The card's own send state decides what a user message may mean.
@@ -1074,6 +1078,7 @@ function reconcileAnswers(agentId: string): boolean {
       const echo = session.sentText === undefined ? undefined : userMessages.find(([time, text]) => time > at && text === session.sentText);
       if (!session.guardedSend && echo && session.sentText !== undefined) {
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? echo[0], echo[0]));
+        confirmedSend = true;
         changed = true;
       }
       continue;
@@ -1095,6 +1100,7 @@ function reconcileAnswers(agentId: string): boolean {
       const match = session.sentText === undefined ? undefined : userMessages.find(([time, text]) => time > at && text === session.sentText);
       if (match && session.sentText !== undefined) {
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match[0], match[0]));
+        confirmedSend = true;
         changed = true;
       }
       continue;
@@ -1105,6 +1111,7 @@ function reconcileAnswers(agentId: string): boolean {
       const match = userMessages.find(([time, text]) => time > at && text === session.sentText);
       if (match) {
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match[0], match[0]));
+        confirmedSend = true;
         changed = true;
         continue;
       }
@@ -1244,6 +1251,7 @@ function reconcileAnswers(agentId: string): boolean {
       changed = true;
     }
   }
+  if (confirmedSend) markCardIntroSeen();
   return changed;
 }
 
@@ -1330,7 +1338,7 @@ function update(agentId: string, change: (snapshot: OptionSession) => OptionSess
   notify();
 }
 
-export function choose(agentId: string, questionIndex: number, letter: string, at?: number): void {
+export function choose(agentId: string, questionIndex: number, letter: string, at?: number, advance = true): void {
   update(agentId, snapshot => {
     const question = snapshot.set.questions[questionIndex];
     if (isCardLocked(snapshot) || !question?.options.some(option => option.letter === letter)) return snapshot;
@@ -1353,11 +1361,13 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
     const wasAnswered = snapshot.choices[questionIndex] !== undefined;
     const choices = { ...snapshot.choices, [questionIndex]: letter };
     const count = snapshot.set.questions.length;
-    const next = Array.from({ length: count }, (_, offset) => (questionIndex + 1 + offset) % count)
-      .find(i => choices[i] === undefined) ?? -1;
+    const next = advance && !wasAnswered
+      ? Array.from({ length: count }, (_, offset) => (questionIndex + 1 + offset) % count)
+        .find(i => choices[i] === undefined) ?? -1
+      : -1;
     const customConfirmed = { ...snapshot.customConfirmed };
     delete customConfirmed[questionIndex];
-    return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: wasAnswered || next < 0 ? snapshot.activeQuestion : next };
+    return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: next < 0 ? snapshot.activeQuestion : next };
   }, at);
 }
 
@@ -1726,6 +1736,11 @@ function sentSession(agentId: string, session: OptionSession, text: string, sent
   });
 }
 
+/** Use the same host preference for a dismissed intro and a completed send. */
+export function markCardIntroSeen(): void {
+  if (getEnhancerPreferences().cardIntroSeen === false) void updateEnhancerPreferences({ cardIntroSeen: true });
+}
+
 /** The card's own send is confirmed: the snapshot is frozen as the recorded answer. */
 function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null): void {
   const current = getOptionSessionAt(agentId, at);
@@ -1740,11 +1755,15 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
   pendingDraftReads.delete(answerDraftKey(agentId, at));
   persistDraft(agentId, settled);
   publishAnswerState(agentId, settled);
+  markCardIntroSeen();
   notify();
 }
 
 function setSendError(agentId: string, at: number, error: unknown): void {
-  const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 160) || "Send failed";
+  const session = getOptionSessionAt(agentId, at);
+  // An echo can already have confirmed the send, or teardown may be checking it.
+  if (!session?.sending) return;
+  const { reason, kind } = describeSendError(error);
   replaceSession(agentId, at, current => ({
     ...current,
     sending: false,
@@ -1758,7 +1777,8 @@ function setSendError(agentId: string, at: number, error: unknown): void {
     guardedSend: undefined,
     interruptedSend: false,
     sendUnconfirmed: false,
-    error: message,
+    error: reason,
+    sendError: { kind },
   }));
   const current = getOptionSessionAt(agentId, at);
   if (current) persistDraft(agentId, current, true);

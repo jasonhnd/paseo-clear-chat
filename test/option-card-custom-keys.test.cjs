@@ -89,7 +89,7 @@ function assertReadOnlyView(f, selected) {
 
 test("read-only tabs respond to dispatched Enter and Space without changing the sent answer", async t => {
   const f = fixture(t); const sent = [];
-  f.press("option-row-B"); f.press("option-row-E"); f.change("custom answer\nsecond line");
+  f.key("b"); f.press("option-row-E"); f.change("custom answer\nsecond line");
   f.inputKey("Enter"); f.press("option-row-A");
   f.s.setOptionSender(async (_agent, text) => sent.push(text));
   f.press("option-send"); await tick();
@@ -147,7 +147,7 @@ test("confirmation advances, wraps to unanswered questions and focuses Send with
   f.s.setOptionSender(async () => { sent++; });
   f.press("option-question-2"); f.press("option-row-E"); f.change("third"); f.inputKey("Enter");
   await tick(); assert.equal(f.s.getOptionSession("a").activeQuestion, 0); assert.equal(f.active(), "option-row-A");
-  f.press("option-row-B"); f.press("option-row-E"); f.change("second"); f.inputKey("Enter");
+  f.key("b"); f.press("option-row-E"); f.change("second"); f.inputKey("Enter");
   await tick(); assert.equal(f.active(), "option-send"); assert.equal(sent, 0);
   assert.equal(f.h.text(byId(f.h, f.draw(), "option-send")), "Send 1B 2E 3E");
   f.press("option-send"); await tick(); assert.equal(sent, 1);
@@ -185,7 +185,7 @@ test("editing invalidates confirmation, unchanged reconfirmation stays, and swit
   assert.equal(f.s.getOptionSession("a").customConfirmed[0], "changed");
   f.press("option-question-0"); f.press("option-row-B");
   assert.equal(f.s.getOptionSession("a").customDrafts[0], "changed");
-  f.press("option-question-1"); f.press("option-row-A"); f.press("option-row-A");
+  f.press("option-question-1"); f.press("option-row-A"); f.press("option-question-2"); f.press("option-row-A");
   let sent; f.s.setOptionSender(async (_, text) => { sent = text; }); f.press("option-send"); await tick();
   assert.equal(sent, "1B 2A 3A");
   const g = fixture(t); g.press("option-row-E"); g.change("draft"); g.inputKey("Enter");
@@ -199,7 +199,7 @@ test("shortcuts ignore modifiers, composition, unavailable letters, sending and 
   for (const extra of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true }, { nativeEvent: { isComposing: true } }]) assert.equal(f.key("e", "option-card", extra).prevented, false);
   assert.equal(f.key("z").prevented, false); assert.equal(f.key("i").prevented, false);
   assert.equal(byId(f.h, f.draw(), "option-custom-input"), undefined);
-  f.press("option-row-A"); f.press("option-row-A"); f.press("option-row-A");
+  f.key("a"); f.key("a"); f.key("a");
   f.s.setOptionSender(() => new Promise(() => {})); f.press("option-send");
   assert.equal(f.key("e").prevented, false);
   f.agents.a.status = "running"; assert.equal(f.draw(), null);
@@ -243,7 +243,7 @@ test("input Enter confirms once and focuses the next unanswered control or Send"
   assert.equal(f.s.getOptionSession("a").customConfirmed[0], "first");
   assert.equal(f.s.getOptionSession("a").activeQuestion, 1);
   assert.equal(f.active(), "option-row-B");
-  f.press("option-row-A"); f.press("option-row-E"); f.change("third");
+  f.key("a"); f.press("option-row-E"); f.change("third");
   assert.deepEqual(f.inputKey("Enter"), { prevented: 1, stopped: 1, cardCalls: 0 });
   await tick(); assert.equal(f.active(), "option-send");
   f.press("option-question-2");

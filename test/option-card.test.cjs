@@ -35,7 +35,7 @@ test("outer frame has no horizontal margin or fixed width", t => {
   }
 });
 
-test("inline card advances only for a first choice and changes an existing choice in place", t => {
+test("inline card keeps choices in place and advances with Next question", t => {
   const { h, s, draw } = fixture(t);
   let tree = draw();
   assert.ok(byId(h, tree, "option-card"));
@@ -43,9 +43,11 @@ test("inline card advances only for a first choice and changes an existing choic
   assert.equal(byId(h, tree, "option-note-toggle"), undefined);
   byId(h, tree, "option-row-B").props.onPress();
   tree = draw();
-  assert.equal(s.getOptionSession("a").activeQuestion, 1);
+  assert.equal(s.getOptionSession("a").activeQuestion, 0);
   assert.equal(byId(h, tree, "option-send").props.disabled, true);
   assert.match(h.text(byId(h, tree, "option-send")), /Choose an answer for Q2/);
+  byId(h, tree, "option-next-question").props.onPress();
+  tree = draw();
   byId(h, tree, "option-row-A").props.onPress();
   tree = draw();
   assert.equal(byId(h, tree, "option-send").props.disabled, false);
@@ -228,7 +230,7 @@ test("failed sends remain retryable; successful sends leave a read-only card", a
   assert.equal(byId(h, draw(), "option-send").props.disabled, true);
   assert.equal(byId(h, draw(), "option-dismiss"), undefined);
   reject(new Error("Unavailable")); await flush();
-  assert.match(h.text(byId(h, draw(), "option-send-error")), /Unavailable/);
+  assert.equal(h.text(byId(h, draw(), "option-send-error")), "The last send may not have gone through. You can send again.");
   s.setOptionSender(async (agent, answer) => { calls.push([agent, answer]); });
   byId(h, draw(), "option-send").props.onPress(); await flush();
   assert.deepEqual(calls, [["a", "1B 2A"], ["a", "1B 2A"]]);
@@ -247,7 +249,7 @@ test("reply identity controls visibility", t => {
   assert.equal(byId(h, draw(), "option-card"), undefined);
 });
 
-test("web focus follows first choices and arrows stay scoped to option rows", async t => {
+test("web focus follows keyboard choices and arrows stay scoped to option rows", async t => {
   const h = createToolHarness("web", { agents: { a: { status: "idle" } } });
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
@@ -262,7 +264,7 @@ test("web focus follows first choices and arrows stay scoped to option rows", as
   assert.equal(byId(h, tree, "option-row-B").props.style[1].outlineStyle, "solid");
   assert.equal(byId(h, tree, "option-row-B").props.style[1].outlineOffset, -2);
   byId(h, tree, "option-card").props.ref({ querySelector: selector => ({ focus: () => focused.push(selector) }) });
-  byId(h, tree, "option-row-B").props.onPress();
+  byId(h, tree, "option-row-B").props.onPress({ nativeEvent: { detail: 0 } });
   await new Promise(resolve => setTimeout(resolve, 5));
   assert.match(focused.pop(), /option-row-A/);
   tree = draw();

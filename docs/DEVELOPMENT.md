@@ -36,6 +36,14 @@ The settings page writes `preferences.textScale` through the selected host's set
 
 The global **Answer queue** command is registered only when the host supports both command center items and screens. It opens the same screen as the **What I said** entry, without a count or a notification target. The title follows the interface language and all three languages are searchable regardless of that choice.
 
+## Choice pace, send errors, and the first-card intro
+
+Mouse and touch choices stay on the current question. **Next question** moves to the next unanswered question, wrapping if needed, and the stepper still goes to a specific question. Keyboard choices still advance on a first single answer. Edits and Multiple choices do not advance automatically.
+
+Send failures keep the draft. The main message distinguishes a connection failure before sending, a closed conversation, and other failures. When a send may have reached the host but confirmation was lost, the card uses the existing unconfirmed wording. The raw reason is shown only in collapsed-by-default **Details**. Agent receipt failures are unchanged.
+
+The intro below the header follows the Undo setting and does not appear in the Answer queue or in a conversation with recorded decisions. **Got it** and the first completed card send save `preferences.cardIntroSeen` in host settings.
+
 ## Docked answer card
 
 On a wide web layout with workspace split support, **Dock to the side** moves the popover card into an agent tab beside the conversation. The card shares the same session, timeline feed and sender with the composer pill. The host owns the pane width and the close button. The card uses up to 420 px of that width and keeps the send controls outside the scrolling question body.

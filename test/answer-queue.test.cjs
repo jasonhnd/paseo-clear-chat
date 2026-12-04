@@ -400,7 +400,7 @@ test("an incomplete or wrong-agent timeline fails closed and preserves the answe
     q.press("option-send");
     await q.settle();
     assert.deepEqual(q.sends, []);
-    assert.match(q.h.text(q.one("option-send-error")), /verify the conversation/);
+    assert.equal(q.h.text(q.one("option-send-error")), "Your answer was not sent. Press Send to try again.");
     assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "A");
   }
   q.state.pages.set("amber", page("amber", [assistant(FIRST), user(FIRST + 1, "[System: continue]")]));
@@ -433,7 +433,7 @@ test("a rejected send does not show a receipt or advance the queue", async t => 
   await q.settle();
   assert.deepEqual(q.sends, [["amber", "1A"]]);
   assert.equal(q.one("answer-queue-receipt"), undefined);
-  assert.match(q.h.text(q.one("option-send-error")), /Not connected/);
+  assert.match(q.h.text(q.one("option-send-error")), /^Couldn't reach Paseo\./);
   assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
 });
 

@@ -5,6 +5,7 @@ import type { PaseoAgentHandle } from "@getpaseo/client";
 import { answerMessageId } from "../../shared/answer-outcome";
 import { historyUnansweredRpc, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
+import { AnswerNotDispatchedError } from "../answer-send-error";
 import { messages } from "../messages";
 import {
   cancelQueueSendHold, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, optionSessionVersion, publishAssistantReply,
@@ -250,19 +251,20 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
     && getOptionSessionAt(agentId, askedAt)?.replyText === load.reply.text;
 
   const send = async (text: string) => {
-    if (!ready || lifecycle.retired || lifecycle.missingFromScan) throw new Error(t("answerQueue.checkFailed"));
+    const checkFailure = () => new AnswerNotDispatchedError(t("answerQueue.checkFailed"));
+    if (!ready || lifecycle.retired || lifecycle.missingFromScan) throw checkFailure();
     const { handle, reply } = load;
     let fresh: QueueReply | null;
     try { fresh = await readQueueReply(handle); }
-    catch { throw new Error(t("answerQueue.checkFailed")); }
+    catch { throw checkFailure(); }
     const card = getOptionSessionAt(agentId, askedAt);
     if (!fresh || fresh.at !== reply.at || fresh.text !== reply.text
       || !card?.sending || card.replyText !== reply.text || !getOptionSession(agentId, askedAt)
       || hasObservedHumanResponse(agentId, askedAt)) {
       if (lifecycle.mounted) retire("changed");
-      throw new Error(t("answerQueue.changed", { title }));
+      throw new AnswerNotDispatchedError(t("answerQueue.changed", { title }));
     }
-    if (lifecycle.retired || lifecycle.blocked || lifecycle.missingFromScan) throw new Error(t("answerQueue.checkFailed"));
+    if (lifecycle.retired || lifecycle.blocked || lifecycle.missingFromScan) throw checkFailure();
     lifecycle.dispatching = true;
     // Keep the card's provenance without registering the queue send for a turn receipt.
     const messageId = answerMessageId(askedAt);

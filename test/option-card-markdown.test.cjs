@@ -77,6 +77,9 @@ test("renders inline styles and an option fence without changing recognition or 
   bubblePress(links(body).find(node => text(node) === "the guide"));
   assert.deepEqual(h.links, [url]);
   row.props.onPress();
+  // A pointer choice stays on the question; Next question moves on.
+  assert.match(text(byId("option-question-content")), /Which release\?/);
+  byId("option-next-question").props.onPress();
   assert.match(text(byId("option-question-content")), /Confirm today/);
   byId("option-row-A").props.onPress();
   assert.match(text(byId("option-send")), /Send 1B 2A/);

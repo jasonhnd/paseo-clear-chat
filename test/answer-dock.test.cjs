@@ -428,7 +428,10 @@ test("a replaced reply closes its own tab before a new card docks and sends", as
   await settle();
   f.drawIcon();
   assert.notEqual(f.tab?.id, previous);
-  for (const letter of ["B", "A", "B"]) f.byId(f.drawPanel(), `option-row-${letter}`).props.onPress();
+  for (const [index, letter] of ["B", "A", "B"].entries()) {
+    f.byId(f.drawPanel(), `option-question-${index}`).props.onPress();
+    f.byId(f.drawPanel(), `option-row-${letter}`).props.onPress();
+  }
   f.byId(f.drawPanel(), "option-send").props.onPress();
   f.byId(f.drawPanel(), "option-hold-send").props.onPress();
   await settle();
