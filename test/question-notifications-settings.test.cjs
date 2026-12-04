@@ -66,6 +66,7 @@ test("the settings page shows the question notification switch in every language
     assert.equal(question[0].props["aria-checked"], true, `${locale}: on by default`);
     const r = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
     for (const expected of [
+      r.settings.questionNotifications.optionPreview,
       r.settings.questionNotifications.remind30Label,
       r.settings.questionNotifications.remind2hLabel,
       r.settings.questionNotifications.quietLabel,
@@ -327,7 +328,7 @@ test("all locales carry the question notification keys", () => {
     const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
     assert.equal(typeof resources.settings.questionNotifications.label, "string", `${locale}: label`);
     assert.equal(typeof resources.settings.questionNotifications.description, "string", `${locale}: description`);
-    for (const key of ["remind30Label", "remind30Description", "remind2hLabel", "remind2hDescription", "quietLabel", "quietDescription", "quietStart", "quietEnd"]) {
+    for (const key of ["optionPreview", "remind30Label", "remind30Description", "remind2hLabel", "remind2hDescription", "quietLabel", "quietDescription", "quietStart", "quietEnd"]) {
       assert.equal(typeof resources.settings.questionNotifications[key], "string", `${locale}: ${key}`);
     }
     for (const key of ["snooze", "snoozed"]) {

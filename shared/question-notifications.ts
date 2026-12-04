@@ -126,10 +126,11 @@
  *    opened. Two clients with different languages therefore do not flip the value on every
  *    load, and the last explicit choice wins. The title carries the
  *    conversation's title (or a language's "a conversation" when the host has none) or, for
- *    several, the number of conversations. The body carries the number of questions and the
- *    first question's title. The first question's title is cut to 80 units and the whole
- *    title and body are cut below the host's limits (160 and 500 UTF-16 units, the unit the
- *    host counts), never splitting a surrogate pair.
+ *    several, the number of conversations. The body carries the number of questions, the
+ *    first question's title and previews of up to three of its options. The first question's
+ *    title keeps its 80-unit cap. The whole title and body stay below the host's limits (160
+ *    and 500 UTF-16 units), never splitting a surrogate pair. Option previews are dropped
+ *    from the end before they can crowd out the question title or the rest of the message.
  *
  * 7. The tap opens the Answer queue with the named conversation marked, without changing
  *    which card comes first. Because the tap no longer focuses the conversation, the host's
@@ -283,6 +284,12 @@ export const QUESTION_NUDGE_FIRST_LEVEL_MS = 30 * 60_000;
 /** Level 2 of the reminder ladder, off by default (rule 13). */
 export const QUESTION_NUDGE_SECOND_LEVEL_MS = 2 * 60 * 60_000;
 
+/** The letter and a short excerpt, not the full parsed option. */
+export interface QuestionOptionPreview {
+  letter: string;
+  text: string;
+}
+
 /** One conversation's new question set, as the daemon scan reports it. */
 export interface QuestionNotificationRow {
   /** Children share their visible parent's workspace batch without sharing reply identity. */
@@ -293,6 +300,7 @@ export interface QuestionNotificationRow {
   askedAt: number;
   questionCount: number;
   firstQuestionTitle: string;
+  firstQuestionOptionPreviews?: readonly QuestionOptionPreview[];
   /** Hash of the reply text; with `agentId` and `lastUserMessageAt` it names one reply. */
   replyFingerprint: string;
   /** The directory's latest user message, automation included (rules 3 and 4). */
@@ -507,6 +515,9 @@ export function selectNewQuestionRows(
 }
 
 const FIRST_QUESTION_MAX = 80;
+const OPTION_PREVIEW_COUNT = 3;
+const OPTION_PREVIEW_WORDS = 4;
+const OPTION_PREVIEW_MAX = 28;
 /**
  * The title and body are cut below the host's own limits (160 and 500 characters). They are
  * exported so a test can pin them; with one conversation name capped at 80 code points a
@@ -611,6 +622,38 @@ export function truncateNotificationText(text: string, max: number): string {
   return `${kept}…`;
 }
 
+/** Project the parser's first question into the only option data the scan cache needs. */
+export function previewQuestionOptions(options: readonly QuestionOptionPreview[]): QuestionOptionPreview[] {
+  return options.slice(0, OPTION_PREVIEW_COUNT).map(({ letter, text }) => {
+    const flat = text.replace(/\s+/g, " ").trim();
+    const words = flat.split(" ", OPTION_PREVIEW_WORDS + 1);
+    const excerpt = words.length > OPTION_PREVIEW_WORDS
+      ? `${words.slice(0, OPTION_PREVIEW_WORDS).join(" ")}…`
+      : flat;
+    return { letter, text: truncateNotificationText(excerpt, OPTION_PREVIEW_MAX).replace(/ …$/, "…") };
+  });
+}
+
+/** Fit whole previews in order, keeping the base body and its question title intact. */
+function bodyWithOptionPreviews(
+  question: string,
+  options: QuestionNotificationRow["firstQuestionOptionPreviews"],
+  bodyFor: (questionAndOptions: string) => string,
+): string {
+  let segment = question;
+  let body = bodyFor(segment);
+  for (const option of options?.slice(0, OPTION_PREVIEW_COUNT) ?? []) {
+    if (!option.text) continue;
+    const preview = `${option.letter} ${option.text}`;
+    const nextSegment = segment ? `${segment} · ${preview}` : preview;
+    const candidate = bodyFor(nextSegment);
+    if (candidate.length > QUESTION_NOTIFICATION_BODY_MAX) break;
+    segment = nextSegment;
+    body = candidate;
+  }
+  return truncateNotificationText(body, QUESTION_NOTIFICATION_BODY_MAX);
+}
+
 function conversationName(row: QuestionNotificationRow, text: LanguageText): string {
   const title = row.title?.replace(/\s+/g, " ").trim();
   return title ? truncateNotificationText(title, FIRST_QUESTION_MAX) : text.untitled;
@@ -656,9 +699,11 @@ export function formatQuestionReminder(
   const body = rows.length === 1
     ? fill(text.reminderOne, { title: name, questions, waited })
     : fill(text.reminderMany, { count: rows.length, longest: waited });
+  const previews = first.firstQuestionOptionPreviews;
+  const question = previews?.length ? truncateNotificationText(first.firstQuestionTitle ?? "", FIRST_QUESTION_MAX) : "";
   return {
     title: truncateNotificationText(title, QUESTION_NOTIFICATION_TITLE_MAX),
-    body: truncateNotificationText(body, QUESTION_NOTIFICATION_BODY_MAX),
+    body: bodyWithOptionPreviews(question, previews, segment => segment ? `${body} · ${segment}` : body),
     agentId: first.agentId,
   };
 }
@@ -676,19 +721,19 @@ export function formatQuestionNotification(
   const text = TEXT[language] ?? TEXT.en;
   const name = conversationName(first, text);
   const questions = questionPhrase(first, text);
-  const firstQuestion = first.firstQuestionTitle
-    ? truncateNotificationText(first.firstQuestionTitle, FIRST_QUESTION_MAX)
-    : "";
+  const firstQuestion = truncateNotificationText(first.firstQuestionTitle ?? "", FIRST_QUESTION_MAX);
   const more = rows.length - 1;
   const titleTemplate = rows.length === 1 ? text.titleOne : text.titleMany;
   const title = fill(titleTemplate, { title: name, count: rows.length });
-  const bodyTemplate = rows.length === 1
-    ? (firstQuestion ? text.bodyOne : text.bodyOneNoFirst)
-    : (firstQuestion ? text.bodyMany : text.bodyManyNoFirst);
-  const body = fill(bodyTemplate, { title: name, questions, first: firstQuestion, more });
+  const body = bodyWithOptionPreviews(firstQuestion, first.firstQuestionOptionPreviews, segment => {
+    const template = rows.length === 1
+      ? (segment ? text.bodyOne : text.bodyOneNoFirst)
+      : (segment ? text.bodyMany : text.bodyManyNoFirst);
+    return fill(template, { title: name, questions, first: segment, more });
+  });
   return {
     title: truncateNotificationText(title, QUESTION_NOTIFICATION_TITLE_MAX),
-    body: truncateNotificationText(body, QUESTION_NOTIFICATION_BODY_MAX),
+    body,
     agentId: first.agentId,
   };
 }

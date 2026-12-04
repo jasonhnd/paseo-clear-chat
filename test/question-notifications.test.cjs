@@ -250,7 +250,7 @@ test("rule 1: a reply with lettered questions that arrives after start sends one
   assert.equal(sent[0].open.params.agentId, "agent-a");
   assert.deepEqual(sent[0].open, { type: "screen", screenId: "answer-queue", params: { agentId: "agent-a" } });
   assert.match(sent[0].title, /agent-a/);
-  assert.match(sent[0].body, /2 questions/);
+  assert.equal(sent[0].body, "2 questions · Which plan? · A Ship today · B Wait");
   assert.deepEqual(paseo.reads.map(read => read.options.direction), ["tail"]);
 });
 
@@ -1072,6 +1072,88 @@ test("rule 6: the text follows the stored interface language and falls back to E
   assert.equal(rules.questionNotificationLanguage("de"), "en");
 });
 
+test("rule 6: the first three option previews keep their letters and original text in every language", () => {
+  const row = {
+    ...ROW,
+    firstQuestionOptionPreviews: rules.previewQuestionOptions([
+      { letter: "A", text: "全量", recommended: false },
+      { letter: "C", text: "10%", recommended: false },
+      { letter: "E", text: "段階切替", recommended: false },
+      { letter: "H", text: "No rollout", recommended: true },
+    ]),
+  };
+  assert.deepEqual(row.firstQuestionOptionPreviews, [
+    { letter: "A", text: "全量" }, { letter: "C", text: "10%" }, { letter: "E", text: "段階切替" },
+  ]);
+  const preview = "Which plan? · A 全量 · C 10% · E 段階切替";
+  for (const [language, questions, reminderBody] of [
+    ["en", "2 questions", "“Nightly build” · 2 questions · waiting 30 min"],
+    ["zh-CN", "2 道题", "「Nightly build」· 2 道题 · 已等 30 分钟"],
+    ["ja", "質問 2 件", "「Nightly build」· 質問 2 件 · 待ち時間 30 分"],
+  ]) {
+    assert.equal(rules.formatQuestionNotification([row], language).body, `${questions} · ${preview}`);
+    assert.equal(rules.formatQuestionReminder([row], language, 1, 30 * MINUTE).body,
+      `${reminderBody} · ${preview}`);
+  }
+});
+
+test("rule 6: previews flatten whitespace, shorten words and cap unspaced text safely", () => {
+  const previews = rules.previewQuestionOptions([
+    { letter: "A", text: "  Ship\n\tto  one region before the others  " },
+    { letter: "B", text: "🚀".repeat(40) },
+    { letter: "C", text: "全量切替".repeat(20) },
+  ]);
+  assert.deepEqual(previews, [
+    { letter: "A", text: "Ship to one region…" },
+    { letter: "B", text: `${"🚀".repeat(13)}…` },
+    { letter: "C", text: `${"全量切替".repeat(7).slice(0, 27)}…` },
+  ]);
+  const row = { ...ROW, firstQuestionTitle: "", firstQuestionOptionPreviews: previews };
+  assert.match(rules.formatQuestionNotification([row], "en").body, /^2 questions · A Ship to one region… · B /);
+  assert.equal(rules.formatQuestionReminder([ROW], "en", 2, 120 * MINUTE).body,
+    "“Nightly build” · 2 questions · waiting 2 h", "no preview leaves the old reminder body alone");
+});
+
+test("rule 6: the body budget drops whole trailing options before touching the question or batch summary", () => {
+  const first = { ...ROW, firstQuestionTitle: "題".repeat(95) };
+  const second = { ...ROW, agentId: "agent-b" };
+  const base = rules.formatQuestionNotification([first, second], "en").body;
+  const limit = rules.QUESTION_NOTIFICATION_BODY_MAX;
+  // Synthetic larger excerpts exercise the whole-body guard independently of the per-option cap.
+  const text = "x".repeat(limit - base.length - " · A ".length);
+  const atLimit = rules.formatQuestionNotification([{
+    ...first, firstQuestionOptionPreviews: [{ letter: "A", text }, { letter: "B", text: "Wait" }],
+  }, second], "en").body;
+  assert.equal(atLimit.length, limit);
+  assert.equal(atLimit, base.replace(" · and 1 more", ` · A ${text} · and 1 more`));
+
+  const tooLong = { ...first, firstQuestionOptionPreviews: [{ letter: "A", text: "🚀".repeat(limit) }] };
+  assert.equal(rules.formatQuestionNotification([tooLong, second], "en").body, base);
+  const reminder = rules.formatQuestionReminder([tooLong, second], "en", 2, 120 * MINUTE).body;
+  assert.equal(reminder, `Still 2 conversations waiting · longest 2 h · ${"題".repeat(79)}…`);
+});
+
+test("rule 6: option previews stay out of the unanswered RPC and persisted notification state", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const reply = "**1）Which rollout?**\nA. Full\nB. 10%\nC. 1%\nD. None\n\nRecommended: C";
+  const paseo = fakePaseo([conversation("agent-a")], new Map([
+    ["agent-a", tail([assistantRow(reply, START + 5 * MINUTE)])],
+  ]));
+  let handler;
+  unanswered.registerUnansweredQuestions({ handle(_contract, fn) { handler = fn; } }, { now: when.now });
+  const waiting = await handler({}, { paseo });
+  assert.equal(waiting.rows.length, 1);
+  assert.equal(Object.hasOwn(waiting.rows[0], "firstQuestionOptionPreviews"), false);
+
+  const { instance, sent } = service(paseo, { now: when.now, stateFile: file });
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent[0].body, "1 question · Which rollout? · A Full · B 10% · C 1%");
+  assert.deepEqual(Object.keys(sent[0]).sort(), ["body", "key", "open", "title"]);
+  const state = fs.readFileSync(file, "utf8");
+  assert.doesNotMatch(state, /Full|10%|1%|None|firstQuestionOptionPreviews/);
+});
+
 test("rule 6: a missing conversation title and a missing question title still read as a sentence", () => {
   const noTitle = rules.formatQuestionNotification([{ ...ROW, title: null }], "en");
   assert.equal(noTitle.title, "Questions waiting in “a conversation”");
@@ -1214,7 +1296,7 @@ test("rule 9: a rate-limited send is logged, retried once by a later scan, then 
   assert.equal(calls, 2, "after two failed attempts the reply is given up");
 });
 
-test("rule 9: a thrown send is logged and never retried in the same scan", async () => {
+test("rule 9: a thrown send is logged without option text and never retried in the same scan", async () => {
   const when = clock(START + 10 * MINUTE);
   const paseo = fakePaseo([conversation("agent-a")], new Map([
     ["agent-a", tail([assistantRow(TWO, START + 5 * MINUTE)])],
@@ -1222,12 +1304,12 @@ test("rule 9: a thrown send is logged and never retried in the same scan", async
   let calls = 0;
   const { instance, logs } = service(paseo, {
     now: when.now,
-    send: async () => { calls += 1; throw new Error("host down"); },
+    send: async ({ body }) => { calls += 1; throw new Error(`host rejected ${body}`); },
   });
   await instance.runOnce();
   assert.equal(calls, 1);
   assert.equal(logs.length, 1);
-  assert.match(logs[0][0], /could not be sent/);
+  assert.deepEqual(logs, [["a question notification could not be sent", undefined]]);
 });
 
 test("rule 9: a deduplicated answer counts as delivered and is not retried", async () => {

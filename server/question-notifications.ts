@@ -433,8 +433,9 @@ export function createQuestionNotifications(
         timers,
         sendTimeoutMs,
       );
-    } catch (error) {
-      log("a question notification could not be sent", error);
+    } catch {
+      // Host errors can echo the payload, including private option text.
+      log("a question notification could not be sent");
       await giveUp(rows);
       return { status: "error", waiting: rows.length, fresh: rows.length };
     }
@@ -449,7 +450,9 @@ export function createQuestionNotifications(
       return { status: "sent", waiting: rows.length, fresh: rows.length };
     }
     // Rule 9: one log line, no retry now; a later scan may try once more.
-    log(`a question notification was not sent (${result.status})`);
+    log(result.status === "rate_limited"
+      ? "a question notification was not sent (rate_limited)"
+      : "a question notification was not sent");
     await giveUp(rows);
     return { status: "error", waiting: rows.length, fresh: rows.length };
   };
@@ -515,8 +518,8 @@ export function createQuestionNotifications(
         timers,
         sendTimeoutMs,
       );
-    } catch (error) {
-      log("a question reminder could not be sent", error);
+    } catch {
+      log("a question reminder could not be sent");
       await giveUpReminder(candidates);
       return { status: "error", waiting, fresh: 0 };
     }
@@ -529,7 +532,9 @@ export function createQuestionNotifications(
       for (const candidate of candidates) attempts.delete(`${hostReminderKey(candidate)}:attempt`);
       return { status: "sent", waiting, fresh: 0 };
     }
-    log(`a question reminder was not sent (${result.status})`);
+    log(result.status === "rate_limited"
+      ? "a question reminder was not sent (rate_limited)"
+      : "a question reminder was not sent");
     await giveUpReminder(candidates);
     return { status: "error", waiting, fresh: 0 };
   };
