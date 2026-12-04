@@ -6,7 +6,7 @@ const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 
 const modules = createTsModules();
 const load = path => modules.load(resolve(__dirname, "..", path));
-const { registerUnansweredQuestions } = load("server/unanswered-questions.ts");
+const { registerUnansweredQuestions, scanUnansweredQuestions } = load("server/unanswered-questions.ts");
 const { registerPendingApprovalHooks } = load("server/pending-approvals.ts");
 const { pendingApprovalFrom, mergePendingApprovals } = load("shared/pending-approvals.ts");
 const { unansweredQuestionsResultSchema } = load("shared/unanswered-questions.ts");
@@ -441,6 +441,35 @@ test("a partial approval directory rechecks a known child and keeps its ancestor
   assert.deepEqual(second.permissions, []);
   assert.deepEqual(second.approvalCheckedConversations, [], "an unreadable parent does not resolve the child's approval");
   assert.deepEqual(mergePendingApprovals(first.permissions, second.permissions, second.approvalCheckedConversations, true), first.permissions);
+});
+
+test("a question-only scan reusing the directory skips approval placement and returns no approvals", async () => {
+  const lead = agent("lead", { status: "idle", workspaceId: "lead-workspace" });
+  const child = agent("child", { ...ATTENTION, parentAgentId: "lead" });
+  let leadReads = 0;
+  let listReads = 0;
+  const paseo = { agents: {
+    async list({ filter }) {
+      listReads++;
+      return { entries: filter.includeBackground ? [] : [child] };
+    },
+    ref(id) { return { async refresh() {
+      assert.equal(id, "lead");
+      leadReads++;
+      if (leadReads > 1) throw new Error("offline");
+      return lead;
+    } }; },
+  } };
+  const agentPlacements = new Map();
+  const result = await register({ cache: true, agentPlacements })(paseo, { fresh: true });
+  assert.equal(result.permissions[0].workspaceId, "lead-workspace");
+  assert.equal(leadReads, 1);
+  const listed = listReads;
+  const scan = await scanUnansweredQuestions({ paseo, now: () => NOW + 1_000, budgetMs: 1_500, cache: true, agentPlacements });
+  assert.equal(listReads, listed, "the question scan reuses the approval-enabled directory");
+  assert.equal(leadReads, 1, "the question scan does not refresh an approval parent");
+  assert.equal(scan.approvals, undefined);
+  assert.equal(scan.directoryPartial, false);
 });
 
 test("child notifications batch by lead workspace and reset only after its last request resolves", async t => {

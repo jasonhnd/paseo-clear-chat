@@ -839,7 +839,7 @@ export async function scanUnansweredQuestions(
   }
   const { conversations, directoryPartial, children } = listed;
   const approvalChecks = (async () => {
-    if (!listed.approvals) return undefined;
+    if (!options.includeApprovals || !listed.approvals) return undefined;
     if (directoryPartial && hasTimeline && options.knownApprovalIds?.length) {
       await reconcileKnownApprovals(listed.approvals, options.knownApprovalIds, agents, deadline, now, timers, options.agentPlacements);
     }

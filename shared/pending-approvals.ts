@@ -35,11 +35,19 @@ export type ApprovalAction = z.output<typeof approvalActionSchema>;
 
 const normalizeAction = (text: string) => text.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
   .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-const broadAction = /\b(?:always|session|global(?:ly)?|all|forever|permanent(?:ly)?|persistent|remember|policy|future|workspace|project)\b/;
+const broadAction = /\b(?:always|session|global(?:ly)?|all|forever|permanent(?:ly)?|persistent|remember|policy|future|workspace|project|ask again|never)\b/;
 
-/** Never fall back to a default allow. Only a uniquely identified one-shot pair is actionable. */
-export function approvalActionPair(request: PendingApprovalRow["request"]) {
-  if (!request?.actions || ![request.title, request.description, request.command].some(text => text?.trim())) return null;
+type ApprovalActionPair = { allow: ApprovalAction; deny: ApprovalAction; hostDefaults?: true };
+const hostToolActions = {
+  allow: { id: "accept", label: "Allow once", behavior: "allow", variant: "primary" },
+  deny: { id: "reject", label: "Deny", behavior: "deny", variant: "danger", intent: "dismiss" },
+  hostDefaults: true,
+} as const;
+
+/** Use the host's defaults only for tools that omit actions. Other defaults can change agent mode. */
+export function approvalActionPair(request: PendingApprovalRow["request"]): ApprovalActionPair | null {
+  if (!request || ![request.title, request.description, request.command].some(text => text?.trim())) return null;
+  if (request.actions === undefined) return request.kind === "tool" ? hostToolActions : null;
   const once = (action: ApprovalAction, behavior: ApprovalAction["behavior"]) => {
     if (action.behavior !== behavior) return false;
     const id = normalizeAction(action.id);
@@ -159,6 +167,7 @@ function projectRequest(request: ApprovalRequest): PendingApprovalRow["request"]
   if (!parsed.success) return undefined;
   const detail = shellDetail.safeParse(request.detail);
   const options = acpOptions.safeParse(request.metadata);
+  // Malformed provider actions must not become eligible for the host defaults.
   const rawActions = (request as { actions?: unknown }).actions;
   const actions = z.array(approvalActionSchema.omit({ scope: true })).safeParse(rawActions);
   return {
@@ -171,7 +180,7 @@ function projectRequest(request: ApprovalRequest): PendingApprovalRow["request"]
         const kind = matches.length === 1 ? matches[0]!.kind : "other";
         return { ...action, scope: kind === "allow_once" || kind === "reject_once" ? kind : "other" };
       }),
-    } : {}),
+    } : rawActions === undefined ? {} : { actions: [] }),
   };
 }
 

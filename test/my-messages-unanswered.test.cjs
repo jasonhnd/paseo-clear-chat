@@ -8,6 +8,7 @@ const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
 const rules = tsModules.load(join(repositoryRoot, "shared/unanswered-questions.ts"));
+const { pendingApprovalFrom } = tsModules.load(join(repositoryRoot, "shared/pending-approvals.ts"));
 const serverModule = tsModules.load(join(repositoryRoot, "server/unanswered-questions.ts"));
 const feedModule = tsModules.load(join(repositoryRoot, "client/my-messages-unanswered-feed.ts"));
 const badgesModule = tsModules.load(join(repositoryRoot, "client/unanswered-badges.ts"));
@@ -1315,8 +1316,11 @@ test("an approval stays visible without a question or a navigation API and canno
   assert.equal(row.props.onPress, undefined);
 });
 
-const screenApprovalRequest = {
+const nativeScreenApprovalRequest = {
   id: "permission", kind: "tool", title: "Review shell request", description: "Run the example\nSecond line",
+};
+const screenApprovalRequest = {
+  ...nativeScreenApprovalRequest,
   actions: [
     { id: "once", label: "Allow once", behavior: "allow" },
     { id: "always", label: "Always allow", behavior: "allow" },
@@ -1367,6 +1371,39 @@ test("expanded approval shows exactly three actions and confirms a dangerous den
   assert.equal(fixture.one(fixture.draw(), "my-messages-unanswered-approval"), undefined);
 });
 
+for (const [provider, response] of [
+  ["claude", { behavior: "allow", selectedActionId: "accept" }],
+  ["codex", { behavior: "deny", selectedActionId: "reject", message: "Denied by user" }],
+]) {
+  test(`a native ${provider} tool row offers both defaults and dispatches ${response.behavior} on the first tap`, async t => {
+    const sent = [];
+    const pending = provider === "claude"
+      ? { id: "permission", kind: "tool", name: "Bash", detail: { type: "shell", command: "echo sample" } }
+      : { id: "permission", kind: "tool", name: "CodexBash", title: "Run command: echo sample" };
+    const snapshot = { id: screenApproval.agentId, title: screenApproval.title, workspaceId: screenApproval.workspaceId,
+      provider, pendingPermissions: [pending] };
+    const nativeRow = pendingApprovalFrom(snapshot);
+    const fixture = screenFixture(t, {
+      approvalAgents: { ref: () => ({
+        refresh: async () => ({ agent: sent.length ? { ...snapshot, pendingPermissions: [] } : snapshot }),
+        respondToPermission: async input => { sent.push(input); },
+      }) },
+      unanswered: async () => unansweredResult([], { permissions: sent.length ? [] : [nativeRow] }),
+      navigation: { openAgent() {} },
+    });
+    const tree = await readyScreen(fixture);
+    fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+    const details = fixture.one(fixture.draw(), "my-messages-approval-details");
+    const controls = fixture.h.nodes(details, node => node.props.accessibilityRole === "button");
+    assert.deepEqual(controls.map(button => fixture.h.text(button)), ["Allow once", "Deny", "Open conversation"]);
+    const chosen = fixture.one(details, `my-messages-approval-${response.behavior}`);
+    chosen.props.onPress();
+    if (response.behavior === "allow") chosen.props.onPress();
+    await flush();
+    assert.deepEqual(sent, [{ requestId: "permission", response }]);
+  });
+}
+
 test("a failed approval displays one short error and leaves the conversation available", async t => {
   const opened = [], sent = [];
   const fixture = screenFixture(t, {
@@ -1414,12 +1451,30 @@ test("child approvals share their parent's heading, open the child, and hide res
   assert.equal(fixture.one(tree, "my-messages-approval-deny"), undefined);
 });
 
-for (const fallback of ["missing actions", "missing API"]) {
+test("a native tool approval under a running lead hides both response controls", async t => {
+  const fixture = screenFixture(t, {
+    approvalAgents: { ref: () => assert.fail("no approval handle should be requested") },
+    unanswered: async () => unansweredResult([], { permissions: [{
+      ...screenApproval, request: nativeScreenApprovalRequest,
+      parent: { agentId: "lead", title: "Lead" }, parentRunning: true,
+    }] }),
+    navigation: { openAgent() {} },
+  });
+  const tree = await readyScreen(fixture);
+  fixture.one(tree, "my-messages-approval-details-toggle").props.onPress();
+  const details = fixture.one(fixture.draw(), "my-messages-approval-details");
+  const controls = fixture.h.nodes(details, node => node.props.accessibilityRole === "button");
+  assert.deepEqual(controls.map(button => fixture.h.text(button)), ["Open conversation"]);
+});
+
+for (const fallback of ["actionless plan", "actionless question", "actionless mode", "actionless other", "missing API"]) {
   test(`expanded approval offers only Open conversation with ${fallback}`, async t => {
     const fixture = screenFixture(t, {
       approvalAgents: { ref: () => fallback === "missing API" ? {} : { refresh() {}, respondToPermission() {} } },
-      unanswered: async () => unansweredResult([], { permissions: [fallback === "missing API" ? screenApproval
-        : { ...screenApproval, request: { ...screenApprovalRequest, actions: undefined } }] }),
+      unanswered: async () => unansweredResult([], { permissions: [{
+        ...screenApproval, request: fallback === "missing API" ? nativeScreenApprovalRequest
+          : { ...nativeScreenApprovalRequest, kind: fallback.slice("actionless ".length) },
+      }] }),
       navigation: { openAgent() {} },
     });
     let tree = await readyScreen(fixture);

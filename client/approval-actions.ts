@@ -29,18 +29,22 @@ export async function respondToPendingApproval(
 ): Promise<boolean> {
   const handle = approvalHandle(agents, row.agentId);
   const request = row.request;
-  const action = approvalActionPair(request)?.[choice];
-  if (!handle || !request || !action || row.parentRunning || (action.variant === "danger" && !confirmed)) return false;
+  const pair = approvalActionPair(request);
+  const action = pair?.[choice];
+  if (!handle || !request || !pair || !action || row.parentRunning) return false;
+  if (!pair.hostDefaults && action.variant === "danger" && !confirmed) return false;
   try {
     const snapshot = (await handle.refresh())?.agent;
     if (snapshot?.id !== row.agentId) return false;
     const currentParent = approvalParentId(snapshot);
     if (currentParent && currentParent !== row.parent?.agentId) return false;
     const live = pendingApprovalFrom({ ...snapshot, parentAgentId: currentParent ?? row.parent?.agentId })?.request;
-    const liveAction = approvalActionPair(live)?.[choice];
+    const livePair = approvalActionPair(live);
+    const liveAction = livePair?.[choice];
     if (!live || !liveAction || live.id !== request.id || live.kind !== request.kind
       || live.title !== request.title || live.description !== request.description || live.command !== request.command
-      || liveAction.id !== action.id || liveAction.label !== action.label || liveAction.variant !== action.variant) return false;
+      || livePair.hostDefaults !== pair.hostDefaults || liveAction.id !== action.id || liveAction.label !== action.label
+      || liveAction.variant !== action.variant || liveAction.scope !== action.scope) return false;
 
     if (row.parent) {
       const placement = await approvalParentPlacement(row.agentId, row.parent.agentId, async id => {
@@ -49,7 +53,13 @@ export async function respondToPendingApproval(
       });
       if (!placement || placement.parentRunning || placement.workspaceId !== row.workspaceId) return false;
     }
-    await handle.respondToPermission({ requestId: request.id, response: { behavior: choice, selectedActionId: action.id } });
+    await handle.respondToPermission({
+      requestId: request.id,
+      response: {
+        behavior: choice, selectedActionId: action.id,
+        ...(pair.hostDefaults && choice === "deny" ? { message: "Denied by user" } : {}),
+      },
+    });
     // Give the host time to apply the response. These are read-only checks, never retries.
     for (const delay of [0, 250, 750, 2_000]) {
       if (delay) await wait(delay);

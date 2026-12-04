@@ -11,11 +11,12 @@ const { respondToPendingApproval } = load("client/approval-actions.ts");
 const allow = { id: "allow_once", label: "Allow once", behavior: "allow" };
 const deny = { id: "deny", label: "Deny", behavior: "deny", variant: "danger" };
 const always = { id: "allow_always", label: "Always allow", behavior: "allow" };
-const request = { id: "one", name: "Shell", kind: "tool", description: "Read a sample", actions: [allow, deny, always] };
+const nativeRequest = { id: "one", name: "Shell", kind: "tool", description: "Read a sample" };
+const request = { ...nativeRequest, actions: [allow, deny, always] };
 const snapshot = { id: "agent", provider: "claude", workspaceId: "workspace", status: "running", pendingPermissions: [request] };
 
 test("unknown, broad, ambiguous, or incomplete actions never become an approval pair", () => {
-  for (const actions of [undefined, [], [allow], [deny], [always, deny],
+  for (const actions of [[], [allow], [deny], [always, deny],
     [{ id: "yes", label: "Allow", behavior: "allow" }, deny],
     [{ ...allow, id: "allow_session" }, deny],
     [{ ...allow, label: "Globally always allow" }, deny],
@@ -26,6 +27,22 @@ test("unknown, broad, ambiguous, or incomplete actions never become an approval 
   ]) assert.equal(approvalActionPair({ ...request, actions }), null);
   assert.deepEqual(approvalActionPair(request), { allow, deny });
   assert.equal(approvalActionPair({ ...request, description: " " }), null, "do not offer a blind response");
+});
+
+test("one-shot wording or scope does not override a broad permission label or ID", () => {
+  for (const action of [
+    { ...allow, label: "Allow once, don't ask again" },
+    { ...allow, label: "Allow once, never prompt", scope: "allow_once" },
+    { ...allow, id: "neverAskAgain" },
+  ]) assert.equal(approvalActionPair({ ...request, actions: [action, deny] }), null, action.label);
+});
+
+test("a tool request with malformed actions or no visible text is not eligible for defaults", () => {
+  for (const pending of [{ ...nativeRequest, actions: [{ label: "Always allow" }] },
+    { ...nativeRequest, actions: null }, { ...nativeRequest, description: " " }]) {
+    const row = pendingApprovalFrom({ ...snapshot, pendingPermissions: [pending] });
+    assert.equal(approvalActionPair(row.request), null);
+  }
 });
 
 test("ACP uses each action's declared scope even when IDs and labels are opaque or misleading", () => {
@@ -91,6 +108,36 @@ test("a stale request, changed text, escalation, or missing API cannot dispatch"
   }
 });
 
+test("a selected provider action must keep its projected scope even when it still looks one-shot", async () => {
+  const scoped = { ...request, metadata: { rawRequest: { options: [
+    { kind: "allow_once", optionId: allow.id }, { kind: "reject_once", optionId: deny.id },
+  ] } } };
+  const row = pendingApprovalFrom({ ...snapshot, pendingPermissions: [scoped] });
+  const { agents, sent } = host();
+  assert.equal(await respondToPendingApproval(agents, row, "allow", false), false);
+  assert.deepEqual(sent, []);
+});
+
+test("a native tool response cannot target a changed agent, request, text, or matching provider action", async () => {
+  const before = { ...snapshot, pendingPermissions: [nativeRequest] };
+  const row = pendingApprovalFrom(before);
+  for (const live of [
+    { ...before, id: "another-agent" },
+    ...[
+      { ...nativeRequest, id: "another-request" },
+      { ...nativeRequest, kind: "plan" },
+      { ...nativeRequest, description: "Changed" },
+      { ...nativeRequest, actions: [
+        { ...allow, id: "accept", variant: "primary" }, { ...deny, id: "reject" },
+      ] },
+    ].map(pending => ({ ...before, pendingPermissions: [pending] })),
+  ]) {
+    const { agents, sent } = host({ before: live });
+    assert.equal(await respondToPendingApproval(agents, row, "allow", false), false);
+    assert.deepEqual(sent, []);
+  }
+});
+
 test("a running, missing or moved lead blocks an in-list child response even after the card opened", async () => {
   const before = { ...snapshot, workspaceId: "child-workspace", parentAgentId: "lead", background: true };
   const row = { ...pendingApprovalFrom(before), workspaceId: "lead-workspace", parent: { agentId: "lead", title: "Lead" }, parentRunning: false };
@@ -103,6 +150,19 @@ test("a running, missing or moved lead blocks an in-list child response even aft
   const { agents, sent } = host({ before, parent: lead });
   assert.equal(await respondToPendingApproval(agents, row, "allow", false), true);
   assert.equal(sent.length, 1);
+});
+
+test("a native tool denial refuses a running lead at click time and succeeds once when idle", async () => {
+  const before = { ...snapshot, parentAgentId: "lead", pendingPermissions: [nativeRequest] };
+  const row = { ...pendingApprovalFrom(before), parent: { agentId: "lead", title: "Lead" }, parentRunning: false };
+  const lead = { id: "lead", status: "running", workspaceId: row.workspaceId };
+  const running = host({ before, parent: lead });
+  assert.equal(await respondToPendingApproval(running.agents, row, "deny", false), false);
+  assert.deepEqual(running.sent, []);
+
+  const idle = host({ before, parent: { ...lead, status: "idle" } });
+  assert.equal(await respondToPendingApproval(idle.agents, row, "deny", false), true);
+  assert.deepEqual(idle.sent, [{ requestId: "one", response: { behavior: "deny", selectedActionId: "reject", message: "Denied by user" } }]);
 });
 
 test("a rejected or unconfirmed response fails once without sending another response", async () => {

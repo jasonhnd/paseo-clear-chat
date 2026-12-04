@@ -41,9 +41,9 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
   const danger = { ...muted, color: tokens.danger };
 
   const respond = async (action: ApprovalAction) => {
-    if (!agents || busy.current || finished || parentRunning) return;
+    if (!agents || !actions || busy.current || finished || parentRunning) return;
     const confirmed = confirm === action.behavior;
-    if (action.variant === "danger" && !confirmed) {
+    if (!actions.hostDefaults && action.variant === "danger" && !confirmed) {
       setConfirm(action.behavior);
       return;
     }
