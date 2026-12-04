@@ -256,7 +256,7 @@ test("the dock uses the same Multiple, Other, partial send, Undo, and composer r
   assert.ok(byId(f.drawPopover(), "option-receipt"));
 });
 
-test("closing the tab returns the same draft to the pill and only a later card auto-docks", async t => {
+test("closing the dock returns the draft and a new card does not take over an open popover", async t => {
   const f = await fixture(t);
   const { byId, session, at, calls } = f;
   byId(f.drawPopover(), "option-dock").props.onPress();
@@ -271,13 +271,25 @@ test("closing the tab returns the same draft to the pill and only a later card a
   await settle();
   f.drawIcon();
   await settle();
-  assert.equal(f.openEvents().length, 2);
-  assert.deepEqual(calls.at(-1), ["popover-close"], "an open popover closes before the second card renders docked");
-  assert.ok(byId(f.drawPanel(), "option-card"));
+  assert.equal(f.openEvents().length, 1, "the newer card does not auto-dock over an open card");
+  assert.notDeepEqual(calls.at(-1), ["popover-close"], "the newer card does not close the popover");
+  const kept = f.drawPopover();
+  assert.equal(byId(kept, "option-row-B").props.accessibilityState.selected, true);
+  byId(kept, "option-show-newer").props.onPress();
+  assert.equal(byId(f.drawPopover(), "option-show-newer"), undefined);
   assert.equal(session.getOptionSessionAt("a", at + 1).choices[0], undefined);
+  f.h.unmount();
+  f.drawIcon();
+  assert.equal(f.openEvents().length, 1, "closing the popover does not auto-dock a card it already offered");
+  f.publish("a", at + 2);
+  await settle();
+  f.drawIcon();
+  await settle();
+  assert.equal(f.openEvents().length, 2, "a later card still auto-docks when no popover is open");
+  assert.ok(byId(f.drawPanel(), "option-card"));
 
   f.show("b");
-  f.publish("b", at + 2);
+  f.publish("b", at + 3);
   await new Promise(resolve => setTimeout(resolve, 800));
   assert.equal(f.tab, undefined, "a side tab does not outlive the conversation it sits beside");
   f.drawIcon();
@@ -305,6 +317,7 @@ test("compact layouts keep the sheet and close an already docked card on resize"
   f.drawIcon(true);
   f.drawIcon(false);
   assert.equal(f.openEvents().length, 1, "widening does not move a card first offered in the sheet");
+  f.h.unmount();
   f.publish("a", at + 2);
   await settle();
   f.drawIcon();

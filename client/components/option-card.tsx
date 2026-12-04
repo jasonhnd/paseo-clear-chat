@@ -112,7 +112,7 @@ function isInlineLink(target: Element | undefined): boolean {
   return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
 }
 
-export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, onDock, onClose }: {
+export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, onDock, onClose, newerQuestion, keptEditable = false }: {
   agentId: string;
   at: number;
   tokens: ExtendedThemeTokens;
@@ -120,6 +120,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   compact?: boolean;
   onDock?(): void;
   onClose?(): void;
+  newerQuestion?: React.ReactNode;
+  keptEditable?: boolean;
   queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; isCurrent(): boolean };
 }) {
   const { t } = useTranslation(messages);
@@ -138,8 +140,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
   // A queue card stays on screen while its agent runs: the queue shows the reason and a
   // retry instead of dropping the card. Every other surface hides the card in that state.
+  // Only the open popover can keep an earlier editable card after the latest reply changes.
+  const isReachable = (current: OptionSession) => current.resumed || !!getOptionSession(agentId, at)
+    || (surface === "popover" && keptEditable && !current.readOnly && !current.dismissed
+      && !current.superseded && current.followupStatus !== "ended" && current.sendState !== "sent");
   const cardVisible = !!session && session.at === at && !session.dismissed && !session.superseded
-    && (session.resumed || !!getOptionSession(agentId, at))
+    && isReachable(session)
     && (!!queue || !answerCardHiddenWhileAgentRuns(session, status));
   const conversationDecisions = useDecisionsForAgent(cardVisible ? agentId : null, at, agentActivity?.lastActivityAt ?? null);
   const showContext = context !== null && preferences.showAnswerContext !== false;
@@ -850,7 +856,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       return;
     }
     const current = getOptionSessionAt(agentId, at);
-    if (!current || (!current.resumed && !getOptionSession(agentId, at)) || current.at !== at || current.readOnly || current.sending || current.activeQuestion === nextIndex) return;
+    if (!current || !isReachable(current) || current.at !== at || current.readOnly || current.sending || current.activeQuestion === nextIndex) return;
     resetPopoverScroll();
     prepareQuestionSwitch();
     setActiveQuestion(agentId, nextIndex, at);
@@ -1040,7 +1046,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       && recalled.length === chosenLetters.length && recalled.every(letter => chosenLetters.includes(letter));
     const reuse = !disabled && recalled && customConfirmed === undefined && !chosenLetters.length ? () => {
       const current = getOptionSessionAt(agentId, at);
-      if (current?.set !== session.set || (!current.resumed && !getOptionSession(agentId, at)) || (queue && !queue.isCurrent())) return;
+      if (current?.set !== session.set || !isReachable(current) || (queue && !queue.isCurrent())) return;
       reuseOptionAnswer(agentId, index, recalled, at);
     } : undefined;
     const multiToggle = readOnly
@@ -1332,6 +1338,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
           {!readOnly && !session.sending && session.sendState !== "sending" && !holding ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
         </View>
+        {newerQuestion}
         {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text testID="option-card-intro-text" style={{ ...muted, flex: 1 }}>{sendHoldEnabled ? t("answerCard.introWithUndo") : t("answerCard.intro")}</Text>
           <Pressable {...focusProps("option-card-intro-dismiss")} testID="option-card-intro-dismiss" accessibilityRole="button"

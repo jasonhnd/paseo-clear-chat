@@ -173,6 +173,7 @@
     "sendChecking": "Checking whether the answer was sent…",
     "sendUnconfirmed": "The last send may not have gone through. You can send again.",
     "waitingForReply": "The reply is still running. Answer the card when it finishes.",
+    "newerQuestion": "A newer question is waiting · Show it",
     "context": {
       "asked": "Your last message: {{text}}",
       "turn": "This turn: {{parts}}",

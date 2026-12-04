@@ -27,6 +27,11 @@ interface DockedCard extends AnswerPillFocus {
   releaseFeed?: () => void;
 }
 
+interface OpenPopover {
+  close(): void;
+  keepingCard: boolean;
+}
+
 function chatPane(state: PluginWorkspaceLayoutState, agentId: string): string | undefined {
   return state.panes.find(pane => state.tabs.some(tab => tab.id === pane.activeTabId && (
     (tab.panelId === "paseo/agent" && tab.params.agentId === agentId)
@@ -49,7 +54,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
   // An entry is written only after opt-in. Its timestamp prevents the same reply from
   // reopening on close or resize. The next reply may dock on this client until reload.
   const handled = new Map<string, number>();
-  const popovers = new Map<string, Set<() => void>>();
+  const popovers = new Map<string, Set<OpenPopover>>();
   const listeners = new Set<() => void>();
   const restoredTabRetries = new Set<() => void>();
   let stopped = false;
@@ -124,7 +129,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       }
       dock.stopWatching = layout.subscribe(() => checkLayout(next));
       dock.releaseFeed = deps.retainFeed(focus.agentId);
-      const close = new Set(popovers.get(key(focus)));
+      const close = new Set(Array.from(popovers.get(key(focus)) ?? [], popover => popover.close));
       if (closePopover) close.add(closePopover);
       for (const fn of close) fn();
       const previous = active.get(focus.workspaceId);
@@ -151,12 +156,13 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     useEffect(() => {
       if (!agentId || !card || !deps.isFocused(agentId) || !deps.enabled() || currentPillCard(agentId, status)?.at !== card.at) return;
       const focus = { workspaceId, agentId };
-      const previous = handled.get(key(focus));
+      const id = key(focus);
+      const previous = handled.get(id);
       if (previous === undefined || card.at <= previous) return;
       // Observing the pill gives us the current host breakpoint without opening any UI.
-      // Do not move a reply already offered on a narrow screen when it later grows wide.
-      handled.set(key(focus), card.at);
-      if (canSplit) open(focus, card.at, status);
+      // Leave the reply in the pill if the layout is narrow or an open popover is keeping a card.
+      handled.set(id, card.at);
+      if (canSplit && !Array.from(popovers.get(id) ?? []).some(popover => popover.keepingCard)) open(focus, card.at, status);
     }, [agentId, workspaceId, card?.at, canSplit, status]);
     return <Icon name="ListChecks" size={props.size} color={props.color} />;
   }
@@ -165,6 +171,10 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     const { workspaceId, close } = props;
     const agentId = props.context === "agent" ? props.agentId : "";
     const id = key({ workspaceId, agentId });
+    const closeRef = React.useRef(close);
+    closeRef.current = close;
+    const popover = React.useMemo<OpenPopover>(() => ({ close: () => closeRef.current(), keepingCard: false }), [id]);
+    const onKeepingCardChange = useCallback((keeping: boolean) => { popover.keepingCard = keeping; }, [popover]);
     const read = useCallback(() => active.get(workspaceId)?.agentId === agentId, [workspaceId, agentId]);
     const docked = useSyncExternalStore(subscribe, read, read);
     const [failed, setFailed] = React.useState(false);
@@ -177,19 +187,19 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     const status = useAgent(agentId, agent => agent.status) ?? null;
     useEffect(() => {
       if (!agentId || docked) return;
-      const closers = popovers.get(id) ?? new Set();
-      closers.add(close);
-      popovers.set(id, closers);
+      const openPopovers = popovers.get(id) ?? new Set();
+      openPopovers.add(popover);
+      popovers.set(id, openPopovers);
       return () => {
-        closers.delete(close);
-        if (closers.size === 0) popovers.delete(id);
+        openPopovers.delete(popover);
+        if (openPopovers.size === 0) popovers.delete(id);
       };
-    }, [agentId, id, close, docked]);
+    }, [agentId, id, popover, docked]);
     if (docked) return null;
     const onDock = chat ? (at: number) => {
-      if (open({ workspaceId, agentId }, at, status, close) === "unavailable") setFailed(true);
+      if (open({ workspaceId, agentId }, at, status, popover.close) === "unavailable") setFailed(true);
     } : undefined;
-    return <AnswerPillContent {...props} onDock={onDock} />;
+    return <AnswerPillContent {...props} onDock={onDock} onKeepingCardChange={onKeepingCardChange} />;
   }
 
   function DockPanel(props: PluginAgentPanelProps) {

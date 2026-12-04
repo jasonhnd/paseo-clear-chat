@@ -58,11 +58,15 @@ The narrow web sheet scrolls the question body and keeps Send, Send answered, an
 
 Saved replies still insert at the conversation composer's cursor. In the floating panel, the insert closes the panel and reveals the draft without sending it or changing the card's answers.
 
+## Newer questions in the composer panel
+
+The composer pill's label still tracks the newest available card. Opening the panel keeps that card in view. If a newer one becomes available, **A newer question is waiting · Show it** switches to the latest card without clearing the earlier draft. An ended card still uses its read-only presentation. A successful send or **Not options** closes the panel when another card is available, and reopening starts with the newest card. The running-agent gate and Answer queue are unchanged.
+
 ## Docked answer card
 
 On a wide web layout with workspace split support, **Dock to the side** moves the popover card into an agent tab beside the conversation. The card shares the same session, timeline feed and sender with the composer pill. The host owns the pane width and the close button. The card uses up to 420 px of that width and keeps the send controls outside the scrolling question body.
 
-Opt-in belongs to the conversation on the current client and lasts until reload. Closing the tab returns the current card to the pill without losing its draft or reopening that card. A later card docks when its conversation is in focus and the host reports a wide layout. A card first offered on a compact layout stays in the pill. A sent, dismissed or replaced card closes its tab, leaving the usual composer behavior, including the receipt when enabled. A tab restored by the host without an active dock is closed when its layout becomes available. The close is retried for up to ten seconds, and stopping the plugin cancels pending retries. Hosts without the layout API keep the popover or sheet. If the workspace layout was unavailable when the popover opened, reopening it retries layout discovery.
+Opt-in belongs to the conversation on the current client and lasts until reload. Closing the tab returns the current card to the pill without losing its draft or reopening that card. A later card docks when its conversation is in focus and the host reports a wide layout, unless the popover is already showing a card. A card first offered on a compact layout or while the popover is keeping a card stays in the pill. A sent, dismissed or replaced card closes its tab, leaving the usual composer behavior, including the receipt when enabled. A tab restored by the host without an active dock is closed when its layout becomes available. The close is retried for up to ten seconds, and stopping the plugin cancels pending retries. Hosts without the layout API keep the popover or sheet. If the workspace layout was unavailable when the popover opened, reopening it retries layout discovery.
 
 ## Answer text grammar
 
