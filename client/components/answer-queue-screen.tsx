@@ -9,8 +9,8 @@ import { AnswerNotDispatchedError } from "../answer-send-error";
 import { canQueueAnswer, checkAnswerQueueSupport, useAnswerQueueSupport } from "../host-answer-queue";
 import { messages } from "../messages";
 import {
-  cancelQueueSendHold, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, optionSessionVersion, publishAssistantReply,
-  recheckUnconfirmedQueuedAnswer, resumeQueuedAnswer, subscribeOptionSession, useOptionSession, type GuardedOptionSender,
+  cancelQueueSendHold, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, noteComposerAnswerStatus,
+  optionSessionVersion, publishAssistantReply, resumeQueuedAnswer, subscribeOptionSession, useOptionSession, type GuardedOptionSender,
 } from "../option-session";
 import { useEnhancerPreferences } from "../preferences";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
@@ -171,9 +171,11 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
     : (running ?? (ready && load.reply.running)) ? "running" : null;
   const previousBlock = React.useRef<AgentBlock>(null);
   React.useEffect(() => {
-    if (previousBlock.current === "running" && rawBlock === null) recheckUnconfirmedQueuedAnswer(agentId, askedAt);
+    // Share the turn-end transition with the composer and the agent stream.
+    if (rawBlock === "running") noteComposerAnswerStatus(agentId, "running");
+    if (previousBlock.current === "running" && rawBlock === null) noteComposerAnswerStatus(agentId, "idle");
     previousBlock.current = rawBlock;
-  }, [agentId, askedAt, rawBlock]);
+  }, [agentId, rawBlock]);
   const queueSupported = useAnswerQueueSupport(ready ? load.handle : null, rawBlock === "running");
   const queueing = rawBlock === "running" && queueSupported;
   const blocked = queueing ? null : rawBlock;

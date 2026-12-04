@@ -1888,8 +1888,9 @@ function watchMatches(agentId: string, at: number, watch: QueueWatch): boolean {
 }
 
 /** A match proves delivery. Null means proven absent and undefined means not fully checked. */
-async function queuedAnswerEcho(watch: QueueWatch, isCurrent: () => boolean): Promise<{ answerAt: number | null } | null | undefined> {
+async function queuedAnswerEcho(watch: QueueWatch, recover: boolean, isCurrent: () => boolean): Promise<{ answerAt: number | null } | null | undefined> {
   let request: PaseoAgentTimelineRefetchOptions = { direction: "tail", projection: "projected", wholeTurns: true };
+  let tailWindow: { minSeq: number; maxSeq: number } | undefined;
   let complete = true;
   for (let n = 0; n < QUEUED_ANSWER_PAGE_CAP && isCurrent(); n++) {
     const page = await watch.handle.timeline.refetch(request);
@@ -1900,12 +1901,24 @@ async function queuedAnswerEcho(watch: QueueWatch, isCurrent: () => boolean): Pr
       const at = Date.parse(echo.timestamp);
       return { answerAt: Number.isFinite(at) ? at : null };
     }
-    // Older pages may report newer rows. Keep looking for the ID, but cannot prove absence.
-    if (page.hasNewer) complete = false;
+    if (!recover) return undefined;
+    const from = request.cursor;
+    if (from) {
+      // A before page normally has newer rows. Its coverage must end just before
+      // the previous page starts, without any overlap or change in the window.
+      const end = page.endCursor;
+      if (!end || end.epoch !== from.epoch || end.seq !== from.seq - 1
+        || page.entries.some(entry => entry.seqEnd >= from.seq)
+        || (tailWindow && page.window
+          && (page.window.minSeq !== tailWindow.minSeq || page.window.maxSeq !== tailWindow.maxSeq))) complete = false;
+    } else {
+      tailWindow = page.window;
+      if (page.hasNewer) complete = false;
+    }
     if (page.hasOlder === false) return complete ? null : undefined;
     const cursor = page.startCursor;
-    if (page.hasOlder !== true || !cursor) return undefined;
-    if (request.cursor && (cursor.epoch !== request.cursor.epoch || cursor.seq >= request.cursor.seq)) return undefined;
+    if (page.hasOlder !== true || !cursor || !Number.isFinite(cursor.seq)) return undefined;
+    if (from && (cursor.epoch !== from.epoch || cursor.seq >= from.seq)) return undefined;
     request = { ...request, direction: "before", cursor };
   }
   return undefined;
@@ -1925,8 +1938,8 @@ async function readQueuedAnswer(agentId: string, at: number, watch: QueueWatch, 
   const card = getOptionSessionAt(agentId, at)!;
   const hostQueue = found ? "confirmed" : "unconfirmed";
   if (card.hostQueue !== hostQueue) replaceSession(agentId, at, current => ({ ...current, hostQueue }));
-  if ((recover || (!firstRead && found === false)) && card.sentText !== undefined) {
-    const echo = await queuedAnswerEcho(watch, isCurrent).catch(() => undefined);
+  if ((recover || (!firstRead && !found)) && card.sentText !== undefined) {
+    const echo = await queuedAnswerEcho(watch, recover, isCurrent).catch(() => undefined);
     if (!isCurrent()) return;
     if (echo) {
       stopQueueWatch(sendHoldKey(agentId, at));
@@ -1966,7 +1979,8 @@ export function resumeQueuedAnswer(agentId: string, at: number, handle: PaseoAge
 /** Reopening a card or ending a turn can resolve an inconclusive queue read. */
 export function recheckUnconfirmedQueuedAnswer(agentId: string, at: number): void {
   const card = getOptionSessionAt(agentId, at);
-  if (card?.sendState !== "queued" || card.hostQueue === "confirmed" || !card.sentMessageId) return;
+  // The last confirmed queue entry may already have drained at turn end.
+  if (card?.sendState !== "queued" || !card.sentMessageId) return;
   const key = sendHoldKey(agentId, at);
   let watch = queueWatches.get(key);
   if (!watch) {

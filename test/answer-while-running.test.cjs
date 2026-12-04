@@ -23,7 +23,7 @@ function fixture(t, options = {}) {
   const state = {
     entries: [item("assistant_message", question, at)], rows: [{ ...row, replyText: question }], queue: [], queueError: null, sendError: null,
     omitQueuedItem: false, withdrawReason: null, timelineReads: 0, timelineError: null,
-    tailPage: {}, olderPages: new Map(), beforeCursors: [],
+    tailPage: {}, olderPages: new Map(), beforeCursors: [], timelineDirections: [],
   };
   const sends = [], withdrawals = [], registrations = [];
   const queue = {
@@ -47,6 +47,7 @@ function fixture(t, options = {}) {
     timeline: {
       refetch: async request => {
         state.timelineReads++;
+        state.timelineDirections.push(request?.direction);
         if (state.timelineError) throw state.timelineError;
         if (request?.direction === "before") {
           state.beforeCursors.push(request.cursor);
@@ -200,19 +201,40 @@ async function sendWithFailedQueueRead(f) {
 
 const cursor = seq => ({ epoch: "epoch-1", seq });
 
+function setHostPages(f, count, oldestItem) {
+  const maxSeq = count === 2 ? 201 : 500;
+  const olderCursors = [];
+  for (let end = maxSeq; end > 0;) {
+    const start = Math.max(1, end - 199);
+    const page = {
+      entries: Array.from({ length: end - start + 1 }, (_, i) => {
+        const seq = start + i;
+        const entry = seq === 1 && oldestItem ? oldestItem : item("assistant_message", "Other reply.", now + seq);
+        return { ...entry, seqStart: seq, seqEnd: seq, turnId: `turn-${seq}` };
+      }),
+      window: { minSeq: 1, maxSeq, nextSeq: maxSeq + 1 },
+      startCursor: cursor(start), endCursor: cursor(end),
+      hasOlder: start > 1, hasNewer: end < maxSeq, gap: false, staleCursor: false,
+    };
+    if (end === maxSeq) f.state.tailPage = page;
+    else {
+      f.state.olderPages.set(end + 1, page);
+      olderCursors.push(cursor(end + 1));
+    }
+    end = start - 1;
+  }
+  return olderCursors;
+}
+
 for (const queueReadable of [true, false]) {
-  test(`an exact ID on an older page settles the card with the queue ${queueReadable ? "empty" : "unreadable"}`, async t => {
+  const pageCount = queueReadable ? 2 : 3;
+  test(`an exact ID on the oldest of ${pageCount} host-shaped pages settles the card with the queue ${queueReadable ? "empty" : "unreadable"}`, async t => {
     const f = fixture(t, { screen: queueReadable });
     await sendWithFailedQueueRead(f);
     const { messageId } = f.sends[0];
     if (queueReadable) f.state.queueError = null;
-    f.state.tailPage = {
-      entries: [item("assistant_message", "A later turn.", now + 5_000)], hasOlder: true, startCursor: cursor(40),
-    };
-    f.state.olderPages.set(40, { hasOlder: true, hasNewer: true, startCursor: cursor(20) });
-    f.state.olderPages.set(20, {
-      entries: [item("user_message", "1A", now + 1, { [queueReadable ? "clientMessageId" : "messageId"]: messageId })], hasOlder: false, hasNewer: true,
-    });
+    const cursors = setHostPages(f, pageCount,
+      item("user_message", "1A", now + 1, { [queueReadable ? "clientMessageId" : "messageId"]: messageId }));
     f.snapshot.status = "idle";
     await f.settle();
 
@@ -220,7 +242,7 @@ for (const queueReadable of [true, false]) {
     assert.equal(session.sendState, "sent");
     assert.equal(session.queueRetryMessageId, undefined);
     assert.equal(session.answerAt, now + 1);
-    assert.deepEqual(f.state.beforeCursors, [cursor(40), cursor(20)]);
+    assert.deepEqual(f.state.beforeCursors, cursors);
     assert.equal(f.one("option-send"), undefined);
     await f.store.sendAnswer(agentId, at);
     assert.equal(f.sends.length, 1);
@@ -232,15 +254,14 @@ for (const [fault, page] of [
   ["reports a gap", { gap: true, hasOlder: false }],
   ["reports an error", { error: "Timeline unavailable", hasOlder: false }],
   ["reports a stale cursor", { staleCursor: true, hasOlder: false }],
-  ["reports newer rows", { hasNewer: true, hasOlder: false }],
-  ["omits a required cursor", { hasOlder: true }],
-  ["repeats its cursor", { hasOlder: true, startCursor: cursor(40) }],
+  ["omits a required start cursor", { hasOlder: true, endCursor: cursor(39) }],
+  ["repeats its start cursor", { hasOlder: true, startCursor: cursor(40), endCursor: cursor(39) }],
 ]) {
   test(`an empty queue leaves the card locked when an older timeline page ${fault}`, async t => {
     const f = fixture(t);
     await sendWithFailedQueueRead(f);
     f.state.queueError = null;
-    f.state.tailPage = { hasOlder: true, startCursor: cursor(40) };
+    f.state.tailPage = { hasOlder: true, hasNewer: false, startCursor: cursor(40) };
     f.state.olderPages.set(40, page);
     f.snapshot.status = "idle";
     await f.settle();
@@ -258,10 +279,12 @@ test("an empty queue does not unlock a card when the timeline scan reaches its p
   const f = fixture(t);
   await sendWithFailedQueueRead(f);
   f.state.queueError = null;
-  f.state.tailPage = { hasOlder: true, startCursor: cursor(40) };
+  f.state.tailPage = { hasOlder: true, hasNewer: false, startCursor: cursor(40) };
   const cursors = Array.from({ length: 19 }, (_, i) => cursor(40 - i));
-  for (const { seq } of cursors) f.state.olderPages.set(seq, { hasOlder: true, startCursor: cursor(seq - 1) });
-  f.state.olderPages.set(21, { hasOlder: false });
+  for (const { seq } of cursors) {
+    f.state.olderPages.set(seq, { hasOlder: true, hasNewer: true, startCursor: cursor(seq - 1), endCursor: cursor(seq - 1) });
+  }
+  f.state.olderPages.set(21, { hasOlder: false, hasNewer: true, endCursor: cursor(20) });
   f.snapshot.status = "idle";
   await f.settle();
 
@@ -273,28 +296,152 @@ test("an empty queue does not unlock a card when the timeline scan reaches its p
   assert.equal(f.sends.length, 1);
 });
 
-test("an empty queue and complete paged history without the ID allow one same-ID retry", async t => {
+for (const pageCount of [2, 3]) {
+  test(`an empty queue and ${pageCount} complete host-shaped pages allow one same-ID retry and stop polling`, async t => {
+    const f = fixture(t);
+    await sendWithFailedQueueRead(f);
+    const { messageId } = f.sends[0];
+    f.state.queueError = null;
+    const cursors = setHostPages(f, pageCount);
+    f.snapshot.status = "idle";
+    await f.settle();
+
+    assert.deepEqual(f.state.beforeCursors, cursors);
+    const calls = f.state.timelineDirections.length;
+    t.mock.timers.tick(10_000);
+    await f.settle();
+    assert.deepEqual(f.state.timelineDirections.slice(calls), []);
+    assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "idle");
+    assert.equal(f.store.getOptionSessionAt(agentId, at).queueRetryMessageId, messageId);
+    assert.equal(f.one("option-send")?.props.disabled, false);
+    const resend = f.one("option-send").props.onPress;
+    resend();
+    resend();
+    await f.settle();
+    assert.deepEqual(f.sends.map(send => [send.activeTurnBehavior, send.messageId]), [
+      ["queue", messageId], ["interrupt", messageId],
+    ]);
+  });
+}
+
+for (const hasNewer of [true, false]) {
+  test(`an older page that ends at the requested cursor keeps the card locked with hasNewer ${hasNewer}`, async t => {
+    const f = fixture(t);
+    await sendWithFailedQueueRead(f);
+    f.state.queueError = null;
+    const [requested] = setHostPages(f, 2);
+    const older = f.state.olderPages.get(requested.seq);
+    older.hasNewer = hasNewer;
+    older.endCursor = requested;
+    older.entries[0].seqEnd = requested.seq;
+    f.snapshot.status = "idle";
+    await f.settle();
+
+    assert.deepEqual(f.state.beforeCursors, [requested]);
+    assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "queued");
+    assert.equal(f.copy("option-send-unconfirmed"), "The last send may not have gone through.");
+    assert.equal(f.one("option-send"), undefined);
+    await f.store.sendAnswer(agentId, at);
+    assert.equal(f.sends.length, 1);
+  });
+}
+
+test("newer rows reported by the tail leave recovery locked with one walk per trigger", async t => {
+  const f = fixture(t, { screen: true });
+  await sendWithFailedQueueRead(f);
+  const cursors = setHostPages(f, 2);
+  f.state.tailPage.hasNewer = true;
+  f.state.queueError = null;
+
+  // The agent stream can observe the turn end before the Answer queue renders it.
+  f.store.noteComposerAnswerStatus(agentId, "running");
+  f.snapshot.status = "idle";
+  f.store.noteComposerAnswerStatus(agentId, "idle");
+  await flush();
+  await f.settle();
+  assert.deepEqual(f.state.beforeCursors, cursors);
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "queued");
+
+  const calls = f.state.timelineDirections.length;
+  t.mock.timers.tick(10_000);
+  await f.settle();
+  assert.deepEqual(f.state.timelineDirections.slice(calls), ["tail"]);
+
+  f.close();
+  await f.settle();
+  assert.deepEqual(f.state.beforeCursors, [...cursors, ...cursors]);
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "queued");
+  const afterReopen = f.state.timelineDirections.length;
+  t.mock.timers.tick(10_000);
+  await f.settle();
+  assert.deepEqual(f.state.timelineDirections.slice(afterReopen), ["tail"]);
+  assert.equal(f.sends.length, 1);
+});
+
+test("the ten-second recheck while running reads only the tail and can settle a tail match", async t => {
   const f = fixture(t);
   await sendWithFailedQueueRead(f);
-  const { messageId } = f.sends[0];
+  t.mock.timers.tick(2_000);
+  await f.settle();
   f.state.queueError = null;
-  f.state.tailPage = { hasOlder: true, startCursor: cursor(40) };
-  f.state.olderPages.set(40, { hasOlder: true, startCursor: cursor(20) });
-  f.state.olderPages.set(20, { hasOlder: false });
+  setHostPages(f, 3);
+
+  const calls = f.state.timelineDirections.length;
+  t.mock.timers.tick(10_000);
+  await f.settle();
+  assert.deepEqual(f.state.timelineDirections.slice(calls), ["tail"]);
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "queued");
+  assert.equal(f.one("option-send"), undefined);
+
+  const afterMiss = f.state.timelineDirections.length;
+  f.state.queueError = new Error("Offline");
+  f.state.tailPage.entries.at(-1).item = { type: "user_message", text: "1A", clientMessageId: f.sends[0].messageId };
+  t.mock.timers.tick(10_000);
+  await f.settle();
+  assert.deepEqual(f.state.timelineDirections.slice(afterMiss), ["tail"]);
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "sent");
+  assert.equal(f.sends.length, 1);
+});
+
+test("turn end checks older pages when a confirmed queue entry disappeared before the next poll", async t => {
+  const f = fixture(t);
+  await f.settle();
+  f.press("option-row-A");
+  f.press("option-send");
+  await f.settle();
+  assert.equal(f.copy("option-queue-status"), "Queued");
+  f.state.queue = [];
+  const cursors = setHostPages(f, 2, item("user_message", "1A", now + 1, { clientMessageId: f.sends[0].messageId }));
   f.snapshot.status = "idle";
   await f.settle();
-
-  assert.deepEqual(f.state.beforeCursors, [cursor(40), cursor(20)]);
-  assert.equal(f.store.getOptionSessionAt(agentId, at).queueRetryMessageId, messageId);
-  assert.equal(f.one("option-send")?.props.disabled, false);
-  const resend = f.one("option-send").props.onPress;
-  resend();
-  resend();
-  await f.settle();
-  assert.deepEqual(f.sends.map(send => [send.activeTurnBehavior, send.messageId]), [
-    ["queue", messageId], ["interrupt", messageId],
-  ]);
+  assert.deepEqual(f.state.beforeCursors, cursors);
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "sent");
+  assert.equal(f.sends.length, 1);
 });
+
+for (const [fault, breakCoverage] of [
+  ["has no end cursor", page => { page.endCursor = null; }],
+  ["leaves a hole before the tail", page => { page.endCursor = cursor(page.endCursor.seq - 1); }],
+  ["contains a row that overlaps the tail despite its end cursor", page => { page.entries.at(-1).seqEnd++; }],
+  ["comes from a timeline that grew after the tail read", page => { page.window.maxSeq++; page.window.nextSeq++; }],
+]) {
+  test(`recovery stays locked when an older page ${fault}`, async t => {
+    const f = fixture(t);
+    await sendWithFailedQueueRead(f);
+    f.state.queueError = null;
+    const cursors = setHostPages(f, 3);
+    const page = f.state.olderPages.get(cursors.at(-1).seq);
+    // Exercise coverage independently of the old hasNewer veto.
+    for (const older of f.state.olderPages.values()) older.hasNewer = false;
+    breakCoverage(page);
+    f.snapshot.status = "idle";
+    await f.settle();
+    assert.deepEqual(f.state.beforeCursors, cursors);
+    assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "queued");
+    assert.equal(f.copy("option-send-unconfirmed"), "The last send may not have gone through.");
+    assert.equal(f.sends.length, 1);
+  });
+}
 
 test("an exact timeline ID confirms the queued send even with an invalid timestamp", async t => {
   const f = fixture(t);
