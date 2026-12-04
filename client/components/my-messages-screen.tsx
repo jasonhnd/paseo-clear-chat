@@ -96,6 +96,7 @@ export function MyMessagesScreen(props: Props) {
       search={search}
       searchAvailable={history.searchAvailable}
       unansweredFeed={unansweredFeed}
+      approvalAgents={agents}
     />
   );
 }

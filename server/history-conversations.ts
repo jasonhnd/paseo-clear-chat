@@ -1,5 +1,5 @@
 import type { PaseoAgent, PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
-import { pendingApprovalFrom, type PendingApprovalRow } from "../shared/pending-approvals";
+import { approvalAgentFrom, pendingApprovalFrom, PARENT_AGENT_ID_LABEL, type ApprovalAgent, type PendingApprovalRow } from "../shared/pending-approvals";
 import type { HistoryConversation } from "./history-reader";
 
 /**
@@ -18,7 +18,7 @@ import type { HistoryConversation } from "./history-reader";
  * silently counting part of the history.
  */
 
-export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+export { PARENT_AGENT_ID_LABEL };
 
 /** Same page the screen uses; the daemon's default and maximum for this request. */
 const PAGE_SIZE = 200;
@@ -29,7 +29,13 @@ export interface HistoryConversationList {
   conversations: HistoryConversation[];
   /** True when the walk stopped at its page or time limit. */
   directoryPartial: boolean;
-  approvals?: { rows: PendingApprovalRow[]; checked: string[] };
+  approvals?: ListedApprovals;
+}
+
+export interface ListedApprovals {
+  rows: PendingApprovalRow[];
+  checked: string[];
+  agents: Map<string, ApprovalAgent>;
 }
 
 export interface HistoryConversationOptions {
@@ -56,6 +62,14 @@ export interface UnansweredAgentPlacement {
   readonly background: boolean;
   /** This foreground child's cached parent was archived. Check the directory for its current parent. */
   readonly detached?: true;
+}
+
+export function approvalDirectoryAgent(agent: PaseoAgent, placements?: ReadonlyMap<string, UnansweredAgentPlacement>): ApprovalAgent {
+  const snapshot = approvalAgentFrom(agent, agent.id);
+  const known = placements?.get(agent.id);
+  if (known?.background) snapshot.background = true;
+  if (known?.parentAgentId && !known.detached) snapshot.parentAgentId ??= known.parentAgentId;
+  return snapshot;
 }
 
 /**
@@ -109,8 +123,7 @@ export async function listHistoryConversations(
 ): Promise<HistoryConversationList> {
   const includeArchived = options.includeArchived !== false;
   const found = new Map<string, HistoryConversation>();
-  const approvals = options.includeApprovals ? { rows: new Array<PendingApprovalRow>(), checked: new Array<string>() } : undefined;
-  const approvalSeen = new Set<string>();
+  const approvals: ListedApprovals | undefined = options.includeApprovals ? { rows: [], checked: [], agents: new Map() } : undefined;
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   let directoryPartial = false;
@@ -126,11 +139,14 @@ export async function listHistoryConversations(
       break;
     }
     for (const { agent } of result.entries) {
-      if (approvals && agent?.id && !approvalSeen.has(agent.id)) {
-        approvalSeen.add(agent.id);
-        approvals.checked.push(agent.id);
-        const row = pendingApprovalFrom(agent);
-        if (row) approvals.rows.push(row);
+      if (approvals && agent?.id && !approvals.agents.has(agent.id)) {
+        const placement = approvalDirectoryAgent(agent, options.unansweredAgents);
+        approvals.agents.set(agent.id, placement);
+        if (!options.childrenInAnyWorkspace || placement.parentAgentId) {
+          approvals.checked.push(agent.id);
+          const row = pendingApprovalFrom({ ...agent, ...placement });
+          if (row) approvals.rows.push(row);
+        }
       }
       if (!agent?.id || found.has(agent.id)) continue;
       const conversation = historyConversationFromAgent(agent, options);

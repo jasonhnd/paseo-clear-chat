@@ -1180,11 +1180,11 @@ function staticFeed(snapshot) {
 function screenFixture(t, options = {}) {
   const {
     locale = "en", compact = false, unanswered = async () => unansweredResult([]),
-    preferences = {}, realTheme = false, navigation,
+    preferences = {}, realTheme = false, navigation, approvalAgents,
   } = options;
   const registered = [];
   const paseo = {
-    agents: {
+    agents: approvalAgents ?? {
       ref: () => ({ timeline: { async refetch() { return { entries: [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null }; } } }),
     },
   };
@@ -1196,7 +1196,7 @@ function screenFixture(t, options = {}) {
       days: async () => daysResult(),
       day: async () => ({ rows: [], counted: [], directoryPartial: false, fromCache: 0 }),
       search: async () => ({ total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false }),
-      unanswered: async () => unanswered(),
+      unanswered: async input => unanswered(input),
     },
     preferences: { ...BASE_PREFERENCES, ...preferences },
     storeRedraw: true,
@@ -1314,6 +1314,122 @@ test("an approval stays visible without a question or a navigation API and canno
   assert.equal(row.props.disabled, true);
   assert.equal(row.props.onPress, undefined);
 });
+
+const screenApprovalRequest = {
+  id: "permission", kind: "tool", title: "Review shell request", description: "Run the example\nSecond line",
+  actions: [
+    { id: "once", label: "Allow once", behavior: "allow" },
+    { id: "always", label: "Always allow", behavior: "allow" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ],
+};
+const screenApproval = { agentId: "agent-approval", title: "Awaiting review", workspaceId: "lead-workspace", toolName: "Shell",
+  since: NOW - 20 * MINUTE, request: screenApprovalRequest };
+
+test("expanded approval shows exactly three actions and confirms a dangerous denial before refreshing", async t => {
+  const calls = [], sent = [], opened = [];
+  const agents = { ref: id => ({
+    async refresh() {
+      return { agent: { id, provider: "claude", pendingPermissions: sent.length ? [] : [{ ...screenApprovalRequest, name: "Shell" }] } };
+    },
+    async respondToPermission(input) { sent.push(input); },
+  }) };
+  const fixture = screenFixture(t, {
+    approvalAgents: agents,
+    unanswered: async input => {
+      calls.push(input);
+      return unansweredResult([], { permissions: sent.length ? [] : [screenApproval] });
+    },
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  let tree = await readyScreen(fixture);
+  const row = fixture.one(tree, "my-messages-unanswered-approval");
+  assert.doesNotMatch(fixture.h.text(row), /Run the example/);
+  row.props.onPress();
+  tree = fixture.draw();
+  const details = fixture.one(tree, "my-messages-approval-details");
+  assert.match(fixture.h.text(details), /Run the example\s+Second line/);
+  assert.doesNotMatch(fixture.h.text(details), /Always allow/);
+  const controls = ["allow", "deny", "open"].map(action => fixture.one(details, `my-messages-approval-${action}`));
+  assert.deepEqual(controls.map(button => fixture.h.text(button)), ["Allow once", "Deny", "Open conversation"]);
+  controls[2].props.onPress();
+  assert.deepEqual(opened, [{ agentId: screenApproval.agentId, serverId: "host" }]);
+  controls[1].props.onPress();
+  assert.deepEqual(sent, []);
+  tree = fixture.draw();
+  const confirm = fixture.one(tree, "my-messages-approval-deny");
+  assert.equal(fixture.h.text(confirm), "Confirm deny");
+  confirm.props.onPress();
+  confirm.props.onPress();
+  await flush();
+  assert.deepEqual(sent, [{ requestId: "permission", response: { behavior: "deny", selectedActionId: "deny" } }]);
+  assert.deepEqual(calls.at(-1), { fresh: true, knownApprovalIds: [screenApproval.agentId] });
+  assert.equal(fixture.one(fixture.draw(), "my-messages-unanswered-approval"), undefined);
+});
+
+test("a failed approval displays one short error and leaves the conversation available", async t => {
+  const opened = [], sent = [];
+  const fixture = screenFixture(t, {
+    approvalAgents: { ref: id => ({
+      refresh: async () => ({ agent: { id, pendingPermissions: [screenApprovalRequest] } }),
+      respondToPermission: async input => { sent.push(input); throw new Error("private provider error"); },
+    }) },
+    unanswered: async () => unansweredResult([], { permissions: [screenApproval] }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  let tree = await readyScreen(fixture);
+  fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+  tree = fixture.draw();
+  fixture.one(tree, "my-messages-approval-allow").props.onPress();
+  await flush();
+  tree = fixture.draw();
+  assert.equal(sent.length, 1);
+  assert.equal(fixture.h.text(fixture.one(tree, "my-messages-approval-error")), "Could not complete the approval.");
+  assert.doesNotMatch(fixture.h.text(tree), /private provider error/);
+  fixture.one(tree, "my-messages-approval-open").props.onPress();
+  assert.equal(opened[0].agentId, screenApproval.agentId);
+});
+
+test("child approvals share their parent's heading, open the child, and hide responses while the lead runs", async t => {
+  const opened = [];
+  const parent = { agentId: "lead", title: "Lead conversation" };
+  const childQuestion = { ...screenRow(0), agentId: "child-question", parent };
+  const fixture = screenFixture(t, {
+    approvalAgents: { ref: () => ({ refresh: async () => assert.fail("no approval lookup"), respondToPermission: async () => assert.fail("no response") }) },
+    unanswered: async () => unansweredResult([childQuestion], { permissions: [{ ...screenApproval, parent, parentRunning: true }] }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-parent").length, 1);
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-parent")), /Lead conversation/);
+  const row = fixture.one(tree, "my-messages-unanswered-approval");
+  assert.match(fixture.h.text(row), /Sub-agent · Awaiting review/);
+  assert.match(fixture.h.text(row), /The lead agent may handle this/);
+  row.props.onPress();
+  assert.deepEqual(opened, [{ agentId: screenApproval.agentId, serverId: "host" }]);
+  fixture.one(tree, "my-messages-approval-details-toggle").props.onPress();
+  tree = fixture.draw();
+  assert.ok(fixture.one(tree, "my-messages-approval-open"));
+  assert.equal(fixture.one(tree, "my-messages-approval-allow"), undefined);
+  assert.equal(fixture.one(tree, "my-messages-approval-deny"), undefined);
+});
+
+for (const fallback of ["missing actions", "missing API"]) {
+  test(`expanded approval offers only Open conversation with ${fallback}`, async t => {
+    const fixture = screenFixture(t, {
+      approvalAgents: { ref: () => fallback === "missing API" ? {} : { refresh() {}, respondToPermission() {} } },
+      unanswered: async () => unansweredResult([], { permissions: [fallback === "missing API" ? screenApproval
+        : { ...screenApproval, request: { ...screenApprovalRequest, actions: undefined } }] }),
+      navigation: { openAgent() {} },
+    });
+    let tree = await readyScreen(fixture);
+    fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+    tree = fixture.draw();
+    assert.ok(fixture.one(tree, "my-messages-approval-open"));
+    assert.equal(fixture.one(tree, "my-messages-approval-allow"), undefined);
+    assert.equal(fixture.one(tree, "my-messages-approval-deny"), undefined);
+  });
+}
 
 test("a child row nests under a waiting parent but opens only the child's conversation", async t => {
   const opened = [];

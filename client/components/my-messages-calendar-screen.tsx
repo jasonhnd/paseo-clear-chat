@@ -38,6 +38,7 @@ import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
 import { MyMessagesUnanswered } from "./my-messages-unanswered";
+import type { ApprovalAgents } from "../approval-actions";
 import { AnswerQueueEntry } from "./answer-queue-entry";
 import type { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
 import { buildThemeTokens } from "./theme-tokens";
@@ -57,6 +58,7 @@ type CalendarProps = PluginScreenProps & {
   search: MyMessagesSearch;
   searchAvailable: boolean;
   unansweredFeed: ReturnType<typeof createMyMessagesUnansweredFeed>;
+  approvalAgents?: ApprovalAgents;
 };
 
 type CalendarView = "month" | "year";
@@ -64,7 +66,7 @@ type CalendarView = "month" | "year";
 const LEGEND_SIZE = 12;
 
 export function MyMessagesCalendarScreen({
-  theme, layout, host, navigation, composerHost, openAnswerQueue, snapshot, actions, history, search, searchAvailable, unansweredFeed,
+  theme, layout, host, navigation, composerHost, openAnswerQueue, snapshot, actions, history, search, searchAvailable, unansweredFeed, approvalAgents,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
   const { copy, quote } = useMyMessageActions(t, composerHost);
@@ -862,6 +864,7 @@ export function MyMessagesCalendarScreen({
       {searchDraft.trim().length === 0 ? (
         <MyMessagesUnanswered
           feed={unansweredFeed}
+          approvalAgents={approvalAgents}
           tokens={tokens}
           t={t}
           compact={layout.compact}

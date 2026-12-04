@@ -191,7 +191,7 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
     },
   });
 
-  assert.deepEqual(hooks, ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.archive.after", "agent.create.after", "agent.permission.before", "agent.permission.after"],
+  assert.deepEqual(hooks, ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.create.after", "agent.permission.before", "agent.permission.after", "agent.archive.after"],
     "an open, both turn edges, an archive, a creation and both permission edges are all registered");
   assert.deepEqual(scheduled, [60_000, 15_000],
     "the archive waits a minute and the first question scan fifteen seconds");

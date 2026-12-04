@@ -376,3 +376,101 @@ test("a missing agent does not notify but a rejected background lookup remains i
   await before(event, { paseo: { agents: { ref: () => ({ refresh: async () => { throw new Error("offline"); } }) } } });
   assert.equal(sent.length, 1);
 });
+
+test("foreground and background children keep one approval each in the live lead workspace", async () => {
+  const request = { ...REQUEST, kind: "tool", detail: { type: "shell", command: "sample command", output: "private output" },
+    actions: [{ id: "once", label: "Allow once", behavior: "allow" }, { id: "deny", label: "Deny", behavior: "deny", variant: "danger" }] };
+  const lead = agent("lead", { workspaceId: "lead-workspace" });
+  const archived = agent("archived-lead", { archivedAt: "archived", workspaceId: "old" });
+  const visible = [lead, archived, agent("foreground", { ...ATTENTION, parentAgentId: "lead", workspaceId: "other" })];
+  const hidden = [
+    agent("background", { ...ATTENTION, background: true, workspaceId: "hidden", pendingPermissions: [request, request],
+      labels: { "paseo.parent-agent-id": " lead " }, updatedAt: new Date(NOW - 10 * 86_400_000).toISOString() }),
+    agent("known-child", { ...ATTENTION, workspaceId: "hidden" }),
+    agent("grandchild", { ...ATTENTION, background: true, parentAgentId: "background" }),
+    agent("internal", { ...ATTENTION, parentAgentId: "lead", internal: true }),
+    agent("archived", { ...ATTENTION, parentAgentId: "lead", archivedAt: "archived" }),
+    agent("archived-ancestor", { ...ATTENTION, parentAgentId: "archived-lead" }),
+    agent("unrelated", { ...ATTENTION, workspaceId: "hidden" }),
+    agent("cycle", { ...ATTENTION, parentAgentId: "cycle" }),
+  ];
+  const paseo = { agents: {
+    async list({ filter, page }) {
+      if (!filter.includeBackground) return { entries: visible };
+      return page.cursor ? { entries: hidden } : { entries: visible, pageInfo: { hasMore: true, nextCursor: "hidden" } };
+    },
+    ref() { assert.fail("no permission or agent timeline read is needed when the directory supplied placement"); },
+  } };
+  const rpc = register({ agentPlacements: new Map([["known-child", { parentAgentId: "lead", background: true }]]) });
+  const result = unansweredQuestionsResultSchema.parse(await rpc(paseo));
+  assert.deepEqual(result.rows, []);
+  assert.deepEqual(result.permissions.map(row => row.agentId), ["foreground", "background", "known-child", "grandchild"]);
+  assert.ok(result.permissions.every(row => row.workspaceId === "lead-workspace" && row.parentRunning));
+  assert.deepEqual(result.permissions[1].parent, { agentId: "lead", title: "lead" });
+  assert.equal(result.permissions[3].parent.agentId, "background");
+  assert.deepEqual(result.permissions[1].request, {
+    id: request.id, kind: request.kind, title: request.title, description: request.description,
+    command: "sample command", actions: request.actions,
+  });
+  assert.doesNotMatch(JSON.stringify(result), /private command|private output|metadata|updatedPermissions/);
+  lead.agent.status = "idle";
+  const fresh = await rpc(paseo, { fresh: true });
+  assert.equal(fresh.permissions.find(row => row.agentId === "background").parentRunning, false);
+  assert.equal(fresh.permissions.find(row => row.agentId === "grandchild").parentRunning, true);
+});
+
+test("a partial approval directory rechecks a known child and keeps its ancestor placement", async () => {
+  const clock = createVirtualClock(NOW);
+  const lead = agent("lead", { workspaceId: "visible", status: "idle" });
+  const child = agent("child", { ...ATTENTION, parentAgentId: "lead", background: true, workspaceId: "hidden" });
+  let parentReadFails = false;
+  const paseo = { agents: {
+    async list({ filter }) { return filter.includeBackground ? clock.hang() : { entries: [] }; },
+    ref(id) { return { async refresh() {
+      if (id === "lead" && parentReadFails) throw new Error("offline");
+      return id === "lead" ? lead : child;
+    } }; },
+  } };
+  const rpc = register({ now: clock.now, timers: clock, budgetMs: 60, agentPlacements: new Map() });
+  const first = await clock.drive(rpc(paseo, { fresh: true, knownApprovalIds: ["child"] }));
+  assert.equal(first.directoryPartial, true);
+  assert.equal(first.permissions[0].workspaceId, "visible");
+  assert.deepEqual(first.approvalCheckedConversations, ["child"]);
+  parentReadFails = true;
+  const second = await clock.drive(rpc(paseo, { fresh: true, knownApprovalIds: ["child"] }));
+  assert.deepEqual(second.permissions, []);
+  assert.deepEqual(second.approvalCheckedConversations, [], "an unreadable parent does not resolve the child's approval");
+  assert.deepEqual(mergePendingApprovals(first.permissions, second.permissions, second.approvalCheckedConversations, true), first.permissions);
+});
+
+test("child notifications batch by lead workspace and reset only after its last request resolves", async t => {
+  const { sent, before, after } = notificationHarness(t, async () => ({ showApprovalNotifications: true }));
+  const snapshots = new Map([
+    ["lead-a", agent("lead-a", { workspaceId: "lead-workspace" })],
+    ["lead-b", agent("lead-b", { workspaceId: "lead-workspace" })],
+    ["lead-c", agent("lead-c", { workspaceId: "separate-lead-workspace" })],
+    ["a", agent("a", { labels: { "paseo.parent-agent-id": "lead-a" }, background: true })],
+    ["b", agent("b", { parentAgentId: "lead-b" })],
+    ["c", agent("c", { parentAgentId: "lead-c" })],
+    ["internal", agent("internal", { internal: true, parentAgentId: "lead-a" })],
+    ["archived", agent("archived", { archivedAt: "archived", parentAgentId: "lead-a" })],
+  ]);
+  const context = { paseo: { agents: { ref: id => ({ refresh: async () => snapshots.get(id) ?? null }) } } };
+  const event = (id, requestId = REQUEST.id) => ({ agent: { id }, request: { ...REQUEST, id: requestId } });
+  await before(event("internal"), context);
+  await before(event("archived"), context);
+  assert.deepEqual(sent, []);
+  await Promise.all([before(event("a"), context), before(event("b"), context), before(event("c"), context)]);
+  assert.equal(sent.length, 2);
+  assert.ok(sent.some(message => message.open.agentId === "c"));
+  assert.ok(sent.every(message => message.title === "A sub-agent is waiting for approval"));
+  assert.doesNotMatch(JSON.stringify(sent), /private|request-id|Shell|action|description/);
+  await after({ agent: { id: "a" }, requestId: REQUEST.id }, context);
+  await before(event("a", "next"), context);
+  assert.equal(sent.length, 2, "another sibling is still waiting");
+  await after({ agent: { id: "b" }, requestId: REQUEST.id }, context);
+  await after({ agent: { id: "a" }, requestId: "next" }, context);
+  await before(event("a", "new-batch"), context);
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent[2].open, { type: "agent", agentId: "a" });
+});
