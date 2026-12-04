@@ -78,6 +78,17 @@ test("a child's questions add one to the parent workspace and never to its own",
   assert.equal(badges.countableUnansweredRows([parent, child, child]).length, 2);
 });
 
+test("a child's approvals and questions share one count in the lead workspace", () => {
+  const parent = { agentId: "lead", title: "Lead" };
+  const question = { ...ROW("child"), parent, workspaceId: "lead-workspace" };
+  const permission = { agentId: "child", parent, workspaceId: "lead-workspace", title: "Child", toolName: "Shell", since: null };
+  const background = { ...permission, agentId: "background", parentRunning: true };
+  const counts = badges.countUnansweredQuestions([question], new Map([["child", "child-workspace"], ["background", "hidden"]]),
+    [permission, permission, background]);
+  assert.equal(counts.total, 2);
+  assert.deepEqual([...counts.byWorkspace], [["lead-workspace", 2]]);
+});
+
 test("starting one shared store asks the daemon once however many badges subscribe", async () => {
   let requests = 0;
   const { store } = createStore({

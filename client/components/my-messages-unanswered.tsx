@@ -2,6 +2,8 @@ import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { unansweredTitlePreview, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import type { PendingApprovalRow } from "../../shared/pending-approvals";
+import type { ApprovalAgents } from "../approval-actions";
+import { ApprovalWaitingRow } from "./approval-waiting-row";
 import { countableUnansweredRows } from "../unanswered-badges";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { currentTimers, nowMs } from "../my-messages-clock";
@@ -51,82 +53,91 @@ export function formatWaitText(t: Translate, at: number, now: number = nowMs()):
   return t("answerCard.waitedDays", { days: age.value });
 }
 
-interface DisplayRow {
+interface WaitingConversation {
   agentId: string;
   title: string | null;
-  row?: UnansweredQuestionRow;
-  depth: number;
+  question?: UnansweredQuestionRow;
+  approval?: PendingApprovalRow;
 }
 
-/** A parent with no visible question supplies a heading, never a counted or pressable row. */
-function nestedUnansweredRows(rows: readonly UnansweredQuestionRow[]): DisplayRow[] {
-  const byId = new Map<string, DisplayRow>();
-  const children = new Map<string, DisplayRow[]>();
+type UnansweredEntry =
+  | { kind: "question"; agentId: string; title: string | null; depth: number; row: UnansweredQuestionRow }
+  | { kind: "heading"; agentId: string; title: string | null; depth: number }
+  | { kind: "approval"; row: PendingApprovalRow; depth: number };
+
+/** Both kinds of waiting rows share a parent heading. Unrelated approvals keep their wait order. */
+function combinedUnansweredEntries(
+  rows: readonly UnansweredQuestionRow[],
+  approvals: readonly PendingApprovalRow[],
+): UnansweredEntry[] {
+  const byId = new Map<string, WaitingConversation>();
+  const children = new Map<string, WaitingConversation[]>();
+  const add = (agentId: string, title: string | null) => {
+    const found = byId.get(agentId);
+    if (found) return found;
+    const entry: WaitingConversation = { agentId, title };
+    byId.set(agentId, entry);
+    return entry;
+  };
   for (const row of rows) {
-    if (row.parent && !byId.has(row.parent.agentId)) {
-      byId.set(row.parent.agentId, { ...row.parent, depth: 0 });
-    }
-    byId.set(row.agentId, { agentId: row.agentId, title: row.title, row, depth: 0 });
+    if (row.parent) add(row.parent.agentId, row.parent.title);
+    const entry = add(row.agentId, row.title);
+    entry.title = row.title;
+    entry.question = row;
   }
+  for (const row of approvals) {
+    if (row.parent) add(row.parent.agentId, row.parent.title);
+    const entry = add(row.agentId, row.title);
+    if (!entry.question) entry.title = row.title;
+    entry.approval = row;
+  }
+  const parentOf = (entry: WaitingConversation) => entry.question?.parent ?? entry.approval?.parent;
   for (const entry of byId.values()) {
-    const parentId = entry.row?.parent?.agentId;
+    const parentId = parentOf(entry)?.agentId;
     if (!parentId) continue;
     const siblings = children.get(parentId) ?? [];
     if (siblings.length === 0) children.set(parentId, siblings);
     siblings.push(entry);
   }
-  const display: DisplayRow[] = [];
-  const append = (entry: DisplayRow, depth: number) => {
-    display.push({ ...entry, depth });
-    for (const child of children.get(entry.agentId) ?? []) append(child, depth + 1);
-  };
-  for (const entry of byId.values()) {
-    if (!entry.row?.parent) append(entry, 0);
+
+  type Group = { at: number; id: string; entries: UnansweredEntry[] };
+  const questionGroups: Group[] = [];
+  const approvalGroups: Group[] = [];
+  for (const root of byId.values()) {
+    if (parentOf(root)) continue;
+    const group: UnansweredEntry[] = [];
+    let firstQuestion: number | undefined;
+    let oldestApproval = Infinity;
+    const append = ({ agentId, title, question, approval }: WaitingConversation, depth: number) => {
+      if (question) {
+        firstQuestion ??= question.askedAt;
+        group.push({ kind: "question", agentId, title, depth, row: question });
+      }
+      if (approval) {
+        const at = approval.since ?? Infinity;
+        const entry = { kind: "approval" as const, row: approval, depth };
+        if (question && depth === 0 && !children.has(agentId)) {
+          approvalGroups.push({ at, id: agentId, entries: [entry] });
+        } else {
+          oldestApproval = Math.min(oldestApproval, at);
+          group.push(entry);
+        }
+      }
+      if (!question && !approval) group.push({ kind: "heading", agentId, title, depth });
+      for (const child of children.get(agentId) ?? []) append(child, depth + 1);
+    };
+    append(root, 0);
+    const at = firstQuestion ?? oldestApproval;
+    (firstQuestion === undefined ? approvalGroups : questionGroups).push({ at, id: root.agentId, entries: group });
   }
-  return display;
-}
-
-type UnansweredEntry =
-  | ({ kind: "question"; at: number } & DisplayRow & { row: UnansweredQuestionRow })
-  | { kind: "heading"; agentId: string; title: string | null; depth: number }
-  | { kind: "approval"; row: PendingApprovalRow; at: number };
-
-/**
- * One list for questions and approvals. Questions keep their nesting; an approval takes its
- * place by wait time, oldest first, exactly as the unanswered block ordered mixed rows before
- * nesting existed. A heading takes no place of its own: it rides with the first child that
- * needs it.
- */
-function combinedUnansweredEntries(
-  rows: readonly UnansweredQuestionRow[],
-  approvals: readonly PendingApprovalRow[],
-): UnansweredEntry[] {
-  const pending = [...approvals].sort((left, right) =>
-    (left.since ?? Infinity) - (right.since ?? Infinity)
-    || (left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0));
-  const questions: UnansweredEntry[] = nestedUnansweredRows(rows)
-    .map(entry => entry.row
-      ? { kind: "question" as const, ...entry, row: entry.row, at: entry.row.askedAt }
-      : { kind: "heading" as const, agentId: entry.agentId, title: entry.title, depth: entry.depth });
+  approvalGroups.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const display: UnansweredEntry[] = [];
-  const headings: UnansweredEntry[] = [];
   let next = 0;
-  for (const entry of questions) {
-    if (entry.kind === "heading") {
-      headings.push(entry);
-      continue;
-    }
-    while (next < pending.length && (pending[next]!.since ?? Infinity) <= entry.at) {
-      const row = pending[next++]!;
-      display.push({ kind: "approval", row, at: row.since ?? Infinity });
-    }
-    display.push(...headings, entry);
-    headings.length = 0;
+  for (const group of questionGroups) {
+    while (next < approvalGroups.length && approvalGroups[next]!.at <= group.at) display.push(...approvalGroups[next++]!.entries);
+    display.push(...group.entries);
   }
-  while (next < pending.length) {
-    const row = pending[next++]!;
-    display.push({ kind: "approval", row, at: row.since ?? Infinity });
-  }
+  for (; next < approvalGroups.length; next += 1) display.push(...approvalGroups[next]!.entries);
   return display;
 }
 
@@ -142,11 +153,12 @@ export interface MyMessagesUnansweredProps {
   compact: boolean;
   /** Opens the conversation; the caller supplies the same opener the day rows use. */
   openAgent?: (agentId: string) => void;
+  approvalAgents?: ApprovalAgents;
   /** Fallback when the host has no navigation: copy the first question's full title. */
   onCopyFallback?: (text: string) => void;
 }
 
-export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCopyFallback }: MyMessagesUnansweredProps) {
+export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCopyFallback, approvalAgents }: MyMessagesUnansweredProps) {
   const [snapshot, setSnapshot] = React.useState<UnansweredSnapshot>(() => emptyUnansweredSnapshot());
   const [open, setOpen] = React.useState(true);
   const [showAll, setShowAll] = React.useState(false);
@@ -165,21 +177,13 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
 
   const rows = snapshot.status === "unsupported" ? [] : countableUnansweredRows(snapshot.rows);
   const approvals = snapshot.permissions ?? [];
-  const entries = [
-    ...rows.map(row => ({ kind: "question" as const, row, at: row.askedAt })),
-    ...approvals.map(row => ({ kind: "approval" as const, row, at: row.since ?? Infinity })),
-  ];
-  if (approvals.length > 0) entries.sort((left, right) => {
-    if (left.at !== right.at) return left.at - right.at;
-    if (left.kind !== "approval" || right.kind !== "approval") return 0;
-    return left.row.agentId < right.row.agentId ? -1 : left.row.agentId > right.row.agentId ? 1 : 0;
-  });
+  const waitingIds = new Set([...rows, ...approvals].map(row => row.agentId));
   const uncheckedCount = snapshot.unchecked.length;
   const partial = snapshot.directoryPartial;
   const failed = snapshot.status === "error";
   const unfinished = uncheckedCount > 0 || partial || failed;
   const stale = snapshot.stale;
-  const visible = snapshot.status !== "unsupported" && (entries.length > 0 || unfinished || stale);
+  const visible = snapshot.status !== "unsupported" && (waitingIds.size > 0 || unfinished || stale);
   // A block that was hidden while the clock moved must show the real age on the first frame
   // it is visible again, not the mount-time value; later frames use the one-minute state.
   const displayNow = visible && !wasVisible.current ? nowMs() : now;
@@ -222,7 +226,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     backgroundColor: tokens.surface1, borderWidth: 1, borderColor: tokens.borderSubtle,
   };
 
-  if (entries.length === 0) {
+  if (waitingIds.size === 0) {
     // No rows and something unfinished: one sentence, no header and no list. A failed read
     // comes first, then a stale refresh, then the count of unchecked conversations when it
     // is known; a partial directory is the generic fallback.
@@ -258,7 +262,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   const today = localDateKey(displayNow);
   const snoozes = getEnhancerPreferences().questionNudgeSnoozes ?? [];
   const title = approvals.length > 0
-    ? t("myMessages.unanswered.waiting", { count: new Set(entries.map(entry => entry.row.agentId)).size })
+    ? t("myMessages.unanswered.waiting", { count: waitingIds.size })
     : rows.length === 1
     ? t("myMessages.unanswered.titleOne")
     : t("myMessages.unanswered.title", { count: rows.length });
@@ -285,38 +289,19 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
           <View style={{ gap: 6 }}>
             {shown.map(entry => {
               if (entry.kind === "approval") {
-                const { toolName, since, agentId } = entry.row;
-                const conversation = entry.row.title?.trim() ? entry.row.title : t("myMessages.screenUntitled");
-                const label = toolName
-                  ? t("myMessages.unanswered.approvalTool", { tool: toolName })
-                  : t("myMessages.unanswered.approval");
+                const { since, agentId, request } = entry.row;
                 const waitText = (since === null ? null : formatWaitText(t, since, displayNow))
                   ?? t("myMessages.unanswered.approvalWaitUnknown");
-                const waitLong = since !== null && waitIsLong(since, displayNow);
-                return (
-                  <Pressable
-                    key={`approval:${agentId}`}
-                    testID="my-messages-unanswered-approval"
-                    accessibilityRole="button"
-                    accessibilityLabel={`${conversation}, ${label}, ${waitText}`}
-                    accessibilityHint={openAgent ? t("myMessages.screenOpenHint") : undefined}
-                    disabled={!openAgent}
-                    onPress={openAgent ? () => openAgent(agentId) : undefined}
-                    style={{ paddingVertical: 7, paddingHorizontal: 8, borderRadius: 8, backgroundColor: tokens.surface0, gap: 3 }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                      <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{conversation}</Text>
-                      <Text style={waitLong ? { ...danger, fontWeight: "600" } : small}>{waitText}</Text>
-                    </View>
-                    <Text style={body} numberOfLines={1}>{label}</Text>
-                  </Pressable>
-                );
+                return <ApprovalWaitingRow key={JSON.stringify([agentId, request?.id])} row={entry.row} depth={entry.depth}
+                  t={t} tokens={tokens} compact={compact} waitText={waitText}
+                  waitLong={since !== null && waitIsLong(since, displayNow)}
+                  openAgent={openAgent} agents={approvalAgents} refresh={() => feed.refresh?.() ?? Promise.resolve()} />;
               }
               const { agentId, title, depth } = entry;
               const name = title?.trim() ? title : t("myMessages.screenUntitled");
               if (entry.kind === "heading") return (
                 <Text key={agentId} testID="my-messages-unanswered-parent" accessibilityRole="header"
-                  style={{ ...muted, fontWeight: "600", paddingHorizontal: 8 }} numberOfLines={1}>
+                  style={{ ...muted, fontWeight: "600", paddingHorizontal: 8, marginLeft: Math.min(depth, 3) * 16 }} numberOfLines={1}>
                   {name}
                 </Text>
               );

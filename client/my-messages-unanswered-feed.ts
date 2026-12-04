@@ -78,6 +78,7 @@ interface Session {
 
 export function createMyMessagesUnansweredFeed(request: Request | null) {
   let active: Session | null = null;
+  let refreshActive: (() => Promise<void>) | undefined;
 
   function stopSession(session: Session): void {
     session.stopped = true;
@@ -104,10 +105,13 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         };
         publish();
         const unsubscribe = shared.subscribe(publish);
+        const refresh = () => shared.refresh({ fresh: true });
+        refreshActive = refresh;
         return {
           ready: Promise.resolve(),
           stop() {
             stopped = true;
+            if (refreshActive === refresh) refreshActive = undefined;
             unsubscribe();
             release();
           },
@@ -115,6 +119,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       }
       const session: Session = { stopped: false, timer: null };
       active = session;
+      refreshActive = undefined;
       if (!request) {
         input.publish({ status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false });
         return {
@@ -127,6 +132,8 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       }
 
       let lastReady: UnansweredSnapshot | null = null;
+      let inFlight: Promise<void> | undefined;
+      let freshQueued = false;
       let settleReady: () => void = () => {};
       const ready = new Promise<void>(resolve => { settleReady = resolve; });
 
@@ -141,13 +148,15 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         }, wait);
       };
 
-      const run = async (): Promise<void> => {
+      const read = async (fresh: boolean): Promise<void> => {
         if (session.stopped) return;
         const startedAt = Date.now();
         let next: UnansweredSnapshot;
         try {
           const knownApprovalIds = lastReady?.permissions?.map(row => row.agentId);
-          const answer = await request(knownApprovalIds?.length ? { knownApprovalIds } : undefined);
+          const answer = await request(fresh || knownApprovalIds?.length ? {
+            ...(fresh ? { fresh: true } : {}), ...(knownApprovalIds?.length ? { knownApprovalIds } : {}),
+          } : undefined);
           if (answer.status === "ready" && answer.snapshot.unsupported
             && answer.snapshot.permissions === undefined) {
             next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
@@ -178,9 +187,30 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         } else {
           input.publish(next);
         }
-        settleReady();
         schedule(Date.now() - startedAt);
       };
+
+      const run = (fresh = false): Promise<void> => {
+        if (session.stopped) return Promise.resolve();
+        if (inFlight) {
+          freshQueued ||= fresh;
+          return inFlight;
+        }
+        if (session.timer !== null) currentTimers().clear(session.timer);
+        session.timer = null;
+        const next = read(fresh).finally(() => {
+          inFlight = undefined;
+          settleReady();
+          if (freshQueued) {
+            freshQueued = false;
+            return run(true);
+          }
+        });
+        inFlight = next;
+        return next;
+      };
+      const refresh = () => run(true);
+      refreshActive = refresh;
 
       // The block is hidden while this empty reading snapshot is published.
       input.publish(emptyUnansweredSnapshot());
@@ -189,13 +219,16 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         ready,
         stop() {
           stopSession(session);
+          if (refreshActive === refresh) refreshActive = undefined;
           if (active === session) active = null;
         },
       };
     },
+    refresh: () => refreshActive?.() ?? Promise.resolve(),
     stop() {
       if (active) stopSession(active);
       active = null;
+      refreshActive = undefined;
     },
   };
 }

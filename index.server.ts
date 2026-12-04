@@ -12,7 +12,6 @@ import {
   projectDecisionLookupEnabled,
 } from "./server/project-decisions-tool";
 import {
-  invalidatePendingApprovals,
   invalidateUnansweredAnswerCache,
   invalidateUnansweredDirectory,
 } from "./server/unanswered-questions";
@@ -131,15 +130,6 @@ function registerServer(server: PluginServerContext) {
     // No lifecycle hooks on this host; the RPC path still remembers its own context.
   }
   try {
-    removeHooks.push(server.addHook("agent.archive.after", async (event, context) => {
-      if (event?.agent?.id) forgetArchivedAgentPlacement(agentPlacements, event.agent.id);
-      invalidateUnansweredDirectory(context.paseo);
-      invalidatePendingApprovals(context.paseo);
-    }));
-  } catch {
-    // No archive hook on this host; the next scan still omits the archived conversation.
-  }
-  try {
     removeHooks.push(server.addHook("agent.create.after", async (event, context) => {
       noteAgentPlacement(agentPlacements, event?.agent);
       rememberPaseo(context.paseo);
@@ -151,6 +141,9 @@ function registerServer(server: PluginServerContext) {
   const stopApprovalHooks = registerPendingApprovalHooks(server, async () => {
     const state = await settings.read();
     return state.status === "ready" ? state.values.preferences : null;
+  }, (agentId, paseo) => {
+    forgetArchivedAgentPlacement(agentPlacements, agentId);
+    invalidateUnansweredDirectory(paseo);
   });
   // Scheduling only: nothing is read while the plugin is still starting, and a failure inside
   // a run is logged by the scheduler rather than thrown into the host.

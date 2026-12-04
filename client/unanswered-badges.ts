@@ -93,6 +93,7 @@ export interface UnansweredBadgeAgentEntry {
   readonly workspaceId?: string;
   readonly status?: string;
   readonly background?: boolean;
+  readonly internal?: boolean;
   readonly parentAgentId?: string | null;
   readonly labels?: Readonly<Record<string, string>>;
   readonly archivedAt?: string | null;
@@ -417,15 +418,16 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       next.set(agent.id, agent.workspaceId);
       emit(snapshot.rows, snapshot.unchecked, snapshot.directoryPartial, next, snapshot.stale, snapshot.unsupported);
     }
-    // A helper's turn is not a conversation's turn: the unanswered list never includes it,
-    // so its end must not spend a whole scan. A foreground child can ask now, so its turn
-    // does count (`canTrackTurn`).
-    if (!canTrackTurn(agent)) return;
     const known = snapshot.permissions.find(row => row.agentId === agent.id);
     const approval = pendingApprovalFrom(agent);
     if (Boolean(known) !== Boolean(approval)
       || (known && approval && (known.toolName !== approval.toolName || known.since !== approval.since
-        || known.workspaceId !== approval.workspaceId))) scheduleFreshScan();
+        || (!known.parent && known.workspaceId !== approval.workspaceId)
+        || JSON.stringify(known.request) !== JSON.stringify(approval.request)))) scheduleFreshScan();
+    if (agent.status && statuses.get(agent.id) !== agent.status
+      && snapshot.permissions.some(row => row.parent?.agentId === agent.id)) scheduleFreshScan();
+    // Helper turns do not affect the question scan. Their permission changes are checked above.
+    if (!canTrackTurn(agent)) return;
     if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
   }
 
@@ -433,14 +435,14 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     // A foreground child can ask its own question now, so its turn end is a conversation's
     // turn end too. Helpers stay out. The parent label is not used to skip: the real payload
     // often carries only that label, never `background: false`.
-    return agent.background !== true;
+    return agent.background !== true && agent.internal !== true;
   }
 
   function attachAgentEvents(): void {
     if (stopAgentEvents !== null || stopped || !agents?.subscribe) return;
     try {
       const stop = agents.subscribe(update => {
-        if (update?.kind === "remove" && snapshot.permissions.some(row => row.agentId === update.agentId)) {
+        if (update?.kind === "remove" && snapshot.permissions.some(row => row.agentId === update.agentId || row.parent?.agentId === update.agentId)) {
           scheduleFreshScan();
         }
         if (update?.kind !== "upsert" || !update.agent) return;
