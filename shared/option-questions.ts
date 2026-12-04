@@ -21,10 +21,10 @@ export interface OptionChoice {
   note?: string;
 }
 
-type Line = { text: string; index: number };
+type Line = { text: string; index: number; displayText?: string };
 type Section = { number: number | string | null; lines: Line[] };
 
-function stripPrefix(line: string, question: boolean): string {
+function stripPrefix(line: string, question: boolean, keepBold = false): string {
   let value = line.trim();
   if (question) {
     while (value.startsWith('#')) value = value.slice(1);
@@ -33,29 +33,39 @@ function stripPrefix(line: string, question: boolean): string {
   if ((value.startsWith('-') || value.startsWith('*')) && !value.startsWith('**')) {
     value = value.slice(1).trimStart();
   }
-  if (value.startsWith('**')) value = value.slice(2);
+  if (!keepBold && value.startsWith('**')) value = value.slice(2);
   return value;
 }
 
-export function questionLine(line: string): { number: number | string; text: string } | null {
-  const value = stripPrefix(line, true);
-  const letterNumber = /^([A-Z][0-9]+)(?:\*\*)?(?:[)）.、:：]\s*|[ \t　]+)(.*)$/.exec(value);
-  if (letterNumber && letterNumber[2]!.trim()) {
-    return { number: letterNumber[1]!, text: letterNumber[2]!.replace(/\*\*\s*$/, '').trim() };
+function lineText(raw: string, outerBold: boolean, display?: (text: string) => void): string {
+  const legacy = raw.replace(/\*\*\s*$/, '').trim();
+  display?.(outerBold ? legacy : raw.trim());
+  return legacy;
+}
+
+export function questionLine(line: string, display?: (text: string) => void): { number: number | string; text: string } | null {
+  const prefix = stripPrefix(line, true, true);
+  const bold = prefix.startsWith('**');
+  const value = bold ? prefix.slice(2) : prefix;
+  const letterNumber = /^([A-Z][0-9]+)(\*\*)?(?:[)）.、:：]\s*|[ \t　]+)(.*)$/.exec(value);
+  if (letterNumber && letterNumber[3]!.trim()) {
+    return { number: letterNumber[1]!, text: lineText(letterNumber[3]!, bold && !letterNumber[2], display) };
   }
   const match = /^([0-9０-９]+)[)）.、]\s*(.*)$/.exec(value);
   if (!match || !match[2]!.trim()) return null;
   const digits = match[1]!.replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10));
   const number = Number(digits);
   if (!Number.isSafeInteger(number)) return null;
-  return { number, text: match[2]!.replace(/\*\*\s*$/, '').trim() };
+  return { number, text: lineText(match[2]!, bold, display) };
 }
 
-export function optionLine(line: string): { letter: string; text: string } | null {
-  const value = stripPrefix(line, false);
+export function optionLine(line: string, display?: (text: string) => void): { letter: string; text: string } | null {
+  const prefix = stripPrefix(line, false, true);
+  const bold = prefix.startsWith('**');
+  const value = bold ? prefix.slice(2) : prefix;
   const match = /^([A-HＡ-Ｈ])(\*\*)?([)）.、:：]|[ \t　])(.*)$/.exec(value);
   if (!match) return null;
-  const text = match[4]!.replace(/\*\*\s*$/, '').trim();
+  const text = lineText(match[4]!, bold && !match[2], display);
   if (!text) return null;
   const code = match[1]!.charCodeAt(0);
   return { letter: String.fromCharCode(code >= 0xff21 ? code - 0xff21 + 65 : code), text };
@@ -134,21 +144,30 @@ function firstSentence(text: string): string {
   return (end ? text.slice(0, end.index + 1) : text).slice(0, 100);
 }
 
-export function parseOptionQuestions(text: string): OptionQuestionSet | null {
+export interface OptionQuestionDisplayText {
+  question: string;
+  options: Readonly<Record<string, string>>;
+}
+
+export function parseOptionQuestions(text: string, display?: (question: OptionQuestion, text: OptionQuestionDisplayText) => void): OptionQuestionSet | null {
   const lines: Line[] = [];
-  let fence: { marker: string; length: number } | undefined;
+  let fence: { marker: string; length: number; start: number } | undefined;
+  const displayFences: { start: number; end: number }[] = [];
   const source = text.split(/\r\n|\r|\n/);
   for (let index = 0; index < source.length; index++) {
     const line = source[index]!;
     if (fence) {
       const closing = /^ {0,3}(`+|~+)[ \t]*$/.exec(line);
-      if (closing && closing[1]!.charAt(0) === fence.marker && closing[1]!.length >= fence.length) fence = undefined;
+      if (closing && closing[1]!.charAt(0) === fence.marker && closing[1]!.length >= fence.length) {
+        if (display) displayFences.push({ start: fence.start, end: index });
+        fence = undefined;
+      }
       continue;
     }
     if (/^\s*>/.test(line)) continue;
     const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line);
     if (opening) {
-      fence = { marker: opening[1]!.charAt(0), length: opening[1]!.length };
+      fence = { marker: opening[1]!.charAt(0), length: opening[1]!.length, start: index };
       continue;
     }
     lines.push({ text: line, index });
@@ -158,11 +177,12 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
   let current: Section = { number: null, lines: [] };
   let hasNumbered = false;
   for (const line of lines) {
-    const question = questionLine(line.text);
+    let displayText: string | undefined;
+    const question = questionLine(line.text, display && (value => { displayText = value; }));
     if (question) {
       if (hasNumbered) sections.push(current);
       hasNumbered = true;
-      current = { number: question.number, lines: [{ text: question.text, index: line.index }] };
+      current = { number: question.number, lines: [{ text: question.text, index: line.index, displayText }] };
     } else {
       current.lines.push(line);
     }
@@ -172,39 +192,63 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
   const questions: OptionQuestion[] = [];
   let firstQuestionIndex: number | undefined;
   let recommendedFound = false;
-  for (const section of sections) {
+  let fenceIndex = 0;
+  for (const [sectionIndex, section] of sections.entries()) {
     const options: OptionQuestion['options'] = [];
     const before: string[] = [];
     const after: string[] = [];
     const optionLines: string[][] = [];
+    const displayBefore: string[] = [];
+    const displayOptions: string[][] = [];
     let optionStarted = false;
     let continuation = false;
+    let canAttachIndentedFence = false;
     let invalid = false;
+    // Closed fences still never take part in recognition. Only the display can attach
+    // an adjacent fence or an indented fence after a blank to the preceding option.
+    const addFencesBefore = (end: number) => {
+      while (displayFences[fenceIndex] && displayFences[fenceIndex]!.start < end) {
+        const { start, end: closing } = displayFences[fenceIndex++]!;
+        if (continuation || (canAttachIndentedFence && source[start]!.startsWith(' '))) {
+          const output = displayOptions[displayOptions.length - 1]!;
+          for (let index = start; index <= closing; index++) output.push(source[index]!);
+        }
+      }
+    };
     for (const line of section.lines) {
-      const option = optionLine(line.text);
+      if (display) addFencesBefore(line.index);
+      let displayText: string | undefined;
+      const option = optionLine(line.text, display && (value => { displayText = value; }));
       if (option) {
         // Letters must move forward inside one section: A, C, E counts, while B then A or a repeat does not.
         // Blank lines and prose between options are ordinary in real replies and must not void the section.
         if (optionStarted && option.letter <= options[options.length - 1]!.letter) invalid = true;
         optionStarted = true;
         continuation = true;
+        canAttachIndentedFence = true;
         options.push({ ...option, recommended: false });
         optionLines.push([option.text]);
+        if (display) displayOptions.push([displayText ?? option.text]);
       } else if (!optionStarted) {
         before.push(line.text);
+        if (display) displayBefore.push(line.displayText ?? line.text);
       } else if (!line.text.trim()) {
         continuation = false;
       } else if (standaloneRecommendation(line.text)) {
         // The marker names an option; it ends the run instead of joining the option above it.
         continuation = false;
+        canAttachIndentedFence = false;
       } else if (continuation) {
         optionLines[optionLines.length - 1]!.push(line.text.trim());
+        if (display) displayOptions[displayOptions.length - 1]!.push(line.text.trim());
       } else {
         // A standalone line after the options may be this question's instruction
         // (`Select all that apply.`), not an option continuation.
         after.push(line.text.trim());
+        canAttachIndentedFence = false;
       }
     }
+    if (display) addFencesBefore(sections[sectionIndex + 1]?.lines[0]?.index ?? source.length);
     if (invalid || options.length < 2) continue;
     for (let index = 0; index < options.length; index++) options[index]!.text = optionLines[index]!.join('\n');
     const questionText = before.join('\n').trim();
@@ -235,6 +279,9 @@ export function parseOptionQuestions(text: string): OptionQuestionSet | null {
       recommendedFound = true;
     }
     questions.push(question);
+    display?.(question, { question: displayBefore.join('\n').trim(), options: Object.fromEntries(
+      options.map(({ letter }, index) => [letter, displayOptions[index]!.join('\n')]),
+    ) });
     if (firstQuestionIndex === undefined) firstQuestionIndex = section.lines[0]?.index;
   }
   // A numbered marker names its question explicitly; a marker with no number was applied

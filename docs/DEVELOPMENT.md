@@ -26,6 +26,10 @@ A queued save reads before merging. If a failed save invalidates the settings ca
 
 Known limits: an older build that reads and rewrites the settings can strip the Multiple field, so downgrade, rescan and re-upgrade is not supported; an instruction after the options decides the default only when it starts with `select`, `choose`, `check`, `tick`, `pick` or one of the CJK phrases above; and the negation check is a fixed word list, so `You cannot select multiple options` can still open Multiple while `Not only can you select multiple options` can stay single. Holding a letter key ticks once; holding an arrow key still moves.
 
+## Inline Markdown on the answer card
+
+The ordinary card, dock, and Answer queue share one inline text renderer. It renders bold, italics, selectable monospace code, and links without adding block spacing. Links use the plugin's existing external opener and do not choose an answer. A fenced continuation becomes inline code, and long spans wrap at the card width. The card's display text is kept separate from the parsed question set used for answers and the decision ledger.
+
 ## Docked answer card
 
 On a wide web layout with workspace split support, **Dock to the side** moves the popover card into an agent tab beside the conversation. The card shares the same session, timeline feed and sender with the composer pill. The host owns the pane width and the close button. The card uses up to 420 px of that width and keeps the send controls outside the scrolling question body.

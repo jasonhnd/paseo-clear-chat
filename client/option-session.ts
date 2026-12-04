@@ -1,7 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { containsAnswerShape, matchCardChoices } from "../shared/answer-text";
 import { classifyUserMessage } from "../shared/user-message-kind";
-import { choiceLetters, formatPartialAnswers, parseOptionQuestions, questionNumber } from "./option-questions";
+import { choiceLetters, formatPartialAnswers, parseAnswerCardQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
 import type { ConfirmedOptionAnswer } from "./option-custom-answer";
@@ -1282,7 +1282,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
   if (reply.at > latest) {
     replies.set(agentId, reply.at);
   }
-  const parsed = parseOptionQuestions(reply.text);
+  const parsed = parseAnswerCardQuestions(reply.text);
   if (parsed) {
     let cardTimes = answerCardTimes.get(agentId);
     if (!cardTimes) answerCardTimes.set(agentId, cardTimes = new Set());

@@ -6,3 +6,15 @@
  * every existing client import working.
  */
 export * from "../shared/option-questions";
+import { parseOptionQuestions, type OptionQuestion, type OptionQuestionDisplayText } from "../shared/option-questions";
+
+// Keep display copy out of the parsed option set used for answers and the ledger.
+const displayText = new WeakMap<OptionQuestion, OptionQuestionDisplayText>();
+
+export function parseAnswerCardQuestions(reply: string) {
+  return parseOptionQuestions(reply, (question, text) => displayText.set(question, text));
+}
+
+export function answerCardText(question: OptionQuestion) {
+  return displayText.get(question);
+}
