@@ -177,6 +177,7 @@
     "receiptCanceled": "已取消",
     "lastTime": "上次（{{date}}，「{{title}}」）：{{letter}} — {{text}}",
     "lastTimeDifferent": "和上次的选择不同",
+    "lastTimeReuse": "用上次的 {{letter}}",
     "lastTimeExpand": "查看当时的原题与选项",
     "lastTimeCollapse": "收起当时的原题与选项",
     "lastTimeQuestion": "当时的原题",

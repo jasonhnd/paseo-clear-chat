@@ -177,6 +177,7 @@
     "receiptCanceled": "Canceled",
     "lastTime": "Last time ({{date}}, “{{title}}”): {{letter}} — {{text}}",
     "lastTimeDifferent": "Different from last time",
+    "lastTimeReuse": "Use last time's {{letter}}",
     "lastTimeExpand": "Show the earlier question and options",
     "lastTimeCollapse": "Hide the earlier question and options",
     "lastTimeQuestion": "Earlier question",

@@ -275,6 +275,37 @@ test("compact queue orders the list, uses large controls, pins Send and advances
   assert.equal(q.all("answer-queue-row").length, 1, "a lagging scan cannot bring back a sent card");
 });
 
+test("the queue reuses the earlier option without dispatching until Send finishes its hold", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t, { agents: { amber: { status: "idle", cwd: "/work/project" } }, hold: true });
+  const last = q.h.load("client/last-decision.ts");
+  last.setLastDecisionReader(async () => ({ matches: [{
+    questionIndex: 0, at: OLDER, agentId: "older", title: "Earlier conversation",
+    questionText: "Which plan?", letter: "B", optionText: "Ship", note: null,
+    options: [{ letter: "A", text: "Wait" }, { letter: "B", text: "Ship" }],
+  }] }));
+  t.after(() => last.setLastDecisionReader(null));
+  await q.settle();
+  assert.equal(q.h.text(q.one("option-last-time-reuse")), "Use last time's B");
+  assert.equal(q.one("option-send").props.disabled, true);
+
+  q.press("option-last-time-reuse");
+  assert.equal(q.one("option-row-A").props.accessibilityState.selected, true);
+  assert.equal(q.one("option-send").props.disabled, false);
+  assert.equal(q.h.text(q.one("option-send")), "Send to Amber conversation");
+  assert.deepEqual(q.reads.map(([id]) => id), ["amber"], "selection does not start the send check");
+  assert.deepEqual(q.sends, []);
+
+  q.press("option-send");
+  assert.equal(q.h.text(q.one("option-hold-countdown")), "Sending in 5s");
+  t.mock.timers.tick(4999);
+  assert.deepEqual(q.sends, []);
+  t.mock.timers.tick(1);
+  await q.settle();
+  assert.deepEqual(q.reads.map(([id]) => id), ["amber", "amber"]);
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
 test("a reorder cannot retarget a held answer, and an old Undo cannot cancel the next card", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
   const q = fixture(t, { hold: true, platform: "web", compact: false });
