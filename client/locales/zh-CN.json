@@ -134,7 +134,13 @@
     "lastTimeCollapse": "收起当时的原题与选项",
     "lastTimeQuestion": "当时的原题",
     "lastTimeChosen": "你当时的选择：{{letter}}",
-    "lastTimeUntitled": "未命名对话"
+    "lastTimeUntitled": "未命名对话",
+    "decisions": {
+      "title": "本对话已定",
+      "summary": "本对话已定：{{items}}",
+      "open": "查看本对话已定的内容",
+      "unknownQuestion": "原题不可用"
+    }
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",

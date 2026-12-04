@@ -16,6 +16,7 @@ import { registerHistorySearch } from "./history-search";
 import { registerUnansweredQuestions } from "./unanswered-questions";
 import { registerDecisionRecall } from "./decision-recall";
 import type { DecisionLedger } from "./decision-recall";
+import { registerDecisionsForAgent } from "./decisions-for-agent";
 import { rememberPaseo } from "./paseo-handle";
 import { listHistoryConversations } from "./history-conversations";
 import { countDaysAndConversationMonths } from "./history-conversation-months";
@@ -228,6 +229,7 @@ export function registerHistoryHandlers(
     now: options.now,
     log,
   });
+  registerDecisionsForAgent(server, archive);
   return true;
 }
 

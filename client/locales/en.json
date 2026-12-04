@@ -134,7 +134,13 @@
     "lastTimeCollapse": "Hide the earlier question and options",
     "lastTimeQuestion": "Earlier question",
     "lastTimeChosen": "Your answer then: {{letter}}",
-    "lastTimeUntitled": "Untitled conversation"
+    "lastTimeUntitled": "Untitled conversation",
+    "decisions": {
+      "title": "Decided here",
+      "summary": "Decided here: {{items}}",
+      "open": "View decisions in this conversation",
+      "unknownQuestion": "Question unavailable"
+    }
   },
   "answerStyle": {
     "savedRepliesLabel": "Saved replies",

@@ -10,6 +10,8 @@ import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { useLastDecisions } from "../last-decision";
+import { useDecisionsForAgent } from "../decisions-for-agent";
+import { ConversationDecisions } from "./conversation-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
 import { choiceLetters, questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
@@ -108,6 +110,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
+  const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
+  const cardVisible = !!session && session.at === at && !session.dismissed && !session.superseded
+    && (session.resumed || !!getOptionSession(agentId, at)) && !answerCardHiddenWhileAgentRuns(session, status);
+  const conversationDecisions = useDecisionsForAgent(cardVisible ? agentId : null, at, agentActivity?.lastActivityAt ?? null);
+  const showContext = context !== null && preferences.showAnswerContext !== false;
+  const showConversationDecisions = cardVisible && showContext && conversationDecisions.length > 0;
+  const cardKey = focusCardKey(agentId, at);
+  const decisionsOpen = showConversationDecisions && openDecisionsCard === cardKey;
+  // Do not carry an open modal across cards or let it reopen after its toggle disappears.
+  if (openDecisionsCard !== null && !decisionsOpen) setOpenDecisionsCard(null);
   // The card feeds the shared receipt store while it is open; the composer pin keeps
   // feeding it after the send. The store owns the single timer, not this card.
   const showAnswerReceipt = preferences.showAnswerReceipt !== false;
@@ -588,7 +600,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     readOnlyTransition.current?.();
     clearScrollSpace();
   }, []);
-  if (!session || session.at !== at || session.dismissed || session.superseded || (!session.resumed && !getOptionSession(agentId, at)) || answerCardHiddenWhileAgentRuns(session, status)) return null;
+  if (!session || !cardVisible) return null;
 
   const question = session.set.questions[index]!;
   const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
@@ -693,7 +705,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const muted = { ...label, color: tokens.foregroundMuted, fontSize: tokens.fs(12) };
   // Two grey lines above the question: what the person asked, and what this turn did.
   // Only facts the page proves go in the second line; a compact sheet keeps the first only.
-  const showContext = context !== null && preferences.showAnswerContext !== false;
   const askedView = context ? previewAsked(context.asked) : null;
   const contextLine = { ...muted, lineHeight: tokens.fs(16) };
   const turnParts = context ? [
@@ -928,7 +939,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     }
   };
   const handleCustomKey = (event: KeyboardEvent) => {
-    if (disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+    if (decisionsOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
     const current = getOptionSessionAt(agentId, at);
     if (current?.at !== at || current.activeQuestion !== index || !current.customOpen[index] || current.readOnly || current.sending) return;
     event.preventDefault(); event.stopPropagation();
@@ -938,7 +949,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const keyboardProps = Platform.OS === "web" ? {
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
-      if (disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+      if (decisionsOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const target = event.target as HTMLElement;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
       if (event.key.length === 1 && (/^[a-h]$/i.test(event.key) || event.key.toUpperCase() === customLetter)) {
@@ -1053,6 +1064,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             </Text>
           </Pressable>
           {compact || !turnLine ? null : <Text testID="option-context-turn" style={contextLine} numberOfLines={2} ellipsizeMode="tail">{turnLine}</Text>}
+          {showConversationDecisions ? <ConversationDecisions
+            key={cardKey}
+            decisions={conversationDecisions}
+            tokens={tokens}
+            compact={compact}
+            open={decisionsOpen}
+            onOpenChange={open => setOpenDecisionsCard(open ? cardKey : null)}
+            focusProps={focusProps("option-decisions-toggle")}
+            focusStyle={focusStyle("option-decisions-toggle")}
+          /> : null}
         </View> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusWaiting", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "ended" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusEnded", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}

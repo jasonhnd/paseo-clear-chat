@@ -66,9 +66,15 @@ Known limits: old records carry no project or question text, so hints start only
 
 `server/project-decisions-tool.ts` wraps `shared/project-decisions.ts`, which holds the rules. The project is the agent's `cwd`, compared as an exact string, the same key the "last time" hint uses. A row is showable only when it names this project, is not `unmatched`, and carries a question and an option text. The window is `days` (1–365, default 90), newest first. `limit` (1–50, default 20) caps the count, and `query` matches normalized question or option text. Each line is a date, the question, and the chosen letters with their option text (`A, C: Basic; Team`). If the person wrote their own answer, its body is the chosen option text. The tool never returns a note or the raw message. Fields are flattened to one line and cut at 160 characters, and the whole answer stays within 2048 UTF-8 bytes. When limits hide matches, the last line says how many of the matches are shown. Empty responses distinguish a project with no records, records that cannot be shown, records outside the window, and a query that matches nothing. An unreadable ledger returns `isError`, never an empty list.
 
-The switch is `allowProjectDecisionLookup` (on unless stored off). It keeps showing the confirmed value while a save is pending. The hook reads the saved setting per open, so saving Off reaches the next conversation without a plugin reload. An unreadable settings store leaves the tool off for that open. The tool and the "last time" hint read through one revision-checked ledger copy (`createDecisionLedger`), so one decision write costs one re-read for both.
+The switch is `allowProjectDecisionLookup` (on unless stored off). It keeps showing the confirmed value while a save is pending. The hook reads the saved setting per open, so saving Off reaches the next conversation without a plugin reload. An unreadable settings store leaves the tool off for that open. The tool and the "last time" hint share one ledger instance (`createDecisionLedger`), and every daemon reader goes through the revision-checked read in `server/decision-ledger-reader.ts`, so one decision write costs one re-read for all of them.
 
 Known limits: the ledger is filled by a background scan, so an answer sent a moment ago can be missing; records written before the ledger carried a project or question text never appear; two different projects that share one directory are one project; and the tool travels through the host's agent-tool transport, so a host with agent tools or MCP injection turned off never shows it.
+
+## Decisions in this conversation
+
+`decisions.for-agent` reads the same archived snapshot as `decisions.recall` without scanning a timeline or writing a file. Paseo's SDK requires lowercase RPC names. The lookup filters by exact conversation ID and returns at most the newest 50 eligible rows. It skips unresolved bare letters with question number zero before applying the limit. An answer that names a question still counts when its original card is unavailable. The archive treats a stored record without a conversation ID as a shard error. Any month read error suppresses the entire line because a partial list could be mistaken for the whole history. A card reads on open and on new conversation activity. Newly answered questions are available once the existing archive runs have recorded them.
+
+The context area gets one line for up to three short choices and a count of the rest. Pressing it opens a host modal with a scrolling list of dates, questions and choices, without taking space from the question body. On a compact layout the line grows to the host's 44-point touch height. If the line disappears, the list closes and stops blocking answer shortcuts. The line belongs to the context area, so turning the context switch off hides it. No rows or an unavailable RPC leave the card unchanged.
 
 ## Project structure
 
@@ -81,7 +87,9 @@ clear-chat/
   server/unanswered-questions.ts   # one latest page per conversation, four read lanes
   server/question-notifications.ts # scan, merge, send, retry budget
   server/question-notification-state.ts
-  server/decision-recall.ts        # shared ledger copy; per-project index over the archive
+  server/decision-ledger-reader.ts # one revision-checked ledger read shared by every reader
+  server/decision-recall.ts        # per-project index over that read for the hint
+  server/decisions-for-agent.ts    # this conversation's decisions for the card line
   server/project-decisions-tool.ts # read-only agent tool + its open hook
   shared/question-notifications.ts # rules, identity, text in en / zh-CN / ja
   shared/unanswered-questions.ts
