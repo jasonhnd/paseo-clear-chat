@@ -15,6 +15,7 @@ import {
 import { useEnhancerPreferences } from "../preferences";
 import type { Translate } from "../translation";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
+import { plainCardText } from "./inline-card-markdown";
 import { OptionCard } from "./option-card";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 
@@ -309,7 +310,7 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
   const id = row.workspaceId ?? "";
   const workspaceTitle = useWorkspace({ kind: "workspace", hostId, id, key: JSON.stringify([hostId, id]) }, workspace => workspace.title);
   const [hovered, setHovered] = React.useState(false);
-  const detail = [id && workspaceTitle?.trim(), row.firstQuestionTitle.trim()].filter(Boolean).join(" · ");
+  const detail = [id && workspaceTitle?.trim(), plainCardText(row.firstQuestionTitle).trim()].filter(Boolean).join(" · ");
   const count = row.questionCount === 1 ? t("myMessages.unanswered.questionsOne")
     : t("myMessages.unanswered.questions", { count: row.questionCount });
   const summary = [count, formatWaitText(t, row.askedAt, now, true)].filter(Boolean).join(" · ");

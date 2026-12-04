@@ -8,6 +8,7 @@ import type { Translate } from "../translation";
 import { formatDayLabel } from "../my-messages-calendar-labels";
 import { nowMs } from "../my-messages-clock";
 import type { MyMessagesSearchState } from "../my-messages-search";
+import { plainCardText } from "./inline-card-markdown";
 import { MyMessagesRowActions, MyMessagesRowSurface } from "./my-messages-row-actions";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
@@ -232,6 +233,7 @@ function SearchResultRow({
   const start = Math.max(0, Math.min(hit.matchStart, hit.snippet.length));
   const end = Math.max(start, Math.min(start + hit.matchLength, hit.snippet.length));
   const decision = hit.kind === "decision" ? hit.decision : undefined;
+  const questionTitle = hit.matchedField === "questionTitle" ? "" : plainCardText(decision?.questionTitle ?? "").trim();
   const option = decision && !decision.unmatched ? decision.optionText ?? "" : "";
   const answerTag = hit.cardAnswer ? t("myMessages.search.cardAnswerTag") : null;
   return (
@@ -303,8 +305,8 @@ function SearchResultRow({
           {answerTag ? <Text testID="my-messages-search-card-answer" style={{ ...small, color: tokens.accent }}>
             {answerTag}
           </Text> : null}
-          {decision?.questionTitle?.trim() && hit.matchedField !== "questionTitle" ? (
-            <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>{decision.questionTitle.trim()}</Text>
+          {questionTitle ? (
+            <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>{questionTitle}</Text>
           ) : null}
           {decision && option && hit.matchedField !== "optionText" ? (
             <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>

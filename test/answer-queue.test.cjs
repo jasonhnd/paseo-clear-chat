@@ -803,6 +803,24 @@ test("queue rows show a compact wait and question count and only a known workspa
   assert.equal(list.props.style.height, undefined, "the height is a cap, not a fixed height");
 });
 
+test("Answer queue rows show question titles as plain text", async t => {
+  const q = fixture(t, { compact: false });
+  q.state.rows = [amber, blue, { ...older, askedAt: SECOND + 1000 }].map((row, index) => ({
+    ...row,
+    firstQuestionTitle: [
+      "Which *cache* should the storefront keep?",
+      "Run `code` and read the [guide](https://example.com)?",
+      "Which plan?",
+    ][index],
+  }));
+  await q.settle();
+  const details = q.listRows().map(row => q.h.nodes(row, node => node.type === "Text").at(-1));
+  const expected = ["Which cache should the storefront keep?", "Run code and read the guide?", "Which plan?"];
+  assert.deepEqual(details.map(detail => detail.props.children), expected);
+  assert.deepEqual(details.map(detail => detail.props.numberOfLines), [1, 1, 1]);
+  q.listRows().forEach((row, index) => assert.ok(row.props.accessibilityLabel.endsWith(expected[index])));
+});
+
 test("the compact queue exposes Q3 directly and uses the jump dialog for longer cards", async t => {
   for (const count of [3, 5]) {
     const reply = Array.from({ length: count }, (_, i) => `${i + 1}) Plan ${i + 1}?\nA Ship\nB Wait`).join("\n\n") + "\n\nReply with one letter per question.";

@@ -30,6 +30,8 @@ Known limits: an older build that reads and rewrites the settings can strip the 
 
 The ordinary card, dock, and Answer queue share one inline text renderer. It renders bold, italics, selectable monospace code, and links without adding block spacing. Links use the plugin's existing external opener and do not choose an answer. A fenced continuation becomes inline code, and long spans wrap at the card width. The card's display text is kept separate from the parsed question set used for answers and the decision ledger.
 
+Question titles in Answer queue rows and in the unanswered, decision, and decision search rows in **What I said** use the card's plain-text Markdown output, keeping link labels and code text without formatting. The unanswered row's copy fallback uses the full plain title, while stored titles, search matching, and highlighted snippets stay unchanged.
+
 ## Text size and command center
 
 The settings page writes `preferences.textScale` through the selected host's settings store. Small, Default, Large, and Extra large update open plugin surfaces immediately. Text and line heights use the theme scale. Touch and calendar grid minimums stay independent of it. On compact layouts, the calendar's monthly conversation ranking wraps when text is larger than Default.

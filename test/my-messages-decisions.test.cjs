@@ -163,6 +163,25 @@ test("the toggle swaps the day's messages for its decisions and back", async t =
   assert.equal(h.text(offToggle), "Only decisions", "the check mark leaves with the switch");
 });
 
+test("What I said decision cards show question titles as plain text", async t => {
+  const titles = [
+    "Which *cache* should the storefront keep?",
+    "Run `code` and read the [guide](https://example.com)?",
+    "Which plan?",
+  ];
+  const { draw, all, one } = fixture(t, {
+    decisions: titles.map((questionTitle, index) => decision({ questionTitle, at: at(9, 7 - index) })),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-decisions-toggle").props.onPress();
+  const questions = all(draw(), "my-messages-decision-question");
+  assert.deepEqual(questions.map(question => question.props.children), [
+    "Which cache should the storefront keep?", "Run code and read the guide?", "Which plan?",
+  ]);
+  assert.deepEqual(questions.map(question => question.props.numberOfLines), [2, 2, 2]);
+});
+
 test("the copy control copies the dated line with the conversation and the choice", async t => {
   const { h, draw, all, one } = fixture(t);
   let tree = draw();

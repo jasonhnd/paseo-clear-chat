@@ -23,6 +23,7 @@ import {
 } from "../preferences";
 import { localDateKey } from "../../shared/local-day";
 import type { Translate } from "../translation";
+import { plainCardText } from "./inline-card-markdown";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
 /**
@@ -381,7 +382,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
               );
               const question = entry.row;
               const conversation = question.parent ? t("myMessages.unanswered.subAgent", { title: name }) : name;
-              const firstQuestionFull = question.firstQuestionTitle.trim() || t("myMessages.unanswered.untitledQuestion");
+              const firstQuestionFull = plainCardText(question.firstQuestionTitle).trim() || t("myMessages.unanswered.untitledQuestion");
               const firstQuestion = unansweredTitlePreview(firstQuestionFull);
               const countText = question.questionCount === 1
                 ? t("myMessages.unanswered.questionsOne")

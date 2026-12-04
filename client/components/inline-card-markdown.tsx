@@ -68,6 +68,10 @@ export function plainCardMarkdown(parts: Part[]): string {
   return parts.map(part => typeof part === "string" ? part : "code" in part ? part.code : plainCardMarkdown(part.children)).join("");
 }
 
+export function plainCardText(text: string): string {
+  return plainCardMarkdown(cardMarkdown(text));
+}
+
 function hasCode(parts: Part[]): boolean {
   return parts.some(part => typeof part !== "string" && ("code" in part || hasCode(part.children)));
 }

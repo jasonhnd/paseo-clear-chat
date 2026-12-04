@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { decisionAnswerLabel, decisionLetterLabel, formatDecisionCopy } from "../../shared/decision-ledger";
 import type { HistoryDecision } from "../../shared/history-rpc";
 import type { Translate } from "../translation";
+import { plainCardText } from "./inline-card-markdown";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
 /**
@@ -41,6 +42,7 @@ export function DecisionCard({
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
   const title = decision.title?.trim() ? decision.title : untitled;
+  const questionTitle = plainCardText(decision.questionTitle ?? "").trim();
   const option = decision.optionText ?? "";
   const long = option.length > LONG_OPTION || option.includes("\n");
   const answer = decisionAnswerLabel(decision);
@@ -82,9 +84,9 @@ export function DecisionCard({
           <Text style={muted}>{time}</Text>
           <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{title}</Text>
         </View>
-        {decision.questionTitle?.trim() ? (
+        {questionTitle ? (
           <Text testID="my-messages-decision-question" style={{ ...body, fontSize: tokens.fs(13) }} numberOfLines={2}>
-            {decision.questionTitle.trim()}
+            {questionTitle}
           </Text>
         ) : null}
         {decision.unmatched ? (

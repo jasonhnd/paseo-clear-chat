@@ -2098,7 +2098,26 @@ for (const [locale, expected, prefix, recheck] of [
   });
 }
 
-test("without navigation a row copies the full first-question title", async t => {
+test("What I said unanswered rows show question titles as plain text", async t => {
+  const titles = [
+    "Which *cache* should the storefront keep?",
+    "Run `code` and read the [guide](https://example.com)?",
+    "Which plan?",
+  ];
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult(titles.map((firstQuestionTitle, index) => ({
+      ...screenRow(index), firstQuestionTitle,
+    }))),
+  });
+  const tree = await readyScreen(fixture);
+  const previews = fixture.all(tree, "my-messages-unanswered-row").map(row =>
+    fixture.h.nodes(row, node => node.type === "Text" && node.props.numberOfLines === 1).at(-1));
+  assert.deepEqual(previews.map(preview => preview.props.children), [
+    "Which cache should the storefront keep?", "Run code and read the guide?", "Which plan?",
+  ]);
+});
+
+test("without navigation a row copies the full plain first-question title", async t => {
   const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] } });
   const clock = h.load("client/my-messages-clock.ts");
   clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
@@ -2107,7 +2126,8 @@ test("without navigation a row copies the full first-question title", async t =>
     h.dispose();
     clock.setMyMessagesTimers(null);
   });
-  const long = "Which deployment plan should the first version use, and on which day?";
+  const long = "Which *deployment* plan should the first version use, and on which day?";
+  const plain = "Which deployment plan should the first version use, and on which day?";
   const copied = [];
   const Component = h.load("client/components/my-messages-unanswered.tsx").MyMessagesUnanswered;
   const props = {
@@ -2127,7 +2147,9 @@ test("without navigation a row copies the full first-question title", async t =>
   const tree = h.draw({ type: Component, props });
   const row = h.nodes(tree, node => node.props.testID === "my-messages-unanswered-row")[0];
   row.props.onPress();
-  assert.deepEqual(copied, [long], "the copy holds the whole title, not the shortened row preview");
+  assert.deepEqual(copied, [plain], "the copy holds the whole plain title, not the shortened row preview");
+  const preview = h.nodes(row, node => node.type === "Text" && node.props.numberOfLines === 1).at(-1);
+  assert.equal(preview.props.children, `${plain.slice(0, 60)}…`);
 });
 
 test("the narrow layout keeps the block at the top without changing the page mode", async t => {
