@@ -6,7 +6,7 @@ import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
-import { composerQueueAgent, noteComposerAnswerStatus, withdrawQueuedAnswer } from "../option-session";
+import { composerQueueAgent, noteComposerAnswerStatus, recheckUnconfirmedQueuedAnswer, withdrawQueuedAnswer } from "../option-session";
 import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
@@ -139,6 +139,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const cardVisible = !!session && session.at === at && !session.dismissed && !session.superseded
     && (session.resumed || !!getOptionSession(agentId, at))
     && (!!queue || !answerCardHiddenWhileAgentRuns(session, status, queueSupported));
+  const restoredQueue = session?.sendState === "queued" && session.restoredSendCheck === true;
+  useEffect(() => {
+    if (cardVisible) recheckUnconfirmedQueuedAnswer(agentId, at);
+  }, [agentId, at, cardVisible, restoredQueue]);
   const conversationDecisions = useDecisionsForAgent(cardVisible ? agentId : null, at, agentActivity?.lastActivityAt ?? null);
   const showContext = context !== null && preferences.showAnswerContext !== false;
   // The queue screen keeps its own footer and header; the conversation line belongs to the card.

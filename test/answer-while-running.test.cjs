@@ -1,6 +1,8 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
+const oldDraftSchema = require("./fixtures/answer-draft-549b499.cjs");
 
 const agentId = "queue-agent";
 const workspaceId = "queue-workspace";
@@ -20,7 +22,7 @@ function fixture(t, options = {}) {
   const question = options.reply ?? reply;
   const state = {
     entries: [item("assistant_message", question, at)], rows: [{ ...row, replyText: question }], queue: [], queueError: null, sendError: null,
-    omitQueuedItem: false, withdrawReason: null,
+    omitQueuedItem: false, withdrawReason: null, timelineReads: 0, timelineError: null,
   };
   const sends = [], withdrawals = [], registrations = [];
   const queue = {
@@ -42,7 +44,11 @@ function fixture(t, options = {}) {
     id: agentId, ...(options.support === "missing" ? {} : { queue }),
     refresh: async () => ({ agent: snapshot }),
     timeline: {
-      refetch: async () => ({ agentId, agent: snapshot, entries: state.entries, hasOlder: false }),
+      refetch: async () => {
+        state.timelineReads++;
+        if (state.timelineError) throw state.timelineError;
+        return { agentId, agent: snapshot, entries: state.entries, hasOlder: false };
+      },
       subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
     },
     async send(text, sendOptions) {
@@ -67,7 +73,9 @@ function fixture(t, options = {}) {
     presentationHost: {
       rpc: async (contract, input) => {
         if (contract.name === "answers.sent") { registrations.push(input); return { accepted: true }; }
-        return { status: "ready", revision: "0", values: { preferences: { sendHold: options.hold ?? false }, legacyMigrated: true } };
+        return { status: "ready", revision: "0", values: { preferences: {
+          sendHold: options.hold ?? false, showAnswerReceipt: options.receipt,
+        }, legacyMigrated: true } };
       },
     },
   });
@@ -103,7 +111,7 @@ function fixture(t, options = {}) {
     state.entries.push(item("user_message", sends.at(-1).text, Date.now(), { clientMessageId: identity }));
   };
   t.after(() => { h.unmount(); h.dispose(); store.abortSendHolds(); });
-  return { store, one, copy, press, settle, sends, state, snapshot, pill, withdrawals, registrations, deliver };
+  return { store, one, copy, press, settle, sends, state, snapshot, pill, withdrawals, registrations, deliver, close: h.unmount, load: h.load };
 }
 
 test("the running composer queues once, ignores other human messages, and only then shows a receipt", async t => {
@@ -171,6 +179,134 @@ for (const readback of ["failed", "wrong ID"]) {
     assert.equal(f.sends.length, 1);
   });
 }
+
+async function sendWithFailedQueueRead(f) {
+  await f.settle();
+  f.press("option-row-A");
+  f.state.queueError = new Error("Offline");
+  f.state.omitQueuedItem = true;
+  f.press("option-send");
+  await f.settle();
+  assert.equal(f.copy("option-send-unconfirmed"), "The last send may not have gone through.");
+  assert.equal(f.one("option-send"), undefined);
+}
+
+test("ending the turn confirms the exact queued message from the timeline even if the queue is unreadable", async t => {
+  const f = fixture(t);
+  await sendWithFailedQueueRead(f);
+  f.deliver();
+  f.snapshot.status = "idle";
+  await f.settle();
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "sent");
+  assert.match(f.pill(), /^Sent/);
+  assert.equal(f.sends.length, 1);
+});
+
+test("ending the turn with no matching message in the timeline or queue allows a same-ID resend", async t => {
+  const f = fixture(t);
+  await sendWithFailedQueueRead(f);
+  f.deliver("different-message");
+  f.state.queueError = null;
+  f.snapshot.status = "idle";
+  await f.settle();
+  assert.equal(f.one("option-send")?.props.disabled, false);
+  assert.equal(f.copy("option-send-unconfirmed"), "The last send may not have gone through. You can send again.");
+  assert.equal(f.one("option-answered"), undefined);
+  const resend = f.one("option-send").props.onPress;
+  resend();
+  resend();
+  await f.settle();
+  assert.deepEqual(f.sends.map(send => [send.text, send.activeTurnBehavior, send.messageId]), [
+    ["1A", "queue", f.sends[0].messageId], ["1A", "interrupt", f.sends[0].messageId],
+  ]);
+});
+
+test("ending the turn checks the timeline but keeps the card locked if the queue is still unreadable", async t => {
+  const f = fixture(t);
+  await sendWithFailedQueueRead(f);
+  const reads = f.state.timelineReads;
+  f.snapshot.status = "idle";
+  await f.settle();
+  assert.ok(f.state.timelineReads > reads);
+  assert.equal(f.copy("option-send-unconfirmed"), "The last send may not have gone through.");
+  assert.equal(f.one("option-send"), undefined);
+  assert.equal(f.one("option-answered"), undefined);
+  await f.store.sendAnswer(agentId, at);
+  assert.equal(f.sends.length, 1);
+});
+
+test("reopening the same card rechecks an unconfirmed queue without waiting for the turn to end", async t => {
+  const f = fixture(t);
+  await sendWithFailedQueueRead(f);
+  f.close();
+  f.state.queueError = null;
+  await f.settle();
+  assert.equal(f.one("option-send")?.props.disabled, false);
+  f.state.omitQueuedItem = false;
+  f.press("option-send");
+  await f.settle();
+  assert.deepEqual(f.sends.map(send => [send.activeTurnBehavior, send.messageId]), [
+    ["queue", f.sends[0].messageId], ["queue", f.sends[0].messageId],
+  ]);
+  assert.equal(f.copy("option-queue-status"), "Queued");
+});
+
+test("an empty recovery queue does not unlock the card when the timeline cannot be checked", async t => {
+  const f = fixture(t);
+  await sendWithFailedQueueRead(f);
+  const reads = f.state.timelineReads;
+  f.state.queueError = null;
+  f.state.timelineError = new Error("Offline");
+  f.snapshot.status = "idle";
+  await f.settle();
+  assert.ok(f.state.timelineReads > reads);
+  assert.equal(f.copy("option-send-unconfirmed"), "The last send may not have gone through.");
+  assert.equal(f.one("option-send"), undefined);
+  assert.equal(f.one("option-answered"), undefined);
+});
+
+test("the Answer queue reuses the recovered ID on an idle resend", async t => {
+  const f = fixture(t, { screen: true });
+  await sendWithFailedQueueRead(f);
+  f.state.queueError = null;
+  f.snapshot.status = "idle";
+  await f.settle();
+  assert.equal(f.one("option-send")?.props.disabled, false);
+  f.press("option-send");
+  await f.settle();
+  assert.deepEqual(f.sends.map(send => [send.activeTurnBehavior, send.messageId]), [
+    ["queue", f.sends[0].messageId], ["interrupt", f.sends[0].messageId],
+  ]);
+  assert.match(f.copy("answer-queue-receipt"), /Sent to Planning/);
+});
+
+test("the recovered queue ID survives a reload and held retry without receipt tracking", async t => {
+  const drafts = new Map();
+  const f = fixture(t, { drafts });
+  await sendWithFailedQueueRead(f);
+  f.state.queueError = null;
+  f.snapshot.status = "idle";
+  await f.settle();
+  t.mock.timers.tick(0);
+  await f.settle();
+  const draft = drafts.get(f.store.answerDraftKey(agentId, at));
+  assert.equal(draft?.queueRetryMessageId, f.sends[0].messageId);
+  f.close();
+  f.store.abortSendHolds();
+
+  const reloaded = fixture(t, { drafts, keepTimers: true, status: "idle", receipt: false, hold: true });
+  await reloaded.settle();
+  assert.equal(reloaded.copy("option-send-unconfirmed"), "The last send may not have gone through. You can send again.");
+  reloaded.press("option-send");
+  reloaded.press("option-hold-undo");
+  reloaded.press("option-send");
+  assert.deepEqual(reloaded.sends, []);
+  reloaded.press("option-hold-send");
+  await reloaded.settle();
+  assert.deepEqual(reloaded.sends.map(send => [send.text, send.activeTurnBehavior, send.messageId]), [
+    ["1A", "interrupt", f.sends[0].messageId],
+  ]);
+});
 
 test("queue disappearance with a different timeline message ID does not confirm delivery", async t => {
   const f = fixture(t);
@@ -312,7 +448,28 @@ test("a partial answer keeps its message text and shares the running card's undo
   assert.equal(f.copy("option-send-answered"), "Queue answered (1/2)");
 });
 
-test("a reloaded queued draft checks the same host ID without sending again", async t => {
+test("a newly queued draft preserves its pending ID, text, and send phase in the old schema", async t => {
+  const drafts = new Map();
+  const f = fixture(t, { drafts });
+  await f.settle();
+  f.press("option-row-B");
+  f.press("option-send");
+  await f.settle();
+  t.mock.timers.tick(0);
+  await f.settle();
+  const key = f.store.answerDraftKey(agentId, at);
+  const schemaPath = process.env.CLEAR_CHAT_TEST_OLD_SETTINGS;
+  const parsed = schemaPath
+    ? createTsModules().load(schemaPath).presentationSettings.schema.parse({ answerDrafts: Object.fromEntries(drafts) }).answerDrafts[key]
+    : oldDraftSchema(f.load("shared/answer-outcome.ts")).safeParse(drafts.get(key)).data;
+  assert.equal(parsed?.pendingSendMessageId, f.sends[0].messageId);
+  assert.equal(parsed.pendingSendText, "1B");
+  assert.equal(parsed.pendingSendPhase, "sending");
+  assert.equal(parsed.interruptedSend, true);
+  assert.equal(parsed.pendingSendQueued, undefined);
+});
+
+for (const legacy of [false, true]) test(`a reloaded ${legacy ? "legacy" : "new"} queued draft checks the same host ID without sending again`, async t => {
   const drafts = new Map();
   const original = fixture(t, { drafts });
   await original.settle();
@@ -321,10 +478,16 @@ test("a reloaded queued draft checks the same host ID without sending again", as
   await original.settle();
   t.mock.timers.tick(0);
   await original.settle();
-  const draft = drafts.get(original.store.answerDraftKey(agentId, at));
-  assert.equal(draft.pendingSendPhase, "queued");
+  const key = original.store.answerDraftKey(agentId, at);
+  const draft = drafts.get(key);
+  assert.equal(draft.pendingSendPhase, "sending");
+  assert.equal(draft.pendingSendQueued, true);
   assert.equal(draft.pendingSendMessageId, original.sends[0].messageId);
   original.store.abortSendHolds();
+  if (legacy) {
+    const { pendingSendQueued, ...rest } = draft;
+    drafts.set(key, { ...rest, pendingSendPhase: "queued" });
+  }
 
   const reloaded = fixture(t, { drafts, keepTimers: true });
   reloaded.state.queue = original.state.queue;

@@ -10,7 +10,7 @@ import { canQueueAnswer, checkAnswerQueueSupport, useAnswerQueueSupport } from "
 import { messages } from "../messages";
 import {
   cancelQueueSendHold, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, optionSessionVersion, publishAssistantReply,
-  resumeQueuedAnswer, subscribeOptionSession, useOptionSession, type GuardedOptionSender,
+  recheckUnconfirmedQueuedAnswer, resumeQueuedAnswer, subscribeOptionSession, useOptionSession, type GuardedOptionSender,
 } from "../option-session";
 import { useEnhancerPreferences } from "../preferences";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
@@ -169,6 +169,11 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
   const ready = load.status === "ready" && load.row === row;
   const rawBlock = agentUpdate?.row === row ? agentUpdate.block
     : (running ?? (ready && load.reply.running)) ? "running" : null;
+  const previousBlock = React.useRef<AgentBlock>(null);
+  React.useEffect(() => {
+    if (previousBlock.current === "running" && rawBlock === null) recheckUnconfirmedQueuedAnswer(agentId, askedAt);
+    previousBlock.current = rawBlock;
+  }, [agentId, askedAt, rawBlock]);
   const queueSupported = useAnswerQueueSupport(ready ? load.handle : null, rawBlock === "running");
   const queueing = rawBlock === "running" && queueSupported;
   const blocked = queueing ? null : rawBlock;
@@ -269,7 +274,7 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
   const isCurrent = () => ready && lifecycle.mounted && !lifecycle.retired && !lifecycle.missingFromScan
     && getOptionSessionAt(agentId, askedAt)?.replyText === load.reply.text;
 
-  const send: GuardedOptionSender = async (text, queueAnswer) => {
+  const send: GuardedOptionSender = async (text, queueAnswer, retryMessageId) => {
     const checkFailure = () => new AnswerNotDispatchedError(t("answerQueue.checkFailed"));
     if (!ready || lifecycle.retired || lifecycle.missingFromScan) throw checkFailure();
     const { handle, reply } = load;
@@ -296,7 +301,7 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
         await queueAnswer(handle);
       } else {
         // Keep the card's provenance without registering this screen's send for a turn receipt.
-        const messageId = answerMessageId(askedAt);
+        const messageId = retryMessageId ?? answerMessageId(askedAt);
         await (messageId ? handle.send(text, { messageId, activeTurnBehavior: "interrupt" }) : handle.send(text));
       }
     } finally {
