@@ -24,6 +24,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import type { DecisionRecord } from "./decision-ledger";
+import { historyUtteranceKey, indexPlainCardAnswers } from "./history-card-answer";
 import { historyDecisionSchema, type HistoryDecision } from "./history-rpc";
 
 /**
@@ -75,6 +76,8 @@ export const historySearchHitSchema = z.object({
   matchLength: z.number().int().positive(),
   /** Present for a decision hit, so the screen can draw the decision's own fields. */
   decision: historyDecisionSchema.optional(),
+  /** The complete utterance was a plain answer with card-send evidence in the ledger. */
+  cardAnswer: z.literal(true).optional(),
   /**
    * For a decision hit: which of its two searched fields the snippet came from. Null for a
    * message hit. The screen uses it to avoid printing the matched title a second time.
@@ -340,7 +343,7 @@ interface RankedHit {
 export interface SearchCollector {
   addMessage(message: SearchMessageSource): void;
   addDecision(decision: SearchDecisionSource): void;
-  finish(): { total: number; results: HistorySearchHit[]; truncated: boolean; matchMs: number };
+  finish(cardDecisions?: readonly DecisionRecord[]): { total: number; results: HistorySearchHit[]; truncated: boolean; matchMs: number };
 }
 
 export function createSearchCollector(
@@ -359,6 +362,7 @@ export function createSearchCollector(
   const textToMessageKey = new Map<string, string>();
   /** Exact-content identity, used only to merge a copy that has no host id with one that does. */
   const contentKeys = new Map<string, { key: string; hasId: boolean }>();
+  const ambiguousAnswerKeys = new Set<string>();
   const instantOrdinals = new Map<string, number>();
   const decisionIds = new Set<string>();
   const decisionTexts = new Set<string>();
@@ -454,6 +458,7 @@ export function createSearchCollector(
         const key = idKey ?? `${instant}\u0000${ordinal}`;
         if (messageKeys.has(key)) return;
         if (!textMatches(message.text, foldedQuery)) return;
+        if (prior) ambiguousAnswerKeys.add(textKey);
         messageKeys.add(key);
         if (!textToMessageKey.has(textKey)) textToMessageKey.set(textKey, key);
         contentKeys.set(contentKey, { key, hasId: idKey !== null });
@@ -475,9 +480,17 @@ export function createSearchCollector(
         matchTime += performance.now() - started;
       }
     },
-    finish() {
+    finish(cardDecisions) {
       const started = performance.now();
       const results: HistorySearchHit[] = [];
+      const candidates = new Map<string, RankedHit>();
+      if (cardDecisions?.length) for (const hit of top) {
+        if (!ambiguousAnswerKeys.has(utteranceTextKey(hit.agentId, hit.at, hit.text))
+          && (hit.kind === "message" || textMatches(hit.text, foldedQuery))) {
+          candidates.set(historyUtteranceKey(hit), hit);
+        }
+      }
+      const cardAnswers = indexPlainCardAnswers([...candidates.values()], cardDecisions ?? []);
       for (const entry of top) {
         let matched = searchSnippet(entry.matchedText, foldedQuery);
         if (!matched) {
@@ -501,6 +514,7 @@ export function createSearchCollector(
           matchLength: matched.matchLength,
           matchedField: entry.matchedField,
           ...(entry.decision === null ? {} : { decision: entry.decision }),
+          ...(cardAnswers.has(historyUtteranceKey(entry)) ? { cardAnswer: true as const } : {}),
         });
       }
       matchTime += performance.now() - started;

@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { DecisionRecord } from "../shared/decision-ledger";
+import { hasCardSendEvidence } from "../shared/history-card-answer";
 import type { HistoryDecision } from "../shared/history-rpc";
 import { historyDayRpc, historyDaysRpc } from "../shared/history-rpc";
 import { previousDayKey } from "../shared/local-day";
@@ -323,6 +324,7 @@ function decisionsOnDay(
       optionText: record.optionText,
       note: record.note,
       source: record.source,
+      ...(hasCardSendEvidence(record) ? { cardSent: true as const } : {}),
       unmatched: record.unmatched,
       text: record.text,
     }));

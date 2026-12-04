@@ -2,6 +2,7 @@ import React from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { useAgent, usePaseo, useRpc, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PaseoAgentHandle } from "@getpaseo/client";
+import { answerMessageId } from "../../shared/answer-outcome";
 import { historyUnansweredRpc, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
 import { messages } from "../messages";
@@ -263,7 +264,9 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
     }
     if (lifecycle.retired || lifecycle.blocked || lifecycle.missingFromScan) throw new Error(t("answerQueue.checkFailed"));
     lifecycle.dispatching = true;
-    try { await handle.send(text); }
+    // Keep the card's provenance without registering the queue send for a turn receipt.
+    const messageId = answerMessageId(askedAt);
+    try { await (messageId ? handle.send(text, { messageId }) : handle.send(text)); }
     catch (error) { lifecycle.dispatching = false; throw error; }
   };
 

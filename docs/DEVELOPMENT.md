@@ -218,6 +218,12 @@ The week reads the same `history.day` method the day list already uses, once per
 An empty settled week says nothing has been decided and disables both copy controls.
 
 Known limits: the week is assembled from up to seven day reads, so moving between weeks costs up to seven archive reads; the exports carry only what the day answers returned, so a failed day or a conversation the day read could not reach is missing from the copy while the panel says the list may be short; Markdown flattens line breaks; the CSV header stays in English because the column names are a fixed contract; a decision whose question could not be matched keeps its letter and note and leaves the question and option empty.
+## What I said rows
+
+The calendar's **Fold answer-card answers** switch defaults on and saves to host settings. A folded row represents one original message, and Copy always uses that message's text. The calendar requires a settled day and ledger rows that match the conversation, timestamp, and exact text. The whole body must match the plain selected labels, with no notes or written answers. The ledger's existing `source` describes the text layout, so folding also requires a card-send ID. The Answer queue sends one without registering a turn receipt. Older or untracked sends without a retained ID, days outside known ledger coverage, and ambiguous duplicate messages remain unfolded. Search keeps the literal match and labels proven plain answers without folding results.
+
+Calendar, fallback Today, and search rows keep the full conversation title in the accessible label. Copy and Quote keep separate touch targets and are revealed across the whole row by hover or keyboard focus on wide web layouts. Compact and native layouts show them continuously. The calendar's decision count is separate from the message heat level.
+
 ## Answer receipt
 
 `client/answer-receipt.ts` keeps one line where the answer button was. Until a turn outcome is recorded, the receipt follows the agent snapshot's status and activity after the card's confirmed send. An agent that was already running when the answer left is not counted as a pickup. The pickup hides after ten seconds. The quiet receipt says only that there has been no new activity and offers **Open conversation**. All cards share one deadline timer. Dismissing the receipt leaves it hidden, and a newer answer card still takes the pill. Switching the receipt off hides it and stops tagging new sends for outcomes.

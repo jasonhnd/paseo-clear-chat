@@ -140,6 +140,8 @@ export interface DecisionRow {
 export interface DecisionRecord extends DecisionRow {
   /** Stable identity: conversation, message and question number. Never the text. */
   key: string;
+  /** The timeline carried a card-send client ID separately from its own message ID. */
+  cardSent?: true;
 }
 
 export interface ExchangeInput {

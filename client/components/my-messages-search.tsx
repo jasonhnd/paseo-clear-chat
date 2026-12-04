@@ -8,7 +8,7 @@ import type { Translate } from "../translation";
 import { formatDayLabel } from "../my-messages-calendar-labels";
 import { nowMs } from "../my-messages-clock";
 import type { MyMessagesSearchState } from "../my-messages-search";
-import { MyMessagesRowActions } from "./my-messages-row-actions";
+import { MyMessagesRowActions, MyMessagesRowSurface } from "./my-messages-row-actions";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
 /**
@@ -98,6 +98,7 @@ export interface MyMessagesSearchResultsProps {
   t: Translate;
   locale: string;
   compact: boolean;
+  wideWeb: boolean;
   untitled: string;
   onOpen(hit: HistorySearchHit): void;
   onJumpDay(at: number): void;
@@ -106,7 +107,7 @@ export interface MyMessagesSearchResultsProps {
 }
 
 export function MyMessagesSearchResults({
-  state, tokens, t, locale, compact, untitled, onOpen, onJumpDay, onCopy, onQuote,
+  state, tokens, t, locale, compact, wideWeb, untitled, onOpen, onJumpDay, onCopy, onQuote,
 }: MyMessagesSearchResultsProps) {
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
@@ -183,6 +184,7 @@ export function MyMessagesSearchResults({
             t={t}
             locale={locale}
             compact={compact}
+            wideWeb={wideWeb}
             untitled={untitled}
             body={body}
             muted={muted}
@@ -200,6 +202,7 @@ export function MyMessagesSearchResults({
 }
 
 interface SearchResultRowProps {
+  wideWeb: boolean;
   hit: HistorySearchHit;
   tokens: ExtendedThemeTokens;
   t: Translate;
@@ -217,7 +220,7 @@ interface SearchResultRowProps {
 }
 
 function SearchResultRow({
-  hit, tokens, t, locale, compact, untitled, body, muted, small, hitStyle,
+  hit, tokens, t, locale, compact, wideWeb, untitled, body, muted, small, hitStyle,
   onOpen, onJumpDay, onCopy, onQuote,
 }: SearchResultRowProps) {
   const title = hit.title?.trim() ? hit.title : untitled;
@@ -229,11 +232,14 @@ function SearchResultRow({
   const end = Math.max(start, Math.min(start + hit.matchLength, hit.snippet.length));
   const decision = hit.kind === "decision" ? hit.decision : undefined;
   const option = decision && !decision.unmatched ? decision.optionText ?? "" : "";
+  const answerTag = hit.cardAnswer ? t("myMessages.search.cardAnswerTag") : null;
   return (
-    <View
+    <MyMessagesRowSurface
       testID="my-messages-search-result"
+      revealOnInteraction={wideWeb}
       style={{
-        paddingVertical: 8,
+        paddingTop: 6,
+        paddingBottom: 4,
         paddingHorizontal: compact ? 8 : 10,
         borderRadius: 8,
         backgroundColor: tokens.surface1,
@@ -241,7 +247,7 @@ function SearchResultRow({
         borderColor: tokens.borderSubtle,
         gap: 4,
       }}
-    >
+    >{actionsVisible => <>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
         <Pressable
           testID="my-messages-search-date"
@@ -261,7 +267,7 @@ function SearchResultRow({
         >
           <Text style={small}>{dateLabel}</Text>
         </Pressable>
-        <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{title}</Text>
+        <Text testID="my-message-title" style={{ ...muted, flex: 1 }} numberOfLines={1} ellipsizeMode="tail">{title}</Text>
         {decision ? (
           <Text
             testID="my-messages-search-decision-tag"
@@ -279,36 +285,41 @@ function SearchResultRow({
           </Text>
         ) : null}
       </View>
-      <Pressable
-        testID="my-messages-search-open"
-        accessibilityRole="button"
-        accessibilityLabel={`${title}, ${dateLabel}, ${hit.snippet}`}
-        accessibilityHint={t("myMessages.screenOpenHint")}
-        onPress={() => onOpen(hit)}
-        style={{ gap: 3 }}
-      >
-        <Text testID="my-messages-search-snippet" style={body} numberOfLines={3}>
-          {hit.snippet.slice(0, start)}
-          <Text testID="my-messages-search-hit" style={hitStyle}>{hit.snippet.slice(start, end)}</Text>
-          {hit.snippet.slice(end)}
-        </Text>
-        {decision?.questionTitle?.trim() && hit.matchedField !== "questionTitle" ? (
-          <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>{decision.questionTitle.trim()}</Text>
-        ) : null}
-        {decision && option && hit.matchedField !== "optionText" ? (
-          <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>
-            {t("myMessages.decisions.choice", { letter: decisionLetterLabel(decision), text: option })}
+      <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 4 }}>
+        <Pressable
+          testID="my-messages-search-open"
+          accessibilityRole="button"
+          accessibilityLabel={[title, dateLabel, hit.snippet, answerTag].filter(Boolean).join(", ")}
+          accessibilityHint={t("myMessages.screenOpenHint")}
+          onPress={() => onOpen(hit)}
+          style={{ flex: 1, minWidth: 0, gap: 3, alignSelf: "center" }}
+        >
+          <Text testID="my-messages-search-snippet" style={body} numberOfLines={3}>
+            {hit.snippet.slice(0, start)}
+            <Text testID="my-messages-search-hit" style={hitStyle}>{hit.snippet.slice(start, end)}</Text>
+            {hit.snippet.slice(end)}
           </Text>
-        ) : null}
-      </Pressable>
-      <MyMessagesRowActions
-        copyLabel={t("myMessages.copy")}
-        quoteLabel={t("myMessages.quote")}
-        onCopy={() => onCopy(hit)}
-        onQuote={() => onQuote(hit)}
-        labelStyle={muted}
-        borderColor={tokens.border}
-      />
-    </View>
+          {answerTag ? <Text testID="my-messages-search-card-answer" style={{ ...small, color: tokens.accent }}>
+            {answerTag}
+          </Text> : null}
+          {decision?.questionTitle?.trim() && hit.matchedField !== "questionTitle" ? (
+            <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>{decision.questionTitle.trim()}</Text>
+          ) : null}
+          {decision && option && hit.matchedField !== "optionText" ? (
+            <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>
+              {t("myMessages.decisions.choice", { letter: decisionLetterLabel(decision), text: option })}
+            </Text>
+          ) : null}
+        </Pressable>
+        <MyMessagesRowActions
+          copyLabel={t("myMessages.copy")}
+          quoteLabel={t("myMessages.quote")}
+          onCopy={() => onCopy(hit)}
+          onQuote={() => onQuote(hit)}
+          labelStyle={muted}
+          visible={actionsVisible}
+        />
+      </View>
+    </>}</MyMessagesRowSurface>
   );
 }

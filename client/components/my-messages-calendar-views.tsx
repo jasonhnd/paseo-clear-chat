@@ -722,20 +722,24 @@ export function CalendarMonthView({
             const level = countsKnown ? countLevel(count, thresholds) : 0;
             // A decision mark is about what the person settled, not how much they typed, so it
             // is a separate dot and never a step of the heat scale.
-            const hasDecision = (decisionDays[day] ?? 0) > 0;
+            const decisionCount = decisionDays[day] ?? 0;
+            const hasDecision = decisionCount > 0;
             const selected = day === selectedDay;
             const isToday = day === today;
             const disabled = !selectableDay(day, firstDay, today);
             const focused = day === focusedDay;
             const showFocus = focused && keysVisible;
             const column = weekdayIndexMondayFirst(Number(day.slice(0, 4)), Number(day.slice(5, 7)), Number(day.slice(8, 10)));
-            const label = countsKnown
+            const dayLabel = formatDayLabel(locale, day);
+            const baseLabel = countsKnown
               ? count > 0
                 ? count === 1
-                  ? t("myMessages.calendar.dayCellLabelOne", { date: formatDayLabel(locale, day) })
-                  : t("myMessages.calendar.dayCellLabel", { date: formatDayLabel(locale, day), count })
-                : t("myMessages.calendar.dayCellEmpty", { date: formatDayLabel(locale, day) })
-              : formatDayLabel(locale, day);
+                  ? t("myMessages.calendar.dayCellLabelOne", { date: dayLabel })
+                  : t("myMessages.calendar.dayCellLabel", { date: dayLabel, count })
+                : t("myMessages.calendar.dayCellEmpty", { date: dayLabel })
+              : dayLabel;
+            const decisionSuffix = !hasDecision ? "" : ` · ${decisionCount === 1
+              ? t("myMessages.calendar.dayDecisionOne") : t("myMessages.calendar.dayDecisionCount", { count: decisionCount })}`;
             const quietDay = countsKnown && count === 0 && !disabled;
             const heatFill = quietDay ? emptyFill : palette.backgrounds[level] ?? tokens.surface1;
             const wash = quietDay ? null : palette.washes[level] ?? null;
@@ -744,16 +748,14 @@ export function CalendarMonthView({
             const dot = isToday ? todayMark(flatHeat, tokens) : null;
             const focus = focused ? markerRing(flatHeat, page, tokens) : null;
             const showTooltip = countsKnown && tooltipDay === day;
-            const tooltip = count === 1
-              ? t("myMessages.calendar.dayTooltipOne", { date: formatDayLabel(locale, day) })
-              : t("myMessages.calendar.dayTooltip", { date: formatDayLabel(locale, day), count });
+            const tooltipAt = (date: string) => count === 1
+              ? t("myMessages.calendar.dayTooltipOne", { date })
+              : t("myMessages.calendar.dayTooltip", { date, count });
             const shortDate = formatMonthDay(locale, day);
             const bubbleLabel = fittingBubbleLabel([
-              tooltip,
-              count === 1
-                ? t("myMessages.calendar.dayTooltipOne", { date: shortDate })
-                : t("myMessages.calendar.dayTooltip", { date: shortDate, count }),
-              t("myMessages.calendar.dayTooltipShort", { date: shortDate, count }),
+              tooltipAt(dayLabel) + decisionSuffix,
+              tooltipAt(shortDate) + decisionSuffix,
+              ...(hasDecision ? [] : [t("myMessages.calendar.dayTooltipShort", { date: shortDate, count })]),
             ], tokens, rowWidth);
             // The first row's card would reach above the top of the bounded column, where the
             // column clips it; it opens downward instead. Only the narrow layout has that
@@ -765,7 +767,7 @@ export function CalendarMonthView({
                 <Pressable
                   testID="my-messages-calendar-cell"
                   accessibilityRole="button"
-                  accessibilityLabel={label}
+                  accessibilityLabel={baseLabel + decisionSuffix}
                   accessibilityState={{ selected, disabled }}
                   disabled={disabled}
                   focusable
@@ -826,7 +828,7 @@ export function CalendarMonthView({
                 {showTooltip ? (
                   <>
                     <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(column, 7, rowWidth, tokens, bubbleLabel, below)}>
-                      <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + 4 }}>{bubbleLabel}</Text>
+                      <Text numberOfLines={hasDecision ? undefined : 1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + 4 }}>{bubbleLabel}</Text>
                     </View>
                     <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens, below)} />
                   </>
