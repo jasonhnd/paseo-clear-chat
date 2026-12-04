@@ -5,14 +5,17 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const first = "1) Which rollout?\nA Blue-green\nB Canary\n\n2) Which database?\nA Postgres\nB SQLite\n\nReply with a letter for each.";
 const second = "1) Which region?\nA East\nB West\n\nReply with a letter.";
 const third = "1) Which release?\nA Stable\nB Preview\n\nReply with a letter.";
+const prose = "Thanks. I will use whatever you pick.";
 
 function fixture(t, options = {}) {
-  const agents = { a: { status: "idle" } };
+  const agents = { a: { status: "idle", cwd: options.lastDecision ? "test-project" : undefined } };
   const h = createToolHarness("web", {
     locale: options.locale ?? "en", agents, storeRedraw: true, mountClient: false,
     preferences: { sendHold: options.sendHold ?? false, textScale: options.textScale ?? 1 },
   });
   const session = h.load("client/option-session.ts");
+  const lastDecision = h.load("client/last-decision.ts");
+  if (options.lastDecision) lastDecision.setLastDecisionReader(async () => ({ matches: [options.lastDecision] }));
   const { AnswerPillContent } = h.load("client/components/answer-pill-content.tsx");
   const data = new Map();
   session.setAnswerDraftStore({
@@ -41,6 +44,7 @@ function fixture(t, options = {}) {
     h.unmount();
     session.setOptionSender(null);
     session.setAnswerDraftStore(null);
+    lastDecision.setLastDecisionReader(null);
     h.dispose();
   });
   publish(10, first);
@@ -243,4 +247,78 @@ test("the composer pill still shows the newest card's count and label", async t 
   assert.equal(buttons.length, 1);
   assert.equal(buttons[0].label, "Answer card 0/1");
   assert.equal(buttons[0].title, "Answer card · 0/1 answered");
+});
+
+test("an ordinary assistant reply leaves the open card editable without a switch line", async t => {
+  const f = fixture(t);
+  f.press("option-row-B");
+  f.publish(20, prose);
+  assert.match(f.view(), /Which rollout/, "an open card does not go blank after prose");
+  assert.equal(f.byId("option-show-newer"), undefined);
+  assert.equal(f.byId("option-receipt"), undefined);
+  assert.equal(f.byId("option-row-B").props.accessibilityState.selected, true);
+  f.press("option-question-1");
+  f.press("option-row-A");
+  f.press("option-send");
+  await new Promise(setImmediate);
+  assert.deepEqual(f.sends, [["a", "1B 2A"]]);
+});
+
+test("a newer card followed by prose leaves the open card editable and Show it still works", t => {
+  const f = fixture(t);
+  f.press("option-row-B");
+  f.publish(20, second);
+  f.publish(30, prose);
+  assert.match(f.view(), /Which rollout/, "prose does not hide the kept card when a newer card is waiting");
+  assert.equal(f.h.text(f.byId("option-show-newer")), "A newer question is waiting · Show it");
+  f.press("option-row-A");
+  assert.equal(f.session.getOptionSessionAt("a", 10).choices[0], "A");
+  f.press("option-show-newer");
+  assert.match(f.view(), /Which region/);
+  assert.equal(f.byId("option-show-newer"), undefined);
+  assert.equal(f.closes(), 0);
+});
+
+test("the kept card can return to the first question after a newer card arrives", t => {
+  const f = fixture(t);
+  f.press("option-row-B");
+  f.press("option-question-1");
+  f.publish(20, second);
+  assert.match(f.view(), /Which database/);
+  f.press("option-question-0");
+  assert.equal(f.session.getOptionSessionAt("a", 10).activeQuestion, 0, "the stepper still changes the kept card's question");
+  assert.match(f.view(), /Which rollout/);
+  assert.equal(f.byId("option-row-B").props.accessibilityState.selected, true);
+});
+
+test("the kept card can reuse the last decision after a newer card arrives", async t => {
+  const f = fixture(t, { lastDecision: {
+    questionIndex: 0, at: 1, agentId: "previous-conversation", title: "Earlier rollout",
+    letter: "A", optionText: "Canary", questionText: "Which rollout?",
+    options: [{ letter: "A", text: "Canary" }, { letter: "B", text: "Blue-green" }], note: null,
+  } });
+  await new Promise(setImmediate);
+  f.publish(20, second);
+  f.press("option-last-time-reuse");
+  assert.equal(f.session.getOptionSessionAt("a", 10).choices[0], "B", "reuse selects the matching option on the kept card");
+  assert.deepEqual(f.session.getOptionSessionAt("a", 20).choices, {});
+  assert.deepEqual(f.sends, []);
+});
+
+test("reopening after send shows the newest card even if the host kept the panel mounted", async t => {
+  const f = fixture(t);
+  f.press("option-row-B");
+  f.press("option-question-1");
+  f.press("option-row-A");
+  f.publish(20, second);
+  f.press("option-send");
+  await new Promise(setImmediate);
+  assert.deepEqual(f.sends, [["a", "1B 2A"]]);
+  assert.equal(f.closes(), 1);
+
+  // Simulate a host that hides the panel on close and renders the same instance on reopen.
+  f.draw();
+  assert.match(f.view(), /Which region/, "reopening the same mounted panel must not stay blank");
+  assert.equal(f.byId("option-show-newer"), undefined);
+  assert.equal(f.closes(), 1);
 });

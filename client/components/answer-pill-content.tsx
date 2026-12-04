@@ -3,8 +3,9 @@ import { Pressable, Text, View } from "react-native";
 import * as pluginClient from "@getpaseo/plugin/client";
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { useAgent, useTranslation } from "@getpaseo/plugin/client";
-import { answerCardHiddenWhileAgentRuns, currentPillCard, useCurrentPillCard } from "../answer-pill";
-import { useLatestSentAnswer, useOptionSession } from "../option-session";
+import { currentAnswerCard, useCurrentAnswerCard } from "../answer-feed";
+import { answerCardHiddenWhileAgentRuns, useCurrentPillCard } from "../answer-pill";
+import { getOptionSessionAt, useLatestSentAnswer, useOptionSession } from "../option-session";
 import { messages } from "../messages";
 import { useEnhancerPreferences } from "../preferences";
 import { dismissAnswerReceipt, formatReceiptTime, useAnswerReceipt, type AnswerReceipt } from "../answer-receipt";
@@ -91,18 +92,24 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
   const agentId = props.context === "agent" ? props.agentId : null;
   const compact = props.layout?.compact === true;
   const newest = useCurrentPillCard(agentId ?? "");
+  const available = useCurrentAnswerCard(agentId ?? "");
   const [kept, setKept] = React.useState<{ agentId: string; workspaceId: string; at: number } | null>(null);
-  const keptAt = kept?.agentId === agentId && kept.workspaceId === props.workspaceId ? kept.at : undefined;
+  const released = React.useRef<typeof kept>(null);
+  const keptAt = kept !== released.current && kept?.agentId === agentId && kept.workspaceId === props.workspaceId ? kept.at : undefined;
+  // A prose reply can hide the pill without ending either answer card.
+  const newerAt = keptAt !== undefined && available && available.at > keptAt ? available.at : undefined;
   const at = keptAt ?? newest?.at;
   const session = useOptionSession(agentId ?? "", at);
-  const newestSession = useOptionSession(agentId ?? "", newest?.at);
+  const newestSession = useOptionSession(agentId ?? "", newest?.at ?? newerAt);
   const status = useAgent(agentId ?? "", agent => agent.status);
   const preferences = useEnhancerPreferences();
   const receiptAt = useLatestSentAnswer(agentId ?? "");
   const receipt = useAnswerReceipt(agentId ?? "", receiptAt ?? -1);
   const tokens = React.useMemo(() => buildThemeTokens(props.theme.colors, preferences), [props.theme, preferences]);
   const finished = keptAt !== undefined && (!session || session.dismissed || session.sendState === "sent");
-  const closeForNext = finished && newest !== null;
+  const keptEditable = keptAt !== undefined && !!session && !finished && !session.superseded
+    && !session.readOnly && session.followupStatus !== "ended";
+  const closeForNext = finished && newerAt !== undefined;
   const { onKeepingCardChange } = props;
   const keeping = keptAt !== undefined;
   React.useEffect(() => {
@@ -110,26 +117,30 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
     return () => onKeepingCardChange?.(false);
   }, [keeping, onKeepingCardChange]);
   React.useEffect(() => {
-    if (closeForNext) props.close();
-  }, [closeForNext, props.close]);
+    if (!closeForNext) return;
+    // Finish this close without drawing the next card in the outgoing panel. Release
+    // the kept card for the next render, even if the host never unmounts the content.
+    queueMicrotask(() => { released.current = kept; });
+    props.close();
+  }, [closeForNext, kept, props.close]);
   if (kept && keptAt === undefined) setKept(null);
-  if (!agentId) return null;
-  if (!newest) {
+  if (!agentId || closeForNext) return null;
+  if (!newest && !keptEditable && newerAt === undefined) {
     if (finished) setKept(null);
     if (!receipt || preferences.showAnswerReceipt === false) return null;
     return <AnswerReceiptPanel agentId={agentId} at={receiptAt!} receipt={receipt} tokens={tokens} close={props.close} />;
   }
-  if (closeForNext) return null;
   if (answerCardHiddenWhileAgentRuns(newestSession, status) || answerCardHiddenWhileAgentRuns(session, status)) {
     return <Text testID="option-pill-waiting" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), paddingVertical: 8 }}>{t("answerCard.waitingForReply")}</Text>;
   }
-  if (at === undefined || !session || newest.at < at) return null;
+  if (at === undefined || !session || (newest && newest.at < at)) return null;
   // Mounting the host panel starts a new view. Don't capture a card from the running placeholder.
   if (keptAt === undefined) setKept({ agentId, workspaceId: props.workspaceId, at });
-  const newerQuestion = newest.at > at ? <Pressable testID="option-show-newer" accessibilityRole="button"
+  const newerQuestion = newerAt !== undefined ? <Pressable testID="option-show-newer" accessibilityRole="button"
     onPress={() => {
-      const latest = currentPillCard(agentId, status);
-      if (latest && latest.at > at) setKept({ agentId, workspaceId: props.workspaceId, at: latest.at });
+      const latest = currentAnswerCard(agentId);
+      if (!latest || latest.at <= at || answerCardHiddenWhileAgentRuns(getOptionSessionAt(agentId, latest.at), status)) return;
+      setKept({ agentId, workspaceId: props.workspaceId, at: latest.at });
     }} style={{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}>
     <Text style={{ color: tokens.accent, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), textDecorationLine: "underline" }}>{t("answerCard.newerQuestion")}</Text>
   </Pressable> : undefined;
@@ -137,9 +148,9 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
     <Text testID="option-ended-message" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13) }}>{t("answerCard.endedMessage")}</Text>
     {newerQuestion}
   </View> : null;
-  const card = <OptionCard key={at} agentId={agentId} at={at} tokens={tokens} surface="popover" compact={compact}
+  const card = <OptionCard key={at} agentId={agentId} at={at} tokens={tokens} surface="popover" compact={compact} keptEditable={keptEditable}
     newerQuestion={session.readOnly ? undefined : newerQuestion}
-    onDock={!compact && !newerQuestion && props.onDock ? () => props.onDock?.(at) : undefined} />;
+    onDock={!compact && !newerQuestion && newest?.at === at && props.onDock ? () => props.onDock?.(at) : undefined} />;
   // Keep the action outside a read-only card's disabled accessibility subtree.
   return session.readOnly && newerQuestion ? <>{newerQuestion}{card}</> : card;
 }
