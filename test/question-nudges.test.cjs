@@ -180,7 +180,7 @@ test("nudge: 29:59 after the first notification sends nothing, 30:00 sends one",
   when.set(START + 10 * MINUTE + 30 * MINUTE);
   assert.equal((await instance.runOnce()).status, "sent");
   assert.equal(sent.length, 2, "30:00 is the reminder");
-  assert.equal(sent[1].open.agentId, "agent-a");
+  assert.equal(sent[1].open.params.agentId, "agent-a");
   assert.notEqual(sent[1].key, sent[0].key, "the reminder key must differ from the first key");
   assert.match(sent[1].key, /^n1:/);
   assert.equal(sent[1].title, "Still waiting for an answer");
@@ -214,7 +214,7 @@ test("nudge: two waiting conversations merge into one reminder naming the longes
   when.advance(30 * MINUTE);
   assert.equal((await instance.runOnce()).status, "sent");
   assert.equal(sent.length, 2, "one reminder covers both conversations");
-  assert.equal(sent[1].open.agentId, "agent-a", "the tap opens the conversation waiting longest");
+  assert.equal(sent[1].open.params.agentId, "agent-a", "the tap highlights the longest wait in the queue");
   assert.equal(sent[1].body, "Still 2 conversations waiting · longest 35 min");
 
   when.advance(MINUTE);

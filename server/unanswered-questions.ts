@@ -13,10 +13,10 @@ import {
   sortUnansweredRows,
   unansweredDirectoryCandidate,
   unansweredQuestionIn,
+  unansweredTimelineEntry,
   type UnansweredConversation,
   type UnansweredQuestionRow,
   type UnansweredQuestionsResult,
-  type UnansweredTimelineEntry,
 } from "../shared/unanswered-questions";
 import { classifyUserMessage } from "../shared/user-message-kind";
 import {
@@ -193,6 +193,7 @@ interface Loaded {
   reply: ReturnType<typeof unansweredQuestionIn>;
   /** Hash of the reply text that asked; identifies the reply with its instant. */
   replyFingerprint: string | null;
+  replyText?: string;
   /** The page was read and the answer is trustworthy for this poll. */
   checked: boolean;
 }
@@ -228,6 +229,9 @@ export interface UnansweredScanOptions {
   freshDirectory?: boolean;
   includeApprovals?: boolean;
   knownApprovalIds?: readonly string[];
+  /** The queue uses the whole live directory, independently of the recent-list cache. */
+  queue?: boolean;
+  queueUnchecked?: readonly string[];
 }
 
 /** One waiting conversation, with the identity of the reply that asked. */
@@ -337,10 +341,9 @@ function entryAt(entry: PageEntry): number {
  * directory's last user message (rule 4); the page's own timestamps and row split are not
  * part of the identity, because an ACP replay rewrites them.
  */
-function pageFingerprint(page: Page): Fingerprint {
+function pageFingerprint(page: Page, replyText: string | null): Fingerprint {
   const epoch = typeof page.epoch === "string" && page.epoch.length > 0 ? page.epoch : null;
   const last = page.entries[page.entries.length - 1];
-  const replyText = lastAssistantText(page);
   const replyHash = replyText === null ? null : textHash(replyText);
   if (!last) return { id: null, seq: 0, at: 0, count: 0, epoch, replyHash };
   return {
@@ -386,34 +389,6 @@ function sameFingerprint(left: Fingerprint, right: Fingerprint): boolean {
     && left.replyHash === right.replyHash;
 }
 
-/**
- * One page reduced to the rules' inputs. A system envelope on the assistant side is not the
- * model's words, so it is neither a reply nor a reply boundary; a machine envelope on the
- * user side is not the person speaking.
- */
-function pageEntries(page: Page): UnansweredTimelineEntry[] {
-  const entries: UnansweredTimelineEntry[] = [];
-  for (const entry of page.entries) {
-    const at = entryAt(entry);
-    const item = entry.item;
-    if (item.type === "assistant_message" && typeof item.text === "string") {
-      if (isSystemEnvelope(item.text)) {
-        entries.push({ kind: "other", at });
-        continue;
-      }
-      entries.push({ kind: "assistant", at, text: item.text });
-      continue;
-    }
-    if (item.type === "user_message" && typeof item.text === "string") {
-      const classified = classifyUserMessage(item.text);
-      entries.push({ kind: "user", at, text: classified.text, human: classified.kind === "human" });
-      continue;
-    }
-    entries.push({ kind: "other", at });
-  }
-  return entries;
-}
-
 function cachePut(agentId: string, entry: CacheEntry): void {
   cache.delete(agentId);
   cache.set(agentId, entry);
@@ -450,11 +425,13 @@ async function loadConversation(
   if (!page || !Array.isArray(page.entries) || page.error || page.gap || page.staleCursor) {
     return unchecked;
   }
-  let entries: UnansweredTimelineEntry[];
+  let entries: ReturnType<typeof unansweredTimelineEntry>[];
   let fingerprint: Fingerprint;
+  let replyText: string | null;
   try {
-    entries = pageEntries(page);
-    fingerprint = pageFingerprint(page);
+    entries = page.entries.map(unansweredTimelineEntry);
+    replyText = lastAssistantText(page);
+    fingerprint = pageFingerprint(page, replyText);
   } catch {
     // A malformed page costs this conversation, not the whole answer.
     return unchecked;
@@ -465,7 +442,7 @@ async function loadConversation(
       // Re-insert so the bounded eviction drops the least recently used conversation.
       cache.delete(conversation.id);
       cache.set(conversation.id, cached);
-      return { reply: cached.reply, replyFingerprint: cached.fingerprint.replyHash, checked: true };
+      return { reply: cached.reply, replyFingerprint: cached.fingerprint.replyHash, replyText: replyText ?? undefined, checked: true };
     }
   }
   computed += 1;
@@ -477,7 +454,7 @@ async function loadConversation(
     return unchecked;
   }
   if (useCache && !readState.abandoned) cachePut(conversation.id, { fingerprint, reply });
-  return { reply, replyFingerprint: fingerprint.replyHash, checked: true };
+  return { reply, replyFingerprint: fingerprint.replyHash, replyText: replyText ?? undefined, checked: true };
 }
 
 /**
@@ -558,10 +535,12 @@ async function listUnansweredDirectory(
   timers: DeadlineTimers,
   agentPlacements?: ReadonlyMap<string, UnansweredAgentPlacement>,
   approvals?: { knownApprovalIds?: readonly string[] },
+  queue?: boolean,
 ): Promise<UnansweredDirectory | null> {
   const options = {
     includeArchived: false,
-    notBefore: started - UNANSWERED_ACTIVE_WINDOW_MS,
+    // The queue reads the whole live directory; the recent window is for ordinary polls.
+    notBefore: queue ? undefined : started - UNANSWERED_ACTIVE_WINDOW_MS,
     unansweredAgents: agentPlacements,
   };
   // The approvals listing keeps the full directory shape its own callers were reviewed
@@ -741,7 +720,7 @@ export async function scanUnansweredQuestions(
   // instant is part of the reply identity (see `DIRECTORY_REUSE_MS`). The screen's RPC asks
   // for neither and keeps the reuse.
   const turnJustEnded = options.freshDirectory === true || options.requireAgentId !== undefined;
-  const reusable = !turnJustEnded
+  const reusable = !options.queue && !turnJustEnded
     && cachedDirectory !== undefined
     && cachedDirectory.epoch === directoryEpoch
     && (!options.includeApprovals || cachedDirectory.list.approvals !== undefined)
@@ -755,13 +734,15 @@ export async function scanUnansweredQuestions(
     listedAt = cachedDirectory!.at;
   } else {
     // With rows to reconcile, the listing leaves time to check their IDs even if page one hangs.
+    // A queue scan reads the whole live directory rather than the recent activity window.
     listed = await listUnansweredDirectory(
       paseo, started, deadline, now, timers, options.agentPlacements,
       options.includeApprovals ? { knownApprovalIds: options.knownApprovalIds } : undefined,
+      options.queue,
     );
     if (listed !== null && (!listed.approvals || listed.approvals.checked.length > 0 || !listed.directoryPartial)) {
       listedAt = started;
-      if (!(listed.approvals && listed.directoryPartial) && approvalRevision === approvalRevisions.get(paseo)) {
+      if (!options.queue && !(listed.approvals && listed.directoryPartial) && approvalRevision === approvalRevisions.get(paseo)) {
         const current = directoryCache.get(paseo);
         // Do not replace a concurrent full directory with a question-only listing.
         if (!current?.list.approvals || listed.approvals || cachedDirectory === current) {
@@ -787,13 +768,17 @@ export async function scanUnansweredQuestions(
   const approvalChecks = directoryPartial && listed.approvals && hasTimeline && options.knownApprovalIds?.length
     ? reconcileKnownApprovals(listed.approvals, options.knownApprovalIds, agents, deadline, now, timers)
     : Promise.resolve();
+  const queueUnchecked = new Set(options.queue ? options.queueUnchecked : undefined);
   const candidates = (hasTimeline ? conversations : [])
-    .filter(conversation => unansweredDirectoryCandidate({
+    .filter(conversation => options.queue
+      ? conversation.archivedAt == null && conversation.status !== "running"
+      : unansweredDirectoryCandidate({
       activityAt: conversation.activityAt ?? conversation.lastActiveAt,
       archivedAt: conversation.archivedAt,
       status: conversation.status,
     }, started))
-    .sort((left, right) => (conversationActivity(right) - conversationActivity(left))
+    .sort((left, right) => Number(queueUnchecked.has(right.id)) - Number(queueUnchecked.has(left.id))
+      || (conversationActivity(right) - conversationActivity(left)) * (options.queue ? -1 : 1)
       || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   // Rule 6: the read window is the most recently active candidates. The cooldown is applied
   // inside that window, never before it: a cooled conversation must stay a candidate, or a
@@ -880,6 +865,7 @@ export async function scanUnansweredQuestions(
           askedAt: loaded.reply.at,
           questionCount: loaded.reply.questionCount,
           firstQuestionTitle: loaded.reply.firstQuestionTitle,
+          ...(options.queue && loaded.replyText !== undefined ? { replyText: loaded.replyText } : {}),
           // A waiting reply always has text; the empty string is a guard that never runs.
           replyFingerprint: loaded.replyFingerprint ?? "",
           activityAt: conversationActivity(conversation),
@@ -996,22 +982,25 @@ export function registerUnansweredQuestions(
       const startedAt = now();
       const approvalRevision = approvalRevisions.get(context.paseo);
       const fresh = input?.fresh === true;
-      if (useCache && !fresh) {
+      const queue = input?.queue === true;
+      if (useCache && !fresh && !queue) {
         const cached = answerCache.get(context.paseo);
         if (cached && now() - cached.at <= UNANSWERED_ANSWER_REUSE_MS) return cached.result;
       }
       const scan = await scanUnansweredQuestions({
         paseo: context.paseo,
         now,
-        budgetMs: options.budgetMs ?? UNANSWERED_BUDGET_MS,
+        budgetMs: options.budgetMs ?? (queue ? 6_000 : UNANSWERED_BUDGET_MS),
         cache: useCache,
         agentPlacements: options.agentPlacements,
         timers: options.timers,
         freshDirectory: fresh,
         includeApprovals: true,
         knownApprovalIds: input?.knownApprovalIds,
+        queue,
+        queueUnchecked: input?.queueUnchecked,
       });
-      // The reply's text hash is an internal identity; it never crosses to the screen.
+      // The older notification hash remains internal; the queue checks exact reply text.
       const result: UnansweredQuestionsResult = {
         rows: scan.rows.map(row => ({
           agentId: row.agentId,
@@ -1019,6 +1008,7 @@ export function registerUnansweredQuestions(
           askedAt: row.askedAt,
           questionCount: row.questionCount,
           firstQuestionTitle: row.firstQuestionTitle,
+          ...(row.replyText !== undefined ? { replyText: row.replyText } : {}),
           // Rule 13: the unanswered list's "No more reminders today" needs the workspace id.
           workspaceId: row.workspaceId ?? null,
           ...(row.parent ? { parent: row.parent, conversationWorkspaceId: row.conversationWorkspaceId } : {}),
@@ -1038,7 +1028,7 @@ export function registerUnansweredQuestions(
       // the newest truth, and a plain poll right after it must not serve the pre-answer copy.
       // Two overlapping scans may finish out of order; only a scan that started after the
       // stored one may replace it.
-      if (useCache && !result.directoryPartial && approvalRevision === approvalRevisions.get(context.paseo)) {
+      if (useCache && !queue && !result.directoryPartial && approvalRevision === approvalRevisions.get(context.paseo)) {
         const previous = answerCache.get(context.paseo);
         if (!previous || previous.generatedAt <= startedAt) {
           answerCache.set(context.paseo, { at: now(), generatedAt: startedAt, result });

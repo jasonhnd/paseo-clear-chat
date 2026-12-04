@@ -31,6 +31,8 @@ import { setLastDecisionReader } from "./client/last-decision";
 import { decisionRecallRpc } from "./shared/decision-recall";
 import { setDecisionsForAgentReader } from "./client/decisions-for-agent";
 import { decisionsForAgentRpc } from "./shared/decisions-for-agent";
+import { ANSWER_QUEUE_SCREEN_ID } from "./shared/answer-queue";
+import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 
 /**
  * How often the plugin looks for the conversation in front of the user.
@@ -161,8 +163,13 @@ function registerClient(client: PluginClientContext) {
   const stopUnansweredBadges = registerUnansweredBadges(client);
   const stopAnswerPill = registerAnswerPill(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client);
+  const stopAnswerQueue = client.addScreen?.({
+    id: ANSWER_QUEUE_SCREEN_ID,
+    title: messages.message("answerQueue.title"),
+    Component: props => <AnswerQueueScreen key={props.host.id} {...props} />,
+  });
 
-  return () => {
+  return async () => {
     stopNotificationLanguage();
     discardPendingNotificationLanguage();
     stopAnswerPill();
@@ -171,7 +178,11 @@ function registerClient(client: PluginClientContext) {
     setOptionSender(null);
     setLastDecisionReader(null);
     setDecisionsForAgentReader(null);
-    return stopMyMessagesScreen();
+    try {
+      await stopMyMessagesScreen();
+    } finally {
+      await stopAnswerQueue?.();
+    }
   };
 }
 

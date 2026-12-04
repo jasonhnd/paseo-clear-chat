@@ -23,6 +23,7 @@ interface ScreenCapabilities {
     openAgent?: (input: { agentId: string; serverId?: string; focusHost?: boolean }) => void;
   };
   composerHost?: MyMessagesComposerHost;
+  openAnswerQueue?: () => void;
 }
 
 type Props = PluginScreenProps & ScreenCapabilities & {

@@ -3,6 +3,8 @@ import { z } from "zod";
 import { questionTitles } from "./decision-ledger";
 import { parseOptionQuestions } from "./option-questions";
 import { pendingApprovalRowSchema } from "./pending-approvals";
+import { isSystemEnvelope } from "./envelope";
+import { classifyUserMessage } from "./user-message-kind";
 
 /**
  * "Unanswered questions" rules (v2).
@@ -106,6 +108,24 @@ export interface UnansweredTimelineEntry {
   human?: boolean;
 }
 
+/** Reduce a projected host row to the facts used by the scan and the queue's send check. */
+export function unansweredTimelineEntry(entry: {
+  timestamp: string;
+  item: { type: string; text?: unknown };
+}): UnansweredTimelineEntry {
+  const parsed = Date.parse(entry.timestamp);
+  const at = Number.isFinite(parsed) ? parsed : 0;
+  const { type, text } = entry.item;
+  if (type === "assistant_message" && typeof text === "string" && !isSystemEnvelope(text)) {
+    return { kind: "assistant", at, text };
+  }
+  if (type === "user_message" && typeof text === "string") {
+    const message = classifyUserMessage(text);
+    return { kind: "user", at, text: message.text, human: message.kind === "human" };
+  }
+  return { kind: "other", at };
+}
+
 /** The reply that asked, as the row and the cache keep it. */
 export interface UnansweredReply {
   /** Milliseconds of the reply that asked. */
@@ -203,7 +223,10 @@ export interface UnansweredQuestionRow {
   askedAt: number;
   questionCount: number;
   firstQuestionTitle: string;
-  /** For a child, the parent's visible workspace, never the child's own workspace. */
+  /** Exact question identity, returned only for the answer queue. */
+  replyText?: string;
+  /** For a child, the parent's visible workspace, never the child's own workspace.
+   *  The host workspace of the conversation is what the reminder snooze is keyed by (rule 13). */
   workspaceId?: string | null;
   /** Display grouping only. Opening and answering always use agentId. */
   parent?: { agentId: string; title: string | null };
@@ -265,6 +288,10 @@ export const unansweredQuestionsInputSchema = z.object({
   fresh: z.boolean().optional(),
   /** Previously displayed approvals to recheck by ID if the directory cannot confirm them. */
   knownApprovalIds: z.array(z.string()).optional(),
+  /** The explicitly opened queue checks live conversations regardless of activity age. */
+  queue: z.literal(true).optional(),
+  /** On a retry, give previously unchecked conversations the first available read lanes. */
+  queueUnchecked: z.array(z.string()).max(10_000).optional(),
 });
 
 export type UnansweredQuestionsInput = z.input<typeof unansweredQuestionsInputSchema>;
@@ -279,6 +306,7 @@ export const unansweredQuestionRowSchema = z.object({
   questionCount: z.number().int().positive(),
   /** The first question's title, uncut; the client shortens it for display. */
   firstQuestionTitle: z.string(),
+  replyText: z.string().optional(),
   /** The workspace a reminder snooze is keyed by; null when the host did not name one. */
   workspaceId: z.string().nullable().optional(),
   parent: z.object({ agentId: z.string(), title: z.string().nullable() }).optional(),
@@ -306,7 +334,7 @@ export const unansweredQuestionsResultSchema = z.object({
   checkedConversations: z.array(z.string()).default([]),
   /**
    * Every conversation in this answer's candidate window (not archived, not running,
-   * inside the seven-day activity window). A complete answer names the whole window, so a
+   * and inside the seven-day activity window unless this is the queue). A complete answer names the whole window, so a
    * client row whose conversation is not named has left the directory. Absent on daemons
    * that predate the field; such an answer must not delete anything.
    */

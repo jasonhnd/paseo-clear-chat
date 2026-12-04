@@ -395,6 +395,36 @@ test("a conversation whose last user message is old but whose update is recent s
   assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
 });
 
+test("the queue walks older directory pages without changing the recent-list cache", async () => {
+  const recent = conversation("recent", { updatedAt: iso(NOW - HOUR), lastUserMessageAt: iso(NOW - HOUR) });
+  const old = conversation("old", { updatedAt: iso(NOW - 9 * DAY), lastUserMessageAt: iso(NOW - 9 * DAY) });
+  const oldest = conversation("oldest", { updatedAt: iso(NOW - 10 * DAY), lastUserMessageAt: iso(NOW - 10 * DAY) });
+  const paseo = fakePaseo([], new Map([
+    ["recent", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["old", tail([assistantRow(TWO, NOW - 9 * DAY)])],
+    ["oldest", tail([assistantRow(TWO, NOW - 10 * DAY)])],
+  ]));
+  const cursors = [];
+  paseo.agents.list = async ({ page }) => {
+    cursors.push(page.cursor ?? null);
+    return page.cursor
+      ? { entries: [oldest], pageInfo: { hasMore: false } }
+      : { entries: [recent, old], pageInfo: { hasMore: true, nextCursor: "next" } };
+  };
+  const handler = unansweredHandler({ now: () => NOW });
+  const ids = answer => answer.rows.map(row => row.agentId);
+  const recentList = await handler({}, { paseo });
+  assert.deepEqual(ids(recentList), ["recent"]);
+  assert.equal(recentList.rows[0].replyText, undefined);
+  const queue = await handler({ queue: true }, { paseo });
+  assert.deepEqual(ids(queue), ["oldest", "old", "recent"]);
+  assert.deepEqual(queue.rows.map(row => row.replyText), [TWO, TWO, TWO]);
+  assert.deepEqual(ids(await handler({}, { paseo })), ["recent"]);
+  // Every poll now walks older pages because pending approvals may sit on an old
+  // conversation; the queue still leaves the recent answer and its rows alone.
+  assert.deepEqual(cursors, [null, "next", null, "next"]);
+});
+
 test("a read that fails is named as unchecked, never guessed as answered", async () => {
   const pages = new Map([
     ["agent-a", tail([], { error: "timeline unavailable" })],
