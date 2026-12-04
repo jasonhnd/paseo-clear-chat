@@ -301,6 +301,19 @@ test("the week arrows move one week back and stop offering the current week's ne
   assert.ok(one(tree, "my-messages-week-count"));
 });
 
+test("the week view uses the same decision outcome line", async t => {
+  const { h, draw, one } = fixture(t, { byDay: { "2026-11-30": [decision({ outcome: {
+    kind: "completed", turnId: "turn", at: FROZEN, files: 1, filePaths: ["done.ts"], commands: 0, failed: 0, failedCommands: 0,
+  } })] } });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  draw();
+  await flush();
+  assert.equal(h.text(one(draw(), "my-messages-decision-outcome")), "Changed: done.ts");
+});
+
 test("an empty week says nothing has been decided and disables both copy controls", async t => {
   const { h, draw, one } = fixture(t, { byDay: {} });
   let tree = draw();

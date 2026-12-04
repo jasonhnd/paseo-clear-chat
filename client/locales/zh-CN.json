@@ -314,6 +314,15 @@
       "monthCount": "本月拍板 {{count}} 次",
       "monthCountPending": "本月拍板 {{count}}+ 次",
       "partial": "有些对话没读全，部分决定可能没记上。",
+      "outcome": {
+        "inProgress": "进行中",
+        "failed": "本轮失败",
+        "canceled": "本轮已取消",
+        "changed": "已修改：{{files}}",
+        "more": "另有 {{count}} 个",
+        "incomplete": "文件列表不完整",
+        "noFiles": "未修改文件"
+      },
       "choice": "你选的：{{letter}}：{{text}}",
       "unmatched": "回了 {{answer}}（题目没对上）",
       "ambiguous": "回了 {{answer}}（有 {{count}} 题，没法确定对哪题）",

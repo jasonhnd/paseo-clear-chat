@@ -3,6 +3,7 @@ import {
   readParenthetical,
   type LetterOffered,
 } from "./answer-text";
+import type { AnswerTurnOutcome } from "./answer-outcome";
 import {
   formatOptionAnswer,
   optionLine,
@@ -142,6 +143,10 @@ export interface DecisionRecord extends DecisionRow {
   key: string;
   /** The timeline carried a card-send client ID separately from its own message ID. */
   cardSent?: true;
+  /** A host turn whose opener is this message, when the lifecycle hooks observed it. */
+  turnId?: string;
+  /** Terminal facts only. In-progress status is read from the live turn, never from disk. */
+  outcome?: AnswerTurnOutcome;
 }
 
 export interface ExchangeInput {

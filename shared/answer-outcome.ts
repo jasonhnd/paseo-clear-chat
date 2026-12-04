@@ -2,6 +2,10 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const ANSWER_OUTCOME_HISTORY_LIMIT = 200;
+export const ANSWER_OUTCOME_PATH_LIMIT = 3;
+
+export const answerOutcomePathSchema = z.string().min(1).max(4096)
+  .regex(/^(?![\\/]|[a-z]:)[^\u0000-\u001f\u007f-\u009f\u2028\u2029]+(?![\s\S])/i);
 
 const MAX_TIME = 8.64e15;
 const messageIdPattern = /^clear-chat-answer:(0|[1-9][0-9]{0,15}):[a-z0-9-]+(?![\s\S])/;
@@ -44,18 +48,28 @@ export const answerTurnOutcomeSchema = z.object({
   kind: z.enum(["completed", "failed", "canceled"]),
   at: z.number().int().positive().max(MAX_TIME),
   files: z.number().int().nonnegative().optional(),
+  // Undefined is legacy or unobserved. Null means the file projection was incomplete.
+  filePaths: z.array(answerOutcomePathSchema).max(ANSWER_OUTCOME_PATH_LIMIT).nullable().optional(),
   commands: z.number().int().nonnegative(),
   failed: z.number().int().nonnegative(),
   failedCommands: z.number().int().nonnegative(),
   error: z.string().min(1).max(120).optional(),
 }).refine(outcome => outcome.failedCommands <= outcome.commands && outcome.failedCommands <= outcome.failed)
-  .transform(({ error, ...outcome }) => {
+  .refine(({ filePaths, files }) => !filePaths || (files !== undefined
+    && filePaths.length === Math.min(files, ANSWER_OUTCOME_PATH_LIMIT)))
+  .transform(({ error, ...outcome }): typeof outcome & { error?: string } => {
     // Saved drafts and event payloads may predate the allowlist. Never reuse free text.
     const safe = outcome.kind === "failed" ? failureCodes.safeParse(error).data ?? failureSummaries.safeParse(error).data : undefined;
     return safe ? { ...outcome, error: safe } : outcome;
   });
 
-export type AnswerTurnOutcome = z.input<typeof answerTurnOutcomeSchema>;
+export type AnswerTurnOutcome = z.output<typeof answerTurnOutcomeSchema>;
+
+export const decisionOutcomeSchema = z.union([
+  z.object({ kind: z.literal("inProgress") }),
+  answerTurnOutcomeSchema,
+]);
+export type DecisionOutcome = z.output<typeof decisionOutcomeSchema>;
 
 export const answerOutcomes = defineSubscription({
   name: "answers.outcomes",

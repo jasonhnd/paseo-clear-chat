@@ -13,6 +13,7 @@ import {
 } from "./history-archive";
 import { backfillStatus } from "./decision-backfill";
 import { collectDecisions } from "./decision-scan";
+import { decisionOutcomeFor, type DecisionTurns } from "./decision-turns";
 import { registerHistorySearch } from "./history-search";
 import { registerUnansweredQuestions } from "./unanswered-questions";
 import type { UnansweredAgentPlacement } from "./history-conversations";
@@ -62,6 +63,7 @@ import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
 
 export interface HistoryHandlerOptions {
   unansweredAgents?: ReadonlyMap<string, UnansweredAgentPlacement>;
+  decisionTurns?: DecisionTurns;
   /** Injected by tests so no test ever opens the real Hermes data directory. */
   root?: string;
   /** Paseo home for the archive; injected by tests, defaulted from PASEO_HOME at merge time. */
@@ -118,7 +120,9 @@ export function registerHistoryHandlers(
       // open is the second place that keeps them current, so an answer sent a moment ago is
       // there without waiting for the background run; the scan never fails this call.
       const nowMs = now();
-      const decisions = await keepDecisionsCurrent(archive, context.paseo, conversations, input.timeZone, nowMs, log);
+      const decisions = await keepDecisionsCurrent(
+        archive, context.paseo, conversations, input.timeZone, nowMs, log, options.decisionTurns,
+      );
       // What the slow sweep still covers, read without sweeping: the day view turns it into a
       // hint so an unswept day does not read as a day without decisions.
       const backfill = await backfillStatus(archive, conversations, nowMs, input.timeZone);
@@ -192,7 +196,9 @@ export function registerHistoryHandlers(
       return {
         rows,
         counted,
-        ...(decisionStore.cacheError ? {} : { decisions: decisionsOnDay(decisionStore.decisions, input.day, input.timeZone) }),
+        ...(decisionStore.cacheError ? {} : {
+          decisions: decisionsOnDay(decisionStore.decisions, input.day, input.timeZone, options.decisionTurns),
+        }),
         directoryPartial,
         fromCache: archivedRows.length,
         ...(store.cacheError ? { cacheError: true as const } : {}),
@@ -258,6 +264,7 @@ async function keepDecisionsCurrent(
   timeZone: string,
   nowMs: number,
   log: (message: string, error?: unknown) => void,
+  decisionTurns?: DecisionTurns,
 ): Promise<{ days: Array<{ day: string; count: number }>; failed: boolean; partial: boolean }> {
   try {
     const window = recentDecisionWindow(timeZone, nowMs);
@@ -267,6 +274,7 @@ async function keepDecisionsCurrent(
       from: window.from,
       until: window.until,
       conversations,
+      decisionTurns,
       // A wall-clock budget: the injected clock decides which day it is, never how long a
       // page open may wait.
       deadline: Date.now() + DECISION_SCAN_BUDGET_MS,
@@ -304,30 +312,35 @@ function decisionsOnDay(
   records: readonly DecisionRecord[],
   day: string,
   timeZone: string,
+  decisionTurns?: DecisionTurns,
 ): HistoryDecision[] {
   return records
     .filter(record => zoneDayKey(record.at, timeZone) === day)
     .sort((left, right) => right.at - left.at
       || left.question - right.question
       || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0))
-    .map(record => ({
-      at: record.at,
-      agentId: record.agentId,
-      title: record.title,
-      question: record.question,
-      ...(record.ambiguousQuestions === undefined || record.ambiguousQuestions === null
-        ? {}
-        : { ambiguousQuestions: record.ambiguousQuestions }),
-      questionTitle: record.questionTitle,
-      letter: record.letter,
-      ...(record.letters ? { letters: record.letters } : {}),
-      optionText: record.optionText,
-      note: record.note,
-      source: record.source,
-      ...(hasCardSendEvidence(record) ? { cardSent: true as const } : {}),
-      unmatched: record.unmatched,
-      text: record.text,
-    }));
+    .map(record => {
+      const outcome = decisionOutcomeFor(record, decisionTurns);
+      return {
+        at: record.at,
+        agentId: record.agentId,
+        title: record.title,
+        question: record.question,
+        ...(record.ambiguousQuestions === undefined || record.ambiguousQuestions === null
+          ? {}
+          : { ambiguousQuestions: record.ambiguousQuestions }),
+        questionTitle: record.questionTitle,
+        letter: record.letter,
+        ...(record.letters ? { letters: record.letters } : {}),
+        optionText: record.optionText,
+        note: record.note,
+        source: record.source,
+        ...(hasCardSendEvidence(record) ? { cardSent: true as const } : {}),
+        ...(outcome ? { outcome } : {}),
+        unmatched: record.unmatched,
+        text: record.text,
+      };
+    });
 }
 
 function defaultLog(message: string, error?: unknown): void {

@@ -1,9 +1,12 @@
 import type { PaseoApi } from "@getpaseo/client";
+import type { AnswerTurnOutcome } from "../shared/answer-outcome";
 import { hasCardSendId } from "../shared/history-card-answer";
 import {
   decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
 } from "../shared/decision-ledger";
 import { classifyUserMessage } from "../shared/user-message-kind";
+import { summarizeAnswerTurn } from "./answer-outcomes";
+import type { DecisionTurns } from "./decision-turns";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
@@ -29,6 +32,7 @@ export interface DecisionScanOptions {
   from: number;
   /** A directory the caller already read, so one page open walks it once. */
   conversations?: readonly HistoryConversation[];
+  decisionTurns?: DecisionTurns;
   /** Exclusive upper bound. */
   until: number;
   /** Timeline pages read per conversation; 12 pages covers a long day of chat. */
@@ -57,9 +61,12 @@ export interface DecisionScanResult {
 
 type Agents = PaseoApi["agents"];
 type Timeline = ReturnType<Agents["ref"]>["timeline"];
-type Cursor = NonNullable<Awaited<ReturnType<Timeline["refetch"]>>["startCursor"]>;
+type TimelinePage = Awaited<ReturnType<Timeline["refetch"]>>;
+type Cursor = NonNullable<TimelinePage["startCursor"]>;
+type Entry = TimelinePage["entries"][number];
+type TurnEvidence = Pick<DecisionRecord, "turnId" | "outcome">;
 
-interface Turn {
+interface Turn extends TurnEvidence {
   at: number;
   seq: number;
   kind: "user" | "assistant";
@@ -120,6 +127,7 @@ async function withinDeadline<T>(work: Promise<T>, deadline: number | undefined)
 export async function readTurns(
   agents: Agents, agentId: string, from: number, maxPages: number,
   deadline?: number, startCursor?: Cursor | null,
+  outcomeContext?: { turns: DecisionTurns; cwd?: string | null },
 ): Promise<TurnRead | null> {
   const { timeline } = agents.ref(agentId);
   const turns: Turn[] = [];
@@ -133,11 +141,13 @@ export async function readTurns(
     if (deadline !== undefined && Date.now() >= deadline) break;
     // The cursor this page is fetched with; resuming from it re-reads this page next time.
     const pageCursor = cursor;
+    const terminal = outcomeContext?.turns.terminalSnapshot();
+    const whole = outcomeContext ? { wholeTurns: true } : {};
     let pending;
     try {
       pending = timeline.refetch(cursor
-        ? { direction: "before", cursor, projection: "projected" }
-        : { direction: "tail", projection: "projected" });
+        ? { direction: "before", cursor, projection: "projected", ...whole }
+        : { direction: "tail", projection: "projected", ...whole });
     } catch {
       return null;
     }
@@ -155,6 +165,8 @@ export async function readTurns(
       stale = true;
       break;
     }
+    const evidence = outcomeContext && terminal
+      ? openerEvidence(result.entries, agentId, outcomeContext, terminal) : undefined;
     for (const entry of result.entries) {
       const at = Date.parse(entry.timestamp);
       if (!Number.isFinite(at)) continue;
@@ -171,6 +183,7 @@ export async function readTurns(
         text: item.text,
         messageId: item.messageId ?? null,
         ...(item.type === "user_message" && hasCardSendId(item.clientMessageId) ? { cardSent: true as const } : {}),
+        ...evidence?.get(entry),
       });
     }
     // Stop once the read has crossed into the day before the window: the answer's reply is
@@ -186,6 +199,31 @@ export async function readTurns(
   }
   turns.sort((left, right) => left.at - right.at || left.seq - right.seq);
   return { turns, complete, resumeCursor: complete || stale ? null : resumeCursor, stale, timedOut };
+}
+
+function openerEvidence(
+  entries: readonly Entry[], agentId: string, context: { turns: DecisionTurns; cwd?: string | null },
+  terminal: ReturnType<DecisionTurns["terminalSnapshot"]>,
+): Map<Entry, TurnEvidence> {
+  const groups = new Map<string, Entry[]>();
+  for (const entry of entries) {
+    const { turnId } = entry;
+    if (!turnId) continue;
+    const group = groups.get(turnId);
+    if (group) group.push(entry);
+    else if (terminal(agentId, turnId) || context.turns.isActive(agentId, turnId)) groups.set(turnId, [entry]);
+  }
+  const evidence = new Map<Entry, TurnEvidence>();
+  for (const [turnId, group] of groups) {
+    group.sort((a, b) => a.seqStart - b.seqStart);
+    const opener = group[0];
+    // Only the opener can own a turn. A later answer steered into it cannot borrow its outcome.
+    if (opener?.item.type !== "user_message" || !Number.isFinite(opener.seqStart)) continue;
+    const fact = terminal(agentId, turnId);
+    const outcome: AnswerTurnOutcome | undefined = fact && summarizeAnswerTurn(group, fact, context.cwd);
+    evidence.set(opener, { turnId, ...(outcome ? { outcome } : {}) });
+  }
+  return evidence;
 }
 
 /** Every decision one conversation made inside the window (paired as rule 7 says). */
@@ -237,6 +275,7 @@ export function decisionsOfConversation(
         messageId: turn.messageId,
       })) {
         decisions.push({ ...row, ...(turn.cardSent ? { cardSent: true as const } : {}),
+          ...(turn.turnId ? { turnId: turn.turnId } : {}), ...(turn.outcome ? { outcome: turn.outcome } : {}),
           key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
       }
     }
@@ -286,7 +325,8 @@ export async function collectDecisions(
     scanned += 1;
     let read: TurnRead | null;
     try {
-      read = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12, options.deadline);
+      read = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12, options.deadline, undefined,
+        options.decisionTurns && { turns: options.decisionTurns, cwd: conversation.cwd });
     } catch (error) {
       log(`could not read the timeline of ${conversation.id} for decisions`, error);
       read = null;

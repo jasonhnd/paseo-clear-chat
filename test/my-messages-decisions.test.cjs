@@ -177,6 +177,16 @@ test("the copy control copies the dated line with the conversation and the choic
   assert.equal(all(tree, "my-messages-decision-copy").length, 1);
 });
 
+test("the day view shows the outcome below the decision", async t => {
+  const { h, draw, one } = fixture(t, { decisions: [decision({ outcome: { kind: "inProgress" } })] });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  const body = one(draw(), "my-messages-decision-body");
+  assert.match(h.text(body), /You chose A: Basic\nIn progress$/);
+});
+
 test("pressing the card opens the conversation", async t => {
   const { draw, one, opened } = fixture(t);
   let tree = draw();
