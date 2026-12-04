@@ -1761,12 +1761,12 @@ test("a first read failure shows the failed sentence", async t => {
   assert.equal(fixture.one(tree, "my-messages-unanswered-scope"), undefined);
 });
 
-test("no rows and everything checked shows only the scan scope after the read", async t => {
+test("no rows and everything checked shows None and the scan scope after the read", async t => {
   const fixture = screenFixture(t, { unanswered: async () => unansweredResult([]) });
   assert.equal(fixture.one(fixture.draw(), "my-messages-unanswered-scope"), undefined, "the first read has not answered");
   const tree = await readyScreen(fixture);
   const block = fixture.one(tree, "my-messages-unanswered");
-  assert.equal(fixture.h.text(block), "Only conversations active in the last 7 days are checked");
+  assert.match(fixture.h.text(block), /^None\s*Only conversations active in the last 7 days are checked$/);
   assert.equal(fixture.one(tree, "my-messages-unanswered-scope-toggle"), undefined);
   assert.equal(fixture.one(tree, "my-messages-unchecked-recheck"), undefined);
 });

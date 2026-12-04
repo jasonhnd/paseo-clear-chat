@@ -17,6 +17,7 @@ import type { Translate } from "../translation";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { plainCardText } from "./inline-card-markdown";
 import { OptionCard } from "./option-card";
+import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 
 const rowKey = (row: UnansweredQuestionRow) => JSON.stringify([row.agentId, row.askedAt, row.replyText]);
@@ -206,7 +207,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
 
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
   const muted = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
-  return <View {...keyboard} testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
+  const content = <View {...keyboard} testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
     <View style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
         <Pressable testID="answer-queue-list-toggle" accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={touch}>
@@ -244,6 +245,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
         </Text> : null}
     </View>
   </View>;
+  return <ConversationProviderCatalog hostId={host.id}>{content}</ConversationProviderCatalog>;
 }
 
 function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pick }: {
@@ -321,7 +323,8 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     style={({ pressed }) => ({ ...touch, paddingVertical: 4, borderRadius: 8,
       backgroundColor: pressed ? tokens.surface2 : selected ? tokens.accentBg : hovered ? tokens.surface1 : undefined })}>
-    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+      <AgentConversationIcon agentId={row.agentId} />
       <Text style={{ color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi, flex: 1, minWidth: 0,
         fontWeight: selected ? "700" : "400" }} numberOfLines={1}>{title}</Text>
       <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{summary}</Text>

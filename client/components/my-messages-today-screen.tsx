@@ -15,6 +15,8 @@ import { isEmptyMessageText } from "../../shared/user-message-kind";
 import { MyMessagesRow } from "./my-messages-row";
 import { buildThemeTokens } from "./theme-tokens";
 import { AnswerQueueEntry } from "./answer-queue-entry";
+import { MyMessagesStatusStrip } from "./my-messages-status-strip";
+import type { MyMessagesUnansweredProps } from "./my-messages-unanswered";
 
 type Feed = ReturnType<typeof createMyMessagesScreenFeed>;
 
@@ -24,9 +26,10 @@ interface ScreenCapabilities {
   };
   composerHost?: MyMessagesComposerHost;
   openAnswerQueue?: () => void;
+  unansweredFeed?: MyMessagesUnansweredProps["feed"];
 }
 
-export function MyMessagesTodayScreen({ theme, layout, host, navigation, composerHost, feed, openAnswerQueue }: PluginScreenProps & ScreenCapabilities & { feed: Feed }) {
+export function MyMessagesTodayScreen({ theme, layout, host, navigation, composerHost, feed, openAnswerQueue, unansweredFeed }: PluginScreenProps & ScreenCapabilities & { feed: Feed }) {
   const { t } = useTranslation(messages);
   const { agents } = usePaseo();
   const agentsRef = React.useRef(agents);
@@ -67,54 +70,69 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
     return copy(row.text, isEmptyMessageText(row.text));
   }
 
-  return (
-    <View style={{ flex: 1, backgroundColor: tokens.surface0 }}>
-      <View style={{ padding, gap: 8 }}>
-        <AnswerQueueEntry open={openAnswerQueue} tokens={tokens} />
-        {directoryKnown ? (
-          <Text testID="my-messages-screen-summary" style={body}>
-            {stale
-              ? t("myMessages.screenStale")
-              : t("myMessages.screenSummary", { messages: state.rows.length, conversations: state.conversations })}
-          </Text>
-        ) : null}
-        {!stale && reading ? (
-          <Text testID="my-messages-screen-progress" style={muted}>
-            {state.progress ? t("myMessages.screenProgress", {
-              done: Math.min(state.progress.done + 1, state.progress.total), total: state.progress.total,
-            }) : t("myMessages.screenLoading")}
-          </Text>
-        ) : null}
+  const statusStrip = (
+    <MyMessagesStatusStrip hostId={host.id} feed={unansweredFeed} approvalAgents={agents}
+      t={t} tokens={tokens} compact={layout.compact} wideInset={padding}
+      openAgent={openAgent ? agentId => openAgent({ agentId, serverId: host.id }) : undefined}
+      onCopyFallback={text => { void copy(text, isEmptyMessageText(text)); }} />
+  );
+  const controls = (
+    <View style={{ paddingTop: padding, paddingHorizontal: layout.compact ? 0 : padding,
+      paddingBottom: layout.compact ? 0 : padding, gap: 8 }}>
+      {layout.compact ? statusStrip : null}
+      <AnswerQueueEntry open={openAnswerQueue} tokens={tokens} />
+      {directoryKnown ? (
+        <Text testID="my-messages-screen-summary" style={body}>
+          {stale
+            ? t("myMessages.screenStale")
+            : t("myMessages.screenSummary", { messages: state.rows.length, conversations: state.conversations })}
+        </Text>
+      ) : null}
+      {!stale && reading ? (
+        <Text testID="my-messages-screen-progress" style={muted}>
+          {state.progress ? t("myMessages.screenProgress", {
+            done: Math.min(state.progress.done + 1, state.progress.total), total: state.progress.total,
+          }) : t("myMessages.screenLoading")}
+        </Text>
+      ) : null}
+      {showRetry ? (
+        <Text testID="my-messages-screen-incomplete" accessibilityRole="alert"
+          style={state.status === "error" ? { ...muted, color: tokens.danger } : warning}>
+          {state.status === "error" ? t("myMessages.directory") : t("myMessages.screenIncomplete")}
+        </Text>
+      ) : null}
+      {!stale && unavailableCount > 0 ? (
+        <Text testID="my-messages-screen-unavailable" accessibilityRole="alert" style={warning}>
+          {t("myMessages.screenUnavailable", { count: unavailableCount })}
+        </Text>
+      ) : null}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        <Pressable testID="my-messages-screen-refresh" accessibilityRole="button" style={button}
+          onPress={() => { checkDay(); void session.current?.refresh(); }}>
+          <Text style={body}>{t("myMessages.screenRefresh")}</Text>
+        </Pressable>
         {showRetry ? (
-          <Text testID="my-messages-screen-incomplete" accessibilityRole="alert"
-            style={state.status === "error" ? { ...muted, color: tokens.danger } : warning}>
-            {state.status === "error" ? t("myMessages.directory") : t("myMessages.screenIncomplete")}
-          </Text>
-        ) : null}
-        {!stale && unavailableCount > 0 ? (
-          <Text testID="my-messages-screen-unavailable" accessibilityRole="alert" style={warning}>
-            {t("myMessages.screenUnavailable", { count: unavailableCount })}
-          </Text>
-        ) : null}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <Pressable testID="my-messages-screen-refresh" accessibilityRole="button" style={button}
-            onPress={() => { checkDay(); void session.current?.refresh(); }}>
-            <Text style={body}>{t("myMessages.screenRefresh")}</Text>
+          <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button}
+            onPress={() => { checkDay(); void session.current?.retry(); }}>
+            <Text style={body}>{t("myMessages.retry")}</Text>
           </Pressable>
-          {showRetry ? (
-            <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button}
-              onPress={() => { checkDay(); void session.current?.retry(); }}>
-              <Text style={body}>{t("myMessages.retry")}</Text>
-            </Pressable>
-          ) : null}
-        </View>
-        {!stale && !incomplete && state.status === "ready" && !state.rows.length ? (
-          <Text style={muted}>{t("myMessages.empty")}</Text>
         ) : null}
       </View>
+      {!stale && !incomplete && state.status === "ready" && !state.rows.length ? (
+        <Text style={muted}>{t("myMessages.empty")}</Text>
+      ) : null}
+    </View>
+  );
+  return (
+    <View style={{ flex: 1, backgroundColor: tokens.surface0 }}>
+      {layout.compact ? null : <>
+        {statusStrip}
+        {controls}
+      </>}
       <FlatList
         testID="my-messages-screen-list"
         style={{ flex: 1 }}
+        ListHeaderComponent={layout.compact ? controls : undefined}
         contentContainerStyle={{ paddingHorizontal: padding, paddingBottom: padding, gap: 8 }}
         data={state.rows}
         keyExtractor={row => `${row.agentId}:${row.at}:${row.seq}`}

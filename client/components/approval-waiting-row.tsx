@@ -2,6 +2,7 @@ import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { approvalActionPair, type ApprovalAction, type PendingApprovalRow } from "../../shared/pending-approvals";
 import { approvalHandle, approvalWaitingLabel, respondToPendingApproval, type ApprovalAgents } from "../approval-actions";
+import { AgentConversationIcon } from "./conversation-provider-icon";
 import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
@@ -68,10 +69,11 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
           accessibilityState={mainPress === toggle ? { expanded } : undefined}
           disabled={!mainPress}
           onPress={mainPress}
-          style={{ flex: 1, gap: 3, minHeight: compact ? 44 : undefined }}
+          style={{ flex: 1, minWidth: 0, gap: 3, minHeight: compact ? 44 : undefined }}
         >
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-            <Text style={{ ...muted, flex: 1 }} numberOfLines={expanded ? undefined : 1}>{conversation}</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <AgentConversationIcon agentId={agentId} />
+            <Text style={{ ...muted, flex: 1, minWidth: 0 }} numberOfLines={1}>{conversation}</Text>
             <Text style={waitLong ? { ...danger, fontWeight: "600" } : small}>{waitText}</Text>
           </View>
           <Text style={body} numberOfLines={1}>{label}</Text>
@@ -80,7 +82,8 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
         {request && parent && open ? (
           <Pressable testID="my-messages-approval-details-toggle" accessibilityRole="button"
             accessibilityLabel={t("myMessages.unanswered.approvalDetails")} accessibilityState={{ expanded }}
-            style={buttonStyle} onPress={toggle}>
+            style={{ ...buttonStyle, minWidth: compact ? 44 : undefined, minHeight: compact ? 44 : undefined,
+              alignItems: "center", justifyContent: "center" }} onPress={toggle}>
             <Text style={body}>{expanded ? "▾" : "▸"}</Text>
           </Pressable>
         ) : null}

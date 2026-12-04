@@ -39,7 +39,7 @@ import { DecisionCard } from "./my-messages-decision-card";
 import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
 import { MyMessagesRow } from "./my-messages-row";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
-import { MyMessagesUnanswered } from "./my-messages-unanswered";
+import { MyMessagesStatusStrip } from "./my-messages-status-strip";
 import type { ApprovalAgents } from "../approval-actions";
 import { AnswerQueueEntry } from "./answer-queue-entry";
 import type { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
@@ -848,36 +848,21 @@ export function MyMessagesCalendarScreen({
     </View>
   );
 
-  return (
-    <View
-      testID="my-messages-screen-root"
-      ref={rootRef as unknown as React.Ref<View>}
-      {...(Platform.OS === "web"
-        ? { onKeyDown: handleScreenKeyDown } as Record<string, unknown>
-        : {})}
-      style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}
-    >
-      <AnswerQueueEntry open={openAnswerQueue} tokens={tokens} />
-      <Pressable testID="my-messages-fold-answers" accessibilityRole="switch"
-        accessibilityLabel={t("myMessages.fold.setting")} accessibilityState={{ checked: foldAnswers }}
-        onPress={() => { void updateEnhancerPreferences({ foldAnswerCardAnswers: !foldAnswers }); }}
-        style={{ ...button, alignSelf: "flex-start", minHeight: layout.compact ? 44 : 32,
-          justifyContent: "center", borderColor: foldAnswers ? tokens.accent : tokens.border,
-          backgroundColor: foldAnswers ? tokens.accentBg : "transparent" }}>
-        <Text style={body}>{foldAnswers ? "✓ " : ""}{t("myMessages.fold.setting")}</Text>
-      </Pressable>
-      {searchVisible ? (
-        <MyMessagesSearchBox
-          value={searchDraft}
-          onChange={changeSearch}
-          onClear={clearSearch}
-          tokens={tokens}
-          t={t}
-          compact={layout.compact}
-        />
-      ) : null}
+  const searchBox = searchVisible ? (
+    <MyMessagesSearchBox
+      value={searchDraft}
+      onChange={changeSearch}
+      onClear={clearSearch}
+      tokens={tokens}
+      t={t}
+      compact={layout.compact}
+    />
+  ) : null;
+  const controls = (
+    <>
       {searchDraft.trim().length === 0 ? (
-        <MyMessagesUnanswered
+        <MyMessagesStatusStrip
+          hostId={host.id}
           feed={unansweredFeed}
           approvalAgents={approvalAgents}
           tokens={tokens}
@@ -890,6 +875,16 @@ export function MyMessagesCalendarScreen({
           handoffDay={handoffDay}
         />
       ) : null}
+      <AnswerQueueEntry open={openAnswerQueue} tokens={tokens} />
+      <Pressable testID="my-messages-fold-answers" accessibilityRole="switch"
+        accessibilityLabel={t("myMessages.fold.setting")} accessibilityState={{ checked: foldAnswers }}
+        onPress={() => { void updateEnhancerPreferences({ foldAnswerCardAnswers: !foldAnswers }); }}
+        style={{ ...button, alignSelf: "flex-start", minHeight: layout.compact ? 44 : 32,
+          justifyContent: "center", borderColor: foldAnswers ? tokens.accent : tokens.border,
+          backgroundColor: foldAnswers ? tokens.accentBg : "transparent" }}>
+        <Text style={body}>{foldAnswers ? "✓ " : ""}{t("myMessages.fold.setting")}</Text>
+      </Pressable>
+      {layout.compact ? null : searchBox}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
         <Pressable testID="my-messages-calendar-prev" accessibilityRole="button"
           accessibilityState={{ disabled: prevDisabled }}
@@ -933,7 +928,18 @@ export function MyMessagesCalendarScreen({
           {t("myMessages.calendar.noticeCacheFull")}
         </Text>
       ) : null}
-
+    </>
+  );
+  return (
+    <View
+      testID="my-messages-screen-root"
+      ref={rootRef as unknown as React.Ref<View>}
+      {...(Platform.OS === "web"
+        ? { onKeyDown: handleScreenKeyDown } as Record<string, unknown>
+        : {})}
+      style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}
+    >
+      {layout.compact ? searchBox : controls}
       <View
         testID="my-messages-calendar-body"
         style={{ flex: 1, flexDirection: layout.compact ? "column" : "row", gap: 12, minHeight: 0 }}
@@ -942,8 +948,10 @@ export function MyMessagesCalendarScreen({
           <ScrollView
             testID="my-messages-calendar-page-scroll"
             style={{ flex: 1 }}
-            contentContainerStyle={{ gap: 6 }}
+            contentContainerStyle={{ gap: 8 }}
+            keyboardShouldPersistTaps="handled"
           >
+            {controls}
             {searchActive ? null : calendarBlock}
             {!searchActive && showMonthPanel && layout.compact ? (
               <MonthPanel

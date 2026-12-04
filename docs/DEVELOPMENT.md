@@ -252,6 +252,12 @@ The calendar's **Fold answer-card answers** switch defaults on and saves to host
 
 Calendar, fallback Today, and search rows keep the full conversation title in the accessible label. Copy and Quote keep separate touch targets and are revealed across the whole row by hover or keyboard focus on wide web layouts. Compact and native layouts show them continuously. The calendar's decision count is separate from the message heat level.
 
+## What I said status groups
+
+**Waiting for me** contains the existing question and approval list. Approval rows open their conversation and a separate control expands the same response actions. The scan and sidebar count rules are unchanged. **Working** uses the host's running status. **Still holding** lists non-running conversations with a positive background-work count. The status groups read the raw host directory because the app's plugin projection can fill in a missing count with zero. If no snapshot reports the field, the last group is hidden. Compact layouts stack the groups in the page's vertical scroll.
+
+Status, unanswered and Answer queue rows use the optional host `ProviderIcon`. The SDK's icon names and the host provider snapshot identify providers with an icon. Unknown providers, and hosts without the component, leave titles unadorned.
+
 ## Answer receipt
 
 `client/answer-receipt.ts` keeps one line where the answer button was. Until a turn outcome is recorded, the receipt follows the agent snapshot's status and activity after the card's confirmed send. An agent that was already running when the answer left is not counted as a pickup. The pickup hides after ten seconds. The quiet receipt says only that there has been no new activity and offers **Open conversation**. All cards share one deadline timer. Dismissing the receipt leaves it hidden, and a newer answer card still takes the pill. Switching the receipt off hides it and stops tagging new sends for outcomes.

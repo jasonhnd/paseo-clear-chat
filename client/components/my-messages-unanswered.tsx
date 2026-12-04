@@ -5,6 +5,7 @@ import type { PendingApprovalRow } from "../../shared/pending-approvals";
 import type { ApprovalAgents } from "../approval-actions";
 import { ApprovalWaitingRow } from "./approval-waiting-row";
 import { MyMessagesHandoffCopy } from "./my-messages-handoff-copy";
+import { AgentConversationIcon } from "./conversation-provider-icon";
 import { countableUnansweredRows } from "../unanswered-badges";
 import { formatWaitText, waitIsLong } from "../answer-wait";
 import { currentTimers, nowMs } from "../my-messages-clock";
@@ -31,14 +32,14 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 /**
  * Waiting conversations: unanswered lettered questions and pending host approvals.
  *
- * The block sits at the top of "What I said", under the search box. The rules that decide a
+ * The block sits inside "Waiting for me". The rules that decide a
  * row are in `shared/unanswered-questions.ts`; this module applies the two states only the
  * client knows - a card dismissed with "Not options" and a card still counting down before
  * its answer leaves - and draws the rows. It subscribes to the answer-card sessions so a
  * countdown or dismissal is reflected at once, and runs its own one-minute clock so the
  * wait label and its thirty-minute emphasis move while the page stays open.
  *
- * A complete empty list shows only the scan scope. With rows, the scope is behind an info
+ * A complete empty list says "None" and shows the scan scope. With rows, the scope is behind an info
  * toggle. An incomplete list names the unchecked conversations. Default is expanded with
  * at most five rows; "N more" opens the rest. The header folds the whole list.
  */
@@ -217,7 +218,6 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     <MyMessagesHandoffCopy key={handoffDay.day} day={handoffDay} questions={rows} waiting={snapshot} compact={compact} tokens={tokens} t={t} />
   ) : null;
   const withHandoff = (block: React.ReactNode) => <>{handoff}{block}</>;
-  if (!visible) return withHandoff(null);
 
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
@@ -225,10 +225,10 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   const warning = { ...muted, color: tokens.warning };
   const danger = { ...muted, color: tokens.danger };
   const button = { paddingVertical: compact ? 10 : 6, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: tokens.border };
-  const blockStyle = {
-    gap: 6, paddingVertical: 6, paddingHorizontal: 8, borderRadius: 8,
-    backgroundColor: tokens.surface1, borderWidth: 1, borderColor: tokens.borderSubtle,
-  };
+  const blockStyle = { gap: 6, minWidth: 0 };
+  if (!visible) {
+    return withHandoff(<Text style={muted}>{t(snapshot.status === "unsupported" ? "myMessages.status.unavailable" : "myMessages.status.checking")}</Text>);
+  }
 
   const scopeNote = (
     <Text testID="my-messages-unanswered-scope" style={small}>
@@ -304,7 +304,12 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
           : t("myMessages.unanswered.partial");
     return withHandoff(
       <View testID="my-messages-unanswered" style={blockStyle}>
-        {showEmptyScope ? scopeNote : (
+        {showEmptyScope ? (
+          <>
+            <Text style={muted}>{t("myMessages.status.none")}</Text>
+            {scopeNote}
+          </>
+        ) : (
           <Text
             testID={stale && !failed ? "my-messages-unanswered-stale" : "my-messages-unanswered-incomplete"}
             accessibilityRole="alert"
@@ -383,10 +388,14 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
               const { agentId, title, depth } = entry;
               const name = title?.trim() ? title : t("myMessages.screenUntitled");
               if (entry.kind === "heading") return (
-                <Text key={agentId} testID="my-messages-unanswered-parent" accessibilityRole="header"
-                  style={{ ...muted, fontWeight: "600", paddingHorizontal: 8, marginLeft: Math.min(depth, 3) * 16 }} numberOfLines={1}>
-                  {name}
-                </Text>
+                <View key={agentId} style={{ flexDirection: "row", alignItems: "center", gap: 6,
+                  minWidth: 0, paddingHorizontal: 8, marginStart: Math.min(depth, 3) * 16 }}>
+                  <AgentConversationIcon agentId={agentId} />
+                  <Text testID="my-messages-unanswered-parent" accessibilityRole="header"
+                    style={{ ...muted, fontWeight: "600", flex: 1, minWidth: 0 }} numberOfLines={1}>
+                    {name}
+                  </Text>
+                </View>
               );
               const question = entry.row;
               const conversation = question.parent ? t("myMessages.unanswered.subAgent", { title: name }) : name;
@@ -416,8 +425,9 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
                   style={{ paddingVertical: 7, paddingHorizontal: 8, borderRadius: 8, backgroundColor: tokens.surface0, gap: 3,
                     ...(depth > 0 ? { marginStart: Math.min(depth, 3) * 12 } : {}) }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                    <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{conversation}</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <AgentConversationIcon agentId={agentId} />
+                    <Text style={{ ...muted, flex: 1, minWidth: 0 }} numberOfLines={1}>{conversation}</Text>
                     {waitText ? (
                       <Text
                         testID="my-messages-unanswered-wait"
@@ -428,7 +438,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
                     ) : null}
                   </View>
                   <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                    <Text style={{ ...body, flex: 1 }} numberOfLines={1}>{firstQuestion}</Text>
+                    <Text style={{ ...body, flex: 1, minWidth: 0 }} numberOfLines={1}>{firstQuestion}</Text>
                     <Text style={small}>{countText}</Text>
                     {question.workspaceId ? (
                       <Pressable
