@@ -60,7 +60,7 @@ Saved replies still insert at the conversation composer's cursor. In the floatin
 
 ## Newer questions in the composer panel
 
-The composer pill's label still tracks the newest available card. Opening the panel keeps that card in view. If a newer one becomes available, **A newer question is waiting · Show it** switches to the latest card without clearing the earlier draft. An ended card still uses its read-only presentation. A successful send or **Not options** closes the panel when another card is available, and reopening starts with the newest card. The running-agent gate and Answer queue are unchanged.
+The composer pill's label still tracks the newest available card. Opening the panel keeps that card in view. If a newer one becomes available, **A newer question is waiting · Show it** switches to the latest card without clearing the earlier draft. An ended card still uses its read-only presentation. A successful send or **Not options** closes the panel when another card is available, and reopening starts with the newest card. On a host that cannot queue messages, an editable card is still hidden while the agent runs; on a host that can, see “Queueing an answer during a running turn” below.
 
 ## Docked answer card
 
