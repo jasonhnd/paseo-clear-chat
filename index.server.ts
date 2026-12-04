@@ -1,4 +1,4 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { presentationSettings } from "./shared/settings";
 import { migrateHostSettings } from "./server/settings-migration";
 import { archiveRecent } from "./server/background-archive";
@@ -73,7 +73,12 @@ function registerServer(server: PluginServerContext) {
     tool: projectDecisions,
   });
   try {
-    removeHooks.push(server.addHook("agent.open.before", ({ request }) => projectDecisionHook(request)));
+    removeHooks.push(server.addHook("agent.open.before", payload => {
+      // Keep the destructuring out of the host call frame: a payload with no `request` must
+      // open without the tool, not throw before the hook can guard itself.
+      const request = (payload as { request?: PluginSessionOpenRequest } | null | undefined)?.request;
+      return projectDecisionHook(request);
+    }));
   } catch {
     // No lifecycle hooks on this host; the tool is absent and everything else starts unchanged.
   }

@@ -41,9 +41,13 @@ export interface DecisionRecallOptions {
   ledger?: DecisionLedger;
 }
 
-/** One read of a project's matchable rows, from a copy shared by every reader. */
+/** One read of a project's rows, from a copy shared by every reader. */
 export interface DecisionLedger {
-  /** The project's matchable rows, newest first; `cacheError` means "could not read", not "empty". */
+  /**
+   * Every row naming the project, newest first; `cacheError` means "could not read", not
+   * "empty". Callers filter what they can show: the hint skips unmatched or incomplete rows,
+   * and the agent tool counts them so "records exist but cannot be shown" stays truthful.
+   */
   projectRows(project: string): Promise<{ rows: DecisionRecord[]; cacheError: boolean }>;
 }
 
@@ -53,15 +57,15 @@ interface LedgerCopy {
   cacheError: boolean;
 }
 
-/** The project's matchable rows, newest first. Records without a project never enter. */
+/** Every row naming a project, newest first. Readers decide what they can show. */
 export function buildProjectIndex(
   rows: readonly DecisionRecord[],
 ): Map<string, DecisionRecord[]> {
   const byProject = new Map<string, DecisionRecord[]>();
-  const matchable = rows
-    .filter(row => !row.unmatched && !!row.project && !!row.cardQuestion && !!row.optionText)
+  const named = rows
+    .filter(row => !!row.project)
     .sort((left, right) => right.at - left.at);
-  for (const row of matchable) {
+  for (const row of named) {
     const project = row.project!;
     const list = byProject.get(project);
     if (list) list.push(row);

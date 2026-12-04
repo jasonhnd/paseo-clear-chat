@@ -29,10 +29,13 @@ import { normalizeRecallText } from "./decision-recall";
  *    option text (`A, C: Basic; Team`). The person's note and the original message are never
  *    read. Every field is flattened to one line and cut at 160 characters, and the whole text
  *    is held under 2048 UTF-8 bytes; when the budget drops lines, a last line says how many
- *    matched.
+ *    are shown out of how many matched, counted after the last drop.
  * 8. Empty answers are literal. With no record for the project at all the text says the ledger
- *    has no records for it, never that nothing was decided. Records outside the window are
- *    named as older records. An unreadable ledger is an error result, never an empty answer.
+ *    has no records for it, never that nothing was decided. Records that exist but cannot be
+ *    shown as a decision say so. The ledger's older records are named only when the project
+ *    really has records older than the window; a project whose only records are dated in the
+ *    future gets a plain out-of-window answer. An unreadable ledger is an error result, never
+ *    an empty answer.
  *
  * Known limits: the ledger is written by a background scan, so an answer sent a moment ago can
  * be missing; old records written before the ledger carried a project or question text never
@@ -54,7 +57,7 @@ export const PROJECT_DECISION_MAX_LIMIT = 50;
 export const PROJECT_DECISIONS_MAX_TEXT_BYTES = 2048;
 export const NO_PROJECT_RECORDS_TEXT = "The Clear Chat ledger has no records for this project.";
 export const NO_SHOWABLE_RECORDS_TEXT =
-  "The Clear Chat ledger has records for this project, but none with a stored question and option to show.";
+  "The Clear Chat ledger has records for this project, but none that can be shown as a decision.";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HEADER = "Clear Chat decisions for this project (read-only, newest first):";
@@ -101,6 +104,8 @@ export interface ProjectDecisionSelection {
   usableForProject: number;
   /** Usable rows inside the window, before the query. */
   inWindow: number;
+  /** Usable rows older than the window's oldest day. */
+  olderForProject: number;
   /** Usable rows inside the window that match the query. */
   matched: number;
 }
@@ -145,6 +150,7 @@ export function selectProjectDecisions(
   let totalForProject = 0;
   let usableForProject = 0;
   let inWindow = 0;
+  let olderForProject = 0;
   const matched: ProjectDecisionItem[] = [];
   for (const row of rows) {
     // The ledger already indexes by project; checking again keeps a caller from leaking one
@@ -156,7 +162,11 @@ export function selectProjectDecisions(
     const optionText = row.optionText?.trim() ?? "";
     if (!question || !optionText) continue;
     usableForProject += 1;
-    if (!Number.isFinite(row.at) || row.at > options.now || row.at < oldest) continue;
+    if (!Number.isFinite(row.at) || row.at > options.now) continue;
+    if (row.at < oldest) {
+      olderForProject += 1;
+      continue;
+    }
     inWindow += 1;
     if (query && !matchesQuery(row, question, optionText, query)) continue;
     matched.push({
@@ -173,6 +183,7 @@ export function selectProjectDecisions(
     totalForProject,
     usableForProject,
     inWindow,
+    olderForProject,
     matched: matched.length,
   };
 }
@@ -211,6 +222,11 @@ export interface ProjectDecisionFormatOptions {
   query?: string;
 }
 
+/** The notice that names how many matching decisions the answer really shows. */
+function trailerFor(shown: number, matched: number): string {
+  return `Showing the newest ${shown} of ${matched} matching decisions.`;
+}
+
 /** The tool's text: a header, one line per decision, and an honest count when lines are dropped. */
 export function formatProjectDecisions(
   selection: ProjectDecisionSelection,
@@ -220,7 +236,12 @@ export function formatProjectDecisions(
   if (selection.totalForProject === 0) return NO_PROJECT_RECORDS_TEXT;
   if (selection.usableForProject === 0) return NO_SHOWABLE_RECORDS_TEXT;
   if (selection.inWindow === 0) {
-    return `No decisions for this project in the last ${days} days. The ledger has older records.`;
+    // Only a project that really has records older than the window may say so; a future-dated
+    // row, or one with no usable day, is simply out of the window.
+    if (selection.olderForProject > 0) {
+      return `No decisions for this project in the last ${days} days. The ledger has older records.`;
+    }
+    return `No decisions for this project in the last ${days} days.`;
   }
   if (selection.matched === 0) {
     const query = clip(options.query ?? "", 80);
@@ -233,17 +254,26 @@ export function formatProjectDecisions(
     if (utf8Length(tentative) > PROJECT_DECISIONS_MAX_TEXT_BYTES) break;
     kept.push(line);
   }
-  // A line can be larger than the budget on its own; keep the first one, cut to fit.
+  // A line can be larger than the budget on its own; keep the first one, cut to fit, and
+  // reserve the room the dropped-line notice will need.
   if (kept.length === 0 && lines.length > 0) {
-    kept.push(cutToBytes(lines[0]!, PROJECT_DECISIONS_MAX_TEXT_BYTES - utf8Length(`${HEADER}\n`)));
+    const reserve = selection.matched > 1 ? utf8Length(`\n${trailerFor(1, selection.matched)}`) : 0;
+    kept.push(cutToBytes(lines[0]!, PROJECT_DECISIONS_MAX_TEXT_BYTES - utf8Length(HEADER) - reserve));
   }
   let text = [HEADER, ...kept].join("\n");
-  if (kept.length < selection.matched) {
-    const trailer = `Showing the newest ${kept.length} of ${selection.matched} matching decisions.`;
-    while (kept.length > 0 && utf8Length(`${text}\n${trailer}`) > PROJECT_DECISIONS_MAX_TEXT_BYTES) {
-      kept.pop();
-      text = [HEADER, ...kept].join("\n");
+  // Rebuild the notice after every drop, so the count it names is the number of lines the
+  // answer really shows.
+  while (kept.length > 0 && kept.length < selection.matched) {
+    const trailer = trailerFor(kept.length, selection.matched);
+    if (utf8Length(`${text}\n${trailer}`) <= PROJECT_DECISIONS_MAX_TEXT_BYTES) {
+      return `${text}\n${trailer}`;
     }
+    kept.pop();
+    text = [HEADER, ...kept].join("\n");
+  }
+  if (kept.length === 0 && selection.matched > 0) {
+    // Not even one line fits beside the notice; still report the count, not a bare header.
+    const trailer = trailerFor(0, selection.matched);
     if (utf8Length(`${text}\n${trailer}`) <= PROJECT_DECISIONS_MAX_TEXT_BYTES) text = `${text}\n${trailer}`;
   }
   return cutToBytes(text, PROJECT_DECISIONS_MAX_TEXT_BYTES);

@@ -112,19 +112,40 @@ export interface ProjectDecisionOpenHookOptions {
 }
 
 /**
+ * The required fields of a launch request, checked before the hook echoes anything back.
+ * A payload that misses one is dropped, never returned for the host to reject: the host
+ * treats a returned object as the whole request.
+ */
+function isCompleteOpenRequest(request: unknown): request is PluginSessionOpenRequest {
+  if (!request || typeof request !== "object" || Array.isArray(request)) return false;
+  const value = request as Record<string, unknown>;
+  for (const field of ["agentId", "provider", "cwd", "reason"] as const) {
+    if (typeof value[field] !== "string" || value[field] === "") return false;
+  }
+  if (value.workspaceId !== null && typeof value.workspaceId !== "string") return false;
+  if (value.purpose !== "interactive" && value.purpose !== "history") return false;
+  if (!Array.isArray(value.tools)) return false;
+  if (!value.env || typeof value.env !== "object" || Array.isArray(value.env)) return false;
+  if (!value.mcpServers || typeof value.mcpServers !== "object" || Array.isArray(value.mcpServers)) return false;
+  return true;
+}
+
+/**
  * The `agent.open.before` handler. The host validates the returned object as the whole
  * launch request, so the request is echoed with only `tools` replaced. `appendSystemPrompt`
  * is never added here: it is passed through only when another plugin put one on the request.
+ *
+ * The payload itself is never assumed: a missing envelope or an incomplete request opens
+ * without the tool instead of throwing or handing the host an object it must reject.
  */
 export function createProjectDecisionOpenHook(
   options: ProjectDecisionOpenHookOptions,
-): (request: PluginSessionOpenRequest) => Promise<PluginHookResult<"agent.open.before">> {
+): (request: PluginSessionOpenRequest | null | undefined) => Promise<PluginHookResult<"agent.open.before">> {
   return async request => {
     try {
-      if (!request || request.purpose !== "interactive") return;
+      if (!isCompleteOpenRequest(request) || request.purpose !== "interactive") return;
       if (!(await options.readEnabled())) return;
-      const tools = Array.isArray(request.tools) ? request.tools : [];
-      return { ...request, tools: [...tools, options.tool] };
+      return { ...request, tools: [...request.tools, options.tool] };
     } catch {
       // A hook that throws fails the host's open; this feature is optional and must never do
       // that. A failed setting read or a malformed request simply opens without the tool.

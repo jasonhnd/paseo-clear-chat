@@ -1,4 +1,6 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
@@ -8,6 +10,7 @@ const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
 const shared = tsModules.load(join(repositoryRoot, "shared/project-decisions.ts"));
 const server = tsModules.load(join(repositoryRoot, "server/project-decisions-tool.ts"));
+const recallModule = tsModules.load(join(repositoryRoot, "server/decision-recall.ts"));
 
 const NOW = Date.UTC(2026, 11, 4, 3, 0);
 const DAY = 24 * 60 * 60 * 1000;
@@ -175,6 +178,38 @@ test("the answer stays inside the byte budget with very long texts", async () =>
   assert.ok(text.includes("…"), "a cut field is marked");
 });
 
+test("the dropped-line notice counts the lines that are actually shown", async () => {
+  // 160 CJK characters per field make a 979-byte decision line. Two such lines plus the
+  // header fit at 2,024 bytes, but the notice pushes the total past the 2,048-byte budget.
+  const longQuestion = "问".repeat(160);
+  const longOption = "答".repeat(160);
+  const rows = Array.from({ length: 3 }, (_, index) => row({
+    at: NOW - (index + 1) * DAY,
+    cardQuestion: question(longQuestion),
+    optionText: longOption,
+    key: `footer-${index}`,
+  }));
+  const { tool } = toolFor(rows);
+  const text = (await run(tool)).text;
+  assert.equal(decisionLines(text).length, 1, "the budget leaves room for one decision line");
+  assert.ok(text.includes("Showing the newest 1 of 3 matching decisions."), text);
+  assert.equal(Number(text.match(/newest (\d+) of/)[1]), decisionLines(text).length);
+
+  // A longer list keeps several lines; the notice still names exactly the kept ones.
+  const medium = Array.from({ length: 20 }, (_, index) => row({
+    at: NOW - (index + 1) * DAY,
+    cardQuestion: question(`Question ${"q".repeat(100)}`),
+    optionText: `Option ${"o".repeat(100)}`,
+    key: `medium-${index}`,
+  }));
+  const mediumText = (await run(toolFor(medium).tool)).text;
+  const shown = decisionLines(mediumText).length;
+  const claimed = Number(mediumText.match(/newest (\d+) of/)[1]);
+  assert.equal(claimed, shown, "the notice counts the lines really shown");
+  assert.ok(shown > 1 && shown < 20, `expected a partial list, got ${shown}`);
+  assert.ok(Buffer.byteLength(mediumText, "utf8") <= shared.PROJECT_DECISIONS_MAX_TEXT_BYTES);
+});
+
 test("an empty ledger says the ledger has no records, not that nothing was decided", async () => {
   const { tool } = toolFor([]);
   assert.equal((await run(tool)).text, shared.NO_PROJECT_RECORDS_TEXT);
@@ -188,6 +223,57 @@ test("records outside the window are named as earlier records, not as none", asy
   assert.ok(text.includes("older records"), text);
 });
 
+/** A tool fed by the shipped revision-checked ledger, the path the plugin really runs. */
+function realLedgerTool(rows, revision = 1) {
+  const ledger = recallModule.createDecisionLedger({
+    archive: {
+      decisionRevision: revision,
+      async readDecisions() {
+        return { decisions: rows, cacheError: false };
+      },
+    },
+    log: () => {},
+  });
+  return server.createProjectDecisionTool({ ledger, now: () => NOW, log: () => {} });
+}
+
+test("records the real ledger keeps but cannot show are not reported as no records", async () => {
+  // The ledger index names these rows, but none can be shown: an unmatched letter, a legacy
+  // row without a question, and a row without option text.
+  const unshowable = [
+    row({ unmatched: true, key: "unmatched-1" }),
+    row({ cardQuestion: null, key: "legacy-1" }),
+    row({ optionText: null, key: "no-option-1" }),
+  ];
+  const text = (await run(realLedgerTool(unshowable))).text;
+  assert.notEqual(text, shared.NO_PROJECT_RECORDS_TEXT, "records exist, so this is not an empty project");
+  assert.ok(text.includes("none that can be shown"), text);
+  assert.equal(decisionLines(text).length, 0);
+
+  // An empty project still says the ledger has no records for it.
+  assert.equal((await run(realLedgerTool([]))).text, shared.NO_PROJECT_RECORDS_TEXT);
+
+  // Rows that name another directory do not make this project non-empty.
+  assert.equal((await run(realLedgerTool([row({ project: OTHER })]))).text, shared.NO_PROJECT_RECORDS_TEXT);
+});
+
+test("future-dated records alone do not claim the ledger has older records", async () => {
+  const future = (await run(toolFor([row({ at: NOW + 10 * DAY })]).tool)).text;
+  assert.equal(/older records/i.test(future), false, future);
+  assert.ok(future.includes("in the last 90 days"), future);
+
+  // Control: a really older row is still named as such.
+  const older = (await run(toolFor([row({ at: NOW - 200 * DAY })]).tool)).text;
+  assert.ok(older.includes("older records"), older);
+
+  // A future row beside a really older row justifies the older-records sentence.
+  const mixed = (await run(toolFor([
+    row({ at: NOW + 10 * DAY }),
+    row({ at: NOW - 200 * DAY, key: "old-1" }),
+  ]).tool)).text;
+  assert.ok(mixed.includes("older records"), mixed);
+});
+
 test("rows that cannot be shown are not presented as decisions", async () => {
   const rows = [
     row({ unmatched: true, cardQuestion: null, optionText: null }),
@@ -198,7 +284,7 @@ test("rows that cannot be shown are not presented as decisions", async () => {
   const { tool } = toolFor(rows);
   const text = (await run(tool)).text;
   assert.equal(decisionLines(text).length, 0);
-  assert.ok(text.includes("none with a stored question"), text);
+  assert.ok(text.includes("none that can be shown"), text);
 });
 
 test("query matches the question or an option by normalized text", async () => {
@@ -279,6 +365,62 @@ test("opening a conversation never reads the ledger", async () => {
   assert.equal(ledger.calls, 0);
 });
 
+test("the registered open hook survives a missing payload and refuses an incomplete request", async t => {
+  const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-decisions-hook-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalWarn = console.warn;
+  let cleanup;
+  t.after(() => {
+    if (cleanup) cleanup();
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    console.warn = originalWarn;
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  // The plugin schedules its background timers at start; a test never runs them.
+  globalThis.setTimeout = () => ({ stub: 1 });
+  globalThis.clearTimeout = () => {};
+  console.warn = () => {};
+
+  const indexModules = createTsModules();
+  const index = indexModules.load(join(repositoryRoot, "index.server.ts"));
+  const hooks = new Map();
+  cleanup = index.default({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
+    }),
+    handle: () => {},
+    addHook(name, handler) {
+      hooks.set(name, handler);
+      return () => {};
+    },
+    notifications: { send: async () => ({}) },
+  });
+  const handler = hooks.get("agent.open.before");
+  assert.equal(typeof handler, "function");
+
+  // The host may hand the callback no envelope at all; that must not throw.
+  for (const payload of [undefined, null, {}, { request: undefined }]) {
+    assert.equal(await handler(payload, {}), undefined);
+  }
+  // A request missing required fields is dropped, not echoed back for the host to reject.
+  assert.equal(await handler({ request: { purpose: "interactive", tools: [] } }, {}), undefined);
+
+  // A complete interactive request still gets the tool with every key intact.
+  const complete = await handler({ request: openRequest({ appendSystemPrompt: ["another plugin's text"] }) }, {});
+  assert.ok(complete);
+  assert.equal(complete.tools.at(-1).name, shared.PROJECT_DECISIONS_TOOL_NAME);
+  assert.deepEqual(complete.appendSystemPrompt, ["another plugin's text"]);
+  for (const key of Object.keys(openRequest())) {
+    assert.equal(Object.hasOwn(complete, key), true, `the returned request keeps ${key}`);
+  }
+});
+
 test("a ledger failure is an error result, never a crash", async () => {
   const broken = toolFor([], { fail: true });
   const thrown = await run(broken.tool);
@@ -317,4 +459,58 @@ test("the settings page offers the lookup switch and it defaults on", async () =
   assert.ok(text.includes(resources.settings.projectDecisions.label), resources.settings.projectDecisions.label);
   assert.ok(text.includes(resources.settings.projectDecisions.description), resources.settings.projectDecisions.description);
   h.unmount();
+});
+
+test("a failed settings save restores the switch to the stored value", async () => {
+  let values = { preferences: { allowProjectDecisionLookup: true, notificationLanguage: "en" }, legacyMigrated: true };
+  let revision = 1;
+  let failWrites = false;
+  const rpc = async (contract, input) => {
+    if (contract.name.endsWith(".read")) {
+      return { status: "ready", revision: String(revision), values: structuredClone(values) };
+    }
+    if (failWrites) throw new Error("host unavailable");
+    values = structuredClone(input.values);
+    revision += 1;
+    return { status: "saved", revision: String(revision), values: structuredClone(values) };
+  };
+  const h = createToolHarness("ios", { locale: "en-US", settingsPage: true, presentationHost: { rpc } });
+  try {
+    await new Promise(setImmediate);
+    const preferences = h.load("client/preferences.ts");
+    assert.equal(preferences.getEnhancerPreferences().allowProjectDecisionLookup, true);
+
+    failWrites = true;
+    await preferences.updateEnhancerPreferences({ allowProjectDecisionLookup: false });
+
+    // The host still stores the switch on, so the screen must not show Off.
+    assert.equal(values.preferences.allowProjectDecisionLookup, true, "the host write failed");
+    assert.equal(preferences.getEnhancerPreferences().allowProjectDecisionLookup, true,
+      "a failed save keeps the stored value on screen");
+    assert.match(preferences.getEnhancerPreferencesError(), /cannot save its host settings/);
+
+    // The next open reads the host value; the tool stays attached, matching the switch.
+    const enabled = await server.projectDecisionLookupEnabled({
+      read: async () => ({ status: "ready", values }),
+    });
+    assert.equal(enabled, true);
+    const { tool } = toolFor([]);
+    const hook = server.createProjectDecisionOpenHook({ readEnabled: async () => enabled, tool });
+    const opened = await hook(openRequest());
+    assert.equal(opened.tools.at(-1).name, shared.PROJECT_DECISIONS_TOOL_NAME);
+
+    // The page shows the failure notice and a switch that matches the host.
+    const en = require("../client/locales/en.json");
+    const Page = h.load("client/settings-page.tsx").ClearChatSettingsPage;
+    const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
+    assert.ok(h.text(tree).includes("cannot save its host settings"), h.text(tree));
+    const toggle = h.nodes(tree, node =>
+      node.props?.accessibilityRole === "switch"
+      && node.props?.accessibilityLabel === en.settings.projectDecisions.label)[0];
+    assert.ok(toggle, "the project decisions switch is drawn");
+    assert.equal(toggle.props["aria-checked"], true, "the switch shows the stored value");
+  } finally {
+    h.unmount();
+    h.dispose();
+  }
 });

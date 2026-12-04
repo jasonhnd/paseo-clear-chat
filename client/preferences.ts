@@ -219,6 +219,8 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
 }
 
 let preferences: EnhancerPreferences = { ...DEFAULT_PREFERENCES };
+/** The values the host last confirmed; a failed write rolls its switch back to these. */
+let confirmedPreferences: EnhancerPreferences = { ...DEFAULT_PREFERENCES };
 let invoke: PluginClientContext["rpc"] | undefined;
 let pending = Promise.resolve();
 let localVersion = 0;
@@ -305,8 +307,12 @@ function applySavedPreferences(values: PresentationSettings, version: number, re
     if (entry && entry.block === block) dirtyAnswerBlocks.delete(key);
   }
   draftCacheReliable = true;
+  const stored: EnhancerPreferences = { ...DEFAULT_PREFERENCES, ...values.preferences };
+  // Remember what the host actually stores even when a newer local edit keeps the display:
+  // a failed write must roll its switch back to this value, not to an optimistic guess.
+  confirmedPreferences = stored;
   // A queued edit must not be replaced by an older read/write response.
-  if (version === localVersion) preferences = { ...DEFAULT_PREFERENCES, ...values.preferences };
+  if (version === localVersion) preferences = stored;
   else if (reset === resetVersion) preferences = { ...preferences, dismissedOptionReplies: values.preferences.dismissedOptionReplies ?? [] };
   ready = true;
   storageError = null;
@@ -368,7 +374,11 @@ export function clearStoredAnswerDraft(key: string): Promise<void> {
   }, true);
 }
 
-function enqueue(change: (values: PresentationSettings) => PresentationSettings, propagateFailure = false): Promise<void> {
+function enqueue(
+  change: (values: PresentationSettings) => PresentationSettings,
+  propagateFailure = false,
+  onFailure?: () => void,
+): Promise<void> {
   const version = localVersion;
   const reset = resetVersion;
   if (propagateFailure) pendingDraftOperations += 1;
@@ -378,6 +388,7 @@ function enqueue(change: (values: PresentationSettings) => PresentationSettings,
       applySavedPreferences(values, version, reset);
     } catch (error) {
       if (propagateFailure) draftCacheReliable = false;
+      onFailure?.();
       throw error;
     } finally {
       if (propagateFailure) pendingDraftOperations -= 1;
@@ -487,9 +498,26 @@ export function rememberNotificationLanguage(
   }).catch(() => {});
 }
 
+/**
+ * Show the host's last confirmed values again for the switches a failed write tried to change.
+ * Only the newest local edit may roll back: a later edit owns the display now, and its own
+ * write either confirms or rolls back.
+ */
+function restoreConfirmedPreferences(patch: Partial<EnhancerPreferences>, version: number): void {
+  if (version !== localVersion) return;
+  const restored: EnhancerPreferences = { ...preferences };
+  const fields = restored as unknown as Record<keyof EnhancerPreferences, unknown>;
+  for (const key of Object.keys(patch) as Array<keyof EnhancerPreferences>) {
+    fields[key] = confirmedPreferences[key];
+  }
+  preferences = restored;
+  publish();
+}
+
 export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>): Promise<void> {
   const patch = preferenceOverridesSchema.parse(update);
-  localVersion += 1;
+  const version = localVersion + 1;
+  localVersion = version;
   preferences = { ...preferences, ...patch };
   publish();
   return enqueue((values) => ({
@@ -497,7 +525,7 @@ export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>):
     preferences: { ...values.preferences, ...patch },
     legacyMigrated: true,
     answerDrafts: values.answerDrafts,
-  }));
+  }), false, () => restoreConfirmedPreferences(patch, version));
 }
 
 /**
