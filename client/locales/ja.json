@@ -216,6 +216,7 @@
   },
   "answerStyle": {
     "savedRepliesLabel": "よく使う回答",
+    "savedReplyInsertAndClose": "{{phrase}} — メッセージ入力欄に挿入してパネルを閉じる",
     "savedRepliesDescription": "1行に1つ入力します。挿入しても送信されません。"
   },
   "myMessages": {

@@ -16,3 +16,15 @@ test("the popover card cap shrinks with a short window", t => {
   assert.equal(cap(0), 0, "zero height leaves no card height");
   assert.equal(cap(Number.NaN), 408, "a non-finite height falls back to the normal cap");
 });
+
+test("the compact sheet cap leaves room for the host chrome and grows past the desktop cap", t => {
+  const h = createToolHarness("web");
+  t.after(() => { h.unmount(); h.dispose(); });
+  const { compactCardMaxHeight: cap, popoverCardMaxHeight } = h.load("client/components/option-card.tsx");
+  assert.ok(cap(844) > popoverCardMaxHeight(844));
+  assert.ok(cap(844) + 112 <= 844 * 0.8);
+  assert.ok(cap(440) < cap(844));
+  assert.equal(cap(1600), 600);
+  assert.equal(cap(0), 0);
+  assert.equal(cap(Number.NaN), 408);
+});
