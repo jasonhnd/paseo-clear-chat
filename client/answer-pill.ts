@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
+import type { PluginButtonIcon } from "@getpaseo/plugin/client";
 import { currentAnswerCard, type AnswerCardSummary } from "./answer-feed";
 import { getOptionSession, getOptionSessionAt, latestAssistantReplyAt, latestSentAnswerAt, subscribeOptionSession } from "./option-session";
 import { answerReceiptFor, observeAnswerReceipt, subscribeAnswerReceipt, type AnswerReceipt } from "./answer-receipt";
@@ -69,7 +70,7 @@ export interface AnswerPillButton {
     /** Plugin text: the host resolves a message in the app language, a string is used as is. */
     title: unknown;
     label: unknown;
-    icon: string;
+    icon: PluginButtonIcon;
     visible: boolean;
     behavior: { kind: "popover"; Content: unknown };
   };
@@ -79,7 +80,7 @@ export interface AnswerPillRegistrationPatch {
   visible?: boolean;
   title?: unknown;
   label?: unknown;
-  icon?: string;
+  icon?: PluginButtonIcon;
 }
 
 /** Everything the pin reads outside itself, so a test can drive it without a host. */
@@ -98,6 +99,8 @@ export interface AnswerPillDeps {
   waitBucket?(card: AnswerCardSummary): string | null;
   /** The popover body, handed to the host untouched. */
   content: unknown;
+  cardIcon?: PluginButtonIcon;
+  isDocked?(focus: AnswerPillFocus): boolean;
   /** Card store changes: an answer, a send, a new reply. */
   subscribe(listener: () => void): () => void;
   /**
@@ -208,7 +211,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
       if (receipt?.phase === "sent" && latestReply !== null && sentAt !== null && latestReply > sentAt) receipt = null;
     }
     const nextMode: "card" | "receipt" | null = card ? "card" : receipt ? "receipt" : null;
-    if (nextMode === null) {
+    if (nextMode === null || (card && deps.isDocked?.(focus))) {
       dropRegistration();
       return;
     }
@@ -221,7 +224,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
           button: {
             title: card ? deps.title(card) : receiptTitle(receipt!),
             label: card ? deps.label(card) : receiptLabel(receipt!),
-            icon: card ? "ListChecks" : "Check",
+            icon: card ? deps.cardIcon ?? "ListChecks" : "Check",
             visible: true,
             behavior: { kind: "popover", Content: deps.content },
           },
@@ -250,7 +253,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
       if (mode !== "card" || !lastCounts || lastCounts.at !== card.at || lastCounts.answered !== card.answeredCount || lastCounts.total !== card.questionCount || lastWait !== wait) {
         try {
           // Every update republishes the button row, so only a real change is pushed.
-          registration.update({ visible: true, icon: "ListChecks", label: deps.label(card), title: deps.title(card) });
+          registration.update({ visible: true, icon: deps.cardIcon ?? "ListChecks", label: deps.label(card), title: deps.title(card) });
           lastCounts = { at: card.at, answered: card.answeredCount, total: card.questionCount };
           lastWait = wait;
           mode = "card";

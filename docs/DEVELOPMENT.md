@@ -24,6 +24,12 @@ A queued save reads before merging. If a failed save invalidates the settings ca
 
 Known limits: an older build that reads and rewrites the settings can strip the Multiple field, so downgrade, rescan and re-upgrade is not supported; an instruction after the options decides the default only when it starts with `select`, `choose`, `check`, `tick`, `pick` or one of the CJK phrases above; and the negation check is a fixed word list, so `You cannot select multiple options` can still open Multiple while `Not only can you select multiple options` can stay single. Holding a letter key ticks once; holding an arrow key still moves.
 
+## Docked answer card
+
+On a wide layout with the workspace layout API, **Dock to the side** moves the popover card into an agent tab beside the conversation. The card shares the same session, timeline feed and sender with the composer pill. The host owns the pane width and the close button. The card uses up to 420 px of that width and keeps the send controls outside the scrolling question body.
+
+Opt-in belongs to the conversation on the current client and lasts until reload. Closing the tab returns the current card to the pill without losing its draft or reopening that card. A later card docks when its conversation is in focus and the host reports a wide layout. A card first offered on a compact layout stays in the pill. A sent, dismissed or replaced card closes its tab, leaving the usual composer behavior, including the receipt when enabled. A tab restored by the host without an active dock closes instead of displaying an empty panel. Hosts without the layout API keep the popover or sheet.
+
 ## Answer text grammar
 
 One tokenizer, `shared/answer-text.ts`, reads every answer message. The ledger, the card and the partial-send formatter call it. They do not keep private scanners.

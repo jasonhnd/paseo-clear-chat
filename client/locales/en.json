@@ -125,6 +125,8 @@
     "tryAgain": "Please try again",
     "currentQuestion": "Q{{question}} · Current question",
     "pillLabel": "Answer {{chosen}}/{{total}}",
+    "dockToSide": "Dock to the side",
+    "dockTitle": "Answer card",
     "pillTitle": "Answer card · {{chosen}}/{{total}} answered",
     "pillLabelWaitUnderMinute": "{{chosen}}/{{total}} · <1m",
     "pillLabelWaitMinutes": "{{chosen}}/{{total}} · {{minutes}}m",
