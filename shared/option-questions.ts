@@ -6,6 +6,8 @@ export interface OptionQuestion {
   title: string;
   text: string;
   options: { letter: string; text: string; recommended: boolean }[];
+  /** Letters after H that the card lists but does not offer as choices. */
+  extraLetters?: string[];
   /** The question says it takes more than one option; the card starts with Multiple on. */
   multi?: boolean;
 }
@@ -59,16 +61,22 @@ export function questionLine(line: string, display?: (text: string) => void): { 
   return { number, text: lineText(match[2]!, bold, display) };
 }
 
-export function optionLine(line: string, display?: (text: string) => void): { letter: string; text: string } | null {
+function readOptionLine(line: string, maxLetter: "H" | "Z", display?: (text: string) => void): { letter: string; text: string } | null {
   const prefix = stripPrefix(line, false, true);
   const bold = prefix.startsWith('**');
   const value = bold ? prefix.slice(2) : prefix;
-  const match = /^([A-HＡ-Ｈ])(\*\*)?([)）.、:：]|[ \t　])(.*)$/.exec(value);
+  const match = /^([A-ZＡ-Ｚ])(\*\*)?([)）.、:：]|[ \t　])(.*)$/.exec(value);
   if (!match) return null;
+  const code = match[1]!.charCodeAt(0);
+  const letter = String.fromCharCode(code >= 0xff21 ? code - 0xff21 + 65 : code);
+  if (letter > maxLetter) return null;
   const text = lineText(match[4]!, bold && !match[2], display);
   if (!text) return null;
-  const code = match[1]!.charCodeAt(0);
-  return { letter: String.fromCharCode(code >= 0xff21 ? code - 0xff21 + 65 : code), text };
+  return { letter, text };
+}
+
+export function optionLine(line: string, display?: (text: string) => void): { letter: string; text: string } | null {
+  return readOptionLine(line, "H", display);
 }
 
 interface RecommendationTarget {
@@ -195,13 +203,14 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
   let fenceIndex = 0;
   for (const [sectionIndex, section] of sections.entries()) {
     const options: OptionQuestion['options'] = [];
+    const extraLetters = new Set<string>();
     const before: string[] = [];
     const after: string[] = [];
     const optionLines: string[][] = [];
     const displayBefore: string[] = [];
     const displayOptions: string[][] = [];
     let optionStarted = false;
-    let continuation = false;
+    let continuation: "option" | "extra" | undefined;
     let canAttachIndentedFence = false;
     let invalid = false;
     // Closed fences still never take part in recognition. Only the display can attach
@@ -209,7 +218,7 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
     const addFencesBefore = (end: number) => {
       while (displayFences[fenceIndex] && displayFences[fenceIndex]!.start < end) {
         const { start, end: closing } = displayFences[fenceIndex++]!;
-        if (continuation || (canAttachIndentedFence && source[start]!.startsWith(' '))) {
+        if (continuation === "option" || (canAttachIndentedFence && source[start]!.startsWith(' '))) {
           const output = displayOptions[displayOptions.length - 1]!;
           for (let index = start; index <= closing; index++) output.push(source[index]!);
         }
@@ -218,13 +227,14 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
     for (const line of section.lines) {
       if (display) addFencesBefore(line.index);
       let displayText: string | undefined;
-      const option = optionLine(line.text, display && (value => { displayText = value; }));
-      if (option) {
+      const maxLetter = options[options.length - 1]?.letter === "H" ? "Z" : "H";
+      const option = readOptionLine(line.text, maxLetter, display && (value => { displayText = value; }));
+      if (option && option.letter <= "H") {
         // Letters must move forward inside one section: A, C, E counts, while B then A or a repeat does not.
         // Blank lines and prose between options are ordinary in real replies and must not void the section.
         if (optionStarted && option.letter <= options[options.length - 1]!.letter) invalid = true;
         optionStarted = true;
-        continuation = true;
+        continuation = "option";
         canAttachIndentedFence = true;
         options.push({ ...option, recommended: false });
         optionLines.push([option.text]);
@@ -233,15 +243,21 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
         before.push(line.text);
         if (display) displayBefore.push(line.displayText ?? line.text);
       } else if (!line.text.trim()) {
-        continuation = false;
+        continuation = undefined;
       } else if (standaloneRecommendation(line.text)) {
         // The marker names an option; it ends the run instead of joining the option above it.
-        continuation = false;
+        continuation = undefined;
         canAttachIndentedFence = false;
-      } else if (continuation) {
+      } else if (option) {
+        // Later letters belong to the original reply, not to H or the card's choices.
+        extraLetters.add(option.letter);
+        // Keep the existing blank-line boundary for trailing instructions.
+        if (continuation) continuation = "extra";
+        canAttachIndentedFence = false;
+      } else if (continuation === "option") {
         optionLines[optionLines.length - 1]!.push(line.text.trim());
         if (display) displayOptions[displayOptions.length - 1]!.push(line.text.trim());
-      } else {
+      } else if (!continuation) {
         // A standalone line after the options may be this question's instruction
         // (`Select all that apply.`), not an option continuation.
         after.push(line.text.trim());
@@ -260,6 +276,7 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
       text: questionText,
       options,
       multi: multiSelectQuestion(instruction ? `${questionText}\n${instruction}` : questionText),
+      ...(extraLetters.size ? { extraLetters: [...extraLetters] } : {}),
     };
     let recommended = options.find((_, index) => optionLines[index]!.some(line => /(?:(?<!不)推荐|推奨|(?<!\bnot[ \t]+)(?<![\w-])recommended\b)(?=[ \t]*(?:[)）,，.。!！]|$))/i.test(line)));
     if (!recommended) {

@@ -1089,6 +1089,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                 select(option.letter, keyboard);
               }} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
           })}
+          {question.extraLetters?.length ? (
+            <Text testID={measure ? undefined : "option-extra-letters"} style={muted}>
+              {t("answerCard.extraLetters", { letters: question.extraLetters.join(t("answerCard.questionListSeparator")) })}
+            </Text>
+          ) : null}
           {(() => {
             const rowId = `option-row-${customLetter}`;
             const customFocused = focused === rowId || focused === "option-custom-input";

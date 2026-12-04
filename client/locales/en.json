@@ -111,6 +111,7 @@
     "other": "Other",
     "otherHint": "Write your own answer",
     "otherEmpty": "Write your answer first",
+    "extraLetters": "Also {{letters}} — not shown as buttons. Use Other or reply in the conversation.",
     "readOnlyStatus": "Answered · read-only",
     "recommended": "Recommended",
     "waitedLessThanMinute": "Waited <1 min",

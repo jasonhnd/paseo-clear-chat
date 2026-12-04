@@ -32,6 +32,10 @@ The ordinary card, dock, and Answer queue share one inline text renderer. It ren
 
 Question titles in Answer queue rows and in the unanswered, decision, and decision search rows in **What I said** use the card's plain-text Markdown output, keeping link labels and code text without formatting. The unanswered row's copy fallback uses the full plain title, while stored titles, search matching, and highlighted snippets stay unchanged.
 
+## Options after H
+
+When an option-like line labeled I–Z follows H in the same question, the parser keeps its letter in `extraLetters` rather than adding the line to H's text, even across a blank line. The card lists those letters and points to **Other** or the conversation. The usual reply hint or recommendation is still required. Buttons and the decision ledger still match only A–H as offered options, and Other keeps its existing shortcut and message format.
+
 ## Text size and command center
 
 The settings page writes `preferences.textScale` through the selected host's settings store. Small, Default, Large, and Extra large update open plugin surfaces immediately. Text and line heights use the theme scale. Touch and calendar grid minimums stay independent of it. On compact layouts, the calendar's monthly conversation ranking wraps when text is larger than Default.
