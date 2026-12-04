@@ -124,7 +124,7 @@ test("the card shows how many questions are answered", t => {
   };
   assert.match(h.text(byId(draw(), "option-progress")), /0 of 2 answered · 2 to go/);
   s.choose("a", 0, "B");
-  assert.match(h.text(byId(draw(), "option-progress")), /1 of 2 answered · 1 to go/);
+  assert.match(h.text(byId(draw(), "option-send-answered")), /1\/2/, "the secondary button shows the answered count while one question stays open");
 });
 
 test("answering publishes only the open-question counts", async t => {

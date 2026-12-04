@@ -1,4 +1,4 @@
-import { formatOptionAnswer, questionNumber, type OptionChoice, type OptionQuestion, type OptionQuestionSet } from './option-questions';
+import { choiceLetters, escapeCustomContent, formatOptionAnswer, questionNumber, type OptionChoice, type OptionQuestion, type OptionQuestionSet } from './option-questions';
 
 export type ConfirmedOptionAnswer =
   | ({ kind: 'option' } & OptionChoice)
@@ -29,14 +29,16 @@ export function formatCustomAnswers(
     const question = set.questions[index]!;
     const answer = answers[index];
     if (!answer) return null;
-    const token = `${legacyIdentifiers ? question.number ?? '' : questionNumber(set, index)}${answer.letter}`;
+    // A multi-select answer is one comma run (`A,C`); the token keeps it whole.
+    const letters = answer.kind === 'option' ? choiceLetters(answer.letter) : [answer.letter];
+    const token = `${legacyIdentifiers ? question.number ?? '' : questionNumber(set, index)}${letters.join(',')}`;
     if (answer.kind === 'option') {
-      if (!question.options.some(option => option.letter === answer.letter)) return null;
-      ordinary[index] = answer;
+      if (!letters.length || letters.some(letter => !question.options.some(option => option.letter === letter))) return null;
+      ordinary[index] = { letter: letters.join(','), ...(answer.note ? { note: answer.note } : {}) };
       if (answer.note?.trim()) hasOrdinaryNote = true;
     } else if (answer.kind === 'custom') {
       if (answer.letter !== customAnswerLetter(question) || typeof answer.content !== 'string' || !answer.content.trim()) return null;
-      blocks.push(`${token}：\n${answer.content}`);
+      blocks.push(`${token}：\n${escapeCustomContent(answer.content)}`);
     } else {
       return null;
     }

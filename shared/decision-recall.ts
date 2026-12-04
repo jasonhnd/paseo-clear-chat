@@ -59,6 +59,8 @@ export interface RecallDecisionRow {
   agentId: string;
   title: string | null;
   letter: string;
+  /** A multiple answer's letters; absent means the single `letter`. */
+  letters?: string[];
   optionText: string | null;
   note: string | null;
   project?: string | null;
@@ -188,6 +190,8 @@ export const decisionRecallMatchSchema = z.object({
   /** The conversation's title when the host has one. */
   title: z.string().nullable(),
   letter: z.string().min(1).max(1),
+  /** A multiple answer's letters in the order written; absent on single answers. */
+  letters: z.array(z.string().regex(/^[A-Z]$/)).min(2).max(26).optional(),
   optionText: z.string(),
   /** The question text as the earlier card showed it. */
   questionText: z.string(),

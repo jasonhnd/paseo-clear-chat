@@ -5,13 +5,13 @@ import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
-import { resumeAnswerDraft, initializeAnswerState, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startSendHold, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { useLastDecisions } from "../last-decision";
 import { LastDecisionHint } from "./last-decision-hint";
-import { questionNumber } from "../option-questions";
+import { choiceLetters, questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
@@ -48,6 +48,24 @@ export function popoverCardMaxHeight(windowHeight: number): number {
   // Below roughly 117 px the footer itself no longer fits; such a window is not supported.
   if (!Number.isFinite(windowHeight)) return 408;
   return Math.min(408, Math.max(0, windowHeight - 16 - 32));
+}
+
+/**
+ * Question labels for the compact unanswered line. A consecutive run of three or more
+ * becomes one range (`Q2–Q6`); anything else stays a short list. More than two pieces
+ * fall back to a count in the caller, so a narrow footer never truncates an ID.
+ */
+function unansweredQuestionRanges(numbers: readonly number[]): string[] {
+  const sorted = [...new Set(numbers)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  for (let start = 0; start < sorted.length;) {
+    let end = start;
+    while (end + 1 < sorted.length && sorted[end + 1] === sorted[end]! + 1) end += 1;
+    if (end - start + 1 >= 3) parts.push(`Q${sorted[start]}–Q${sorted[end]}`);
+    else for (let index = start; index <= end; index += 1) parts.push(`Q${sorted[index]}`);
+    start = end + 1;
+  }
+  return parts;
 }
 
 /**
@@ -648,12 +666,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
   const answer = answerText(agentId, at);
-  const answeredCount = session.set.questions.filter((_, i) => session.choices[i] !== undefined || session.customConfirmed[i] !== undefined).length;
+  const answeredCount = answeredQuestionCount(agentId, at);
   const progressText = t("answerCard.progress", { chosen: answeredCount, total: session.set.questions.length, remaining: session.set.questions.length - answeredCount });
   const hasCustomAnswer = Object.keys(session.customConfirmed).length > 0;
   const draftReady = customOpen && customConfirmed === undefined && !!session.customDrafts[index]?.trim();
   const sendDisabled = disabled || (answer === null && !draftReady);
   const number = (i: number) => questionNumber(session.set, i);
+  // The compact line names only the open questions. More than two pieces (after
+  // consecutive ranges are folded) become a count so the one-line footer never clips.
+  const unansweredNumbers = unansweredQuestionNumbers(agentId, at);
+  const unansweredRanges = unansweredQuestionRanges(unansweredNumbers);
+  const unansweredList = unansweredRanges.join(t("answerCard.questionListSeparator"));
+  const partialNoteText = unansweredRanges.length > 2
+    ? t("answerCard.partialNoteMany", { count: unansweredNumbers.length })
+    : t("answerCard.partialNote", { questions: unansweredList });
+  const partialNoteFullText = t("answerCard.partialNoteFull", { note: partialNoteText });
+  const partialCapable = !readOnly && !session.sending && session.sendState !== "sending" && status !== "running" && answeredCount > 0 && missing !== null;
+  const partialAvailable = partialCapable && !holding;
   const firstCustomIndex = session.set.questions.findIndex((_, i) => session.customConfirmed[i] !== undefined);
   const firstCustomContent = firstCustomIndex >= 0 ? session.customConfirmed[firstCustomIndex] : undefined;
   const customPreviewLine = firstCustomContent === undefined ? null
@@ -795,6 +824,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const select = (letter: string) => {
     const before = getOptionSessionAt(agentId, at);
     if (!before || before.at !== at || before.readOnly || before.sending || status === "running") return;
+    // Multiple: a letter ticks or unticks and the card stays where it is, no advance, no focus move.
+    if (before.multi[index] === true) { choose(agentId, index, letter, at); return; }
     const wasAnswered = before.choices[index] !== undefined;
     const previewPending = !wasAnswered && Object.keys(before.customConfirmed).length > 0 && before.set.questions.every((_, i) => i === index || before.choices[i] !== undefined) && preparePreview();
     if (!wasAnswered && !previewPending) prepareQuestionSwitch();
@@ -911,6 +942,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       const target = event.target as HTMLElement;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
       if (event.key.length === 1 && (/^[a-h]$/i.test(event.key) || event.key.toUpperCase() === customLetter)) {
+        // A held letter key repeats keydown; one physical press must tick once, not toggle back.
+        if (event.repeat) return;
         if (target.isContentEditable || target.closest("input, textarea")) return;
         const letter = event.key.toUpperCase();
         if (letter === customLetter) {
@@ -937,31 +970,43 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
     const customOpen = !!session.customOpen[index];
     const customConfirmed = session.customConfirmed[index];
+    const multi = session.multi[index] === true;
+    const chosenLetters = choiceLetters(session.choices[index] ?? "");
+    const multiToggle = readOnly
+      ? (multi ? <Text testID={measure ? undefined : "option-multi-flag"} style={muted}>{t("answerCard.multiple")}</Text> : null)
+      : <Pressable {...focusProps("option-multi-toggle")} testID={measure ? undefined : "option-multi-toggle"} accessibilityRole="checkbox" accessibilityState={{ checked: multi, disabled }} accessibilityLabel={t("answerCard.multiple")} disabled={disabled} onPress={() => toggleMulti(agentId, index, at)} style={[{ minHeight: 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: multi ? tokens.accent : tokens.border, backgroundColor: multi ? tokens.accentBg : "transparent" }, focusStyle("option-multi-toggle")]}>
+        <Text style={{ ...muted, color: multi ? tokens.accent : tokens.foregroundMuted, fontWeight: multi ? "700" : "400" }}>{multi ? `✓ ${t("answerCard.multiple")}` : t("answerCard.multiple")}</Text>
+      </Pressable>;
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
-          <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4 }}>{question.text}</Text>
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1 }}>{question.text}</Text>
+            {multiToggle}
+          </View>
           {previousDecisions.get(index) ? (
             <LastDecisionHint
               match={previousDecisions.get(index)!}
               chosenText={session.choices[index] === undefined || session.customConfirmed[index] !== undefined
                 ? undefined
-                : question.options.find(option => option.letter === session.choices[index])?.text}
+                : chosenLetters.map(letter => question.options.find(option => option.letter === letter)?.text).filter((text): text is string => !!text).join("; ")}
               tokens={tokens}
             />
           ) : null}
           {question.options.map(option => {
-            const selected = session.choices[index] === option.letter;
+            const selected = chosenLetters.includes(option.letter);
             const [first, ...rest] = option.text.split("\n");
             const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: readOnly ? tokens.surface2 : selected ? tokens.accentBg : tokens.surface1 };
             const contents = <>
+              {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
               <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
               <View style={{ flex: 1 }}><Text style={label}>{first}</Text>{rest.length ? <Text style={muted}>{rest.join("\n")}</Text> : null}</View>
               {option.recommended ? <Text style={{ ...muted, color: readOnly ? tokens.foregroundMuted : recommendedBadgeColor(tokens), overflow: "hidden", borderRadius: 10, backgroundColor: readOnly ? "transparent" : tokens.accentBg, paddingHorizontal: 8, paddingVertical: 3 }}>{t("answerCard.recommended")}</Text> : null}
-              {selected ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
+              {selected && !multi ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
             </>;
+            const state = multi ? { checked: selected, disabled } : { selected, disabled };
             return readOnly
-              ? <View key={option.letter} testID={measure ? undefined : `option-row-${option.letter}`} accessibilityState={{ selected, disabled: true }} style={rowStyle}>{contents}</View>
-              : <Pressable key={option.letter} {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole="button" accessibilityState={{ selected, disabled }} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: option.text })} disabled={disabled} onPress={() => select(option.letter)} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
+              ? <View key={option.letter} testID={measure ? undefined : `option-row-${option.letter}`} accessibilityState={multi ? { checked: selected, disabled: true } : { selected, disabled: true }} style={rowStyle}>{contents}</View>
+              : <Pressable key={option.letter} {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: option.text })} disabled={disabled} onPress={() => select(option.letter)} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
           })}
           {(() => {
             const rowId = `option-row-${customLetter}`;
@@ -1016,8 +1061,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {(() => {
           const tabs = <>
           {session.set.questions.map((q, i) => {
-            const chosen = q.options.find(option => option.letter === session.choices[i]);
-            const chosenText = chosen?.text.replace(/\s+/g, " ").trim();
+            const chosenText = choiceLetters(session.choices[i] ?? "")
+              .map(letter => q.options.find(option => option.letter === letter)?.text)
+              .filter((text): text is string => !!text)
+              .join("; ")
+              .replace(/\s+/g, " ")
+              .trim();
             const customText = session.customConfirmed[i];
             const customPoints = customText === undefined ? [] : Array.from(customText);
             const tabText = customText !== undefined
@@ -1045,9 +1094,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
           {!readOnly && !session.sending && session.sendState !== "sending" && !holding ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
           </>;
-          if (!pinnedPopover) return <View testID="option-tabs" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>{tabs}</View>;
-          // A long card can name twelve questions; wrapped tabs would eat the whole card, so in
-          // the popover the tab strip keeps one row and scrolls sideways instead.
+          // A long card can name twelve questions; wrapped tabs would eat the whole card, so
+          // the tab strip keeps one row and scrolls sideways on every surface.
           return <ScrollView horizontal testID="option-tabs" showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0, maxHeight: 36 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{tabs}</ScrollView>;
         })()}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
@@ -1131,25 +1179,73 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         </Pressable>;
         const holdRow = <View testID="option-send-hold" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <Text testID="option-hold-countdown" style={{ ...label, color: tokens.foregroundMuted }}>{t("answerCard.holdCountdown", { seconds: holdSeconds })}</Text>
-          <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if (cancelSendHold(agentId, at)) focus("option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
+          <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if (cancelSendHold(agentId, at)) focus(partialCapable ? "option-send-answered" : "option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
           <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" onPress={() => { void sendHeldAnswer(agentId, at); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent }, focusStyle("option-hold-send")]}><Text style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{t("answerCard.holdSendNow")}</Text></Pressable>
         </View>;
+        // The secondary exit. It never replaces Send: the main Send still means "every
+        // question is answered", this one means "only these are". It is a compact text
+        // button, not a boxed control, so it fits beside Send without adding a row.
+        const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={() => {
+          const current = getOptionSessionAt(agentId, at);
+          if (!current || current.at !== at) return;
+          if (sendHoldEnabled) {
+            if (startPartialSendHold(agentId, at)) focus("option-hold-undo");
+            return;
+          }
+          pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
+          void sendPartialAnswer(agentId, at).catch(() => {});
+        }} style={[{ minHeight: 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
+          <Text style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>
+        </Pressable> : null;
+        // The confirmation strip names the questions that stay unanswered in one line. The
+        // visible text is only that short list; the full explanation stays on the label for
+        // screen readers. It stays visible during the countdown too, so the reader can
+        // still take the send back. The strip gets a row of its own above the action row:
+        // inside Send's flex item the `minWidth: 0` block can be squeezed below the text
+        // width, and `numberOfLines` would then clip it at 390 px or at a larger text scale.
+        const partialNote = partialCapable ? <Text testID="option-partial-note" numberOfLines={1} ellipsizeMode="tail" accessibilityLabel={partialNoteFullText} style={{ ...muted, lineHeight: tokens.fs(16) }}>{partialNoteText}</Text> : null;
+        // A full-width row keeps the whole list on one line whatever the text scale; the
+        // count fallback above still bounds the text for very long lists.
+        const partialNoteRow = (horizontal: number, top: number) => partialButton && partialNote
+          ? <View testID="option-partial-note-row" style={{ paddingHorizontal: horizontal, ...(top ? { paddingTop: top } : {}) }}>{partialNote}</View>
+          : null;
         const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
         const hint = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined) ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight, minHeight: hintHeight, fontFamily: customOpen && customConfirmed === undefined ? tokens.fontUi : tokens.fontMono, flexShrink: 1 }}>{customOpen && customConfirmed === undefined
           ? t("answerCard.hintCustom")
           : focused === "option-send"
           ? t("answerCard.hintSend").replace(/^Tab →\s*/, "↵ ").toLowerCase()
           : `${t("answerCard.hintMove").replace(/^↑\s*↓/, "↑↓")} · ↵ ${t("answerCard.hintPick").replace(/^A B C D\s*/, "")}`}</Text> : <View testID="option-hint-slot" style={{ minHeight: hintHeight }} />;
-        if (!pinnedPopover) return <View style={{ flexDirection: hasCustomAnswer ? "column" : "row", alignItems: hasCustomAnswer ? "stretch" : "center", justifyContent: "space-between", gap: 8, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: tokens.surface2 }}>
+        // The secondary text button keeps its block in Send's row. The block is one flex
+        // item: if a narrow width or a larger text scale makes it too wide, the row wraps
+        // and only this block moves to the next line; Send is drawn first in a row-reverse
+        // row and stays put. The note itself is no longer in this block (see
+        // `partialNoteRow`).
+        // The block may grow into the free space but must not be squeezed below the
+        // secondary button's own width: at a larger text scale that squeeze let the
+        // button overlap Send. With no shrink, the row's wrap moves the whole block
+        // to its own line instead.
+        const partialContent = partialButton ? <>{sendButton}<View testID="option-partial-block" style={{ flexGrow: 1, flexShrink: 0, flexBasis: "auto", minWidth: 0 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{partialButton}</View>
+        </View></> : null;
+        const hintVisible = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined);
+        if (!pinnedPopover) return <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: tokens.surface2 }}>
           {preview}
-          {holding ? holdRow : <>{hint}{sendButton}</>}
+          {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
+            {hintVisible ? hint : null}
+            {partialNoteRow(0, 0)}
+            <View style={{ flexDirection: "row-reverse", alignItems: "center", justifyContent: "flex-start", gap: 8, flexWrap: "wrap" }}>{partialContent}</View>
+          </View> : <>{hint}{sendButton}</>}
         </View>;
         // One bottom row: progress on the left, Send on the right, and no keyboard hint. A written
         // answer may take its own line above that row. This leaves the question body the height.
+        // A partial answer replaces the progress line with a block holding the one-line note and
+        // the secondary text button, still inside that same row.
         return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent" }}>
           {preview}
-          <View testID="option-footer-row" style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 12 }}>
-            {holding ? holdRow : <><Text testID="option-progress" style={{ ...muted, flexShrink: 1 }}>{progressText}</Text>{sendButton}</>}
+          {partialNoteRow(12, 8)}
+          {holding && partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{partialNote}</View> : null}
+          <View testID="option-footer-row" style={{ flexDirection: partialButton ? "row-reverse" : "row", alignItems: "center", justifyContent: partialButton ? "flex-start" : undefined, gap: 12, flexWrap: partialButton ? "wrap" : undefined, padding: 12 }}>
+            {holding ? holdRow : partialContent ?? <><Text testID="option-progress" style={{ ...muted, flexShrink: 1 }}>{progressText}</Text>{sendButton}</>}
           </View>
         </View>;
       })()}

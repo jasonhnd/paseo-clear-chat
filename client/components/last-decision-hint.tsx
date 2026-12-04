@@ -1,6 +1,7 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { useTranslation } from "@getpaseo/plugin/client";
+import { decisionLetterLabel } from "../../shared/decision-ledger";
 import type { DecisionRecallMatch } from "../../shared/decision-recall";
 import { choiceDiffersFromLast } from "../last-decision";
 import { messages } from "../messages";
@@ -37,10 +38,11 @@ export function LastDecisionHint({ match, chosenText, tokens }: LastDecisionHint
   const [open, setOpen] = React.useState(false);
   const title = match.title?.trim() || t("answerCard.lastTimeUntitled");
   const date = formatMonthDay(locale, localDayKey(match.at));
+  const letters = decisionLetterLabel(match);
   const line = t("answerCard.lastTime", {
     date,
     title,
-    letter: match.letter,
+    letter: letters,
     text: preview(match.optionText),
   });
   const different = chosenText !== undefined && choiceDiffersFromLast(match.optionText, chosenText);
@@ -74,7 +76,7 @@ export function LastDecisionHint({ match, chosenText, tokens }: LastDecisionHint
             </Text>
           ))}
           <Text testID="option-last-time-chosen" style={muted}>
-            {t("answerCard.lastTimeChosen", { letter: match.letter })}
+            {t("answerCard.lastTimeChosen", { letter: letters })}
           </Text>
         </View>
       ) : null}

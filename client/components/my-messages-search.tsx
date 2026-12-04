@@ -1,6 +1,7 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/ui";
+import { decisionLetterLabel } from "../../shared/decision-ledger";
 import { formatClock, localDateKey } from "../../shared/local-day";
 import type { HistorySearchHit } from "../../shared/history-search";
 import type { Translate } from "../translation";
@@ -296,7 +297,7 @@ function SearchResultRow({
         ) : null}
         {decision && option && hit.matchedField !== "optionText" ? (
           <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>
-            {t("myMessages.decisions.choice", { letter: decision.letter, text: option })}
+            {t("myMessages.decisions.choice", { letter: decisionLetterLabel(decision), text: option })}
           </Text>
         ) : null}
       </Pressable>

@@ -1,10 +1,11 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { parseOptionQuestions, questionNumber } from "./option-questions";
-import type { OptionQuestionSet } from "./option-questions";
+import { containsAnswerShape, matchCardChoices } from "../shared/answer-text";
+import { choiceLetters, formatPartialAnswers, parseOptionQuestions, questionNumber } from "./option-questions";
+import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
 import type { ConfirmedOptionAnswer } from "./option-custom-answer";
 import { parseCustomAnswerHistory } from "./option-custom-history";
-import { getEnhancerPreferences, onEnhancerPreferencesReady, saveDismissedOptionReply } from "./preferences";
+import { DraftCacheUnavailable, getEnhancerPreferences, onEnhancerPreferencesReady, saveDismissedOptionReply } from "./preferences";
 
 /**
  * Answer-card send state. This table is the contract; `test/answer-card-state-table.test.cjs`
@@ -14,7 +15,7 @@ import { getEnhancerPreferences, onEnhancerPreferencesReady, saveDismissedOption
  * checking), `sent`, `undone`. A card key is `agentId + reply time`.
  *
  *  1. `idle` + ordinary chat message -> readOnly; the message is the recorded answer
- *     (`waiting` with a readable draft, otherwise `ended`).
+ *     (`waiting` with a recoverable draft, `unsafe` while unverified, otherwise `ended`).
  *  2. `undone` + reload -> `idle`; `ignoredAnswerTimes` comes back from the draft and
  *     no interruption notice is shown.
  *  3. `undone` + a message after Undo -> readOnly; only the messages present at Undo
@@ -77,12 +78,15 @@ export interface AnswerDraftV1 {
   sentAnswer?: SentAnswerRecord;
   /** A restored send waited out its confirmation window without finding the answer. */
   sendUnconfirmed?: true;
+  /** Questions the reader switched to Multiple; absent in drafts from before it existed. */
+  multi?: Record<string, boolean>;
 }
 
 export interface AnswerDraftStore {
   /** Returns whatever was stored; the caller validates before using it. */
   read(key: string): unknown;
-  write(key: string, draft: AnswerDraftV1): void | Promise<void>;
+  /** A store that reports DraftCacheUnavailable must support merging against a fresh read. */
+  write(key: string, draft: AnswerDraftV1 | ((previous: unknown) => AnswerDraftV1)): void | Promise<void>;
   clear?(key: string): void | Promise<void>;
 }
 
@@ -119,6 +123,18 @@ function booleanRecord(value: unknown): Record<string, boolean> | null {
   return out;
 }
 
+/** A stored Multiple switch record: explicit true and false entries survive a reload. */
+function multiRecordFromDraft(value: unknown): Record<string, boolean> | null {
+  if (value === undefined) return {};
+  return booleanRecord(value);
+}
+
+/** The Multiple switches worth storing: every explicit on/off choice, keyed by index. */
+function multiRecord(session: OptionSession): Record<string, boolean> | undefined {
+  const entries = Object.entries(session.multi).filter(([, on]) => typeof on === "boolean").map(([index, on]) => [index, on] as const);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
 /** A shape we do not recognise is dropped, never migrated and never guessed at. */
 function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -150,8 +166,11 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     }
   }
   const sendUnconfirmed = value.sendUnconfirmed === true ? true as const : undefined;
+  const multi = multiRecordFromDraft(value.multi);
+  if (!multi) return null;
   return {
     schema: 1, choices, customDrafts, customOpen, activeQuestion,
+    ...(Object.keys(multi).length ? { multi } : {}),
     ...(resumed ? { resumed } : {}),
     ...(interruptedSend ? { interruptedSend } : {}),
     ...(pendingSendText !== undefined ? { pendingSendText } : {}),
@@ -164,7 +183,7 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   };
 }
 
-type DraftRead = { kind: "valid"; value: AnswerDraftV1 } | { kind: "absent" | "invalid" | "unavailable" };
+type DraftRead = { kind: "valid"; value: AnswerDraftV1 } | { kind: "absent" | "invalid" | "unavailable" | "stale" };
 function inspectDraft(agentId: string, at: number): DraftRead {
   if (!draftStore) return { kind: "unavailable" };
   try {
@@ -172,32 +191,84 @@ function inspectDraft(agentId: string, at: number): DraftRead {
     if (raw === undefined || raw === null) return { kind: "absent" };
     const value = decodeDraft(raw);
     return value ? { kind: "valid", value } : { kind: "invalid" };
-  } catch { return { kind: "unavailable" }; }
+  } catch (error) {
+    return { kind: DraftCacheUnavailable && error instanceof DraftCacheUnavailable ? "stale" : "unavailable" };
+  }
+}
+
+/** Resolve unfinished answers and their modes together for both write and restore. */
+function mergeDraftQuestions(session: OptionSession, draft: AnswerDraftV1 | null, skipChoices?: ReadonlySet<number>, skipMulti?: ReadonlySet<number>) {
+  const choices = { ...session.choices };
+  const multi = { ...session.multi };
+  const customConfirmed = { ...session.customConfirmed };
+  let touched = false;
+  session.set.questions.forEach((question, index) => {
+    const local = choices[index];
+    const choiceEdited = skipChoices?.has(index);
+    const switchEdited = skipMulti?.has(index);
+    const localRun = choiceLetters(local ?? "").length > 1;
+    const mode = choiceEdited || switchEdited || localRun ? multi[index] : draft?.multi?.[index] ?? multi[index];
+    if (mode !== undefined && mode !== multi[index]) {
+      multi[index] = mode;
+      touched = true;
+    }
+    const stored = draft?.choices[index];
+    if (local !== undefined || choiceEdited || stored === undefined) return;
+    const letters = choiceLetters(stored);
+    // An explicit local switch-off rejects a late run, not just its extra letters.
+    if (switchEdited && mode !== true && letters.length > 1) return;
+    const draftText = draft?.customDrafts[index];
+    if (customAnswerLetter(question) === stored && draftText !== undefined) {
+      if (!draftText.trim()) return;
+      choices[index] = stored;
+      customConfirmed[index] = draftText;
+    } else {
+      if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) return;
+      choices[index] = mode === true ? letters.join(",") : letters[0]!;
+    }
+    touched = true;
+  });
+  return { choices, multi, customConfirmed, touched };
 }
 
 /**
  * Fill what history left open from a draft. History wins on any question it
  * answered; nothing is invented for a question the user never touched.
+ * `skipChoices` holds questions the reader answered or cleared in this client;
+ * `skipMulti` holds questions whose Multiple switch they flipped. The two are
+ * kept apart so a switch edit does not also discard a stored single answer.
  */
-function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: ReadonlySet<number>): OptionSession | null {
+function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: ReadonlySet<number>, skipMulti?: ReadonlySet<number>): OptionSession | null {
   if (draft.sentAnswer) {
     const sent = draft.sentAnswer;
     const choices: Record<number, string | undefined> = {};
     const customConfirmed: Record<number, string> = {};
+    const multi = { ...session.multi };
+    for (const [index, on] of Object.entries(draft.multi ?? {})) {
+      const i = Number(index);
+      if (session.set.questions[i]) multi[i] = on;
+    }
     for (const [index, letter] of Object.entries(sent.choices)) {
       const i = Number(index);
       const question = session.set.questions[i];
       if (!question) continue;
-      const custom = customAnswerLetter(question) === letter && draft.customDrafts[index] !== undefined;
-      if (!custom && !question.options.some(option => option.letter === letter)) continue;
-      choices[i] = letter;
+      const letters = choiceLetters(letter);
+      const draftText = draft.customDrafts[index];
+      const custom = letters.length === 1 && customAnswerLetter(question) === letters[0] && draftText !== undefined;
       if (custom) {
-        customConfirmed[i] = draft.customDrafts[index]!;
+        if (!draftText.trim()) continue;
+        choices[i] = letters[0];
+        customConfirmed[i] = draftText;
+        continue;
       }
+      if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) continue;
+      choices[i] = letters.join(",");
+      if (letters.length > 1) multi[i] = true;
     }
     return {
       ...session,
       choices,
+      multi,
       customDrafts: { ...session.customDrafts, ...draft.customDrafts },
       customOpen: { ...session.customOpen, ...draft.customOpen },
       customConfirmed,
@@ -217,17 +288,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       resumed: false,
     };
   }
-  let touched = false;
-  const choices = { ...session.choices };
-  for (const [index, letter] of Object.entries(draft.choices)) {
-    const i = Number(index);
-    if (skipChoices?.has(i) || choices[i] !== undefined || !session.set.questions[i]) continue;
-    const question = session.set.questions[i]!;
-    const custom = customAnswerLetter(question) === letter && draft.customDrafts[index] !== undefined;
-    if (!custom && !question.options.some(option => option.letter === letter)) continue;
-    choices[i] = letter;
-    touched = true;
-  }
+  let { choices, multi, customConfirmed, touched } = mergeDraftQuestions(session, draft, skipChoices, skipMulti);
   const customDrafts = { ...session.customDrafts };
   for (const [index, text] of Object.entries(draft.customDrafts)) {
     const i = Number(index);
@@ -251,12 +312,26 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   if (!touched) return null;
   const restoredPhase = draft.sendUnconfirmed ? "idle" as const : draft.pendingSendPhase === "sending" ? "sending" as const : "idle" as const;
   const snapshotChoices: Record<number, string> | undefined = draft.pendingSendChoices
-    ? Object.fromEntries(Object.entries(draft.pendingSendChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([index, letter]) => [Number(index), letter]))
+    ? Object.fromEntries(Object.entries(draft.pendingSendChoices).flatMap(([index, letter]) => {
+        if (typeof letter !== "string") return [];
+        const i = Number(index);
+        const question = session.set.questions[i];
+        if (!question) return [];
+        const picked = choiceLetters(letter);
+        const draftText = draft.customDrafts[index];
+        if (picked.length === 1 && customAnswerLetter(question) === picked[0] && draftText !== undefined) {
+          return draftText.trim() ? [[i, picked[0]!]] : [];
+        }
+        if (!picked.length || picked.some(candidate => !question.options.some(option => option.letter === candidate))) return [];
+        const on = draft.multi?.[index];
+        const kept = picked.length > 1 && on !== true ? picked[0]! : picked.join(",");
+        return [[i, kept]];
+      }))
     : restoredPhase === "idle" && !draft.sendUnconfirmed
       ? Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([index, letter]) => [Number(index), letter]))
       : undefined;
   return {
-    ...session, choices, customDrafts, customOpen, activeQuestion: active,
+    ...session, choices, multi, customConfirmed, customDrafts, customOpen, activeQuestion: active,
     ...(draft.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: draft.ignoredAnswerTimes } : {}),
     ...(interruptedSend ? {
       interruptedSend: true as const,
@@ -278,8 +353,51 @@ export function __testPendingDraftReadCount(): number {
   return pendingDraftReads.size;
 }
 
-/** Indexes the reader cleared, so a late draft must not put that letter back. */
+/** Questions the reader has edited, so a late draft must not overwrite that question. */
 const clearedDraftChoices = new Map<string, Set<number>>();
+
+/** Questions whose Multiple switch the reader flipped, tracked apart from their answer. */
+const editedMultiSwitches = new Map<string, Set<number>>();
+
+/** Cards whose draft this client has read or written, so a later failed read is transient. */
+const savedDraftCards = new Set<string>();
+
+/** Remember that the reader now owns this question's answer and switch. */
+function markQuestionEdited(agentId: string, at: number, questionIndex: number): void {
+  const key = answerDraftKey(agentId, at);
+  const edited = clearedDraftChoices.get(key) ?? new Set<number>();
+  edited.add(questionIndex);
+  clearedDraftChoices.set(key, edited);
+}
+
+/**
+ * Remember only the switch. A switch edit must keep the question's stored single answer:
+ * the reader changed how many answers the question takes, not which one they gave.
+ */
+function markMultiEdited(agentId: string, at: number, questionIndex: number): void {
+  const key = answerDraftKey(agentId, at);
+  const edited = editedMultiSwitches.get(key) ?? new Set<number>();
+  edited.add(questionIndex);
+  editedMultiSwitches.set(key, edited);
+}
+
+/**
+ * Delete one question's answer and record the edit. Every path that leaves a question
+ * empty goes through here, so a draft that arrives late cannot paint the letter back.
+ */
+function clearQuestion(
+  snapshot: OptionSession,
+  agentId: string,
+  questionIndex: number,
+  change: Partial<OptionSession> = {},
+): OptionSession {
+  const choices = { ...snapshot.choices };
+  const customConfirmed = { ...snapshot.customConfirmed };
+  delete choices[questionIndex];
+  delete customConfirmed[questionIndex];
+  markQuestionEdited(agentId, snapshot.at, questionIndex);
+  return { ...snapshot, ...change, choices, customConfirmed };
+}
 
 /** The reader has moved this card since it was published, so a late draft must not take their place. */
 function readerHasAnswered(session: OptionSession): boolean {
@@ -310,13 +428,17 @@ function restoreDraft(agentId: string, at: number): boolean {
   const inspected = inspectDraft(agentId, at);
   // A failed read is not "no draft". Remember the card and try again when the
   // store can answer. A successful absence or a rejected shape is final.
-  if (inspected.kind === "unavailable") {
+  if (inspected.kind === "unavailable" || inspected.kind === "stale") {
     pendingDraftReads.add(key);
     return false;
   }
   pendingDraftReads.delete(key);
-  if (inspected.kind !== "valid") return false;
-  const merged = mergeDraft(session, inspected.value, clearedDraftChoices.get(key));
+  if (inspected.kind !== "valid") {
+    savedDraftCards.delete(key);
+    return false;
+  }
+  savedDraftCards.add(key);
+  const merged = mergeDraft(session, inspected.value, clearedDraftChoices.get(key), editedMultiSwitches.get(key));
   const resumed = inspected.value.resumed === true;
   if (!merged && !resumed) return false;
   const next = readerHasAnswered(session) && merged ? { ...merged, activeQuestion: session.activeQuestion } : (merged ?? session);
@@ -361,8 +483,7 @@ export function setAnswerStatePublisher(publisher: AnswerStatePublisher | null):
 function publishAnswerState(agentId: string, session: OptionSession): void {
   if (!answerStatePublisher) return;
   const total = session.set.questions.length;
-  let answered = 0;
-  for (let i = 0; i < total; i += 1) if (session.choices[i] !== undefined || session.customConfirmed[i] !== undefined) answered += 1;
+  const answered = Object.keys(partialAnswers(session)).length;
   try { answerStatePublisher.publish(agentId, Math.max(0, total - answered), total); } catch { /* A hint must never break the card. */ }
 }
 
@@ -371,20 +492,23 @@ export function initializeAnswerState(agentId: string, at: number): void {
   const session = getOptionSessionAt(agentId, at);
   if (!session || session.readOnly || session.dismissed || !answerStatePublisher?.initialize) return;
   const total = session.set.questions.length;
-  const answered = session.set.questions.filter((_, i) => session.choices[i] !== undefined || session.customConfirmed[i] !== undefined).length;
+  const answered = Object.keys(partialAnswers(session)).length;
   try { answerStatePublisher.initialize(agentId, Math.max(0, total - answered), total); } catch { /* A hint must not break rendering. */ }
 }
 
-type DraftPending = { timer: ReturnType<typeof setTimeout>; completion: Promise<boolean>; cancel(): void };
+type DraftWrite = { value: AnswerDraftV1; previous: AnswerDraftV1 | null };
+type DraftPending = { timer: ReturnType<typeof setTimeout>; completion: Promise<DraftWrite | null>; cancel(): void; deferring: boolean };
 const draftTimers = new Map<string, DraftPending>();
+/** Writes that have not landed, including edits whose bounded retry window expired. */
+const unsavedDrafts = new Set<string>();
 
-function persistDraft(agentId: string, session: OptionSession, immediate = false): void {
-  const store = draftStore;
-  if (!store || typeof store.write !== "function") return;
-  const key = answerDraftKey(agentId, session.at);
-  draftTimers.get(key)?.cancel();
-  let settle!: (ok: boolean) => void;
-  const completion = new Promise<boolean>(resolve => { settle = resolve; });
+/** A queued write that cannot read the stored draft waits this long before trying again. */
+const DRAFT_WRITE_READ_RETRY_MS = 200;
+/** Attempts (the first one included) to read before a write is dropped rather than blind. */
+const DRAFT_WRITE_READ_ATTEMPTS = 10;
+
+/** The draft a session snapshot would write on its own. */
+function buildDraft(session: OptionSession): AnswerDraftV1 {
   const writtenChoices = Object.fromEntries(Object.entries(session.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
   const frozenChoices = session.sentChoices
     ? Object.fromEntries(Object.entries(session.sentChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
@@ -397,10 +521,12 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
       ...(session.answerAt !== null ? { answerAt: session.answerAt } : {}),
     }
     : undefined;
-  const draft: AnswerDraftV1 = {
+  const multi = multiRecord(session);
+  return {
     schema: 1,
     choices: writtenChoices,
     customDrafts: { ...session.customDrafts }, customOpen: { ...session.customOpen }, activeQuestion: session.activeQuestion,
+    ...(multi ? { multi } : {}),
     ...(session.resumed ? { resumed: true as const } : {}),
     ...(session.interruptedSend ? { interruptedSend: true as const } : {}),
     ...(session.interruptedSend && session.sentText !== undefined ? { pendingSendText: session.sentText } : {}),
@@ -413,31 +539,101 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
     ...(sentAnswer ? { sentAnswer } : {}),
     ...(session.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
   };
+}
+
+/** Question fields this client has edited; used to tell an untouched answer from a cleared one. */
+function draftEdits(key: string): { choices: ReadonlySet<number>; multi: ReadonlySet<number> } {
+  return { choices: new Set(clearedDraftChoices.get(key)), multi: new Set(editedMultiSwitches.get(key)) };
+}
+
+function mergeWrittenDraft(session: OptionSession, snapshot: AnswerDraftV1, stored: AnswerDraftV1 | null, edits: ReturnType<typeof draftEdits>): AnswerDraftV1 {
+  const { choices, multi } = mergeDraftQuestions(session, stored, edits.choices, edits.multi);
+  const next: AnswerDraftV1 = {
+    ...snapshot,
+    choices: Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+    customDrafts: { ...stored?.customDrafts, ...snapshot.customDrafts },
+    customOpen: { ...stored?.customOpen, ...snapshot.customOpen },
+  };
+  if (Object.keys(multi).length) next.multi = multi; else delete next.multi;
+  return next;
+}
+
+function persistDraft(agentId: string, session: OptionSession, immediate = false, retryFollowup = false): void {
+  const store = draftStore;
+  if (!store || typeof store.write !== "function") return;
+  const key = answerDraftKey(agentId, session.at);
+  draftTimers.get(key)?.cancel();
+  let settle!: (written: DraftWrite | null) => void;
+  const completion = new Promise<DraftWrite | null>(resolve => { settle = resolve; });
+  const draft = buildDraft(session);
+  const sentAnswer = draft.sentAnswer;
+  const clear = session.readOnly && !sentAnswer && !retryFollowup;
+  if (!clear && !sentAnswer) unsavedDrafts.add(key);
+  const edits = draftEdits(key);
   const entry: DraftPending = {
     completion,
-    timer: setTimeout(() => {
-      void (async () => {
-        try {
-          if (draftStore !== store) { settle(false); return; }
-          if (session.readOnly && !sentAnswer) await store.clear?.(key);
-          else await store.write(key, draft);
-          settle(true);
-        } catch { settle(false); }
-        finally { if (draftTimers.get(key) === entry) draftTimers.delete(key); }
-      })();
-    }, session.readOnly || immediate ? 0 : 400),
-    cancel: () => { clearTimeout(entry.timer); settle(false); },
+    timer: undefined as unknown as ReturnType<typeof setTimeout>,
+    deferring: false,
+    cancel: () => { clearTimeout(entry.timer); settle(null); },
+  };
+  const finish = (written: DraftWrite | null, saved: boolean) => {
+    settle(written);
+    if (draftTimers.get(key) !== entry) return;
+    draftTimers.delete(key);
+    if (!saved || draftStore !== store) return;
+    unsavedDrafts.delete(key);
+    if (written) savedDraftCards.add(key); else savedDraftCards.delete(key);
+    const current = getOptionSessionAt(agentId, session.at);
+    if (!resumeInFlight.has(key) && (current?.followupStatus === "waiting" || current?.draftUnread) && reconcileAnswers(agentId)) notify();
+  };
+  const arm = (attempt: number) => {
+    entry.deferring = attempt > 0;
+    entry.timer = setTimeout(() => { void run(attempt); }, attempt === 0 ? (session.readOnly || immediate ? 0 : 400) : DRAFT_WRITE_READ_RETRY_MS);
+  };
+  const run = async (attempt: number) => {
+    try {
+      if (draftStore !== store) { finish(null, false); return; }
+      if (clear) {
+        await store.clear?.(key);
+        finish(null, true);
+        return;
+      }
+      const stored: DraftRead = sentAnswer ? { kind: "absent" } : inspectDraft(agentId, session.at);
+      // A queued write must not replace a draft it cannot read: that is how a question
+      // saved before the read failed used to lose its answer. Wait for the store, then
+      // merge; if it never answers, keep the stored draft instead of guessing.
+      if (stored.kind === "unavailable" && attempt + 1 < DRAFT_WRITE_READ_ATTEMPTS) { arm(attempt + 1); return; }
+      if (stored.kind === "unavailable") { finish(null, false); return; }
+      let written: DraftWrite | null = null;
+      const merge = (previous: AnswerDraftV1 | null) => {
+        const value = sentAnswer ? draft : mergeWrittenDraft(session, draft, previous, edits);
+        written = { value, previous };
+        return value;
+      };
+      if (stored.kind === "stale") {
+        // This store can read and merge inside the revision-checked host save.
+        await store.write(key, previous => merge(decodeDraft(previous)));
+      } else {
+        await store.write(key, merge(stored.kind === "valid" ? stored.value : null));
+      }
+      finish(written, written !== null);
+    } catch { finish(null, false); }
   };
   draftTimers.set(key, entry);
+  arm(0);
 }
 
 function canonicalDraft(draft: AnswerDraftV1): string {
   function sort<T>(obj: Record<string, T>) { return Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b))); }
-  return JSON.stringify({ schema: draft.schema, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendAt: draft.pendingSendAt, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, choices: sort(draft.sentAnswer.choices) } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
+  return JSON.stringify({ schema: draft.schema, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendAt: draft.pendingSendAt, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, choices: sort(draft.sentAnswer.choices) } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
 }
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
   return canonicalDraft(stored) === canonicalDraft(written) && stored.resumed === written.resumed;
+}
+
+function mergeFollowupDraft(session: OptionSession, draft: AnswerDraftV1, key: string): OptionSession {
+  return mergeDraft(session, draft, clearedDraftChoices.get(key), editedMultiSwitches.get(key)) ?? session;
 }
 
 /** One resume per card. An overlapping press shares that call and must not write again. */
@@ -466,21 +662,23 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
   const pending = draftTimers.get(key);
   if (before.kind !== "valid" && !pending) return false;
   // Also yields once when there is no pending write so click-time mutations are visible.
-  const settled = pending ? await pending.completion : (await Promise.resolve(), true);
-  if (!settled || draftStore !== store || replies.get(agentId) !== latest || getOptionSessionAt(agentId, at) !== original || hasNewerAnswerCard(agentId, at) || draftTimers.has(key)) return false;
+  const settled = await (pending?.completion ?? Promise.resolve(null));
+  if ((pending && !settled) || draftStore !== store || replies.get(agentId) !== latest || getOptionSessionAt(agentId, at) !== original || hasNewerAnswerCard(agentId, at) || draftTimers.has(key) || unsavedDrafts.has(key)) return false;
   const after = inspectDraft(agentId, at);
-  if (after.kind !== "valid") return false;
-  if (!pending && (before.kind !== "valid" || canonicalDraft(before.value) !== canonicalDraft(after.value))) return false;
-  if (pending) {
-    const expected: AnswerDraftV1 = { schema: 1, choices: Object.fromEntries(Object.entries(original.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")), customDrafts: { ...original.customDrafts }, customOpen: { ...original.customOpen }, activeQuestion: original.activeQuestion, ...(original.interruptedSend ? { interruptedSend: true as const, ...(original.sentText !== undefined ? { pendingSendText: original.sentText } : {}), ...(original.sendState === "holding" || original.sendState === "sending" ? { pendingSendPhase: original.sendState } : {}), ...(original.sentAt !== undefined ? { pendingSendAt: original.sentAt } : {}), ...(original.sentChoices ? { pendingSendChoices: Object.fromEntries(Object.entries(original.sentChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string")) } : {}) } : {}), ...(original.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: original.ignoredAnswerTimes } : {}), ...(original.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}) };
-    if (canonicalDraft(expected) !== canonicalDraft(after.value)) return false;
+  if (after.kind !== "valid" || after.value.sentAnswer) return false;
+  if (settled) {
+    // Verify the actual queued merge, including any stored answers uncovered by a retry.
+    if (!sameWrittenDraft(settled.value, after.value)) return false;
+    if (before.kind === "valid" && !sameWrittenDraft(before.value, after.value)
+      && (!settled.previous || !sameWrittenDraft(before.value, settled.previous))) return false;
+    if (before.kind === "absent" && settled.previous) return false;
+  } else if (before.kind !== "valid" || !sameWrittenDraft(before.value, after.value)) {
+    return false;
   }
   const sessions = snapshots.get(agentId);
   if (!sessions || sessions.get(at) !== original) return false;
-  const stored = inspectDraft(agentId, at);
-  if (stored.kind !== "valid") return false;
-  const preImage = stored.value;
-  const written: AnswerDraftV1 = { ...preImage, resumed: true };
+  const preImage = after.value;
+  const written = mergeWrittenDraft(original, { ...preImage, resumed: true }, preImage, draftEdits(key));
   try { await store.write(key, written); } catch { return false; }
   const postCheckFailed = draftStore !== store || replies.get(agentId) !== latest || sessions.get(at) !== original || hasNewerAnswerCard(agentId, at);
   if (postCheckFailed) {
@@ -491,16 +689,17 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
         const now = inspectDraft(agentId, at);
         // Only the value this call just wrote may be replaced, and only while the card is still locked.
         if (now.kind === "valid" && sameWrittenDraft(now.value, written)) {
-          const rollback = preImage.resumed === true
+          const rollback: AnswerDraftV1 = preImage.resumed === true
             ? preImage
-            : { schema: preImage.schema, choices: preImage.choices, customDrafts: preImage.customDrafts, customOpen: preImage.customOpen, activeQuestion: preImage.activeQuestion, ...(preImage.interruptedSend ? { interruptedSend: true as const, ...(preImage.pendingSendText !== undefined ? { pendingSendText: preImage.pendingSendText } : {}), ...(preImage.pendingSendPhase ? { pendingSendPhase: preImage.pendingSendPhase } : {}), ...(preImage.pendingSendAt !== undefined ? { pendingSendAt: preImage.pendingSendAt } : {}), ...(preImage.pendingSendChoices ? { pendingSendChoices: preImage.pendingSendChoices } : {}) } : {}), ...(preImage.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: preImage.ignoredAnswerTimes } : {}), ...(preImage.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}), ...(preImage.sentAnswer ? { sentAnswer: preImage.sentAnswer } : {}) };
+            : { schema: preImage.schema, choices: preImage.choices, customDrafts: preImage.customDrafts, customOpen: preImage.customOpen, activeQuestion: preImage.activeQuestion, ...(preImage.multi ? { multi: preImage.multi } : {}), ...(preImage.interruptedSend ? { interruptedSend: true as const, ...(preImage.pendingSendText !== undefined ? { pendingSendText: preImage.pendingSendText } : {}), ...(preImage.pendingSendPhase ? { pendingSendPhase: preImage.pendingSendPhase } : {}), ...(preImage.pendingSendAt !== undefined ? { pendingSendAt: preImage.pendingSendAt } : {}), ...(preImage.pendingSendChoices ? { pendingSendChoices: preImage.pendingSendChoices } : {}) } : {}), ...(preImage.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: preImage.ignoredAnswerTimes } : {}), ...(preImage.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}), ...(preImage.sentAnswer ? { sentAnswer: preImage.sentAnswer } : {}) };
           await store.write(key, rollback);
         }
       } catch { /* A failed rollback must not surface. */ }
     }
     return false;
   }
-  sessions.set(at, { ...original, readOnly: false, followupStatus: undefined, draftUnread: false, resumed: true });
+  pendingDraftReads.delete(key);
+  sessions.set(at, { ...mergeFollowupDraft(original, preImage, key), readOnly: false, followupStatus: undefined, draftUnread: false, resumed: true });
   notify();
   return true;
 }
@@ -525,7 +724,10 @@ export type CardSendState = "idle" | "holding" | "sending" | "sent" | "undone";
 export interface OptionSession {
   at: number;
   set: OptionQuestionSet;
+  /** One letter, or a comma run (`A,C`) when the question is Multiple. */
   choices: Record<number, string | undefined>;
+  /** Questions the reader switched to multiple answers; absent means single. */
+  multi: Record<number, boolean>;
   notes: Record<number, string | undefined>;
   customDrafts: Record<number, string>;
   customConfirmed: Record<number, string>;
@@ -677,29 +879,26 @@ function typedChoices(set: OptionQuestionSet, text: string): Record<number, stri
 }
 
 function matchTypedChoices(set: OptionQuestionSet, text: string, legacyIdentifiers: boolean): Record<number, string> {
-  const identifiers = set.questions.map((question, i) => String(legacyIdentifiers ? question.number ?? '' : questionNumber(set, i)).toUpperCase());
-  if (legacyIdentifiers && (identifiers.some(identifier => !/^(?:[0-9]+|[A-Z][0-9]+)$/.test(identifier))
-    || new Set(identifiers).size !== identifiers.length)) return {};
-  const parts = text.trim().toUpperCase().split(/\s+/);
-  const choices: Record<number, string> = {};
-  for (const part of parts) {
-    const match = /^([A-Z]?[0-9]+)?([A-H])$/.exec(part);
-    if (!match) return {};
-    const index = match[1] === undefined && set.questions.length === 1 ? 0
-      : identifiers.indexOf(match[1] ?? '');
-    if (index < 0 || choices[index] !== undefined || !set.questions[index]!.options.some(option => option.letter === match[2])) return {};
-    choices[index] = match[2]!;
-  }
-  return choices;
+  const questions = set.questions.map((question, i) => ({
+    identifier: String(legacyIdentifiers ? question.number ?? "" : questionNumber(set, i)).toUpperCase(),
+    letters: question.options.map(option => option.letter),
+  }));
+  if (legacyIdentifiers && (questions.some(question => !/^(?:[0-9]+|[A-Z][0-9]+)$/.test(question.identifier))
+    || new Set(questions.map(question => question.identifier)).size !== questions.length)) return {};
+  return matchCardChoices(text, questions);
 }
 
-/** Detect answer-shaped tokens without guessing intent.
- * A bare letter inside a sentence is ordinary prose. A numbered token such as
- * 1A or Q2b still counts, including when common punctuation hugs it. */
-function containsAnswerShape(text: string): boolean {
-  const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
-  if (/^(?:[A-Z]?\d+[A-H](?:\s+|$))+/i.test(firstLine.trim())) return true;
-  return text.split(/\s+/).some(raw => /^[A-Z]?[0-9]+[A-H]$/i.test(raw.replace(/^[.,;:!?()[\]"']+|[.,;:!?()[\]"']+$/g, "")));
+/** The card's own questions, as the shared shape test sees them. */
+function cardQuestionRefs(set: OptionQuestionSet) {
+  return set.questions.map((question, index) => ({
+    identifier: String(questionNumber(set, index)).toUpperCase(),
+    letters: question.options.map(option => option.letter),
+  }));
+}
+
+/** Main's shape test; a recognized comma run counts only when the card restores the whole message. */
+function containsCardAnswerShape(set: OptionQuestionSet, text: string): boolean {
+  return containsAnswerShape(text, cardQuestionRefs(set));
 }
 
 /** A message that names a choice for at least one question of this card. */
@@ -718,21 +917,26 @@ function isCardLocked(snapshot: OptionSession): boolean {
 
 /** Chat that is not a typed choice, a custom answer, or the send already in flight. */
 function isOrdinaryFollowup(session: OptionSession, text: string): boolean {
-  const parsed = parseCustomAnswerHistory(session.set, text);
-  const typed = typedChoices(session.set, text);
-  const sent = (session.sending || (session.answerAt === null && session.answeredText === text)) && sessionAnswerText(session) === text;
-  return !parsed && Object.keys(typed).length === 0 && !sent && !containsAnswerShape(text);
+  try {
+    const parsed = parseCustomAnswerHistory(session.set, text);
+    const typed = typedChoices(session.set, text);
+    const sent = (session.sending || (session.answerAt === null && session.answeredText === text)) && sessionAnswerText(session) === text;
+    return !parsed && Object.keys(typed).length === 0 && !sent && !containsCardAnswerShape(session.set, text);
+  } catch { return false; }
 }
 
-/** How a card with a later ordinary user message is presented.
- * `waiting` needs the reader's explicit Continue; `ended` is the legacy read-only history.
- * `unsafe` means the draft could not be read, so neither is claimed yet. */
-function inspectFollowup(agentId: string, at: number): { status: "waiting" | "ended" | "unsafe"; draft: AnswerDraftV1 | null } {
-  if (hasNewerAnswerCard(agentId, at)) return { status: "ended", draft: null };
+/** `unsafe` means storage cannot yet confirm that the draft is waiting or ended. */
+function inspectFollowup(agentId: string, at: number): { status: "waiting" | "ended" | "unsafe"; draft: AnswerDraftV1 | null; canRetry: boolean } {
+  if (hasNewerAnswerCard(agentId, at)) return { status: "ended", draft: null, canRetry: false };
   const draft = inspectDraft(agentId, at);
-  if (draft.kind === "valid") return { status: "waiting", draft: draft.value };
-  if (draftTimers.has(answerDraftKey(agentId, at))) return { status: "waiting", draft: null };
-  return { status: draft.kind === "unavailable" ? "unsafe" : "ended", draft: null };
+  if (draft.kind === "valid") return { status: "waiting", draft: draft.value, canRetry: true };
+  // A write that is merely waiting for an unreadable store is not the "write in flight"
+  // that promises a draft; the card stays unsafe until a read succeeds.
+  const key = answerDraftKey(agentId, at);
+  const pending = draftTimers.get(key);
+  if (pending && !pending.deferring) return { status: "waiting", draft: null, canRetry: false };
+  const unsafe = draft.kind === "unavailable" || draft.kind === "stale" || unsavedDrafts.has(key);
+  return { status: unsafe ? "unsafe" : "ended", draft: null, canRetry: draft.kind !== "unavailable" };
 }
 
 function reconcileAnswers(agentId: string): boolean {
@@ -809,40 +1013,42 @@ function reconcileAnswers(agentId: string): boolean {
     const answer = (session.answeredText === null ? undefined : candidates.find(([, text]) => text === session.answeredText))
       ?? (preferTyped ? candidates.find(([, text]) => isTypedAnswer(session.set, text)) : undefined)
       ?? candidates[0];
+    const key = answerDraftKey(agentId, at);
     if (answer && session.answerAt === answer[0] && session.answeredText === answer[1] && (session.followupStatus === "waiting" || session.resumed) && hasNewerAnswerCard(agentId, at)) {
       sessions.set(at, { ...session, readOnly: true, resumed: false, followupStatus: "ended" });
-      clearedDraftChoices.delete(answerDraftKey(agentId, at));
-      pendingDraftReads.delete(answerDraftKey(agentId, at));
+      clearedDraftChoices.delete(key);
+      editedMultiSwitches.delete(key);
+      pendingDraftReads.delete(key);
+      unsavedDrafts.delete(key);
       changed = true;
       continue;
     }
-    // A draft that could not be read at classification time is re-read on every later
-    // timeline event: a read failure while another draft write is in flight must not
-    // hold the card out of reach for the rest of the session. The card keeps the
-    // read-only presentation until that read succeeds, then rebuilds exactly the saved
-    // draft, never what was once selected in memory.
-    if (answer && session.followupStatus === "unsafe" && session.draftUnread === true && session.answerAt === answer[0] && session.answeredText === answer[1]) {
-      const { status, draft } = inspectFollowup(agentId, at);
-      // Only a draft that was actually read may lift the card: a pending write keeps the
-      // unsafe state for the next event instead of offering a card with nothing in it.
+    // Reconcile the same ordinary message after a store recovery or queued save.
+    // A Continue already waiting for that save owns its own identity check and merge.
+    if (answer && (session.followupStatus === "waiting" || (session.followupStatus === "unsafe" && session.draftUnread)) && session.answerAt === answer[0] && session.answeredText === answer[1]) {
+      if (resumeInFlight.has(key)) continue;
+      const { status, draft, canRetry } = inspectFollowup(agentId, at);
+      const unsaved = unsavedDrafts.has(key);
+      if (unsaved && canRetry && !draftTimers.has(key)) persistDraft(agentId, session, true, true);
       if (status === "waiting" && draft) {
-        const merged = mergeDraft(session, draft, clearedDraftChoices.get(answerDraftKey(agentId, at)));
-        const base = merged ?? session;
-        const key = answerDraftKey(agentId, at);
-        let ordinary = false;
-        try { ordinary = isOrdinaryFollowup(session, answer[1]); } catch { ordinary = false; }
-        // A stored Continue survives the failed first read. A message that is itself
-        // an answer, or a newer card, still leaves the read-only waiting presentation.
-        if (draft.resumed === true && !hasNewerAnswerCard(agentId, at) && ordinary) {
+        const base = mergeFollowupDraft(session, draft, key);
+        // A stored Continue survives a failed first read, but cannot bypass this
+        // client's unsaved edits or stand in for a Continue on an already waiting card.
+        if (session.draftUnread && draft.resumed && !unsaved && isOrdinaryFollowup(session, answer[1])) {
           sessions.set(at, { ...base, readOnly: false, resumed: true, followupStatus: undefined, draftUnread: false });
-        } else {
+          changed = true;
+        } else if (base !== session || session.followupStatus !== "waiting") {
           sessions.set(at, { ...base, readOnly: true, followupStatus: "waiting", draftUnread: false });
+          changed = true;
         }
         pendingDraftReads.delete(key);
-        changed = true;
       } else if (status === "ended") {
-        sessions.set(at, { ...session, choices: {}, customConfirmed: {}, customOpen: {}, readOnly: true, followupStatus: "ended", draftUnread: false });
-        pendingDraftReads.delete(answerDraftKey(agentId, at));
+        sessions.set(at, { ...session, ...(unsaved ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, followupStatus: "ended", draftUnread: false });
+        pendingDraftReads.delete(key);
+        unsavedDrafts.delete(key);
+        changed = true;
+      } else if (status === "unsafe" && session.followupStatus !== "unsafe") {
+        sessions.set(at, { ...session, followupStatus: "unsafe", draftUnread: true });
         changed = true;
       }
       continue;
@@ -852,14 +1058,20 @@ function reconcileAnswers(agentId: string): boolean {
         const parsed = parseCustomAnswerHistory(session.set, answer[1]);
         const typed = typedChoices(session.set, answer[1]);
         const sent = (session.sending || (session.answerAt === null && session.answeredText === answer[1])) && sessionAnswerText(session) === answer[1];
-        if (!parsed && !Object.keys(typed).length && !sent && !containsAnswerShape(answer[1])) {
+        if (!parsed && !Object.keys(typed).length && !sent && !containsCardAnswerShape(session.set, answer[1])) {
           if (session.resumed && !hasNewerAnswerCard(agentId, at)) {
             sessions.set(at, { ...session, readOnly: false, followupStatus: undefined, draftUnread: false, answeredText: answer[1], answerAt: answer[0], error: null });
             changed = true;
             continue;
           }
-          const { status } = inspectFollowup(agentId, at);
-          sessions.set(at, { ...session, ...(status === "waiting" ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null });
+          const { status, draft, canRetry } = inspectFollowup(agentId, at);
+          // A store that threw is not "no draft": keep the local snapshot so a later
+          // successful read can resume it instead of opening Continue on an empty card.
+          // A host without draft persistence keeps the legacy blank presentation.
+          const keepLocal = status === "waiting" || unsavedDrafts.has(key) || draftTimers.has(key) || (status === "unsafe" && savedDraftCards.has(key));
+          const base = draft ? mergeFollowupDraft(session, draft, key) : session;
+          sessions.set(at, { ...base, ...(keepLocal ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null });
+          if (unsavedDrafts.has(key) && canRetry && !draftTimers.has(key)) persistDraft(agentId, session, true, true);
           changed = true;
           continue;
         }
@@ -879,6 +1091,7 @@ function reconcileAnswers(agentId: string): boolean {
       const choices: Record<number, string> = {};
       const customConfirmed: Record<number, string> = {};
       const customOpen: Record<number, boolean> = {};
+      const notes: Record<number, string> = {};
       if (restored) {
         for (const [index, value] of Object.entries(restored)) {
           const i = Number(index);
@@ -886,13 +1099,21 @@ function reconcileAnswers(agentId: string): boolean {
           if (value.kind === "custom") {
             customConfirmed[i] = value.content;
             customOpen[i] = true;
+          } else if (value.note) {
+            notes[i] = value.note;
           }
         }
       }
+      const restoredChoices = restored ? choices : typedChoices(session.set, answer[1]);
+      // A comma run in the person's own message is a multiple answer even when the question
+      // was not marked Multiple: the card rebuilds with those options ticked and the switch on.
+      const answerMulti: Record<number, boolean> = {};
+      for (const [index, value] of Object.entries(restoredChoices)) if (value.includes(",")) answerMulti[Number(index)] = true;
       sessions.set(at, {
         ...session,
-        choices: sent ? session.choices : restored ? choices : typedChoices(session.set, answer[1]),
-        notes: restored ? {} : session.notes,
+        choices: sent ? session.choices : restoredChoices,
+        multi: { ...session.multi, ...answerMulti },
+        notes: restored ? notes : session.notes,
         customConfirmed: sent ? session.customConfirmed : customConfirmed,
         customDrafts: sent ? session.customDrafts : restored ? { ...customConfirmed } : session.answerAt === null && session.answeredText === null ? session.customDrafts : {},
         customOpen: sent ? session.customOpen : customOpen,
@@ -928,7 +1149,10 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     let sessions = snapshots.get(agentId);
     if (!sessions) snapshots.set(agentId, sessions = new Map());
     sessions.set(reply.at, {
-      at: reply.at, set, choices: {}, notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, activeQuestion: 0,
+      at: reply.at, set,
+      choices: {},
+      multi: Object.fromEntries(set.questions.map((question, index) => [index, question.multi === true]).filter(([, on]) => on)) as Record<number, boolean>,
+      notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, activeQuestion: 0,
       cursor: set.questions.map(question => Math.max(0, question.options.findIndex(option => option.recommended))),
       dismissed: false, readOnly: false, holdUntil: null, sendState: "idle", interruptedSend: false, sending: false, error: null, answeredText: null, answerAt: null,
     });
@@ -963,12 +1187,24 @@ function update(agentId: string, change: (snapshot: OptionSession) => OptionSess
 
 export function choose(agentId: string, questionIndex: number, letter: string, at?: number): void {
   update(agentId, snapshot => {
-    if (isCardLocked(snapshot) || !snapshot.set.questions[questionIndex]?.options.some(option => option.letter === letter) || snapshot.choices[questionIndex] === letter) return snapshot;
-    const cleared = clearedDraftChoices.get(answerDraftKey(agentId, snapshot.at));
-    if (cleared) {
-      cleared.delete(questionIndex);
-      if (cleared.size === 0) clearedDraftChoices.delete(answerDraftKey(agentId, snapshot.at));
+    const question = snapshot.set.questions[questionIndex];
+    if (isCardLocked(snapshot) || !question?.options.some(option => option.letter === letter)) return snapshot;
+    if (snapshot.multi[questionIndex] === true) {
+      // Multiple: a letter ticks or unticks its option and the card stays on this question.
+      const chosen = choiceLetters(snapshot.customConfirmed[questionIndex] !== undefined ? "" : snapshot.choices[questionIndex] ?? "");
+      const next = chosen.includes(letter) ? chosen.filter(candidate => candidate !== letter) : [...chosen, letter].sort();
+      if (!next.length) {
+        // The last letter was unticked. A late draft must not paint it back.
+        return clearQuestion(snapshot, agentId, questionIndex, { customOpen: { ...snapshot.customOpen, [questionIndex]: false } });
+      }
+      const choices = { ...snapshot.choices, [questionIndex]: next.join(",") };
+      const customConfirmed = { ...snapshot.customConfirmed };
+      delete customConfirmed[questionIndex];
+      markQuestionEdited(agentId, snapshot.at, questionIndex);
+      return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false } };
     }
+    if (snapshot.choices[questionIndex] === letter) return snapshot;
+    markQuestionEdited(agentId, snapshot.at, questionIndex);
     const wasAnswered = snapshot.choices[questionIndex] !== undefined;
     const choices = { ...snapshot.choices, [questionIndex]: letter };
     const count = snapshot.set.questions.length;
@@ -980,15 +1216,39 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
   }, at);
 }
 
+/**
+ * Switch one question between a single answer and several. Turning Multiple off keeps the
+ * first chosen letter, so the card never holds an answer its own radio layout cannot show.
+ */
+export function toggleMulti(agentId: string, questionIndex: number, at?: number): void {
+  update(agentId, snapshot => {
+    const question = snapshot.set.questions[questionIndex];
+    if (isCardLocked(snapshot) || !question) return snapshot;
+    const on = snapshot.multi[questionIndex] === true;
+    const multi = { ...snapshot.multi };
+    // Keep an explicit switch value both ways: a keyword question turned off must not
+    // come back on after a reload, and a plain question turned on must stay on.
+    multi[questionIndex] = !on;
+    const choices = { ...snapshot.choices };
+    if (on) {
+      const chosen = choiceLetters(choices[questionIndex] ?? "");
+      if (chosen.length > 1) choices[questionIndex] = chosen[0]!;
+    }
+    // The switch is an edit of its own. A draft saved before the reader turned Multiple
+    // off must not restore the run and turn it on, but the same draft's single answer (or
+    // the one saved before they turned it on) still belongs to this question.
+    markMultiEdited(agentId, snapshot.at, questionIndex);
+    return { ...snapshot, multi, choices };
+  }, at);
+}
+
 export function openCustom(agentId: string, questionIndex: number, at?: number): void {
   update(agentId, snapshot => {
     if (isCardLocked(snapshot) || !snapshot.set.questions[questionIndex]) return snapshot;
     if (snapshot.customOpen[questionIndex] && snapshot.choices[questionIndex] === undefined && snapshot.customConfirmed[questionIndex] === undefined) return snapshot;
-    const choices = { ...snapshot.choices };
-    const customConfirmed = { ...snapshot.customConfirmed };
-    delete choices[questionIndex];
-    delete customConfirmed[questionIndex];
-    return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: true } };
+    // Opening the written answer clears the tick or confirmed text; a late draft must
+    // not reselect the old option behind the open input.
+    return clearQuestion(snapshot, agentId, questionIndex, { customOpen: { ...snapshot.customOpen, [questionIndex]: true } });
   }, at);
 }
 
@@ -997,11 +1257,9 @@ export function setCustomDraft(agentId: string, questionIndex: number, text: str
     if (isCardLocked(snapshot) || !snapshot.set.questions[questionIndex] || snapshot.customDrafts[questionIndex] === text) return snapshot;
     const customDrafts = { ...snapshot.customDrafts, [questionIndex]: text };
     if (snapshot.customConfirmed[questionIndex] === undefined || snapshot.customConfirmed[questionIndex] === text) return { ...snapshot, customDrafts };
-    const customConfirmed = { ...snapshot.customConfirmed };
-    const choices = { ...snapshot.choices };
-    delete customConfirmed[questionIndex];
-    delete choices[questionIndex];
-    return { ...snapshot, customDrafts, customConfirmed, choices };
+    // Editing a confirmed written answer removes that answer; a late draft must not
+    // restore the old confirmation or its letter.
+    return clearQuestion({ ...snapshot, customDrafts }, agentId, questionIndex);
   }, at);
 }
 
@@ -1014,11 +1272,12 @@ export function confirmCustom(agentId: string, questionIndex: number, at?: numbe
     if (!draft.trim()) {
       result = "blank";
       if (snapshot.customConfirmed[questionIndex] === undefined) return snapshot;
-      const customConfirmed = { ...snapshot.customConfirmed };
-      delete customConfirmed[questionIndex];
-      return { ...snapshot, customConfirmed };
+      // Leaving a confirmed written answer blank is the same edit as clearing it: the
+      // synthetic letter goes too, and a late draft must not paint it back.
+      return clearQuestion(snapshot, agentId, questionIndex);
     }
     result = "confirmed";
+    markQuestionEdited(agentId, snapshot.at, questionIndex);
     const wasAnswered = snapshot.choices[questionIndex] !== undefined;
     const choices = { ...snapshot.choices, [questionIndex]: customAnswerLetter(question) };
     const count = snapshot.set.questions.length;
@@ -1037,14 +1296,7 @@ export function customLetterFor(agentId: string, questionIndex: number, at?: num
 export function clearChoice(agentId: string, questionIndex: number, at?: number): void {
   update(agentId, snapshot => {
     if (isCardLocked(snapshot) || snapshot.choices[questionIndex] === undefined) return snapshot;
-    const cleared = clearedDraftChoices.get(answerDraftKey(agentId, snapshot.at)) ?? new Set<number>();
-    cleared.add(questionIndex);
-    clearedDraftChoices.set(answerDraftKey(agentId, snapshot.at), cleared);
-    const choices = { ...snapshot.choices };
-    const customConfirmed = { ...snapshot.customConfirmed };
-    delete choices[questionIndex];
-    delete customConfirmed[questionIndex];
-    return { ...snapshot, choices, customConfirmed };
+    return clearQuestion(snapshot, agentId, questionIndex);
   }, at);
 }
 
@@ -1085,15 +1337,58 @@ export function dismiss(agentId: string, at?: number): void {
   takeSendHold(agentId, session.at);
   pendingDraftReads.delete(answerDraftKey(agentId, session.at));
   clearedDraftChoices.delete(answerDraftKey(agentId, session.at));
+  editedMultiSwitches.delete(answerDraftKey(agentId, session.at));
+  unsavedDrafts.delete(answerDraftKey(agentId, session.at));
   retireOptionSession(agentId, session.at);
   void saveDismissedOptionReply(agentId, session.at);
+}
+
+/** The answers a partial send would carry, validated once for the count, the note and the payload. */
+function partialAnswers(snapshot: OptionSession): Record<number, PartialAnswerChoice> {
+  const answers: Record<number, PartialAnswerChoice> = {};
+  snapshot.set.questions.forEach((question, index) => {
+    const letter = snapshot.choices[index];
+    if (letter === undefined) return;
+    const content = snapshot.customConfirmed[index];
+    if (content !== undefined) {
+      const last = question.options[question.options.length - 1];
+      if (!last || letter !== String.fromCharCode(last.letter.charCodeAt(0) + 1) || !content.trim()) return;
+      answers[index] = { letter, content };
+      return;
+    }
+    const letters = choiceLetters(letter);
+    if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) return;
+    const sentLetter = letters.length > 1 && snapshot.multi[index] !== true ? letters[0]! : letters.join(",");
+    answers[index] = { letter: sentLetter, ...(snapshot.notes[index]?.trim() ? { note: snapshot.notes[index] } : {}) };
+  });
+  return answers;
+}
+
+/** Choices a send may freeze: the same validated answers the count and the message use. */
+function validatedChoices(snapshot: OptionSession): Record<number, string> {
+  return Object.fromEntries(Object.entries(partialAnswers(snapshot)).map(([index, choice]) => [Number(index), choice.letter]));
 }
 
 export function missingQuestion(agentId: string, at?: number): number | null {
   const snapshot = sessionForOperation(agentId, at);
   if (!snapshot) return null;
-  const index = snapshot.set.questions.findIndex((_, i) => snapshot.choices[i] === undefined);
+  const answers = partialAnswers(snapshot);
+  const index = snapshot.set.questions.findIndex((_, i) => answers[i] === undefined);
   return index < 0 ? null : index;
+}
+
+/** How many questions a partial send would carry, from the same validated answers. */
+export function answeredQuestionCount(agentId: string, at?: number): number {
+  const snapshot = sessionForOperation(agentId, at);
+  return snapshot ? Object.keys(partialAnswers(snapshot)).length : 0;
+}
+
+/** Question numbers a partial send would leave off, from the same validated answers. */
+export function unansweredQuestionNumbers(agentId: string, at?: number): number[] {
+  const snapshot = sessionForOperation(agentId, at);
+  if (!snapshot) return [];
+  const answers = partialAnswers(snapshot);
+  return snapshot.set.questions.map((_, index) => index).filter(index => answers[index] === undefined).map(index => questionNumber(snapshot.set, index));
 }
 
 function sessionAnswer(snapshot: OptionSession): ReturnType<typeof formatCustomAnswers> {
@@ -1255,6 +1550,7 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
   const settled = sentSession(current, text, sentAt, answerAt);
   snapshots.get(agentId)!.set(at, settled);
   clearedDraftChoices.delete(answerDraftKey(agentId, at));
+  editedMultiSwitches.delete(answerDraftKey(agentId, at));
   pendingDraftReads.delete(answerDraftKey(agentId, at));
   persistDraft(agentId, settled);
   publishAnswerState(agentId, settled);
@@ -1280,7 +1576,7 @@ function setSendError(agentId: string, at: number, error: unknown): void {
 }
 
 /** Move a card into `sending` and persist the snapshot before the host call can race a reload. */
-function markSending(agentId: string, at: number, text: string, choices?: Record<number, string>): void {
+function markSending(agentId: string, at: number, text: string): void {
   const now = Date.now();
   replaceSession(agentId, at, current => ({
     ...current,
@@ -1289,9 +1585,7 @@ function markSending(agentId: string, at: number, text: string, choices?: Record
     sendState: "sending",
     sentText: text,
     sentAt: now,
-    sentChoices: choices
-      ? Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
-      : current.sentChoices ?? Object.fromEntries(Object.entries(current.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+    sentChoices: validatedChoices(current),
     restoredSendCheck: false,
     interruptedSend: true,
     sendUnconfirmed: false,
@@ -1352,6 +1646,36 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
   if (!session || session.readOnly || session.sending || session.sendState === "sending" || session.holdUntil !== null) return false;
   const text = sessionAnswerText(session);
   if (text === null) return false;
+  return beginSendHold(agentId, session, text, delayMs);
+}
+
+/**
+ * The message for a partial send: only the questions that already have an answer, in the
+ * card's own `1A 3C` shape, with a written answer keeping its block layout. Null when
+ * nothing is answered.
+ */
+export function partialAnswerText(agentId: string, at?: number): string | null {
+  const session = sessionForOperation(agentId, at);
+  if (!session) return null;
+  const text = formatPartialAnswers(session.set, partialAnswers(session));
+  return text || null;
+}
+
+/**
+ * Start the same five-second undo window for a partial send. Only a card with at least one
+ * answer and at least one open question qualifies: an empty card has nothing to send, and a
+ * fully answered card goes through Send. The unanswered questions stay off the message.
+ */
+export function startPartialSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS): boolean {
+  const session = sessionForOperation(agentId, at);
+  if (!session || session.readOnly || session.sending || session.sendState === "sending" || session.holdUntil !== null) return false;
+  if (missingQuestion(agentId, session.at) === null) return false;
+  const text = partialAnswerText(agentId, session.at);
+  if (text === null) return false;
+  return beginSendHold(agentId, session, text, delayMs);
+}
+
+function beginSendHold(agentId: string, session: OptionSession, text: string, delayMs: number): boolean {
   const key = sendHoldKey(agentId, session.at);
   if (sendHolds.has(key)) return false;
   const delay = Math.max(0, delayMs);
@@ -1365,7 +1689,7 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
     sendState: "holding",
     sentText: text,
     sentAt: Date.now(),
-    sentChoices: Object.fromEntries(Object.entries(session.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+    sentChoices: validatedChoices(session),
     restoredSendCheck: false,
     ignoredAnswerTimes: undefined,
     interruptedSend: true,
@@ -1442,13 +1766,29 @@ export function sendHoldRemaining(agentId: string, at: number, now = Date.now())
   return Math.max(0, Math.ceil((deadline - now) / 1000));
 }
 
+/** Send only the answered questions at once, for a reader who turned the undo window off. */
+export async function sendPartialAnswer(agentId: string, at?: number): Promise<void> {
+  const snapshot = sessionForOperation(agentId, at);
+  if (!snapshot || snapshot.readOnly || snapshot.sending || snapshot.sendState === "sending" || snapshot.holdUntil !== null || queuedSends.has(agentId)) return;
+  if (missingQuestion(agentId, snapshot.at) === null) return;
+  const text = partialAnswerText(agentId, snapshot.at);
+  if (text === null) return;
+  queuedSends.add(agentId);
+  markSending(agentId, snapshot.at, text);
+  try {
+    await queueSend(agentId, () => runSend(agentId, snapshot.at, text));
+  } finally {
+    queuedSends.delete(agentId);
+  }
+}
+
 export async function sendAnswer(agentId: string, at?: number): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
   const text = snapshot ? sessionAnswerText(snapshot) : null;
   if (!snapshot || snapshot.readOnly || snapshot.sendState === "sending" || text === null || queuedSends.has(agentId)) return;
   if (snapshot.holdUntil !== null || snapshot.sendState === "holding") return;
   queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text, Object.fromEntries(Object.entries(snapshot.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")));
+  markSending(agentId, snapshot.at, text);
   try {
     await queueSend(agentId, () => runSend(agentId, snapshot.at, text));
   } finally {

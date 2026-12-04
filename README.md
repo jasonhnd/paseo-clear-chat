@@ -13,36 +13,37 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.18.2.3"><img alt="Version 0.18.2.3" src="https://img.shields.io/badge/version-0.18.2.3-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.1.1"><img alt="Version 0.19.1.1" src="https://img.shields.io/badge/version-0.19.1.1-blue"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 or later, tested on 0.18.2" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20tested%200.18.2-5b5bd6"></a>
+  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 or later, tested on 0.19.1" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20tested%200.19.1-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.3
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ```
 
 <p align="center">Needs Paseo 0.18.0 or later. Clear Chat adds the answer card and the review screens; it does not redraw the conversation.</p>
 
 ## Why use it
 
-- **Answer without typing.** Click A, B or C, or choose **Other** and write your own; Clear Chat sends it as one normal message, such as `1B 2A`.
+- **Answer without typing.** Click A, B or C, tick several when a question allows it, or choose **Other** and write your own; Clear Chat sends it as one normal message, such as `1B 2A` or `1A,C 2B`, and it can send the answers you have while another question is still open.
 - **Nothing waits in silence.** The sidebar counts the conversations waiting for an answer, and one notification plus optional reminders bring you back to the question.
 - **Your words stay findable.** A calendar of what you typed, a search over all of it, **Copy** and **Quote** on every row, and a week of decisions you can paste into a note.
 
 ## Install
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.18.2.3
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ```
 
 1. In Paseo, open **Settings → Plugins → Clear Chat**. The first card is **Answer card**, and the answer card is on by default.
-2. Reload the chat so replies that are already there pick up the card.
+2. On Paseo 0.19.1, the first time Clear Chat runs in an app, Paseo asks **Allow plugin in this app?** — choose **Allow**. Until it is allowed, the card cannot be opened. **Settings → General → Run plugins without asking** turns that prompt off; on Paseo 0.19.1 that switch sits on the **General** page and asks for confirmation before it turns on.
+3. Reload the chat so replies that are already there pick up the card.
 
 To update later, with settings and data kept:
 
 ```bash
-paseo plugin update clear-chat --ref v0.18.2.3 --yes
+paseo plugin update clear-chat --ref v0.19.1.1 --yes
 ```
 
 Older Paseo versions, a rollback and upgrading from Beautiful Chat are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#install).
@@ -74,6 +75,18 @@ On Paseo 0.12, install Clear Chat 0.12.0.1 instead; the command and the rollback
 When a reply asks numbered questions with lettered options, a button appears above the message box. Press it, pick an option or choose **Other** to write your own, then **Send**. Your answer arrives as a message such as `1B 2A`, and whatever you were typing stays in the box. **Not options** dismisses a reply that only looked like a question.
 
 <img width="800" alt="The answer card with lettered options and a send button" src="docs/images/readme/answer-card.png">
+
+### Send the answers you have
+
+If a reply asks three questions and you want to answer two for now, the card adds a line of its own above the buttons naming the questions that stay open: `Not answered: Q3`, or `Not answered: Q2, Q3` with more of them open. A run of three or more folds into a range (`Not answered: Q2–Q6`), and a longer list becomes a count (`Not answered: 4 questions`), so the line stays short. In the button row, a text button sits beside the main button: **Send answered (2/3)**. It sends just the answers you have, as one normal message such as `1A 3A`, and holds them for five seconds with **Undo** while **Hold sends for 5 seconds so you can undo** is on (the default); with that switch off, it sends at once. The note stays on the card, never in the message; screen readers also hear that only the answered questions are sent. The main button still waits until every question has an answer. While the agent is still working on its reply, a card you can still edit has no button above the message box, and a panel that is already open says the reply is still running; the button and the answers come back when the agent finishes.
+
+<img width="800" alt="An answer card for three questions with two answered: the one-line note “Not answered: Q3” above the button row, then the text button “Send answered (2/3)” and a main button that still asks for an answer to Q3." src="docs/images/readme/send-answered.png">
+
+### A question that takes several answers
+
+When a question asks for more than one answer — **select all that apply**, **可多选**, **複数選択** and similar wording — the card shows checkboxes instead of one-choice rows. Every question also has a **Multiple** switch, so you can turn checkboxes on for a question the card did not recognise, or off for one it did. A multiple answer travels as `1A,C 2B`; a single answer still travels as `2B`. The decision cards on **What I said**, the search results, the **This week** list, both copies and the **Last time** line show it as `A, C`. Turning **Multiple** off keeps the first letter of the run, so the card never holds an answer its single-choice layout cannot show.
+
+<img width="800" alt="An answer card with the Multiple switch on, two options ticked (A Type check, B Build), and a send button reading “Send 1A,B”." src="docs/images/readme/multiple.png">
 
 ### Counts in the sidebar
 
@@ -114,6 +127,15 @@ When a reply is waiting for an answer, Paseo can send one notification that name
 ## Settings
 
 Everything is in **Settings → Plugins → Clear Chat**: the answer card, the five-second undo, notifications and reminders, the sidebar counts, the context lines above the card, the receipt and the last-answer hint. Every switch is on unless you turn it off, except **And again after 2 hours**, which is off by default. Settings are saved on the host and shared by every client connected to it. The full table is in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#settings).
+
+## Known limitations
+
+- **The card reads the wording, not the intent.** Checkboxes turn on for phrases such as **select all that apply**, **可多选** and **複数選択**; a phrase the card does not recognise stays single until you press **Multiple**, and a question that only mentions several answers can be switched back. Turning **Multiple** off keeps the first letter of the run.
+- **A typed several-answer message has one compact form.** Type `1A,C` or `1A, C` and the card restores the ticked options and turns **Multiple** on. A comma, a space and then a word — `1A, B is better` — reads as a note on a single answer, and so does a full-width comma (`1A，C`) or two spaces after the comma.
+- **A partial send leaves the open questions to the agent.** It can answer them itself or ask again. The card names them; the message carries only the answers you sent.
+- **An older Clear Chat knows one letter.** A several-answer record reads as its first letter in a release before this one.
+
+More known limitations, including what this version's checks did not cover, are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#known-limitations).
 
 ## More
 

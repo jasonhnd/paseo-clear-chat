@@ -1,3 +1,4 @@
+import { decisionAnswerLabel, decisionLetterLabel } from "./decision-ledger";
 import type { DecisionCopyWords } from "./decision-ledger";
 import type { HistoryDecision } from "./history-rpc";
 import { formatClock } from "./local-day";
@@ -143,7 +144,7 @@ function oneLine(value: string): string {
 }
 
 function answerText(decision: HistoryDecision): string {
-  return decision.question === 0 ? decision.letter : `${decision.question}${decision.letter}`;
+  return decisionAnswerLabel(decision);
 }
 
 function markdownItem(decision: HistoryDecision, conversation: WeekDecisionGroup, document: WeekExportDocument, words: DecisionCopyWords): string {
@@ -156,7 +157,7 @@ function markdownItem(decision: HistoryDecision, conversation: WeekDecisionGroup
       ? words.ambiguous(answer, decision.ambiguousQuestions)
       : words.unmatched(answer));
   } else {
-    parts.push(words.chose(decision.letter, oneLine(decision.optionText ?? "")));
+    parts.push(words.chose(decisionLetterLabel(decision), oneLine(decision.optionText ?? "")));
   }
   if (decision.note?.trim()) parts.push(words.note(oneLine(decision.note)));
   return `- ${parts.join(" — ")}`;
@@ -192,7 +193,7 @@ export function formatWeekCsv(document: Pick<WeekExportDocument, "days" | "untit
           csvField(formatClock(decision.at)),
           csvField(title),
           csvField(decision.questionTitle ?? ""),
-          csvField(decision.letter),
+          csvField(decisionLetterLabel(decision)),
           csvField(decision.optionText ?? ""),
           csvField(decision.note ?? ""),
         ].join(","));

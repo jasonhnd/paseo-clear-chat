@@ -1,6 +1,6 @@
 Clear Chat is a Paseo plugin for the answer card and **What I said**. When a reply asks lettered questions, the card lets you pick an option or write your own, preview the answer, and send it. When the latest reply is still waiting for an answer, Paseo can send one notification that names the conversation and the first question, and pressing it opens that conversation. **What I said** is a full screen, opened from a row in the sidebar header: a calendar of the days you typed, a search over everything you typed, a record of the decisions you made, and the list of questions still waiting for an answer. The sidebar can count what is waiting. Every row has **Copy** and **Quote**, and pressing a row opens the conversation. Clear Chat does not draw the conversation; use the separate plugin Better Paseo for that view.
 
-This version is Clear Chat 0.18.2.3, for Paseo 0.18.2. The minimum host is Paseo 0.18.0; a daemon on Paseo 0.16 or 0.17 stays on the previous release. All six new surfaces passed a real-page check on the web interface of an isolated Paseo 0.18.2 daemon, with a synthetic agent that used no model and no network; the Paseo 0.18.2 desktop app, an operating-system banner, a phone and a real agent provider were not checked.
+This version is Clear Chat 0.19.1.1, for Paseo 0.19.1. The minimum host is Paseo 0.18.0; a daemon on Paseo 0.16 or 0.17 stays on Clear Chat 0.18.2.1. Partial send was checked in the web interface of an isolated Paseo 0.19.1 daemon at 1440×900 and 390×844, and several-answer questions and the ordinary single-choice card at 1440×900 only, in English, with a synthetic agent that used no model and no network; the desktop app, phone notifications, a real agent provider and Paseo 0.18.0/0.18.1 were not checked.
 
 The interface text follows the app language: English, Simplified Chinese, or Japanese. The plugin list shows the English description.
 
@@ -27,7 +27,7 @@ The notification runs on the daemon while the plugin is loaded, about once a min
 
 ## Setup
 
-This version needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it; stay on the previous release until Paseo is updated. On Paseo 0.15.x it cannot run normally; stay on Clear Chat 0.15.4.x.
+This version needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it; stay on Clear Chat 0.18.2.1 until Paseo is updated. On Paseo 0.15.x it cannot run normally; stay on Clear Chat 0.15.4.x.
 
 Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so Node.js and npm must be available there and the host must be able to reach the npm registry.
 
@@ -69,11 +69,11 @@ Settings are saved on the host and shared by every client connected to it.
 - The sidebar counts conversations, not questions, and inherits the unanswered list's scope. A conversation the read could not check keeps its last count; the **Unanswered questions** list marks it as possibly out of date, while the badge and the total cannot. The workspace badge has no press handler in Paseo 0.18.2.
 - The card context describes one timeline page: a longer turn is not recorded, a sub-agent's inner actions are not counted, and a page that does not reach the turn's first message shows nothing. The last message is kept up to 4,000 characters.
 - The receipt cannot see the timeline, its display state is not saved (the send time and the confirmed answer stay in the answer draft and rebuild it), and it does not count an already-running agent as a pickup. **Open conversation** needs a composer for that agent.
-- The last-answer hint matches by text, not meaning. Reworded options or questions, and records written before this release, can miss on purpose; a miss is preferred to a wrong pairing.
+- The last-answer hint matches by text, not meaning. Reworded options or questions miss on purpose, and records without the stored question and options never match; a miss is preferred to a wrong pairing.
 - **This week** reads up to seven days one at a time; a failed day is named and the week is not called empty. The CSV header stays in English because the column names are a fixed contract. A question answered more than once in one conversation appears once per answer.
 - The counts follow the settings switch by design: pressing **Show unanswered counts in the sidebar** on that page hides the numbers at once, and a value another client wrote is re-read on the visible page once a minute, so they hide within about a minute without a reload. The minute scan stops only while the **Unanswered questions** list is not open; an open list keeps updating with the switch off. The real-page check wrote the setting from outside and watched for 10 seconds.
 - The receipt's **Sent** line can be too brief to see on a fast agent, which goes straight to **Picked up at**.
-- The checks behind this version used a synthetic agent and the Paseo 0.18.2 web interface only; a desktop app, an operating-system banner, a phone and a real agent provider were not checked; two clean daemon restarts repeated no notification.
+- The checks behind this version used a synthetic agent and the Paseo 0.19.1 web interface only; the desktop app, phone notifications, a real agent provider and Paseo 0.18.0/0.18.1 were not checked.
 - Clear Chat does not draw the conversation. Use Better Paseo for that view.
 - Paseo's own **Agent finished** notice is separate and can add a second banner. The checks read Paseo's notification frames in the web interface, not an operating-system banner or a phone.
 - Removing the plugin deletes its settings and its data directory. Back them up first.

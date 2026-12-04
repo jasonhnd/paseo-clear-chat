@@ -230,6 +230,9 @@ const dirtyAnswerBlocks = new Map<string, string | undefined>();
 
 class SettingsFailure extends Error {}
 
+/** The cache is stale, but a revision-checked write can still read the host. */
+export class DraftCacheUnavailable extends SettingsFailure {}
+
 function parseSettings(values: unknown): PresentationSettings {
   const parsed = presentationSettings.schema.safeParse(values);
   if (!parsed.success) throw new SettingsFailure(STARTUP_MESSAGES.settingsInvalid);
@@ -324,15 +327,18 @@ let pendingDraftOperations = 0;
 
 /** Last values read from host settings; used to answer a draft read synchronously. */
 export function getStoredAnswerDraft(key: string): unknown {
-  if (!draftCacheReliable || pendingDraftOperations) throw new SettingsFailure(STARTUP_MESSAGES.settingsRead);
+  if (pendingDraftOperations) throw new SettingsFailure(STARTUP_MESSAGES.settingsRead);
+  if (!draftCacheReliable) throw new DraftCacheUnavailable(STARTUP_MESSAGES.settingsRead);
   return answerDrafts[key];
 }
 
 /** Best effort: a draft write never blocks or breaks the card. */
-export function storeAnswerDraft(key: string, draft: AnswerDraft): Promise<void> {
+export function storeAnswerDraft(key: string, draft: AnswerDraft | ((previous: unknown) => AnswerDraft)): Promise<void> {
   return enqueue((values) => {
     const previous = values.answerDrafts?.[key];
-    const nextDraft = previous?.block === undefined ? draft : { ...draft, block: previous.block };
+    // A recovery merge uses the host value from this revision, not the stale cache.
+    const merged = typeof draft === "function" ? draft(previous) : draft;
+    const nextDraft = previous?.block === undefined ? merged : { ...merged, block: previous.block };
     const entries = Object.entries({ ...(values.answerDrafts ?? {}), [key]: nextDraft });
     // Count the two kinds separately. A run of sent cards must never push out a draft
     // the reader is still working on; each kind keeps its own newest entries.
