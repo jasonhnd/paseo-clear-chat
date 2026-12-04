@@ -180,14 +180,13 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     }
     const status = deps.agentStatus?.(focus.agentId) ?? null;
     const activity = deps.agentActivity?.(focus.agentId) ?? { status, lastActivityAt: null };
-    const card = currentPillCard(focus.agentId, status);
+    const availableCard = currentPillCard(focus.agentId);
+    const card = availableCard && !answerCardHiddenWhileAgentRuns(getOptionSessionAt(focus.agentId, availableCard.at), status)
+      ? availableCard : null;
     const receiptEnabled = deps.showAnswerReceipt?.() ?? true;
-    // A card hidden only because the agent is replying still owns the pill; an older
-    // receipt must not take its place.
-    const anyCard = card !== null || currentAnswerCard(focus.agentId) !== null;
-    // The newest sent card is the fallback once the answer button is gone. Only the
-    // focused conversation is observed, so a receipt can never follow another one.
-    const sentAt = card ? card.at : anyCard || !receiptEnabled ? null : latestSentAnswerAt(focus.agentId);
+    // A card hidden only while the agent runs still owns the pill. An older card that
+    // cannot open in the popover does not block the receipt for a newer confirmed send.
+    const sentAt = card ? card.at : availableCard || !receiptEnabled ? null : latestSentAnswerAt(focus.agentId);
     let receipt: AnswerReceipt | null = null;
     if (sentAt !== null) {
       const session = getOptionSessionAt(focus.agentId, sentAt);

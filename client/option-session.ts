@@ -942,8 +942,8 @@ export function listOptionSessions(agentId: string): OptionSession[] {
 }
 
 /**
- * The reply time of the newest card whose answer the host accepted, or null. The composer
- * pin uses it to keep a receipt where the answer button was; a newer answer card wins.
+ * The reply time of the newest sent card that still owns the receipt, or null.
+ * A newer answer card takes over even if it is no longer openable or was dismissed.
  */
 export function latestSentAnswerAt(agentId: string): number | null {
   let best: number | null = null;
@@ -952,7 +952,7 @@ export function latestSentAnswerAt(agentId: string): number | null {
     if (session.sendState !== "sent" || session.sentAt === undefined || !Number.isFinite(session.sentAt)) continue;
     if (best === null || session.at > best) best = session.at;
   }
-  return best;
+  return best !== null && !hasNewerAnswerCard(agentId, best) ? best : null;
 }
 
 export function useLatestSentAnswer(agentId: string): number | null {

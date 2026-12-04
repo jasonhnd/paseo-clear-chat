@@ -341,6 +341,46 @@ function deliver(f, outcome, overrides = {}) {
   f.s.receiveAnswerOutcome({ agentId: "a", messageId, outcome, ...overrides });
 }
 
+for (const sendMode of ["whole-card", "partial"]) {
+  test(`a ${sendMode} send shows its terminal receipt even with an older unanswered card`, async t => {
+    const sent = [];
+    const f = fixture(t, { trackOutcome: true, sendHold: true, sender: async (_agentId, text) => { sent.push(text); } });
+    // One turn can publish two cards without a user message between them.
+    f.s.publishAssistantReply("a", { at: 5, text: reply });
+    const partial = sendMode === "partial";
+    if (partial) f.s.clearChoice("a", 1, 10);
+    const startHold = partial ? f.s.startPartialSendHold : f.s.startSendHold;
+    assert.equal(startHold("a", 10), true);
+    await f.s.sendHeldAnswer("a", 10);
+    assert.deepEqual(sent, [partial ? "1A" : "1A 2B"]);
+    f.clock.setNow(f.s.getOptionSessionAt("a", 10).sentAt);
+    f.s.publishUserMessage("a", 11, sent[0]);
+    f.s.publishAssistantReply("a", { at: 20, text: "The work is complete." });
+    deliver(f, terminal("completed"));
+    await f.controller.refresh();
+    assert.equal(f.s.getOptionSessionAt("a", 5).sendState, "idle");
+    assert.equal(f.live().length, 1, "the older card cannot open and must not block the receipt pill");
+    assert.equal(f.icon(f.live()[0]), "Check");
+    assert.equal(statusText(f, f.draw()), "Done 18:52 · 2 files · 3 commands (1 failed)");
+  });
+}
+
+test("dismissing a newer answer card does not bring back an older terminal receipt", async t => {
+  const f = fixture(t, { trackOutcome: true });
+  await send(f);
+  deliver(f, terminal("completed"));
+  await f.controller.refresh();
+  assert.equal(statusText(f, f.draw()), "Done 18:52 · 2 files · 3 commands (1 failed)");
+
+  f.s.publishAssistantReply("a", { at: 30, text: reply });
+  await f.controller.refresh();
+  assert.ok(byId(f.h, f.draw(), "option-card"));
+  f.s.dismiss("a", 30);
+  await f.controller.refresh();
+  assert.equal(f.live().length, 0, "the previous reply's receipt cannot reclaim the pill");
+  assert.equal(byId(f.h, f.draw(), "option-receipt"), undefined);
+});
+
 test("the terminal receipt returns after pickup fades and survives a reload", async t => {
   const f = fixture(t, { trackOutcome: true });
   f.s.setAnswerDraftStore({
