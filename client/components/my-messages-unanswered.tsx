@@ -4,9 +4,11 @@ import { unansweredTitlePreview, type UnansweredQuestionRow } from "../../shared
 import type { PendingApprovalRow } from "../../shared/pending-approvals";
 import type { ApprovalAgents } from "../approval-actions";
 import { ApprovalWaitingRow } from "./approval-waiting-row";
+import { MyMessagesHandoffCopy } from "./my-messages-handoff-copy";
 import { countableUnansweredRows } from "../unanswered-badges";
 import { formatWaitText, waitIsLong } from "../answer-wait";
 import { currentTimers, nowMs } from "../my-messages-clock";
+import type { DecisionWeekDay } from "../my-messages-decision-week";
 import {
   createMyMessagesUnansweredFeed,
   emptyUnansweredSnapshot,
@@ -148,9 +150,11 @@ export interface MyMessagesUnansweredProps {
   approvalAgents?: ApprovalAgents;
   /** Fallback when the host has no navigation: copy the first question's full title. */
   onCopyFallback?: (text: string) => void;
+  /** The current day's already-loaded decision list, if the week view has it. */
+  handoffDay?: DecisionWeekDay;
 }
 
-export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCopyFallback, approvalAgents }: MyMessagesUnansweredProps) {
+export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCopyFallback, approvalAgents, handoffDay }: MyMessagesUnansweredProps) {
   const [snapshot, setSnapshot] = React.useState<UnansweredSnapshot>(() => emptyUnansweredSnapshot());
   const [open, setOpen] = React.useState(true);
   const [showAll, setShowAll] = React.useState(false);
@@ -209,7 +213,11 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   React.useEffect(() => { setShowAll(false); }, [snapshot.rows.length, approvals.length]);
   React.useEffect(() => { if (!hasRows) setShowScope(false); }, [hasRows]);
 
-  if (!visible) return null;
+  const handoff = handoffDay ? (
+    <MyMessagesHandoffCopy key={handoffDay.day} day={handoffDay} questions={rows} waiting={snapshot} compact={compact} tokens={tokens} t={t} />
+  ) : null;
+  const withHandoff = (block: React.ReactNode) => <>{handoff}{block}</>;
+  if (!visible) return withHandoff(null);
 
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
@@ -294,7 +302,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
             ? t("myMessages.unanswered.incompleteOne")
             : t("myMessages.unanswered.incomplete", { count: uncheckedCount })
           : t("myMessages.unanswered.partial");
-    return (
+    return withHandoff(
       <View testID="my-messages-unanswered" style={blockStyle}>
         {showEmptyScope ? scopeNote : (
           <Text
@@ -325,7 +333,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     ? t("myMessages.unanswered.titleOne")
     : t("myMessages.unanswered.title", { count: rows.length });
 
-  return (
+  return withHandoff(
     <View testID="my-messages-unanswered" style={blockStyle}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Pressable

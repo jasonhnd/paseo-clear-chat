@@ -242,6 +242,10 @@ The week reads the same `history.day` method the day list already uses, once per
 An empty settled week says nothing has been decided and disables both copy controls.
 
 Known limits: the week is assembled from up to seven day reads, so moving between weeks costs up to seven archive reads; the exports carry only what the day answers returned, so a failed day or a conversation the day read could not reach is missing from the copy while the panel says the list may be short; Markdown flattens line breaks; the CSV header stays in English because the column names are a fixed contract; a decision whose question could not be matched keeps its letter and note and leaves the question and option empty.
+## Today's handoff
+
+With the current week open in **What I said**, **Copy today's handoff** appears above the waiting list once today's decision data is loaded. The plain-text copy uses local time for today's decisions and includes all the current unanswered questions and pending approvals, even when the list is folded. It includes the waiting scan's unchecked count and names when available. The two snapshots may have been read at different times. Copying does not refresh either one or send a notification. Clipboard failure leaves both lists intact and changes the button label until focus or hover leaves it, or the reader retries.
+
 ## What I said rows
 
 The calendar's **Fold answer-card answers** switch defaults on and saves to host settings. A folded row represents one original message, and Copy always uses that message's text. The calendar requires a settled day and ledger rows that match the conversation, timestamp, and exact text. The whole body must match the plain selected labels, with no notes or written answers. The ledger's existing `source` describes the text layout, so folding also requires a card-send ID. The Answer queue sends one without registering a turn receipt. Older or untracked sends without a retained ID, days outside known ledger coverage, and ambiguous duplicate messages remain unfolded. Search keeps the literal match and labels proven plain answers without folding results.
