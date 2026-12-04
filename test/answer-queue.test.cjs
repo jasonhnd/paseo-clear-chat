@@ -1,0 +1,465 @@
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { createToolHarness } = require("./helpers/tool-harness.cjs");
+
+const NOW = Date.UTC(2026, 0, 4, 12);
+const FIRST = NOW - 600_000;
+const SECOND = NOW - 120_000;
+const OLDER = FIRST - 120_000;
+const reply = "1) Which plan?\nA. Ship\nB. Wait\n\nRecommended: A";
+const two = "1) Which plan?\nA. Ship\nB. Wait\n\n2) Which day?\nA. Today\nB. Tomorrow\n\nReply with 1A 2B.";
+const row = (agentId, title, askedAt) => ({ agentId, title, askedAt, questionCount: 1, firstQuestionTitle: "Which plan?" });
+const amber = row("amber", "Amber conversation", FIRST);
+const blue = row("blue", "Blue conversation", SECOND);
+const older = row("older", "Older conversation", OLDER);
+const entry = (type, text, at) => ({ timestamp: new Date(at).toISOString(), item: { type, text } });
+const assistant = (at, text = reply) => entry("assistant_message", text, at);
+const user = (at, text) => entry("user_message", text, at);
+function page(id, entries, patch = {}) {
+  return { agentId: id, agent: { id, status: "idle", lastUserMessageAt: null }, entries, ...patch };
+}
+const turn = () => new Promise(setImmediate);
+
+function fixture(t, options = {}) {
+  const state = { rows: [blue, amber], unchecked: [], failure: false, pages: new Map([
+    ["amber", page("amber", [assistant(FIRST, options.reply)])],
+    ["blue", page("blue", [assistant(SECOND)])],
+    ["older", page("older", [assistant(OLDER)])],
+  ]) };
+  const reads = [], sends = [], scans = [], refs = [];
+  const agentListeners = new Map();
+  const agents = {
+    ref(ref) {
+      refs.push(ref);
+      const id = ref.id;
+      return { id, timeline: { async refetch(input) {
+        reads.push([id, input]);
+        const value = state.pages.get(id);
+        return typeof value === "function" ? value() : value;
+      } }, subscribe(listener) {
+        agentListeners.set(id, listener);
+        return () => { if (agentListeners.get(id) === listener) agentListeners.delete(id); };
+      }, async send(text) {
+        sends.push([id, text]);
+        await options.onSend?.(id, text);
+      } };
+    },
+  };
+  const h = createToolHarness(options.platform ?? "ios", {
+    locale: "en", width: options.compact === false ? 1280 : 325,
+    agents: options.agents,
+    paseo: { agents },
+    historyRpc: { async unanswered(input) {
+      scans.push(input);
+      if (state.failure) throw new Error("offline");
+      return { rows: state.rows, unchecked: state.unchecked, checkedConversations: state.rows.map(row => row.agentId), listedConversations: [...state.rows, ...state.unchecked].map(row => row.agentId), directoryPartial: false };
+    } },
+    preferences: { sendHold: options.hold ?? false },
+  });
+  const session = h.load("client/option-session.ts");
+  const Screen = h.load("client/components/answer-queue-screen.tsx").AnswerQueueScreen;
+  session.setOptionSender(() => assert.fail("the queue must not use the focused composer's sender"));
+  t.after(() => { h.unmount(); session.abortSendHolds(); h.dispose(); });
+  const props = {
+    theme: { colors: {} }, layout: { compact: options.compact ?? true, platform: options.platform ?? "ios" },
+    host: { id: "host" }, params: options.params ?? {},
+  };
+  const draw = () => h.draw({ type: Screen, props });
+  function all(id, root = draw()) { return h.nodes(root, node => node.props.testID === id); }
+  function one(id, root) { return all(id, root)[0]; }
+  function press(id) {
+    const node = one(id);
+    assert.ok(node, id);
+    assert.equal(Boolean(node.props.disabled), false, id);
+    node.props.onPress();
+  }
+  async function settle() {
+    for (let i = 0; i < 5; i++) { draw(); await turn(); }
+    return draw();
+  }
+  const updateAgent = agent => agentListeners.get(agent.id)?.({ kind: "upsert", agent });
+  return { h, state, reads, refs, sends, scans, session, one, all, press, settle, updateAgent };
+}
+
+test("a live running update explains the disabled Send and advances after verifying the reply", async t => {
+  const agents = { amber: { status: "idle" } };
+  const q = fixture(t, { agents });
+  await q.settle();
+  q.press("option-row-A");
+  const staleSend = q.one("option-send").props.onPress;
+  agents.amber.status = "running";
+  q.state.pages.set("amber", page("amber", [assistant(FIRST), user(FIRST + 1, "1B")], { agent: { id: "amber", status: "running" } }));
+  const send = q.one("option-send");
+  assert.equal(send.props.disabled, true);
+  assert.equal(q.h.text(send), "Waiting for the agent…");
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-changed")), /Amber conversation/);
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  staleSend();
+  assert.deepEqual(q.sends, []);
+});
+
+test("an inconclusive running check preserves the draft and lets the reader continue", async t => {
+  const agents = { amber: { status: "idle" } };
+  const q = fixture(t, { agents });
+  await q.settle();
+  q.press("option-row-A");
+  agents.amber.status = "running";
+  q.state.pages.set("amber", page("amber", [], { gap: true }));
+  await q.settle();
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "A");
+  assert.ok(q.one("answer-queue-retry"));
+  q.press("answer-queue-skip");
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.deepEqual(q.sends, []);
+});
+
+test("a complete refresh retires a missing active card but a partial refresh does not", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t, { hold: true });
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send");
+  q.state.rows = [blue];
+  q.state.unchecked = [amber];
+  q.press("answer-queue-refresh");
+  await q.settle();
+  const staleSendNow = q.one("option-hold-send").props.onPress;
+  assert.match(q.h.text(q.one("option-hold-send")), /Amber conversation/);
+  q.state.unchecked = [];
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "A");
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).holdUntil, null);
+  staleSendNow();
+  t.mock.timers.tick(5000);
+  await q.settle();
+  assert.deepEqual(q.sends, []);
+});
+
+const draftStore = drafts => ({
+  read: key => drafts.get(key),
+  write: (key, draft) => { drafts.set(key, draft); },
+  clear: key => { drafts.delete(key); },
+});
+
+test("a legacy draft cannot preselect letters on a replacement after reload", async t => {
+  const replacement = reply.replace("Ship", "Restart");
+  const q = fixture(t, { reply: replacement });
+  const key = q.session.answerDraftKey("amber", FIRST);
+  q.session.setAnswerDraftStore(draftStore(new Map([[key, {
+    schema: 1, choices: { 0: "A" }, customDrafts: {}, customOpen: {}, activeQuestion: 0,
+  }]])));
+  // The ordinary timeline may hydrate the shared session before the queue opens.
+  q.session.publishAssistantReply("amber", { at: FIRST, text: replacement });
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "A");
+  await q.settle();
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], undefined);
+  assert.equal(q.one("option-send").props.disabled, true);
+  q.one("option-send").props.onPress();
+  assert.deepEqual(q.sends, []);
+});
+
+test("a saved draft restores choices and custom text only for its exact reply", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const drafts = new Map();
+  const original = fixture(t, { reply: two });
+  const store = draftStore(drafts);
+  const { answerDraftSchema } = original.h.load("shared/settings.ts");
+  original.session.setAnswerDraftStore({ ...store, write: (key, draft) => store.write(key, answerDraftSchema.parse(draft)) });
+  await original.settle();
+  original.session.choose("amber", 0, "A", FIRST);
+  original.session.openCustom("amber", 1, FIRST);
+  original.session.setCustomDraft("amber", 1, "Next Friday", FIRST);
+  original.session.confirmCustom("amber", 1, FIRST);
+  t.mock.timers.tick(400);
+  await original.settle();
+  const stored = drafts.get(original.session.answerDraftKey("amber", FIRST));
+  assert.equal(stored.replyText, two);
+
+  const same = fixture(t, { reply: two });
+  same.session.setAnswerDraftStore(draftStore(drafts));
+  await same.settle();
+  assert.equal(same.session.getOptionSessionAt("amber", FIRST).choices[0], "A");
+  assert.equal(same.session.getOptionSessionAt("amber", FIRST).customConfirmed[1], "Next Friday");
+
+  const changed = fixture(t, { reply: two.replace("Ship", "Restart") });
+  changed.session.setAnswerDraftStore(draftStore(drafts));
+  await changed.settle();
+  const card = changed.session.getOptionSessionAt("amber", FIRST);
+  assert.deepEqual(card.choices, {});
+  assert.deepEqual(card.customDrafts, {});
+  assert.deepEqual(card.customConfirmed, {});
+  assert.equal(changed.one("option-send").props.disabled, true);
+  assert.deepEqual(changed.sends, []);
+});
+
+test("a queue row cannot open a different reply at the same timestamp", async t => {
+  const q = fixture(t, { reply: reply.replace("Ship", "Restart") });
+  q.state.rows = [blue, { ...amber, replyText: reply }];
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-changed")), /Amber conversation/);
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.deepEqual(q.sends, []);
+});
+
+test("an archive event on the bound handle rechecks and advances without sending", async t => {
+  const q = fixture(t);
+  await q.settle();
+  q.press("option-row-A");
+  const agent = { id: "amber", status: "idle", archivedAt: new Date(NOW).toISOString() };
+  q.state.pages.set("amber", page("amber", [assistant(FIRST)], { agent }));
+  q.updateAgent(agent);
+  const send = q.one("option-send");
+  assert.equal(send.props.disabled, true);
+  assert.equal(q.h.text(send), "Conversation archived");
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.deepEqual(q.sends, []);
+});
+
+test("a refreshed replacement at the same timestamp gets a fresh card, not the old selections", async t => {
+  const q = fixture(t, { hold: true });
+  q.state.rows = [blue, { ...amber, replyText: reply }];
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send");
+  const staleSendNow = q.one("option-hold-send").props.onPress;
+  const replacement = reply.replace("Ship", "Restart");
+  q.state.rows = [blue, { ...amber, replyText: replacement }];
+  q.state.pages.set("amber", page("amber", [assistant(FIRST, replacement)]));
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-changed")), /Amber conversation/);
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).replyText, replacement);
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], undefined);
+  q.press("option-row-B");
+  q.press("option-send");
+  staleSendNow();
+  assert.ok(q.one("option-hold-send"), "the old handler cannot consume the replacement's countdown");
+  assert.deepEqual(q.sends, []);
+  q.press("option-hold-undo");
+});
+
+test("compact queue orders the list, uses large controls, pins Send and advances after the receipt", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t, { params: { agentId: "blue" } });
+  await q.settle();
+  assert.deepEqual(q.scans, [{ fresh: true, queue: true }]);
+  assert.deepEqual(q.refs.map(ref => [ref.hostId, ref.id]), [["host", "amber"]]);
+  const rows = q.all("answer-queue-row");
+  assert.deepEqual(rows.map(row => q.h.text(row).split("\n")[0]), [amber.title, blue.title]);
+  assert.equal(q.all("option-card").length, 1);
+  const options = q.one("answer-queue-card-scroll");
+  const footer = q.one("answer-queue-footer");
+  assert.equal(q.all("option-send", options).length, 0, "Send stays outside the scrolling options");
+  assert.equal(q.one("option-send", footer).props.style[0].minHeight, 50);
+  assert.equal(q.one("option-multi-toggle", options).props.style[0].minHeight, 44,
+    "the Multiple switch grows from 30 to a 44-point target");
+  assert.match(q.h.text(q.one("option-send", footer)), /Answer Q1 to send to Amber conversation/);
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+  assert.deepEqual(q.reads.map(([id]) => id), ["amber", "amber"]);
+  assert.equal(q.h.text(q.one("answer-queue-receipt")), "Sent to Amber conversation");
+  assert.equal(q.all("option-card").length, 0, "no second card is shown over the receipt");
+  t.mock.timers.tick(1499);
+  assert.ok(q.one("answer-queue-receipt"));
+  t.mock.timers.tick(1);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Answer Q1 to send to Blue conversation/);
+  assert.equal(q.all("option-card").length, 1);
+  assert.equal(q.all("answer-queue-row").length, 1, "a lagging scan cannot bring back a sent card");
+});
+
+test("a reorder cannot retarget a held answer, and an old Undo cannot cancel the next card", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t, { hold: true, platform: "web", compact: false });
+  await q.settle();
+  q.press("option-row-B");
+  q.press("option-send");
+  const undoAmber = q.one("option-hold-undo").props.onPress;
+  assert.equal(q.h.text(q.one("option-hold-countdown")), "Sending in 5s");
+  q.state.rows = [blue, older, amber];
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.equal(q.h.text(q.one("option-hold-send")), "Send now to Amber conversation");
+  t.mock.timers.tick(4999);
+  assert.deepEqual(q.sends, []);
+  t.mock.timers.tick(1);
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1B"]]);
+  assert.ok(q.one("answer-queue-receipt"));
+  t.mock.timers.tick(1500);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Older conversation/);
+  q.press("option-row-A");
+  q.press("option-send");
+  undoAmber();
+  assert.ok(q.one("option-hold-undo"), "the next card still has its own countdown");
+  q.press("option-hold-undo");
+  assert.equal(q.session.getOptionSessionAt("older", OLDER).choices[0], "A");
+  t.mock.timers.tick(5000);
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1B"]]);
+});
+
+for (const [label, change, dispatch] of [
+  ["a reply from another device during Undo", () => page("amber", [assistant(FIRST), user(FIRST + 1, "1B")]), "timer"],
+  ["the same answer from another device", () => page("amber", [assistant(FIRST), user(FIRST + 1, "1A")]), "send-now"],
+  ["a different question set at the same timestamp", () => page("amber", [assistant(FIRST, reply.replace("Ship", "Restart"))]), "direct"],
+  ["a newer assistant reply", () => page("amber", [assistant(FIRST), assistant(FIRST + 1, "All done.")]), "direct"],
+  ["a running conversation", () => page("amber", [assistant(FIRST)], { agent: { id: "amber", status: "running" } }), "direct"],
+]) {
+  test(`the queue does not send after ${label}`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+    const q = fixture(t, { hold: dispatch !== "direct" });
+    await q.settle();
+    q.press("option-row-A");
+    if (dispatch !== "direct") q.press("option-send");
+    q.state.pages.set("amber", change());
+    if (dispatch === "timer") t.mock.timers.tick(5000);
+    if (dispatch === "send-now") q.press("option-hold-send");
+    if (dispatch === "direct") q.press("option-send");
+    await q.settle();
+    assert.deepEqual(q.sends, []);
+    assert.equal(q.one("answer-queue-receipt"), undefined);
+    assert.match(q.h.text(q.one("answer-queue-changed")), /Amber conversation/);
+    assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  });
+}
+
+test("an incomplete or wrong-agent timeline fails closed and preserves the answer for retry", async t => {
+  const q = fixture(t);
+  await q.settle();
+  q.press("option-row-A");
+  for (const invalid of [
+    page("amber", [assistant(FIRST)], { gap: true }),
+    page("blue", [assistant(FIRST)]),
+    page("amber", [assistant(FIRST)], { agent: { id: "amber", status: "idle", lastUserMessageAt: new Date(FIRST + 1).toISOString() } }),
+  ]) {
+    q.state.pages.set("amber", invalid);
+    q.press("option-send");
+    await q.settle();
+    assert.deepEqual(q.sends, []);
+    assert.match(q.h.text(q.one("option-send-error")), /verify the conversation/);
+    assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "A");
+  }
+  q.state.pages.set("amber", page("amber", [assistant(FIRST), user(FIRST + 1, "[System: continue]")]));
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]], "automation does not count as a human response");
+});
+
+test("a live answer arriving during verification wins over an older read response", async t => {
+  const q = fixture(t);
+  await q.settle();
+  q.press("option-row-A");
+  let finish;
+  q.state.pages.set("amber", () => new Promise(resolve => { finish = resolve; }));
+  q.press("option-send");
+  assert.equal(typeof finish, "function");
+  q.session.publishUserMessage("amber", FIRST + 1, "1A");
+  assert.equal(q.one("answer-queue-receipt"), undefined, "the matching remote echo is not a send receipt");
+  finish(page("amber", [assistant(FIRST)]));
+  await q.settle();
+  assert.deepEqual(q.sends, []);
+  assert.match(q.h.text(q.one("answer-queue-changed")), /Amber conversation/);
+});
+
+test("a rejected send does not show a receipt or advance the queue", async t => {
+  const q = fixture(t, { onSend() { throw new Error("Not connected"); } });
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+  assert.equal(q.one("answer-queue-receipt"), undefined);
+  assert.match(q.h.text(q.one("option-send-error")), /Not connected/);
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+});
+
+test("partial Send now rechecks and uses the captured payload for its own conversation", async t => {
+  const q = fixture(t, { hold: true, reply: two });
+  await q.settle();
+  q.press("option-row-B");
+  assert.match(q.h.text(q.one("option-send-answered")), /Send 1\/2 to Amber conversation/);
+  q.press("option-send-answered");
+  q.press("option-hold-send");
+  await q.settle();
+  assert.deepEqual(q.reads.map(([id]) => id), ["amber", "amber"]);
+  assert.deepEqual(q.sends, [["amber", "1B"]]);
+});
+
+test("a partial or failed queue scan is not presented as an empty queue", async t => {
+  const q = fixture(t);
+  q.state.rows = [];
+  q.state.unchecked = [{ agentId: "amber", title: amber.title }];
+  await q.settle();
+  assert.equal(q.one("answer-queue-empty"), undefined);
+  q.state.failure = true;
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.deepEqual(q.scans.at(-1), { fresh: true, queue: true, queueUnchecked: ["amber"] });
+  assert.equal(q.one("answer-queue-empty"), undefined);
+  q.state.unchecked = [];
+  q.state.failure = false;
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-empty")), "No questions waiting.");
+});
+
+test("a notification names its conversation after the list is collapsed and does not move it first", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t, { params: { agentId: "blue" } });
+  await q.settle();
+  assert.ok(q.one("answer-queue-list"), "the named row opens the list even in the compact layout");
+  q.press("answer-queue-list-toggle");
+  assert.equal(q.one("answer-queue-list"), undefined);
+  assert.equal(q.h.text(q.one("answer-queue-target")), "Notification: Blue conversation");
+  assert.match(q.h.text(q.one("option-send")), /Answer Q1 to send to Amber conversation/,
+    "the highlighted conversation is not moved to the front");
+});
+
+test("the queue enlarges the tab strip and partial Send and names the missing question", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t, { reply: two });
+  await q.settle();
+  const options = q.one("answer-queue-card-scroll");
+  const footer = q.one("answer-queue-footer");
+  assert.equal(q.one("option-tabs", options).props.style.maxHeight, 44, "question tabs grow from 36 to 44");
+  assert.equal(q.one("option-send", footer).props.style[0].minHeight, 50);
+  assert.equal(q.h.text(q.one("option-send", footer)), "Answer Q1 to send to Amber conversation");
+  q.press("option-row-B");
+  assert.equal(q.h.text(q.one("option-send")), "Answer Q2 to send to Amber conversation");
+  assert.equal(q.one("option-send-answered").props.style[0].minHeight, 44,
+    "the partial Send grows from 28 to a 44-point target");
+  q.press("option-question-1");
+  q.press("option-row-C");
+  q.one("option-custom-input").props.onChangeText("Next Friday");
+  await q.settle();
+  assert.equal(q.h.text(q.one("option-send")), "Confirm Q2 to send to Amber conversation");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1B 2C\n\n2C：\nNext Friday"]]);
+});
+
+test("skipping every card says the cards were skipped, not that the scan was partial", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t);
+  q.state.rows = [amber, blue];
+  q.state.pages.set("amber", page("amber", [], { error: "timeline unavailable" }));
+  q.state.pages.set("blue", page("blue", [], { error: "timeline unavailable" }));
+  await q.settle();
+  assert.ok(q.one("answer-queue-skip"));
+  q.press("answer-queue-skip");
+  await q.settle();
+  assert.ok(q.one("answer-queue-skip"));
+  q.press("answer-queue-skip");
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-empty")), "All waiting questions were skipped.");
+  assert.doesNotMatch(q.h.text(q.one("answer-queue-empty")), /checked/);
+});

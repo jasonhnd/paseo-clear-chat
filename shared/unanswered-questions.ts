@@ -2,15 +2,18 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { questionTitles } from "./decision-ledger";
 import { parseOptionQuestions } from "./option-questions";
+import { pendingApprovalRowSchema } from "./pending-approvals";
+import { isSystemEnvelope } from "./envelope";
+import { classifyUserMessage } from "./user-message-kind";
 
 /**
  * "Unanswered questions" rules (v2).
  *
- * Scope: the conversations the "What I said" page already lists.
+ * Scope: the conversations the "What I said" page already lists and their foreground children.
  *
- * 1. The directory is the history reader's directory: every top-level agent (a conversation
- *    carrying `paseo.parent-agent-id` is a child and never a candidate), and archived
- *    conversations are out of scope. A conversation is a candidate only when its latest
+ * 1. The directory includes foreground children with a live parent. They are shown below
+ *    the parent and counted in its workspace, but keep their own conversation identity.
+ *    Background helpers and archived conversations are out of scope. A candidate's latest
  *    activity - its last user message or the host's own update stamp, whichever is later -
  *    is within the last seven days. A host that touches `updatedAt` for a model or mode
  *    change can therefore re-enter an old conversation; the activity stamp is accepted as
@@ -103,6 +106,24 @@ export interface UnansweredTimelineEntry {
    * a caller that cannot classify a message must not let it hide an unanswered question.
    */
   human?: boolean;
+}
+
+/** Reduce a projected host row to the facts used by the scan and the queue's send check. */
+export function unansweredTimelineEntry(entry: {
+  timestamp: string;
+  item: { type: string; text?: unknown };
+}): UnansweredTimelineEntry {
+  const parsed = Date.parse(entry.timestamp);
+  const at = Number.isFinite(parsed) ? parsed : 0;
+  const { type, text } = entry.item;
+  if (type === "assistant_message" && typeof text === "string" && !isSystemEnvelope(text)) {
+    return { kind: "assistant", at, text };
+  }
+  if (type === "user_message" && typeof text === "string") {
+    const message = classifyUserMessage(text);
+    return { kind: "user", at, text: message.text, human: message.kind === "human" };
+  }
+  return { kind: "other", at };
 }
 
 /** The reply that asked, as the row and the cache keep it. */
@@ -202,8 +223,15 @@ export interface UnansweredQuestionRow {
   askedAt: number;
   questionCount: number;
   firstQuestionTitle: string;
-  /** The host workspace of the conversation; the reminder snooze is keyed by it (rule 13). */
+  /** Exact question identity, returned only for the answer queue. */
+  replyText?: string;
+  /** For a child, the parent's visible workspace, never the child's own workspace.
+   *  The host workspace of the conversation is what the reminder snooze is keyed by (rule 13). */
   workspaceId?: string | null;
+  /** Display grouping only. Opening and answering always use agentId. */
+  parent?: { agentId: string; title: string | null };
+  /** The child's actual workspace, for its composer pill. Never a badge destination. */
+  conversationWorkspaceId?: string | null;
 }
 
 /** A conversation that could not be read inside the budget. */
@@ -255,11 +283,18 @@ export function unansweredTitlePreview(text: string, max: number = UNANSWERED_TI
  */
 export const unansweredQuestionsInputSchema = z.object({
   /**
-   * The caller just saw a turn end and needs the directory listed again: a reused snapshot
-   * can still say the agent is `running`, which would hide the reply that just finished.
+   * A turn or permission state changed and the caller needs a new directory snapshot.
    */
   fresh: z.boolean().optional(),
+  /** Previously displayed approvals to recheck by ID if the directory cannot confirm them. */
+  knownApprovalIds: z.array(z.string()).optional(),
+  /** The explicitly opened queue checks live conversations regardless of activity age. */
+  queue: z.literal(true).optional(),
+  /** On a retry, give previously unchecked conversations the first available read lanes. */
+  queueUnchecked: z.array(z.string()).max(10_000).optional(),
 });
+
+export type UnansweredQuestionsInput = z.input<typeof unansweredQuestionsInputSchema>;
 
 export const unansweredQuestionRowSchema = z.object({
   agentId: z.string(),
@@ -271,8 +306,11 @@ export const unansweredQuestionRowSchema = z.object({
   questionCount: z.number().int().positive(),
   /** The first question's title, uncut; the client shortens it for display. */
   firstQuestionTitle: z.string(),
+  replyText: z.string().optional(),
   /** The workspace a reminder snooze is keyed by; null when the host did not name one. */
   workspaceId: z.string().nullable().optional(),
+  parent: z.object({ agentId: z.string(), title: z.string().nullable() }).optional(),
+  conversationWorkspaceId: z.string().nullable().optional(),
 });
 
 export const unansweredConversationSchema = z.object({
@@ -283,6 +321,10 @@ export const unansweredConversationSchema = z.object({
 export const unansweredQuestionsResultSchema = z.object({
   /** Longest wait first. */
   rows: z.array(unansweredQuestionRowSchema),
+  /** One row per agent blocked on an approval, independent of its timeline or status. */
+  permissions: z.array(pendingApprovalRowSchema).optional(),
+  /** Agents examined for approvals when the directory is incomplete. */
+  approvalCheckedConversations: z.array(z.string()).optional(),
   /** Candidates the budget, a failed read or a stale page left unchecked. */
   unchecked: z.array(unansweredConversationSchema).default([]),
   /**
@@ -292,12 +334,12 @@ export const unansweredQuestionsResultSchema = z.object({
   checkedConversations: z.array(z.string()).default([]),
   /**
    * Every conversation in this answer's candidate window (not archived, not running,
-   * inside the seven-day activity window). A complete answer names the whole window, so a
+   * and inside the seven-day activity window unless this is the queue). A complete answer names the whole window, so a
    * client row whose conversation is not named has left the directory. Absent on daemons
    * that predate the field; such an answer must not delete anything.
    */
   listedConversations: z.array(z.string()).optional(),
-  /** The directory stopped at its page cap, so even the candidate list may be short. */
+  /** The directory stopped at its page or time limit, so the candidate list may be short. */
   directoryPartial: z.boolean().default(false),
   /** The host has no timeline API. */
   unsupported: z.boolean().default(false),

@@ -1,4 +1,29 @@
 {
+  "answerQueue": {
+    "agentRunning": "正在等待代理…",
+    "agentArchived": "对话已归档",
+    "confirmContinue": "确认第 {{question}} 题并继续",
+    "title": "答题队列",
+    "showList": "待答（{{count}}）▾",
+    "hideList": "待答（{{count}}）▴",
+    "loading": "正在查找待答问题…",
+    "loadingCard": "正在加载问题…",
+    "empty": "没有待答问题。",
+    "allSkipped": "已跳过所有待答问题。",
+    "notification": "通知：{{title}}",
+    "listError": "无法加载答题队列。",
+    "listPartial": "部分对话未能检查。",
+    "send": "发送给 {{title}}",
+    "sendNow": "立即发送给 {{title}}",
+    "sendAnswered": "将 {{chosen}}/{{total}} 个答案发给 {{title}}",
+    "missing": "答完 Q{{question}} 后发送给 {{title}}",
+    "confirm": "确认 Q{{question}} 后发送给 {{title}}",
+    "checking": "发送前正在核对…",
+    "checkFailed": "无法核对对话。",
+    "changed": "{{title}} 不再等待这张卡的答案。",
+    "sent": "已发送给 {{title}}",
+    "skip": "暂时跳过"
+  },
   "settings": {
     "version": "Clear Chat 版本 {{version}}",
     "versionNote": "这里显示的是这次安装所用构建的版本。从目录安装时会沿用该目录里已有的版本信息，因此可能显示旧版本。",
@@ -26,6 +51,10 @@
       "quietStart": "静音开始",
       "quietEnd": "静音结束"
     },
+    "approvalNotifications": {
+      "label": "接收审批通知",
+      "description": "有新请求待审批时发送通知。默认关闭。"
+    },
     "answerContext": {
       "label": "在卡片上方显示这个问题是怎么问出来的",
       "description": "显示这条回复之前你发的最后一条消息，以及这一轮做了什么。窄屏只显示最后一条消息。"
@@ -34,11 +63,17 @@
       "label": "显示上次我是怎么答同一道题的",
       "description": "只在同一个项目的最近 90 天里找同一道题。显示的是当时的选择，是事实，不是建议。"
     },
+    "projectDecisions": {
+      "label": "让 AI 可以查本项目以前定过什么",
+      "description": "给 agent 加一个只读工具，在问你一道可能已经答过的题之前先查。只有 agent 自己调用时才读 Clear Chat 自己的决定账本，不会往你的项目文件夹写任何东西。"
+    },
     "answerReceipt": {
       "label": "显示 agent 是否已接上我的回答",
       "description": "在已发出的卡片下显示：已发送、已接上及时间，或十分钟没有新活动。"
     },
     "unansweredCounts": {
+      "waitingLabel": "在侧栏显示待处理数量",
+      "waitingDescription": "统计有未答问题或待审批请求的对话。",
       "label": "在侧栏显示未回答的题数",
       "description": "统计各工作区对话中还没回答的字母题。启动时、应用打开期间每分钟一次、以及回合结束时都会刷新。"
     }
@@ -124,13 +159,35 @@
     "receiptError": "agent 报了错",
     "receiptClosed": "这个对话已关闭",
     "receiptDismiss": "关闭回执",
+    "receiptDone": "{{time}} 完成",
+    "receiptDoneCounts": "{{time}} 完成 · $t(answerCard.receiptFiles, {\"count\": {{files}}}) · $t(answerCard.receiptCommands, {\"count\": {{commands}}})",
+    "receiptDoneCommandsFailed": "$t(answerCard.receiptDoneCounts)（{{failed}} 条失败）",
+    "receiptDoneToolsFailed": "$t(answerCard.receiptDoneCounts) · $t(answerCard.receiptToolsFailed, {\"count\": {{failed}}})",
+    "receiptDoneCommandsOnly": "$t(answerCard.receiptDone) · $t(answerCard.receiptCommands, {\"count\": {{commands}}})",
+    "receiptDoneCommandsOnlyFailed": "$t(answerCard.receiptDoneCommandsOnly)（{{failed}} 条失败）",
+    "receiptDoneCommandsOnlyToolsFailed": "$t(answerCard.receiptDoneCommandsOnly) · $t(answerCard.receiptToolsFailed, {\"count\": {{failed}}})",
+    "receiptFiles_one": "{{count}} 个文件",
+    "receiptFiles_other": "{{count}} 个文件",
+    "receiptCommands_one": "{{count}} 条命令",
+    "receiptCommands_other": "{{count}} 条命令",
+    "receiptToolsFailed_one": "{{count}} 个工具调用失败",
+    "receiptToolsFailed_other": "{{count}} 个工具调用失败",
+    "receiptFailed": "失败",
+    "receiptFailedWithError": "失败：{{error}}",
+    "receiptCanceled": "已取消",
     "lastTime": "上次（{{date}}，「{{title}}」）：{{letter}} — {{text}}",
     "lastTimeDifferent": "和上次的选择不同",
     "lastTimeExpand": "查看当时的原题与选项",
     "lastTimeCollapse": "收起当时的原题与选项",
     "lastTimeQuestion": "当时的原题",
     "lastTimeChosen": "你当时的选择：{{letter}}",
-    "lastTimeUntitled": "未命名对话"
+    "lastTimeUntitled": "未命名对话",
+    "decisions": {
+      "title": "本对话已定",
+      "summary": "本对话已定：{{items}}",
+      "open": "查看本对话已定的内容",
+      "unknownQuestion": "原题不可用"
+    }
   },
   "answerStyle": {
     "savedRepliesLabel": "常用回答",
@@ -159,6 +216,13 @@
     "screenUntitled": "未命名对话",
     "screenOpenHint": "打开对话",
     "unanswered": {
+      "waiting": "等你处理（{{count}}）",
+      "collapseWaiting": "收起待处理列表",
+      "expandWaiting": "展开待处理列表",
+      "approval": "待审批",
+      "approvalTool": "待审批 · {{tool}}",
+      "approvalWaitUnknown": "等待时间未知",
+      "subAgent": "子代理 · {{title}}",
       "title": "还没答的题（{{count}}）",
       "titleOne": "还没答的题（1）",
       "questions": "{{count}} 道题",
@@ -280,6 +344,9 @@
   },
   "unansweredBadge": {
     "itemTitle": "未回答的问题",
+    "waitingItemTitle": "等你处理",
+    "waiting": "{{count}} 个对话待处理",
+    "waitingOne": "1 个对话待处理",
     "workspace": "{{count}} 个对话等待回答",
     "workspaceOne": "1 个对话等待回答",
     "sidebar": "{{count}} 个对话未回答",

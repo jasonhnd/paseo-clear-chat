@@ -151,7 +151,11 @@ function createToolHarness(platform = "ios", options = {}) {
     Linking: { openURL: (...args) => { links.push(args[0]); return options.openURL?.(...args) ?? Promise.resolve(); } },
   };
   const stubs = {
-    "client/preferences": { getEnhancerPreferencesError: () => options.preferencesError ?? null, getOptionAnswerDraft: (agentId, at) => answerDrafts.get(JSON.stringify([agentId, at])), saveOptionAnswerDraft: async (agentId, at, block) => { answerDrafts.set(JSON.stringify([agentId, at]), { block }); }, initializeEnhancerPreferences: async () => {}, rememberNotificationLanguage: async () => {}, discardPendingNotificationLanguage: noop, areEnhancerPreferencesReady: () => options.preferencesReady ?? true, onEnhancerPreferencesReady: callback => { callback(); return noop; }, getEnhancerPreferences: () => preferences, saveDismissedOptionReply: async () => {}, snoozeQuestionNudges: async (workspaceId, day) => { const current = preferences.questionNudgeSnoozes ?? []; preferences.questionNudgeSnoozes = [...current.filter(entry => entry.workspaceId !== workspaceId), { workspaceId, day }].slice(-100); preferenceListeners.forEach(listener => listener()); }, subscribeEnhancerPreferences: listener => { preferenceListeners.add(listener); return () => preferenceListeners.delete(listener); }, useEnhancerPreferences: () => preferences, useEnhancerPreferencesError: () => null, updateEnhancerPreferences: async patch => Object.assign(preferences, patch), resetEnhancerPreferences: async () => {}, OUTPUT_LINE_OPTIONS: [10, 15, 30, "never"].map(value => ({ value: String(value), label: value === "never" ? "Never" : `${value} lines` })), TEXT_SIZE_OPTIONS: [], ACCENT_PRESETS: {} },
+    "client/preferences": { patchStoredAnswerOutcome: (previous, messageId, outcome) => {
+      const sent = previous && previous.sentAnswer;
+      if (!previous || !sent || sent.messageId !== messageId || sent.outcome) return undefined;
+      return { ...previous, sentAnswer: { ...sent, outcome } };
+    }, getEnhancerPreferencesError: () => options.preferencesError ?? null, getOptionAnswerDraft: (agentId, at) => answerDrafts.get(JSON.stringify([agentId, at])), saveOptionAnswerDraft: async (agentId, at, block) => { answerDrafts.set(JSON.stringify([agentId, at]), { block }); }, initializeEnhancerPreferences: async () => {}, rememberNotificationLanguage: async () => {}, discardPendingNotificationLanguage: noop, areEnhancerPreferencesReady: () => options.preferencesReady ?? true, onEnhancerPreferencesReady: callback => { callback(); return noop; }, getEnhancerPreferences: () => preferences, saveDismissedOptionReply: async () => {}, snoozeQuestionNudges: async (workspaceId, day) => { const current = preferences.questionNudgeSnoozes ?? []; preferences.questionNudgeSnoozes = [...current.filter(entry => entry.workspaceId !== workspaceId), { workspaceId, day }].slice(-100); preferenceListeners.forEach(listener => listener()); }, subscribeEnhancerPreferences: listener => { preferenceListeners.add(listener); return () => preferenceListeners.delete(listener); }, useEnhancerPreferences: () => preferences, useEnhancerPreferencesError: () => null, updateEnhancerPreferences: async patch => Object.assign(preferences, patch), resetEnhancerPreferences: async () => {}, OUTPUT_LINE_OPTIONS: [10, 15, 30, "never"].map(value => ({ value: String(value), label: value === "never" ? "Never" : `${value} lines` })), TEXT_SIZE_OPTIONS: [], ACCENT_PRESETS: {} },
     "client/settings-page": { ClearChatSettingsPage: noop },
     "server/settings-migration": { migrateHostSettings: noop },
     "client/image-file": { useImageFile: noop, isImagePath: path => /\.(png|jpe?g|gif|webp)$/i.test(path ?? "") },
@@ -307,7 +311,11 @@ function createToolHarness(platform = "ios", options = {}) {
         },
         copyText: async text => { copies.push(text); await options.copyText?.(text); },
         useToast: () => ({ show: message => toasts.push(message), error: message => toasts.push(message) }),
-        Modal: Object.assign(passthrough, { Content: "Modal.Content" }),
+        Modal: Object.assign(props => props.open ? jsx("SDK.Modal", props) : null, { Content: "Modal.Content" }),
+        FlatList: ({ data, renderItem, keyExtractor, ...props }) => jsx("SDK.FlatList", {
+          ...props,
+          children: (data ?? []).map((item, index) => renderItem?.({ item, index, separators: {} })),
+        }),
         TextInput: "SDK.TextInput",
       };
       if (id.startsWith(".")) return load(resolve(dirname(filename), id));
@@ -321,8 +329,10 @@ function createToolHarness(platform = "ios", options = {}) {
     composers: options.composers,
     paseo,
     rpc: options.presentationHost?.rpc ?? noop,
+    ...(options.pluginSubscribe ? { subscribe: options.pluginSubscribe } : {}),
     addSettingsScreen(value) { settingsScreens.set(value.id, value); return noop; },
     addSidebarHeaderItem(value) { sidebarHeaderItems.set(value.id, value); return noop; },
+    ...(options.addWorkspaceRowBadgeItem ? { addWorkspaceRowBadgeItem: options.addWorkspaceRowBadgeItem } : {}),
     // The app validates every composer pill on load: an id, a workspace, an agent and a button.
     ...(options.noComposerPill ? {} : {
       addComposerPill(value) {

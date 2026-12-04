@@ -128,6 +128,91 @@ test("an explicit clear only deletes the targeted answer", async t => {
 
 const flush = () => new Promise(setImmediate);
 
+for (const [name, queue] of [["ordinary", false], ["queue", true]]) {
+  test(`a replacement reply cannot inherit an old draft on the ${name} card`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = fixture(t);
+    const replacement = reply.replace("Which region?", "Which backup?");
+    f.control.blocked = false;
+    f.drafts.set(f.key(), {
+      ...draft({ 1: "B" }, { 1: true }), replyText: reply,
+      customDrafts: { 1: "Old note" }, customOpen: { 1: true },
+    });
+    f.s.publishAssistantReply("a", { at: 10, text: replacement }, queue);
+    assert.deepEqual(f.s.getOptionSessionAt("a", 10).choices, {});
+
+    f.s.choose("a", 0, "A");
+    t.mock.timers.tick(400);
+    await flush();
+    const saved = f.drafts.get(f.key());
+    assert.deepEqual(saved.choices, { 0: "A" }, "only the replacement reply's answer is saved");
+    assert.equal(saved.replyText, replacement);
+    assert.deepEqual(saved.customDrafts, {});
+    assert.equal(saved.customOpen[1], undefined);
+    assert.equal(saved.multi?.[1], undefined);
+
+    const reloaded = fixture(t, f.drafts);
+    reloaded.control.blocked = false;
+    reloaded.s.publishAssistantReply("a", { at: 10, text: replacement }, queue);
+    assert.equal(reloaded.s.partialAnswerText("a", 10), "1A");
+  });
+}
+
+test("a late legacy draft merged by an ordinary card stays unbound", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(t);
+  f.control.blocked = false;
+  f.s.publishAssistantReply("a", { at: 10, text: reply });
+  f.drafts.set(f.key(), draft({ 1: "B" }));
+  f.s.choose("a", 0, "A");
+  t.mock.timers.tick(400);
+  await flush();
+  const saved = f.drafts.get(f.key());
+  assert.deepEqual(saved.choices, { 0: "A", 1: "B" });
+  assert.equal(saved.replyText, undefined, "a write must not certify an anonymous answer");
+
+  const reloaded = fixture(t, f.drafts);
+  reloaded.control.blocked = false;
+  reloaded.s.publishAssistantReply("a", { at: 10, text: reply }, true);
+  assert.deepEqual(reloaded.s.getOptionSessionAt("a", 10).choices, {});
+});
+
+for (const [name, storedReply, expected] of [
+  ["merges the same reply", reply, { 0: "A", 1: "B" }],
+  ["rejects a different reply", reply.replace("Which region?", "Which backup?"), { 0: "A" }],
+]) {
+  test(`a revision-checked draft write ${name} after a conflict`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let values = { preferences: {}, legacyMigrated: true, answerDrafts: {} };
+    let revision = 0;
+    let writes = 0;
+    const rpc = async (contract, input) => {
+      if (contract.name.endsWith(".read")) return { status: "ready", revision: String(revision), values: structuredClone(values) };
+      assert.equal(input.revision, String(revision));
+      if (++writes === 1) {
+        values.answerDrafts[key] = { ...draft({ 1: "B" }), replyText: storedReply };
+        return { status: "conflict", revision: String(++revision) };
+      }
+      values = structuredClone(input.values);
+      return { status: "saved", revision: String(++revision), values: structuredClone(values) };
+    };
+    const h = createToolHarness("web", { presentationHost: { rpc }, mountClient: false });
+    const p = h.load("client/preferences.ts");
+    const s = h.load("client/option-session.ts");
+    t.after(() => { s.setAnswerDraftStore(null); h.unmount(); h.dispose(); });
+    await p.initializeEnhancerPreferences(rpc);
+    s.setAnswerDraftStore({ read: p.getStoredAnswerDraft, write: p.storeAnswerDraft, mergeOnWrite: true });
+    const key = s.answerDraftKey("a", 10);
+    s.publishAssistantReply("a", { at: 10, text: reply });
+    s.choose("a", 0, "A");
+    t.mock.timers.tick(400);
+    await flush();
+    assert.equal(writes, 2);
+    assert.deepEqual(values.answerDrafts[key]?.choices, expected);
+    assert.equal(values.answerDrafts[key]?.replyText, reply);
+  });
+}
+
 test("an ordinary follow-up keeps an unsaved answer after the read retry budget expires", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { s, control, drafts, key } = fixture(t);

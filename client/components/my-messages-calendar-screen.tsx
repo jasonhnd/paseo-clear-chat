@@ -38,6 +38,7 @@ import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
 import { MyMessagesUnanswered } from "./my-messages-unanswered";
+import { AnswerQueueEntry } from "./answer-queue-entry";
 import type { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
 import { buildThemeTokens } from "./theme-tokens";
 
@@ -52,6 +53,7 @@ type CalendarProps = PluginScreenProps & {
   actions: CalendarScreenActions;
   history: HistorySource;
   composerHost?: MyMessagesComposerHost;
+  openAnswerQueue?: () => void;
   search: MyMessagesSearch;
   searchAvailable: boolean;
   unansweredFeed: ReturnType<typeof createMyMessagesUnansweredFeed>;
@@ -62,7 +64,7 @@ type CalendarView = "month" | "year";
 const LEGEND_SIZE = 12;
 
 export function MyMessagesCalendarScreen({
-  theme, layout, host, navigation, composerHost, snapshot, actions, history, search, searchAvailable, unansweredFeed,
+  theme, layout, host, navigation, composerHost, openAnswerQueue, snapshot, actions, history, search, searchAvailable, unansweredFeed,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
   const { copy, quote } = useMyMessageActions(t, composerHost);
@@ -846,6 +848,7 @@ export function MyMessagesCalendarScreen({
         : {})}
       style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}
     >
+      <AnswerQueueEntry open={openAnswerQueue} tokens={tokens} />
       {searchVisible ? (
         <MyMessagesSearchBox
           value={searchDraft}

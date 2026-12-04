@@ -11,10 +11,11 @@ const questions = "1) First?\nA One\nB Two\n\n2) Second?\nA One\nB Two\n\nReply:
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const composerObject = () => ({ context: "agent", prompt: "", attachments: [], agent: { metadata: {} } });
 
-function agentApi(snapshot, calls, listCalls) {
+function agentApi(snapshot, calls, listCalls, send) {
   return {
     ref() {
       return {
+        send,
         refresh: async () => ({ agent: { activeTurn: null } }),
         timeline: {
           refetch: async input => {
@@ -45,7 +46,9 @@ function registrationHarness(t, options = {}) {
     noComposerPill: options.noComposerPill,
     preferencesReady: options.preferencesReady,
     preferencesError: options.preferencesError,
-    presentationHost: options.preferences
+    presentationHost: options.rpc
+      ? { rpc: options.rpc }
+      : options.preferences
       ? { rpc: async () => ({ status: "ready", revision: "0", values: { preferences: options.preferences, legacyMigrated: true } }) }
       : undefined,
     composers: selector => {
@@ -54,7 +57,8 @@ function registrationHarness(t, options = {}) {
       // `separateObject` models a host whose two selectors do not share a composer handle.
       return [options.separateObject ? composerObject() : focused.composer];
     },
-    paseo: { agents: agentApi(options.snapshots ?? {}, calls, listCalls) },
+    paseo: { agents: agentApi(options.snapshots ?? {}, calls, listCalls, options.send) },
+    pluginSubscribe: options.pluginSubscribe,
   });
   // The harness stores the paseo stub before `focused.composer` exists for the first call.
   listCalls.agents = options.agents ?? [{ id: "a", workspaceId: "w1" }];
@@ -91,6 +95,193 @@ test("contribute() registers the pill for the conversation in front of the user"
   assert.equal(typeof contribution.button.behavior.Content, "function");
 });
 
+test("the focused child in a hidden workspace gets its own pill and receives the answer", async t => {
+  const recent = Date.now() - 1_000;
+  const composer = composerObject();
+  const sent = [];
+  const h = createToolHarness("web", {
+    addWorkspaceRowBadgeItem: () => () => {},
+    presentationHost: {
+      rpc: async contract => contract.name === "history.unanswered" ? {
+        rows: [{ agentId: "child", title: "API review", askedAt: recent, questionCount: 2,
+          firstQuestionTitle: "First?", parent: { agentId: "parent", title: "Planning" },
+          workspaceId: "parent-workspace", conversationWorkspaceId: "child-workspace" }],
+        unchecked: [], directoryPartial: false, unsupported: false, readMs: 0,
+      } : { status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } },
+    },
+    composers: selector => "focused" in selector || selector.agentId === "child" ? [composer] : [],
+    paseo: {
+      agents: {
+        list: async () => ({ entries: [{ agent: { id: "parent", workspaceId: "parent-workspace" } }] }),
+        ref: agentId => ({
+          send: async text => { sent.push({ agentId, text }); },
+          refresh: async () => ({ agent: { status: "idle", activeTurn: null } }),
+          timeline: {
+            refetch: async () => ({ entries: agentId === "child"
+              ? [{ ...replyEntry(recent, questions), agentId }]
+              : [], hasOlder: false }),
+            subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          },
+        }),
+      },
+    },
+  });
+  t.after(() => h.dispose());
+  const badges = h.load("client/unanswered-badges.ts");
+  await badges.unansweredBadgesReady();
+  await settle();
+  const live = h.composerPills.filter(record => !record.removed);
+  assert.deepEqual(live.map(({ contribution }) => [contribution.agentId, contribution.workspaceId]),
+    [["child", "child-workspace"]]);
+  const session = h.load("client/option-session.ts");
+  const agentId = live[0].contribution.agentId;
+  session.choose(agentId, 0, "A", recent);
+  session.choose(agentId, 1, "B", recent);
+  assert.equal(session.startSendHold(agentId, recent), true);
+  await session.sendHeldAnswer(agentId, recent);
+  assert.deepEqual(sent, [{ agentId: "child", text: "1A 2B" }]);
+});
+
+test("a detached child's top-level row gives its hidden composer a pill and sends only to the child", async t => {
+  const recent = Date.now() - 1_000;
+  const composer = composerObject();
+  const sent = [];
+  const h = createToolHarness("web", {
+    addWorkspaceRowBadgeItem: () => () => {},
+    presentationHost: {
+      rpc: async contract => contract.name === "history.unanswered" ? {
+        rows: [{ agentId: "child", title: "API review", askedAt: recent, questionCount: 2,
+          firstQuestionTitle: "First?", workspaceId: "child-workspace" }],
+        unchecked: [], directoryPartial: false, unsupported: false, readMs: 0,
+      } : { status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } },
+    },
+    composers: selector => "focused" in selector || selector.agentId === "child" ? [composer] : [],
+    paseo: {
+      agents: {
+        list: async () => ({ entries: [{ agent: { id: "other", workspaceId: "other-workspace" } }] }),
+        ref: agentId => ({
+          send: async text => { sent.push({ agentId, text }); },
+          refresh: async () => ({ agent: { status: "idle", activeTurn: null } }),
+          timeline: {
+            refetch: async () => ({ entries: agentId === "child"
+              ? [{ ...replyEntry(recent, questions), agentId }]
+              : [], hasOlder: false }),
+            subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          },
+        }),
+      },
+    },
+  });
+  t.after(() => h.dispose());
+  await h.load("client/unanswered-badges.ts").unansweredBadgesReady();
+  await settle();
+  const live = h.composerPills.filter(record => !record.removed);
+  assert.deepEqual(live.map(({ contribution }) => [contribution.agentId, contribution.workspaceId]),
+    [["child", "child-workspace"]]);
+  const { contribution: { agentId } } = live[0];
+  const session = h.load("client/option-session.ts");
+  session.choose(agentId, 0, "A", recent);
+  session.choose(agentId, 1, "B", recent);
+  assert.equal(session.startSendHold(agentId, recent), true);
+  await session.sendHeldAnswer(agentId, recent);
+  assert.deepEqual(sent, [{ agentId: "child", text: "1A 2B" }]);
+});
+
+for (const emptyDirectory of [false, true]) {
+  test(`a hidden child gets its pill with counts off and a ${emptyDirectory ? "missing" : "visible"} parent in the directory`, async t => {
+    await assertHiddenChildPillWithCountsOff(t, emptyDirectory);
+  });
+}
+
+async function assertHiddenChildPillWithCountsOff(t, emptyDirectory) {
+  const recent = Date.now() - 1_000;
+  const composer = composerObject();
+  const h = createToolHarness("web", {
+    addWorkspaceRowBadgeItem: () => () => {},
+    presentationHost: {
+      rpc: async contract => contract.name === "history.unanswered" ? {
+        rows: [{ agentId: "child", title: "API review", askedAt: recent, questionCount: 2,
+          firstQuestionTitle: "First?", parent: { agentId: "parent", title: "Planning" },
+          workspaceId: "parent-workspace", conversationWorkspaceId: "child-workspace" }],
+        unchecked: [], directoryPartial: false, unsupported: false, readMs: 0,
+      } : { status: "ready", revision: "0", values: { preferences: { showUnansweredCounts: false }, legacyMigrated: true } },
+    },
+    composers: selector => "focused" in selector || selector.agentId === "child" ? [composer] : [],
+    paseo: {
+      agents: {
+      list: async () => ({ entries: emptyDirectory ? [] : [{ agent: { id: "parent", workspaceId: "parent-workspace" } }] }),
+        ref: agentId => ({
+          refresh: async () => ({ agent: { status: "idle", activeTurn: null } }),
+          timeline: {
+            refetch: async () => ({ entries: agentId === "child"
+              ? [{ ...replyEntry(recent, questions), agentId }]
+              : [], hasOlder: false }),
+            subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          },
+        }),
+      },
+    },
+  });
+  t.after(() => h.dispose());
+  const badges = h.load("client/unanswered-badges.ts");
+  await badges.unansweredBadgesReady();
+  await settle(12);
+  assert.deepEqual(badges.activeUnansweredBadgeSnapshot().rows.map(row => row.agentId), ["child"],
+    "the paused store was asked for one fresh answer");
+  const live = h.composerPills.filter(record => !record.removed);
+  assert.deepEqual(live.map(({ contribution }) => [contribution.agentId, contribution.workspaceId]),
+    [["child", "child-workspace"]]);
+}
+
+test("an unmatched composer does not repeat child discovery on each directory retry", async t => {
+  const composer = composerObject();
+  const unmatched = { entries: [{ agent: { id: "other", workspaceId: "other-workspace" } }] };
+  const unanswered = [];
+  let focusPoll;
+  let now = Date.now();
+  const set = globalThis.setTimeout;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 750) {
+      focusPoll = callback;
+      return { unref() {} };
+    }
+    return set(callback, delay, ...args);
+  });
+  const h = createToolHarness("web", {
+    addWorkspaceRowBadgeItem: () => () => {},
+    presentationHost: {
+      rpc: async (contract, input) => {
+        if (contract.name === "history.unanswered") {
+          unanswered.push(input);
+          return { rows: [], unchecked: [], directoryPartial: false, unsupported: false, readMs: 0 };
+        }
+        return { status: "ready", revision: "0", values: {
+          preferences: { showUnansweredCounts: false }, legacyMigrated: true,
+        } };
+      },
+    },
+    composers: selector => "focused" in selector ? [composer] : [],
+    paseo: { agents: { list: async () => unmatched } },
+  });
+  t.after(() => h.dispose());
+  await settle(8);
+  const first = unanswered.length;
+  for (let i = 0; i < 2; i += 1) {
+    now += 3_001;
+    focusPoll();
+    await settle();
+  }
+  assert.equal(unanswered.length, first, "retrying the normal directory adds no unanswered scan");
+  assert.equal(first, 1, "a paused store performs exactly one scan for discovery");
+  assert.deepEqual(h.composerPills, []);
+
+  now += 60_000;
+  focusPoll();
+  await settle();
+  assert.equal(unanswered.length, 2, "the same composer gets a slow retry");
+});
+
 test("every language registers the same localized label", async t => {
   const expected = {
     en: ["Answer card · 0/2 answered · waiting 12 min", "0/2 · 12m"],
@@ -108,6 +299,92 @@ test("every language registers the same localized label", async t => {
     assert.equal(h.translations.runtime.resolve(button.label), copy[1], locale);
     h.dispose();
   }
+});
+
+test("the client tags card sends and updates the pill from a matching outcome event", async t => {
+  const at = Date.now() - 60_000;
+  let receive;
+  let messageId;
+  let released = false;
+  const { h } = registrationHarness(t, {
+    locale: "en", snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe(contract, input, onEvent) {
+      assert.equal(contract.name, "answers.outcomes");
+      assert.deepEqual(input, {});
+      receive = onEvent;
+      return Object.assign(() => { released = true; }, { ready: Promise.resolve() });
+    },
+    rpc(contract) {
+      if (contract.name === "answers.sent") return Promise.resolve({ accepted: true });
+      return Promise.resolve({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } });
+    },
+    async send(text, options) {
+      assert.equal(text, "1A 2B");
+      messageId = options.messageId;
+    },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  await s.sendAnswer("a", at);
+  assert.match(messageId, /^clear-chat-answer:/);
+  const end = new Date();
+  end.setHours(18, 52, 0, 0);
+  receive({ agentId: "a", messageId, outcome: { turnId: "next", kind: "completed", at: end.getTime(), files: 2, commands: 3, failed: 1, failedCommands: 1 } });
+  await settle();
+  const record = h.composerPills.find(record => !record.removed);
+  const button = Object.assign({}, record.contribution.button, ...record.patches);
+  assert.equal(h.translations.runtime.resolve(button.label), "Done 18:52");
+  assert.equal(h.translations.runtime.resolve(button.title), "Done 18:52 · 2 files · 3 commands (1 failed)");
+  h.dispose();
+  assert.equal(released, true);
+});
+
+test("the client registers the card send before the message leaves", async t => {
+  const at = Date.now() - 60_000;
+  const events = [];
+  let messageId;
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe() { return Object.assign(() => {}, { ready: Promise.resolve() }); },
+    rpc(contract, input) {
+      events.push({ name: contract.name, input });
+      if (contract.name === "answers.sent") return Promise.resolve({ accepted: true });
+      return Promise.resolve({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } });
+    },
+    async send(text, options) { events.push({ name: "send" }); messageId = options?.messageId; },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  await s.sendAnswer("a", at);
+  const registered = events.find(event => event.name === "answers.sent");
+  assert.ok(registered, "the daemon hears about the send");
+  assert.ok(events.indexOf(registered) < events.findIndex(event => event.name === "send"),
+    "the registration is issued before the message leaves");
+  assert.equal(registered.input.agentId, "a");
+  assert.equal(registered.input.messageId, messageId);
+});
+
+test("a subscription that never becomes ready sends no correlation ID", async t => {
+  const at = Date.now() - 60_000;
+  let sent;
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe() {
+      return Object.assign(() => {}, { ready: Promise.reject(new Error("subscriptions unavailable")) });
+    },
+    async send(text, options) { sent = { text, options }; },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  await s.sendAnswer("a", at);
+  assert.equal(sent.text, "1A 2B");
+  assert.equal(sent.options?.messageId, undefined, "a stream that never opened cannot deliver an outcome");
 });
 
 test("the pill label fits the host button and the title keeps the full name", () => {
@@ -233,4 +510,131 @@ test("the switched-off card does not read the agent list at all", async t => {
   await settle(8);
   assert.equal(h.composerPills.length, 0, "the switch is off");
   assert.equal(listCalls.count, 0, "a switched-off pin asks the host for nothing");
+});
+
+test("a callable subscription without ready keeps ordinary card sends working", async t => {
+  const at = Date.now() - 60_000;
+  const sends = [];
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe() { return () => {}; },
+    async send(...args) { sends.push(args); },
+  });
+  await settle();
+  assert.equal(h.composerPills.filter(record => !record.removed).length, 1);
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  await s.sendAnswer("a", at);
+  assert.deepEqual(sends, [["1A 2B"]]);
+});
+
+test("a stream that closes before queued dispatch sends without an outcome ID", async t => {
+  const at = Date.now() - 60_000;
+  const sends = [];
+  let closeStream;
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe(_contract, _input, _receive, options) {
+      closeStream = options?.onClosed;
+      return Object.assign(() => {}, { ready: Promise.resolve() });
+    },
+    async send(...args) { sends.push(args); },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  const sending = s.sendAnswer("a", at);
+  closeStream?.({});
+  await sending;
+  assert.deepEqual(sends, [["1A 2B"]]);
+  assert.equal(s.getOptionSessionAt("a", at).sentMessageId, undefined);
+});
+
+test("a tagged send waits for the daemon to acknowledge registration", async t => {
+  const at = Date.now() - 60_000;
+  const sends = [];
+  let acknowledge;
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe() { return Object.assign(() => {}, { ready: Promise.resolve() }); },
+    rpc(contract) {
+      if (contract.name === "answers.sent") return new Promise(resolve => { acknowledge = resolve; });
+      return Promise.resolve({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } });
+    },
+    async send(...args) { sends.push(args); },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  const sending = s.sendAnswer("a", at);
+  await settle(1);
+  assert.equal(typeof acknowledge, "function");
+  try {
+    assert.equal(sends.length, 0, "invoking the RPC is not an acknowledgement");
+  } finally {
+    acknowledge({ accepted: true });
+    await sending;
+  }
+  assert.match(sends[0][1].messageId, /^clear-chat-answer:/);
+});
+
+test("a registration timeout falls back to one plain send", async t => {
+  const at = Date.now() - 60_000;
+  const sends = [];
+  let finishRegistration;
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe() { return Object.assign(() => {}, { ready: Promise.resolve() }); },
+    rpc(contract) {
+      if (contract.name === "answers.sent") return new Promise(resolve => { finishRegistration = resolve; });
+      return Promise.resolve({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } });
+    },
+    async send(...args) { sends.push(args); },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  await s.sendAnswer("a", at);
+  assert.deepEqual(sends, [["1A 2B"]]);
+  assert.equal(s.getOptionSessionAt("a", at).sentMessageId, undefined);
+  finishRegistration({ accepted: true });
+  await settle(1);
+  assert.equal(sends.length, 1);
+});
+
+test("late readiness and cleanup cannot replace a newer contribution's sender", async t => {
+  const { h } = registrationHarness(t, { noComposerPill: true });
+  const contribute = h.load("index.client.tsx").default;
+  const sends = [];
+  let readyOlder;
+  const base = {
+    i18n: h.translations.runtime, addSettingsScreen() {},
+    rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
+  };
+  const makeClient = (name, extra) => ({
+    ...base, ...extra,
+    paseo: { agents: agentApi({}, [], { count: 0 }, async text => sends.push([name, text])) },
+  });
+  const stopOlder = contribute(makeClient("older", {
+    subscribe: () => Object.assign(() => {}, { ready: new Promise(resolve => { readyOlder = resolve; }) }),
+  }));
+  const stopNewer = contribute(makeClient("newer"));
+  t.after(stopNewer);
+  await settle();
+  const s = h.load("client/option-session.ts");
+  async function sendAt(at) {
+    s.publishAssistantReply("shared-agent", { at, text: questions });
+    s.choose("shared-agent", 0, "A", at);
+    s.choose("shared-agent", 1, "B", at);
+    await s.sendAnswer("shared-agent", at);
+  }
+  readyOlder();
+  await settle();
+  try { await sendAt(10); } finally { stopOlder(); }
+  await sendAt(20);
+  assert.deepEqual(sends, [["newer", "1A 2B"], ["newer", "1A 2B"]]);
 });

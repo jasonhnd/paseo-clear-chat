@@ -10,12 +10,14 @@ import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import {
   startUnansweredBadges,
+  useUnansweredBadgeSnapshot,
   useUnansweredTotalCount,
   useUnansweredWorkspaceCount,
   type UnansweredBadgeAgentDirectory,
 } from "../unanswered-badges";
 import { refreshEnhancerPreferences } from "../preferences";
 import { historyUnansweredRpc } from "../../shared/unanswered-questions";
+import { pendingApprovalsChanged } from "../../shared/pending-approvals";
 
 /**
  * The workspace row badge: the number of conversations waiting for an answer in that
@@ -26,15 +28,17 @@ export type UnansweredWorkspaceBadgeProps = PluginWorkspaceRowBadgeItemProps;
 
 export function WorkspaceUnansweredBadge({ workspaceId }: UnansweredWorkspaceBadgeProps) {
   const count = useUnansweredWorkspaceCount(workspaceId);
+  const { permissions, workspaces } = useUnansweredBadgeSnapshot();
+  const hasApprovals = permissions.some(row => (row.workspaceId ?? workspaces.get(row.agentId)) === workspaceId);
   const { t } = useTranslation(messages);
   if (count <= 0) return null;
   return (
     <WorkspaceRowBadge
       label={String(count)}
       tone="warning"
-      accessibilityLabel={count === 1
-        ? t("unansweredBadge.workspaceOne")
-        : t("unansweredBadge.workspace", { count })}
+      accessibilityLabel={hasApprovals
+        ? count === 1 ? t("unansweredBadge.waitingOne") : t("unansweredBadge.waiting", { count })
+        : count === 1 ? t("unansweredBadge.workspaceOne") : t("unansweredBadge.workspace", { count })}
     />
   );
 }
@@ -45,14 +49,15 @@ export function WorkspaceUnansweredBadge({ workspaceId }: UnansweredWorkspaceBad
  */
 export function UnansweredSidebarCount({ theme }: Pick<PluginSidebarItemProps, "theme">) {
   const count = useUnansweredTotalCount();
+  const hasApprovals = useUnansweredBadgeSnapshot().permissions.length > 0;
   const { t } = useTranslation(messages);
   if (count <= 0) return null;
   return (
     <Text
       testID="unanswered-sidebar-count"
-      accessibilityLabel={count === 1
-        ? t("unansweredBadge.sidebarOne")
-        : t("unansweredBadge.sidebar", { count })}
+      accessibilityLabel={hasApprovals
+        ? count === 1 ? t("unansweredBadge.waitingOne") : t("unansweredBadge.waiting", { count })
+        : count === 1 ? t("unansweredBadge.sidebarOne") : t("unansweredBadge.sidebar", { count })}
       style={{
         color: theme.colors.foregroundMuted,
         fontSize: 12,
@@ -76,15 +81,24 @@ export function registerUnansweredBadges(client: PluginClientContext): () => voi
   if (typeof client.addWorkspaceRowBadgeItem !== "function") return () => {};
   const agents = (client.paseo as unknown as { agents?: UnansweredBadgeAgentDirectory }).agents ?? null;
   const stopStore = startUnansweredBadges({
-    request: options => client.rpc(historyUnansweredRpc, options?.fresh === true ? { fresh: true } : {}),
+    request: options => client.rpc(historyUnansweredRpc, options ?? {}),
     agents,
+    subscribeApprovalChanges: listener => {
+      try {
+        const handle = client.subscribe?.(pendingApprovalsChanged, {}, listener);
+        void handle?.ready.catch(() => {});
+        return () => handle?.();
+      } catch {
+        return () => {};
+      }
+    },
     // A switch written by another window is picked up when this page becomes visible; the
     // badge then hides without a reload. Same-window toggles already publish at once.
     syncPreferences: refreshEnhancerPreferences,
   });
   const removeBadge = client.addWorkspaceRowBadgeItem({
     id: "unanswered-questions",
-    title: messages.message("unansweredBadge.itemTitle"),
+    title: messages.message("unansweredBadge.waitingItemTitle"),
     icon: "MessageCircleQuestion",
     Component: WorkspaceUnansweredBadge,
   });

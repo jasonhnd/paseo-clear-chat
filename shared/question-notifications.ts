@@ -7,8 +7,8 @@
  *
  * 1. What counts as a new question. The question set is exactly the one the "unanswered
  *    questions" rules (v2, `shared/unanswered-questions.ts`) already recognise, read from
- *    one latest timeline page per conversation: the conversation is a top-level agent with
- *    activity inside the seven-day window, its agent is not `running`, its latest assistant
+ *    one latest timeline page per top-level or foreground child agent with activity inside
+ *    the seven-day window, the agent is not `running`, its latest assistant
  *    reply is accepted by the shared option-card reader, and no human user message follows
  *    that reply. This module never re-parses a reply and never adds a second definition of
  *    a card. A conversation whose latest reply carries no lettered questions is never
@@ -39,6 +39,8 @@
  *      `lastUserMessageAt` is later than the install instant is news, including one that
  *      arrived while the plugin was off; its identity is put in the file before the
  *      notification is sent.
+ *    A foreground child with no user message uses its host creation instant for the
+ *    install comparison only. Its reply identity still uses its own last user message.
  *    The page's row timestamps cannot answer this. A daemon restart or a cold load rebuilds
  *    the conversation through an ACP `session/load` replay, and replayed rows carry no
  *    provider instant: `acp-agent.ts:2411-2421` yields only the item, `agent-manager.ts:5472-5478`
@@ -107,8 +109,11 @@
  *    The file lives in the plugin's data directory and has no separate cleanup step; the
  *    history archive stored there has none either.
  *
- * 5. Several at once. One scan sends at most one notification. When more than one
- *    conversation has a new question set, they are merged: the longest wait is named in
+ * 5. Several at once. A workspace with new child questions gets one batch including its
+ *    other new questions. Other conversations keep the single merged notification.
+ *    A child that joins an already announced, still-waiting child in the same workspace
+ *    shares its alert and reminder schedule.
+ *    Within each batch the longest wait is named in
  *    the title and body, and the rest are counted. The count is conversations, not
  *    questions; the named conversation's own question count is written next to it.
  *
@@ -126,10 +131,12 @@
  *    title and body are cut below the host's limits (160 and 500 UTF-16 units, the unit the
  *    host counts), never splitting a surrogate pair.
  *
- * 7. The tap opens the conversation: `open: { type: "agent", agentId }` of the named row.
- *    The host suppresses the banner while a visible client that was active in the last
- *    three minutes is already focused on that agent, so the person is not told about the
- *    reply they are reading.
+ * 7. The tap opens the Answer queue with the named conversation marked, without changing
+ *    which card comes first. Because the tap no longer focuses the conversation, the host's
+ *    rule that hides a banner while that agent is already on screen does not cover the queue:
+ *    a person reading the queue can still receive the banner for a reply waiting in it. That
+ *    is accepted; the queue cannot report which conversation it is showing to the sender of
+ *    the notification.
  *
  * 8. The setting. `preferences.showQuestionNotifications` on (the default) allows the
  *    notification; an explicit off stops it. Settings that cannot be read are treated as
@@ -145,7 +152,7 @@
  *
  * 10. Frequency and budget. A scan runs about every minute, and one extra scan is
  *     scheduled two seconds after an agent turn ends (the moment a reply lands), coalesced
- *     so a burst of turns adds at most one; a child or background agent's turn adds none.
+ *     so a burst of turns adds at most one; a background agent's turn adds none.
  *     Scans never overlap within the notification loop: a scan already running answers a
  *     second request with its own result. One scan may spend 4 seconds reading timelines and
  *     reads one latest page per conversation, never an older page. Every scan reads at most
@@ -222,8 +229,8 @@
  *     file), never a page timestamp: an ACP replay that rewrites `askedAt`/`updatedAt` cannot
  *     move it. A reply whose state entry has no `notifiedAt` (a file written before this
  *     version) is never reminded, so upgrading does not release a burst of old reminders.
- *     At most one reminder leaves a scan: every due conversation is merged into that one
- *     message, the conversation that has waited longest is named and opened, and its wait is
+ *     Due conversations are merged using the same workspace batches as first notifications.
+ *     The conversation that has waited longest in a batch is named and opened, and its wait is
  *     measured from the directory's user message recorded when the first notification was
  *     sent (`waitingSince`), not from a page clock. A scan that sends a first notification
  *     does not also send a reminder; the next scan handles it. Each level is sent at most once
@@ -235,7 +242,7 @@
  *     `HH:MM` values; both must parse and differ, otherwise quiet hours are off. A reminder
  *     is not sent while the local clock is inside the window (a window that starts after it
  *     ends crosses midnight). The first notification is not affected. When the window ends,
- *     nothing is replayed: the next scan that finds a due reminder sends one merged message.
+ *     nothing is replayed: the next scan that finds a due reminder applies the normal batching.
  *     Snooze: the unanswered list offers "No more reminders today" per row. Tapping it stores
  *     `preferences.questionNudgeSnoozes` as `{ workspaceId, day }` for the local date; the
  *     daemon suppresses reminders in that workspace while the day matches, and the entry
@@ -278,6 +285,8 @@ export const QUESTION_NUDGE_SECOND_LEVEL_MS = 2 * 60 * 60_000;
 
 /** One conversation's new question set, as the daemon scan reports it. */
 export interface QuestionNotificationRow {
+  /** Children share their visible parent's workspace batch without sharing reply identity. */
+  parent?: { agentId: string; title: string | null };
   agentId: string;
   title: string | null;
   /** Milliseconds of the reply that asked. */
@@ -447,7 +456,7 @@ export interface QuestionReminderCandidate {
 }
 
 /**
- * Rule 13: the reminders one scan may merge into its single message, longest wait first.
+ * Rule 13: the reminders one scan may batch, longest wait first.
  * Quiet hours, a workspace snooze and a dismissed card are filtered here; a row without a
  * first-send clock (an upgraded state file) is never returned.
  */

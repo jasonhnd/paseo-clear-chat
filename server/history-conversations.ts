@@ -1,4 +1,5 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
+import { pendingApprovalFrom, type PendingApprovalRow } from "../shared/pending-approvals";
 import type { HistoryConversation } from "./history-reader";
 
 /**
@@ -9,8 +10,7 @@ import type { HistoryConversation } from "./history-reader";
  * "older than today" — the calendar asks about all of history, so every page is walked.
  * Callers that only look at recent, live conversations can ask for no archived entries and
  * for the walk to stop at the end of their activity window; the unseen-question scan does.
- * Child agents are skipped: their work belongs to the parent conversation, and a sub-agent
- * reuses no Hermes session of its own to count.
+ * History skips child agents. The unanswered scan opts in to read their own timelines.
  *
  * A page limit reached with more pages left returns `directoryPartial: true`, the same flag
  * the screen sets. A missing or repeated cursor is a broken directory, and is thrown, exactly
@@ -27,8 +27,9 @@ const PAGE_LIMIT = 50;
 
 export interface HistoryConversationList {
   conversations: HistoryConversation[];
-  /** True when the walk stopped at the page limit with more pages still reported. */
+  /** True when the walk stopped at its page or time limit. */
   directoryPartial: boolean;
+  approvals?: { rows: PendingApprovalRow[]; checked: string[] };
 }
 
 export interface HistoryConversationOptions {
@@ -40,6 +41,66 @@ export interface HistoryConversationOptions {
    * rolling activity window; the history screens leave it unset and walk every page.
    */
   notBefore?: number;
+  /** Pending approvals remain actionable even after the question activity window. */
+  includeApprovals?: boolean;
+  /** Bound a page read without losing prior pages; null stops the walk. */
+  readPage?: (load: () => Promise<PaseoAgentListResult>, page: number) => Promise<PaseoAgentListResult | null>;
+  /** Only the unanswered scan uses lifecycle facts and includes foreground children. */
+  unansweredAgents?: ReadonlyMap<string, UnansweredAgentPlacement>;
+  /** Also look in hidden workspaces, but return only known children, including detached ones. */
+  childrenInAnyWorkspace?: boolean;
+}
+
+export interface UnansweredAgentPlacement {
+  readonly parentAgentId: string | null;
+  readonly background: boolean;
+  /** This foreground child's cached parent was archived. Check the directory for its current parent. */
+  readonly detached?: true;
+}
+
+/**
+ * A helper is hidden from the person, so it never becomes a row. Lifecycle hooks are the
+ * primary source: the creation and turn hooks report `background` before any directory read,
+ * and the map remembers it. A host that omits the flag from a directory answer (or an agent
+ * created while the plugin was off) falls back to the directory's own `background` and
+ * `internal` flags; an agent that has none of them is a foreground child and stays in scope.
+ */
+function isBackgroundAgent(
+  agent: PaseoAgent,
+  placement: UnansweredAgentPlacement | undefined,
+): boolean {
+  return placement?.background === true || agent.background === true || agent.internal === true;
+}
+
+export function historyConversationFromAgent(
+  agent: PaseoAgent,
+  options: HistoryConversationOptions,
+): HistoryConversation | null {
+  const placement = options.unansweredAgents?.get(agent.id);
+  const directoryParent = agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() || null;
+  const parentAgentId = placement && !placement.detached ? placement.parentAgentId : directoryParent;
+  if (options.unansweredAgents) {
+    if (isBackgroundAgent(agent, placement)) return null;
+    if (options.childrenInAnyWorkspace && !parentAgentId && !placement?.detached) return null;
+  } else if (parentAgentId) return null;
+  const archived = Date.parse(agent.archivedAt ?? "");
+  return {
+    id: agent.id,
+    sessionId: agent.runtimeInfo?.sessionId ?? null,
+    title: agent.title ?? null,
+    lastActiveAt: lastActiveAt(agent),
+    activityAt: Math.max(lastActiveAt(agent), timestampOf(agent.updatedAt)),
+    lastUserMessageAt: lastUserMessageAt(agent),
+    // An unreadable archive stamp still means archived.
+    archivedAt: agent.archivedAt ? (Number.isFinite(archived) ? archived : 0) : null,
+    status: typeof agent.status === "string" ? agent.status : null,
+    cwd: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null,
+    workspaceId: typeof agent.workspaceId === "string" ? agent.workspaceId : null,
+    ...(options.unansweredAgents && (parentAgentId || placement?.detached) ? {
+      createdAt: timestampOf(agent.createdAt),
+    } : {}),
+    ...(parentAgentId ? { parentAgentId } : {}),
+  };
 }
 
 export async function listHistoryConversations(
@@ -48,35 +109,35 @@ export async function listHistoryConversations(
 ): Promise<HistoryConversationList> {
   const includeArchived = options.includeArchived !== false;
   const found = new Map<string, HistoryConversation>();
+  const approvals = options.includeApprovals ? { rows: new Array<PendingApprovalRow>(), checked: new Array<string>() } : undefined;
+  const approvalSeen = new Set<string>();
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   let directoryPartial = false;
   for (let page = 0; page < PAGE_LIMIT; page += 1) {
-    const result = await paseo.agents.list({
-      filter: { includeArchived },
+    const load = () => paseo.agents.list({
+      filter: { includeArchived, ...(options.childrenInAnyWorkspace ? { includeBackground: true } : {}) },
       sort: [{ key: "updated_at", direction: "desc" }],
       page: cursor === undefined ? { limit: PAGE_SIZE } : { limit: PAGE_SIZE, cursor },
     });
+    const result = await (options.readPage ? options.readPage(load, page) : load());
+    if (result === null) {
+      directoryPartial = true;
+      break;
+    }
     for (const { agent } of result.entries) {
+      if (approvals && agent?.id && !approvalSeen.has(agent.id)) {
+        approvalSeen.add(agent.id);
+        approvals.checked.push(agent.id);
+        const row = pendingApprovalFrom(agent);
+        if (row) approvals.rows.push(row);
+      }
       if (!agent?.id || found.has(agent.id)) continue;
-      if (agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim()) continue;
-      const archived = Date.parse(agent.archivedAt ?? "");
-      found.set(agent.id, {
-        id: agent.id,
-        sessionId: agent.runtimeInfo?.sessionId ?? null,
-        title: agent.title ?? null,
-        lastActiveAt: lastActiveAt(agent),
-        activityAt: Math.max(lastActiveAt(agent), timestampOf(agent.updatedAt)),
-        lastUserMessageAt: lastUserMessageAt(agent),
-        // An archive stamp that cannot be read still means archived: it must not re-enter scope.
-        archivedAt: agent.archivedAt ? (Number.isFinite(archived) ? archived : 0) : null,
-        status: typeof agent.status === "string" ? agent.status : null,
-        cwd: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null,
-        workspaceId: typeof agent.workspaceId === "string" ? agent.workspaceId : null,
-      });
+      const conversation = historyConversationFromAgent(agent, options);
+      if (conversation) found.set(agent.id, conversation);
     }
     if (!result.pageInfo?.hasMore) break;
-    if (options.notBefore !== undefined && pageEndsBefore(result.entries, options.notBefore)) break;
+    if (!approvals && options.notBefore !== undefined && pageEndsBefore(result.entries, options.notBefore)) break;
     if (page + 1 === PAGE_LIMIT) {
       directoryPartial = true;
       break;
@@ -88,7 +149,7 @@ export async function listHistoryConversations(
     seenCursors.add(next);
     cursor = next;
   }
-  return { conversations: [...found.values()], directoryPartial };
+  return { conversations: [...found.values()], directoryPartial, approvals };
 }
 
 /**

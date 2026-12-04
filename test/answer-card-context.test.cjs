@@ -189,7 +189,13 @@ test("the settings switch is on by default in all three languages", async t => {
     const h = createToolHarness("ios", {
       locale,
       settingsPage: true,
-      presentationHost: { rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }) },
+      // A host write answers "saved" with the values it stored; the switch only shows a
+      // change the host accepted.
+      presentationHost: {
+        rpc: async (contract, input) => contract.name.endsWith(".read")
+          ? { status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }
+          : { status: "saved", revision: "1", values: structuredClone(input.values) },
+      },
     });
     t.after(() => { h.unmount(); h.dispose(); });
     const preferences = h.load("client/preferences.ts");

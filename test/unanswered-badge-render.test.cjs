@@ -42,6 +42,7 @@ function setup(t, options = {}) {
       requests += 1;
       return {
         rows: options.rows ?? [ROW("a", 2), ROW("b", 1), ROW("c", 1)],
+        permissions: options.permissions,
         unchecked: [],
         directoryPartial: false,
         unsupported: false,
@@ -68,6 +69,26 @@ test("a workspace badge shows the conversations waiting in that workspace", asyn
   const w2 = h.draw({ type: Badge, props: badgeProps("w2") }, "badge-w2");
   assert.equal(w2.props.label, "1");
   assert.equal(w2.props.accessibilityLabel, "1 conversation waiting");
+});
+
+test("an approval counts in its own workspace without double-counting a conversation with questions", async t => {
+  const { h, badges } = setup(t, {
+    rows: [ROW("a", 2)],
+    agents: [],
+    permissions: [
+      { agentId: "a", workspaceId: "w1", title: null, since: 1_000, toolName: "Shell" },
+      { agentId: "b", workspaceId: "w2", title: null, since: null, toolName: null },
+      { agentId: "c", workspaceId: null, title: null, since: null, toolName: null },
+    ],
+  });
+  await badges.unansweredBadgesReady();
+  const { WorkspaceUnansweredBadge: Badge, UnansweredSidebarCount: Sidebar } = h.load("client/components/unanswered-badges.tsx");
+  for (const workspaceId of ["w1", "w2"]) {
+    assert.equal(h.draw({ type: Badge, props: badgeProps(workspaceId) }, workspaceId).props.label, "1");
+  }
+  const sidebar = h.draw({ type: Sidebar, props: { theme: THEME } });
+  assert.equal(h.text(sidebar), "3");
+  assert.equal(sidebar.props.accessibilityLabel, "3 conversations waiting");
 });
 
 test("a workspace with no waiting questions draws no badge", async t => {

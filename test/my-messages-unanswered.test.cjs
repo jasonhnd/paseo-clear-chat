@@ -289,7 +289,7 @@ test("a candidate answers with one tail read and rows sorted longest wait first"
   assert.ok(paseo.reads.every(read => read.options.direction === "tail"), "only the latest page is read");
 });
 
-test("running, archived, child and stale conversations are never read or listed", async () => {
+test("running, archived, stale and untracked child conversations are never read or listed", async () => {
   const pages = new Map([
     ["agent-a", tail([assistantRow(TWO, NOW - HOUR)])],
     ["agent-run", tail([assistantRow(TWO, NOW - HOUR)])],
@@ -311,6 +311,107 @@ test("running, archived, child and stale conversations are never read or listed"
   assert.deepEqual(answer.unchecked, [], "a deliberate exclusion is not an unchecked read");
 });
 
+test("the scan includes foreground children once, even when their workspace is hidden", async () => {
+  const childLabel = parent => ({ "paseo.parent-agent-id": parent });
+  const visible = [
+    conversation("parent", { workspaceId: "parent-workspace", title: "Planning", status: "running" }),
+    conversation("same-workspace", { workspaceId: "parent-workspace", labels: childLabel("parent") }),
+    conversation("archived-parent", { workspaceId: "archived-workspace", archivedAt: iso(NOW - DAY) }),
+  ];
+  const hidden = [
+    conversation("child", { workspaceId: "child-workspace", title: "API review" }),
+    conversation("grandchild", { workspaceId: "other-workspace", labels: childLabel("child") }),
+    conversation("helper", { background: true, labels: childLabel("parent") }),
+    conversation("hook-helper", { labels: childLabel("parent") }),
+    conversation("internal-helper", { internal: true, labels: childLabel("parent") }),
+    conversation("running", { status: "running", labels: childLabel("parent") }),
+    conversation("answered", { labels: childLabel("parent") }),
+    conversation("orphan", { labels: childLabel("missing") }),
+    conversation("archived-child", { labels: childLabel("parent"), archivedAt: iso(NOW - DAY) }),
+    conversation("child-of-archived", { labels: childLabel("archived-parent") }),
+    conversation("cycle-a", { workspaceId: "cycle", labels: childLabel("cycle-b") }),
+    conversation("cycle-b", { workspaceId: "cycle", labels: childLabel("cycle-a") }),
+    conversation("unrelated-hidden", { workspaceId: "child-workspace" }),
+  ];
+  const waiting = tail([assistantRow(TWO, NOW - HOUR)]);
+  const pages = new Map([...visible, ...hidden].map(({ agent }) => [agent.id, waiting]));
+  pages.set("answered", tail([assistantRow(TWO, NOW - HOUR), userRow("1A 2B", NOW - MINUTE)]));
+  const paseo = fakePaseo(visible, pages);
+  paseo.agents.list = async ({ filter }) => ({
+    entries: filter.includeBackground ? [...visible, ...hidden] : visible,
+    pageInfo: { hasMore: false },
+  });
+  const handler = unansweredHandler({
+    now: () => NOW,
+    cache: false,
+    agentPlacements: new Map([
+      ["child", { parentAgentId: "parent", background: false }],
+      ["hook-helper", { parentAgentId: "parent", background: true }],
+    ]),
+  });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["child", "grandchild", "same-workspace"]);
+  assert.deepEqual(answer.rows.map(row => row.workspaceId), Array(3).fill("parent-workspace"));
+  assert.deepEqual(answer.rows[0].parent, { agentId: "parent", title: "Planning" });
+  assert.equal(answer.rows[0].title, "API review");
+  assert.equal(answer.rows[0].conversationWorkspaceId, "child-workspace");
+  assert.deepEqual(answer.rows[1].parent, { agentId: "child", title: "API review" });
+  assert.deepEqual(paseo.reads.map(read => read.id).sort(), ["answered", "child", "grandchild", "same-workspace"]);
+  assert.deepEqual([...answer.listedConversations].sort(), ["answered", "child", "grandchild", "same-workspace"]);
+});
+
+test("a parent beyond the recent directory is fetched for placement, not for its timeline", async () => {
+  const child = conversation("child", {
+    labels: { "paseo.parent-agent-id": "old-parent" }, workspaceId: "child-workspace",
+  });
+  const parent = conversation("old-parent", {
+    title: "Planning", workspaceId: "parent-workspace", updatedAt: iso(NOW - 10 * DAY),
+  });
+  const paseo = fakePaseo([child], new Map([["child", tail([assistantRow(TWO, NOW - HOUR)])]]));
+  const snapshots = [];
+  const ref = paseo.agents.ref;
+  paseo.agents.ref = id => ({
+    ...ref(id),
+    async refresh() {
+      snapshots.push(id);
+      return id === "old-parent" ? parent : null;
+    },
+  });
+  const handler = unansweredHandler({ now: () => NOW, cache: false, agentPlacements: new Map() });
+  const { rows } = await handler({}, { paseo });
+  assert.deepEqual(snapshots, ["old-parent"]);
+  assert.deepEqual(paseo.reads.map(read => read.id), ["child"]);
+  assert.equal(rows[0].workspaceId, "parent-workspace");
+  assert.deepEqual(rows[0].parent, { agentId: "old-parent", title: "Planning" });
+});
+
+test("an old foreground child's question appears only in the answer queue", async () => {
+  const old = NOW - 8 * DAY;
+  const parent = conversation("parent", { workspaceId: "parent-workspace" });
+  const child = conversation("child", {
+    workspaceId: "child-workspace", updatedAt: iso(old), lastUserMessageAt: iso(old),
+  });
+  const paseo = fakePaseo([parent], new Map([["child", tail([assistantRow(TWO, old)])]]));
+  paseo.agents.list = async ({ filter }) => ({
+    entries: filter.includeBackground ? [parent, child] : [parent],
+    pageInfo: { hasMore: false },
+  });
+  const handler = unansweredHandler({
+    now: () => NOW, cache: false,
+    agentPlacements: new Map([["child", { parentAgentId: "parent", background: false }]]),
+  });
+
+  const ordinary = await handler({}, { paseo });
+  assert.deepEqual(ordinary.rows, []);
+  assert.equal(ordinary.listedConversations.includes("child"), false);
+  const queue = await handler({ queue: true }, { paseo });
+  assert.equal(queue.directoryPartial, false);
+  assert.deepEqual(queue.rows.map(row => row.agentId), ["child"]);
+  assert.deepEqual(queue.rows[0].parent, { agentId: "parent", title: "parent" });
+  assert.equal(queue.rows[0].workspaceId, "parent-workspace");
+  assert.equal(queue.rows[0].conversationWorkspaceId, "child-workspace");
+});
+
 test("a conversation whose last user message is old but whose update is recent stays in scope", async () => {
   const pages = new Map([["agent-a", tail([assistantRow(TWO, NOW - HOUR)])]]);
   const paseo = fakePaseo([
@@ -319,6 +420,36 @@ test("a conversation whose last user message is old but whose update is recent s
   const handler = unansweredHandler({ now: () => NOW, cache: false });
   const answer = await handler({}, { paseo });
   assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
+});
+
+test("the queue walks older directory pages without changing the recent-list cache", async () => {
+  const recent = conversation("recent", { updatedAt: iso(NOW - HOUR), lastUserMessageAt: iso(NOW - HOUR) });
+  const old = conversation("old", { updatedAt: iso(NOW - 9 * DAY), lastUserMessageAt: iso(NOW - 9 * DAY) });
+  const oldest = conversation("oldest", { updatedAt: iso(NOW - 10 * DAY), lastUserMessageAt: iso(NOW - 10 * DAY) });
+  const paseo = fakePaseo([], new Map([
+    ["recent", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["old", tail([assistantRow(TWO, NOW - 9 * DAY)])],
+    ["oldest", tail([assistantRow(TWO, NOW - 10 * DAY)])],
+  ]));
+  const cursors = [];
+  paseo.agents.list = async ({ page }) => {
+    cursors.push(page.cursor ?? null);
+    return page.cursor
+      ? { entries: [oldest], pageInfo: { hasMore: false } }
+      : { entries: [recent, old], pageInfo: { hasMore: true, nextCursor: "next" } };
+  };
+  const handler = unansweredHandler({ now: () => NOW });
+  const ids = answer => answer.rows.map(row => row.agentId);
+  const recentList = await handler({}, { paseo });
+  assert.deepEqual(ids(recentList), ["recent"]);
+  assert.equal(recentList.rows[0].replyText, undefined);
+  const queue = await handler({ queue: true }, { paseo });
+  assert.deepEqual(ids(queue), ["oldest", "old", "recent"]);
+  assert.deepEqual(queue.rows.map(row => row.replyText), [TWO, TWO, TWO]);
+  assert.deepEqual(ids(await handler({}, { paseo })), ["recent"]);
+  // Every poll now walks older pages because pending approvals may sit on an old
+  // conversation; the queue still leaves the recent answer and its rows alone.
+  assert.deepEqual(cursors, [null, "next", null, "next"]);
 });
 
 test("a read that fails is named as unchecked, never guessed as answered", async () => {
@@ -605,11 +736,11 @@ test("a directory that stops at its page cap says so", async () => {
       ref() { return { timeline: { async refetch() { return tail([]); } } }; },
     },
   };
-  const handler = unansweredHandler({ now: () => NOW, cache: false, budgetMs: 0 });
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
   const answer = await handler({}, { paseo });
   assert.equal(answer.directoryPartial, true);
   assert.equal(answer.rows.length, 0);
-  assert.equal(answer.unchecked.length, 50, "every unread candidate is named");
+  assert.equal(answer.checkedConversations.length, 50, "every completed page contributes candidates");
 });
 
 test("the scan asks for live conversations and stops the walk at the window edge", async () => {
@@ -631,8 +762,7 @@ test("the scan asks for live conversations and stops the walk at the window edge
       ref() { return { timeline: { async refetch() { return tail([]); } } }; },
     },
   };
-  const handler = unansweredHandler({ now: () => NOW, cache: false });
-  const answer = await handler({}, { paseo });
+  const answer = await serverModule.scanUnansweredQuestions({ paseo, now: () => NOW, cache: false, budgetMs: 1500 });
   assert.equal(calls, 1, "a page older than seven days ends the walk");
   assert.equal(answer.directoryPartial, false);
   assert.deepEqual(answer.rows, []);
@@ -844,6 +974,32 @@ test("a read that lands after the page closes is ignored", async t => {
   await flush();
   assert.equal(published.length, 1);
   assert.equal(published[0].status, "reading");
+});
+
+test("the standalone list sends known approval IDs and clears checked rows from a partial answer", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  const approval = { agentId: "a", workspaceId: "w1", since: null, toolName: null, title: "Run" };
+  const requests = [];
+  const source = sourceModule.createHistorySource({
+    days: async () => ({}),
+    day: async () => ({}),
+    async unanswered(input) {
+      requests.push(input);
+      return requests.length === 1 ? { rows: [], permissions: [approval] }
+        : { rows: [], permissions: [], directoryPartial: true, approvalCheckedConversations: ["a"] };
+    },
+  });
+  const feed = feedModule.createMyMessagesUnansweredFeed(source.unanswered);
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  t.after(session.stop);
+  await session.ready;
+  assert.deepEqual(published.at(-1).permissions, [approval]);
+  timers.scheduled[0].callback();
+  await flush();
+  assert.deepEqual(requests, [{}, { knownApprovalIds: ["a"] }]);
+  assert.deepEqual(published.at(-1).permissions, []);
 });
 
 test("a host without the method publishes unsupported and schedules nothing", async t => {
@@ -1120,6 +1276,118 @@ test("pressing a row opens its conversation with the host id", async t => {
   const row = fixture.all(tree, "my-messages-unanswered-row")[0];
   row.props.onPress();
   assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
+});
+
+test("approval rows show safe tool names and wait times, and only open their conversation", async t => {
+  const opened = [];
+  const approvals = [
+    { agentId: "agent-0", title: "Conversation 0", workspaceId: "w1", toolName: "Shell", since: NOW - 18 * MINUTE,
+      input: { command: "private command" }, description: "private description" },
+    { agentId: "agent-1", title: "Conversation 1", workspaceId: "w1", toolName: null, since: null },
+  ];
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([screenRow(0)], { permissions: approvals }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  const tree = await readyScreen(fixture);
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-toggle")), /Waiting for you \(2\)/);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1, "questions still have their own row");
+  const [known, fallback] = fixture.all(tree, "my-messages-unanswered-approval");
+  assert.match(fixture.h.text(known), /Approval needed · Shell/);
+  assert.match(fixture.h.text(known), /18 min/);
+  assert.doesNotMatch(fixture.h.text(known), /private/);
+  assert.match(fixture.h.text(fallback), /Wait time unavailable/);
+  assert.equal(fixture.all(known, "my-messages-unanswered-snooze").length, 0);
+  known.props.onPress();
+  assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
+});
+
+test("an approval stays visible without a question or a navigation API and cannot be acted on", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([], { unsupported: true, permissions: [
+      { agentId: "agent-0", title: null, workspaceId: null, toolName: null, since: null },
+    ] }),
+  });
+  const tree = await readyScreen(fixture);
+  const row = fixture.one(tree, "my-messages-unanswered-approval");
+  assert.ok(row);
+  assert.equal(row.props.disabled, true);
+  assert.equal(row.props.onPress, undefined);
+});
+
+test("a child row nests under a waiting parent but opens only the child's conversation", async t => {
+  const opened = [];
+  const parent = screenRow(0);
+  const child = { ...screenRow(1), title: "API review", parent: { agentId: parent.agentId, title: parent.title } };
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([child, parent]),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  const tree = await readyScreen(fixture);
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].props.accessibilityLabel.startsWith("Conversation 0"));
+  assert.ok(rows[1].props.accessibilityLabel.startsWith("Sub-agent · API review"));
+  assert.equal(rows[1].props.style.marginStart, 12);
+  rows[1].props.onPress();
+  assert.deepEqual(opened, [{ agentId: child.agentId, serverId: "host" }]);
+});
+
+test("a parent without a question is a heading and does not increase the list count", async t => {
+  const child = { ...screenRow(1), title: "API review", parent: { agentId: "parent", title: "Planning" } };
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([child]), locale: "ja" });
+  const tree = await readyScreen(fixture);
+  const heading = fixture.one(tree, "my-messages-unanswered-parent");
+  assert.equal(fixture.h.text(heading), "Planning");
+  assert.equal(heading.props.onPress, undefined);
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 1);
+  const japanese = require("../client/locales/ja.json");
+  const childLabel = japanese.myMessages.unanswered.subAgent.replace("{{title}}", child.title);
+  assert.ok(rows[0].props.accessibilityLabel.startsWith(childLabel));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-toggle").props.accessibilityLabel,
+    fixture.h.translations.runtime.resolve(fixture.h.load("client/messages.ts").messages.message("myMessages.unanswered.titleOne")));
+});
+
+test("a parent heading stays with its first child when approvals are ordered by wait time", async t => {
+  const child = { ...screenRow(0), parent: { agentId: "parent", title: "Planning" } };
+  const approvals = [
+    { agentId: "newer", title: "Newer approval", since: child.askedAt + MINUTE, toolName: null, workspaceId: null },
+    { agentId: "older", title: "Older approval", since: child.askedAt - MINUTE, toolName: null, workspaceId: null },
+  ];
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([child], { permissions: approvals }),
+  });
+  const tree = await readyScreen(fixture);
+  const kinds = new Set(["approval", "parent", "row"].map(kind => `my-messages-unanswered-${kind}`));
+  const rows = fixture.h.nodes(tree, node => kinds.has(node.props.testID));
+  assert.deepEqual(rows.map(node => node.props.testID), [
+    "my-messages-unanswered-approval", "my-messages-unanswered-parent",
+    "my-messages-unanswered-row", "my-messages-unanswered-approval",
+  ]);
+  assert.match(fixture.h.text(rows[0]), /Older approval/);
+  assert.match(fixture.h.text(rows[3]), /Newer approval/);
+});
+
+test("a parent below the preview limit is not repeated as a heading when the list expands", async t => {
+  // The RPC returns the parent after its children. The nested view puts the parent's own
+  // row where the first child references it, before the collapsed preview takes five rows.
+  const parent = { ...screenRow(5), title: "Planning" };
+  const children = Array.from({ length: 5 }, (_, index) => ({
+    ...screenRow(index), title: `Child ${index}`, parent: { agentId: parent.agentId, title: parent.title },
+  }));
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([...children, parent]) });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-parent"), undefined,
+    "a parent with its own row is never a heading");
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 5);
+  fixture.one(tree, "my-messages-unanswered-more").props.onPress();
+  tree = fixture.draw();
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 6);
+  assert.equal(rows.filter(row => fixture.h.text(row).includes("Planning")).length, 1,
+    "the parent title appears once, as its pressable row");
+  assert.equal(fixture.one(tree, "my-messages-unanswered-parent"), undefined);
 });
 
 test("a row with a workspace offers No more reminders today and stores the local day", async t => {

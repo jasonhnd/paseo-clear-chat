@@ -1,4 +1,29 @@
 {
+  "answerQueue": {
+    "agentRunning": "エージェントの応答を待っています…",
+    "agentArchived": "会話はアーカイブ済みです",
+    "confirmContinue": "Q{{question}} を確定して続ける",
+    "title": "回答キュー",
+    "showList": "回答待ち（{{count}}）▾",
+    "hideList": "回答待ち（{{count}}）▴",
+    "loading": "回答待ちの質問を検索中…",
+    "loadingCard": "質問を読み込み中…",
+    "empty": "回答待ちの質問はありません。",
+    "allSkipped": "回答待ちの質問はすべてスキップしました。",
+    "notification": "通知：{{title}}",
+    "listError": "回答キューを読み込めませんでした。",
+    "listPartial": "一部の会話を確認できませんでした。",
+    "send": "{{title}} に送信",
+    "sendNow": "{{title}} に今すぐ送信",
+    "sendAnswered": "{{title}} に {{chosen}}/{{total}} 件を送信",
+    "missing": "Q{{question}} に回答して {{title}} へ送信",
+    "confirm": "Q{{question}} を確定して {{title}} へ送信",
+    "checking": "送信前に確認中…",
+    "checkFailed": "会話を確認できませんでした。",
+    "changed": "{{title}} はこの質問への回答待ちではありません。",
+    "sent": "{{title}} に送信しました",
+    "skip": "いったんスキップ"
+  },
   "settings": {
     "version": "Clear Chat バージョン {{version}}",
     "versionNote": "これは、このインストールの元になったビルドのバージョンです。ディレクトリからのインストールでは、そのディレクトリにあるバージョン情報がそのまま使われるため、古いリリースのバージョンが表示されることがあります。",
@@ -26,6 +51,10 @@
       "quietStart": "通知しない時間帯の開始",
       "quietEnd": "通知しない時間帯の終了"
     },
+    "approvalNotifications": {
+      "label": "承認リクエストを通知",
+      "description": "新しい承認リクエストを通知します。初期設定はオフです。"
+    },
     "answerContext": {
       "label": "質問に至った経緯をカードの上に表示",
       "description": "この返信の前にあなたが送った最後のメッセージと、このターンに行ったこと。コンパクト表示では最後のメッセージだけを表示します。"
@@ -34,11 +63,17 @@
       "label": "同じ質問に前回どう答えたかを表示",
       "description": "同じプロジェクトの直近 90 日で同じ質問を探します。表示するのは前回の回答という事実で、提案ではありません。"
     },
+    "projectDecisions": {
+      "label": "AI がこのプロジェクトで以前決めたことを調べられるようにする",
+      "description": "すでに答えた可能性がある質問の前に、エージェントが呼び出せる読み取り専用ツールを 1 つ追加します。エージェントが呼び出したときだけ Clear Chat 自身の決定台帳を読み、プロジェクトのフォルダーには何も書き込みません。"
+    },
     "answerReceipt": {
       "label": "エージェントが回答を受け取ったかを表示",
       "description": "送信済みのカードの下に、送信済み・受け取り時刻・10 分間新しい動きがないことを表示します。"
     },
     "unansweredCounts": {
+      "waitingLabel": "対応待ちの件数をサイドバーに表示",
+      "waitingDescription": "未回答の質問や承認待ちのリクエストがある会話を数えます。",
       "label": "未回答の質問数をサイドバーに表示",
       "description": "各ワークスペースの会話で回答待ちの選択式質問を数えます。起動時、アプリを開いている間は 1 分に 1 回、ターン終了時にも更新します。"
     }
@@ -124,13 +159,35 @@
     "receiptError": "エージェントがエラーを報告しました",
     "receiptClosed": "この会話は閉じられています",
     "receiptDismiss": "通知を閉じる",
+    "receiptDone": "{{time}} 完了",
+    "receiptDoneCounts": "{{time}} 完了 · $t(answerCard.receiptFiles, {\"count\": {{files}}}) · $t(answerCard.receiptCommands, {\"count\": {{commands}}})",
+    "receiptDoneCommandsFailed": "$t(answerCard.receiptDoneCounts)（{{failed}} 件失敗）",
+    "receiptDoneToolsFailed": "$t(answerCard.receiptDoneCounts) · $t(answerCard.receiptToolsFailed, {\"count\": {{failed}}})",
+    "receiptDoneCommandsOnly": "$t(answerCard.receiptDone) · $t(answerCard.receiptCommands, {\"count\": {{commands}}})",
+    "receiptDoneCommandsOnlyFailed": "$t(answerCard.receiptDoneCommandsOnly)（{{failed}} 件失敗）",
+    "receiptDoneCommandsOnlyToolsFailed": "$t(answerCard.receiptDoneCommandsOnly) · $t(answerCard.receiptToolsFailed, {\"count\": {{failed}}})",
+    "receiptFiles_one": "ファイル {{count}} 件",
+    "receiptFiles_other": "ファイル {{count}} 件",
+    "receiptCommands_one": "コマンド {{count}} 件",
+    "receiptCommands_other": "コマンド {{count}} 件",
+    "receiptToolsFailed_one": "ツール呼び出し {{count}} 件が失敗",
+    "receiptToolsFailed_other": "ツール呼び出し {{count}} 件が失敗",
+    "receiptFailed": "失敗",
+    "receiptFailedWithError": "失敗：{{error}}",
+    "receiptCanceled": "キャンセル済み",
     "lastTime": "前回（{{date}}、「{{title}}」）：{{letter}} — {{text}}",
     "lastTimeDifferent": "前回と違う選択です",
     "lastTimeExpand": "前回の質問と選択肢を表示",
     "lastTimeCollapse": "前回の質問と選択肢を閉じる",
     "lastTimeQuestion": "前回の質問",
     "lastTimeChosen": "前回の回答：{{letter}}",
-    "lastTimeUntitled": "無題の会話"
+    "lastTimeUntitled": "無題の会話",
+    "decisions": {
+      "title": "この会話で決めたこと",
+      "summary": "この会話で決めたこと：{{items}}",
+      "open": "この会話で決めたことを見る",
+      "unknownQuestion": "質問を確認できません"
+    }
   },
   "answerStyle": {
     "savedRepliesLabel": "よく使う回答",
@@ -159,6 +216,13 @@
     "screenUntitled": "無題の会話",
     "screenOpenHint": "会話を開きます",
     "unanswered": {
+      "waiting": "対応待ち（{{count}}）",
+      "collapseWaiting": "対応待ち一覧を閉じる",
+      "expandWaiting": "対応待ち一覧を開く",
+      "approval": "承認待ち",
+      "approvalTool": "承認待ち · {{tool}}",
+      "approvalWaitUnknown": "待ち時間不明",
+      "subAgent": "子エージェント · {{title}}",
       "title": "未回答の質問（{{count}}）",
       "titleOne": "未回答の質問（1）",
       "questions": "{{count}}件の質問",
@@ -280,6 +344,9 @@
   },
   "unansweredBadge": {
     "itemTitle": "未回答の質問",
+    "waitingItemTitle": "対応待ち",
+    "waiting": "{{count}} 件の会話が対応待ちです",
+    "waitingOne": "1 件の会話が対応待ちです",
     "workspace": "{{count}} 件の会話が回答待ちです",
     "workspaceOne": "1 件の会話が回答待ちです",
     "sidebar": "未回答の会話 {{count}} 件",

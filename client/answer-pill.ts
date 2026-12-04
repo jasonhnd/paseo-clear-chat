@@ -132,7 +132,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
   let lastWait: string | null = null;
   // Card and receipt share one pill id; the mode decides the label and icon.
   let mode: "card" | "receipt" | null = null;
-  let lastReceipt: { at: number; phase: string; pickedUpAt: number | null } | null = null;
+  let lastReceipt: { at: number; value: AnswerReceipt } | null = null;
   let chain: Promise<void> = Promise.resolve();
 
   const receiptLabel = (receipt: AnswerReceipt): unknown => deps.receiptLabel?.(receipt) ?? receipt.phase;
@@ -180,14 +180,13 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     }
     const status = deps.agentStatus?.(focus.agentId) ?? null;
     const activity = deps.agentActivity?.(focus.agentId) ?? { status, lastActivityAt: null };
-    const card = currentPillCard(focus.agentId, status);
+    const availableCard = currentPillCard(focus.agentId);
+    const card = availableCard && !answerCardHiddenWhileAgentRuns(getOptionSessionAt(focus.agentId, availableCard.at), status)
+      ? availableCard : null;
     const receiptEnabled = deps.showAnswerReceipt?.() ?? true;
-    // A card hidden only because the agent is replying still owns the pill; an older
-    // receipt must not take its place.
-    const anyCard = card !== null || currentAnswerCard(focus.agentId) !== null;
-    // The newest sent card is the fallback once the answer button is gone. Only the
-    // focused conversation is observed, so a receipt can never follow another one.
-    const sentAt = card ? card.at : anyCard || !receiptEnabled ? null : latestSentAnswerAt(focus.agentId);
+    // A card hidden only while the agent runs still owns the pill. An older card that
+    // cannot open in the popover does not block the receipt for a newer confirmed send.
+    const sentAt = card ? card.at : availableCard || !receiptEnabled ? null : latestSentAnswerAt(focus.agentId);
     let receipt: AnswerReceipt | null = null;
     if (sentAt !== null) {
       const session = getOptionSessionAt(focus.agentId, sentAt);
@@ -199,6 +198,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
           sentAt: session.sentAt,
           status: activity?.status ?? status,
           lastActivityAt: activity?.lastActivityAt ?? null,
+          outcome: session.sentOutcome,
         });
       }
       if (!card) receipt = answerReceiptFor(focus.agentId, sentAt);
@@ -235,7 +235,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
         } else {
           lastCounts = null;
           lastWait = null;
-          lastReceipt = { at: sentAt!, phase: receipt!.phase, pickedUpAt: receipt!.pickedUpAt };
+          lastReceipt = { at: sentAt!, value: receipt! };
         }
       } catch (error) {
         warn("could not register the card pin", error);
@@ -261,11 +261,10 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
       }
       return;
     }
-    if (mode !== "receipt" || !lastReceipt || lastReceipt.at !== sentAt
-      || lastReceipt.phase !== receipt!.phase || lastReceipt.pickedUpAt !== receipt!.pickedUpAt) {
+    if (mode !== "receipt" || lastReceipt?.at !== sentAt || lastReceipt.value !== receipt) {
       try {
         registration.update({ visible: true, icon: "Check", label: receiptLabel(receipt!), title: receiptTitle(receipt!) });
-        lastReceipt = { at: sentAt!, phase: receipt!.phase, pickedUpAt: receipt!.pickedUpAt };
+        lastReceipt = { at: sentAt!, value: receipt! };
         lastCounts = null;
         lastWait = null;
         mode = "receipt";

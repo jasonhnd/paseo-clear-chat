@@ -1,5 +1,6 @@
 import { defineSettings, settingsRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { answerMessageIdSchema, answerTurnOutcomeSchema } from "./answer-outcome";
 
 export const customAccentSchema = z.string().trim()
   .regex(/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i, "Enter a HEX colour as #RGB or #RRGGBB.")
@@ -43,8 +44,12 @@ export const preferenceOverridesSchema = z.object({
   showAnswerReceipt: z.boolean().optional(),
   /** The "last time you answered this" line on an answer card; on unless stored off. */
   showLastDecision: z.boolean().optional(),
+  /** Let the agent call the read-only project-decisions tool; on unless stored off. */
+  allowProjectDecisionLookup: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
+  /** A separate opt-in for new host permission requests. */
+  showApprovalNotifications: z.boolean().optional(),
   /** Sidebar unanswered counts; on unless stored off. */
   showUnansweredCounts: z.boolean().optional(),
   /** Two grey lines above the card; on unless stored off. */
@@ -76,6 +81,7 @@ export const preferenceOverridesSchema = z.object({
 // shape change can drop old entries instead of migrating or guessing.
 export const answerDraftSchema = z.object({
   schema: z.literal(1),
+  replyText: z.string().optional(),
   choices: z.record(z.string(), z.string()).default({}),
   customDrafts: z.record(z.string(), z.string()).default({}),
   customOpen: z.record(z.string(), z.boolean()).default({}),
@@ -88,6 +94,7 @@ export const answerDraftSchema = z.object({
   pendingSendText: z.string().optional(),
   pendingSendPhase: z.enum(["holding", "sending"]).optional(),
   pendingSendAt: z.number().finite().optional(),
+  pendingSendMessageId: answerMessageIdSchema.optional().catch(undefined),
   pendingSendChoices: z.record(z.string(), z.string()).optional(),
   ignoredAnswerTimes: z.array(z.number().finite()).optional(),
   sentAnswer: z.object({
@@ -95,6 +102,8 @@ export const answerDraftSchema = z.object({
     sentAt: z.number().finite(),
     choices: z.record(z.string(), z.string()).default({}),
     answerAt: z.number().finite().optional(),
+    messageId: answerMessageIdSchema.optional().catch(undefined),
+    outcome: answerTurnOutcomeSchema.optional().catch(undefined),
   }).optional(),
   sendUnconfirmed: z.literal(true).optional(),
 });

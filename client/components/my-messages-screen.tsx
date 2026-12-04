@@ -23,6 +23,7 @@ interface ScreenCapabilities {
     openAgent?: (input: { agentId: string; serverId?: string; focusHost?: boolean }) => void;
   };
   composerHost?: MyMessagesComposerHost;
+  openAnswerQueue?: () => void;
 }
 
 type Props = PluginScreenProps & ScreenCapabilities & {
@@ -58,7 +59,7 @@ export function MyMessagesScreen(props: Props) {
   // The unanswered block asks once when the page opens and every minute while it stays open;
   // a host without the method gets a feed that publishes `unsupported` and schedules nothing.
   const unansweredFeed = React.useMemo(
-    () => createMyMessagesUnansweredFeed(history.unansweredAvailable ? () => history.unanswered() : null),
+    () => createMyMessagesUnansweredFeed(history.unansweredAvailable ? input => history.unanswered(input) : null),
     [history],
   );
   React.useEffect(() => () => unansweredFeed.stop(), [unansweredFeed]);

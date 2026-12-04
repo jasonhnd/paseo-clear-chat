@@ -67,6 +67,17 @@ test("counts add each conversation to its workspace and keep unmapped rows in th
   assert.deepEqual([...counts.byWorkspace.entries()], [["w1", 2]]);
 });
 
+test("a child's questions add one to the parent workspace and never to its own", () => {
+  const parent = ROW("parent");
+  const child = { ...ROW("child", 3), parent: { agentId: "parent", title: "Planning" }, workspaceId: "lead" };
+  const counts = badges.countUnansweredQuestions([parent, child, child], new Map([
+    ["parent", "lead"], ["child", "separate"],
+  ]));
+  assert.equal(counts.total, 2);
+  assert.deepEqual([...counts.byWorkspace], [["lead", 2]]);
+  assert.equal(badges.countableUnansweredRows([parent, child, child]).length, 2);
+});
+
 test("starting one shared store asks the daemon once however many badges subscribe", async () => {
   let requests = 0;
   const { store } = createStore({
@@ -86,6 +97,81 @@ test("starting one shared store asks the daemon once however many badges subscri
   assert.ok(seen.length >= 1);
   for (const stop of stops) stop();
   store.stop();
+});
+
+test("a permission hook or snapshot change refreshes even when the agent stays running", async t => {
+  let permissions = [];
+  let update;
+  let changed;
+  const requests = [];
+  const { store, timers } = createStore({
+    request: async options => { requests.push(options); return { ...RESULT([]), permissions }; },
+    subscribeApprovalChanges(listener) { changed = listener; return () => { changed = null; }; },
+    agents: { subscribe(listener) { update = listener; return () => {}; } },
+  });
+  t.after(store.stop);
+  await store.start();
+  permissions = [{ agentId: "a", workspaceId: "w1", since: null, toolName: "Shell", title: "Run" }];
+  changed();
+  update({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "running", pendingPermissions: [{ name: "Shell" }] } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.deepEqual(store.getSnapshot().permissions, permissions);
+  permissions = [];
+  update({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "running", pendingPermissions: [] } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.deepEqual(store.getSnapshot().permissions, []);
+  assert.deepEqual(requests, [undefined, { fresh: true }, { fresh: true, knownApprovalIds: ["a"] }],
+    "hook and agent updates share one refresh, and a held approval is rechecked if absent");
+  store.stop();
+  assert.equal(changed, null);
+});
+
+test("a removed agent refreshes when it had an approval, matching the host's agentId field", async t => {
+  let permissions = [{ agentId: "a", workspaceId: "w1", since: null, toolName: "Shell", title: "Run" }];
+  let update;
+  const requests = [];
+  const { store, timers } = createStore({
+    request: async () => { requests.push(1); return { ...RESULT([]), permissions }; },
+    agents: { subscribe(listener) { update = listener; return () => {}; } },
+  });
+  t.after(store.stop);
+  await store.start();
+  assert.equal(requests.length, 1);
+  permissions = [];
+  update({ kind: "remove", agentId: "a" });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(requests.length, 2, "the host names the removed agent agentId, not id");
+  assert.deepEqual(store.getSnapshot().permissions, []);
+});
+
+test("a permission signal during an in-flight scan queues a fresh approval recheck", async t => {
+  const approval = { agentId: "a", workspaceId: "w1", since: null, toolName: null, title: "Run" };
+  const requests = [];
+  let release;
+  let changed;
+  const { store, timers } = createStore({
+    async request(input) {
+      requests.push(input);
+      if (requests.length === 1) return new Promise(resolve => { release = resolve; });
+      return { ...RESULT([]), permissions: [], directoryPartial: true, approvalCheckedConversations: ["a"] };
+    },
+    subscribeApprovalChanges(listener) { changed = listener; return () => {}; },
+  });
+  t.after(store.stop);
+  const started = store.start();
+  await new Promise(setImmediate);
+  changed();
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  release({ ...RESULT([]), permissions: [approval] });
+  await started;
+  await store.idle();
+  assert.deepEqual(requests, [undefined, { fresh: true, knownApprovalIds: ["a"] }]);
+  const snapshot = store.getSnapshot();
+  assert.deepEqual(snapshot.permissions, []);
+  assert.equal(badges.countUnansweredQuestions(snapshot.rows, snapshot.workspaces, snapshot.permissions).total, 0);
 });
 
 test("a failed refresh keeps the last rows and marks them stale instead of zeroing", async () => {
@@ -368,7 +454,7 @@ test("a visible turn end scans with a fresh directory", async () => {
   store.stop();
 });
 
-test("a child or background agent turn end does not spend a scan", async () => {
+test("a foreground child turn end spends a scan even when the reply carries only its label", async () => {
   let requests = 0;
   let handler = null;
   const { store, timers } = createStore({
@@ -380,6 +466,7 @@ test("a child or background agent turn end does not spend a scan", async () => {
       list: async () => ({
         entries: [
           { agent: { id: "parent", workspaceId: "w1", status: "running" } },
+          // The real directory carries no `background: false`; the parent label is all it has.
           { agent: { id: "child", workspaceId: "w1", status: "running", labels: { "paseo.parent-agent-id": "parent" } } },
           { agent: { id: "bg", workspaceId: "w1", status: "running", background: true } },
         ],
@@ -392,11 +479,14 @@ test("a child or background agent turn end does not spend a scan", async () => {
   });
   await store.start();
   assert.equal(requests, 1);
-  handler({ kind: "upsert", agent: { id: "child", status: "idle", labels: { "paseo.parent-agent-id": "parent" } } });
   handler({ kind: "upsert", agent: { id: "bg", status: "idle", background: true } });
   timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
   await store.idle();
-  assert.equal(requests, 1, "a child or background turn is not a conversation's turn");
+  assert.equal(requests, 1, "a background helper's turn adds no scan");
+  handler({ kind: "upsert", agent: { id: "child", status: "idle", labels: { "paseo.parent-agent-id": "parent" } } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(requests, 2, "a foreground child can put a new question in the parent workspace");
   store.stop();
 });
 

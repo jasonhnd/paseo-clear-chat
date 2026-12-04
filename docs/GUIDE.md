@@ -68,9 +68,9 @@ The hint costs one daemon call per card open. The daemon keeps one copy of the d
 
 ## Question notifications and reminders
 
-When the latest reply of a conversation asks lettered questions and nothing you wrote follows it, Paseo can send one notification that names the conversation, counts the questions and gives the first question's title; pressing it opens that conversation. Several waiting conversations become one notification that names the one that has waited longest and counts the rest. The switch is **Notify me when a reply asks lettered questions**, in the **Answer card** card; it is on when no value is stored.
+When the latest reply of a conversation asks lettered questions and nothing you wrote follows it, Paseo can send one notification that names the conversation, counts the questions and gives the first question's title. Pressing it opens the **Answer queue** and highlights the named conversation when it is still listed. Several waiting conversations become one notification that names the one that has waited longest and counts the rest. The switch is **Notify me when a reply asks lettered questions**, in the **Answer card** card; it is on when no value is stored.
 
-If the reply is still unanswered 30 minutes after that first notification, Paseo sends one more; an optional second reminder follows at the two-hour mark. The reminder names the conversation that has waited longest, counts the others, and opens that conversation.
+If the reply is still unanswered 30 minutes after that first notification, Paseo sends one more; an optional second reminder follows at the two-hour mark. The reminder names the conversation that has waited longest, counts the others, and opens the **Answer queue**.
 
 The switches are **Remind me again after 30 minutes** (on when no value is stored), **And again after 2 hours** (off unless stored on), and **Quiet hours**, two local `HH:MM` fields. Quiet hours need both fields and a start that differs from the end; a window that starts after it ends crosses midnight. They hold reminders only: the first notification is always sent, and nothing is replayed when the window ends.
 
@@ -174,10 +174,10 @@ Days follow the clock of the page. The same message can fall on different dates 
 
 ## Install
 
-Clear Chat 0.19.1.1 needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it and keeps working with Clear Chat 0.18.2.1; on Paseo 0.15.x neither version runs, so stay on Clear Chat 0.15.4.x.
+Clear Chat 0.19.1.2 needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it and keeps working with Clear Chat 0.18.2.1; on Paseo 0.15.x neither version runs, so stay on Clear Chat 0.15.4.x.
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so Node.js and npm must be available there and the host must be able to reach the npm registry.
@@ -185,7 +185,7 @@ Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so
 To update an existing install to this version:
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.1.1 --yes
+paseo plugin update clear-chat --ref v0.19.1.2 --yes
 ```
 
 Open **Settings → Plugins → Clear Chat** and read the version line in the **Answer card** card. A directory install keeps the version information already in that directory, so it can show an older release. If the build carries no usable version, the line shows **Unknown**.
@@ -229,7 +229,7 @@ A Clear Chat version is the Paseo version it is built for, plus one more number 
 ## Upgrade and rollback
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.1.1 --yes
+paseo plugin update clear-chat --ref v0.19.1.2 --yes
 ```
 
 An update keeps the settings file, the message archive, the decision ledger and `question-notifications.json`. This release adds no data file and no setting: both new features live on the card, and the settings page and its switches are unchanged. The answer draft can now carry an optional `multi` record that keeps a hand-set **Multiple** switch per question, and a decision an optional `letters` array; both are optional, so a draft or record written before this release still loads. A draft entry that is damaged or of an unknown shape is still ignored when the settings are read and stays in the file until the next write; the other drafts and preferences load.
@@ -248,7 +248,7 @@ The page heading is **Clear Chat**; the first settings card is titled **Answer c
 |---|---|
 | Show an answer card under replies that ask lettered questions | On when no value is stored. A stored value still wins. The note under the switch says to reload the chat to update existing replies. |
 | Hold sends for 5 seconds so you can undo | On when no value is stored. **Send** holds the answer for five seconds with **Undo** and **Send now**. Turning it off sends at once; turning it off while a countdown is running does not cancel that countdown. |
-| Notify me when a reply asks lettered questions | On when no value is stored. Paseo sends one notification when a reply is waiting for an answer; opening it shows that conversation. Only the latest reply of a conversation is checked. |
+| Notify me when a reply asks lettered questions | On when no value is stored. Paseo sends one notification when a reply is waiting for an answer. Opening it shows the **Answer queue**. Only the latest reply of a conversation is checked. |
 | Show unanswered counts in the sidebar | On when no value is stored. A badge on each workspace row and a total on the **What I said** row, counting waiting conversations; hidden at zero. Turning it off hides both; the minute scan stops only while the unanswered list is not open. |
 | Show what led to the question above the card | On when no value is stored. Two grey lines above the question: your last message, and the turn's tool calls, files edited and plan. The compact sheet shows the last message only. |
 | Show whether the agent picked up my answer | On when no value is stored. A receipt where the answer button was: sent, picked up at a time, no new activity for ten minutes, or the agent's error or closed state. |
@@ -387,7 +387,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 
 **Why can’t I find an older message in search?** The search reads the archive and the conversations Hermes still has. A conversation whose timeline stopped before its beginning is named at the top of the results, and its older messages may be missing; a month kept as counts only cannot be searched at all. Both cases are named above the results rather than shown as `No matches`.
 
-**Why did a question notification appear?** An agent reply that asks lettered questions is waiting for your answer, and nothing you wrote follows it. Clear Chat asks Paseo for one notification; opening it shows that conversation. The switch is **Notify me when a reply asks lettered questions** on the settings page, and it is on when no value is stored.
+**Why did a question notification appear?** An agent reply that asks lettered questions is waiting for your answer, and nothing you wrote follows it. Clear Chat asks Paseo for one notification. Opening it shows the **Answer queue**. The switch is **Notify me when a reply asks lettered questions** on the settings page, and it is on when no value is stored.
 
 **Why did two notifications appear for one reply?** Paseo has its own **Agent finished** notice, with its own preferences. Clear Chat cannot read or change them and does not suppress that notice. If it is on, a reply that asks questions can raise a generic banner and this one.
 
@@ -402,7 +402,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 | Problem | What to do |
 |---|---|
 | Installing through the Cafe plugin fails. | Retry with the Paseo CLI command in [Install](#install), using the same repository and release ref. Clear Chat installs its dependencies with `npm ci --include=dev --ignore-scripts`, so Node.js and npm must be available on the daemon host, and its network must reach the npm registry. If you manage the checkout yourself, run `npm ci --include=dev --ignore-scripts` there before retrying. |
-| Installation stops because the plugin needs a newer Paseo version. | Clear Chat 0.19.1.1 needs Paseo 0.18.0 or newer on the daemon host. A 0.17.6 daemon answers `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` On Paseo 0.16 or 0.17, stay on Clear Chat 0.18.2.1; on Paseo 0.15.x, stay on Clear Chat 0.15.4.x. For older hosts, see the [Install](#install) section. |
+| Installation stops because the plugin needs a newer Paseo version. | Clear Chat 0.19.1.2 needs Paseo 0.18.0 or newer on the daemon host. A 0.17.6 daemon answers `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` On Paseo 0.16 or 0.17, stay on Clear Chat 0.18.2.1; on Paseo 0.15.x, stay on Clear Chat 0.15.4.x. For older hosts, see the [Install](#install) section. |
 | No notification appears for a reply that asks questions. | Check the switch on the settings page, then check that the reply is the latest one in its conversation, that nothing you wrote follows it, and that the conversation had activity in the last seven days. A visible window already focused on that conversation suppresses the banner, and Paseo must be running with notifications allowed. A conversation outside the 40 most recently active ones is checked when it becomes active again. |
 | Two notifications appear for one question reply. | Paseo’s own **Agent finished** notice is on as well as Clear Chat’s question notification. Clear Chat cannot read or change Paseo’s notification preferences. |
 | Clear Chat says it requires plugin RPC, a settings screen, settings registration, and a request handler. | Update Paseo on the daemon host and in every connected app, then reload Clear Chat. The Paseo version Clear Chat needs is declared in `paseo-plugin.json`. |
@@ -439,7 +439,7 @@ If the `beautiful-chat` settings folder does not exist, you never changed Beauti
 **2. Install**
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 **3. Check, then remove the old plugin**
