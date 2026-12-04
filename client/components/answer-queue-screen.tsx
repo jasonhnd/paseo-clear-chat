@@ -124,9 +124,14 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
       if (locked) return;
       setExpanded(true);
       setNotification({ agentId: notificationAgentId, key: notifiedRow ? rowKey(notifiedRow) : null });
-      const first = notifiedRow ?? next ?? null;
-      if (active && (!first || rowKey(first) !== activeKey)) cancelQueueSendHold(active.agentId, active.askedAt);
-      setActive(active && first && rowKey(first) === activeKey ? active : first);
+      if (notifiedRow) {
+        if (active && rowKey(notifiedRow) !== activeKey) cancelQueueSendHold(active.agentId, active.askedAt);
+        setActive(active && rowKey(notifiedRow) === activeKey ? active : notifiedRow);
+      } else if (!active) {
+        // The target is confirmed absent. Keep whatever card the reader picked (and any
+        // countdown on it); only an empty screen falls back to the oldest card.
+        setActive(next ?? null);
+      }
     } else if (!active && next) {
       setActive(next);
     }
