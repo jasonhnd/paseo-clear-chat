@@ -240,6 +240,14 @@
     "screenRefresh": "Refresh",
     "screenUntitled": "Untitled conversation",
     "screenOpenHint": "Opens the conversation",
+    "status": {
+      "waiting": "Waiting for me",
+      "working": "Working",
+      "holding": "Still holding",
+      "none": "None",
+      "checking": "Checking…",
+      "unavailable": "Not available"
+    },
     "unanswered": {
       "waiting": "Waiting for you ({{count}})",
       "collapseWaiting": "Collapse waiting list",

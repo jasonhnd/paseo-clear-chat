@@ -1445,7 +1445,7 @@ test("expanded approval shows exactly three actions and confirms a dangerous den
   let tree = await readyScreen(fixture);
   const row = fixture.one(tree, "my-messages-unanswered-approval");
   assert.doesNotMatch(fixture.h.text(row), /Run the example/);
-  row.props.onPress();
+  fixture.one(tree, "my-messages-approval-details-toggle").props.onPress();
   tree = fixture.draw();
   const details = fixture.one(tree, "my-messages-approval-details");
   assert.match(fixture.h.text(details), /Run the example\s+Second line/);
@@ -1488,7 +1488,7 @@ for (const [provider, response] of [
       navigation: { openAgent() {} },
     });
     const tree = await readyScreen(fixture);
-    fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+    fixture.one(tree, "my-messages-approval-details-toggle").props.onPress();
     const details = fixture.one(fixture.draw(), "my-messages-approval-details");
     const controls = fixture.h.nodes(details, node => node.props.accessibilityRole === "button");
     assert.deepEqual(controls.map(button => fixture.h.text(button)), ["Allow once", "Deny", "Open conversation"]);
@@ -1511,7 +1511,7 @@ test("a failed approval displays one short error and leaves the conversation ava
     navigation: { openAgent: input => opened.push(input) },
   });
   let tree = await readyScreen(fixture);
-  fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+  fixture.one(tree, "my-messages-approval-details-toggle").props.onPress();
   tree = fixture.draw();
   fixture.one(tree, "my-messages-approval-allow").props.onPress();
   await flush();
@@ -1574,7 +1574,7 @@ for (const fallback of ["actionless plan", "actionless question", "actionless mo
       navigation: { openAgent() {} },
     });
     let tree = await readyScreen(fixture);
-    fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+    fixture.one(tree, "my-messages-approval-details-toggle").props.onPress();
     tree = fixture.draw();
     assert.ok(fixture.one(tree, "my-messages-approval-open"));
     assert.equal(fixture.one(tree, "my-messages-approval-allow"), undefined);
@@ -1761,12 +1761,12 @@ test("a first read failure shows the failed sentence", async t => {
   assert.equal(fixture.one(tree, "my-messages-unanswered-scope"), undefined);
 });
 
-test("no rows and everything checked shows only the scan scope after the read", async t => {
+test("no rows and everything checked shows None and the scan scope after the read", async t => {
   const fixture = screenFixture(t, { unanswered: async () => unansweredResult([]) });
   assert.equal(fixture.one(fixture.draw(), "my-messages-unanswered-scope"), undefined, "the first read has not answered");
   const tree = await readyScreen(fixture);
   const block = fixture.one(tree, "my-messages-unanswered");
-  assert.equal(fixture.h.text(block), "Only conversations active in the last 7 days are checked");
+  assert.match(fixture.h.text(block), /^None\s*Only conversations active in the last 7 days are checked$/);
   assert.equal(fixture.one(tree, "my-messages-unanswered-scope-toggle"), undefined);
   assert.equal(fixture.one(tree, "my-messages-unchecked-recheck"), undefined);
 });

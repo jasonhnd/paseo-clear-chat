@@ -2,6 +2,7 @@ import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { approvalActionPair, type ApprovalAction, type PendingApprovalRow } from "../../shared/pending-approvals";
 import { approvalHandle, respondToPendingApproval, type ApprovalAgents } from "../approval-actions";
+import { AgentConversationIcon } from "./conversation-provider-icon";
 import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
@@ -33,7 +34,7 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
   const actions = agents && !parentRunning && pair && approvalHandle(agents, agentId) ? pair : null;
   const open = openAgent && (() => openAgent(agentId));
   const toggle = () => { setExpanded(value => !value); setConfirm(null); };
-  const mainPress = request && (!parent || !open) ? toggle : open;
+  const mainPress = open ?? (request ? toggle : undefined);
   const buttonStyle = { paddingVertical: compact ? 10 : 6, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: tokens.border };
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { ...body, color: tokens.foregroundMuted, fontSize: tokens.fs(12) };
@@ -68,19 +69,21 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
           accessibilityState={mainPress === toggle ? { expanded } : undefined}
           disabled={!mainPress}
           onPress={mainPress}
-          style={{ flex: 1, gap: 3, minHeight: compact ? 44 : undefined }}
+          style={{ flex: 1, minWidth: 0, gap: 3, minHeight: compact ? 44 : undefined }}
         >
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-            <Text style={{ ...muted, flex: 1 }} numberOfLines={expanded ? undefined : 1}>{conversation}</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <AgentConversationIcon agentId={agentId} />
+            <Text style={{ ...muted, flex: 1, minWidth: 0 }} numberOfLines={1}>{conversation}</Text>
             <Text style={waitLong ? { ...danger, fontWeight: "600" } : small}>{waitText}</Text>
           </View>
           <Text style={body} numberOfLines={1}>{label}</Text>
           {lead ? <Text style={muted}>{lead}</Text> : null}
         </Pressable>
-        {request && parent && open ? (
+        {request && open ? (
           <Pressable testID="my-messages-approval-details-toggle" accessibilityRole="button"
             accessibilityLabel={t("myMessages.unanswered.approvalDetails")} accessibilityState={{ expanded }}
-            style={buttonStyle} onPress={toggle}>
+            style={{ ...buttonStyle, minWidth: compact ? 44 : undefined, minHeight: compact ? 44 : undefined,
+              alignItems: "center", justifyContent: "center" }} onPress={toggle}>
             <Text style={body}>{expanded ? "▾" : "▸"}</Text>
           </Pressable>
         ) : null}

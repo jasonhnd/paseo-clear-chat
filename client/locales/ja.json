@@ -240,6 +240,14 @@
     "screenRefresh": "更新",
     "screenUntitled": "無題の会話",
     "screenOpenHint": "会話を開きます",
+    "status": {
+      "waiting": "私の対応待ち",
+      "working": "作業中",
+      "holding": "バックグラウンドで実行中",
+      "none": "なし",
+      "checking": "確認中…",
+      "unavailable": "利用できません"
+    },
     "unanswered": {
       "waiting": "対応待ち（{{count}}）",
       "collapseWaiting": "対応待ち一覧を閉じる",

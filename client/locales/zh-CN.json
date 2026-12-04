@@ -240,6 +240,14 @@
     "screenRefresh": "刷新",
     "screenUntitled": "未命名对话",
     "screenOpenHint": "打开对话",
+    "status": {
+      "waiting": "等我处理",
+      "working": "正在工作",
+      "holding": "后台仍在运行",
+      "none": "没有",
+      "checking": "正在检查…",
+      "unavailable": "不可用"
+    },
     "unanswered": {
       "waiting": "等你处理（{{count}}）",
       "collapseWaiting": "收起待处理列表",

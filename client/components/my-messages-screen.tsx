@@ -14,6 +14,7 @@ import type { MyMessagesComposerHost } from "../my-messages-actions";
 import { createMyMessagesSearch } from "../my-messages-search";
 import { MyMessagesCalendarScreen } from "./my-messages-calendar-screen";
 import { MyMessagesTodayScreen } from "./my-messages-today-screen";
+import { ConversationProviderCatalog } from "./conversation-provider-icon";
 
 type TodayFeed = ReturnType<typeof createMyMessagesScreenFeed>;
 type CalendarFeed = ReturnType<typeof createMyMessagesCalendarFeed>;
@@ -85,18 +86,20 @@ export function MyMessagesScreen(props: Props) {
     retry: () => session.current?.retry(),
   }), []);
 
-  if (!history.available || snapshot.mode === "fallback") {
-    return <MyMessagesTodayScreen {...props} feed={props.feed} />;
-  }
   return (
-    <MyMessagesCalendarScreen
-      {...props}
-      snapshot={snapshot}
-      actions={actions}
-      search={search}
-      searchAvailable={history.searchAvailable}
-      unansweredFeed={unansweredFeed}
-      approvalAgents={agents}
-    />
+    <ConversationProviderCatalog hostId={host.id}>
+      {!history.available || snapshot.mode === "fallback"
+        ? <MyMessagesTodayScreen {...props} feed={props.feed}
+            unansweredFeed={history.unansweredAvailable ? unansweredFeed : undefined} />
+        : <MyMessagesCalendarScreen
+            {...props}
+            snapshot={snapshot}
+            actions={actions}
+            search={search}
+            searchAvailable={history.searchAvailable}
+            unansweredFeed={unansweredFeed}
+            approvalAgents={agents}
+          />}
+    </ConversationProviderCatalog>
   );
 }

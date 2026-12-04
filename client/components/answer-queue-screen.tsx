@@ -14,6 +14,7 @@ import {
 import { useEnhancerPreferences } from "../preferences";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { OptionCard } from "./option-card";
+import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 
 const rowKey = (row: UnansweredQuestionRow) => JSON.stringify([row.agentId, row.askedAt, row.replyText]);
@@ -104,7 +105,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
 
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
   const muted = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
-  return <View testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
+  const content = <View testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
     <View style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
         <Pressable testID="answer-queue-list-toggle" accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={touch}>
@@ -117,7 +118,10 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
       {notified ? <Text testID="answer-queue-target" style={muted}>{t("answerQueue.notification", { title: titleFor(notified) })}</Text> : null}
       {expanded && rows.length > 0 ? <ScrollView testID="answer-queue-list" style={{ flexGrow: 0, maxHeight: layout.compact ? 108 : 160, flexShrink: 0 }}>
         {rows.map(row => <View key={rowKey(row)} testID="answer-queue-row" accessibilityState={{ selected: active !== null && rowKey(row) === rowKey(active) }} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 10 }}>
-          <Text style={{ ...body, fontWeight: row.agentId === params.agentId ? "700" : "400" }} numberOfLines={1}>{titleFor(row)}</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <AgentConversationIcon agentId={row.agentId} />
+            <Text style={{ ...body, flex: 1, minWidth: 0, fontWeight: row.agentId === params.agentId ? "700" : "400" }} numberOfLines={1}>{titleFor(row)}</Text>
+          </View>
           {row.firstQuestionTitle ? <Text style={muted} numberOfLines={1}>{row.firstQuestionTitle}</Text> : null}
         </View>)}
       </ScrollView> : null}
@@ -136,6 +140,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
         </Text> : null}
     </View>
   </View>;
+  return <ConversationProviderCatalog hostId={host.id}>{content}</ConversationProviderCatalog>;
 }
 
 type CardLoad =
