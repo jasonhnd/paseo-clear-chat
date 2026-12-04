@@ -132,6 +132,14 @@ One store per client serves every workspace row badge, the "What I said" sidebar
 
 Known limits: a conversation the RPC could not check is named in `unchecked`; its last known row stays and the snapshot is marked stale, which the **Unanswered questions** list shows while the badge and the total cannot. The workspace badge is a `WorkspaceRowBadge`, which has no press handler in plugin 0.18.2, so it does not open the list (the sidebar row itself does); and a directory page that omits an agent keeps that agent's last known workspace mapping. The 40-conversation cap belongs to the separate question-notification scan, not to this RPC.
 
+### Pending approvals
+
+The waiting list and sidebar also include live, top-level agents with pending host permissions, even while the host reports them as running. Approvals do not expire at the question activity cutoff. The directory walk still has its page and time limits and preserves known approvals for agents it could not check. A question and an approval can both have a row, but the badges and list heading count their conversation once.
+
+Approval rows come from snapshots, not the timeline. An empty or absent request list can still be waiting if the host reports permission attention. The RPC projects only the conversation, its workspace, a safe tool name when available, and the host's permission attention time. A wait time is shown only when the attention reason is `permission`; a timestamp left by a finished or failed turn belongs to that turn, so any other reason reads as unknown. Hosts through 0.18 do not stamp permission attention, so their wait time is usually unknown. The row opens the conversation without responding to the request. The permission hooks invalidate the cached snapshot and signal a refresh. Agent updates and polling cover hosts without the hooks.
+
+Approval notifications are separately opt-in and only announce new permission hooks. They use the stored interface language and open the host conversation. Their deduplication key contains a hash of the agent and request IDs. No approval data is persisted by the plugin. Before 0.19 the hook payload omits `background`, so the plugin reads that one agent by id and stays quiet for a background assistant; if that read fails, the notification may still include one.
+
 ## Decision week
 
 The **Only decisions** row on the What I said screen also carries a **This week** switch. It opens the local Monday–Sunday ledger in the day-list column: a week line, the week's decisions grouped by day and then by conversation, and the week's count. The arrows move one week at a time; the next arrow is disabled on the current week, so a future week is never shown, and opening the view always lands on the current week. A row opens its conversation the same way a day's decision card does and keeps that card's own copy control.

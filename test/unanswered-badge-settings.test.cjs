@@ -4,9 +4,9 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
 const LABELS = {
-  en: "Show unanswered counts in the sidebar",
-  "zh-CN": "在侧栏显示未回答的题数",
-  ja: "未回答の質問数をサイドバーに表示",
+  en: "Show waiting counts in the sidebar",
+  "zh-CN": "在侧栏显示待处理数量",
+  ja: "対応待ちの件数をサイドバーに表示",
 };
 
 /** A revision-checked in-memory settings host, like the real settings RPC. */
@@ -39,8 +39,8 @@ test("the sidebar count switch is on by default", () => {
 test("every locale carries the sidebar count copy", () => {
   for (const locale of ["en", "zh-CN", "ja"]) {
     const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
-    assert.equal(resources.settings.unansweredCounts.label, LABELS[locale], `${locale}: settings label`);
-    for (const key of ["itemTitle", "workspace", "workspaceOne", "sidebar", "sidebarOne"]) {
+    assert.equal(resources.settings.unansweredCounts.waitingLabel, LABELS[locale], `${locale}: settings label`);
+    for (const key of ["waitingItemTitle", "waiting", "waitingOne", "workspace", "workspaceOne", "sidebar", "sidebarOne"]) {
       assert.equal(typeof resources.unansweredBadge[key], "string", `${locale}: unansweredBadge.${key}`);
     }
   }

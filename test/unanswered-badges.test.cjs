@@ -88,7 +88,54 @@ test("starting one shared store asks the daemon once however many badges subscri
   store.stop();
 });
 
-test("a failed refresh keeps the last rows and marks them stale instead of zeroing", async () => {
+test("a permission hook or snapshot change refreshes even when the agent stays running", async t => {
+  let permissions = [];
+  let update;
+  let changed;
+  const requests = [];
+  const { store, timers } = createStore({
+    request: async options => { requests.push(options); return { ...RESULT([]), permissions }; },
+    subscribeApprovalChanges(listener) { changed = listener; return () => { changed = null; }; },
+    agents: { subscribe(listener) { update = listener; return () => {}; } },
+  });
+  t.after(store.stop);
+  await store.start();
+  permissions = [{ agentId: "a", workspaceId: "w1", since: null, toolName: "Shell", title: "Run" }];
+  changed();
+  update({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "running", pendingPermissions: [{ name: "Shell" }] } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.deepEqual(store.getSnapshot().permissions, permissions);
+  permissions = [];
+  update({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "running", pendingPermissions: [] } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.deepEqual(store.getSnapshot().permissions, []);
+  assert.deepEqual(requests, [undefined, { fresh: true }, { fresh: true }], "hook and agent updates share one refresh");
+  store.stop();
+  assert.equal(changed, null);
+});
+
+test("a removed agent refreshes when it had an approval, matching the host's agentId field", async t => {
+  let permissions = [{ agentId: "a", workspaceId: "w1", since: null, toolName: "Shell", title: "Run" }];
+  let update;
+  const requests = [];
+  const { store, timers } = createStore({
+    request: async () => { requests.push(1); return { ...RESULT([]), permissions }; },
+    agents: { subscribe(listener) { update = listener; return () => {}; } },
+  });
+  t.after(store.stop);
+  await store.start();
+  assert.equal(requests.length, 1);
+  permissions = [];
+  update({ kind: "remove", agentId: "a" });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(requests.length, 2, "the host names the removed agent agentId, not id");
+  assert.deepEqual(store.getSnapshot().permissions, []);
+});
+
+test("a failed refresh keeps the last rows and marks them stale instead of zeroing", async t => {
   let fail = false;
   let requests = 0;
   const { store } = createStore({

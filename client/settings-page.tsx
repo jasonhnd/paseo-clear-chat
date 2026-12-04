@@ -337,8 +337,16 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           tokens={tokens}
         />
         <ToggleRow
-          title={t("settings.unansweredCounts.label")}
-          description={t("settings.unansweredCounts.description")}
+          title={t("settings.approvalNotifications.label")}
+          description={t("settings.approvalNotifications.description")}
+          value={preferences.showApprovalNotifications === true}
+          onChange={(showApprovalNotifications) => updateEnhancerPreferences({ showApprovalNotifications })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
+          title={t("settings.unansweredCounts.waitingLabel")}
+          description={t("settings.unansweredCounts.waitingDescription")}
           value={preferences.showUnansweredCounts !== false}
           onChange={(showUnansweredCounts) => updateEnhancerPreferences({ showUnansweredCounts })}
           tokens={tokens}

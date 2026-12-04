@@ -631,8 +631,7 @@ test("the scan asks for live conversations and stops the walk at the window edge
       ref() { return { timeline: { async refetch() { return tail([]); } } }; },
     },
   };
-  const handler = unansweredHandler({ now: () => NOW, cache: false });
-  const answer = await handler({}, { paseo });
+  const answer = await serverModule.scanUnansweredQuestions({ paseo, now: () => NOW, cache: false, budgetMs: 1500 });
   assert.equal(calls, 1, "a page older than seven days ends the walk");
   assert.equal(answer.directoryPartial, false);
   assert.deepEqual(answer.rows, []);
@@ -1120,6 +1119,43 @@ test("pressing a row opens its conversation with the host id", async t => {
   const row = fixture.all(tree, "my-messages-unanswered-row")[0];
   row.props.onPress();
   assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
+});
+
+test("approval rows show safe tool names and wait times, and only open their conversation", async t => {
+  const opened = [];
+  const approvals = [
+    { agentId: "agent-0", title: "Conversation 0", workspaceId: "w1", toolName: "Shell", since: NOW - 18 * MINUTE,
+      input: { command: "private command" }, description: "private description" },
+    { agentId: "agent-1", title: "Conversation 1", workspaceId: "w1", toolName: null, since: null },
+  ];
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([screenRow(0)], { permissions: approvals }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  const tree = await readyScreen(fixture);
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-toggle")), /Waiting for you \(2\)/);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1, "questions still have their own row");
+  const [known, fallback] = fixture.all(tree, "my-messages-unanswered-approval");
+  assert.match(fixture.h.text(known), /Approval needed · Shell/);
+  assert.match(fixture.h.text(known), /18 min/);
+  assert.doesNotMatch(fixture.h.text(known), /private/);
+  assert.match(fixture.h.text(fallback), /Wait time unavailable/);
+  assert.equal(fixture.all(known, "my-messages-unanswered-snooze").length, 0);
+  known.props.onPress();
+  assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
+});
+
+test("an approval stays visible without a question or a navigation API and cannot be acted on", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([], { unsupported: true, permissions: [
+      { agentId: "agent-0", title: null, workspaceId: null, toolName: null, since: null },
+    ] }),
+  });
+  const tree = await readyScreen(fixture);
+  const row = fixture.one(tree, "my-messages-unanswered-approval");
+  assert.ok(row);
+  assert.equal(row.props.disabled, true);
+  assert.equal(row.props.onPress, undefined);
 });
 
 test("a row with a workspace offers No more reminders today and stores the local day", async t => {

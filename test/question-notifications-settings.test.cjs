@@ -60,7 +60,7 @@ test("the settings page shows the question notification switch in every language
     const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
     assert.ok(h.text(tree).includes(label), `${locale}: ${label}`);
     const switches = h.nodes(tree, node => node.props.accessibilityRole === "switch");
-    assert.equal(switches.length, 9, `${locale}: nine switches`);
+    assert.equal(switches.length, 10, `${locale}: ten switches`);
     const question = switches.filter(node => node.props.accessibilityLabel === label);
     assert.equal(question.length, 1, `${locale}: the question switch`);
     assert.equal(question[0].props["aria-checked"], true, `${locale}: on by default`);
@@ -102,6 +102,31 @@ test("an explicit off reaches the host as a stored false", async () => {
   assert.equal(server.values.preferences.showQuestionNotifications, false);
   assert.equal(preferences.getEnhancerPreferences().showQuestionNotifications, false);
   h.dispose();
+});
+
+test("every locale shows a separate, default-off approval notification switch", async () => {
+  for (const locale of Object.keys(LABELS)) {
+    const server = host({ preferences: { showQuestionNotifications: false } });
+    const h = createToolHarness("web", { locale, settingsPage: true, presentationHost: { rpc: server.rpc } });
+    try {
+      await new Promise(setImmediate);
+      const Page = h.load("client/settings-page.tsx").ClearChatSettingsPage;
+      const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
+      const { settings } = require(`../client/locales/${locale}.json`);
+      const [approval] = h.nodes(tree, node => node.props.accessibilityRole === "switch"
+        && node.props.accessibilityLabel === settings.approvalNotifications.label);
+      assert.ok(approval, locale);
+      assert.equal(approval.props["aria-checked"], false, locale);
+      assert.ok(h.text(tree).includes(settings.approvalNotifications.description), locale);
+      approval.props.onPress();
+      await new Promise(setImmediate);
+      assert.equal(server.values.preferences.showApprovalNotifications, true, locale);
+      assert.equal(server.values.preferences.showQuestionNotifications, false, locale);
+    } finally {
+      h.unmount();
+      h.dispose();
+    }
+  }
 });
 
 test("the stored interface language is mapped to the three notification languages", () => {

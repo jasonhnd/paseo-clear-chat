@@ -5,6 +5,7 @@ import type {
   UnansweredQuestionsResult,
 } from "../shared/unanswered-questions";
 import { visibleUnansweredRows, sortUnansweredRows, type UnansweredCardKey } from "../shared/unanswered-questions";
+import { mergePendingApprovals, pendingApprovalFrom, type PendingApprovalRow } from "../shared/pending-approvals";
 import { listOptionSessions, optionSessionVersion, subscribeOptionSession } from "./option-session";
 import {
   areEnhancerPreferencesReady,
@@ -23,13 +24,14 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  * questions: one conversation is one, however many questions its reply asks. The "What I
  * said" block and every badge read the same number.
  *
- * 1. Source: the existing `history.unanswered` answer, unchanged. That method already
+ * 1. Source: the `history.unanswered` answer. That method
  *    decides what a waiting question is (latest reply asks lettered questions, the turn
  *    has ended, no human message after it, top-level conversation active in the last seven
  *    days). This module adds no question detection of its own. The two client-only
  *    exclusions the "What I said" block applies - a card dismissed with "Not options" and
  *    a card whose send is counting down or in flight - apply here too, so both surfaces
- *    agree while the page is open.
+ *    agree while the page is open. Permission approvals come from agent snapshots and are
+ *    independent of answer-card state. A conversation with both still counts once.
  * 2. One shared source per client. The store below is created once at client registration;
  *    every workspace row badge, the sidebar row and any other reader subscribe to its
  *    snapshot. Rendering N badges never costs N RPC calls. A partial answer never replaces
@@ -60,7 +62,7 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  *
  * Known limits, all inherited from the shared list unless noted:
  *
- * - Only the seven-day activity window is counted; an older waiting reply is not.
+ * - Only the seven-day activity window is counted for replies, not for pending approvals.
  * - The RPC reads candidates within its 1.5-second budget and four read lanes. A
  *   conversation it could not check (budget, a hung read, a capped page) is named in
  *   `unchecked`; its last known row is kept and marked stale. Unlike the separate
@@ -86,11 +88,18 @@ export interface UnansweredBadgeAgentEntry {
   readonly status?: string;
   readonly background?: boolean;
   readonly labels?: Readonly<Record<string, string>>;
+  readonly archivedAt?: string | null;
+  readonly requiresAttention?: boolean;
+  readonly attentionReason?: string | null;
+  readonly attentionTimestamp?: string | null;
+  readonly pendingPermissions?: readonly { name?: string }[];
 }
 
 export interface UnansweredBadgeAgentUpdate {
   readonly kind?: string;
   readonly agent?: UnansweredBadgeAgentEntry;
+  /** The real host names the removed agent `agentId`; `id` only exists on an entry. */
+  readonly agentId?: string;
 }
 
 /**
@@ -108,6 +117,7 @@ export interface UnansweredBadgeAgentDirectory {
 export interface UnansweredBadgeSnapshot {
   /** The last good rows. Empty before the first answer and when the host has no method. */
   readonly rows: readonly UnansweredQuestionRow[];
+  readonly permissions: readonly PendingApprovalRow[];
   /** Conversations the last answer could not check; their last known rows are in `rows`. */
   readonly unchecked: readonly UnansweredConversation[];
   /** The directory listing behind the last answer was short. */
@@ -122,6 +132,7 @@ export interface UnansweredBadgeSnapshot {
 
 const EMPTY_SNAPSHOT: UnansweredBadgeSnapshot = Object.freeze({
   rows: Object.freeze([]) as readonly UnansweredQuestionRow[],
+  permissions: Object.freeze([]),
   unchecked: Object.freeze([]) as readonly UnansweredConversation[],
   directoryPartial: false,
   workspaces: new Map<string, string>(),
@@ -144,16 +155,21 @@ export interface UnansweredBadgeCounts {
 export function countUnansweredQuestions(
   rows: readonly UnansweredQuestionRow[],
   workspaces: ReadonlyMap<string, string>,
+  permissions: readonly PendingApprovalRow[] = [],
 ): UnansweredBadgeCounts {
   const byWorkspace = new Map<string, number>();
-  let total = 0;
+  const waiting = new Map<string, string | null | undefined>();
   for (const row of rows) {
-    total += 1;
-    const workspaceId = workspaces.get(row.agentId);
+    waiting.set(row.agentId, workspaces.get(row.agentId));
+  }
+  for (const approval of permissions) {
+    waiting.set(approval.agentId, approval.workspaceId ?? workspaces.get(approval.agentId));
+  }
+  for (const workspaceId of waiting.values()) {
     if (!workspaceId) continue;
     byWorkspace.set(workspaceId, (byWorkspace.get(workspaceId) ?? 0) + 1);
   }
-  return { total, byWorkspace };
+  return { total: waiting.size, byWorkspace };
 }
 
 /**
@@ -228,6 +244,7 @@ export interface UnansweredBadgeStoreOptions {
    */
   request: (options?: { fresh?: boolean }) => Promise<UnansweredQuestionsResult>;
   agents?: UnansweredBadgeAgentDirectory | null;
+  subscribeApprovalChanges?: (listener: () => void) => () => void;
   /** The switch, read at every decision; defaults to the stored preference. */
   isEnabled?: () => boolean;
   subscribeEnabled?: (listener: () => void) => () => void;
@@ -314,6 +331,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   /** A turn ended while the page was hidden; the next visible moment scans once. */
   let pendingVisibleRefresh = false;
   let stopAgentEvents: (() => void) | null = null;
+  let stopApprovalEvents: (() => void) | undefined;
   let directorySubscription: { release?: () => Promise<void> } | null = null;
   let stopEnabledListener: () => void = () => {};
   let stopVisibilityListener: () => void = () => {};
@@ -333,12 +351,14 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     workspaces: ReadonlyMap<string, string>,
     stale: boolean,
     unsupported: boolean,
+    permissions: readonly PendingApprovalRow[] = snapshot.permissions,
   ): void {
     if (rows === snapshot.rows && unchecked === snapshot.unchecked
+      && permissions === snapshot.permissions
       && directoryPartial === snapshot.directoryPartial
       && workspaces === snapshot.workspaces
       && stale === snapshot.stale && unsupported === snapshot.unsupported) return;
-    snapshot = Object.freeze({ rows, unchecked, directoryPartial, workspaces, stale, unsupported });
+    snapshot = Object.freeze({ rows, permissions, unchecked, directoryPartial, workspaces, stale, unsupported });
     for (const listener of [...listeners]) listener();
   }
 
@@ -353,10 +373,10 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
    */
   function resetForCatchUp(): void {
     scanActive = true;
-    emit([], [], false, snapshot.workspaces, false, snapshot.unsupported);
+    emit([], [], false, snapshot.workspaces, false, snapshot.unsupported, []);
   }
 
-  function scheduleTurnEnd(): void {
+  function scheduleFreshScan(): void {
     if (turnEndTimer !== null || stopped) return;
     turnEndTimer = timers.set(() => {
       turnEndTimer = null;
@@ -376,7 +396,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     // A host with the stream is driven by the stream; listing every minute would otherwise
     // schedule a redundant scan right after the scan that observed the same change.
     if (previous === "running" && status !== "running" && (fromStream || !hasAgentStream)) {
-      scheduleTurnEnd();
+      scheduleFreshScan();
     }
   }
 
@@ -390,6 +410,11 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     // A child or background agent's turn is not a conversation's turn: the unanswered list
     // never includes it, so its end must not spend a whole scan.
     if (agent.background === true || agent.labels?.["paseo.parent-agent-id"]) return;
+    const known = snapshot.permissions.find(row => row.agentId === agent.id);
+    const approval = pendingApprovalFrom(agent);
+    if (Boolean(known) !== Boolean(approval)
+      || (known && approval && (known.toolName !== approval.toolName || known.since !== approval.since
+        || known.workspaceId !== approval.workspaceId))) scheduleFreshScan();
     if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
   }
 
@@ -397,6 +422,9 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     if (stopAgentEvents !== null || stopped || !agents?.subscribe) return;
     try {
       const stop = agents.subscribe(update => {
+        if (update?.kind === "remove" && snapshot.permissions.some(row => row.agentId === update.agentId)) {
+          scheduleFreshScan();
+        }
         if (update?.kind !== "upsert" || !update.agent) return;
         noteAgent(update.agent);
       });
@@ -440,6 +468,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       for (const [agentId, workspaceId] of directory.value) workspaces.set(agentId, workspaceId);
     }
     let rows = snapshot.rows;
+    let permissions = snapshot.permissions;
     let unchecked = snapshot.unchecked;
     let directoryPartial = snapshot.directoryPartial;
     let stale = false;
@@ -456,11 +485,14 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
           return;
         }
         if (generatedAt !== null) lastAnswerAt = generatedAt;
+        permissions = mergePendingApprovals(permissions, result.permissions,
+          result.approvalCheckedConversations, result.directoryPartial);
         unsupported = result.unsupported === true;
         if (unsupported) {
           rows = [];
           unchecked = [];
-          directoryPartial = false;
+          directoryPartial = result.permissions !== undefined && result.directoryPartial;
+          stale = directoryPartial;
         } else {
           const merged = mergeUnansweredAnswer(snapshot.rows, result);
           rows = merged.rows;
@@ -476,7 +508,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       // A failed refresh keeps the last counts visible; the next scan retries.
       stale = true;
     }
-    emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported);
+    emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported, permissions);
   }
 
   function refresh(options?: { fresh?: boolean }): Promise<void> {
@@ -588,6 +620,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     // Listen before the first listing so a turn that ends during it is not lost. A host that
     // only delivers updates while its own list stream is held still needs the listing below.
     attachAgentEvents();
+    stopApprovalEvents = options.subscribeApprovalChanges?.(scheduleFreshScan);
     const first = scanActive ? refresh() : Promise.resolve();
     arm();
     return first;
@@ -630,6 +663,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     stopVisibilityListener = () => {};
     stopAgentEvents?.();
     stopAgentEvents = null;
+    stopApprovalEvents?.();
     const subscription = directorySubscription;
     directorySubscription = null;
     if (subscription?.release) void subscription.release().catch(() => {});
@@ -720,9 +754,9 @@ export function useUnansweredWorkspaceCount(workspaceId: string): number {
   const error = useEnhancerPreferencesError();
   const sessionVersion = useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
   return React.useMemo(() => {
-    if (!countsAllowed(preferences, error) || snapshot.unsupported) return 0;
+    if (!countsAllowed(preferences, error)) return 0;
     const rows = countableUnansweredRows(snapshot.rows);
-    return countUnansweredQuestions(rows, snapshot.workspaces).byWorkspace.get(workspaceId) ?? 0;
+    return countUnansweredQuestions(rows, snapshot.workspaces, snapshot.permissions).byWorkspace.get(workspaceId) ?? 0;
   }, [snapshot, preferences, error, sessionVersion, workspaceId]);
 }
 
@@ -733,7 +767,7 @@ export function useUnansweredTotalCount(): number {
   const error = useEnhancerPreferencesError();
   const sessionVersion = useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
   return React.useMemo(() => {
-    if (!countsAllowed(preferences, error) || snapshot.unsupported) return 0;
-    return countUnansweredQuestions(countableUnansweredRows(snapshot.rows), snapshot.workspaces).total;
+    if (!countsAllowed(preferences, error)) return 0;
+    return countUnansweredQuestions(countableUnansweredRows(snapshot.rows), snapshot.workspaces, snapshot.permissions).total;
   }, [snapshot, preferences, error, sessionVersion]);
 }

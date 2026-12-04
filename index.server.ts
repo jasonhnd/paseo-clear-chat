@@ -5,10 +5,11 @@ import { archiveRecent } from "./server/background-archive";
 import { startArchiveScheduler } from "./server/archive-scheduler";
 import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
-import { invalidateUnansweredAnswerCache } from "./server/unanswered-questions";
+import { invalidatePendingApprovals, invalidateUnansweredAnswerCache } from "./server/unanswered-questions";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { questionNotificationStateFile } from "./server/question-notification-state";
+import { registerPendingApprovalHooks } from "./server/pending-approvals";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 
 export default function contribute(server: PluginServerContext) {
@@ -75,11 +76,15 @@ function registerServer(server: PluginServerContext) {
   }
   try {
     removeHooks.push(server.addHook("agent.archive.after", async (_event, context) => {
-      invalidateUnansweredAnswerCache(context.paseo);
+      invalidatePendingApprovals(context.paseo);
     }));
   } catch {
     // No archive hook on this host; the next scan still omits the archived conversation.
   }
+  const stopApprovalHooks = registerPendingApprovalHooks(server, async () => {
+    const state = await settings.read();
+    return state.status === "ready" ? state.values.preferences : null;
+  });
   // Scheduling only: nothing is read while the plugin is still starting, and a failure inside
   // a run is logged by the scheduler rather than thrown into the host.
   const scheduler = startArchiveScheduler({
@@ -92,6 +97,7 @@ function registerServer(server: PluginServerContext) {
   return () => {
     scheduler.stop();
     notifications.stop();
+    stopApprovalHooks();
     for (const removeHook of removeHooks) {
       try {
         removeHook();

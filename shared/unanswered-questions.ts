@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { questionTitles } from "./decision-ledger";
 import { parseOptionQuestions } from "./option-questions";
+import { pendingApprovalRowSchema } from "./pending-approvals";
 
 /**
  * "Unanswered questions" rules (v2).
@@ -255,8 +256,7 @@ export function unansweredTitlePreview(text: string, max: number = UNANSWERED_TI
  */
 export const unansweredQuestionsInputSchema = z.object({
   /**
-   * The caller just saw a turn end and needs the directory listed again: a reused snapshot
-   * can still say the agent is `running`, which would hide the reply that just finished.
+   * A turn or permission state changed and the caller needs a new directory snapshot.
    */
   fresh: z.boolean().optional(),
 });
@@ -283,6 +283,10 @@ export const unansweredConversationSchema = z.object({
 export const unansweredQuestionsResultSchema = z.object({
   /** Longest wait first. */
   rows: z.array(unansweredQuestionRowSchema),
+  /** One row per agent blocked on an approval, independent of its timeline or status. */
+  permissions: z.array(pendingApprovalRowSchema).optional(),
+  /** Agents examined for approvals when the directory is incomplete. */
+  approvalCheckedConversations: z.array(z.string()).optional(),
   /** Candidates the budget, a failed read or a stale page left unchecked. */
   unchecked: z.array(unansweredConversationSchema).default([]),
   /**
