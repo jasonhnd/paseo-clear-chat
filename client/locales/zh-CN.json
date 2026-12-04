@@ -159,6 +159,7 @@
     "screenUntitled": "未命名对话",
     "screenOpenHint": "打开对话",
     "unanswered": {
+      "subAgent": "子代理 · {{title}}",
       "title": "还没答的题（{{count}}）",
       "titleOne": "还没答的题（1）",
       "questions": "{{count}} 道题",

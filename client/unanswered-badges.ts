@@ -25,22 +25,25 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  *
  * 1. Source: the existing `history.unanswered` answer, unchanged. That method already
  *    decides what a waiting question is (latest reply asks lettered questions, the turn
- *    has ended, no human message after it, top-level conversation active in the last seven
- *    days). This module adds no question detection of its own. The two client-only
- *    exclusions the "What I said" block applies - a card dismissed with "Not options" and
- *    a card whose send is counting down or in flight - apply here too, so both surfaces
- *    agree while the page is open.
+ *    has ended, no human message after it, conversation active in the last seven days).
+ *    A top-level conversation counts on its own; a foreground child counts under its
+ *    parent and is labelled as a sub-agent. This module adds no question detection of its
+ *    own. The two client-only exclusions the "What I said" block applies - a card dismissed
+ *    with "Not options" and a card whose send is counting down or in flight - apply here
+ *    too, so both surfaces agree while the page is open.
  * 2. One shared source per client. The store below is created once at client registration;
  *    every workspace row badge, the sidebar row and any other reader subscribe to its
  *    snapshot. Rendering N badges never costs N RPC calls. A partial answer never replaces
  *    a good count with zero: rows of conversations the answer did not check stay, and only
  *    a conversation read successfully with no waiting reply loses its row.
- * 3. Workspace mapping: the daemon's rows carry no workspace id. The store reads the
+ * 3. Workspace mapping: a top-level row carries no workspace id, so the store reads the
  *    agent directory (`agents.list`) and maps each row's `agentId` through the agent's
- *    `workspaceId`. A row whose agent is not in that directory is counted in the sidebar
- *    total and in no workspace badge. Directory answers are merged, so a short page or a
- *    failed read never erases a mapping already known. Agents that move between workspaces
- *    are re-mapped when the directory or an `agent_update` says so.
+ *    `workspaceId`. A child row carries its parent's visible workspace instead, so it
+ *    counts there without a directory lookup. A row whose agent is not in that directory
+ *    is counted in the sidebar total and in no workspace badge. Directory answers are
+ *    merged, so a short page or a failed read never erases a mapping already known. Agents
+ *    that move between workspaces are re-mapped when the directory or an `agent_update`
+ *    says so.
  * 4. Refresh: once at start, at most once every `UNANSWERED_BADGE_REFRESH_MS` while the
  *    plugin is loaded, and once after a turn ends. A turn end is seen on the
  *    `agent_update` stream (`running` to any other status); several ends inside
@@ -85,6 +88,7 @@ export interface UnansweredBadgeAgentEntry {
   readonly workspaceId?: string;
   readonly status?: string;
   readonly background?: boolean;
+  readonly parentAgentId?: string | null;
   readonly labels?: Readonly<Record<string, string>>;
 }
 
@@ -147,9 +151,14 @@ export function countUnansweredQuestions(
 ): UnansweredBadgeCounts {
   const byWorkspace = new Map<string, number>();
   let total = 0;
+  const seen = new Set<string>();
   for (const row of rows) {
+    if (seen.has(row.agentId)) continue;
+    seen.add(row.agentId);
     total += 1;
-    const workspaceId = workspaces.get(row.agentId);
+    const workspaceId = row.parent
+      ? row.workspaceId
+      : workspaces.get(row.agentId);
     if (!workspaceId) continue;
     byWorkspace.set(workspaceId, (byWorkspace.get(workspaceId) ?? 0) + 1);
   }
@@ -172,7 +181,7 @@ export function countableUnansweredRows(
       pending.push({ agentId: row.agentId, at: row.askedAt });
     }
   }
-  return visibleUnansweredRows(rows, dismissed, pending);
+  return visibleUnansweredRows([...new Map(rows.map(row => [row.agentId, row])).values()], dismissed, pending);
 }
 
 export interface MergedUnansweredAnswer {
@@ -202,7 +211,7 @@ export function mergeUnansweredAnswer(
   const listed = !result.directoryPartial && Array.isArray(result.listedConversations)
     ? new Set(result.listedConversations)
     : null;
-  const merged: UnansweredQuestionRow[] = [...result.rows];
+  const merged: UnansweredQuestionRow[] = [...new Map(result.rows.map(row => [row.agentId, row])).values()];
   if (checked !== null) {
     for (const row of previous) {
       if (incomingIds.has(row.agentId) || checked.has(row.agentId)) continue;
@@ -387,10 +396,15 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       next.set(agent.id, agent.workspaceId);
       emit(snapshot.rows, snapshot.unchecked, snapshot.directoryPartial, next, snapshot.stale, snapshot.unsupported);
     }
-    // A child or background agent's turn is not a conversation's turn: the unanswered list
-    // never includes it, so its end must not spend a whole scan.
-    if (agent.background === true || agent.labels?.["paseo.parent-agent-id"]) return;
+    if (!canTrackTurn(agent)) return;
     if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
+  }
+
+  function canTrackTurn(agent: UnansweredBadgeAgentEntry): boolean {
+    // A foreground child can ask its own question now, so its turn end is a conversation's
+    // turn end too. Helpers stay out. The parent label is not used to skip: the real payload
+    // often carries only that label, never `background: false`.
+    return agent.background !== true;
   }
 
   function attachAgentEvents(): void {
@@ -419,7 +433,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
         const agent = entry?.agent;
         if (!agent?.id) continue;
         if (agent.workspaceId) found.set(agent.id, agent.workspaceId);
-        if (typeof agent.status === "string") noteStatus(agent.id, agent.status, false);
+        if (canTrackTurn(agent) && typeof agent.status === "string") noteStatus(agent.id, agent.status, false);
       }
       return found;
     } catch {

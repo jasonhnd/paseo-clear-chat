@@ -91,6 +91,93 @@ test("contribute() registers the pill for the conversation in front of the user"
   assert.equal(typeof contribution.button.behavior.Content, "function");
 });
 
+test("the focused child in a hidden workspace gets its own pill and receives the answer", async t => {
+  const recent = Date.now() - 1_000;
+  const composer = composerObject();
+  const sent = [];
+  const h = createToolHarness("web", {
+    addWorkspaceRowBadgeItem: () => () => {},
+    presentationHost: {
+      rpc: async contract => contract.name === "history.unanswered" ? {
+        rows: [{ agentId: "child", title: "API review", askedAt: recent, questionCount: 2,
+          firstQuestionTitle: "First?", parent: { agentId: "parent", title: "Planning" },
+          workspaceId: "parent-workspace", conversationWorkspaceId: "child-workspace" }],
+        unchecked: [], directoryPartial: false, unsupported: false, readMs: 0,
+      } : { status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } },
+    },
+    composers: selector => "focused" in selector || selector.agentId === "child" ? [composer] : [],
+    paseo: {
+      agents: {
+        list: async () => ({ entries: [{ agent: { id: "parent", workspaceId: "parent-workspace" } }] }),
+        ref: agentId => ({
+          send: async text => { sent.push({ agentId, text }); },
+          refresh: async () => ({ agent: { status: "idle", activeTurn: null } }),
+          timeline: {
+            refetch: async () => ({ entries: agentId === "child"
+              ? [{ ...replyEntry(recent, questions), agentId }]
+              : [], hasOlder: false }),
+            subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          },
+        }),
+      },
+    },
+  });
+  t.after(() => h.dispose());
+  const badges = h.load("client/unanswered-badges.ts");
+  await badges.unansweredBadgesReady();
+  await settle();
+  const live = h.composerPills.filter(record => !record.removed);
+  assert.deepEqual(live.map(({ contribution }) => [contribution.agentId, contribution.workspaceId]),
+    [["child", "child-workspace"]]);
+  const session = h.load("client/option-session.ts");
+  const agentId = live[0].contribution.agentId;
+  session.choose(agentId, 0, "A", recent);
+  session.choose(agentId, 1, "B", recent);
+  assert.equal(session.startSendHold(agentId, recent), true);
+  await session.sendHeldAnswer(agentId, recent);
+  assert.deepEqual(sent, [{ agentId: "child", text: "1A 2B" }]);
+});
+
+test("a hidden child composer still gets its pill when the counts are off and no list is mounted", async t => {
+  const recent = Date.now() - 1_000;
+  const composer = composerObject();
+  const h = createToolHarness("web", {
+    addWorkspaceRowBadgeItem: () => () => {},
+    presentationHost: {
+      rpc: async contract => contract.name === "history.unanswered" ? {
+        rows: [{ agentId: "child", title: "API review", askedAt: recent, questionCount: 2,
+          firstQuestionTitle: "First?", parent: { agentId: "parent", title: "Planning" },
+          workspaceId: "parent-workspace", conversationWorkspaceId: "child-workspace" }],
+        unchecked: [], directoryPartial: false, unsupported: false, readMs: 0,
+      } : { status: "ready", revision: "0", values: { preferences: { showUnansweredCounts: false }, legacyMigrated: true } },
+    },
+    composers: selector => "focused" in selector || selector.agentId === "child" ? [composer] : [],
+    paseo: {
+      agents: {
+        list: async () => ({ entries: [{ agent: { id: "parent", workspaceId: "parent-workspace" } }] }),
+        ref: agentId => ({
+          refresh: async () => ({ agent: { status: "idle", activeTurn: null } }),
+          timeline: {
+            refetch: async () => ({ entries: agentId === "child"
+              ? [{ ...replyEntry(recent, questions), agentId }]
+              : [], hasOlder: false }),
+            subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          },
+        }),
+      },
+    },
+  });
+  t.after(() => h.dispose());
+  const badges = h.load("client/unanswered-badges.ts");
+  await badges.unansweredBadgesReady();
+  await settle(12);
+  assert.deepEqual(badges.activeUnansweredBadgeSnapshot().rows.map(row => row.agentId), ["child"],
+    "the paused store was asked for one fresh answer");
+  const live = h.composerPills.filter(record => !record.removed);
+  assert.deepEqual(live.map(({ contribution }) => [contribution.agentId, contribution.workspaceId]),
+    [["child", "child-workspace"]]);
+});
+
 test("every language registers the same localized label", async t => {
   const expected = {
     en: ["Answer card · 0/2 answered · waiting 12 min", "0/2 · 12m"],

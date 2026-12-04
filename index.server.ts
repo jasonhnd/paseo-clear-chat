@@ -5,7 +5,9 @@ import { archiveRecent } from "./server/background-archive";
 import { startArchiveScheduler } from "./server/archive-scheduler";
 import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
-import { invalidateUnansweredAnswerCache } from "./server/unanswered-questions";
+import { invalidateUnansweredAnswerCache, invalidateUnansweredDirectory } from "./server/unanswered-questions";
+import type { UnansweredAgentPlacement } from "./server/history-conversations";
+import { noteAgentPlacement } from "./server/agent-placements";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { questionNotificationStateFile } from "./server/question-notification-state";
@@ -28,13 +30,15 @@ function registerServer(server: PluginServerContext) {
   // same time. The history reader is additive: on a host without the RPC surface this
   // registers nothing and the rest of the plugin starts unchanged.
   const archive = new HistoryArchive();
-  registerHistoryHandlers(server, { archive });
+  const agentPlacements = new Map<string, UnansweredAgentPlacement>();
+  registerHistoryHandlers(server, { archive, unansweredAgents: agentPlacements });
   // "Question notifications": the daemon watches for a reply that asks lettered questions and
   // sends one Paseo notification. It reads the same scan as the unanswered block, runs only
   // while the plugin is loaded, and never throws into the host. Settings are read per scan so
   // the switch and the interface language follow whatever the last client stored.
   const notifications = createQuestionNotifications({
     paseo: currentPaseo,
+    agentPlacements,
     readSettings: async () => {
       const state = await settings.read();
       return state.status === "ready" ? questionNotificationSettings(state.values.preferences) : null;
@@ -63,22 +67,32 @@ function registerServer(server: PluginServerContext) {
   try {
     removeHooks.push(server.addHook("agent.turn.after", async (event, context) => {
       rememberPaseo(context.paseo);
-      invalidateUnansweredAnswerCache(context.paseo);
-      // A child or background agent works for its parent conversation: its turn cannot ask
-      // the person a question of its own, so it must not add a scan.
       const agent = event?.agent;
-      if (agent && (agent.parentAgentId || agent.background)) return;
+      noteAgentPlacement(agentPlacements, agent);
+      if (agent?.parentAgentId || agent?.background) invalidateUnansweredDirectory(context.paseo);
+      else invalidateUnansweredAnswerCache(context.paseo);
+      if (agent?.background) return;
       notifications.scheduleSoon(agent?.id);
     }));
   } catch {
     // No lifecycle hooks on this host; the RPC path still remembers its own context.
   }
   try {
-    removeHooks.push(server.addHook("agent.archive.after", async (_event, context) => {
-      invalidateUnansweredAnswerCache(context.paseo);
+    removeHooks.push(server.addHook("agent.archive.after", async (event, context) => {
+      if (event?.agent?.id) agentPlacements.delete(event.agent.id);
+      invalidateUnansweredDirectory(context.paseo);
     }));
   } catch {
     // No archive hook on this host; the next scan still omits the archived conversation.
+  }
+  try {
+    removeHooks.push(server.addHook("agent.create.after", async (event, context) => {
+      noteAgentPlacement(agentPlacements, event?.agent);
+      rememberPaseo(context.paseo);
+      invalidateUnansweredDirectory(context.paseo);
+    }));
+  } catch {
+    // Turn hooks and directory labels still identify children when creation hooks are absent.
   }
   // Scheduling only: nothing is read while the plugin is still starting, and a failure inside
   // a run is logged by the scheduler rather than thrown into the host.
@@ -100,5 +114,6 @@ function registerServer(server: PluginServerContext) {
       }
     }
     forgetPaseo();
+    agentPlacements.clear();
   };
 }

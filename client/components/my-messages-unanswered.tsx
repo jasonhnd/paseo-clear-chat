@@ -1,6 +1,6 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
-import { unansweredTitlePreview } from "../../shared/unanswered-questions";
+import { unansweredTitlePreview, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { countableUnansweredRows } from "../unanswered-badges";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { currentTimers, nowMs } from "../my-messages-clock";
@@ -49,6 +49,41 @@ export function formatWaitText(t: Translate, at: number, now: number = nowMs()):
   if (age.unit === "minutes") return t("answerCard.waitedMinutes", { minutes: age.value });
   if (age.unit === "hours") return t("answerCard.waitedHours", { hours: age.value });
   return t("answerCard.waitedDays", { days: age.value });
+}
+
+interface DisplayRow {
+  agentId: string;
+  title: string | null;
+  row?: UnansweredQuestionRow;
+  depth: number;
+}
+
+/** A parent with no visible question supplies a heading, never a counted or pressable row. */
+function nestedUnansweredRows(rows: readonly UnansweredQuestionRow[]): DisplayRow[] {
+  const byId = new Map<string, DisplayRow>();
+  const children = new Map<string, DisplayRow[]>();
+  for (const row of rows) {
+    if (row.parent && !byId.has(row.parent.agentId)) {
+      byId.set(row.parent.agentId, { ...row.parent, depth: 0 });
+    }
+    byId.set(row.agentId, { agentId: row.agentId, title: row.title, row, depth: 0 });
+  }
+  for (const entry of byId.values()) {
+    const parentId = entry.row?.parent?.agentId;
+    if (!parentId) continue;
+    const siblings = children.get(parentId) ?? [];
+    if (siblings.length === 0) children.set(parentId, siblings);
+    siblings.push(entry);
+  }
+  const display: DisplayRow[] = [];
+  const append = (entry: DisplayRow, depth: number) => {
+    display.push({ ...entry, depth });
+    for (const child of children.get(entry.agentId) ?? []) append(child, depth + 1);
+  };
+  for (const entry of byId.values()) {
+    if (!entry.row?.parent) append(entry, 0);
+  }
+  return display;
 }
 
 export interface MyMessagesUnansweredProps {
@@ -154,8 +189,12 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     );
   }
 
-  const shown = showAll ? rows : rows.slice(0, UNANSWERED_VISIBLE_ROWS);
-  const hiddenCount = rows.length - shown.length;
+  // Build the nested view from every row first: a parent that has its own question must not
+  // become a heading just because its row is below the preview limit. The preview then cuts
+  // the display list, headings included, so expanding never draws the parent twice.
+  const display = nestedUnansweredRows(rows);
+  const shown = showAll ? display : display.slice(0, UNANSWERED_VISIBLE_ROWS);
+  const hiddenCount = display.length - shown.length;
   const today = localDateKey(displayNow);
   const snoozes = getEnhancerPreferences().questionNudgeSnoozes ?? [];
   const title = rows.length === 1
@@ -180,8 +219,15 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
       {open ? (
         <>
           <View style={{ gap: 6 }}>
-            {shown.map(row => {
-              const conversation = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
+            {shown.map(({ agentId, title, row, depth }) => {
+              const name = title?.trim() ? title : t("myMessages.screenUntitled");
+              if (!row) return (
+                <Text key={agentId} testID="my-messages-unanswered-parent" accessibilityRole="header"
+                  style={{ ...muted, fontWeight: "600", paddingHorizontal: 8 }} numberOfLines={1}>
+                  {name}
+                </Text>
+              );
+              const conversation = row.parent ? t("myMessages.unanswered.subAgent", { title: name }) : name;
               const firstQuestionFull = row.firstQuestionTitle.trim() || t("myMessages.unanswered.untitledQuestion");
               const firstQuestion = unansweredTitlePreview(firstQuestionFull);
               const countText = row.questionCount === 1
@@ -205,7 +251,8 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
                     if (openConversation) openConversation();
                     else onCopyFallback?.(firstQuestionFull);
                   }}
-                  style={{ paddingVertical: 7, paddingHorizontal: 8, borderRadius: 8, backgroundColor: tokens.surface0, gap: 3 }}
+                  style={{ paddingVertical: 7, paddingHorizontal: 8, borderRadius: 8, backgroundColor: tokens.surface0, gap: 3,
+                    ...(depth > 0 ? { marginStart: Math.min(depth, 3) * 12 } : {}) }}
                 >
                   <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
                     <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{conversation}</Text>
@@ -260,7 +307,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
               <Text style={body}>{t("myMessages.unanswered.more", { count: hiddenCount })}</Text>
             </Pressable>
           ) : null}
-          {showAll && rows.length > UNANSWERED_VISIBLE_ROWS ? (
+          {showAll && display.length > UNANSWERED_VISIBLE_ROWS ? (
             <Pressable
               testID="my-messages-unanswered-less"
               accessibilityRole="button"

@@ -15,6 +15,67 @@ function createHome(t) {
   return home;
 }
 
+test("the creation hook links a foreground child even when the agent list has no parent label", async t => {
+  const home = createHome(t);
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+  });
+  const server = createTsModules().load(join(repositoryRoot, "index.server.ts"));
+  const handlers = new Map();
+  const hooks = new Map();
+  const cleanup = server.default({
+    registerSettings: () => ({ read: async () => ({ status: "invalid" }) }),
+    handle(contract, handler) { handlers.set(contract.name, handler); },
+    addHook(name, handler) { hooks.set(name, handler); return () => {}; },
+  });
+  t.after(cleanup);
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const agent = (id, workspaceId, status) => ({
+    agent: { id, workspaceId, status, title: id, updatedAt: at, labels: {} },
+  });
+  const entries = [agent("parent", "parent-workspace", "running"), agent("child", "child-workspace", "idle")];
+  const paseo = {
+    agents: {
+      list: async ({ filter }) => ({ entries: filter.includeBackground ? entries : entries.slice(0, 1) }),
+      ref: id => ({
+        timeline: { refetch: async () => ({
+          entries: id === "child" ? [{
+            timestamp: at, seqStart: 1,
+            item: { type: "assistant_message", text: "**1) Deploy now?**\nA. Yes\nB. No\n\nRecommended: B" },
+          }] : [],
+          hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
+        }) },
+      }),
+    },
+  };
+  const rpc = handlers.get("history.unanswered");
+  assert.deepEqual((await rpc({}, { paseo })).rows, []);
+  await hooks.get("agent.create.after")({
+    agent: { id: "child", parentAgentId: "parent", background: false },
+  }, { paseo });
+  const { rows } = await rpc({}, { paseo });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].agentId, "child");
+  assert.equal(rows[0].workspaceId, "parent-workspace");
+  assert.equal(rows[0].parent.agentId, "parent");
+});
+
+test("the placement map keeps only the newest entries within its limit", () => {
+  const placementsModule = createTsModules().load(join(repositoryRoot, "server/agent-placements.ts"));
+  const placements = new Map();
+  const child = (id, background = false) => ({ id, parentAgentId: "parent", background });
+  placementsModule.noteAgentPlacement(placements, child("first"), 2);
+  placementsModule.noteAgentPlacement(placements, child("helper", true), 2);
+  assert.deepEqual([...placements.keys()], ["first", "helper"]);
+  placementsModule.noteAgentPlacement(placements, child("third"), 2);
+  assert.deepEqual([...placements.keys()], ["helper", "third"], "the oldest placement leaves at the limit");
+  placementsModule.noteAgentPlacement(placements, { id: "top", parentAgentId: null, background: false }, 2);
+  assert.deepEqual([...placements.keys()], ["helper", "third"], "a top-level foreground agent is not placement data");
+});
+
 test("stopping the plugin removes the hook, clears the timer and forgets the handle", async t => {
   const home = createHome(t);
   const previousHome = process.env.PASEO_HOME;
@@ -60,13 +121,12 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
     },
   });
 
-  assert.deepEqual(hooks, ["agent.turn.before", "agent.turn.after", "agent.archive.after"],
-    "a turn start, a turn end and an archive each drop the reused answer");
+  assert.deepEqual(hooks, ["agent.turn.before", "agent.turn.after", "agent.archive.after", "agent.create.after"]);
   assert.deepEqual(scheduled, [60_000, 15_000],
     "the archive waits a minute and the first question scan fifteen seconds");
   assert.equal(typeof cleanup, "function");
 
-  // A child or background agent's turn adds no scan; a top-level turn adds one 2s scan.
+  // Helpers do not trigger scans. Foreground child and top-level turns coalesce.
   const turnContext = { paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } } };
   const hookHandler = hookHandlers.get("agent.turn.after");
   assert.equal(typeof hookHandler, "function");
@@ -74,20 +134,20 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   await hookHandlers.get("agent.turn.before")({ agent: { id: "top" }, turnId: null }, turnContext);
   await hookHandlers.get("agent.archive.after")({ agent: { id: "top" }, archivedAt: new Date().toISOString() }, turnContext);
   assert.equal(scheduled.length, 2, "neither invalidation schedules a scan");
-  await hookHandler({ agent: { id: "child", parentAgentId: "parent", background: false } }, turnContext);
-  assert.equal(scheduled.length, 2, "a child agent's turn does not schedule a scan");
   await hookHandler({ agent: { id: "helper", parentAgentId: null, background: true } }, turnContext);
   assert.equal(scheduled.length, 2, "a background agent's turn does not schedule a scan");
+  await hookHandler({ agent: { id: "child", parentAgentId: "parent", background: false } }, turnContext);
+  assert.equal(scheduled.length, 3, "a foreground child agent's turn schedules a scan");
   await hookHandler({ agent: { id: "top", parentAgentId: null, background: false } }, turnContext);
   assert.equal(scheduled.length, 3);
-  assert.equal(scheduled[2], 2_000, "a top-level turn schedules the extra scan");
+  assert.equal(scheduled[2], 2_000, "the top-level turn shares the scheduled scan");
 
   // A host handle that the RPC path remembered goes away with the plugin.
   handle.rememberPaseo({ agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } });
   assert.notEqual(handle.currentPaseo(), null);
 
   cleanup();
-  assert.equal(removed, 3, "all three hook registrations were removed");
+  assert.equal(removed, hooks.length, "all hook registrations were removed");
   assert.deepEqual(cleared, [{ stub: 1 }, { stub: 2 }, { stub: 3 }],
     "the archive timer, the loop timer and the turn-end timer were all cleared");
   assert.equal(handle.currentPaseo(), null, "the host handle did not outlive the plugin");
@@ -127,7 +187,7 @@ test("each lifecycle hook drops the reused answer, so the next plain poll rescan
   const entry = (item, at) => ({ timestamp: new Date(at).toISOString(), seqStart: ++seq, item });
   const tail = entries => ({ entries, hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null, epoch: "e" });
 
-  for (const hook of ["agent.turn.before", "agent.turn.after", "agent.archive.after"]) {
+  for (const hook of ["agent.turn.before", "agent.turn.after", "agent.archive.after", "agent.create.after"]) {
     const now = Date.now();
     const state = { refetches: 0, page: [entry({ type: "assistant_message", text: question }, now - 5 * MIN)] };
     const at = new Date(now - 5 * MIN).toISOString();

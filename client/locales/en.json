@@ -159,6 +159,7 @@
     "screenUntitled": "Untitled conversation",
     "screenOpenHint": "Opens the conversation",
     "unanswered": {
+      "subAgent": "Sub-agent · {{title}}",
       "title": "Unanswered questions ({{count}})",
       "titleOne": "Unanswered question (1)",
       "questions": "{{count}} questions",

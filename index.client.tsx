@@ -8,6 +8,7 @@ import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSen
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { registerUnansweredBadges } from "./client/components/unanswered-badges";
+import { activeUnansweredBadgeSnapshot, activeUnansweredBadgeStore, subscribeUnansweredBadgeStore } from "./client/unanswered-badges";
 import { createAnswerPill, type AnswerPillFocus } from "./client/answer-pill";
 import type { AnswerCardSummary } from "./client/answer-feed";
 import { waitAge, waitBucket } from "./client/answer-wait";
@@ -153,8 +154,8 @@ function registerClient(client: PluginClientContext) {
     Component: ClearChatSettingsPage,
   });
 
-  const stopAnswerPill = registerAnswerPill(client);
   const stopUnansweredBadges = registerUnansweredBadges(client);
+  const stopAnswerPill = registerAnswerPill(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client);
 
   return () => {
@@ -298,6 +299,8 @@ function registerAnswerPill(client: PluginClientContext): () => void {
   let cachedAgent: AnswerPillFocus | null = null;
   // A host that lists no agents must not be asked on every tick.
   let listRetryAt = 0;
+  // The store itself is only prompted when the normal paths find no owner for the composer.
+  let storePromptAt = 0;
 
   const resolveFocusedAgent = async (): Promise<AnswerPillFocus | null> => {
     // The switch is read before anything else: a turned-off pin, or one whose stored value is
@@ -323,6 +326,19 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         }
       } catch { /* Fall through to the agent list. */ }
     }
+    // The normal agent list omits hidden workspaces. A child from the unanswered list
+    // can still own the focused composer, and its pill must use that child's workspace.
+    for (const row of activeUnansweredBadgeSnapshot().rows) {
+      if (!row.parent || !row.conversationWorkspaceId) continue;
+      try {
+        if (composers({ agentId: row.agentId })[0] === composer) {
+          cachedComposer = composer;
+          cachedAgent = { workspaceId: row.conversationWorkspaceId, agentId: row.agentId };
+          listRetryAt = 0;
+          return cachedAgent;
+        }
+      } catch { /* One unresolvable agent must not hide the others. */ }
+    }
     if (Date.now() < listRetryAt) return null;
     const agents = await agentList();
     if (!agents.length) {
@@ -340,6 +356,31 @@ function registerAnswerPill(client: PluginClientContext): () => void {
           return cachedAgent;
         }
       } catch { /* One unresolvable agent must not hide the others. */ }
+    }
+    // The unanswered store is normally already scanning because the counts are on or the
+    // "What I said" list is mounted. With the counts off and no list open it is paused, so a
+    // child in a hidden workspace has no row above. Hold the store for one fresh scan before
+    // concluding that no listed agent owns this composer.
+    const store = activeUnansweredBadgeStore();
+    if (store && Date.now() >= storePromptAt) {
+      storePromptAt = Date.now() + LIST_RETRY_MS;
+      const release = store.retain();
+      try {
+        await store.refresh({ fresh: true });
+      } finally {
+        release();
+      }
+      for (const row of activeUnansweredBadgeSnapshot().rows) {
+        if (!row.parent || !row.conversationWorkspaceId) continue;
+        try {
+          if (composers({ agentId: row.agentId })[0] === composer) {
+            cachedComposer = composer;
+            cachedAgent = { workspaceId: row.conversationWorkspaceId, agentId: row.agentId };
+            listRetryAt = 0;
+            return cachedAgent;
+          }
+        } catch { /* One unresolvable agent must not hide the others. */ }
+      }
     }
     // The composer belongs to an agent the list does not carry (background or archived): the
     // pin stays away and the list is not read again on every tick.
@@ -370,7 +411,13 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     subscribe: listener => {
       const stopSessions = subscribeOptionSession(listener);
       const stopPreferences = subscribeEnhancerPreferences(listener);
-      return () => { stopSessions(); stopPreferences(); };
+      const stopUnanswered = subscribeUnansweredBadgeStore(() => {
+        if (!activeUnansweredBadgeSnapshot().rows.some(row => row.parent)) return;
+        // A child row is new information even if the last attempt backed off.
+        listRetryAt = 0;
+        if (!cachedAgent) listener();
+      });
+      return () => { stopSessions(); stopPreferences(); stopUnanswered(); };
     },
     agentStatus: watchAgentStatus,
     agentActivity: watchAgentActivity,

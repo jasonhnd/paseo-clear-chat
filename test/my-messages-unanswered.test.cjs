@@ -289,7 +289,7 @@ test("a candidate answers with one tail read and rows sorted longest wait first"
   assert.ok(paseo.reads.every(read => read.options.direction === "tail"), "only the latest page is read");
 });
 
-test("running, archived, child and stale conversations are never read or listed", async () => {
+test("running, archived, stale and untracked child conversations are never read or listed", async () => {
   const pages = new Map([
     ["agent-a", tail([assistantRow(TWO, NOW - HOUR)])],
     ["agent-run", tail([assistantRow(TWO, NOW - HOUR)])],
@@ -309,6 +309,80 @@ test("running, archived, child and stale conversations are never read or listed"
   assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-a"]);
   assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a"]);
   assert.deepEqual(answer.unchecked, [], "a deliberate exclusion is not an unchecked read");
+});
+
+test("the scan includes foreground children once, even when their workspace is hidden", async () => {
+  const childLabel = parent => ({ "paseo.parent-agent-id": parent });
+  const visible = [
+    conversation("parent", { workspaceId: "parent-workspace", title: "Planning", status: "running" }),
+    conversation("same-workspace", { workspaceId: "parent-workspace", labels: childLabel("parent") }),
+    conversation("archived-parent", { workspaceId: "archived-workspace", archivedAt: iso(NOW - DAY) }),
+  ];
+  const hidden = [
+    conversation("child", { workspaceId: "child-workspace", title: "API review" }),
+    conversation("grandchild", { workspaceId: "other-workspace", labels: childLabel("child") }),
+    conversation("helper", { background: true, labels: childLabel("parent") }),
+    conversation("hook-helper", { labels: childLabel("parent") }),
+    conversation("internal-helper", { internal: true, labels: childLabel("parent") }),
+    conversation("running", { status: "running", labels: childLabel("parent") }),
+    conversation("answered", { labels: childLabel("parent") }),
+    conversation("orphan", { labels: childLabel("missing") }),
+    conversation("archived-child", { labels: childLabel("parent"), archivedAt: iso(NOW - DAY) }),
+    conversation("child-of-archived", { labels: childLabel("archived-parent") }),
+    conversation("cycle-a", { workspaceId: "cycle", labels: childLabel("cycle-b") }),
+    conversation("cycle-b", { workspaceId: "cycle", labels: childLabel("cycle-a") }),
+    conversation("unrelated-hidden", { workspaceId: "child-workspace" }),
+  ];
+  const waiting = tail([assistantRow(TWO, NOW - HOUR)]);
+  const pages = new Map([...visible, ...hidden].map(({ agent }) => [agent.id, waiting]));
+  pages.set("answered", tail([assistantRow(TWO, NOW - HOUR), userRow("1A 2B", NOW - MINUTE)]));
+  const paseo = fakePaseo(visible, pages);
+  paseo.agents.list = async ({ filter }) => ({
+    entries: filter.includeBackground ? [...visible, ...hidden] : visible,
+    pageInfo: { hasMore: false },
+  });
+  const handler = unansweredHandler({
+    now: () => NOW,
+    cache: false,
+    agentPlacements: new Map([
+      ["child", { parentAgentId: "parent", background: false }],
+      ["hook-helper", { parentAgentId: "parent", background: true }],
+    ]),
+  });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["child", "grandchild", "same-workspace"]);
+  assert.deepEqual(answer.rows.map(row => row.workspaceId), Array(3).fill("parent-workspace"));
+  assert.deepEqual(answer.rows[0].parent, { agentId: "parent", title: "Planning" });
+  assert.equal(answer.rows[0].title, "API review");
+  assert.equal(answer.rows[0].conversationWorkspaceId, "child-workspace");
+  assert.deepEqual(answer.rows[1].parent, { agentId: "child", title: "API review" });
+  assert.deepEqual(paseo.reads.map(read => read.id).sort(), ["answered", "child", "grandchild", "same-workspace"]);
+  assert.deepEqual([...answer.listedConversations].sort(), ["answered", "child", "grandchild", "same-workspace"]);
+});
+
+test("a parent beyond the recent directory is fetched for placement, not for its timeline", async () => {
+  const child = conversation("child", {
+    labels: { "paseo.parent-agent-id": "old-parent" }, workspaceId: "child-workspace",
+  });
+  const parent = conversation("old-parent", {
+    title: "Planning", workspaceId: "parent-workspace", updatedAt: iso(NOW - 10 * DAY),
+  });
+  const paseo = fakePaseo([child], new Map([["child", tail([assistantRow(TWO, NOW - HOUR)])]]));
+  const snapshots = [];
+  const ref = paseo.agents.ref;
+  paseo.agents.ref = id => ({
+    ...ref(id),
+    async refresh() {
+      snapshots.push(id);
+      return id === "old-parent" ? parent : null;
+    },
+  });
+  const handler = unansweredHandler({ now: () => NOW, cache: false, agentPlacements: new Map() });
+  const { rows } = await handler({}, { paseo });
+  assert.deepEqual(snapshots, ["old-parent"]);
+  assert.deepEqual(paseo.reads.map(read => read.id), ["child"]);
+  assert.equal(rows[0].workspaceId, "parent-workspace");
+  assert.deepEqual(rows[0].parent, { agentId: "old-parent", title: "Planning" });
 });
 
 test("a conversation whose last user message is old but whose update is recent stays in scope", async () => {
@@ -1120,6 +1194,60 @@ test("pressing a row opens its conversation with the host id", async t => {
   const row = fixture.all(tree, "my-messages-unanswered-row")[0];
   row.props.onPress();
   assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
+});
+
+test("a child row nests under a waiting parent but opens only the child's conversation", async t => {
+  const opened = [];
+  const parent = screenRow(0);
+  const child = { ...screenRow(1), title: "API review", parent: { agentId: parent.agentId, title: parent.title } };
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([child, parent]),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  const tree = await readyScreen(fixture);
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].props.accessibilityLabel.startsWith("Conversation 0"));
+  assert.ok(rows[1].props.accessibilityLabel.startsWith("Sub-agent · API review"));
+  assert.equal(rows[1].props.style.marginStart, 12);
+  rows[1].props.onPress();
+  assert.deepEqual(opened, [{ agentId: child.agentId, serverId: "host" }]);
+});
+
+test("a parent without a question is a heading and does not increase the list count", async t => {
+  const child = { ...screenRow(1), title: "API review", parent: { agentId: "parent", title: "Planning" } };
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([child]), locale: "ja" });
+  const tree = await readyScreen(fixture);
+  const heading = fixture.one(tree, "my-messages-unanswered-parent");
+  assert.equal(fixture.h.text(heading), "Planning");
+  assert.equal(heading.props.onPress, undefined);
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].props.accessibilityLabel.startsWith("子エージェント · API review"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-toggle").props.accessibilityLabel,
+    fixture.h.translations.runtime.resolve(fixture.h.load("client/messages.ts").messages.message("myMessages.unanswered.titleOne")));
+});
+
+test("a parent below the preview limit is not repeated as a heading when the list expands", async t => {
+  // The parent's own waiting row sorts last, so the first five entries are its children.
+  // The nested view must be built from every row: otherwise the collapsed preview invents
+  // a heading for the parent, and expanding then draws the same title twice.
+  const parent = { ...screenRow(5), title: "Planning" };
+  const children = Array.from({ length: 5 }, (_, index) => ({
+    ...screenRow(index), title: `Child ${index}`, parent: { agentId: parent.agentId, title: parent.title },
+  }));
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([...children, parent]) });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-parent"), undefined,
+    "a parent with its own row is never a heading");
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 5);
+  fixture.one(tree, "my-messages-unanswered-more").props.onPress();
+  tree = fixture.draw();
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 6);
+  assert.equal(rows.filter(row => fixture.h.text(row).includes("Planning")).length, 1,
+    "the parent title appears once, as its pressable row");
+  assert.equal(fixture.one(tree, "my-messages-unanswered-parent"), undefined);
 });
 
 test("a row with a workspace offers No more reminders today and stores the local day", async t => {

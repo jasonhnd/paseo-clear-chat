@@ -26,6 +26,7 @@ import {
   type QuestionReminderCandidate,
 } from "../shared/question-notifications";
 import { localDateKey } from "../shared/local-day";
+import type { UnansweredAgentPlacement } from "./history-conversations";
 import { QuestionNotificationState } from "./question-notification-state";
 import {
   relistLastUserMessages,
@@ -113,6 +114,7 @@ export type QuestionNotificationTimers = DeadlineTimers;
 export interface QuestionNotificationsOptions {
   /** The host handle the plugin last saw; null before the first turn or history call. */
   paseo: () => PaseoApi | null | undefined;
+  agentPlacements?: ReadonlyMap<string, UnansweredAgentPlacement>;
   /** Resolves null when the settings cannot be read (rule 8: no send). */
   readSettings: () => Promise<QuestionNotificationSettings | null>;
   send: (input: PluginNotificationSendInput) => Promise<PluginNotificationSendResult>;
@@ -239,6 +241,34 @@ function hostReminderKey(candidate: QuestionReminderCandidate): string {
   return `${prefix}:${createHash("sha256").update(questionNotificationKey(candidate.row)).digest("hex")}`;
 }
 
+/** Keep the legacy top-level batch, but coalesce children and their workspace's other rows. */
+function notificationBatches<T>(items: readonly T[], rowOf: (item: T) => QuestionNotificationRow) {
+  const childWorkspaces = new Set<string>();
+  for (const item of items) {
+    const row = rowOf(item);
+    if (row.parent && row.workspaceId) childWorkspaces.add(row.workspaceId);
+  }
+  const batches = new Map<string | null, T[]>();
+  for (const item of items) {
+    const workspace = rowOf(item).workspaceId;
+    const key = workspace && childWorkspaces.has(workspace) ? workspace : null;
+    const batch = batches.get(key) ?? [];
+    if (batch.length === 0) batches.set(key, batch);
+    batch.push(item);
+  }
+  return batches;
+}
+
+function batchResult(results: QuestionNotificationRun[], waiting: number): QuestionNotificationRun {
+  if (results.length === 1) return results[0]!;
+  return {
+    status: results.some(result => result.status === "sent") ? "sent"
+      : results.some(result => result.status === "error") ? "error" : "idle",
+    waiting,
+    fresh: results.reduce((count, result) => count + result.fresh, 0),
+  };
+}
+
 export function createQuestionNotifications(
   options: QuestionNotificationsOptions,
 ): QuestionNotifications {
@@ -324,6 +354,7 @@ export function createQuestionNotifications(
         now,
         timers,
         budgetMs,
+        agentPlacements: options.agentPlacements,
       });
     } catch (error) {
       log("could not list the conversation directory again for question notifications", error);
@@ -442,9 +473,10 @@ export function createQuestionNotifications(
   };
 
   /**
-   * Rule 13: send the one merged reminder of this scan. Every due identity is marked before
-   * the host is asked and the mark is flushed first, so a restart between the write and the
-   * send does not repeat it. A failed send withdraws the mark and is retried by a later scan.
+   * Rule 13: send this scan's due reminders, one merged message per workspace batch. Every
+   * due identity is marked before the host is asked and the mark is flushed first, so a
+   * restart between the write and the send does not repeat it. A failed send withdraws the
+   * mark and is retried by a later scan.
    */
   const deliverReminder = async (
     candidates: QuestionReminderCandidate[],
@@ -519,6 +551,7 @@ export function createQuestionNotifications(
       now,
       budgetMs,
       cache: true,
+      agentPlacements: options.agentPlacements,
       // Rule 10: every scan reads at most the 40 most recently active conversations. Rule 3
       // no longer needs a first scan that reads every candidate: a waiting reply is judged
       // by identity (state file) or by `lastUserMessageAt` when its conversation is read.
@@ -565,7 +598,8 @@ export function createQuestionNotifications(
     const scanDay = localDateKey(scanNow);
     const candidates: QuestionNotificationRow[] = [];
     for (const row of rows) {
-      if (questionWasWaitingBefore(row.lastUserMessageAt, installedAt)) {
+      const baselineAt = row.lastUserMessageAt ?? (row.parent ? row.createdAt : null);
+      if (questionWasWaitingBefore(baselineAt, installedAt)) {
         remember(row, waitingKeys);
         continue;
       }
@@ -580,12 +614,36 @@ export function createQuestionNotifications(
       // waiting question is still sent; the snooze is applied when reminders are selected.
       candidates.push(row);
     }
+    const announcedWorkspaces = new Map<string, NonNullable<ReturnType<typeof state.clock>>>();
+    for (const row of candidates) {
+      if (!row.parent || !row.workspaceId) continue;
+      const clock = state.clock(row);
+      if (clock?.notifiedAt != null && !announcedWorkspaces.has(row.workspaceId)) {
+        announcedWorkspaces.set(row.workspaceId, clock);
+      }
+    }
     const fresh = selectNewQuestionRows(candidates, {
       seen: state,
       dismissed: settings.dismissed,
+    }).filter(row => {
+      const clock = row.parent && row.workspaceId ? announcedWorkspaces.get(row.workspaceId) : undefined;
+      if (clock?.notifiedAt == null) return true;
+      // This workspace already has an announced child still waiting. A sibling that
+      // finishes later joins the same alert and reminder schedule, even across scans.
+      remember(row, waitingKeys);
+      state.markNotified(row, clock.notifiedAt, row.lastUserMessageAt ?? null);
+      if (clock.remindedAt != null) state.markReminded(row, 1, clock.remindedAt);
+      if (clock.reminded2At != null) state.markReminded(row, 2, clock.reminded2At);
+      return false;
     });
-    if (fresh.length > 0) return deliver(fresh, settings, waitingKeys);
-    // Rule 13: no first notification is due, so one merged reminder may leave this scan.
+    if (fresh.length > 0) {
+      const batches = notificationBatches(fresh, row => row);
+      return batchResult(await Promise.all([...batches.values()].map(batch =>
+        deliver(batch, settings, waitingKeys),
+      )), waiting);
+    }
+    // Rule 13: no first notification is due, so the due reminders, batched by workspace,
+    // may leave this scan.
     const reminders = selectQuestionReminders(rows, {
       clockFor: row => state.clock(row),
       settings: nudgeSettings(settings),
@@ -593,7 +651,12 @@ export function createQuestionNotifications(
       day: scanDay,
       dismissed: settings.dismissed,
     });
-    if (reminders.length > 0) return deliverReminder(reminders, settings, waiting);
+    if (reminders.length > 0) {
+      const batches = notificationBatches(reminders, candidate => candidate.row);
+      return batchResult(await Promise.all([...batches.values()].map(batch =>
+        deliverReminder(batch, settings, waiting),
+      )), waiting);
+    }
     await state.flush();
     return { status: "idle", waiting, fresh: 0 };
   };

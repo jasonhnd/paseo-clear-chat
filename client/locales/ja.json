@@ -159,6 +159,7 @@
     "screenUntitled": "無題の会話",
     "screenOpenHint": "会話を開きます",
     "unanswered": {
+      "subAgent": "子エージェント · {{title}}",
       "title": "未回答の質問（{{count}}）",
       "titleOne": "未回答の質問（1）",
       "questions": "{{count}}件の質問",
