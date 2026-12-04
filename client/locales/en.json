@@ -44,7 +44,9 @@
     },
     "unansweredCounts": {
       "waitingLabel": "Show waiting counts in the sidebar",
-      "waitingDescription": "Counts conversations with unanswered questions or pending approvals."
+      "waitingDescription": "Counts conversations with unanswered questions or pending approvals.",
+      "label": "Show unanswered counts in the sidebar",
+      "description": "Counts the lettered questions still waiting in each workspace's conversations. It refreshes on start, once a minute while the app is open, and when a turn ends."
     }
   },
   "startup": {
@@ -289,6 +291,7 @@
     }
   },
   "unansweredBadge": {
+    "itemTitle": "Unanswered questions",
     "waitingItemTitle": "Waiting for you",
     "waiting": "{{count}} conversations waiting",
     "waitingOne": "1 conversation waiting",

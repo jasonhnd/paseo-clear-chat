@@ -84,7 +84,11 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     ...rows.map(row => ({ kind: "question" as const, row, at: row.askedAt })),
     ...approvals.map(row => ({ kind: "approval" as const, row, at: row.since ?? Infinity })),
   ];
-  if (approvals.length > 0) entries.sort((left, right) => left.at - right.at);
+  if (approvals.length > 0) entries.sort((left, right) => {
+    if (left.at !== right.at) return left.at - right.at;
+    if (left.kind !== "approval" || right.kind !== "approval") return 0;
+    return left.row.agentId < right.row.agentId ? -1 : left.row.agentId > right.row.agentId ? 1 : 0;
+  });
   const uncheckedCount = snapshot.unchecked.length;
   const partial = snapshot.directoryPartial;
   const failed = snapshot.status === "error";

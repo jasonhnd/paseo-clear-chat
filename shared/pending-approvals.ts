@@ -18,8 +18,14 @@ export const pendingApprovalsChanged = defineSubscription({
   event: z.object({}),
 });
 
+interface ApprovalRequest {
+  name?: string;
+  metadata?: unknown;
+}
+
 interface ApprovalSnapshot {
   id?: string;
+  provider?: string;
   workspaceId?: string;
   title?: string | null;
   archivedAt?: string | null;
@@ -28,10 +34,29 @@ interface ApprovalSnapshot {
   internal?: boolean;
   parentAgentId?: string | null;
   labels?: Readonly<Record<string, string>>;
-  pendingPermissions?: readonly { name?: string }[];
+  pendingPermissions?: readonly ApprovalRequest[];
   requiresAttention?: boolean;
   attentionReason?: string | null;
   attentionTimestamp?: string | null;
+}
+
+// These host adapters put a tool or permission identifier in `name`, not a title.
+const nativeToolProviders = new Set(["claude", "codex", "opencode", "omp"]);
+const acpToolMetadata = z.object({ rawRequest: z.object({ toolCall: z.object({
+  kind: z.enum(["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"]),
+}) }) });
+
+function approvalToolName(provider: string | undefined, request: ApprovalRequest): string | null {
+  const { name } = request;
+  if (provider && nativeToolProviders.has(provider)) {
+    return typeof name === "string" && name.length <= 80 && /^[a-zA-Z0-9_]/.test(name)
+      && !/[^a-zA-Z0-9_.:-]/.test(name) ? name : null;
+  }
+  // ACP can fall back to the request title, even for a name that looks like a known kind.
+  // Show only a standard kind proven by the host adapter's structured request metadata.
+  const parsed = acpToolMetadata.safeParse(request.metadata);
+  const kind = parsed.success ? parsed.data.rawRequest.toolCall.kind : null;
+  return kind === name ? kind : null;
 }
 
 /** Project only the facts shown in the waiting list, never request input or display text. */
@@ -40,10 +65,6 @@ export function pendingApprovalFrom(agent: ApprovalSnapshot): PendingApprovalRow
     || agent.parentAgentId || agent.labels?.["paseo.parent-agent-id"]?.trim()) return null;
   const request = Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions[0] : undefined;
   if (!request && !(agent.requiresAttention === true && agent.attentionReason === "permission")) return null;
-  const name = request?.name;
-  // Providers may put display text in name. Only a tool identifier is safe to show here.
-  const toolName = typeof name === "string" && name.length <= 80 && /^[a-zA-Z0-9_]/.test(name)
-    && !/[^a-zA-Z0-9_.:-]/.test(name) ? name : null;
   // Only an attention stamped for this permission request can say how long it has waited.
   // A finished or failed turn's timestamp belongs to that turn, not to the new request.
   const since = agent.attentionReason === "permission"
@@ -53,7 +74,7 @@ export function pendingApprovalFrom(agent: ApprovalSnapshot): PendingApprovalRow
     agentId: agent.id,
     workspaceId: agent.workspaceId ?? null,
     title: agent.title ?? null,
-    toolName,
+    toolName: request ? approvalToolName(agent.provider, request) : null,
     since: Number.isFinite(since) && since > 0 ? since : null,
   };
 }

@@ -70,3 +70,28 @@ test("the settings page shows the sidebar count switch and stores an explicit of
     h.dispose();
   }
 });
+
+test("waiting copy preserves the legacy sidebar count keys in every locale", () => {
+  const legacy = {
+    "en": [
+      "Show unanswered counts in the sidebar",
+      "Counts the lettered questions still waiting in each workspace's conversations. It refreshes on start, once a minute while the app is open, and when a turn ends.",
+      "Unanswered questions"
+    ],
+    "zh-CN": [
+      "在侧栏显示未回答的题数",
+      "统计各工作区对话中还没回答的字母题。启动时、应用打开期间每分钟一次、以及回合结束时都会刷新。",
+      "未回答的问题"
+    ],
+    "ja": [
+      "未回答の質問数をサイドバーに表示",
+      "各ワークスペースの会話で回答待ちの選択式質問を数えます。起動時、アプリを開いている間は 1 分に 1 回、ターン終了時にも更新します。",
+      "未回答の質問"
+    ]
+  };
+  for (const [locale, expected] of Object.entries(legacy)) {
+    const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
+    const { label, description } = resources.settings.unansweredCounts;
+    assert.deepEqual([label, description, resources.unansweredBadge.itemTitle], expected, locale);
+  }
+});

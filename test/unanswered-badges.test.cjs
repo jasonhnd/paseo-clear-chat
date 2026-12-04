@@ -111,7 +111,8 @@ test("a permission hook or snapshot change refreshes even when the agent stays r
   timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
   await store.idle();
   assert.deepEqual(store.getSnapshot().permissions, []);
-  assert.deepEqual(requests, [undefined, { fresh: true }, { fresh: true }], "hook and agent updates share one refresh");
+  assert.deepEqual(requests, [undefined, { fresh: true }, { fresh: true, knownApprovalIds: ["a"] }],
+    "hook and agent updates share one refresh, and a held approval is rechecked if absent");
   store.stop();
   assert.equal(changed, null);
 });
@@ -135,7 +136,34 @@ test("a removed agent refreshes when it had an approval, matching the host's age
   assert.deepEqual(store.getSnapshot().permissions, []);
 });
 
-test("a failed refresh keeps the last rows and marks them stale instead of zeroing", async t => {
+test("a permission signal during an in-flight scan queues a fresh approval recheck", async t => {
+  const approval = { agentId: "a", workspaceId: "w1", since: null, toolName: null, title: "Run" };
+  const requests = [];
+  let release;
+  let changed;
+  const { store, timers } = createStore({
+    async request(input) {
+      requests.push(input);
+      if (requests.length === 1) return new Promise(resolve => { release = resolve; });
+      return { ...RESULT([]), permissions: [], directoryPartial: true, approvalCheckedConversations: ["a"] };
+    },
+    subscribeApprovalChanges(listener) { changed = listener; return () => {}; },
+  });
+  t.after(store.stop);
+  const started = store.start();
+  await new Promise(setImmediate);
+  changed();
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  release({ ...RESULT([]), permissions: [approval] });
+  await started;
+  await store.idle();
+  assert.deepEqual(requests, [undefined, { fresh: true, knownApprovalIds: ["a"] }]);
+  const snapshot = store.getSnapshot();
+  assert.deepEqual(snapshot.permissions, []);
+  assert.equal(badges.countUnansweredQuestions(snapshot.rows, snapshot.workspaces, snapshot.permissions).total, 0);
+});
+
+test("a failed refresh keeps the last rows and marks them stale instead of zeroing", async () => {
   let fail = false;
   let requests = 0;
   const { store } = createStore({

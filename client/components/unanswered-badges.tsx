@@ -81,7 +81,7 @@ export function registerUnansweredBadges(client: PluginClientContext): () => voi
   if (typeof client.addWorkspaceRowBadgeItem !== "function") return () => {};
   const agents = (client.paseo as unknown as { agents?: UnansweredBadgeAgentDirectory }).agents ?? null;
   const stopStore = startUnansweredBadges({
-    request: options => client.rpc(historyUnansweredRpc, options?.fresh === true ? { fresh: true } : {}),
+    request: options => client.rpc(historyUnansweredRpc, options ?? {}),
     agents,
     subscribeApprovalChanges: listener => {
       try {

@@ -605,11 +605,11 @@ test("a directory that stops at its page cap says so", async () => {
       ref() { return { timeline: { async refetch() { return tail([]); } } }; },
     },
   };
-  const handler = unansweredHandler({ now: () => NOW, cache: false, budgetMs: 0 });
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
   const answer = await handler({}, { paseo });
   assert.equal(answer.directoryPartial, true);
   assert.equal(answer.rows.length, 0);
-  assert.equal(answer.unchecked.length, 50, "every unread candidate is named");
+  assert.equal(answer.checkedConversations.length, 50, "every completed page contributes candidates");
 });
 
 test("the scan asks for live conversations and stops the walk at the window edge", async () => {
@@ -843,6 +843,32 @@ test("a read that lands after the page closes is ignored", async t => {
   await flush();
   assert.equal(published.length, 1);
   assert.equal(published[0].status, "reading");
+});
+
+test("the standalone list sends known approval IDs and clears checked rows from a partial answer", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  const timers = fakeTimers();
+  const approval = { agentId: "a", workspaceId: "w1", since: null, toolName: null, title: "Run" };
+  const requests = [];
+  const source = sourceModule.createHistorySource({
+    days: async () => ({}),
+    day: async () => ({}),
+    async unanswered(input) {
+      requests.push(input);
+      return requests.length === 1 ? { rows: [], permissions: [approval] }
+        : { rows: [], permissions: [], directoryPartial: true, approvalCheckedConversations: ["a"] };
+    },
+  });
+  const feed = feedModule.createMyMessagesUnansweredFeed(source.unanswered);
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  t.after(session.stop);
+  await session.ready;
+  assert.deepEqual(published.at(-1).permissions, [approval]);
+  timers.scheduled[0].callback();
+  await flush();
+  assert.deepEqual(requests, [{}, { knownApprovalIds: ["a"] }]);
+  assert.deepEqual(published.at(-1).permissions, []);
 });
 
 test("a host without the method publishes unsupported and schedules nothing", async t => {

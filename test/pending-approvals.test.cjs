@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 
 const modules = createTsModules();
 const load = path => modules.load(resolve(__dirname, "..", path));
@@ -19,7 +20,7 @@ const REQUEST = {
 };
 
 function agent(id, snapshot = {}) {
-  return { agent: { id, title: id, workspaceId: "workspace", status: "running", ...snapshot } };
+  return { agent: { id, title: id, provider: "claude", workspaceId: "workspace", status: "running", ...snapshot } };
 }
 
 function register(options = {}) {
@@ -206,4 +207,172 @@ test("a host missing one or both permission hooks can still serve approval snaps
   t.after(cleanup);
   const paseo = { agents: { list: async () => ({ entries: [agent("waiting", ATTENTION)] }) } };
   assert.equal((await register()(paseo)).permissions[0].agentId, "waiting");
+});
+
+test("the approval RPC does not expose a one-word ACP request title as a tool", async () => {
+  const snapshot = agent("waiting", {
+    provider: "copilot",
+    pendingPermissions: [{ provider: "copilot", name: "deploy", title: "deploy" }],
+  });
+  const result = await register()({ agents: { list: async () => ({ entries: [snapshot] }) } });
+  assert.equal(result.permissions[0].toolName, null);
+  assert.doesNotMatch(JSON.stringify(result.permissions), /deploy/);
+});
+
+test("a slow later directory page preserves approvals, checked IDs and time for recent questions", async () => {
+  const clock = createVirtualClock(NOW);
+  const rpc = register({ now: clock.now, timers: clock, budgetMs: 60 });
+  const cursors = [];
+  let releaseOlder;
+  let timelineAt;
+  const paseo = { agents: {
+    async list({ page }) {
+      cursors.push(page.cursor);
+      if (page.cursor) return new Promise(resolve => { releaseOlder = resolve; });
+      return {
+        entries: [agent("fresh", ATTENTION), agent("resolved"),
+          agent("question", { status: "idle", updatedAt: new Date(NOW).toISOString() })],
+        pageInfo: { hasMore: true, nextCursor: "older" },
+      };
+    },
+    ref(id) {
+      assert.equal(id, "question");
+      return { timeline: { async refetch() {
+        timelineAt = clock.now();
+        return { entries: [{ timestamp: new Date(NOW).toISOString(), seqStart: 1,
+          item: { type: "assistant_message", text: "**1）Which plan?**\nA. Ship\nB. Wait\n\nRecommended: B" } }] };
+      } } };
+    },
+  } };
+  const result = await clock.drive(rpc(paseo));
+  assert.equal(result.directoryPartial, true);
+  assert.deepEqual(result.permissions.map(row => row.agentId), ["fresh"]);
+  assert.deepEqual(result.approvalCheckedConversations, ["fresh", "resolved", "question"]);
+  assert.deepEqual(result.rows.map(row => row.agentId), ["question"]);
+  assert.ok(timelineAt < NOW + 60);
+  const prior = pendingApprovalFrom(agent("resolved", ATTENTION).agent);
+  assert.deepEqual(mergePendingApprovals([prior], result.permissions, result.approvalCheckedConversations,
+    result.directoryPartial).map(row => row.agentId), ["fresh"]);
+
+  releaseOlder({ entries: [agent("late", ATTENTION)], pageInfo: { hasMore: true, nextCursor: "later" } });
+  await new Promise(setImmediate);
+  assert.deepEqual(cursors, [undefined, "older"], "a late page cannot start another read");
+  assert.deepEqual(result.permissions.map(row => row.agentId), ["fresh"], "the returned result stays unchanged");
+});
+
+test("an incomplete directory rechecks known approvals by ID without clearing unreadable ones", async () => {
+  const clock = createVirtualClock(NOW);
+  const rpc = register({ now: clock.now, timers: clock, budgetMs: 60 });
+  const prior = ["removed", "archived", "resolved", "moved", "unreadable", "listed"].map(id =>
+    pendingApprovalFrom(agent(id, ATTENTION).agent));
+  const refreshed = [];
+  const latest = {
+    removed: null,
+    archived: agent("archived", { ...ATTENTION, archivedAt: new Date(NOW).toISOString() }),
+    resolved: agent("resolved"),
+    moved: agent("moved", { ...ATTENTION, workspaceId: "new-workspace" }),
+  };
+  const paseo = { agents: {
+    async list({ page }) {
+      if (page.cursor) return clock.hang();
+      return { entries: [agent("listed", ATTENTION)], pageInfo: { hasMore: true, nextCursor: "older" } };
+    },
+    ref(id) {
+      return { async refresh() {
+        refreshed.push(id);
+        if (!Object.hasOwn(latest, id)) throw new Error("snapshot unavailable");
+        return latest[id];
+      } };
+    },
+  } };
+  const result = await clock.drive(rpc(paseo, { fresh: true, knownApprovalIds: prior.map(row => row.agentId) }));
+  assert.deepEqual(refreshed.sort(), ["archived", "moved", "removed", "resolved", "unreadable"]);
+  assert.deepEqual([...result.approvalCheckedConversations].sort(), ["archived", "listed", "moved", "removed", "resolved"]);
+  const merged = mergePendingApprovals(prior, result.permissions, result.approvalCheckedConversations, result.directoryPartial);
+  assert.deepEqual(merged.map(row => row.agentId).sort(), ["listed", "moved", "unreadable"]);
+  assert.equal(merged.find(row => row.agentId === "moved").workspaceId, "new-workspace");
+});
+
+function notificationHarness(t, readPreferences) {
+  const hooks = new Map();
+  const sent = [];
+  const stop = registerPendingApprovalHooks({
+    handle() {},
+    addHook(name, handler) { hooks.set(name, handler); return () => {}; },
+    notifications: { async send(input) { sent.push(input); } },
+  }, readPreferences);
+  t.after(stop);
+  return { sent, stop, before: hooks.get("agent.permission.before"), after: hooks.get("agent.permission.after") };
+}
+
+test("resolving a request while preferences load cancels only that agent and request", async t => {
+  const finish = [];
+  const { sent, before, after } = notificationHarness(t, () => new Promise(resolve => finish.push(resolve)));
+  const a = agent("a", { background: false }).agent;
+  const b = agent("b", { background: false }).agent;
+  const context = { paseo: {} };
+  const pending = [
+    before({ agent: a, request: { id: "one" } }, context),
+    before({ agent: a, request: { id: "one" } }, context),
+    before({ agent: a, request: { id: "two" } }, context),
+    before({ agent: b, request: { id: "one" } }, context),
+  ];
+  await after({ agent: a, requestId: "one" }, context);
+  for (const done of finish) done({ showApprovalNotifications: true });
+  await Promise.all(pending);
+  assert.deepEqual(sent.map(message => message.open.agentId).sort(), ["a", "b"]);
+});
+
+for (const action of ["resolution", "shutdown"]) {
+  test(`${action} during the background lookup prevents an approval notification`, async t => {
+    const { sent, stop, before, after } = notificationHarness(t, async () => ({ showApprovalNotifications: true }));
+    let release;
+    let entered;
+    const lookingUp = new Promise(resolve => { entered = resolve; });
+    const context = { paseo: { agents: { ref: () => ({ refresh: () => new Promise(resolve => {
+      release = resolve;
+      entered();
+    }) }) } } };
+    const event = { agent: agent("a").agent, request: REQUEST };
+    const running = before(event, context);
+    await lookingUp;
+    if (action === "resolution") await after({ agent: event.agent, requestId: REQUEST.id }, context);
+    else stop();
+    release({ agent: { background: false } });
+    await running;
+    assert.equal(sent.length, 0);
+  });
+}
+
+test("only a confirmed standard ACP kind is displayed for a non-native adapter", () => {
+  const project = (name, kind) => pendingApprovalFrom(agent("waiting", {
+    provider: "custom-acp",
+    pendingPermissions: [{ name, title: name, metadata: { rawRequest: { toolCall: { kind } } } }],
+  }).agent).toolName;
+  assert.equal(project("read", undefined), null, "a title can equal a standard kind");
+  assert.equal(project("read", "execute"), null, "the name and kind must agree");
+  assert.equal(project("deploy", "deploy"), null, "a custom kind is not a verified label");
+  assert.equal(project("execute", "execute"), "execute");
+});
+
+test("a slow first directory page still leaves time to confirm a removed approval by ID", async () => {
+  const clock = createVirtualClock(NOW);
+  const paseo = { agents: {
+    list: () => clock.hang(),
+    ref: () => ({ refresh: async () => null }),
+  } };
+  const rpc = register({ now: clock.now, timers: clock, budgetMs: 60 });
+  const result = await clock.drive(rpc(paseo, { knownApprovalIds: ["removed"] }));
+  assert.equal(result.directoryPartial, true);
+  assert.deepEqual(result.approvalCheckedConversations, ["removed"]);
+  assert.deepEqual(result.permissions, []);
+});
+
+test("a missing agent does not notify but a rejected background lookup remains inconclusive", async t => {
+  const { sent, before } = notificationHarness(t, async () => ({ showApprovalNotifications: true }));
+  const event = { agent: agent("a").agent, request: REQUEST };
+  await before(event, { paseo: { agents: { ref: () => ({ refresh: async () => null }) } } });
+  assert.equal(sent.length, 0);
+  await before(event, { paseo: { agents: { ref: () => ({ refresh: async () => { throw new Error("offline"); } }) } } });
+  assert.equal(sent.length, 1);
 });

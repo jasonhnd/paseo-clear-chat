@@ -44,7 +44,9 @@
     },
     "unansweredCounts": {
       "waitingLabel": "在侧栏显示待处理数量",
-      "waitingDescription": "统计有未答问题或待审批请求的对话。"
+      "waitingDescription": "统计有未答问题或待审批请求的对话。",
+      "label": "在侧栏显示未回答的题数",
+      "description": "统计各工作区对话中还没回答的字母题。启动时、应用打开期间每分钟一次、以及回合结束时都会刷新。"
     }
   },
   "startup": {
@@ -289,6 +291,7 @@
     }
   },
   "unansweredBadge": {
+    "itemTitle": "未回答的问题",
     "waitingItemTitle": "等你处理",
     "waiting": "{{count}} 个对话待处理",
     "waitingOne": "1 个对话待处理",

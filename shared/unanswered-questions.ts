@@ -259,7 +259,11 @@ export const unansweredQuestionsInputSchema = z.object({
    * A turn or permission state changed and the caller needs a new directory snapshot.
    */
   fresh: z.boolean().optional(),
+  /** Previously displayed approvals to recheck by ID if the directory cannot confirm them. */
+  knownApprovalIds: z.array(z.string()).optional(),
 });
+
+export type UnansweredQuestionsInput = z.input<typeof unansweredQuestionsInputSchema>;
 
 export const unansweredQuestionRowSchema = z.object({
   agentId: z.string(),
@@ -301,7 +305,7 @@ export const unansweredQuestionsResultSchema = z.object({
    * that predate the field; such an answer must not delete anything.
    */
   listedConversations: z.array(z.string()).optional(),
-  /** The directory stopped at its page cap, so even the candidate list may be short. */
+  /** The directory stopped at its page or time limit, so the candidate list may be short. */
   directoryPartial: z.boolean().default(false),
   /** The host has no timeline API. */
   unsupported: z.boolean().default(false),

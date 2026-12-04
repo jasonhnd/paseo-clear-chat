@@ -44,7 +44,9 @@
     },
     "unansweredCounts": {
       "waitingLabel": "対応待ちの件数をサイドバーに表示",
-      "waitingDescription": "未回答の質問や承認待ちのリクエストがある会話を数えます。"
+      "waitingDescription": "未回答の質問や承認待ちのリクエストがある会話を数えます。",
+      "label": "未回答の質問数をサイドバーに表示",
+      "description": "各ワークスペースの会話で回答待ちの選択式質問を数えます。起動時、アプリを開いている間は 1 分に 1 回、ターン終了時にも更新します。"
     }
   },
   "startup": {
@@ -289,6 +291,7 @@
     }
   },
   "unansweredBadge": {
+    "itemTitle": "未回答の質問",
     "waitingItemTitle": "対応待ち",
     "waiting": "{{count}} 件の会話が対応待ちです",
     "waitingOne": "1 件の会話が対応待ちです",

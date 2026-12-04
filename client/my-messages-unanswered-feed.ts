@@ -1,4 +1,4 @@
-import type { UnansweredConversation, UnansweredQuestionRow } from "../shared/unanswered-questions";
+import type { UnansweredConversation, UnansweredQuestionRow, UnansweredQuestionsInput } from "../shared/unanswered-questions";
 import { mergePendingApprovals, type PendingApprovalRow } from "../shared/pending-approvals";
 import type { HistoryUnansweredState } from "./history-source";
 import { currentTimers } from "./my-messages-clock";
@@ -69,7 +69,7 @@ export interface UnansweredFeedSession {
   stop(): void;
 }
 
-type Request = () => Promise<HistoryUnansweredState>;
+type Request = (input?: UnansweredQuestionsInput) => Promise<HistoryUnansweredState>;
 
 interface Session {
   stopped: boolean;
@@ -146,7 +146,8 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         const startedAt = Date.now();
         let next: UnansweredSnapshot;
         try {
-          const answer = await request();
+          const knownApprovalIds = lastReady?.permissions?.map(row => row.agentId);
+          const answer = await request(knownApprovalIds?.length ? { knownApprovalIds } : undefined);
           if (answer.status === "ready" && answer.snapshot.unsupported
             && answer.snapshot.permissions === undefined) {
             next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };

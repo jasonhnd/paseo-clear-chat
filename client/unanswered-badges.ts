@@ -2,6 +2,7 @@ import React, { useSyncExternalStore } from "react";
 import type {
   UnansweredConversation,
   UnansweredQuestionRow,
+  UnansweredQuestionsInput,
   UnansweredQuestionsResult,
 } from "../shared/unanswered-questions";
 import { visibleUnansweredRows, sortUnansweredRows, type UnansweredCardKey } from "../shared/unanswered-questions";
@@ -84,6 +85,7 @@ export const UNANSWERED_BADGE_TURN_END_DELAY_MS = 400;
 /** One agent as the directory or an update reports it; only these fields are read. */
 export interface UnansweredBadgeAgentEntry {
   readonly id?: string;
+  readonly provider?: string;
   readonly workspaceId?: string;
   readonly status?: string;
   readonly background?: boolean;
@@ -92,7 +94,7 @@ export interface UnansweredBadgeAgentEntry {
   readonly requiresAttention?: boolean;
   readonly attentionReason?: string | null;
   readonly attentionTimestamp?: string | null;
-  readonly pendingPermissions?: readonly { name?: string }[];
+  readonly pendingPermissions?: readonly { name?: string; metadata?: unknown }[];
 }
 
 export interface UnansweredBadgeAgentUpdate {
@@ -242,7 +244,7 @@ export interface UnansweredBadgeStoreOptions {
    * daemon to list the directory again instead of reusing a snapshot that may still say an
    * agent is running.
    */
-  request: (options?: { fresh?: boolean }) => Promise<UnansweredQuestionsResult>;
+  request: (options?: UnansweredQuestionsInput) => Promise<UnansweredQuestionsResult>;
   agents?: UnansweredBadgeAgentDirectory | null;
   subscribeApprovalChanges?: (listener: () => void) => () => void;
   /** The switch, read at every decision; defaults to the stored preference. */
@@ -456,9 +458,12 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   }
 
   async function runRefresh(fresh: boolean): Promise<void> {
+    const knownApprovalIds = snapshot.permissions.map(row => row.agentId);
+    const input: UnansweredQuestionsInput | undefined = fresh ? { fresh: true } : knownApprovalIds.length ? {} : undefined;
+    if (input && knownApprovalIds.length) input.knownApprovalIds = knownApprovalIds;
     const [directory, answer] = await Promise.allSettled([
       readAgents(),
-      Promise.resolve().then(() => request(fresh ? { fresh: true } : undefined)),
+      Promise.resolve().then(() => request(input)),
     ]);
     if (stopped) return;
     // Directory answers are merged, never replace the map: one short page (the listing reads

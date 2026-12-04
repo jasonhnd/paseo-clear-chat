@@ -10,18 +10,13 @@ const notificationCopy = {
   ja: { title: "承認待ちのリクエスト", body: "会話を開いてリクエストを確認できます。" },
 } as const;
 
-/** The hook payload before Paseo 0.19 had no `background` field, though its type declared one. */
 type BackgroundProbeAgent = { readonly id: string; readonly background?: boolean };
 
 /**
- * A helper or background assistant is not a conversation the person waits on, and its
- * permission request must not ring. The hook payload carries `background` on 0.19 and later;
- * older hosts only expose it on the agent snapshot, so ask the host for this one agent by id
- * (a background agent stays addressable by id even when directory lists hide it). A failed
- * lookup keeps the previous behaviour instead of dropping a notification for a real
- * conversation; `docs/DEVELOPMENT.md` names that limit.
+ * When the hook omits `background`, check the agent by ID. A background or missing
+ * agent should not notify. A failed lookup is not proof that the agent is missing.
  */
-async function isBackgroundApproval(
+async function shouldSkipApprovalNotification(
   paseo: Parameters<typeof invalidatePendingApprovals>[0],
   agent: BackgroundProbeAgent,
 ): Promise<boolean> {
@@ -29,7 +24,7 @@ async function isBackgroundApproval(
   if (agent.background === false) return false;
   try {
     const snapshot = await paseo.agents.ref(agent.id).refresh();
-    return snapshot?.agent?.background === true;
+    return snapshot === null || snapshot?.agent?.background === true;
   } catch {
     return false;
   }
@@ -42,6 +37,7 @@ export function registerPendingApprovalHooks(
   let stopped = false;
   const subscribers = new Set<() => void>();
   const remove: (() => void)[] = [];
+  const pending = new Map<string, symbol>();
   const notifyChange = (paseo: Parameters<typeof invalidatePendingApprovals>[0]) => {
     if (stopped) return;
     invalidatePendingApprovals(paseo);
@@ -65,11 +61,16 @@ export function registerPendingApprovalHooks(
       const agentId = agent.id;
       const requestId = request?.id;
       if (!requestId || !server.notifications) return;
+      const pair = JSON.stringify([agentId, requestId]);
+      if (pending.has(pair)) return;
+      const attempt = Symbol();
+      pending.set(pair, attempt);
+      const cancelled = () => stopped || pending.get(pair) !== attempt;
       try {
         const preferences = await readPreferences();
-        if (stopped || preferences?.showApprovalNotifications !== true) return;
-        if (await isBackgroundApproval(paseo, agent)) return;
-        const key = createHash("sha256").update(JSON.stringify([agentId, requestId])).digest("hex");
+        if (cancelled() || preferences?.showApprovalNotifications !== true) return;
+        if (await shouldSkipApprovalNotification(paseo, agent) || cancelled()) return;
+        const key = createHash("sha256").update(pair).digest("hex");
         await server.notifications.send({
           ...notificationCopy[questionNotificationLanguage(preferences.notificationLanguage)],
           key: `approval:${key}`,
@@ -77,13 +78,16 @@ export function registerPendingApprovalHooks(
         });
       } catch {
         // An unavailable settings or notification surface must not affect a permission request.
+      } finally {
+        if (pending.get(pair) === attempt) pending.delete(pair);
       }
     }));
   } catch {
     // Older hosts may not expose this hook.
   }
   try {
-    remove.push(server.addHook("agent.permission.after", async ({ agent }, { paseo }) => {
+    remove.push(server.addHook("agent.permission.after", async ({ agent, requestId }, { paseo }) => {
+      pending.delete(JSON.stringify([agent.id, requestId]));
       if (!agent.parentAgentId && !agent.background) notifyChange(paseo);
     }));
   } catch {
@@ -91,6 +95,7 @@ export function registerPendingApprovalHooks(
   }
   return () => {
     stopped = true;
+    pending.clear();
     subscribers.clear();
     for (const cleanup of remove) {
       try { cleanup(); } catch { /* The host may have already removed the hook. */ }
