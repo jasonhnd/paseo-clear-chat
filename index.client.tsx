@@ -1,10 +1,10 @@
 import { publishAnswerMetadata } from "./client/answer-state-events";
 import { messages } from "./client/messages";
 import { initializeClientTranslations, translate as t } from "./client/translation";
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 import { ClearChatSettingsPage } from "./client/settings-page";
-import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds } from "./client/option-session";
+import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome } from "./client/option-session";
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { registerUnansweredBadges } from "./client/components/unanswered-badges";
@@ -26,6 +26,8 @@ import {
 } from "./client/preferences";
 import { subscribeOptionSession } from "./client/option-session";
 import { formatReceiptTime, lastActivityTime, type AnswerReceipt } from "./client/answer-receipt";
+import { answerOutcomeCopy } from "./client/answer-outcome-copy";
+import { answerOutcomes, answerSentRpc } from "./shared/answer-outcome";
 import { setLastDecisionReader } from "./client/last-decision";
 import { decisionRecallRpc } from "./shared/decision-recall";
 
@@ -72,8 +74,13 @@ function pillWaitCopy(card: AnswerCardSummary): { label: unknown; title: unknown
   };
 }
 
-/** The strip that replaces the answer button after the send; label and title are the same. */
+/** The strip that replaces the answer button after the send. */
 function pillReceiptCopy(receipt: AnswerReceipt): { label: unknown; title: unknown } {
+  if (receipt.outcome) {
+    const [label, labelArgs] = answerOutcomeCopy(receipt.outcome, true);
+    const [title, titleArgs] = answerOutcomeCopy(receipt.outcome);
+    return { label: messages.message(label, labelArgs), title: messages.message(title, titleArgs) };
+  }
   if (receipt.phase === "picked-up") {
     const text = messages.message("answerCard.receiptPickedUp", { time: formatReceiptTime(receipt.pickedUpAt ?? Date.now()) });
     return { label: text, title: text };
@@ -106,7 +113,26 @@ export default function contribute(client: PluginClientContext) {
 }
 
 function registerClient(client: PluginClientContext) {
-  setOptionSender((agentId, text) => client.paseo.agents.ref(agentId).send(text));
+  let stopped = false;
+  // The send names the card correlation ID to the daemon before the message leaves, so the
+  // daemon reads a turn's timeline only when that turn may carry this card's answer. The
+  // announcement never delays the send: a failed registration only loses the later outcome.
+  const sendAnswer = (agentId: string, text: string, messageId?: string) => {
+    const agent = client.paseo.agents.ref(agentId);
+    if (!messageId) return agent.send(text);
+    void Promise.resolve(client.rpc(answerSentRpc, { agentId, messageId })).catch(() => {});
+    return agent.send(text, { messageId });
+  };
+  const stopAnswerOutcomes = subscribeAnswerOutcomes(client);
+  // The correlation ID is only attached after the outcome stream is established: a host
+  // whose subscription never becomes ready keeps the activity-only receipt and plain sends.
+  setOptionSender(sendAnswer, false);
+  if (stopAnswerOutcomes) {
+    void stopAnswerOutcomes.ready.then(
+      () => { if (!stopped) setOptionSender(sendAnswer, true); },
+      () => { if (!stopped) setOptionSender(sendAnswer, false); },
+    );
+  }
   // The "last time" hint asks the daemon once per card open. A host without the RPC reports it
   // as unavailable on the first call; the card then draws without the line.
   setLastDecisionReader(input => client.rpc(decisionRecallRpc, input));
@@ -158,6 +184,8 @@ function registerClient(client: PluginClientContext) {
   const stopMyMessagesScreen = registerMyMessagesScreen(client);
 
   return () => {
+    stopped = true;
+    stopAnswerOutcomes?.();
     stopNotificationLanguage();
     discardPendingNotificationLanguage();
     stopAnswerPill();
@@ -167,6 +195,15 @@ function registerClient(client: PluginClientContext) {
     setLastDecisionReader(null);
     return stopMyMessagesScreen();
   };
+}
+
+function subscribeAnswerOutcomes(client: PluginClientContext): PluginSubscriptionHandle | null {
+  if (typeof client.subscribe !== "function") return null;
+  try {
+    return client.subscribe(answerOutcomes, {}, receiveAnswerOutcome);
+  } catch {
+    return null;
+  }
 }
 
 /**

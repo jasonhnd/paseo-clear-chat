@@ -332,7 +332,12 @@ export function getStoredAnswerDraft(key: string): unknown {
 export function storeAnswerDraft(key: string, draft: AnswerDraft): Promise<void> {
   return enqueue((values) => {
     const previous = values.answerDrafts?.[key];
-    const nextDraft = previous?.block === undefined ? draft : { ...draft, block: previous.block };
+    let nextDraft = previous?.block === undefined ? draft : { ...draft, block: previous.block };
+    const priorAnswer = previous?.sentAnswer;
+    // A stale client may still write the same sent draft. The first saved outcome wins.
+    if (priorAnswer?.outcome && priorAnswer.messageId && nextDraft.sentAnswer?.messageId === priorAnswer.messageId) {
+      nextDraft = { ...nextDraft, sentAnswer: { ...nextDraft.sentAnswer, outcome: priorAnswer.outcome } };
+    }
     const entries = Object.entries({ ...(values.answerDrafts ?? {}), [key]: nextDraft });
     // Count the two kinds separately. A run of sent cards must never push out a draft
     // the reader is still working on; each kind keeps its own newest entries.

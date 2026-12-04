@@ -321,6 +321,7 @@ function createToolHarness(platform = "ios", options = {}) {
     composers: options.composers,
     paseo,
     rpc: options.presentationHost?.rpc ?? noop,
+    ...(options.pluginSubscribe ? { subscribe: options.pluginSubscribe } : {}),
     addSettingsScreen(value) { settingsScreens.set(value.id, value); return noop; },
     addSidebarHeaderItem(value) { sidebarHeaderItems.set(value.id, value); return noop; },
     // The app validates every composer pill on load: an id, a workspace, an agent and a button.

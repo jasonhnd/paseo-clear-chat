@@ -48,7 +48,7 @@ export type RankingState = "complete" | "partial" | "unavailable";
 interface Stat {
   key: string;
   testID: string;
-  labelKey: Parameters<Translate>[0];
+  labelKey: Extract<Parameters<Translate>[0], `myMessages.calendar.monthPanel${string}`>;
   value: string;
 }
 
