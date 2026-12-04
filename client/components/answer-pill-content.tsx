@@ -5,7 +5,8 @@ import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { currentAnswerCard, useCurrentAnswerCard } from "../answer-feed";
 import { answerCardHiddenWhileAgentRuns, useCurrentPillCard } from "../answer-pill";
-import { getOptionSessionAt, useLatestSentAnswer, useOptionSession } from "../option-session";
+import { useAnswerQueueSupport } from "../host-answer-queue";
+import { composerQueueAgent, getOptionSessionAt, useLatestSentAnswer, useOptionSession } from "../option-session";
 import { messages } from "../messages";
 import { useEnhancerPreferences } from "../preferences";
 import { dismissAnswerReceipt, formatReceiptTime, useAnswerReceipt, type AnswerReceipt } from "../answer-receipt";
@@ -75,8 +76,7 @@ function AnswerReceiptPanel({ agentId, at, receipt, tokens, close }: {
  * On web the editable card scrolls its question area and keeps the footer visible inside
  * the host's popover or compact sheet. Sending uses the host's message API, not the composer.
  *
- * The card body refuses to draw while the agent is answering, because answers chosen then
- * would race the reply. The popover explains that instead of opening onto an empty sheet.
+ * On hosts that cannot queue an answer, explain why the card is waiting.
  *
  * The open panel keeps its card until the reader chooses a newer one. The pill itself still
  * tracks the latest card or the receipt.
@@ -101,6 +101,7 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
   const session = useOptionSession(agentId ?? "", at);
   const newestSession = useOptionSession(agentId ?? "", newest?.at ?? newerAt);
   const status = useAgent(agentId ?? "", agent => agent.status);
+  const queueSupported = useAnswerQueueSupport(agentId && status === "running" ? composerQueueAgent(agentId) : null, status === "running");
   const preferences = useEnhancerPreferences();
   const receiptAt = useLatestSentAnswer(agentId ?? "");
   const receipt = useAnswerReceipt(agentId ?? "", receiptAt ?? -1);
@@ -129,7 +130,7 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
     if (!receipt || preferences.showAnswerReceipt === false) return null;
     return <AnswerReceiptPanel agentId={agentId} at={receiptAt!} receipt={receipt} tokens={tokens} close={props.close} />;
   }
-  if (answerCardHiddenWhileAgentRuns(newestSession, status) || answerCardHiddenWhileAgentRuns(session, status)) {
+  if (answerCardHiddenWhileAgentRuns(newestSession, status, queueSupported) || answerCardHiddenWhileAgentRuns(session, status, queueSupported)) {
     return <Text testID="option-pill-waiting" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), paddingVertical: 8 }}>{t("answerCard.waitingForReply")}</Text>;
   }
   if (at === undefined || !session || (newest && newest.at < at)) return null;
@@ -138,7 +139,7 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
   const newerQuestion = newerAt !== undefined ? <Pressable testID="option-show-newer" accessibilityRole="button"
     onPress={() => {
       const latest = currentAnswerCard(agentId);
-      if (!latest || latest.at <= at || answerCardHiddenWhileAgentRuns(getOptionSessionAt(agentId, latest.at), status)) return;
+      if (!latest || latest.at <= at || answerCardHiddenWhileAgentRuns(getOptionSessionAt(agentId, latest.at), status, queueSupported)) return;
       setKept({ agentId, workspaceId: props.workspaceId, at: latest.at });
     }} style={{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}>
     <Text style={{ color: tokens.accent, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), textDecorationLine: "underline" }}>{t("answerCard.newerQuestion")}</Text>

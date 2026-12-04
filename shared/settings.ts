@@ -94,10 +94,12 @@ export const answerDraftSchema = z.object({
   resumed: z.literal(true).optional(),
   interruptedSend: z.literal(true).optional(),
   pendingSendText: z.string().optional(),
-  pendingSendPhase: z.enum(["holding", "sending"]).optional(),
+  pendingSendPhase: z.enum(["holding", "sending", "queued"]).optional(),
+  pendingSendQueued: z.literal(true).optional(),
   pendingSendAt: z.number().finite().optional(),
   pendingSendMessageId: answerMessageIdSchema.optional().catch(undefined),
   pendingSendChoices: z.record(z.string(), z.string()).optional(),
+  queueRetryMessageId: answerMessageIdSchema.optional().catch(undefined),
   ignoredAnswerTimes: z.array(z.number().finite()).optional(),
   sentAnswer: z.object({
     text: z.string(),
@@ -108,7 +110,13 @@ export const answerDraftSchema = z.object({
     outcome: answerTurnOutcomeSchema.optional().catch(undefined),
   }).optional(),
   sendUnconfirmed: z.literal(true).optional(),
-});
+}).transform(({ pendingSendPhase, ...draft }) => ({
+  ...draft,
+  // Accept the development build's enum on read without writing it back out.
+  ...(pendingSendPhase === "queued"
+    ? { pendingSendPhase: "sending" as const, pendingSendQueued: true as const }
+    : pendingSendPhase ? { pendingSendPhase } : {}),
+}));
 
 export type AnswerDraft = z.output<typeof answerDraftSchema>;
 

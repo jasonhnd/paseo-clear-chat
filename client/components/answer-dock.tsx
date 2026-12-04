@@ -7,7 +7,8 @@ import type {
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { currentPillCard, useCurrentPillCard, type AnswerPillFocus } from "../answer-pill";
-import { getOptionSessionAt, subscribeOptionSession } from "../option-session";
+import { composerQueueAgent, getOptionSessionAt, subscribeOptionSession } from "../option-session";
+import { checkAnswerQueueSupport, useAnswerQueueSupport } from "../host-answer-queue";
 import { subscribeEnhancerPreferences, useEnhancerPreferences } from "../preferences";
 import { messages } from "../messages";
 import { AnswerPillContent } from "./answer-pill-content";
@@ -210,11 +211,18 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     const tokens = React.useMemo(() => buildThemeTokens(props.theme.colors, preferences), [props.theme, preferences]);
     const status = useAgent(agentId, agent => agent.status) ?? null;
     const ownsTab = dock?.tabId === id && dock.agentId === agentId;
+    const queueAgent = ownsTab && status === "running" ? composerQueueAgent(agentId) : null;
+    const queueSupported = useAnswerQueueSupport(queueAgent, status === "running");
     const visible = ownsTab && supportsDocking(props.layout) && currentPillCard(agentId, status)?.at === dock.at;
     useEffect(() => {
       if (visible) return;
       const current = active.get(workspaceId);
       if (current?.tabId === id && current.agentId === agentId) {
+        if (ownsTab && queueAgent && !queueSupported && supportsDocking(props.layout) && currentPillCard(agentId)?.at === current.at) {
+          let cancelled = false;
+          void checkAnswerQueueSupport(queueAgent).then(supported => { if (!cancelled && !supported) release(current, true); });
+          return () => { cancelled = true; };
+        }
         if (ownsTab) release(current, true);
         return;
       }
@@ -240,7 +248,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       };
       closeRestored();
       return cancelRetry;
-    }, [workspaceId, agentId, id, ownsTab, visible]);
+    }, [workspaceId, agentId, id, ownsTab, visible, queueAgent, queueSupported]);
     if (!visible) return null;
     return <View testID="answer-dock" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 420, alignSelf: "center", padding: 8 }}>
       <OptionCard key={dock.at} agentId={agentId} at={dock.at} tokens={tokens} surface="dock" />

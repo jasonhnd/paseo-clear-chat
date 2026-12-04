@@ -4,7 +4,8 @@ import { initializeClientTranslations, translate as t } from "./client/translati
 import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 import { ClearChatSettingsPage } from "./client/settings-page";
-import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome } from "./client/option-session";
+import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome, composerQueueAgent, noteComposerAnswerStatus } from "./client/option-session";
+import { canQueueAnswer, checkAnswerQueueSupport, subscribeAnswerQueueSupport } from "./client/host-answer-queue";
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { registerUnansweredBadges } from "./client/components/unanswered-badges";
@@ -61,6 +62,13 @@ const warned = new Set<string>();
 
 /** The waited-time copy for the pin; null keeps the count-only label. */
 function pillWaitCopy(card: AnswerCardSummary): { label: unknown; title: unknown } | null {
+  if (card.hostQueue) {
+    const key = card.hostQueue === "confirmed" ? "answerCard.queued"
+      : card.hostQueue === "checking" ? "answerCard.queueChecking" : "answerCard.queueUnconfirmedShort";
+    const label = messages.message(key);
+    const title = card.hostQueue === "unconfirmed" ? messages.message("answerCard.queueUnconfirmed") : label;
+    return { label, title };
+  }
   const age = waitAge(card.at);
   if (!age) return null;
   const counts = { chosen: card.answeredCount, total: card.questionCount };
@@ -131,7 +139,7 @@ function registerClient(client: PluginClientContext) {
   }, {
     ready: () => !stopped && outcomeStream.ready(),
     register: (agentId, messageId) => registerAnswerSend(client, agentId, messageId),
-  });
+  }, agentId => client.paseo.agents.ref(agentId));
   // The "last time" hint asks the daemon once per card open. A host without the RPC reports it
   // as unavailable on the first call; the card then draws without the line.
   setLastDecisionReader(input => client.rpc(decisionRecallRpc, input));
@@ -515,7 +523,7 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     // waited time visible, and the full name goes to the tooltip and screen readers.
     title: card => pillWaitCopy(card)?.title ?? messages.message("answerCard.pillTitle", { chosen: card.answeredCount, total: card.questionCount }),
     label: card => pillWaitCopy(card)?.label ?? messages.message("answerCard.pillLabel", { chosen: card.answeredCount, total: card.questionCount }),
-    waitBucket: card => waitBucket(card.at),
+    waitBucket: card => card.hostQueue ? null : waitBucket(card.at),
     content: dock?.Content ?? AnswerPillContent,
     cardIcon: dock?.Icon,
     isDocked: dock?.isDocked,
@@ -524,6 +532,7 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     receiptTitle: receipt => pillReceiptCopy(receipt).title,
     subscribe: listener => {
       const stopSessions = subscribeOptionSession(listener);
+      const stopQueueSupport = subscribeAnswerQueueSupport(listener);
       const stopPreferences = subscribeEnhancerPreferences(listener);
       const stopDock = dock?.subscribe(listener);
       const stopUnanswered = subscribeUnansweredBadgeStore(() => {
@@ -534,9 +543,14 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         listRetryAt = 0;
         listener();
       });
-      return () => { stopSessions(); stopPreferences(); stopUnanswered(); stopDock?.(); };
+      return () => { stopSessions(); stopQueueSupport(); stopPreferences(); stopUnanswered(); stopDock?.(); };
     },
     agentStatus: watchAgentStatus,
+    queueSupported: agentId => {
+      const agent = composerQueueAgent(agentId);
+      void checkAnswerQueueSupport(agent);
+      return canQueueAnswer(agent);
+    },
     agentActivity: watchAgentActivity,
   });
 
@@ -571,6 +585,7 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     return handle;
   }
   function rememberStatus(agentId: string, status: string, lastActivityAt?: string | null): void {
+    noteComposerAnswerStatus(agentId, status);
     let changed = false;
     if (agentStatuses.get(agentId) !== status) {
       agentStatuses.set(agentId, status);
