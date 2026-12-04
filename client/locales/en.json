@@ -339,6 +339,15 @@
       "monthCount": "Decisions this month: {{count}}",
       "monthCountPending": "Decisions this month: {{count}}+",
       "partial": "Some conversations could not be read, so some decisions may be missing.",
+      "outcome": {
+        "inProgress": "In progress",
+        "failed": "This turn failed",
+        "canceled": "This turn was cancelled",
+        "changed": "Changed: {{files}}",
+        "more": "and {{count}} more",
+        "incomplete": "File list incomplete",
+        "noFiles": "No files changed"
+      },
       "choice": "You chose {{letter}}: {{text}}",
       "unmatched": "Answered {{answer}} (question not matched)",
       "ambiguous": "Answered {{answer}} ({{count}} questions, cannot tell which one)",

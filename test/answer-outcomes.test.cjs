@@ -311,6 +311,22 @@ test("a lossy apply_patch projection does not report its first path as the exact
   assert.doesNotMatch(JSON.stringify(updates), /first\.txt/);
 });
 
+test("the composer receipt matches the count-only baseline for the ledger patch alias", async t => {
+  const f = fixture(t);
+  const { updates } = f.watch();
+  f.register(agentId, cardMessageId);
+  await f.end([
+    row(1, answered),
+    row(2, { ...tool("edit", "completed", { type: "edit", filePath: "src/a.ts" }), name: "edit" }),
+    row(3, { ...tool("pathless", "completed", { type: "edit" }), name: "edit" }),
+    row(4, { ...tool("patch", "completed", { type: "unknown", input: {} }), name: "patch" }),
+    row(5, { ...tool("shell", "failed", { type: "shell" }), name: "shell" }),
+  ]);
+  assert.equal(updates.length, 1);
+  const { at, ...receipt } = updates[0].outcome;
+  assert.deepEqual(receipt, { turnId: "next", kind: "completed", files: 1, commands: 1, failed: 1, failedCommands: 1 });
+});
+
 test("a structured multi-file patch counts all distinct paths", async t => {
   const f = fixture(t);
   const { updates } = f.watch();

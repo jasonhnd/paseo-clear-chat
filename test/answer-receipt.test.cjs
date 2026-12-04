@@ -341,6 +341,23 @@ function deliver(f, outcome, overrides = {}) {
   f.s.receiveAnswerOutcome({ agentId: "a", messageId, outcome, ...overrides });
 }
 
+test("file names do not change the composer receipt copy or the pickup timer", async t => {
+  const f = fixture(t, { trackOutcome: true });
+  await send(f);
+  f.agents.a.status = "running";
+  await f.controller.refresh();
+  f.clock.tick(9_999);
+  await f.controller.refresh();
+  assert.match(statusText(f, f.draw()), /^Picked up at /);
+  f.clock.tick(1);
+  await f.controller.refresh();
+  assert.equal(f.live().length, 0);
+
+  deliver(f, terminal("completed", { filePaths: ["src/one.ts", "src/two.ts"] }));
+  await f.controller.refresh();
+  assert.equal(statusText(f, f.draw()), "Done 18:52 · 2 files · 3 commands (1 failed)");
+});
+
 for (const sendMode of ["whole-card", "partial"]) {
   test(`a ${sendMode} send shows its terminal receipt even with an older unanswered card`, async t => {
     const sent = [];

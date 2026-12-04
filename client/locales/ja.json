@@ -339,6 +339,15 @@
       "monthCount": "今月の決定 {{count}} 件",
       "monthCountPending": "今月の決定 {{count}}+ 件",
       "partial": "一部の会話を読めず、決定が欠けている可能性があります。",
+      "outcome": {
+        "inProgress": "進行中",
+        "failed": "このターンは失敗しました",
+        "canceled": "このターンはキャンセルされました",
+        "changed": "変更：{{files}}",
+        "more": "ほか {{count}} 件",
+        "incomplete": "ファイル一覧は不完全です",
+        "noFiles": "変更されたファイルはありません"
+      },
       "choice": "選択：{{letter}}：{{text}}",
       "unmatched": "{{answer}} と回答（設問と一致しません）",
       "ambiguous": "{{answer}} と回答（{{count}} 問あり、どれか特定できません）",

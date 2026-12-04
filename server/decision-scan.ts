@@ -4,6 +4,8 @@ import {
   decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
 } from "../shared/decision-ledger";
 import { classifyUserMessage } from "../shared/user-message-kind";
+import { summarizeAnswerTurn } from "./answer-outcomes";
+import type { DecisionTurns } from "./decision-turns";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
@@ -29,6 +31,7 @@ export interface DecisionScanOptions {
   from: number;
   /** A directory the caller already read, so one page open walks it once. */
   conversations?: readonly HistoryConversation[];
+  decisionTurns?: DecisionTurns;
   /** Exclusive upper bound. */
   until: number;
   /** Timeline pages read per conversation; 12 pages covers a long day of chat. */
@@ -57,9 +60,20 @@ export interface DecisionScanResult {
 
 type Agents = PaseoApi["agents"];
 type Timeline = ReturnType<Agents["ref"]>["timeline"];
-type Cursor = NonNullable<Awaited<ReturnType<Timeline["refetch"]>>["startCursor"]>;
+type TimelinePage = Awaited<ReturnType<Timeline["refetch"]>>;
+type Cursor = NonNullable<TimelinePage["startCursor"]>;
+type Entry = TimelinePage["entries"][number];
+type TurnEvidence = Pick<DecisionRecord, "turnId" | "outcome">;
+type TerminalFact = ReturnType<ReturnType<DecisionTurns["terminalSnapshot"]>>;
 
-interface Turn {
+interface TurnGroup {
+  entries: Entry[];
+  page: number;
+  whole: boolean;
+  fact: TerminalFact;
+}
+
+interface Turn extends TurnEvidence {
   at: number;
   seq: number;
   kind: "user" | "assistant";
@@ -120,9 +134,13 @@ async function withinDeadline<T>(work: Promise<T>, deadline: number | undefined)
 export async function readTurns(
   agents: Agents, agentId: string, from: number, maxPages: number,
   deadline?: number, startCursor?: Cursor | null,
+  outcomeContext?: { turns: DecisionTurns; cwd?: string | null },
 ): Promise<TurnRead | null> {
   const { timeline } = agents.ref(agentId);
   const turns: Turn[] = [];
+  const messages = outcomeContext && new Map<Entry, Turn>();
+  const groups = new Map<string, TurnGroup>();
+  let reachedTail = !startCursor;
   let cursor: Cursor | undefined = startCursor ?? undefined;
   let timedOut = false;
   let resumeCursor: Cursor | null = startCursor ?? null;
@@ -133,11 +151,13 @@ export async function readTurns(
     if (deadline !== undefined && Date.now() >= deadline) break;
     // The cursor this page is fetched with; resuming from it re-reads this page next time.
     const pageCursor = cursor;
+    const terminal = outcomeContext?.turns.terminalSnapshot();
+    const whole = outcomeContext ? { wholeTurns: true } : {};
     let pending;
     try {
       pending = timeline.refetch(cursor
-        ? { direction: "before", cursor, projection: "projected" }
-        : { direction: "tail", projection: "projected" });
+        ? { direction: "before", cursor, projection: "projected", ...whole }
+        : { direction: "tail", projection: "projected", ...whole });
     } catch {
       return null;
     }
@@ -155,14 +175,32 @@ export async function readTurns(
       stale = true;
       break;
     }
+    if (page === 0 && result.hasNewer) reachedTail = false;
     for (const entry of result.entries) {
+      const { turnId } = entry;
+      if (terminal && turnId) {
+        const group = groups.get(turnId);
+        if (group) {
+          group.entries.push(entry);
+          // A split contradicts the whole-turn request, so the host has not certified
+          // the joined projection. Keep the observed tools but do not claim a full list.
+          group.whole &&= group.page === page && Number.isFinite(entry.seqStart);
+        } else {
+          groups.set(turnId, {
+            entries: [entry], page, whole: reachedTail && Number.isFinite(entry.seqStart),
+            // This is the newest page for the turn. A terminal hook arriving while it
+            // was being fetched cannot certify that every tool we read was final.
+            fact: terminal(agentId, turnId),
+          });
+        }
+      }
       const at = Date.parse(entry.timestamp);
       if (!Number.isFinite(at)) continue;
       if (at < oldest) oldest = at;
       const { item } = entry;
       if (item.type !== "user_message" && item.type !== "assistant_message") continue;
       if (typeof item.text !== "string") continue;
-      turns.push({
+      const message: Turn = {
         at,
         // A host that omits the sequence still gets a stable order: the timestamp decides,
         // and equal instants keep the order the timeline returned them in.
@@ -171,7 +209,9 @@ export async function readTurns(
         text: item.text,
         messageId: item.messageId ?? null,
         ...(item.type === "user_message" && hasCardSendId(item.clientMessageId) ? { cardSent: true as const } : {}),
-      });
+      };
+      turns.push(message);
+      if (turnId) messages?.set(entry, message);
     }
     // Stop once the read has crossed into the day before the window: the answer's reply is
     // then in hand, and older pages cannot change a decision inside the window.
@@ -183,6 +223,19 @@ export async function readTurns(
     if (!next || (cursor && next.epoch === cursor.epoch && next.seq >= cursor.seq)) break;
     cursor = next;
     resumeCursor = pageCursor ?? null;
+  }
+  if (outcomeContext && messages) {
+    for (const [turnId, { entries, whole, fact }] of groups) {
+      if (!fact && !outcomeContext.turns.isActive(agentId, turnId)) continue;
+      entries.sort((a, b) => a.seqStart - b.seqStart);
+      const opener = entries[0];
+      // Only the first entry can open the turn. A later steered answer cannot borrow it.
+      if (opener?.item.type !== "user_message" || !Number.isFinite(opener.seqStart)) continue;
+      const message = messages.get(opener);
+      if (!message) continue;
+      message.turnId = turnId;
+      if (fact) message.outcome = summarizeAnswerTurn(entries, fact, outcomeContext.cwd, true, whole);
+    }
   }
   turns.sort((left, right) => left.at - right.at || left.seq - right.seq);
   return { turns, complete, resumeCursor: complete || stale ? null : resumeCursor, stale, timedOut };
@@ -237,6 +290,7 @@ export function decisionsOfConversation(
         messageId: turn.messageId,
       })) {
         decisions.push({ ...row, ...(turn.cardSent ? { cardSent: true as const } : {}),
+          ...(turn.turnId ? { turnId: turn.turnId } : {}), ...(turn.outcome ? { outcome: turn.outcome } : {}),
           key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
       }
     }
@@ -286,7 +340,8 @@ export async function collectDecisions(
     scanned += 1;
     let read: TurnRead | null;
     try {
-      read = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12, options.deadline);
+      read = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12, options.deadline, undefined,
+        options.decisionTurns && { turns: options.decisionTurns, cwd: conversation.cwd });
     } catch (error) {
       log(`could not read the timeline of ${conversation.id} for decisions`, error);
       read = null;

@@ -2,6 +2,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { previousDayKey } from "../shared/local-day";
 import { runDecisionBackfill, type BackfillRun } from "./decision-backfill";
 import { collectDecisions } from "./decision-scan";
+import type { DecisionTurns } from "./decision-turns";
 import type { HistoryArchive } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
 import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
@@ -22,6 +23,7 @@ import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
 
 export interface BackgroundArchiveOptions {
   archive: HistoryArchive;
+  decisionTurns?: DecisionTurns;
   /** The host API remembered from an RPC call or a lifecycle hook; null before either. */
   paseo: PaseoApi | null;
   /** Hermes root, defaulted from `~/.hermes` by the reader when absent. */
@@ -77,7 +79,7 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   ];
   if (rows.length > 0) await archive.mergeRecent(rows);
 
-  const scan = await collectDecisions(paseo, { from, until, conversations, log });
+  const scan = await collectDecisions(paseo, { from, until, conversations, log, decisionTurns: options.decisionTurns });
   // The day only counts as read when what it found is on disk: a shard that could not be
   // written leaves the day unread, and the sweep must re-read it later.
   const stored = scan.decisions.length > 0
