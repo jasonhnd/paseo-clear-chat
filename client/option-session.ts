@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import type { PaseoAgentHandle } from "@getpaseo/client";
+import type { PaseoAgentHandle, PaseoAgentTimelineRefetchOptions } from "@getpaseo/client";
 import { containsAnswerShape, matchCardChoices } from "../shared/answer-text";
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { choiceLetters, formatPartialAnswers, parseAnswerCardQuestions, questionNumber } from "./option-questions";
@@ -53,7 +53,7 @@ import {
  *     state, a send failure, a restored countdown, or the post-timeout state.
  * 14. `queued` ignores human chat messages. An exact host delivery advances it to
  *     `sent`, a confirmed withdrawal restores `undone`, and inconclusive reads keep it locked.
- *     A recovery check can unlock an unconfirmed send only after both reads miss its ID.
+ *     A recovery check unlocks an unconfirmed send only when the queue and complete history lack its ID.
  *
  * Persistence: unfinished choices/custom text and the confirmed `sentAnswer` record
  * share one draft entry, but `preferences.ts` caps them separately (40 live drafts,
@@ -1874,6 +1874,7 @@ type QueueWatch = {
 const queueWatches = new Map<string, QueueWatch>();
 const QUEUE_POLL_MS = 2_000;
 const QUEUE_RECHECK_MS = 10_000;
+const QUEUED_ANSWER_PAGE_CAP = 20;
 
 function stopQueueWatch(key: string): void {
   clearTimeout(queueWatches.get(key)?.timer);
@@ -1886,15 +1887,28 @@ function watchMatches(agentId: string, at: number, watch: QueueWatch): boolean {
     && card?.sendState === "queued" && card.sentMessageId === watch.messageId && !card.withdrawing;
 }
 
-/** An unusable page is not evidence that the message is absent. */
-async function queuedAnswerEcho(watch: QueueWatch): Promise<number | null | undefined> {
-  const page = await watch.handle.timeline.refetch({ direction: "tail", projection: "projected", wholeTurns: true });
-  if (!page || page.agentId !== watch.handle.id || page.error || page.gap || page.staleCursor || page.hasNewer) return undefined;
-  const echo = page.entries.find(({ item }) => item.type === "user_message"
-    && (item.clientMessageId === watch.messageId || item.messageId === watch.messageId));
-  if (!echo) return null;
-  const at = Date.parse(echo.timestamp);
-  return Number.isFinite(at) ? at : undefined;
+/** A match proves delivery. Null means proven absent and undefined means not fully checked. */
+async function queuedAnswerEcho(watch: QueueWatch, isCurrent: () => boolean): Promise<{ answerAt: number | null } | null | undefined> {
+  let request: PaseoAgentTimelineRefetchOptions = { direction: "tail", projection: "projected", wholeTurns: true };
+  let complete = true;
+  for (let n = 0; n < QUEUED_ANSWER_PAGE_CAP && isCurrent(); n++) {
+    const page = await watch.handle.timeline.refetch(request);
+    if (!page || page.agentId !== watch.handle.id || page.error || page.gap || page.staleCursor) return undefined;
+    const echo = page.entries.find(({ item }) => item.type === "user_message"
+      && (item.clientMessageId === watch.messageId || item.messageId === watch.messageId));
+    if (echo) {
+      const at = Date.parse(echo.timestamp);
+      return { answerAt: Number.isFinite(at) ? at : null };
+    }
+    // Older pages may report newer rows. Keep looking for the ID, but cannot prove absence.
+    if (page.hasNewer) complete = false;
+    if (page.hasOlder === false) return complete ? null : undefined;
+    const cursor = page.startCursor;
+    if (page.hasOlder !== true || !cursor) return undefined;
+    if (request.cursor && (cursor.epoch !== request.cursor.epoch || cursor.seq >= request.cursor.seq)) return undefined;
+    request = { ...request, direction: "before", cursor };
+  }
+  return undefined;
 }
 
 async function readQueuedAnswer(agentId: string, at: number, watch: QueueWatch, firstRead = false, recover = false): Promise<void> {
@@ -1912,14 +1926,14 @@ async function readQueuedAnswer(agentId: string, at: number, watch: QueueWatch, 
   const hostQueue = found ? "confirmed" : "unconfirmed";
   if (card.hostQueue !== hostQueue) replaceSession(agentId, at, current => ({ ...current, hostQueue }));
   if ((recover || (!firstRead && found === false)) && card.sentText !== undefined) {
-    const echoAt = await queuedAnswerEcho(watch).catch(() => undefined);
+    const echo = await queuedAnswerEcho(watch, isCurrent).catch(() => undefined);
     if (!isCurrent()) return;
-    if (typeof echoAt === "number") {
+    if (echo) {
       stopQueueWatch(sendHoldKey(agentId, at));
-      settleSent(agentId, at, card.sentText, echoAt, echoAt);
+      settleSent(agentId, at, card.sentText, echo.answerAt ?? card.sentAt, echo.answerAt);
       return;
     }
-    if (recover && found === false && echoAt === null) {
+    if (recover && found === false && echo === null) {
       stopQueueWatch(sendHoldKey(agentId, at));
       const next: OptionSession = {
         ...getOptionSessionAt(agentId, at)!,
