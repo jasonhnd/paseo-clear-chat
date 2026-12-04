@@ -1,0 +1,356 @@
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { createToolHarness } = require("./helpers/tool-harness.cjs");
+
+const agentId = "queue-agent";
+const workspaceId = "queue-workspace";
+const now = Date.UTC(2026, 0, 4, 12);
+const at = now - 60_000;
+const reply = "1) Which plan?\nA. Ship\nB. Wait\n\nReply: A";
+const row = { agentId, title: "Planning", askedAt: at, questionCount: 1, firstQuestionTitle: "Which plan?", replyText: reply };
+const item = (type, text, time, fields = {}) => ({
+  agentId, turnId: "finished-turn", seqStart: time, timestamp: new Date(time).toISOString(), item: { type, text, ...fields },
+});
+const flush = () => new Promise(setImmediate);
+const unsupportedQueue = "Update the host to view or manage an agent's message queue.";
+
+function fixture(t, options = {}) {
+  if (!options.keepTimers) t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const snapshot = { id: agentId, workspaceId, status: options.status ?? "running", activeTurn: { turnId: "active-turn" } };
+  const question = options.reply ?? reply;
+  const state = {
+    entries: [item("assistant_message", question, at)], rows: [{ ...row, replyText: question }], queue: [], queueError: null, sendError: null,
+    omitQueuedItem: false, withdrawReason: null,
+  };
+  const sends = [], withdrawals = [], registrations = [];
+  const queue = {
+    async list() {
+      if (options.support === "unsupported") throw new Error(unsupportedQueue);
+      if (state.queueError) throw state.queueError;
+      return { items: state.queue, held: false };
+    },
+    async withdraw(messageId) {
+      withdrawals.push(messageId);
+      if (state.withdrawReason) return { withdrawn: false, reason: state.withdrawReason };
+      const queued = state.queue.find(entry => entry.id === messageId);
+      if (!queued) return { withdrawn: false, reason: "not_found" };
+      state.queue = state.queue.filter(entry => entry !== queued);
+      return { withdrawn: true, item: queued };
+    },
+  };
+  const handle = {
+    id: agentId, ...(options.support === "missing" ? {} : { queue }),
+    refresh: async () => ({ agent: snapshot }),
+    timeline: {
+      refetch: async () => ({ agentId, agent: snapshot, entries: state.entries, hasOlder: false }),
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+    },
+    async send(text, sendOptions) {
+      sends.push({ text, ...sendOptions });
+      if (sendOptions?.activeTurnBehavior === "queue" && !state.omitQueuedItem && !state.sendError) {
+        state.queue = [...state.queue, { id: sendOptions.messageId, text, state: "queued" }];
+      }
+      if (state.sendError) throw state.sendError;
+    },
+  };
+  const composer = { context: "agent", agent: { metadata: {} } };
+  const h = createToolHarness("ios", {
+    locale: "en", agents: { [agentId]: snapshot }, paseo: { agents: {
+      ref: () => handle,
+      list: async () => ({ entries: [{ agent: snapshot }] }),
+    } },
+    composers: () => [composer],
+    pluginSubscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+    historyRpc: { unanswered: async () => ({
+      rows: state.rows, unchecked: [], checkedConversations: [agentId], listedConversations: [agentId], directoryPartial: false,
+    }) },
+    presentationHost: {
+      rpc: async (contract, input) => {
+        if (contract.name === "answers.sent") { registrations.push(input); return { accepted: true }; }
+        return { status: "ready", revision: "0", values: { preferences: { sendHold: options.hold ?? false }, legacyMigrated: true } };
+      },
+    },
+  });
+  const store = h.load("client/option-session.ts");
+  if (options.drafts) {
+    const schema = h.load("shared/settings.ts").answerDraftSchema;
+    store.setAnswerDraftStore({ read: key => options.drafts.get(key), write: (key, draft) => options.drafts.set(key, schema.parse(draft)) });
+  }
+  const Content = h.load("client/components/answer-pill-content.tsx").AnswerPillContent;
+  const Screen = h.load("client/components/answer-queue-screen.tsx").AnswerQueueScreen;
+  const common = { theme: { colors: {} }, layout: { compact: true, platform: "ios" }, host: { id: "host" } };
+  const draw = () => h.draw(options.screen
+    ? { type: Screen, props: { ...common, params: {} } }
+    : { type: Content, props: { ...common, context: "agent", agentId, workspaceId, close() {} } });
+  const one = id => h.nodes(draw(), node => node.props.testID === id)[0];
+  const press = id => {
+    const control = one(id);
+    assert.ok(control, id);
+    assert.notEqual(control.props.disabled, true, id);
+    control.props.onPress();
+  };
+  const copy = id => h.text(one(id));
+  async function settle() {
+    for (let i = 0; i < 6; i++) { draw(); await flush(); }
+  }
+  const pill = () => {
+    const record = h.composerPills.find(item => !item.removed);
+    const button = record && Object.assign({}, record.contribution.button, ...record.patches);
+    return button ? h.translations.runtime.resolve(button.label) : null;
+  };
+  const deliver = (identity = sends.at(-1).messageId) => {
+    state.queue = [];
+    state.entries.push(item("user_message", sends.at(-1).text, Date.now(), { clientMessageId: identity }));
+  };
+  t.after(() => { h.unmount(); h.dispose(); store.abortSendHolds(); });
+  return { store, one, copy, press, settle, sends, state, snapshot, pill, withdrawals, registrations, deliver };
+}
+
+test("the running composer queues once, ignores other human messages, and only then shows a receipt", async t => {
+  const f = fixture(t);
+  await f.settle();
+  f.press("option-row-A");
+  assert.equal(f.copy("option-send"), "Queue · sends after this turn");
+  const press = f.one("option-send").props.onPress;
+  press();
+  press();
+  await f.settle();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends[0].activeTurnBehavior, "queue");
+  assert.equal(f.sends[0].text, "1A");
+  assert.deepEqual(f.registrations.map(entry => entry.messageId), [f.sends[0].messageId]);
+  assert.equal(f.copy("option-queue-status"), "Queued");
+  assert.equal(f.pill(), "Queued");
+  assert.equal(f.one("option-answered"), undefined);
+
+  f.store.publishUserMessage(agentId, now + 1, "1A");
+  f.store.publishUserMessage(agentId, now + 2, "Use a different plan");
+  f.store.publishAssistantReply(agentId, { at: now + 3, text: reply.replace("Ship", "Restart") });
+  await f.settle();
+  assert.equal(f.pill(), "Queued");
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "queued");
+  assert.deepEqual(f.withdrawals, []);
+  assert.equal(f.state.queue[0].id, f.sends[0].messageId);
+
+  f.deliver();
+  t.mock.timers.tick(2_000);
+  await f.settle();
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "sent");
+  assert.equal(f.store.getOptionSessionAt(agentId, at).answeredText, "1A");
+});
+
+test("an idle composer sends immediately with the existing wording, behavior, and receipt", async t => {
+  const f = fixture(t, { status: "idle" });
+  await f.settle();
+  f.press("option-row-B");
+  assert.equal(f.copy("option-send"), "Send 1B");
+  f.press("option-send");
+  await f.settle();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends[0].activeTurnBehavior, "interrupt");
+  assert.equal(f.sends[0].text, "1B");
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "sent");
+  assert.match(f.pill(), /^Sent/);
+});
+
+for (const readback of ["failed", "wrong ID"]) {
+  test(`after a ${readback} queue read-back the answer is unconfirmed and cannot be duplicated`, async t => {
+    const f = fixture(t);
+    await f.settle();
+    f.press("option-row-A");
+    f.state.omitQueuedItem = true;
+    if (readback === "failed") f.state.queueError = new Error("Offline");
+    else f.state.queue = [{ id: "unrelated", text: "1A" }];
+    f.press("option-send");
+    await f.settle();
+    assert.equal(f.copy("option-send-unconfirmed"), "The last send may not have gone through.");
+    assert.equal(f.pill(), "Send unconfirmed");
+    assert.equal(f.one("option-answered"), undefined);
+    assert.equal(f.one("option-queue-withdraw"), undefined);
+    await f.store.sendAnswer(agentId, at);
+    assert.equal(f.sends.length, 1);
+  });
+}
+
+test("queue disappearance with a different timeline message ID does not confirm delivery", async t => {
+  const f = fixture(t);
+  await f.settle();
+  f.press("option-row-A");
+  f.press("option-send");
+  await f.settle();
+  f.deliver("same-text-from-another-device");
+  t.mock.timers.tick(2_000);
+  await f.settle();
+  assert.equal(f.copy("option-send-unconfirmed"), "The last send may not have gone through.");
+  assert.equal(f.one("option-answered"), undefined);
+  f.deliver();
+  t.mock.timers.tick(10_000);
+  await f.settle();
+  assert.match(f.pill(), /^Sent/);
+});
+
+test("withdrawing in the composer restores the frozen choice and enables a new send", async t => {
+  const f = fixture(t);
+  await f.settle();
+  f.press("option-row-B");
+  f.press("option-send");
+  await f.settle();
+  const withdraw = f.one("option-queue-withdraw").props.onPress;
+  withdraw();
+  withdraw();
+  await f.settle();
+  assert.deepEqual(f.withdrawals, [f.sends[0].messageId]);
+  assert.equal(f.store.getOptionSessionAt(agentId, at).choices[0], "B");
+  assert.equal(f.one("option-send").props.disabled, false);
+  assert.equal(f.copy("option-send"), "Queue · sends after this turn");
+  assert.equal(f.one("option-answered"), undefined);
+  f.press("option-send");
+  await f.settle();
+  assert.notEqual(f.sends[0].messageId, f.sends[1].messageId);
+});
+
+test("a withdrawal that loses the race does not unlock the draft or resend", async t => {
+  const f = fixture(t);
+  await f.settle();
+  f.press("option-row-B");
+  f.press("option-send");
+  await f.settle();
+  f.state.withdrawReason = "already_dispatching";
+  f.press("option-queue-withdraw");
+  await f.settle();
+  assert.equal(f.copy("option-queue-status"), "Queued");
+  assert.equal(f.one("option-send"), undefined);
+  assert.equal(f.sends.length, 1);
+  f.deliver();
+  t.mock.timers.tick(2_000);
+  await f.settle();
+  assert.equal(f.store.getOptionSessionAt(agentId, at).sendState, "sent");
+});
+
+for (const support of ["missing", "unsupported"]) {
+  test(`the running composer keeps its waiting state when queue support is ${support}`, async t => {
+    const f = fixture(t, { support });
+    await f.settle();
+    assert.ok(f.one("option-pill-waiting"));
+    assert.equal(f.one("option-send"), undefined);
+    assert.deepEqual(f.sends, []);
+  });
+}
+
+test("a rejected queue behavior never falls back to interrupt or leaves the queue label on", async t => {
+  const f = fixture(t);
+  await f.settle();
+  f.state.sendError = new Error("Update the Paseo host to queue a message behind a running turn without an agent sender.");
+  f.press("option-row-A");
+  f.press("option-send");
+  await f.settle();
+  assert.deepEqual(f.sends.map(send => send.activeTurnBehavior), ["queue"]);
+  assert.ok(f.one("option-pill-waiting"));
+  assert.equal(f.store.getOptionSessionAt(agentId, at).choices[0], "A");
+});
+
+test("the Answer queue keeps the active card through refresh, withdraws, then advances only after delivery", async t => {
+  const f = fixture(t, { screen: true });
+  f.state.entries.push({
+    ...item("assistant_message", reply.replace("Ship", "Restart"), now), turnId: "active-turn",
+  });
+  await f.settle();
+  f.press("option-row-A");
+  assert.equal(f.copy("option-send"), "Queue · sends after this turn");
+  const send = f.one("option-send").props.onPress;
+  send();
+  send();
+  await f.settle();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends[0].activeTurnBehavior, "queue");
+  assert.equal(f.copy("option-queue-status"), "Queued");
+  assert.equal(f.pill(), "Queued");
+  f.state.rows = [];
+  f.press("answer-queue-refresh");
+  await f.settle();
+  assert.equal(f.one("answer-queue-receipt"), undefined);
+  f.press("option-queue-withdraw");
+  await f.settle();
+  assert.equal(f.store.getOptionSessionAt(agentId, at).choices[0], "A");
+  assert.equal(f.one("option-send").props.disabled, false);
+  f.press("option-send");
+  await f.settle();
+  assert.equal(f.copy("option-queue-status"), "Queued");
+  f.deliver();
+  t.mock.timers.tick(2_000);
+  await f.settle();
+  assert.match(f.copy("answer-queue-receipt"), /Sent to Planning/);
+});
+
+test("the Answer queue uses the same receipt and immediate behavior for an idle conversation", async t => {
+  const f = fixture(t, { screen: true, status: "idle" });
+  await f.settle();
+  f.press("option-row-B");
+  assert.equal(f.copy("option-send"), "Send to Planning");
+  f.press("option-send");
+  await f.settle();
+  assert.deepEqual(f.sends.map(send => [send.text, send.activeTurnBehavior]), [["1B", "interrupt"]]);
+  assert.match(f.copy("answer-queue-receipt"), /Sent to Planning/);
+});
+
+test("a partial answer keeps its message text and shares the running card's undo hold", async t => {
+  const f = fixture(t, { hold: true, reply: `${reply}\n\n2) Which day?\nA. Today\nB. Tomorrow\n\nReply with 1A 2B.` });
+  await f.settle();
+  f.press("option-row-A");
+  assert.equal(f.copy("option-send-answered"), "Queue answered (1/2)");
+  f.press("option-send-answered");
+  assert.equal(f.copy("option-hold-countdown"), "Queueing in 5s");
+  f.press("option-hold-undo");
+  assert.equal(f.copy("option-send-answered"), "Queue answered (1/2)");
+  assert.deepEqual(f.sends, []);
+  f.press("option-send-answered");
+  f.press("option-hold-send");
+  await f.settle();
+  assert.deepEqual(f.sends.map(send => [send.text, send.activeTurnBehavior]), [["1A", "queue"]]);
+  f.press("option-queue-withdraw");
+  await f.settle();
+  assert.equal(f.copy("option-send-answered"), "Queue answered (1/2)");
+});
+
+test("a reloaded queued draft checks the same host ID without sending again", async t => {
+  const drafts = new Map();
+  const original = fixture(t, { drafts });
+  await original.settle();
+  original.press("option-row-B");
+  original.press("option-send");
+  await original.settle();
+  t.mock.timers.tick(0);
+  await original.settle();
+  const draft = drafts.get(original.store.answerDraftKey(agentId, at));
+  assert.equal(draft.pendingSendPhase, "queued");
+  assert.equal(draft.pendingSendMessageId, original.sends[0].messageId);
+  original.store.abortSendHolds();
+
+  const reloaded = fixture(t, { drafts, keepTimers: true });
+  reloaded.state.queue = original.state.queue;
+  await reloaded.settle();
+  assert.equal(reloaded.copy("option-queue-status"), "Queued");
+  assert.deepEqual(reloaded.sends, []);
+  reloaded.press("option-queue-withdraw");
+  await reloaded.settle();
+  assert.deepEqual(reloaded.withdrawals, [draft.pendingSendMessageId]);
+  assert.equal(reloaded.store.getOptionSessionAt(agentId, at).choices[0], "B");
+  assert.equal(reloaded.one("option-send").props.disabled, false);
+});
+
+test("the five-second hold still runs before a queued send and rechecks for idle at dispatch", async t => {
+  const f = fixture(t, { hold: true });
+  await f.settle();
+  f.press("option-row-A");
+  f.press("option-send");
+  assert.ok(f.one("option-hold-undo"));
+  t.mock.timers.tick(4_999);
+  await f.settle();
+  assert.deepEqual(f.sends, []);
+  f.snapshot.status = "idle";
+  t.mock.timers.tick(1);
+  t.mock.timers.tick(100);
+  await f.settle();
+  assert.deepEqual(f.sends.map(send => send.activeTurnBehavior), ["interrupt"]);
+  assert.match(f.pill(), /^Sent/);
+});

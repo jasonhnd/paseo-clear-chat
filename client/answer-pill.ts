@@ -2,6 +2,8 @@ import { useCallback, useSyncExternalStore } from "react";
 import type { PluginButtonIcon } from "@getpaseo/plugin/client";
 import { currentAnswerCard, type AnswerCardSummary } from "./answer-feed";
 import { getOptionSession, getOptionSessionAt, latestAssistantReplyAt, latestSentAnswerAt, subscribeOptionSession } from "./option-session";
+import { canQueueAnswer } from "./host-answer-queue";
+import { composerQueueAgent } from "./option-session";
 import { answerReceiptFor, observeAnswerReceipt, subscribeAnswerReceipt, type AnswerReceipt } from "./answer-receipt";
 
 /**
@@ -23,16 +25,15 @@ import { answerReceiptFor, observeAnswerReceipt, subscribeAnswerReceipt, type An
 export const ANSWER_PILL_ID = "clear-chat-answer-card";
 
 /**
- * The card body refuses to draw an editable card while the agent is replying
- * (`option-card.tsx`). The button must use this same gate: otherwise a continued
- * card stays pinned and opens onto the "still running" message.
- * A read-only card is still drawn, and an unknown status does not hide the button.
+ * Only older hosts hide an editable card while the agent runs. A pending answer
+ * remains accessible for withdrawal, even if queue support can no longer be checked.
  */
 export function answerCardHiddenWhileAgentRuns(
-  session: { readOnly?: boolean } | null | undefined,
+  session: { readOnly?: boolean; hostQueue?: AnswerCardSummary["hostQueue"] } | null | undefined,
   status: string | null | undefined,
+  queueSupported = false,
 ): boolean {
-  return status === "running" && session != null && session.readOnly !== true;
+  return status === "running" && !queueSupported && session != null && session.readOnly !== true && !session.hostQueue;
 }
 
 /** The newest card the card body can actually draw. `status` is the agent's running state. */
@@ -43,7 +44,7 @@ export function currentPillCard(agentId: string, status?: string | null): Answer
   // except a card the reader has explicitly continued. Neither may open onto nothing.
   const session = getOptionSessionAt(agentId, card.at);
   if (!getOptionSession(agentId, card.at) && session?.resumed !== true) return null;
-  if (answerCardHiddenWhileAgentRuns(session, status)) return null;
+  if (answerCardHiddenWhileAgentRuns(session, status, status === "running" && canQueueAnswer(composerQueueAgent(agentId)))) return null;
   return card;
 }
 
@@ -108,6 +109,7 @@ export interface AnswerPillDeps {
    * reported one yet, and the button stays under the rules above.
    */
   agentStatus?(agentId: string): string | null | undefined;
+  queueSupported?(agentId: string): boolean;
   /** Host status plus last activity; the receipt uses both to decide a pickup. */
   agentActivity?(agentId: string): { status: string | null; lastActivityAt: number | null } | null;
   /** The answer-receipt switch. Omitted means on, as the settings default is. */
@@ -130,7 +132,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
   let stopFeed: (() => void) | null = null;
   let feedAgentId: string | null = null;
   // The counts the pin last published; plugin text has no stable identity to compare.
-  let lastCounts: { at: number; answered: number; total: number } | null = null;
+  let lastCard: AnswerCardSummary | null = null;
   // The waited-time bucket the label was built from; one minute may change it.
   let lastWait: string | null = null;
   // Card and receipt share one pill id; the mode decides the label and icon.
@@ -147,7 +149,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     }
     registration = null;
     registeredFor = null;
-    lastCounts = null;
+    lastCard = null;
     lastWait = null;
     mode = null;
     lastReceipt = null;
@@ -184,7 +186,8 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     const status = deps.agentStatus?.(focus.agentId) ?? null;
     const activity = deps.agentActivity?.(focus.agentId) ?? { status, lastActivityAt: null };
     const availableCard = currentPillCard(focus.agentId);
-    const card = availableCard && !answerCardHiddenWhileAgentRuns(getOptionSessionAt(focus.agentId, availableCard.at), status)
+    const card = availableCard && !answerCardHiddenWhileAgentRuns(getOptionSessionAt(focus.agentId, availableCard.at), status,
+      status === "running" && (deps.queueSupported?.(focus.agentId) ?? false))
       ? availableCard : null;
     const receiptEnabled = deps.showAnswerReceipt?.() ?? true;
     // A card hidden only while the agent runs still owns the pill. An older card that
@@ -232,11 +235,11 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
         registeredFor = focus;
         mode = nextMode;
         if (card) {
-          lastCounts = { at: card.at, answered: card.answeredCount, total: card.questionCount };
+          lastCard = card;
           lastWait = deps.waitBucket?.(card) ?? null;
           lastReceipt = null;
         } else {
-          lastCounts = null;
+          lastCard = null;
           lastWait = null;
           lastReceipt = { at: sentAt!, value: receipt! };
         }
@@ -250,11 +253,11 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     }
     if (card) {
       const wait = deps.waitBucket?.(card) ?? null;
-      if (mode !== "card" || !lastCounts || lastCounts.at !== card.at || lastCounts.answered !== card.answeredCount || lastCounts.total !== card.questionCount || lastWait !== wait) {
+      if (mode !== "card" || lastCard !== card || lastWait !== wait) {
         try {
           // Every update republishes the button row, so only a real change is pushed.
           registration.update({ visible: true, icon: deps.cardIcon ?? "ListChecks", label: deps.label(card), title: deps.title(card) });
-          lastCounts = { at: card.at, answered: card.answeredCount, total: card.questionCount };
+          lastCard = card;
           lastWait = wait;
           mode = "card";
           lastReceipt = null;
@@ -268,7 +271,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
       try {
         registration.update({ visible: true, icon: "Check", label: receiptLabel(receipt!), title: receiptTitle(receipt!) });
         lastReceipt = { at: sentAt!, value: receipt! };
-        lastCounts = null;
+        lastCard = null;
         lastWait = null;
         mode = "receipt";
       } catch (error) {

@@ -6,17 +6,24 @@ export const QUEUE_RECEIPT_MS = 1_500;
 export interface QueueReply {
   at: number;
   text: string;
+  running: boolean;
 }
 
 /** Null means the listed reply is no longer waiting. A failed read must not be treated as null. */
-export async function readQueueReply(handle: PaseoAgentHandle): Promise<QueueReply | null> {
+export async function readQueueReply(handle: PaseoAgentHandle, allowRunning = false): Promise<QueueReply | null> {
   const page = await handle.timeline.refetch({ direction: "tail", projection: "projected", wholeTurns: true });
   if (!page || page.error || page.gap || page.staleCursor || page.hasNewer || !Array.isArray(page.entries)
     || page.agentId !== handle.id || page.agent?.id !== handle.id) {
     throw new Error("Could not verify the latest conversation");
   }
-  if (page.agent.archivedAt || page.agent.status === "running") return null;
-  const entries = page.entries.map(unansweredTimelineEntry);
+  const running = page.agent.status === "running";
+  if (page.agent.archivedAt || (running && !allowRunning)) return null;
+  // The current turn's prose is not a finished question. Keep its user rows, which
+  // can still prove that the reader already moved past the listed question.
+  const activeTurn = page.agent.activeTurn?.turnId;
+  const entries = page.entries
+    .filter(entry => !running || !activeTurn || entry.turnId !== activeTurn || entry.item.type !== "assistant_message")
+    .map(unansweredTimelineEntry);
   const waiting = unansweredQuestionIn(entries);
   if (!waiting) return null;
   const reply = entries.reverse().find(entry => entry.kind === "assistant");
@@ -27,5 +34,5 @@ export async function readQueueReply(handle: PaseoAgentHandle): Promise<QueueRep
   if (userAt > waiting.at && !entries.some(entry => entry.kind === "user" && entry.at === userAt)) {
     throw new Error("The conversation is newer than its timeline");
   }
-  return { at: waiting.at, text: reply.text };
+  return { at: waiting.at, text: reply.text, running };
 }

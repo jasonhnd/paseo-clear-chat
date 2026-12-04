@@ -94,7 +94,7 @@ export const answerDraftSchema = z.object({
   resumed: z.literal(true).optional(),
   interruptedSend: z.literal(true).optional(),
   pendingSendText: z.string().optional(),
-  pendingSendPhase: z.enum(["holding", "sending"]).optional(),
+  pendingSendPhase: z.enum(["holding", "sending", "queued"]).optional(),
   pendingSendAt: z.number().finite().optional(),
   pendingSendMessageId: answerMessageIdSchema.optional().catch(undefined),
   pendingSendChoices: z.record(z.string(), z.string()).optional(),

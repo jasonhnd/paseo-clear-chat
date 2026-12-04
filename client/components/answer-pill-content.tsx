@@ -4,6 +4,8 @@ import * as pluginClient from "@getpaseo/plugin/client";
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { answerCardHiddenWhileAgentRuns, useCurrentPillCard } from "../answer-pill";
+import { useAnswerQueueSupport } from "../host-answer-queue";
+import { composerQueueAgent } from "../option-session";
 import { useLatestSentAnswer, useOptionSession } from "../option-session";
 import { messages } from "../messages";
 import { useEnhancerPreferences } from "../preferences";
@@ -75,8 +77,7 @@ function AnswerReceiptPanel({ agentId, at, receipt, tokens, close }: {
  * card keeps no timeline spacing of its own and no footer of its own. Sending goes to the
  * host's message API (`option-session` keeps its sender), not through this popover.
  *
- * The card body refuses to draw while the agent is answering, because answers chosen then
- * would race the reply. The popover explains that instead of opening onto an empty sheet.
+ * On hosts that cannot queue an answer, explain why the card is waiting.
  *
  * Once the answer is sent the button no longer opens a card: the same pill becomes the
  * receipt strip, and this body draws only that receipt. A newer answer card takes the pill
@@ -91,6 +92,7 @@ export function AnswerPillContent(props: PluginButtonContentProps & { onDock?(at
   const card = useCurrentPillCard(agentId ?? "");
   const session = useOptionSession(agentId ?? "", card?.at);
   const status = useAgent(agentId ?? "", agent => agent.status);
+  const queueSupported = useAnswerQueueSupport(agentId && status === "running" ? composerQueueAgent(agentId) : null, status === "running");
   const preferences = useEnhancerPreferences();
   const receiptAt = useLatestSentAnswer(agentId ?? "");
   const receipt = useAnswerReceipt(agentId ?? "", receiptAt ?? -1);
@@ -100,7 +102,7 @@ export function AnswerPillContent(props: PluginButtonContentProps & { onDock?(at
     if (!receipt || preferences.showAnswerReceipt === false) return null;
     return <AnswerReceiptPanel agentId={agentId} at={receiptAt!} receipt={receipt} tokens={tokens} close={props.close} />;
   }
-  if (answerCardHiddenWhileAgentRuns(session, status)) {
+  if (answerCardHiddenWhileAgentRuns(session, status, queueSupported)) {
     return <Text testID="option-pill-waiting" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), paddingVertical: 8 }}>{t("answerCard.waitingForReply")}</Text>;
   }
   return <OptionCard agentId={agentId} at={card.at} tokens={tokens} surface="popover" compact={compact}

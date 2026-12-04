@@ -6,10 +6,11 @@ import { answerMessageId } from "../../shared/answer-outcome";
 import { historyUnansweredRpc, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
 import { AnswerNotDispatchedError } from "../answer-send-error";
+import { canQueueAnswer, checkAnswerQueueSupport, useAnswerQueueSupport } from "../host-answer-queue";
 import { messages } from "../messages";
 import {
   cancelQueueSendHold, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, optionSessionVersion, publishAssistantReply,
-  subscribeOptionSession, useOptionSession,
+  resumeQueuedAnswer, subscribeOptionSession, useOptionSession, type GuardedOptionSender,
 } from "../option-session";
 import { useEnhancerPreferences } from "../preferences";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
@@ -161,16 +162,25 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
   const [checkAttempt, setCheckAttempt] = React.useState(0);
   const [checkFailed, setCheckFailed] = React.useState(false);
   const lifecycle = React.useMemo(() => ({
-    mounted: false, retired: false, dispatching: false, blocked: null as AgentBlock, missingFromScan: false,
+    mounted: false, retired: false, dispatching: false, blocked: null as AgentBlock, running: false, missingFromScan: false, revision: 0,
   }), [row]);
   const [agentUpdate, setAgentUpdate] = React.useState<{ row: UnansweredQuestionRow; block: AgentBlock } | null>(null);
   const running = useAgent(agentId, agent => agent.status === "running");
-  const blocked = (agentUpdate?.row === row ? agentUpdate.block : null) ?? (running ? "running" : null);
-  lifecycle.blocked = blocked;
-  lifecycle.missingFromScan = missingFromScan;
-  const session = useOptionSession(agentId, askedAt);
   const ready = load.status === "ready" && load.row === row;
+  const rawBlock = agentUpdate?.row === row ? agentUpdate.block
+    : (running ?? (ready && load.reply.running)) ? "running" : null;
+  const queueSupported = useAnswerQueueSupport(ready ? load.handle : null, rawBlock === "running");
+  const queueing = rawBlock === "running" && queueSupported;
+  const blocked = queueing ? null : rawBlock;
+  lifecycle.blocked = blocked;
+  if (lifecycle.running !== (rawBlock === "running")) {
+    lifecycle.running = rawBlock === "running";
+    lifecycle.revision++;
+  }
+  lifecycle.missingFromScan = missingFromScan && !queueing;
+  const session = useOptionSession(agentId, askedAt);
   const sent = ready && session?.replyText === load.reply.text && session.sendState === "sent";
+  const queued = session?.sendState === "queued" && (row.replyText === undefined || session.replyText === row.replyText);
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
   const retire = React.useCallback((reason: AdvanceReason) => {
     if (lifecycle.retired) return;
@@ -193,10 +203,16 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
           if (cancelled || lifecycle.retired) return;
           const block = update.kind === "remove" || update.agent.archivedAt ? "archived"
             : update.agent.status === "running" ? "running" : null;
-          lifecycle.blocked = block;
+          lifecycle.running = block === "running";
+          lifecycle.revision++;
+          lifecycle.blocked = lifecycle.running && canQueueAnswer(handle) ? null : block;
           setAgentUpdate({ row, block });
         });
-        const reply = await readQueueReply(handle);
+        const pending = getOptionSessionAt(agentId, askedAt);
+        let reply = pending?.sendState === "queued" && (row.replyText === undefined || pending.replyText === row.replyText)
+          ? { at: askedAt, text: pending.replyText, running: false }
+          : await readQueueReply(handle, true);
+        if (reply?.running && !await checkAnswerQueueSupport(handle)) reply = null;
         if (cancelled || lifecycle.retired) return;
         if (!reply || reply.at !== askedAt || (row.replyText !== undefined && row.replyText !== reply.text)) {
           retire("changed");
@@ -207,6 +223,7 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
         if (!card) { retire("changed"); return; }
         if (!card.queueReply || card.replyText !== reply.text) throw new Error("Could not bind the question");
         setLoad({ status: "ready", row, handle, reply });
+        resumeQueuedAnswer(agentId, askedAt, handle);
       } catch {
         if (!cancelled && !lifecycle.retired) setLoad({ status: "error" });
       }
@@ -217,29 +234,31 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
   // A complete scan is authoritative about absent rows. Do not interrupt a dispatch
   // already handed to the host or hide the resulting receipt.
   React.useEffect(() => {
-    if (sent || lifecycle.dispatching) return;
-    if (missingFromScan) { retire("changed"); return; }
+    if (sent || queued || lifecycle.dispatching) return;
+    if (lifecycle.missingFromScan) { retire("changed"); return; }
     if (!ready) return;
     if (!session || session.dismissed) retire("dismissed");
     else if (session.replyText !== load.reply.text || session.readOnly || session.superseded || !getOptionSession(agentId, askedAt)) retire("changed");
-  }, [ready, sent, session, missingFromScan, load, agentId, askedAt, retire, lifecycle]);
+  }, [ready, sent, queued, session, missingFromScan, queueing, load, agentId, askedAt, retire, lifecycle]);
 
   React.useEffect(() => {
     setCheckFailed(false);
-    if (!ready || !blocked || sent || lifecycle.retired || lifecycle.dispatching) return;
+    if (!ready || !rawBlock || sent || queued || lifecycle.retired || lifecycle.dispatching) return;
     let cancelled = false;
     void (async () => {
       try {
-        const fresh = await readQueueReply(load.handle);
-        if (cancelled || lifecycle.retired || lifecycle.dispatching) return;
+        const supported = rawBlock === "running" && await checkAnswerQueueSupport(load.handle);
+        const fresh = await readQueueReply(load.handle, supported);
+        if (cancelled || lifecycle.retired || lifecycle.dispatching || getOptionSessionAt(agentId, askedAt)?.sendState === "queued") return;
         if (!fresh || fresh.at !== load.reply.at || fresh.text !== load.reply.text) { retire("changed"); return; }
+        if (supported) return;
       } catch {
         // A failed read cannot tell us the question is gone. Keep the answers for retry.
       }
       if (!cancelled && !lifecycle.retired && !lifecycle.dispatching) setCheckFailed(true);
     })();
     return () => { cancelled = true; };
-  }, [ready, blocked, sent, load, checkAttempt, retire, lifecycle]);
+  }, [ready, rawBlock, sent, queued, load, checkAttempt, retire, lifecycle, agentId, askedAt]);
 
   React.useEffect(() => {
     if (!sent) return;
@@ -250,12 +269,16 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
   const isCurrent = () => ready && lifecycle.mounted && !lifecycle.retired && !lifecycle.missingFromScan
     && getOptionSessionAt(agentId, askedAt)?.replyText === load.reply.text;
 
-  const send = async (text: string) => {
+  const send: GuardedOptionSender = async (text, queueAnswer) => {
     const checkFailure = () => new AnswerNotDispatchedError(t("answerQueue.checkFailed"));
     if (!ready || lifecycle.retired || lifecycle.missingFromScan) throw checkFailure();
     const { handle, reply } = load;
+    const revision = lifecycle.revision;
     let fresh: QueueReply | null;
-    try { fresh = await readQueueReply(handle); }
+    try {
+      fresh = await readQueueReply(handle, true);
+      if (fresh?.running && !canQueueAnswer(handle) && !await checkAnswerQueueSupport(handle)) fresh = null;
+    }
     catch { throw checkFailure(); }
     const card = getOptionSessionAt(agentId, askedAt);
     if (!fresh || fresh.at !== reply.at || fresh.text !== reply.text
@@ -264,20 +287,29 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
       if (lifecycle.mounted) retire("changed");
       throw new AnswerNotDispatchedError(t("answerQueue.changed", { title }));
     }
-    if (lifecycle.retired || lifecycle.blocked || lifecycle.missingFromScan) throw checkFailure();
+    if (lifecycle.retired || lifecycle.missingFromScan || lifecycle.blocked === "archived"
+      || (lifecycle.blocked === "running" && !canQueueAnswer(handle))) throw checkFailure();
     lifecycle.dispatching = true;
-    // Keep the card's provenance without registering the queue send for a turn receipt.
-    const messageId = answerMessageId(askedAt);
-    try { await (messageId ? handle.send(text, { messageId }) : handle.send(text)); }
-    catch (error) { lifecycle.dispatching = false; throw error; }
+    try {
+      if (fresh.running || (lifecycle.running && lifecycle.revision !== revision)) {
+        if (!canQueueAnswer(handle)) throw checkFailure();
+        await queueAnswer(handle);
+      } else {
+        // Keep the card's provenance without registering this screen's send for a turn receipt.
+        const messageId = answerMessageId(askedAt);
+        await (messageId ? handle.send(text, { messageId, activeTurnBehavior: "interrupt" }) : handle.send(text));
+      }
+    } finally {
+      lifecycle.dispatching = false;
+    }
   };
 
   return <View testID="answer-queue-active" style={{ flex: 1, minHeight: 0, gap: 8 }}>
     <Text accessibilityRole="header" style={{ ...body, fontWeight: "700" }} numberOfLines={2}>{title}</Text>
     {sent ? <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
       : ready ? <>
-        <OptionCard agentId={agentId} at={askedAt} compact={compact} tokens={tokens} queue={{ title, send, blocked, isCurrent }} />
-        {blocked ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
+        <OptionCard agentId={agentId} at={askedAt} compact={compact} tokens={tokens} queue={{ title, send, blocked, queueing, isCurrent }} />
+        {!queued && (blocked || checkFailed) ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
           {checkFailed ? <>
             <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
             <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setCheckAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
