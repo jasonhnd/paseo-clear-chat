@@ -46,8 +46,9 @@ function fixture(t, options = {}) {
     },
   };
   const h = createToolHarness(options.platform ?? "ios", {
-    locale: "en", width: options.width ?? (options.compact === false ? 1280 : 325),
+    locale: "en", width: options.width ?? (options.compact === false ? 1280 : 325), height: options.height,
     agents: options.agents,
+    workspaces: options.workspaces,
     paseo: { agents },
     historyRpc: { async unanswered(input) {
       scans.push(input);
@@ -78,7 +79,18 @@ function fixture(t, options = {}) {
     return draw();
   }
   const updateAgent = agent => agentListeners.get(agent.id)?.({ kind: "upsert", agent });
-  return { h, state, reads, refs, sends, scans, session, one, all, press, settle, updateAgent };
+  const listRows = () => all("answer-queue-row");
+  const rowTitles = () => listRows().map(row => h.text(row).split("\n")[0]);
+  const pick = index => listRows()[index].props.onPress();
+  const key = (key, overrides = {}) => {
+    let prevented = false;
+    one("answer-queue").props.onKeyDown({
+      key, nativeEvent: {}, target: { closest: () => null }, currentTarget: {},
+      preventDefault() { prevented = true; }, stopPropagation() {}, ...overrides,
+    });
+    return prevented;
+  };
+  return { h, state, reads, refs, sends, scans, session, one, all, press, settle, updateAgent, listRows, rowTitles, pick, key };
 }
 
 test("a live running update explains the disabled Send and advances after verifying the reply", async t => {
@@ -245,7 +257,8 @@ test("a refreshed replacement at the same timestamp gets a fresh card, not the o
 
 test("compact queue orders the list, uses large controls, pins Send and advances after the receipt", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
-  const q = fixture(t, { params: { agentId: "blue" } });
+  const q = fixture(t);
+  q.press("answer-queue-list-toggle");
   await q.settle();
   assert.deepEqual(q.scans, [{ fresh: true, queue: true }]);
   assert.deepEqual(q.refs.map(ref => [ref.hostId, ref.id]), [["host", "amber"]]);
@@ -443,16 +456,199 @@ test("a partial or failed queue scan is not presented as an empty queue", async 
   assert.equal(q.h.text(q.one("answer-queue-empty")), "No questions waiting.");
 });
 
-test("a notification names its conversation after the list is collapsed and does not move it first", async t => {
+test("a notification opens its card first, reveals the selected row and keeps the matching header when collapsed", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
   const q = fixture(t, { params: { agentId: "blue" } });
   await q.settle();
-  assert.ok(q.one("answer-queue-list"), "the named row opens the list even in the compact layout");
+  const list = q.one("answer-queue-list");
+  assert.ok(list, "the named row opens the list even in the compact layout");
+  assert.deepEqual(q.reads.map(([id]) => id), ["blue"], "the older card is never loaded first");
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title], "the list retains oldest-first order");
+  const [first, second] = q.listRows();
+  assert.equal(first.props.accessibilityState.selected, false);
+  assert.equal(second.props.accessibilityState.selected, true);
+  const scrolls = [];
+  list.props.ref.current = { scrollTo: input => scrolls.push(input) };
+  list.props.onLayout({ nativeEvent: { layout: { height: 44 } } });
+  first.props.onLayout({ nativeEvent: { layout: { y: 0, height: 44 } } });
+  second.props.onLayout({ nativeEvent: { layout: { y: 44, height: 44 } } });
+  assert.deepEqual(scrolls, [{ y: 44, animated: false }]);
   q.press("answer-queue-list-toggle");
   assert.equal(q.one("answer-queue-list"), undefined);
-  assert.equal(q.h.text(q.one("answer-queue-target")), "Notification: Blue conversation");
-  assert.match(q.h.text(q.one("option-send")), /Answer Q1 to send to Amber conversation/,
-    "the highlighted conversation is not moved to the front");
+  assert.equal(q.h.text(q.one("answer-queue-target")), "From notification: Blue conversation · answering");
+  assert.match(q.h.text(q.one("option-send")), /Answer Q1 to send to Blue conversation/);
+  q.press("answer-queue-list-toggle");
+  q.pick(0);
+  await q.settle();
+  assert.equal(q.one("answer-queue-target"), undefined, "choosing a different card clears the named header");
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+});
+
+for (const [label, update] of [
+  ["not in the scan", q => { q.state.rows = [amber, older]; }],
+  ["answered since the scan", q => { q.state.pages.set("blue", page("blue", [assistant(SECOND), user(SECOND + 1, "1B")])); }],
+  ["replaced since the scan", q => {
+    q.state.rows = [amber, { ...blue, replyText: reply }];
+    q.state.pages.set("blue", page("blue", [assistant(SECOND, reply.replace("Ship", "Restart"))]));
+  }],
+  ["archived since the scan", q => {
+    q.state.pages.set("blue", page("blue", [assistant(SECOND)], { agent: { id: "blue", status: "idle", archivedAt: new Date(NOW).toISOString() } }));
+  }],
+]) {
+  test(`a notified card ${label} falls back to the oldest waiting card without naming it as the notification`, async t => {
+    const q = fixture(t, { params: { agentId: "blue" } });
+    update(q);
+    await q.settle();
+    assert.equal(q.h.text(q.one("answer-queue-target")), "The question from the notification was already answered");
+    assert.match(q.h.text(q.one("option-send")), q.state.rows.includes(older) ? /Older conversation/ : /Amber conversation/);
+    assert.deepEqual(q.listRows().filter(row => row.props.accessibilityState.selected).length, 1);
+  });
+}
+
+test("a notification header waits for the timeline check before claiming the card is ready", async t => {
+  const q = fixture(t, { params: { agentId: "blue" } });
+  let finish;
+  q.state.pages.set("blue", () => new Promise(resolve => { finish = resolve; }));
+  await q.settle();
+  assert.equal(q.one("answer-queue-target"), undefined);
+  assert.equal(q.one("option-card"), undefined);
+  assert.deepEqual(q.reads.map(([id]) => id), ["blue"]);
+  finish(page("blue", [assistant(SECOND)]));
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /Blue conversation/);
+});
+
+test("selecting a row switches the card and keeps a draft when returning to it", async t => {
+  const q = fixture(t, { compact: false });
+  await q.settle();
+  q.press("option-row-B");
+  const second = q.listRows()[1];
+  assert.equal(second.props.accessibilityRole, "button");
+  assert.equal(second.props.style({ pressed: false }).backgroundColor, undefined);
+  second.props.onHoverIn();
+  assert.equal(q.listRows()[1].props.style({ pressed: false }).backgroundColor, q.h.tokens.surface1);
+  assert.equal(q.listRows()[1].props.style({ pressed: true }).backgroundColor, q.h.tokens.surface2);
+  q.pick(1);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+  assert.equal(q.listRows()[1].props.style({ pressed: false }).backgroundColor, q.h.tokens.accentBg);
+  q.pick(0);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+  assert.equal(q.one("option-row-B").props.accessibilityState.selected, true);
+  assert.deepEqual(q.sends, []);
+});
+
+test("skipping a healthy card moves it to the tail without hiding it, even on refresh", async t => {
+  const q = fixture(t, { compact: false });
+  q.state.rows = [blue, amber, older];
+  await q.settle();
+  q.press("answer-queue-skip");
+  await q.settle();
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title, older.title]);
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title, older.title]);
+  q.pick(2);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Older conversation/);
+});
+
+test("leaving a card during its Undo countdown cancels the queued send and preserves the answer", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t, { compact: false, hold: true });
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send");
+  assert.ok(q.one("option-hold-undo"));
+  q.pick(1);
+  await q.settle();
+  t.mock.timers.tick(5000);
+  assert.deepEqual(q.sends, []);
+  q.pick(0);
+  await q.settle();
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).holdUntil, null);
+  assert.equal(q.one("option-row-A").props.accessibilityState.selected, true);
+});
+
+test("queue shortcuts move rows, reserve arrows for list focus and leave option letters alone", async t => {
+  const q = fixture(t, { platform: "web", compact: false });
+  await q.settle();
+  assert.equal(q.key("a"), false);
+  assert.equal(q.key("ArrowDown"), false);
+  assert.equal(q.key("j"), true);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.equal(q.key("k"), true);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+
+  const focused = [];
+  const nodes = [0, 1].map(index => ({ focus: () => focused.push(index) }));
+  const fromList = index => ({
+    target: { closest: selector => selector.includes("answer-queue-row") ? nodes[index] : null },
+    currentTarget: { querySelectorAll: () => nodes },
+  });
+  assert.equal(q.key("ArrowDown", fromList(0)), true);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.equal(q.key("ArrowUp", fromList(1)), true);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+  assert.deepEqual(focused, [1, 0]);
+  assert.equal(q.key("l", { repeat: true }), false);
+  assert.equal(q.key("l"), true);
+  await q.settle();
+  assert.deepEqual(q.rowTitles(), [blue.title, amber.title]);
+});
+
+test("queue shortcuts ignore Other, inputs, editable content, modifiers and composition", async t => {
+  const q = fixture(t, { platform: "web", compact: false });
+  await q.settle();
+  q.press("option-row-C");
+  assert.ok(q.one("option-custom-input"));
+  for (const input of ["input", "textarea", '[data-testid="option-custom-input"]', '[role="textbox"]', "select"]) {
+    for (const key of ["j", "k", "l", "ArrowDown", "ArrowUp"]) {
+      assert.equal(q.key(key, { target: { closest: selector => selector.includes(input) ? {} : null } }), false, `${key} in ${input}`);
+    }
+  }
+  assert.equal(q.key("l", { target: { isContentEditable: true } }), false);
+  assert.equal(q.key("l", { ctrlKey: true }), false);
+  assert.equal(q.key("l", { nativeEvent: { isComposing: true } }), false);
+  await q.settle();
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title]);
+  assert.ok(q.one("option-custom-input"));
+  assert.deepEqual(q.reads.map(([id]) => id), ["amber"]);
+});
+
+test("queue rows show a compact wait and question count and only a known workspace title", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const workspaces = new Map([
+    [JSON.stringify(["host", "known"]), { title: "  Planning  " }],
+    [JSON.stringify(["other-host", "unavailable"]), { title: "Different host" }],
+  ]);
+  const q = fixture(t, { compact: false, height: 800, workspaces });
+  const at = NOW - 2 * 3_600_000;
+  q.state.rows = [
+    { ...amber, askedAt: at, questionCount: 3, workspaceId: "known" },
+    { ...older, askedAt: SECOND - 1000, firstQuestionTitle: "", workspaceId: "known" },
+    { ...blue, workspaceId: "unavailable" },
+  ];
+  q.state.pages.set("amber", page("amber", [assistant(at)]));
+  await q.settle();
+  const [known, onlyWorkspace, unknown] = q.listRows();
+  assert.deepEqual(q.h.text(known).split("\n"), [amber.title, "3 questions · 2 h", "Planning · Which plan?"]);
+  assert.deepEqual(q.h.text(onlyWorkspace).split("\n"), [older.title, "1 question · 2 min", "Planning"]);
+  assert.deepEqual(q.h.text(unknown).split("\n"), [blue.title, "1 question · 2 min", "Which plan?"]);
+  const [title, metadata] = q.h.nodes(known, node => node.type === "Text");
+  assert.equal(title.props.numberOfLines, 1);
+  assert.equal(title.props.style.flex, 1, "the title yields space to metadata");
+  assert.equal(metadata.props.style.flexShrink, 0);
+  const list = q.one("answer-queue-list");
+  assert.equal(list.props.style.maxHeight, 320);
+  assert.equal(list.props.style.height, undefined, "the height is a cap, not a fixed height");
 });
 
 test("the compact queue exposes Q3 directly and uses the jump dialog for longer cards", async t => {
@@ -499,9 +695,9 @@ test("the queue keeps touch-sized question steps and partial Send and names the 
   assert.deepEqual(q.sends, [["amber", "1B 2C\n\n2C：\nNext Friday"]]);
 });
 
-test("skipping every card says the cards were skipped, not that the scan was partial", async t => {
+test("skipping every remaining card shows a restart and retries them in skip order", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
-  const q = fixture(t);
+  const q = fixture(t, { params: { agentId: "blue" } });
   q.state.rows = [amber, blue];
   q.state.pages.set("amber", page("amber", [], { error: "timeline unavailable" }));
   q.state.pages.set("blue", page("blue", [], { error: "timeline unavailable" }));
@@ -512,6 +708,19 @@ test("skipping every card says the cards were skipped, not that the scan was par
   assert.ok(q.one("answer-queue-skip"));
   q.press("answer-queue-skip");
   await q.settle();
-  assert.equal(q.h.text(q.one("answer-queue-empty")), "All waiting questions were skipped.");
-  assert.doesNotMatch(q.h.text(q.one("answer-queue-empty")), /checked/);
+  assert.equal(q.h.text(q.one("answer-queue-skipped")), "You skipped 2 questions");
+  assert.equal(q.h.text(q.one("answer-queue-restart")), "· Go through them again");
+  assert.equal(q.one("answer-queue-empty"), undefined);
+  assert.deepEqual(q.rowTitles(), [blue.title, amber.title], "both skipped rows remain visible");
+  q.state.pages.set("blue", page("blue", [assistant(SECOND)]));
+  q.state.pages.set("amber", page("amber", [assistant(FIRST)]));
+  q.press("answer-queue-restart");
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  t.mock.timers.tick(1500);
+  await q.settle();
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
 });

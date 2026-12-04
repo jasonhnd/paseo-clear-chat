@@ -5,7 +5,7 @@ import type { PendingApprovalRow } from "../../shared/pending-approvals";
 import type { ApprovalAgents } from "../approval-actions";
 import { ApprovalWaitingRow } from "./approval-waiting-row";
 import { countableUnansweredRows } from "../unanswered-badges";
-import { waitAge, waitIsLong } from "../answer-wait";
+import { formatWaitText, waitIsLong } from "../answer-wait";
 import { currentTimers, nowMs } from "../my-messages-clock";
 import {
   createMyMessagesUnansweredFeed,
@@ -43,15 +43,6 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 
 export const UNANSWERED_VISIBLE_ROWS = 5;
 const WAIT_TICK_MS = 60_000;
-
-export function formatWaitText(t: Translate, at: number, now: number = nowMs()): string | null {
-  const age = waitAge(at, now);
-  if (!age) return null;
-  if (age.unit === "lessThanMinute") return t("answerCard.waitedLessThanMinute");
-  if (age.unit === "minutes") return t("answerCard.waitedMinutes", { minutes: age.value });
-  if (age.unit === "hours") return t("answerCard.waitedHours", { hours: age.value });
-  return t("answerCard.waitedDays", { days: age.value });
-}
 
 interface WaitingConversation {
   agentId: string;
