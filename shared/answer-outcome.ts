@@ -55,8 +55,9 @@ export const answerTurnOutcomeSchema = z.object({
   failedCommands: z.number().int().nonnegative(),
   error: z.string().min(1).max(120).optional(),
 }).refine(outcome => outcome.failedCommands <= outcome.commands && outcome.failedCommands <= outcome.failed)
+  // A valid total includes names that could not be displayed. An empty list still means zero.
   .refine(({ filePaths, files }) => !filePaths || (files !== undefined
-    && filePaths.length === Math.min(files, ANSWER_OUTCOME_PATH_LIMIT)))
+    && (filePaths.length === 0 ? files === 0 : filePaths.length <= files)))
   .transform(({ error, ...outcome }): typeof outcome & { error?: string } => {
     // Saved drafts and event payloads may predate the allowlist. Never reuse free text.
     const safe = outcome.kind === "failed" ? failureCodes.safeParse(error).data ?? failureSummaries.safeParse(error).data : undefined;

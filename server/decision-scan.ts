@@ -1,5 +1,4 @@
 import type { PaseoApi } from "@getpaseo/client";
-import type { AnswerTurnOutcome } from "../shared/answer-outcome";
 import { hasCardSendId } from "../shared/history-card-answer";
 import {
   decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
@@ -65,6 +64,14 @@ type TimelinePage = Awaited<ReturnType<Timeline["refetch"]>>;
 type Cursor = NonNullable<TimelinePage["startCursor"]>;
 type Entry = TimelinePage["entries"][number];
 type TurnEvidence = Pick<DecisionRecord, "turnId" | "outcome">;
+type TerminalFact = ReturnType<ReturnType<DecisionTurns["terminalSnapshot"]>>;
+
+interface TurnGroup {
+  entries: Entry[];
+  page: number;
+  whole: boolean;
+  fact: TerminalFact;
+}
 
 interface Turn extends TurnEvidence {
   at: number;
@@ -131,6 +138,9 @@ export async function readTurns(
 ): Promise<TurnRead | null> {
   const { timeline } = agents.ref(agentId);
   const turns: Turn[] = [];
+  const messages = outcomeContext && new Map<Entry, Turn>();
+  const groups = new Map<string, TurnGroup>();
+  let reachedTail = !startCursor;
   let cursor: Cursor | undefined = startCursor ?? undefined;
   let timedOut = false;
   let resumeCursor: Cursor | null = startCursor ?? null;
@@ -165,16 +175,32 @@ export async function readTurns(
       stale = true;
       break;
     }
-    const evidence = outcomeContext && terminal
-      ? openerEvidence(result.entries, agentId, outcomeContext, terminal) : undefined;
+    if (page === 0 && result.hasNewer) reachedTail = false;
     for (const entry of result.entries) {
+      const { turnId } = entry;
+      if (terminal && turnId) {
+        const group = groups.get(turnId);
+        if (group) {
+          group.entries.push(entry);
+          // A split contradicts the whole-turn request, so the host has not certified
+          // the joined projection. Keep the observed tools but do not claim a full list.
+          group.whole &&= group.page === page && Number.isFinite(entry.seqStart);
+        } else {
+          groups.set(turnId, {
+            entries: [entry], page, whole: reachedTail && Number.isFinite(entry.seqStart),
+            // This is the newest page for the turn. A terminal hook arriving while it
+            // was being fetched cannot certify that every tool we read was final.
+            fact: terminal(agentId, turnId),
+          });
+        }
+      }
       const at = Date.parse(entry.timestamp);
       if (!Number.isFinite(at)) continue;
       if (at < oldest) oldest = at;
       const { item } = entry;
       if (item.type !== "user_message" && item.type !== "assistant_message") continue;
       if (typeof item.text !== "string") continue;
-      turns.push({
+      const message: Turn = {
         at,
         // A host that omits the sequence still gets a stable order: the timestamp decides,
         // and equal instants keep the order the timeline returned them in.
@@ -183,8 +209,9 @@ export async function readTurns(
         text: item.text,
         messageId: item.messageId ?? null,
         ...(item.type === "user_message" && hasCardSendId(item.clientMessageId) ? { cardSent: true as const } : {}),
-        ...evidence?.get(entry),
-      });
+      };
+      turns.push(message);
+      if (turnId) messages?.set(entry, message);
     }
     // Stop once the read has crossed into the day before the window: the answer's reply is
     // then in hand, and older pages cannot change a decision inside the window.
@@ -197,33 +224,21 @@ export async function readTurns(
     cursor = next;
     resumeCursor = pageCursor ?? null;
   }
+  if (outcomeContext && messages) {
+    for (const [turnId, { entries, whole, fact }] of groups) {
+      if (!fact && !outcomeContext.turns.isActive(agentId, turnId)) continue;
+      entries.sort((a, b) => a.seqStart - b.seqStart);
+      const opener = entries[0];
+      // Only the first entry can open the turn. A later steered answer cannot borrow it.
+      if (opener?.item.type !== "user_message" || !Number.isFinite(opener.seqStart)) continue;
+      const message = messages.get(opener);
+      if (!message) continue;
+      message.turnId = turnId;
+      if (fact) message.outcome = summarizeAnswerTurn(entries, fact, outcomeContext.cwd, true, whole);
+    }
+  }
   turns.sort((left, right) => left.at - right.at || left.seq - right.seq);
   return { turns, complete, resumeCursor: complete || stale ? null : resumeCursor, stale, timedOut };
-}
-
-function openerEvidence(
-  entries: readonly Entry[], agentId: string, context: { turns: DecisionTurns; cwd?: string | null },
-  terminal: ReturnType<DecisionTurns["terminalSnapshot"]>,
-): Map<Entry, TurnEvidence> {
-  const groups = new Map<string, Entry[]>();
-  for (const entry of entries) {
-    const { turnId } = entry;
-    if (!turnId) continue;
-    const group = groups.get(turnId);
-    if (group) group.push(entry);
-    else if (terminal(agentId, turnId) || context.turns.isActive(agentId, turnId)) groups.set(turnId, [entry]);
-  }
-  const evidence = new Map<Entry, TurnEvidence>();
-  for (const [turnId, group] of groups) {
-    group.sort((a, b) => a.seqStart - b.seqStart);
-    const opener = group[0];
-    // Only the opener can own a turn. A later answer steered into it cannot borrow its outcome.
-    if (opener?.item.type !== "user_message" || !Number.isFinite(opener.seqStart)) continue;
-    const fact = terminal(agentId, turnId);
-    const outcome: AnswerTurnOutcome | undefined = fact && summarizeAnswerTurn(group, fact, context.cwd);
-    evidence.set(opener, { turnId, ...(outcome ? { outcome } : {}) });
-  }
-  return evidence;
 }
 
 /** Every decision one conversation made inside the window (paired as rule 7 says). */

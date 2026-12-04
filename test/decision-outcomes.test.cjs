@@ -38,11 +38,13 @@ function fixture(t) {
   ];
   const handlers = new Map();
   const reads = [];
+  let pages;
   const paseo = { agents: {
     list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false, nextCursor: null } }),
     ref: () => ({ timeline: { async refetch(options) {
       reads.push(options);
       onRead?.();
+      if (pages) return pages(options);
       return { entries, hasOlder: false, gap: false, staleCursor: false };
     } } }),
   } };
@@ -60,6 +62,7 @@ function fixture(t) {
     start: () => turns.start({ agent, turnId }),
     end: (outcome = { kind: "completed" }) => turns.end({ agent, turnId, outcome }),
     beforeRead: callback => { onRead = callback; },
+    usePages: callback => { pages = callback; },
     reload: () => registerHistoryHandlers(host, { archive: new HistoryArchive({ home }), root }),
     forgetLifecycle: () => turns.clear(),
     shard: () => readFileSync(join(home, "plugin-data", "clear-chat", "history", "decisions-2026-12.json"), "utf8"),
@@ -147,6 +150,103 @@ test("zero files are shown only when the terminal scan knows the list is complet
   assert.deepEqual(row.outcome.filePaths, []);
   assert.equal(row.outcome.files, 0);
   assert.equal(render(t, row).text, "No files changed");
+});
+
+test("a turn split across projected pages shows an incomplete list and combines tool evidence", async t => {
+  const f = fixture(t);
+  const startCursor = { epoch: "timeline", seq: 3 };
+  const later = entry(3, { type: "user_message", text: "1B", messageId: "steered" });
+  const command = entry(5, { type: "tool_call", callId: "run", name: "shell", status: "failed", detail: { type: "shell" } });
+  f.usePages(({ direction }) => direction === "tail"
+    ? { entries: [later, edit(4, "src/hidden.ts"), command], hasOlder: true, startCursor }
+    : { entries: f.entries, hasOlder: false, hasNewer: true });
+  f.end();
+  await f.scan();
+
+  const rows = await f.dayRows();
+  const opener = rows.find(row => row.text === "1A");
+  assert.equal(render(t, opener).text, "File list incomplete");
+  assert.equal(opener.outcome.filePaths, null);
+  assert.equal(opener.outcome.files, undefined);
+  assert.equal(opener.outcome.commands, 1);
+  assert.equal(opener.outcome.failedCommands, 1);
+  assert.equal(rows.find(row => row.text === "1B").outcome, undefined);
+  assert.deepEqual(f.reads, [
+    { direction: "tail", projection: "projected", wholeTurns: true },
+    { direction: "before", cursor: startCursor, projection: "projected", wholeTurns: true },
+  ]);
+});
+
+test("a tail page with unread newer entries cannot certify zero files", async t => {
+  const f = fixture(t);
+  f.usePages(() => ({ entries: f.entries, hasOlder: false, hasNewer: true }));
+  f.end();
+  await f.scan();
+  const [row] = await f.dayRows();
+  assert.equal(render(t, row).text, "File list incomplete");
+  assert.equal(row.outcome.filePaths, null);
+});
+
+test("a newer incomplete scan corrects a stored zero and a complete rescan restores names", async t => {
+  const f = fixture(t);
+  await f.scan();
+  const [record] = (await f.archive.readDecisions()).decisions;
+  await f.archive.mergeDecisions([{ ...record, turnId, outcome: { ...terminal, files: 0, filePaths: [] } }]);
+  assert.equal(render(t, (await f.dayRows())[0]).text, "No files changed");
+
+  f.end();
+  f.entries.push(edit(3, undefined));
+  await f.scan();
+  const [incomplete] = await f.dayRows();
+  assert.equal(incomplete.outcome.filePaths, null);
+  assert.equal(render(t, incomplete).text, "File list incomplete");
+
+  f.entries[2] = edit(3, "src/recovered.ts");
+  await f.scan();
+  const [complete] = await f.dayRows();
+  assert.deepEqual(complete.outcome.filePaths, ["src/recovered.ts"]);
+  assert.equal(render(t, complete).text, "Changed: src/recovered.ts");
+
+  f.entries[2] = edit(3, undefined);
+  await f.scan();
+  assert.deepEqual((await f.dayRows())[0].outcome, complete.outcome, "a weaker scan cannot erase known names");
+});
+
+test("a later complete zero can replace an incomplete file list", async t => {
+  const f = fixture(t);
+  f.end();
+  f.entries.push(edit(3, undefined));
+  await f.scan();
+  assert.equal((await f.dayRows())[0].outcome.filePaths, null);
+
+  f.entries.pop();
+  await f.scan();
+  const [row] = await f.dayRows();
+  assert.deepEqual(row.outcome.filePaths, []);
+  assert.equal(render(t, row).text, "No files changed");
+});
+
+test("a rejected display name does not hide safe names or shrink the total", async t => {
+  const f = fixture(t);
+  f.entries.push(edit(3, "C:\\outside\\hidden.ts"), edit(4, "src/safe.ts"));
+  f.end();
+  await f.scan();
+  const [row] = await f.dayRows();
+  assert.deepEqual(row.outcome.filePaths, ["src/safe.ts"]);
+  assert.equal(row.outcome.files, 2);
+  assert.equal(render(t, row).text, "Changed: src/safe.ts and 1 more");
+  assert.doesNotMatch(f.shard(), /outside|hidden\.ts/);
+});
+
+test("when every display name is rejected, a positive total never renders as zero", async t => {
+  const f = fixture(t);
+  f.entries.push(edit(3, "C:\\outside\\hidden.ts"));
+  f.end();
+  await f.scan();
+  const [row] = await f.dayRows();
+  assert.equal(row.outcome.files, 1);
+  assert.equal(row.outcome.filePaths, null);
+  assert.equal(render(t, row).text, "File list incomplete");
 });
 
 test("a failed or cancelled turn uses fixed copy instead of raw errors or file names", async t => {

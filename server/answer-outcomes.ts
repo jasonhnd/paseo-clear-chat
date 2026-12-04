@@ -51,12 +51,13 @@ export function summarizeAnswerTurn(
   turn: Pick<AnswerTurnOutcome, "turnId" | "kind" | "at">,
   cwd: string | null | undefined,
   includeFilePaths = true,
+  wholeTurn = true,
 ): AnswerTurnOutcome {
   const tools = new Map<string, ToolItem>();
   for (const { item } of entries) if (item.type === "tool_call") tools.set(item.callId, item);
   const files = new Set<string>();
   const addPath = (path: string) => files.add(cwd && isAbsolute(cwd) ? resolve(cwd, path) : normalize(path));
-  let filesComplete = true;
+  let filesComplete = wholeTurn;
   let pathsComplete = true;
   let commands = 0;
   let failed = 0;
@@ -89,13 +90,17 @@ export function summarizeAnswerTurn(
   if (includeFilePaths && turn.kind === "completed" && filesComplete && pathsComplete) {
     for (const path of files) {
       const label = displayPath(path, cwd);
-      if (!answerOutcomePathSchema.safeParse(label).success) { pathsComplete = false; break; }
-      if (filePaths.length < ANSWER_OUTCOME_PATH_LIMIT) filePaths.push(label);
+      if (!answerOutcomePathSchema.safeParse(label).success) continue;
+      filePaths.push(label);
+      if (filePaths.length === ANSWER_OUTCOME_PATH_LIMIT) break;
     }
   }
+  // A known total still accounts for rejected display names. If none can be shown,
+  // keep the incomplete marker unless there really were zero files.
+  const canShowPaths = filesComplete && pathsComplete && (filePaths.length > 0 || files.size === 0);
   return {
     ...turn, ...(filesComplete ? { files: files.size } : {}), commands, failed, failedCommands,
-    ...(includeFilePaths && turn.kind === "completed" ? { filePaths: filesComplete && pathsComplete ? filePaths : null } : {}),
+    ...(includeFilePaths && turn.kind === "completed" ? { filePaths: canShowPaths ? filePaths : null } : {}),
   };
 }
 

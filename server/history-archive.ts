@@ -1072,8 +1072,15 @@ export function applyDecisions(
       const newTurn = record.turnId ?? record.outcome?.turnId;
       if (oldTurn && (!newTurn || oldTurn === newTurn)) {
         if (!newTurn) next = { ...next, turnId: oldTurn };
-        if (previous.outcome && (!record.outcome || (Array.isArray(previous.outcome.filePaths)
-          && record.outcome.kind === "completed" && !Array.isArray(record.outcome.filePaths)))) {
+        const oldPaths = previous.outcome?.filePaths;
+        const newPaths = record.outcome?.filePaths;
+        // Keep positive evidence when a new projection is weaker, but let an explicitly
+        // incomplete scan correct a zero from an older, split projection.
+        const weakerFiles = record.outcome?.kind === "completed" && (
+          (newPaths === undefined && oldPaths !== undefined)
+          || (newPaths === null && Array.isArray(oldPaths) && oldPaths.length > 0)
+        );
+        if (previous.outcome && (!record.outcome || weakerFiles)) {
           next = { ...next, outcome: previous.outcome };
         }
       }
