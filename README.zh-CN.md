@@ -13,13 +13,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.1.1"><img alt="版本 0.19.1.1" src="https://img.shields.io/badge/version-0.19.1.1-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.1.2"><img alt="版本 0.19.1.2" src="https://img.shields.io/badge/version-0.19.1.2-blue"></a>
   <a href="LICENSE"><img alt="许可：MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="https://paseo.sh"><img alt="Paseo 0.18.0 或更新，已在 0.19.1 上检查" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20tested%200.19.1-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 <p align="center">需要 Paseo 0.18.0 或更新。Clear Chat 只加回答卡片和回看界面，不重画对话。</p>
@@ -33,7 +33,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ## 安装
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 1. 在 Paseo 里打开 **Settings → Plugins → Clear Chat**。第一张卡是 **回答卡片**，回答卡片默认开着。
@@ -43,7 +43,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 以后升级（设置和数据都保留）：
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.1.1 --yes
+paseo plugin update clear-chat --ref v0.19.1.2 --yes
 ```
 
 旧版 Paseo、回退和从 Beautiful Chat 迁移，见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#安装)。
@@ -88,6 +88,36 @@ paseo plugin update clear-chat --ref v0.13.2.2 --yes
 
 <img width="800" alt="答题卡上英文开关「Multiple」打开（绿色 ✓），勾了 A Type check 和 B Build 两项，发送按钮写着「Send 1A,B」。" src="docs/images/readme/multiple.png">
 
+### 审批也算在等你
+
+agent 停下来请求运行命令的权限时，这个对话会出现在 **我说的话** 的 **等你处理** 里，单独一行 **待审批 · execute**，带工具名；宿主记录了请求到达时间时，还会写等了多久。它也计入工作区角标和总数。按这一行只会打开对话，Clear Chat 从不替你批准或拒绝。审批通知是另一个开关，默认关闭。
+
+<img width="800" alt="我说的话等待列表里有一行 Production deploy，写着待审批 · execute。" src="docs/images/readme/approvals.png">
+
+### 子 AI 的问题浮到主对话
+
+帮手 agent 的字母题现在会出现在父对话的等待列表里：**Release train** 下面缩进一行 **子代理 · Cache choice**，带子对话标题和问题。按它打开子对话，答案只发给子对话，绝不发给父对话。后台帮手仍然隐藏，一个对话只算一次。
+
+<img width="800" alt="Release train 分组标题下面缩进一行子代理 · Cache choice。" src="docs/images/readme/subagent.png">
+
+### 本对话已定
+
+问题上方多一行灰字，写这个对话已经定过什么：**本对话已定：Postgres · Monday**，最多三个短项，多了写 **+N**。按它能看到日期、问题和当时选的选项；多选题显示 **A, C**。没有决定时卡片和以前一样。
+
+<img width="800" alt="答题卡问题上方一行灰字：本对话已定：Postgres · Monday。" src="docs/images/readme/decided-here.png">
+
+### 答完以后告诉你结果
+
+发出答案后，回执会补上你答完之后第一个完成的回合的结果：**18:52 完成 · 2 个文件 · 3 条命令（1 条失败）**、**失败** 或 **已取消**。它数改了或写了的不同文件、shell 命令和失败的工具项，默认不显示文件路径；不会说这是你的答案造成的，跑得很久的回合仍然写 **没有新动静**。
+
+### 答题队列
+
+**答题队列** 从 **我说的话** 和通知打开：所有在等字母题的对话，最久在前，一次一张卡，按钮大，底部固定 **发送给 <对话名>**。发出后短暂显示回执，自动换下一张。发送前会再查一次题还在不在等；**发送前留 5 秒撤销** 打开时（默认打开），**撤销** 只撤这一张卡。
+
+### 让 AI 查本项目以前定过什么
+
+**让 AI 可以查本项目以前定过什么** 打开时（默认打开），agent 会拿到一个只读工具，从 Clear Chat 自己的决定账本里查本项目的决定（默认最近 90 天）。它只返回字母和选项文字，不返回你的备注或原始消息，也不往项目文件夹写东西。
+
 ### 侧栏里的未答数
 
 侧栏每个工作区行标出有几个对话在等你回答，**我说的话** 那一行是全机总数。角标不能点，要看清单就打开 **我说的话**。
@@ -126,7 +156,7 @@ paseo plugin update clear-chat --ref v0.13.2.2 --yes
 
 ## 设置
 
-开关都在 **Settings → Plugins → Clear Chat** 里：答题卡、5 秒撤销、通知与再提醒、侧栏未答数、卡片上方的来龙去脉、答完的回执、上次怎么答的。除了 **2 小时后再提醒一次** 默认关，其余开关默认都开。设置存在主机上，连到这台主机的客户端共用。完整表格见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#设置)。
+开关都在 **Settings → Plugins → Clear Chat** 里：答题卡、5 秒撤销、通知与再提醒、侧栏未答数、卡片上方的来龙去脉、答完的回执、上次怎么答的、给 agent 的一个只读查询。除了 **2 小时后再提醒一次** 默认关，其余开关默认都开。设置存在主机上，连到这台主机的客户端共用。完整表格见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#设置)。
 
 ## 已知限制
 
@@ -134,6 +164,9 @@ paseo plugin update clear-chat --ref v0.13.2.2 --yes
 - **手打多选只有一种紧凑写法。** 写成 `1A,C` 或 `1A, C`，卡片才会把勾选还原、把 **多选** 打开。逗号后面空了格再跟文字——比如 `1A, B is better`——算单选答案的补充说明；全角逗号（`1A，C`）或逗号后两个空格也一样。
 - **先发已答的，剩下的交给 agent。** 它可能自己答，也可能再问。哪几问没答只写在卡上，消息里只有你发出去的那些答案。
 - **旧版 Clear Chat 只认一个字母。** 这一版之前的版本读到多选记录只显示第一个字母。
+- **审批等了多久看宿主。** 宿主没有给权限请求记时间时，这一行写 **等待时间未知**；Paseo 0.19.1 就是如此。
+- **子代理身份只在进程内。** 宿主清掉父标签后，靠插件自己的记录来认；重启或记录被淘汰后，可能看起来像无关对话。
+- **结果回执只覆盖一个回合。** 只认你答完之后第一个完成的回合；不认识的失败只写通用 **失败**。
 
 更多已知限制（含这一版没有查到的范围）见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#已知限制)。
 

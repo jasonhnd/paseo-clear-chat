@@ -13,13 +13,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.1.1"><img alt="バージョン 0.19.1.1" src="https://img.shields.io/badge/version-0.19.1.1-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.1.2"><img alt="バージョン 0.19.1.2" src="https://img.shields.io/badge/version-0.19.1.2-blue"></a>
   <a href="LICENSE"><img alt="ライセンス：MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="https://paseo.sh"><img alt="Paseo 0.18.0 以降、0.19.1 で確認" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20tested%200.19.1-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 <p align="center">Paseo 0.18.0 以降が必要です。Clear Chat は回答カードと振り返りの画面を足すだけで、会話の表示は変えません。</p>
@@ -33,7 +33,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ## インストール
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 1. Paseo で **Settings → Plugins → Clear Chat** を開きます。最初のカードが **回答カード** で、回答カードは既定でオンです。
@@ -43,7 +43,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 あとから更新するとき（設定とデータは残ります）:
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.1.1 --yes
+paseo plugin update clear-chat --ref v0.19.1.2 --yes
 ```
 
 古い Paseo、ロールバック、Beautiful Chat からの移行は[ガイド](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#インストール)にあります。

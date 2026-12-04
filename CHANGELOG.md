@@ -1,3 +1,36 @@
+## [0.19.1.2] - 2026-12-04
+
+### Added
+
+- **Approvals count as waiting.** A conversation blocked on a permission request now appears in **What I said** under **Waiting for you** as its own row, **Approval needed · <tool>**, with how long it has waited when the host stamps the request, and it counts in the workspace badge and the total. Pressing the row only opens the conversation; the plugin never approves or denies. Approval notifications are a separate switch and are off by default. A background or sub-agent request is not listed. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **A sub-agent's question reaches the parent workspace.** When a foreground child agent asks a lettered question, the parent's waiting list shows an indented **Sub-agent · <child title>** row under the parent, counted once in the badge. Pressing it opens the child and the answer is sent only to the child. Background helpers stay hidden, and one notification covers the parent workspace rather than one per child. A detached child whose parent label the host has cleared is recognised from the plugin's own placement record. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **What this conversation already decided.** The answer card gains a grey line above the question, **Decided here: SQLite · Friday · Stripe**, at most three short items and then **+N**. Pressing it opens a small list with the date, the question and the chosen option; a several-answer decision shows **A, C**. It reads the decision ledger filtered by this conversation's agent id through the read-only `decisions.for-agent` RPC, skips rows without an agent id and excludes unresolved bare letters. With no decisions the card is unchanged. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **What the turn after your answer did.** The receipt gains the outcome of the first completed turn after the answer: **Done 18:52 · 2 files · 3 commands (1 failed)**, **Failed** or **Canceled**. It counts distinct files edited or written, shell commands and failed tool items, never shows file paths by default, and never says the answer caused the work. The result is an optional field on the sent-answer record, so old drafts still load. An unknown failure shows the generic **Failed**, not the error text. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **Answer queue.** A full screen opened from **What I said** and from a notification lists every conversation waiting on lettered questions, oldest first, and shows one card at a time with large touch targets and a fixed **Send to <conversation>**. After sending it shows the receipt briefly and advances. Before sending it re-checks that the question is still waiting; while **Hold sends for 5 seconds so you can undo** is on (the default), **Undo** takes back that card only. It works in the compact layout and as a centred column on desktop. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **A read-only project decisions tool for agents.** With **Let the AI look up what this project already decided** on (the default), an interactive agent receives one tool, `clear_chat_project_decisions`. It answers from Clear Chat's own decision ledger for the agent's exact `cwd`, within the last 90 days by default, filtered by an optional query, 20 rows by default (the agent may ask for up to 50 rows and 365 days), and never more than 2,048 UTF-8 bytes. It returns letters and option text, never notes or raw messages, and writes nothing to project folders. The switch is read per conversation. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+
+### Changed
+
+- **The version is 0.19.1.2.** The minimum host is unchanged at Paseo 0.18.0 (`paseo-plugin.json` `requirements.paseo` is still `>=0.18.0`); this release was validated on Paseo 0.19.1. The `description` in `paseo-plugin.json` starts `v0.19.1.2 · ` and names the six additions. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **One settings switch was added** (**Let the AI look up what this project already decided**, on by default) and no other switch changed. Approval notifications remain off by default. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+- **The decisions RPC, the answer-outcome record and the queue row carry optional fields.** A record written before this release still loads; the archive format version is unchanged. ([PR #{{pr}}](https://github.com/jasonhnd/paseo-clear-chat/pull/{{pr}}))
+
+### Known limitations
+
+- **Approval wait time depends on the host.** The row says how long it has waited only when the host stamps the permission request; on the checked Paseo 0.19.1 build it read **Wait time unavailable**. Approval notifications stay off unless switched on. Clear Chat never approves or denies.
+- **Sub-agent identity is in-process.** A child whose parent label the host cleared is recognised only while the plugin's bounded placement record exists; after a restart or eviction it can look like an unrelated conversation. Background helpers stay hidden.
+- **Decided here reads the ledger, not the card.** A decision appears only after it is recorded; unresolved bare letters are excluded; a month that cannot be read hides the line. The line shows at most three items.
+- **The outcome receipt covers one turn.** Only the first completed turn after the answer is attributed. A lossy multi-file projection can omit the file count. An unknown failure shows the generic **Failed**. A long-running turn still says **No new activity**.
+- **The queue cannot send atomically.** The host has no conditional send, so a small race remains between the re-check and the host accepting the message. A partial refresh keeps the active card.
+- **The lookup tool needs host agent tools.** If the host disables agent tools or MCP injection the tool is not delivered. A real model's decision to call it was not measured. Records without a project or question text never match.
+- The checks for this release ran with a synthetic agent on the web interface of an isolated Paseo 0.19.1 daemon, in English: the approval row, the sub-agent row, the Decided-here line, the outcome receipt, the Answer queue and the lookup tool's tool list at 1440×900, and the card footer at 390×844. The settings switch, the desktop app, phones, real providers and Paseo 0.18.x were not checked on a real page for this release.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.19.1.2 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host.
+- Clear Chat 0.19.1.2 needs Paseo 0.18.0 or newer. On Paseo 0.19.1, the first run in an app shows Paseo's **Allow plugin in this app?** prompt; until it is allowed, the card cannot be opened. **Settings → General → Run plugins without asking** turns that prompt off. The prompt is asked once per client profile.
+- The settings file, drafts, message archive, decision ledger and `question-notifications.json` are kept. No data file is added; the new fields are optional, and the previous release does not read them.
+
 ## [0.19.1.1] - 2026-12-04
 
 ### Added
@@ -1228,6 +1261,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.19.1.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.19.1.1...v0.19.1.2
 [0.19.1.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.18.2.3...v0.19.1.1
 [0.18.2.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.18.1.2...v0.18.2.1
 [0.18.1.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.18.1.1...v0.18.1.2

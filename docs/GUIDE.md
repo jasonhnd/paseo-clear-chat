@@ -174,10 +174,10 @@ Days follow the clock of the page. The same message can fall on different dates 
 
 ## Install
 
-Clear Chat 0.19.1.1 needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it and keeps working with Clear Chat 0.18.2.1; on Paseo 0.15.x neither version runs, so stay on Clear Chat 0.15.4.x.
+Clear Chat 0.19.1.2 needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it and keeps working with Clear Chat 0.18.2.1; on Paseo 0.15.x neither version runs, so stay on Clear Chat 0.15.4.x.
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so Node.js and npm must be available there and the host must be able to reach the npm registry.
@@ -185,7 +185,7 @@ Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so
 To update an existing install to this version:
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.1.1 --yes
+paseo plugin update clear-chat --ref v0.19.1.2 --yes
 ```
 
 Open **Settings → Plugins → Clear Chat** and read the version line in the **Answer card** card. A directory install keeps the version information already in that directory, so it can show an older release. If the build carries no usable version, the line shows **Unknown**.
@@ -229,7 +229,7 @@ A Clear Chat version is the Paseo version it is built for, plus one more number 
 ## Upgrade and rollback
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.1.1 --yes
+paseo plugin update clear-chat --ref v0.19.1.2 --yes
 ```
 
 An update keeps the settings file, the message archive, the decision ledger and `question-notifications.json`. This release adds no data file and no setting: both new features live on the card, and the settings page and its switches are unchanged. The answer draft can now carry an optional `multi` record that keeps a hand-set **Multiple** switch per question, and a decision an optional `letters` array; both are optional, so a draft or record written before this release still loads. A draft entry that is damaged or of an unknown shape is still ignored when the settings are read and stays in the file until the next write; the other drafts and preferences load.
@@ -402,7 +402,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 | Problem | What to do |
 |---|---|
 | Installing through the Cafe plugin fails. | Retry with the Paseo CLI command in [Install](#install), using the same repository and release ref. Clear Chat installs its dependencies with `npm ci --include=dev --ignore-scripts`, so Node.js and npm must be available on the daemon host, and its network must reach the npm registry. If you manage the checkout yourself, run `npm ci --include=dev --ignore-scripts` there before retrying. |
-| Installation stops because the plugin needs a newer Paseo version. | Clear Chat 0.19.1.1 needs Paseo 0.18.0 or newer on the daemon host. A 0.17.6 daemon answers `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` On Paseo 0.16 or 0.17, stay on Clear Chat 0.18.2.1; on Paseo 0.15.x, stay on Clear Chat 0.15.4.x. For older hosts, see the [Install](#install) section. |
+| Installation stops because the plugin needs a newer Paseo version. | Clear Chat 0.19.1.2 needs Paseo 0.18.0 or newer on the daemon host. A 0.17.6 daemon answers `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` On Paseo 0.16 or 0.17, stay on Clear Chat 0.18.2.1; on Paseo 0.15.x, stay on Clear Chat 0.15.4.x. For older hosts, see the [Install](#install) section. |
 | No notification appears for a reply that asks questions. | Check the switch on the settings page, then check that the reply is the latest one in its conversation, that nothing you wrote follows it, and that the conversation had activity in the last seven days. A visible window already focused on that conversation suppresses the banner, and Paseo must be running with notifications allowed. A conversation outside the 40 most recently active ones is checked when it becomes active again. |
 | Two notifications appear for one question reply. | Paseo’s own **Agent finished** notice is on as well as Clear Chat’s question notification. Clear Chat cannot read or change Paseo’s notification preferences. |
 | Clear Chat says it requires plugin RPC, a settings screen, settings registration, and a request handler. | Update Paseo on the daemon host and in every connected app, then reload Clear Chat. The Paseo version Clear Chat needs is declared in `paseo-plugin.json`. |
@@ -439,7 +439,7 @@ If the `beautiful-chat` settings folder does not exist, you never changed Beauti
 **2. Install**
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 **3. Check, then remove the old plugin**

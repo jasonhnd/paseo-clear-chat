@@ -13,13 +13,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.1.1"><img alt="Version 0.19.1.1" src="https://img.shields.io/badge/version-0.19.1.1-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.1.2"><img alt="Version 0.19.1.2" src="https://img.shields.io/badge/version-0.19.1.2-blue"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="https://paseo.sh"><img alt="Paseo 0.18.0 or later, tested on 0.19.1" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20tested%200.19.1-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 <p align="center">Needs Paseo 0.18.0 or later. Clear Chat adds the answer card and the review screens; it does not redraw the conversation.</p>
@@ -33,7 +33,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ## Install
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.2
 ```
 
 1. In Paseo, open **Settings → Plugins → Clear Chat**. The first card is **Answer card**, and the answer card is on by default.
@@ -43,7 +43,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 To update later, with settings and data kept:
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.1.1 --yes
+paseo plugin update clear-chat --ref v0.19.1.2 --yes
 ```
 
 Older Paseo versions, a rollback and upgrading from Beautiful Chat are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#install).
@@ -88,6 +88,36 @@ When a question asks for more than one answer — **select all that apply**, **�
 
 <img width="800" alt="An answer card with the Multiple switch on, two options ticked (A Type check, B Build), and a send button reading “Send 1A,B”." src="docs/images/readme/multiple.png">
 
+### Approvals count as waiting
+
+When an agent stops for permission to run a command, the conversation appears in **What I said** under **Waiting for you** as its own row, **Approval needed · execute**, with the tool name and — when the host records when the request arrived — how long it has waited. It also counts in the workspace badge and the **What I said** total. Pressing the row only opens the conversation; Clear Chat never approves or denies. Approval notifications are a separate switch, off by default.
+
+<img width="800" alt="The What I said waiting list with a Production deploy row reading Approval needed · execute." src="docs/images/readme/approvals.png">
+
+### A sub-agent's question reaches the parent
+
+A helper agent's lettered question now appears in the parent's waiting list as an indented **Sub-agent · Cache choice** row under **Release train**, with the child's title and question. Pressing it opens the child, and your answer goes to the child, never to the parent. Background helpers stay hidden, and the conversation counts once in the badge.
+
+<img width="800" alt="A Release train group heading with an indented Sub-agent · Cache choice row underneath it." src="docs/images/readme/subagent.png">
+
+### What this conversation already decided
+
+Above the question, one grey line shows what this conversation already settled: **Decided here: Postgres · Monday**, at most three short items and then **+N**. Press it for the date, the question and the chosen option; a several-answer decision shows **A, C**. With no decisions the card is unchanged.
+
+<img width="800" alt="An answer card with the grey line Decided here: Postgres · Monday above the question tabs." src="docs/images/readme/decided-here.png">
+
+### What the agent did with your answer
+
+After you send, the receipt can add the outcome of the first completed turn: **Done 18:52 · 2 files · 3 commands (1 failed)**, **Failed** or **Canceled**. It counts files edited or written, shell commands and failed tools, and does not show file paths by default. It never says your answer caused the work, and a long-running turn still says **No new activity**.
+
+### Answer several cards in a row
+
+**Answer queue** opens from **What I said** and from a notification: every conversation waiting on lettered questions, oldest first, one card at a time with large targets and a fixed **Send to <conversation>**. After sending it shows the receipt briefly and moves on. Before sending it re-checks that the question is still waiting; while **Hold sends for 5 seconds so you can undo** is on (the default), **Undo** takes back that card only.
+
+### Let the agent check past decisions
+
+With **Let the AI look up what this project already decided** on (the default), an agent gets one read-only tool that answers from Clear Chat's own decision ledger for this project, within the last 90 days by default. It returns letters and option text, never your notes or raw messages, and writes nothing to your project folders.
+
 ### Counts in the sidebar
 
 Each workspace row in the sidebar shows how many conversations are waiting for your answer, and the **What I said** row shows the total. The badge is not a button, so open **What I said** to see the list.
@@ -126,7 +156,7 @@ When a reply is waiting for an answer, Paseo can send one notification that name
 
 ## Settings
 
-Everything is in **Settings → Plugins → Clear Chat**: the answer card, the five-second undo, notifications and reminders, the sidebar counts, the context lines above the card, the receipt and the last-answer hint. Every switch is on unless you turn it off, except **And again after 2 hours**, which is off by default. Settings are saved on the host and shared by every client connected to it. The full table is in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#settings).
+Everything is in **Settings → Plugins → Clear Chat**: the answer card, the five-second undo, notifications and reminders, the sidebar counts, the context lines above the card, the receipt, the last-answer hint, and one read-only lookup for the agent. Every switch is on unless you turn it off, except **And again after 2 hours**, which is off by default. Settings are saved on the host and shared by every client connected to it. The full table is in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#settings).
 
 ## Known limitations
 
@@ -134,6 +164,9 @@ Everything is in **Settings → Plugins → Clear Chat**: the answer card, the f
 - **A typed several-answer message has one compact form.** Type `1A,C` or `1A, C` and the card restores the ticked options and turns **Multiple** on. A comma, a space and then a word — `1A, B is better` — reads as a note on a single answer, and so does a full-width comma (`1A，C`) or two spaces after the comma.
 - **A partial send leaves the open questions to the agent.** It can answer them itself or ask again. The card names them; the message carries only the answers you sent.
 - **An older Clear Chat knows one letter.** A several-answer record reads as its first letter in a release before this one.
+- **An approval's wait time depends on the host.** The row shows **Wait time unavailable** when the host does not stamp the permission request; on Paseo 0.19.1 it did not.
+- **A sub-agent's identity is in-process.** A child whose parent label the host cleared is matched from the plugin's own record; after a restart or eviction it can look like an unrelated conversation.
+- **The outcome receipt covers one turn.** Only the first completed turn after the answer is attributed, and an unknown failure shows the generic **Failed**.
 
 More known limitations, including what this version's checks did not cover, are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#known-limitations).
 
