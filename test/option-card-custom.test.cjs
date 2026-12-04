@@ -37,23 +37,25 @@ test("the extra row follows every set of original letters, including gaps and H"
   }
 });
 
-test("confirmed custom tab labels use nine Unicode code points and preserve ordinary tabs", t => {
+test("confirmed custom answers mark their numbered tab without expanding it", t => {
   const reply = "1) First?\nA One\nB Two\n\n2) Second?\nA Yes\nB No\n\nReply: A";
   const { h, s, draw } = fixture(t, reply);
-  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 · First");
-  for (const [value, expected] of [["😀一二三四五六七八", "✓ 😀一二三四五六七八"], ["😀一二三四五六七八九", "✓ 😀一二三四五六七八…"], ["a\nb", "✓ a b"]]) {
+  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1");
+  for (const value of ["😀一二三四五六七八", "😀一二三四五六七八九", "a\nb"]) {
     s.setActiveQuestion("a", 0);
     s.openCustom("a", 0);
     s.setCustomDraft("a", 0, value);
     assert.equal(s.confirmCustom("a", 0), "confirmed");
     s.setActiveQuestion("a", 0);
-    assert.equal(h.text(byId(h, draw(), "option-question-0")), expected);
+    const tree = draw();
+    assert.equal(h.text(byId(h, tree, "option-question-0")), "Q1 ✓");
+    assert.equal(byId(h, tree, "option-custom-input").props.value, value);
     s.setActiveQuestion("a", 1);
-    assert.equal(h.text(byId(h, draw(), "option-question-0")), expected);
-    assert.equal(h.text(byId(h, draw(), "option-question-1")), "Q2 · Second");
+    assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 ✓");
+    assert.equal(h.text(byId(h, draw(), "option-question-1")), "Q2");
   }
   s.choose("a", 0, "B");
-  assert.equal(h.text(byId(h, draw(), "option-question-0")), "✓ Two");
+  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 ✓");
 });
 
 test("all three locales contain the approved labels", () => {

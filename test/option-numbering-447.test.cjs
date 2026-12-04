@@ -22,7 +22,7 @@ for (const [name, headers, numbers] of [
   const tree = h.draw({ type: Card, props: { agentId: agent, at: 10, tokens: h.tokens } });
   for (let i = 0; i < numbers.length; i++) {
     const tab = h.nodes(tree, n => n.props.testID === `option-question-${i}`)[0];
-    assert.match(h.text(tab), new RegExp(`^Q${numbers[i]} ·`));
+    assert.equal(h.text(tab), `Q${numbers[i]}`);
   }
   if (numbers.length === 1) s.choose(agent, 0, 'A');
   else for (let i = 0; i < numbers.length; i++) {

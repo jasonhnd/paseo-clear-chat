@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Animated, Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type TextInput as NativeTextInput, type ViewStyle } from "react-native";
 import * as pluginClient from "@getpaseo/plugin/client";
 import { useAgent, useTranslation } from "@getpaseo/plugin/client";
-import { TextInput } from "@getpaseo/plugin/client/ui";
+import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
@@ -119,6 +119,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
+  const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
   // A queue card stays on screen while its agent runs: the queue shows the reason and a
   // retry instead of dropping the card. Every other surface hides the card in that state.
   const cardVisible = !!session && session.at === at && !session.dismissed && !session.superseded
@@ -132,6 +133,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const decisionsOpen = showConversationDecisions && openDecisionsCard === cardKey;
   // Do not carry an open modal across cards or let it reopen after its toggle disappears.
   if (openDecisionsCard !== null && !decisionsOpen) setOpenDecisionsCard(null);
+  if (openQuestionPicker !== null && (!cardVisible || openQuestionPicker !== cardKey)) setOpenQuestionPicker(null);
   // The card feeds the shared receipt store while it is open; the composer pin keeps
   // feeding it after the send. The store owns the single timer, not this card.
   const showAnswerReceipt = preferences.showAnswerReceipt !== false;
@@ -569,7 +571,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const tick = () => {
       if (Date.now() >= deadline) { stop(); return; }
       const rootNode = root.current as unknown as { querySelector?: (selector: string) => HTMLElement | null } | null;
-      const scoped = typeof rootNode?.querySelector === "function" ? rootNode.querySelector('[data-testid="option-question-0"]') : null;
+      const focusId = session.set.questions.length > 3 ? "option-question-picker" : "option-question-0";
+      const scoped = rootNode?.querySelector?.(`[data-testid="${focusId}"]`) ?? null;
       const tab = scoped && (scoped as { isConnected?: boolean }).isConnected !== false ? scoped : null;
       const doc = (globalThis as { document?: { activeElement?: HTMLElement | null; body?: HTMLElement | null } }).document;
       const active = doc?.activeElement ?? null;
@@ -680,6 +683,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const blockedLabel = blocked === "running" ? t("answerQueue.agentRunning")
     : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
   const disabled = readOnly || session.sending || session.sendState === "sending" || status === "running" || !!blocked || holding;
+  const questionCount = session.set.questions.length;
+  const longStepper = questionCount > 3;
+  const navigationDisabled = session.followupStatus === "ended" || (!readOnly && disabled);
+  const pickerOpen = longStepper && !navigationDisabled && openQuestionPicker === cardKey;
+  if (openQuestionPicker === cardKey && !pickerOpen) setOpenQuestionPicker(null);
   const waited = !readOnly && session.answerAt === null && session.sendState !== "sending" ? waitAge(session.at, now) : null;
   const waitedLabel = waited === null ? null
     : waited.unit === "lessThanMinute" ? t("answerCard.waitedLessThanMinute")
@@ -810,7 +818,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     transition.current = null;
   };
   const switchQuestion = (nextIndex: number) => {
-    if (nextIndex === index) return;
+    if (navigationDisabled || nextIndex === index || !session.set.questions[nextIndex]) return;
     if (readOnly) {
       resetPopoverScroll();
       prepareQuestionSwitch();
@@ -851,7 +859,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const select = (letter: string) => {
     const before = getOptionSessionAt(agentId, at);
-    if (!before || before.at !== at || before.readOnly || before.sending || status === "running") return;
+    // A press belongs to the question that rendered the row, even if it has since advanced.
+    if (!before || before.at !== at || before.activeQuestion !== index || before.readOnly || before.sending || status === "running") return;
     // Multiple: a letter ticks or unticks and the card stays where it is, no advance, no focus move.
     if (before.multi[index] === true) { choose(agentId, index, letter, at); return; }
     const wasAnswered = before.choices[index] !== undefined;
@@ -956,7 +965,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     }
   };
   const handleCustomKey = (event: KeyboardEvent) => {
-    if (decisionsOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+    if (decisionsOpen || pickerOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
     const current = getOptionSessionAt(agentId, at);
     if (current?.at !== at || current.activeQuestion !== index || !current.customOpen[index] || current.readOnly || current.sending) return;
     event.preventDefault(); event.stopPropagation();
@@ -966,7 +975,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const keyboardProps = Platform.OS === "web" ? {
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
-      if (decisionsOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+      if (decisionsOpen || pickerOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const target = event.target as HTMLElement;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
       if (event.key.length === 1 && (/^[a-h]$/i.test(event.key) || event.key.toUpperCase() === customLetter)) {
@@ -1063,6 +1072,84 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const savedRepliesRow = !queue && !readOnly && preferences.savedReplies.length > 0 ? <View testID="saved-replies-row" accessibilityLabel={t("answerStyle.savedRepliesLabel")} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: pinnedPopover ? 0 : 16, paddingBottom: 12, ...(pinnedPopover ? { paddingTop: 12 } : {}) }}>
     {preferences.savedReplies.map((phrase, index) => <Pressable key={index} testID={`saved-reply-${index}`} accessibilityRole="button" accessibilityLabel={phrase} {...(Platform.OS === "web" ? { onMouseDown: (event: React.MouseEvent) => event.preventDefault() } : {})} onPress={() => { const target = latestComposer.current; if (!target) return; const prompt = target.prompt; const selection = target.selection; if (!selection) { const last = prompt.charAt(prompt.length - 1); target.insertText(last !== "" && !/\s/.test(last) ? ` ${phrase}` : phrase); return; } const start = Math.max(0, Math.min(selection.start, prompt.length)); const previous = start > 0 ? prompt.charAt(start - 1) : ""; target.insertText(previous !== "" && !/\s/.test(previous) ? ` ${phrase}` : phrase); }} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: tokens.border, borderRadius: 18 }}><Text style={label}>{phrase}</Text></Pressable>)}
   </View> : null;
+  const positionLabel = (i: number) => t("answerCard.questionPosition", { position: i + 1, total: questionCount });
+  const openNumbers = new Set(unansweredNumbers);
+  const isAnswered = (i: number) => !openNumbers.has(number(i));
+  const stepHeight = queue || compact || Platform.OS !== "web" ? 44 : 36;
+  const stepStyle: ViewStyle = { minHeight: stepHeight, minWidth: stepHeight, maxWidth: "100%", paddingHorizontal: 8, justifyContent: "center", alignItems: "center", borderRadius: 18 };
+  const pickerId = "option-question-picker";
+  const focusPicker = () => root.current?.querySelector<HTMLElement>(`[data-testid="${pickerId}"]`)?.focus({ preventScroll: true });
+  const closePicker = () => {
+    setOpenQuestionPicker(null);
+    if (Platform.OS === "web") setTimeout(focusPicker, 0);
+  };
+  const onNavigationKey = (inPicker: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
+    if (navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
+      || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+    if (!step) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next = index + step;
+    if (next < 0 || next >= questionCount) return;
+    const id = longStepper && !inPicker ? pickerId : `option-question-${next}`;
+    event.currentTarget.querySelector<HTMLElement>(`[data-testid="${id}"]`)?.focus({ preventScroll: !inPicker });
+    switchQuestion(next);
+  };
+  const markedStep = (text: string, i: number, animate: boolean) => !isAnswered(i) ? text
+    : animate && Platform.OS === "web" && !readOnly && i === index && answer !== null && session.customConfirmed[i] !== undefined
+      ? <>{text} <Text testID="option-confirmed-check" style={{ display: "inline-block" } as unknown as ViewStyle}>✓</Text></>
+      : `${text} ✓`;
+  const renderQuestionTabs = (inPicker: boolean) => <View
+    testID={inPicker ? "option-question-jump-list" : "option-question-labels"}
+    accessibilityRole="tablist"
+    {...(Platform.OS === "web" ? { onKeyDown: onNavigationKey(inPicker) } : {})}
+    style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minWidth: 0, maxWidth: "100%", gap: 4 }}
+  >
+    {session.set.questions.map((q, i) => {
+      const id = `option-question-${i}`;
+      const selected = i === index;
+      const answered = isAnswered(i);
+      const tabStyle = { ...stepStyle, backgroundColor: selected ? tokens.accentBg : "transparent" };
+      const props = {
+        testID: id,
+        accessibilityRole: "tab" as const,
+        accessibilityState: { selected, disabled: navigationDisabled },
+        accessibilityLabel: answered ? t("answerCard.questionPositionAnswered", { position: positionLabel(i) }) : positionLabel(i),
+        accessibilityHint: optionShortName(q.title, number(i)),
+      };
+      const text = <Text style={{ ...label, color: selected ? tokens.foreground : tokens.foregroundMuted, fontWeight: selected ? "700" : "400", textAlign: "center" }}>
+        {markedStep(`Q${number(i)}`, i, !inPicker)}
+      </Text>;
+      if (session.followupStatus === "ended") return <View key={i} {...props} style={tabStyle}>{text}</View>;
+      const jump = () => {
+        switchQuestion(i);
+        if (inPicker) closePicker();
+      };
+      return <Pressable key={i} {...props} {...focusProps(id)} disabled={navigationDisabled}
+        {...(Platform.OS === "web" ? { tabIndex: selected ? 0 : -1, ...(readOnly ? { focusable: true, onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
+          if (event.key === " ") { event.preventDefault(); jump(); }
+        } } : {}) } : {})}
+        onPress={jump} style={[tabStyle, focusStyle(id)]}>{text}</Pressable>;
+    })}
+  </View>;
+  const renderStepArrow = (step: -1 | 1) => {
+    const prev = step < 0;
+    const next = index + step;
+    const id = prev ? "option-question-prev" : "option-question-next";
+    const inactive = navigationDisabled || next < 0 || next >= questionCount;
+    return <Pressable testID={id} {...focusProps(id)} accessibilityRole="button"
+      accessibilityLabel={t(prev ? "answerCard.previousQuestion" : "answerCard.nextQuestion")}
+      accessibilityState={{ disabled: inactive }} disabled={inactive}
+      onPress={() => {
+        if (inactive) return;
+        // When this arrow becomes disabled, keep keyboard focus on the stepper.
+        if (Platform.OS === "web" && (next + step < 0 || next + step >= questionCount)) focusPicker();
+        switchQuestion(next);
+      }} style={[stepStyle, inactive ? { opacity: 0.5 } : undefined, focusStyle(id)]}>
+      <Text style={label}>{prev ? "‹" : "›"}</Text>
+    </Pressable>;
+  };
   const sendError = session.error ? <Text testID="option-send-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.error", { reason: session.error })}</Text> : null;
   const cardBody = <View style={{ padding: pinnedPopover ? 12 : 16, gap: pinnedPopover ? 8 : 12, ...(pinnedPopover ? { flexShrink: 1, minHeight: 0 } : {}) }}>
         {showContext ? <View testID="option-context" style={{ gap: 2 }}>
@@ -1095,27 +1182,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {session.followupStatus === "ended" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusEnded", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-saved-position" style={muted}>{t("answerCard.savedPosition", { question: number(session.activeQuestion) })}</Text> : null}
         {session.followupStatus === "ended" ? <Text testID="option-ended-message" style={muted}>{t("answerCard.endedMessage")}</Text> : null}
-        {(() => {
-          const tabs = <>
-          {session.set.questions.map((q, i) => {
-            const chosenText = choiceLetters(session.choices[i] ?? "")
-              .map(letter => q.options.find(option => option.letter === letter)?.text)
-              .filter((text): text is string => !!text)
-              .join("; ")
-              .replace(/\s+/g, " ")
-              .trim();
-            const customText = session.customConfirmed[i];
-            const customPoints = customText === undefined ? [] : Array.from(customText);
-            const tabText = customText !== undefined
-              ? `✓ ${customPoints.slice(0, 9).join("").replace(/[\r\n]/g, " ")}${customPoints.length > 9 ? "…" : ""}`
-              : (readOnly || i !== index) && chosenText
-              ? `✓ ${chosenText.length > 18 ? `${chosenText.slice(0, 17).trimEnd()}…` : chosenText}`
-              : `Q${number(i)} · ${optionShortName(q.title, number(i))}`;
-            const tabStyle = { minHeight: queue ? 44 : 36, justifyContent: "center" as const, borderRadius: 18, paddingHorizontal: 12, backgroundColor: i === index ? tokens.surface2 : "transparent" };
-            const tabLabel = <Text style={{ ...label, color: i === index ? tokens.foreground : tokens.foregroundMuted, fontWeight: i === index ? "700" : "400" }}>{Platform.OS === "web" && !readOnly && i === index && answer !== null && customText !== undefined ? <><Text testID="option-confirmed-check" style={{ display: "inline-block" } as unknown as ViewStyle}>✓</Text>{tabText.slice(1)}</> : tabText}</Text>;
-            if (session.followupStatus === "ended") return <View key={i} testID={`option-question-${i}`} accessibilityState={{ selected: i === index, disabled: true }} style={tabStyle}>{tabLabel}</View>;
-            return <Pressable key={i} testID={`option-question-${i}`} accessibilityRole="tab" accessibilityState={{ selected: i === index }} disabled={!readOnly && disabled} {...(Platform.OS === "web" && readOnly ? { focusable: true, tabIndex: 0, onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => { if (event.key === " ") { event.preventDefault(); switchQuestion(i); } } } : {})} onPress={() => switchQuestion(i)} style={tabStyle}>{tabLabel}</Pressable>;
-          })}
+        <View testID="option-tabs" style={{ flexDirection: "row", flexWrap: "wrap", flexShrink: 0, alignItems: "center", gap: 4 }}>
+          {longStepper ? <View
+            testID="option-question-stepper"
+            {...(Platform.OS === "web" ? { onKeyDown: onNavigationKey(false) } : {})}
+            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", maxWidth: "100%" }}
+          >
+            {renderStepArrow(-1)}
+            <Pressable {...focusProps(pickerId)} testID={pickerId} accessibilityRole="button"
+              accessibilityState={{ expanded: pickerOpen, disabled: navigationDisabled }}
+              accessibilityLabel={isAnswered(index) ? t("answerCard.questionPositionAnswered", { position: positionLabel(index) }) : positionLabel(index)}
+              accessibilityHint={t("answerCard.jumpToQuestion")} disabled={navigationDisabled}
+              onPress={() => { if (!navigationDisabled) setOpenQuestionPicker(cardKey); }}
+              style={[{ ...stepStyle, flexDirection: "row", gap: 4, backgroundColor: tokens.accentBg }, focusStyle(pickerId)]}
+            >
+              <Text style={{ ...label, fontWeight: "700" }} testID="option-question-position">
+                {markedStep(`${index + 1}/${questionCount}`, index, true)}
+              </Text>
+              <Text style={muted}>⌄</Text>
+            </Pressable>
+            {renderStepArrow(1)}
+          </View> : <>
+            {renderQuestionTabs(false)}
+            <Text testID="option-question-position" accessible accessibilityLabel={positionLabel(index)} style={muted}>{`${index + 1}/${questionCount}`}</Text>
+          </>}
           {session.followupStatus === "waiting" && !hasNewerAnswerCard(agentId, at) ? <Pressable testID="option-resume" accessibilityRole="button" onPress={() => { void resumeAnswerDraft(agentId, at).then(ok => {
             setResumeRetry(!ok);
             if (ok && Platform.OS === "web") setTimeout(() => {
@@ -1130,11 +1220,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {resumeRetry ? <Text testID="option-resume-retry" accessibilityRole="alert">{t("answerCard.tryAgain")}</Text> : null}
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
           {!readOnly && !session.sending && session.sendState !== "sending" && !holding ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
-          </>;
-          // A long card can name twelve questions; wrapped tabs would eat the whole card, so
-          // the tab strip keeps one row and scrolls sideways on every surface.
-          return <ScrollView horizontal testID="option-tabs" showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0, maxHeight: queue ? 44 : 36 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{tabs}</ScrollView>;
-        })()}
+        </View>
+        {pickerOpen ? <Modal title={t("answerCard.jumpToQuestion")} open={pickerOpen} onOpenChange={open => { if (!open) closePicker(); }}>
+          <Modal.Content>{renderQuestionTabs(true)}</Modal.Content>
+        </Modal> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
         {pinnedPopover ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}
         {waitedLabel ? <Text testID="option-waited" style={{ ...muted, color: waitedColor }}>{waitedLabel}</Text> : null}
