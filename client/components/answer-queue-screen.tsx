@@ -1,17 +1,19 @@
 import React from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
-import { useAgent, usePaseo, useRpc, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type LayoutChangeEvent } from "react-native";
+import { useAgent, usePaseo, useRpc, useTranslation, useWorkspace, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import { answerMessageId } from "../../shared/answer-outcome";
 import { historyUnansweredRpc, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
 import { AnswerNotDispatchedError } from "../answer-send-error";
+import { formatWaitText } from "../answer-wait";
 import { messages } from "../messages";
 import {
   cancelQueueSendHold, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, optionSessionVersion, publishAssistantReply,
   subscribeOptionSession, useOptionSession,
 } from "../option-session";
 import { useEnhancerPreferences } from "../preferences";
+import type { Translate } from "../translation";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { OptionCard } from "./option-card";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
@@ -21,6 +23,15 @@ const touch = { minHeight: 44, minWidth: 44, paddingHorizontal: 10, justifyConte
 
 type AdvanceReason = "sent" | "changed" | "dismissed" | "skipped";
 type QueueList = { rows: UnansweredQuestionRow[]; status: "loading" | "ready" | "partial" | "error" };
+type NotificationTarget = { agentId: string; key: string | null; sent?: true };
+type QueueOrder = { skipped: string[]; revisiting: string[] };
+
+function navigationLocked(row: UnansweredQuestionRow | null): boolean {
+  if (!row) return false;
+  const card = getOptionSessionAt(row.agentId, row.askedAt);
+  return !!card && (row.replyText === undefined || row.replyText === card.replyText)
+    && (card.sending || card.sendState === "sent");
+}
 
 export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenProps) {
   const { t } = useTranslation(messages);
@@ -30,13 +41,17 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
   const tokens = buildThemeTokens(theme.colors, preferences);
   const [list, setList] = React.useState<QueueList>({ rows: [], status: "loading" });
   const [active, setActive] = React.useState<UnansweredQuestionRow | null>(null);
+  const [verifiedRow, setVerifiedRow] = React.useState<UnansweredQuestionRow | null>(null);
   const [removed, setRemoved] = React.useState<ReadonlySet<string>>(() => new Set());
-  const [skipped, setSkipped] = React.useState<ReadonlySet<string>>(() => new Set());
-  const [expanded, setExpanded] = React.useState(!layout.compact);
+  const [order, setOrder] = React.useState<QueueOrder>({ skipped: [], revisiting: [] });
+  const [notification, setNotification] = React.useState<NotificationTarget | null>(null);
+  const [expanded, setExpanded] = React.useState(!layout.compact || !!params.agentId);
   const [changedTitle, setChangedTitle] = React.useState<string | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
   const scanToken = React.useRef<object | null>(null);
   const unchecked = React.useRef<string[]>([]);
+  const root = React.useRef<HTMLElement | null>(null);
+  const reportReady = React.useCallback((row: UnansweredQuestionRow) => setVerifiedRow(row), []);
   React.useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
 
   const refresh = React.useCallback(async () => {
@@ -70,72 +85,248 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
     void refresh();
     return () => { scanToken.current = null; };
   }, [refresh]);
-  // A notification names one conversation; open the list so its row is visible. The card
-  // still starts with the longest wait; this does not reorder the queue.
   React.useEffect(() => {
-    if (params.agentId) setExpanded(true);
-  }, [params.agentId]);
+    const node = root.current;
+    if (node && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true });
+  }, []);
 
-  const rows = list.rows.filter(row => {
-    if (removed.has(rowKey(row))) return false;
-    if (active && rowKey(row) === rowKey(active)) return true;
+  const activeKey = active ? rowKey(active) : null;
+  const available = new Map(list.rows.filter(row => {
+    const key = rowKey(row);
+    if (removed.has(key)) return false;
+    if (key === activeKey) return true;
     if (preferences.dismissedOptionReplies.some(card => card.agentId === row.agentId && card.at === row.askedAt)) return false;
     const session = getOptionSessionAt(row.agentId, row.askedAt);
     if (session?.holdUntil || session?.sending) return false;
     if (session?.restoredUnboundDraft || (row.replyText !== undefined && session?.replyText !== row.replyText)) return true;
     return !session?.readOnly && !session?.dismissed && session?.sendState !== "sending";
-  });
-  const next = rows.find(row => !skipped.has(rowKey(row)));
-  // Once a card is shown, a refreshed ordering can only affect which card comes after it.
-  React.useEffect(() => {
-    if (!active && next) setActive(next);
-  }, [active, next]);
+  }).map(row => [rowKey(row), row]));
+  const skipped: UnansweredQuestionRow[] = [];
+  const revisiting: UnansweredQuestionRow[] = [];
+  for (const [keys, group] of [[order.skipped, skipped], [order.revisiting, revisiting]] as const) {
+    for (const key of keys) {
+      const row = available.get(key);
+      if (row) { group.push(row); available.delete(key); }
+    }
+  }
+  const waiting = [...revisiting, ...available.values()];
+  const rows = [...waiting, ...skipped];
+  const next = waiting[0];
+  const notificationAgentId = params.agentId;
+  const target = notification?.agentId === notificationAgentId ? notification : null;
+  const notificationPending = !!notificationAgentId && !target;
+  const notifiedRow = notificationPending ? list.rows.find(row => row.agentId === notificationAgentId) : undefined;
+  const landing = notificationPending && (!!notifiedRow || list.status === "ready");
+  const locked = navigationLocked(active);
 
+  // A display filter can hide a held or sending card. Only a complete scan can
+  // establish that the target is absent. Until then, leave the visible rows usable.
+  React.useEffect(() => {
+    if (landing) {
+      if (locked) return;
+      setExpanded(true);
+      setNotification({ agentId: notificationAgentId, key: notifiedRow ? rowKey(notifiedRow) : null });
+      if (notifiedRow) {
+        if (active && rowKey(notifiedRow) !== activeKey) cancelQueueSendHold(active.agentId, active.askedAt);
+        setActive(active && rowKey(notifiedRow) === activeKey ? active : notifiedRow);
+      } else if (!active) {
+        // The target is confirmed absent. Keep whatever card the reader picked (and any
+        // countdown on it); only an empty screen falls back to the oldest card.
+        setActive(next ?? null);
+      }
+    } else if (!active && next) {
+      setActive(next);
+    }
+  }, [landing, locked, notificationAgentId, notifiedRow, next, active, activeKey]);
+
+  const staleNotification = !!target && !target.sent && (target.key === null
+    || (target.key !== activeKey && list.status === "ready" && !list.rows.some(row => rowKey(row) === target.key)));
+  const answeringNotification = !!target && !target.sent && active && target.key === activeKey
+    && verifiedRow === active && getOptionSessionAt(active.agentId, active.askedAt)?.sendState !== "sent";
   const titleFor = (row: UnansweredQuestionRow) => row.title?.trim() || `${t("myMessages.screenUntitled")} · ${row.agentId.slice(0, 8)}`;
-  // The notification's target stays named even when the list is collapsed.
-  const notified = params.agentId ? rows.find(row => row.agentId === params.agentId) : undefined;
   const advance = React.useCallback((row: UnansweredQuestionRow, reason: AdvanceReason, title: string) => {
-    if (reason === "skipped") setSkipped(previous => new Set([...previous, rowKey(row)]));
-    else setRemoved(previous => new Set([...previous, rowKey(row)]));
+    const key = rowKey(row);
+    if (reason === "skipped") {
+      setOrder(previous => ({ ...previous, skipped: [...previous.skipped.filter(item => item !== key), key] }));
+    } else {
+      setRemoved(previous => new Set([...previous, key]));
+      setNotification(previous => previous?.key !== key ? previous
+        : reason === "sent" ? { ...previous, sent: true } : { ...previous, key: null });
+    }
     setChangedTitle(reason === "changed" ? title : null);
-    setActive(current => current && rowKey(current) === rowKey(row) ? null : current);
+    setVerifiedRow(current => current === row ? null : current);
+    setActive(current => current && rowKey(current) === key ? null : current);
     if (reason === "sent" || reason === "changed") void refresh();
   }, [refresh]);
+  const restart = () => setOrder({ skipped: [], revisiting: skipped.map(rowKey) });
+  const pick = (row: UnansweredQuestionRow) => {
+    if (landing || rowKey(row) === activeKey || navigationLocked(active)) return false;
+    if (active) cancelQueueSendHold(active.agentId, active.askedAt);
+    setVerifiedRow(null);
+    setChangedTitle(null);
+    setActive(row);
+    return true;
+  };
+  const skip = () => {
+    if (!active || landing || navigationLocked(active)) return false;
+    cancelQueueSendHold(active.agentId, active.askedAt);
+    advance(active, "skipped", titleFor(active));
+    return true;
+  };
+  const keyboard = Platform.OS === "web" ? {
+    ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
+    tabIndex: -1 as const,
+    onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+      const source = event.target as HTMLElement;
+      if (source.isContentEditable || source.closest?.('input, textarea, select, [role="textbox"], [data-testid="option-custom-input"]')) return;
+      const listRow = source.closest?.('[data-testid="answer-queue-row"]');
+      const key = event.key.toLowerCase();
+      if (key === "l") {
+        if (event.repeat || !skip()) return;
+        if (!listRow) root.current?.focus({ preventScroll: true });
+      } else {
+        const offset = key === "j" || (listRow && key === "arrowdown") ? 1
+          : key === "k" || (listRow && key === "arrowup") ? -1 : 0;
+        if (!offset || landing || navigationLocked(active) || !rows.length) return;
+        const nodes = listRow ? Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-testid="answer-queue-row"]')) : [];
+        const index = listRow ? nodes.indexOf(listRow as HTMLElement) : rows.findIndex(row => rowKey(row) === activeKey);
+        const destination = index === -1 ? (offset > 0 ? 0 : rows.length - 1)
+          : Math.max(0, Math.min(rows.length - 1, index + offset));
+        if (pick(rows[destination]!)) {
+          if (listRow) nodes[destination]?.focus({ preventScroll: true });
+          else root.current?.focus({ preventScroll: true });
+        }
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    },
+  } : {};
 
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
   const muted = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
-  return <View testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
+  return <View {...keyboard} testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
     <View style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
         <Pressable testID="answer-queue-list-toggle" accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={touch}>
           <Text style={body}>{t(expanded ? "answerQueue.hideList" : "answerQueue.showList", { count: rows.length })}</Text>
         </Pressable>
-        <Pressable testID="answer-queue-refresh" accessibilityRole="button" disabled={refreshing} onPress={() => { setSkipped(new Set()); void refresh(); }} style={touch}>
+        <Pressable testID="answer-queue-refresh" accessibilityRole="button" disabled={refreshing} onPress={() => { void refresh(); }} style={touch}>
           <Text style={muted}>{t("myMessages.screenRefresh")}</Text>
         </Pressable>
       </View>
-      {notified ? <Text testID="answer-queue-target" style={muted}>{t("answerQueue.notification", { title: titleFor(notified) })}</Text> : null}
-      {expanded && rows.length > 0 ? <ScrollView testID="answer-queue-list" style={{ flexGrow: 0, maxHeight: layout.compact ? 108 : 160, flexShrink: 0 }}>
-        {rows.map(row => <View key={rowKey(row)} testID="answer-queue-row" accessibilityState={{ selected: active !== null && rowKey(row) === rowKey(active) }} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 10 }}>
-          <Text style={{ ...body, fontWeight: row.agentId === params.agentId ? "700" : "400" }} numberOfLines={1}>{titleFor(row)}</Text>
-          {row.firstQuestionTitle ? <Text style={muted} numberOfLines={1}>{row.firstQuestionTitle}</Text> : null}
-        </View>)}
-      </ScrollView> : null}
+      {answeringNotification || staleNotification ? <Text testID="answer-queue-target" accessibilityLiveRegion="polite" style={muted}>
+        {answeringNotification ? t("answerQueue.notification", { title: titleFor(active) }) : t("answerQueue.notificationAnswered")}
+      </Text> : null}
+      {expanded && rows.length > 0 ? <QueueRows rows={rows} activeKey={activeKey} disabled={locked || landing}
+        hostId={host.id} t={t} tokens={tokens} titleFor={titleFor} pick={pick} /> : null}
       {list.status === "error" || list.status === "partial" ? <Text accessibilityRole="alert" style={muted}>
         {t(list.status === "error" ? "answerQueue.listError" : "answerQueue.listPartial")}
       </Text> : null}
       {changedTitle !== null ? <Text testID="answer-queue-changed" accessibilityLiveRegion="polite" style={muted}>
         {t("answerQueue.changed", { title: changedTitle })}
       </Text> : null}
-      {active ? <QueueCard key={rowKey(active)} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
-        hostId={host.id} agents={agents} advance={advance}
+      {active ? <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
+        hostId={host.id} agents={agents} advance={advance} onReady={reportReady} skip={skip} skipDisabled={locked || landing}
         missingFromScan={list.status === "ready" && !list.rows.some(row => rowKey(row) === rowKey(active))} />
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
+        : !next && skipped.length ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
+          <Text testID="answer-queue-skipped" accessibilityLiveRegion="polite" style={body}>
+            {skipped.length === 1 ? t("answerQueue.oneSkipped") : t("answerQueue.allSkipped", { count: skipped.length })}
+          </Text>
+          <Pressable testID="answer-queue-restart" accessibilityRole="button" onPress={restart} style={touch}>
+            <Text style={{ ...body, color: tokens.accent }}>{`· ${t("answerQueue.restart")}`}</Text>
+          </Pressable>
+        </View>
         : list.status === "ready" && !next ? <Text testID="answer-queue-empty" accessibilityLiveRegion="polite" style={body}>
-          {t(rows.length ? "answerQueue.allSkipped" : "answerQueue.empty")}
+          {t("answerQueue.empty")}
         </Text> : null}
     </View>
   </View>;
+}
+
+function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pick }: {
+  rows: UnansweredQuestionRow[];
+  activeKey: string | null;
+  disabled: boolean;
+  hostId: string;
+  t: Translate;
+  tokens: ExtendedThemeTokens;
+  titleFor(row: UnansweredQuestionRow): string;
+  pick(row: UnansweredQuestionRow): void;
+}) {
+  const { height } = useWindowDimensions();
+  const [now, setNow] = React.useState(Date.now);
+  const listRef = React.useRef<ScrollView | null>(null);
+  const viewport = React.useRef({ height: 0, offset: 0 });
+  const positions = React.useRef(new Map<string, { y: number; height: number }>());
+  React.useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const revealActive = React.useCallback(() => {
+    const row = activeKey === null ? undefined : positions.current.get(activeKey);
+    const { offset, height } = viewport.current;
+    if (!row || !listRef.current || height === 0) return;
+    const y = row.y < offset || row.height > height ? row.y
+      : row.y + row.height > offset + height ? row.y + row.height - height : offset;
+    if (y !== offset) listRef.current.scrollTo({ y, animated: false });
+  }, [activeKey]);
+  React.useEffect(revealActive, [revealActive]);
+
+  return <ScrollView ref={listRef} testID="answer-queue-list" style={{ flexGrow: 0, flexShrink: 0, maxHeight: Math.floor(height * 0.4) }}
+    keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
+    onScroll={event => { viewport.current.offset = event.nativeEvent.contentOffset.y; }}
+    onLayout={event => {
+      viewport.current.height = event.nativeEvent.layout.height;
+      revealActive();
+    }}>
+    {rows.map(row => {
+      const key = rowKey(row);
+      return <QueueRow key={key} row={row} title={titleFor(row)} hostId={hostId} selected={key === activeKey}
+        disabled={disabled} now={now} tokens={tokens} t={t} onPress={() => pick(row)}
+        onLayout={event => {
+          positions.current.set(key, event.nativeEvent.layout);
+          if (key === activeKey) revealActive();
+        }} />;
+    })}
+  </ScrollView>;
+}
+
+function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPress, onLayout }: {
+  row: UnansweredQuestionRow;
+  title: string;
+  hostId: string;
+  selected: boolean;
+  disabled: boolean;
+  now: number;
+  t: Translate;
+  tokens: ExtendedThemeTokens;
+  onPress(): void;
+  onLayout(event: LayoutChangeEvent): void;
+}) {
+  const id = row.workspaceId ?? "";
+  const workspaceTitle = useWorkspace({ kind: "workspace", hostId, id, key: JSON.stringify([hostId, id]) }, workspace => workspace.title);
+  const [hovered, setHovered] = React.useState(false);
+  const detail = [id && workspaceTitle?.trim(), row.firstQuestionTitle.trim()].filter(Boolean).join(" · ");
+  const count = row.questionCount === 1 ? t("myMessages.unanswered.questionsOne")
+    : t("myMessages.unanswered.questions", { count: row.questionCount });
+  const summary = [count, formatWaitText(t, row.askedAt, now, true)].filter(Boolean).join(" · ");
+  const muted = { color: tokens.foregroundMuted, fontSize: tokens.fs(13), fontFamily: tokens.fontUi };
+  return <Pressable testID="answer-queue-row" accessibilityRole="button" accessibilityState={{ selected, disabled }}
+    accessibilityLabel={[title, summary, detail].filter(Boolean).join(", ")}
+    disabled={disabled} onPress={onPress} onLayout={onLayout}
+    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    style={({ pressed }) => ({ ...touch, paddingVertical: 4, borderRadius: 8,
+      backgroundColor: pressed ? tokens.surface2 : selected ? tokens.accentBg : hovered ? tokens.surface1 : undefined })}>
+    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+      <Text style={{ color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi, flex: 1, minWidth: 0,
+        fontWeight: selected ? "700" : "400" }} numberOfLines={1}>{title}</Text>
+      <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{summary}</Text>
+    </View>
+    {detail ? <Text style={muted} numberOfLines={1}>{detail}</Text> : null}
+  </Pressable>;
 }
 
 type CardLoad =
@@ -144,7 +335,7 @@ type CardLoad =
 
 type AgentBlock = "archived" | "running" | null;
 
-function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missingFromScan }: {
+function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onReady, skip, skipDisabled, missingFromScan }: {
   row: UnansweredQuestionRow;
   title: string;
   tokens: ExtendedThemeTokens;
@@ -152,6 +343,9 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
   hostId: string;
   agents: ReturnType<typeof usePaseo>["agents"];
   advance(row: UnansweredQuestionRow, reason: AdvanceReason, title: string): void;
+  onReady(row: UnansweredQuestionRow): void;
+  skip(): void;
+  skipDisabled: boolean;
   missingFromScan: boolean;
 }) {
   const { t } = useTranslation(messages);
@@ -207,12 +401,13 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
         if (!card) { retire("changed"); return; }
         if (!card.queueReply || card.replyText !== reply.text) throw new Error("Could not bind the question");
         setLoad({ status: "ready", row, handle, reply });
+        onReady(row);
       } catch {
         if (!cancelled && !lifecycle.retired) setLoad({ status: "error" });
       }
     })();
     return () => { lifecycle.mounted = false; cancelled = true; unsubscribe?.(); };
-  }, [agents, hostId, row, agentId, askedAt, attempt, retire, lifecycle]);
+  }, [agents, hostId, row, agentId, askedAt, attempt, retire, lifecycle, onReady]);
 
   // A complete scan is authoritative about absent rows. Do not interrupt a dispatch
   // already handed to the host or hide the resulting receipt.
@@ -277,22 +472,19 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, missi
     {sent ? <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
       : ready ? <>
         <OptionCard agentId={agentId} at={askedAt} compact={compact} tokens={tokens} queue={{ title, send, blocked, isCurrent }} />
-        {blocked ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
-          {checkFailed ? <>
-            <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
-            <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setCheckAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
-          </> : null}
-          <Pressable testID="answer-queue-skip" accessibilityRole="button" onPress={() => retire("skipped")} style={touch}><Text style={body}>{t("answerQueue.skip")}</Text></Pressable>
+        {blocked && checkFailed ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
+          <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
+          <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setCheckAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
         </View> : null}
       </>
-      : load.status !== "error" ? <>
-        <Text style={body}>{t("answerQueue.loadingCard")}</Text>
-        <Pressable testID="answer-queue-skip" accessibilityRole="button" onPress={() => retire("skipped")} style={touch}><Text style={body}>{t("answerQueue.skip")}</Text></Pressable>
-      </>
+      : load.status !== "error" ? <Text style={body}>{t("answerQueue.loadingCard")}</Text>
       : <>
         <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
         <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
-        <Pressable testID="answer-queue-skip" accessibilityRole="button" onPress={() => retire("skipped")} style={touch}><Text style={body}>{t("answerQueue.skip")}</Text></Pressable>
       </>}
+    {!sent ? <Pressable testID="answer-queue-skip" accessibilityRole="button" disabled={skipDisabled}
+      accessibilityState={{ disabled: skipDisabled }} onPress={skip} style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
+      <Text style={{ ...body, color: tokens.foregroundMuted }}>{t("answerQueue.skip")}</Text>
+    </Pressable> : null}
   </View>;
 }

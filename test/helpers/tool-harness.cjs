@@ -299,8 +299,11 @@ function createToolHarness(platform = "ios", options = {}) {
             ? options.agent ?? { cwd: "/workspace/demo", workspaceId: "demo-workspace" } : null);
           return agent ? selector(agent) : null;
         },
-        useWorkspace: (id, selector) => id && options.workspace !== null
-          ? selector(options.workspace ?? { id }) : null,
+        useWorkspace: (ref, selector) => {
+          const workspace = options.workspaces ? options.workspaces.get(ref.key)
+            : ref && options.workspace !== null ? options.workspace ?? { id: ref } : null;
+          return workspace ? selector(workspace) : null;
+        },
         usePaseo: () => paseo,
       };
       if (id === "@getpaseo/plugin/client/ui") return {
