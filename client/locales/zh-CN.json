@@ -280,6 +280,15 @@
       "snooze": "今天不再提醒",
       "snoozed": "今天已不再提醒"
     },
+    "handoff": {
+      "copy": "复制今日交接",
+      "notCopied": "未复制",
+      "decided": "今天已决定",
+      "noDecisions": "今天没有决定",
+      "waiting": "仍在等候",
+      "noWaiting": "没有待处理事项",
+      "waitingUnavailable": "无法查看待处理列表"
+    },
     "fold": {
       "setting": "折叠答题卡答案",
       "answeredOne": "回答了 1 题",

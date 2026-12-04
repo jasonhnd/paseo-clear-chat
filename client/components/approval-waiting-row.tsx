@@ -1,7 +1,7 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { approvalActionPair, type ApprovalAction, type PendingApprovalRow } from "../../shared/pending-approvals";
-import { approvalHandle, respondToPendingApproval, type ApprovalAgents } from "../approval-actions";
+import { approvalHandle, approvalWaitingLabel, respondToPendingApproval, type ApprovalAgents } from "../approval-actions";
 import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
@@ -27,7 +27,7 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
   const busy = React.useRef(false);
   const name = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
   const conversation = parent ? t("myMessages.unanswered.subAgent", { title: name }) : name;
-  const label = toolName ? t("myMessages.unanswered.approvalTool", { tool: toolName }) : t("myMessages.unanswered.approval");
+  const label = approvalWaitingLabel(toolName, t);
   const lead = parentRunning ? t("myMessages.unanswered.approvalLeadMayHandle") : undefined;
   const pair = approvalActionPair(request);
   const actions = agents && !parentRunning && pair && approvalHandle(agents, agentId) ? pair : null;

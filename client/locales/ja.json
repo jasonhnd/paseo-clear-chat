@@ -280,6 +280,15 @@
       "snooze": "今日は再通知しない",
       "snoozed": "今日は再通知しない（設定済み）"
     },
+    "handoff": {
+      "copy": "今日の引き継ぎをコピー",
+      "notCopied": "コピーできませんでした",
+      "decided": "今日決めたこと",
+      "noDecisions": "今日の決定はありません",
+      "waiting": "未対応",
+      "noWaiting": "未対応の項目はありません",
+      "waitingUnavailable": "未対応リストを取得できません"
+    },
     "fold": {
       "setting": "回答カードの回答を折りたたむ",
       "answeredOne": "1 問に回答",

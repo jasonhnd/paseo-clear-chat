@@ -280,6 +280,15 @@
       "snooze": "No more reminders today",
       "snoozed": "Reminders off for today"
     },
+    "handoff": {
+      "copy": "Copy today's handoff",
+      "notCopied": "Not copied",
+      "decided": "Decided today",
+      "noDecisions": "No decisions today",
+      "waiting": "Still waiting",
+      "noWaiting": "Nothing waiting",
+      "waitingUnavailable": "Waiting list unavailable"
+    },
     "fold": {
       "setting": "Fold answer-card answers",
       "answeredOne": "Answered 1 question",

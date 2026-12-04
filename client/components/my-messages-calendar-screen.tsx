@@ -27,6 +27,7 @@ import {
   type MonthKey,
 } from "../my-messages-calendar";
 import { displayedDayCount, type MyMessagesCalendarSnapshot } from "../my-messages-calendar-feed";
+import { loadDecisionWeek, type DecisionWeekLoad } from "../my-messages-decision-week";
 import { formatDayLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
 import { nowMs } from "../my-messages-clock";
 import type { MyMessagesSearch } from "../my-messages-search";
@@ -89,11 +90,25 @@ export function MyMessagesCalendarScreen({
   const [weekOpen, setWeekOpen] = React.useState(false);
   const [weekStart, setWeekStart] = React.useState(() => weekStartOf(today));
   const [weekReload, setWeekReload] = React.useState(0);
+  const [weekState, setWeekState] = React.useState<{ today: string; load: DecisionWeekLoad } | null>(null);
   // The draft is what the field shows; the controller's state is what the daemon answered.
   const [searchDraft, setSearchDraft] = React.useState("");
   const searchState = React.useSyncExternalStore(search.subscribe, search.getState);
   // `idle` is the calendar's own state, and a host without the method never leaves it.
   const searchActive = searchState.status !== "idle" && searchState.status !== "unsupported";
+  const showWeek = weekOpen && !searchActive;
+  React.useEffect(() => {
+    setWeekState(null);
+    if (!showWeek) return;
+    let live = true;
+    void loadDecisionWeek(history, weekStart, today).then(load => {
+      if (live) setWeekState({ today, load });
+    });
+    return () => { live = false; };
+  }, [showWeek, history, weekStart, today, weekReload]);
+  const weekLoad = showWeek && weekState?.today === today && weekState.load.weekStart === weekStart
+    ? weekState.load : null;
+  const handoffDay = weekLoad?.unavailable === false ? weekLoad.days.find(day => day.day === today) : undefined;
   // A host that explicitly says it has no search method (an older daemon, an unknown-method
   // code) loses the box instead of showing one that can only fail.
   const searchVisible = searchAvailable && searchState.status !== "unsupported";
@@ -673,7 +688,7 @@ export function MyMessagesCalendarScreen({
 
   const weekPanel = (
     <MyMessagesDecisionWeek
-      history={history}
+      load={weekLoad}
       today={today}
       weekStart={weekStart}
       onWeekChange={setWeekStart}
@@ -683,7 +698,6 @@ export function MyMessagesCalendarScreen({
       compact={layout.compact}
       untitled={t("myMessages.screenUntitled")}
       backfill={snapshot.decisionBackfill}
-      reloadToken={weekReload}
       onOpen={openAgent ? agentId => openAgent({ agentId, serverId: host.id }) : undefined}
       onCopy={text => { void copy(text, false); }}
     />
@@ -873,6 +887,7 @@ export function MyMessagesCalendarScreen({
             ? agentId => openAgent({ agentId, serverId: host.id })
             : undefined}
           onCopyFallback={text => { void copy(text, isEmptyMessageText(text)); }}
+          handoffDay={handoffDay}
         />
       ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>

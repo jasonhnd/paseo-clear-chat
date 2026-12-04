@@ -4,8 +4,13 @@ import {
   pendingApprovalFrom, type ApprovalAction, type PendingApprovalRow,
 } from "../shared/pending-approvals";
 import { currentTimers } from "./my-messages-clock";
+import type { Translate } from "./translation";
 
 export type ApprovalAgents = Pick<PaseoAgentActions, "ref">;
+
+export function approvalWaitingLabel(toolName: PendingApprovalRow["toolName"], t: Translate): string {
+  return toolName ? t("myMessages.unanswered.approvalTool", { tool: toolName }) : t("myMessages.unanswered.approval");
+}
 
 export function approvalHandle(agents: ApprovalAgents | undefined, id: string): PaseoAgentHandle | undefined {
   try {
