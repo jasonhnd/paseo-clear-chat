@@ -235,6 +235,7 @@ export interface UnansweredScanOptions {
   /** The queue uses the whole live directory, independently of the recent-list cache. */
   queue?: boolean;
   queueUnchecked?: readonly string[];
+  recheckAgentIds?: readonly string[];
 }
 
 /** One waiting conversation, with the identity of the reply that asked. */
@@ -264,8 +265,8 @@ export interface UnansweredScanResult {
    */
   checkedConversations: string[];
   /**
-   * Every conversation in this scan's candidate window. A client row whose conversation is
-   * not named here has left the directory (archived, deleted, or older than the window).
+   * Every eligible conversation in the scan's scope. On a complete listing an omitted
+   * conversation within that scope is no longer a candidate.
    */
   listedConversations: string[];
   directoryPartial: boolean;
@@ -541,6 +542,7 @@ async function listUnansweredDirectory(
   agentPlacements?: ReadonlyMap<string, UnansweredAgentPlacement>,
   approvals?: { knownApprovalIds?: readonly string[] },
   queue?: boolean,
+  recheckIds?: ReadonlySet<string>,
 ): Promise<UnansweredDirectory | null> {
   const options = {
     includeArchived: false,
@@ -641,6 +643,7 @@ async function listUnansweredDirectory(
   const conversations: HistoryConversation[] = [];
   const grouped = new Map<string, Pick<UnansweredQuestionRow, "parent" | "conversationWorkspaceId">>();
   for (const agent of listedAgents) {
+    if (recheckIds && !recheckIds.has(agent.id)) continue;
     if (!agent.parentAgentId) {
       conversations.push(agent);
       continue;
@@ -776,10 +779,12 @@ export async function scanUnansweredQuestions(
   const now = options.now;
   const agents = paseo?.agents;
   const hasTimeline = typeof agents?.ref === "function";
-  if (!agents || typeof agents.list !== "function" || (!hasTimeline && !options.includeApprovals)) {
+  const recheckIds = options.recheckAgentIds === undefined ? undefined : new Set(options.recheckAgentIds);
+  const unsupported = !agents || typeof agents.list !== "function" || (!hasTimeline && !options.includeApprovals);
+  if (unsupported || recheckIds?.size === 0) {
     return {
       rows: [], unchecked: [], checkedConversations: [], listedConversations: [],
-      directoryPartial: false, unsupported: true, readMs: 0, listedAt: null,
+      directoryPartial: false, unsupported, readMs: 0, listedAt: null,
     };
   }
   const timers = options.timers ?? processTimers;
@@ -814,11 +819,11 @@ export async function scanUnansweredQuestions(
     listed = await listUnansweredDirectory(
       paseo, started, deadline, now, timers, options.agentPlacements,
       options.includeApprovals ? { knownApprovalIds: options.knownApprovalIds } : undefined,
-      options.queue,
+      options.queue, recheckIds,
     );
     if (listed !== null && (!listed.approvals || listed.approvals.checked.length > 0 || !listed.directoryPartial)) {
       listedAt = started;
-      if (!options.queue && !(listed.approvals && listed.directoryPartial) && approvalRevision === approvalRevisions.get(paseo)) {
+      if (!recheckIds && !options.queue && !(listed.approvals && listed.directoryPartial) && approvalRevision === approvalRevisions.get(paseo)) {
         const current = directoryCache.get(paseo);
         // Do not replace a concurrent full directory with a question-only listing.
         if (!current?.list.approvals || listed.approvals || cachedDirectory === current) {
@@ -850,7 +855,7 @@ export async function scanUnansweredQuestions(
   })();
   const queueUnchecked = new Set(options.queue ? options.queueUnchecked : undefined);
   const candidates = (hasTimeline ? conversations : [])
-    .filter(conversation => isScanCandidate(conversation, started, options.queue))
+    .filter(conversation => (!recheckIds || recheckIds.has(conversation.id)) && isScanCandidate(conversation, started, options.queue))
     .sort((left, right) => Number(queueUnchecked.has(right.id)) - Number(queueUnchecked.has(left.id))
       || (conversationActivity(right) - conversationActivity(left)) * (options.queue ? -1 : 1)
       || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
@@ -1057,8 +1062,10 @@ export function registerUnansweredQuestions(
       const startedAt = now();
       const approvalRevision = approvalRevisions.get(context.paseo);
       const fresh = input?.fresh === true;
-      const queue = input?.queue === true;
-      if (useCache && !fresh && !queue) {
+      const recheckAgentIds = input?.recheckAgentIds;
+      const rechecking = recheckAgentIds !== undefined;
+      const queue = !rechecking && input?.queue === true;
+      if (useCache && !fresh && !queue && !rechecking) {
         const cached = answerCache.get(context.paseo);
         if (cached && now() - cached.at <= UNANSWERED_ANSWER_REUSE_MS) return cached.result;
       }
@@ -1070,10 +1077,11 @@ export function registerUnansweredQuestions(
         agentPlacements: options.agentPlacements,
         timers: options.timers,
         freshDirectory: fresh,
-        includeApprovals: true,
+        includeApprovals: !rechecking,
         knownApprovalIds: input?.knownApprovalIds,
         queue,
         queueUnchecked: input?.queueUnchecked,
+        recheckAgentIds,
       });
       // The older notification hash remains internal; the queue checks exact reply text.
       const result: UnansweredQuestionsResult = {
@@ -1103,7 +1111,12 @@ export function registerUnansweredQuestions(
       // the newest truth, and a plain poll right after it must not serve the pre-answer copy.
       // Two overlapping scans may finish out of order; only a scan that started after the
       // stored one may replace it.
-      if (useCache && !queue && !result.directoryPartial && approvalRevision === approvalRevisions.get(context.paseo)) {
+      if (useCache && rechecking && recheckAgentIds.length > 0) {
+        // A subset cannot be served as a full answer. Retire any full copy the recheck
+        // just bypassed so another poll does not restore its older unchecked state.
+        const previous = answerCache.get(context.paseo);
+        if (previous && previous.generatedAt <= startedAt) invalidateUnansweredAnswerCache(context.paseo);
+      } else if (useCache && !rechecking && !queue && !result.directoryPartial && approvalRevision === approvalRevisions.get(context.paseo)) {
         const previous = answerCache.get(context.paseo);
         if (!previous || previous.generatedAt <= startedAt) {
           answerCache.set(context.paseo, { at: now(), generatedAt: startedAt, result });
