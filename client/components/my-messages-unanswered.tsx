@@ -23,8 +23,7 @@ import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
 /**
- * "Unanswered questions": the conversations whose latest agent reply asked lettered
- * questions and has not been answered since.
+ * Waiting conversations: unanswered lettered questions and pending host approvals.
  *
  * The block sits at the top of "What I said", under the search box. The rules that decide a
  * row are in `shared/unanswered-questions.ts`; this module applies the two states only the
@@ -80,12 +79,22 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   }, [feed]);
 
   const rows = snapshot.status === "unsupported" ? [] : countableUnansweredRows(snapshot.rows);
+  const approvals = snapshot.permissions ?? [];
+  const entries = [
+    ...rows.map(row => ({ kind: "question" as const, row, at: row.askedAt })),
+    ...approvals.map(row => ({ kind: "approval" as const, row, at: row.since ?? Infinity })),
+  ];
+  if (approvals.length > 0) entries.sort((left, right) => {
+    if (left.at !== right.at) return left.at - right.at;
+    if (left.kind !== "approval" || right.kind !== "approval") return 0;
+    return left.row.agentId < right.row.agentId ? -1 : left.row.agentId > right.row.agentId ? 1 : 0;
+  });
   const uncheckedCount = snapshot.unchecked.length;
   const partial = snapshot.directoryPartial;
   const failed = snapshot.status === "error";
   const unfinished = uncheckedCount > 0 || partial || failed;
   const stale = snapshot.stale;
-  const visible = snapshot.status !== "unsupported" && (rows.length > 0 || unfinished || stale);
+  const visible = snapshot.status !== "unsupported" && (entries.length > 0 || unfinished || stale);
   // A block that was hidden while the clock moved must show the real age on the first frame
   // it is visible again, not the mount-time value; later frames use the one-minute state.
   const displayNow = visible && !wasVisible.current ? nowMs() : now;
@@ -113,7 +122,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
 
   // A new answer can shrink the list below the "show all" threshold; the extra state must not
   // survive into a different set of rows.
-  React.useEffect(() => { setShowAll(false); }, [snapshot.rows.length]);
+  React.useEffect(() => { setShowAll(false); }, [snapshot.rows.length, approvals.length]);
 
   if (!visible) return null;
 
@@ -128,7 +137,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     backgroundColor: tokens.surface1, borderWidth: 1, borderColor: tokens.borderSubtle,
   };
 
-  if (rows.length === 0) {
+  if (entries.length === 0) {
     // No rows and something unfinished: one sentence, no header and no list. A failed read
     // comes first, then a stale refresh, then the count of unchecked conversations when it
     // is known; a partial directory is the generic fallback.
@@ -154,11 +163,13 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     );
   }
 
-  const shown = showAll ? rows : rows.slice(0, UNANSWERED_VISIBLE_ROWS);
-  const hiddenCount = rows.length - shown.length;
+  const shown = showAll ? entries : entries.slice(0, UNANSWERED_VISIBLE_ROWS);
+  const hiddenCount = entries.length - shown.length;
   const today = localDateKey(displayNow);
   const snoozes = getEnhancerPreferences().questionNudgeSnoozes ?? [];
-  const title = rows.length === 1
+  const title = approvals.length > 0
+    ? t("myMessages.unanswered.waiting", { count: new Set(entries.map(entry => entry.row.agentId)).size })
+    : rows.length === 1
     ? t("myMessages.unanswered.titleOne")
     : t("myMessages.unanswered.title", { count: rows.length });
 
@@ -169,7 +180,9 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
         accessibilityLabel={title}
-        accessibilityHint={open ? t("myMessages.unanswered.collapse") : t("myMessages.unanswered.expand")}
+        accessibilityHint={approvals.length > 0
+          ? open ? t("myMessages.unanswered.collapseWaiting") : t("myMessages.unanswered.expandWaiting")
+          : open ? t("myMessages.unanswered.collapse") : t("myMessages.unanswered.expand")}
         onPress={() => setOpen(value => !value)}
         style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: compact ? 44 : undefined }}
       >
@@ -180,23 +193,52 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
       {open ? (
         <>
           <View style={{ gap: 6 }}>
-            {shown.map(row => {
+            {shown.map(entry => {
+              const { row } = entry;
               const conversation = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
-              const firstQuestionFull = row.firstQuestionTitle.trim() || t("myMessages.unanswered.untitledQuestion");
+              if (entry.kind === "approval") {
+                const { toolName, since, agentId } = entry.row;
+                const label = toolName
+                  ? t("myMessages.unanswered.approvalTool", { tool: toolName })
+                  : t("myMessages.unanswered.approval");
+                const waitText = (since === null ? null : formatWaitText(t, since, displayNow))
+                  ?? t("myMessages.unanswered.approvalWaitUnknown");
+                const waitLong = since !== null && waitIsLong(since, displayNow);
+                return (
+                  <Pressable
+                    key={`approval:${agentId}`}
+                    testID="my-messages-unanswered-approval"
+                    accessibilityRole="button"
+                    accessibilityLabel={`${conversation}, ${label}, ${waitText}`}
+                    accessibilityHint={openAgent ? t("myMessages.screenOpenHint") : undefined}
+                    disabled={!openAgent}
+                    onPress={openAgent ? () => openAgent(agentId) : undefined}
+                    style={{ paddingVertical: 7, paddingHorizontal: 8, borderRadius: 8, backgroundColor: tokens.surface0, gap: 3 }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+                      <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{conversation}</Text>
+                      <Text style={waitLong ? { ...danger, fontWeight: "600" } : small}>{waitText}</Text>
+                    </View>
+                    <Text style={body} numberOfLines={1}>{label}</Text>
+                  </Pressable>
+                );
+              }
+              const { row: question } = entry;
+              const firstQuestionFull = question.firstQuestionTitle.trim() || t("myMessages.unanswered.untitledQuestion");
               const firstQuestion = unansweredTitlePreview(firstQuestionFull);
-              const countText = row.questionCount === 1
+              const countText = question.questionCount === 1
                 ? t("myMessages.unanswered.questionsOne")
-                : t("myMessages.unanswered.questions", { count: row.questionCount });
-              const waitText = formatWaitText(t, row.askedAt, displayNow);
-              const waitLong = waitIsLong(row.askedAt, displayNow);
-              const openConversation = openAgent && (() => openAgent(row.agentId));
+                : t("myMessages.unanswered.questions", { count: question.questionCount });
+              const waitText = formatWaitText(t, question.askedAt, displayNow);
+              const waitLong = waitIsLong(question.askedAt, displayNow);
+              const openConversation = openAgent && (() => openAgent(question.agentId));
               // Rule 13: the snooze is per workspace and per local day; a row without a
               // workspace id cannot be muted, so no control is drawn.
-              const snoozed = Boolean(row.workspaceId)
-                && snoozes.some(entry => entry.workspaceId === row.workspaceId && entry.day === today);
+              const snoozed = Boolean(question.workspaceId)
+                && snoozes.some(entry => entry.workspaceId === question.workspaceId && entry.day === today);
               return (
                 <Pressable
-                  key={`${row.agentId}:${row.askedAt}`}
+                  key={`${question.agentId}:${question.askedAt}`}
                   testID="my-messages-unanswered-row"
                   accessibilityRole="button"
                   accessibilityLabel={`${conversation}, ${countText}${waitText ? `, ${waitText}` : ""}`}
@@ -221,7 +263,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
                   <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
                     <Text style={{ ...body, flex: 1 }} numberOfLines={1}>{firstQuestion}</Text>
                     <Text style={small}>{countText}</Text>
-                    {row.workspaceId ? (
+                    {question.workspaceId ? (
                       <Pressable
                         testID="my-messages-unanswered-snooze"
                         accessibilityRole="button"
@@ -233,8 +275,8 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
                         onPress={(event) => {
                           // The row itself opens the conversation; the snooze must not.
                           event?.stopPropagation?.();
-                          if (!row.workspaceId) return;
-                          void snoozeQuestionNudges(row.workspaceId, localDateKey(nowMs()));
+                          if (!question.workspaceId) return;
+                          void snoozeQuestionNudges(question.workspaceId, localDateKey(nowMs()));
                         }}
                         style={{ ...button, paddingVertical: compact ? 8 : 3, paddingHorizontal: 8 }}
                       >
@@ -260,7 +302,7 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
               <Text style={body}>{t("myMessages.unanswered.more", { count: hiddenCount })}</Text>
             </Pressable>
           ) : null}
-          {showAll && rows.length > UNANSWERED_VISIBLE_ROWS ? (
+          {showAll && entries.length > UNANSWERED_VISIBLE_ROWS ? (
             <Pressable
               testID="my-messages-unanswered-less"
               accessibilityRole="button"

@@ -101,6 +101,7 @@ export interface EnhancerPreferences {
   allowProjectDecisionLookup: boolean;
   /** One Paseo notification when a reply asks lettered questions. */
   showQuestionNotifications: boolean;
+  showApprovalNotifications: boolean;
   /** Counts of waiting questions on workspace rows and on the "What I said" row. */
   showUnansweredCounts: boolean;
   /** Two grey lines above the card: the last message sent and this turn's tool calls. */
@@ -155,6 +156,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   showLastDecision: true,
   allowProjectDecisionLookup: true,
   showQuestionNotifications: true,
+  showApprovalNotifications: false,
   showUnansweredCounts: true,
   showAnswerContext: true,
   notificationLanguage: "en",
@@ -208,7 +210,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     const valid: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showUnansweredCounts", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showApprovalNotifications", "showUnansweredCounts", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }

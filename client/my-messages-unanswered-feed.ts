@@ -1,4 +1,5 @@
-import type { UnansweredConversation, UnansweredQuestionRow } from "../shared/unanswered-questions";
+import type { UnansweredConversation, UnansweredQuestionRow, UnansweredQuestionsInput } from "../shared/unanswered-questions";
+import { mergePendingApprovals, type PendingApprovalRow } from "../shared/pending-approvals";
 import type { HistoryUnansweredState } from "./history-source";
 import { currentTimers } from "./my-messages-clock";
 import {
@@ -32,6 +33,7 @@ export const UNANSWERED_REFRESH_MS = 60_000;
 export interface UnansweredSnapshot {
   status: "reading" | "ready" | "error" | "unsupported";
   rows: readonly UnansweredQuestionRow[];
+  permissions?: readonly PendingApprovalRow[];
   unchecked: readonly UnansweredConversation[];
   directoryPartial: boolean;
   /** The last refresh failed; the rows below are the last good answer, not fresh. */
@@ -44,12 +46,13 @@ export function emptyUnansweredSnapshot(): UnansweredSnapshot {
 
 /** The block's shape from the shared badge store's snapshot. */
 function fromBadgeSnapshot(snapshot: UnansweredBadgeSnapshot): UnansweredSnapshot {
-  if (snapshot.unsupported) {
+  if (snapshot.unsupported && snapshot.permissions.length === 0 && !snapshot.directoryPartial) {
     return { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
   }
   return {
     status: "ready",
     rows: snapshot.rows,
+    permissions: snapshot.permissions,
     unchecked: snapshot.unchecked,
     directoryPartial: snapshot.directoryPartial,
     stale: snapshot.stale,
@@ -66,7 +69,7 @@ export interface UnansweredFeedSession {
   stop(): void;
 }
 
-type Request = () => Promise<HistoryUnansweredState>;
+type Request = (input?: UnansweredQuestionsInput) => Promise<HistoryUnansweredState>;
 
 interface Session {
   stopped: boolean;
@@ -143,13 +146,17 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         const startedAt = Date.now();
         let next: UnansweredSnapshot;
         try {
-          const answer = await request();
-          if (answer.status === "ready" && answer.snapshot.unsupported) {
+          const knownApprovalIds = lastReady?.permissions?.map(row => row.agentId);
+          const answer = await request(knownApprovalIds?.length ? { knownApprovalIds } : undefined);
+          if (answer.status === "ready" && answer.snapshot.unsupported
+            && answer.snapshot.permissions === undefined) {
             next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
           } else if (answer.status === "ready") {
             next = {
               status: "ready",
               rows: answer.snapshot.rows,
+              permissions: mergePendingApprovals(lastReady?.permissions ?? [], answer.snapshot.permissions,
+                answer.snapshot.approvalCheckedConversations, answer.snapshot.directoryPartial),
               unchecked: answer.snapshot.unchecked,
               directoryPartial: answer.snapshot.directoryPartial,
               stale: false,

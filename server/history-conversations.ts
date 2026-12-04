@@ -1,4 +1,5 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
+import { pendingApprovalFrom, type PendingApprovalRow } from "../shared/pending-approvals";
 import type { HistoryConversation } from "./history-reader";
 
 /**
@@ -27,8 +28,9 @@ const PAGE_LIMIT = 50;
 
 export interface HistoryConversationList {
   conversations: HistoryConversation[];
-  /** True when the walk stopped at the page limit with more pages still reported. */
+  /** True when the walk stopped at its page or time limit. */
   directoryPartial: boolean;
+  approvals?: { rows: PendingApprovalRow[]; checked: string[] };
 }
 
 export interface HistoryConversationOptions {
@@ -40,6 +42,10 @@ export interface HistoryConversationOptions {
    * rolling activity window; the history screens leave it unset and walk every page.
    */
   notBefore?: number;
+  /** Pending approvals remain actionable even after the question activity window. */
+  includeApprovals?: boolean;
+  /** Bound a page read without losing prior pages; null stops the walk. */
+  readPage?: (load: () => Promise<PaseoAgentListResult>, page: number) => Promise<PaseoAgentListResult | null>;
 }
 
 export async function listHistoryConversations(
@@ -48,16 +54,29 @@ export async function listHistoryConversations(
 ): Promise<HistoryConversationList> {
   const includeArchived = options.includeArchived !== false;
   const found = new Map<string, HistoryConversation>();
+  const approvals = options.includeApprovals ? { rows: new Array<PendingApprovalRow>(), checked: new Array<string>() } : undefined;
+  const approvalSeen = new Set<string>();
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   let directoryPartial = false;
   for (let page = 0; page < PAGE_LIMIT; page += 1) {
-    const result = await paseo.agents.list({
+    const load = () => paseo.agents.list({
       filter: { includeArchived },
       sort: [{ key: "updated_at", direction: "desc" }],
       page: cursor === undefined ? { limit: PAGE_SIZE } : { limit: PAGE_SIZE, cursor },
     });
+    const result = await (options.readPage ? options.readPage(load, page) : load());
+    if (result === null) {
+      directoryPartial = true;
+      break;
+    }
     for (const { agent } of result.entries) {
+      if (approvals && agent?.id && !approvalSeen.has(agent.id)) {
+        approvalSeen.add(agent.id);
+        approvals.checked.push(agent.id);
+        const row = pendingApprovalFrom(agent);
+        if (row) approvals.rows.push(row);
+      }
       if (!agent?.id || found.has(agent.id)) continue;
       if (agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim()) continue;
       const archived = Date.parse(agent.archivedAt ?? "");
@@ -76,7 +95,7 @@ export async function listHistoryConversations(
       });
     }
     if (!result.pageInfo?.hasMore) break;
-    if (options.notBefore !== undefined && pageEndsBefore(result.entries, options.notBefore)) break;
+    if (!approvals && options.notBefore !== undefined && pageEndsBefore(result.entries, options.notBefore)) break;
     if (page + 1 === PAGE_LIMIT) {
       directoryPartial = true;
       break;
@@ -88,7 +107,7 @@ export async function listHistoryConversations(
     seenCursors.add(next);
     cursor = next;
   }
-  return { conversations: [...found.values()], directoryPartial };
+  return { conversations: [...found.values()], directoryPartial, approvals };
 }
 
 /**

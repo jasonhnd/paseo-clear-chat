@@ -130,7 +130,9 @@ test("a failed send returns the card to idle with the choices kept", async t => 
 });
 
 test("S14: Not options is disabled during the countdown and the send; Undo stays available", async t => {
-  const f = fixture(t, async () => { await sleep(150); });
+  let finishSend;
+  const pendingSend = new Promise(resolve => { finishSend = resolve; });
+  const f = fixture(t, () => pendingSend);
   const Card = f.h.load("client/components/option-card.tsx").OptionCard;
   const draw = () => f.h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: f.h.tokens } });
   assert.equal(f.s.startSendHold("a", 10, 200), true);
@@ -141,13 +143,14 @@ test("S14: Not options is disabled during the countdown and the send; Undo stays
   assert.equal(f.s.cancelSendHold("a", 10), true);
   assert.equal(byId(f.h, draw(), "option-dismiss") !== undefined, true, "Not options returns after Undo");
 
-  assert.equal(f.s.startSendHold("a", 10, 20), true);
-  await sleep(80);
+  assert.equal(f.s.startSendHold("a", 10, 200), true);
+  const sending = f.s.sendHeldAnswer("a", 10);
   assert.equal(f.s.getOptionSessionAt("a", 10).sendState, "sending");
   assert.equal(byId(f.h, draw(), "option-dismiss"), undefined, "the send has no Not options");
   f.s.dismiss("a", 10);
   assert.equal(f.s.getOptionSessionAt("a", 10).sendState, "sending", "dismiss is a no-op while sending");
-  await sleep(220);
+  finishSend();
+  await sending;
   assert.equal(f.s.getOptionSessionAt("a", 10).sendState, "sent");
   assert.equal(byId(f.h, draw(), "option-dismiss"), undefined, "a sent card has no Not options");
 });

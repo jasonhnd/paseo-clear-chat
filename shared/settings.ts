@@ -47,6 +47,8 @@ export const preferenceOverridesSchema = z.object({
   allowProjectDecisionLookup: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
+  /** A separate opt-in for new host permission requests. */
+  showApprovalNotifications: z.boolean().optional(),
   /** Sidebar unanswered counts; on unless stored off. */
   showUnansweredCounts: z.boolean().optional(),
   /** Two grey lines above the card; on unless stored off. */

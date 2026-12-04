@@ -26,6 +26,10 @@
       "quietStart": "静音开始",
       "quietEnd": "静音结束"
     },
+    "approvalNotifications": {
+      "label": "接收审批通知",
+      "description": "有新请求待审批时发送通知。默认关闭。"
+    },
     "answerContext": {
       "label": "在卡片上方显示这个问题是怎么问出来的",
       "description": "显示这条回复之前你发的最后一条消息，以及这一轮做了什么。窄屏只显示最后一条消息。"
@@ -43,6 +47,8 @@
       "description": "在已发出的卡片下显示：已发送、已接上及时间，或十分钟没有新活动。"
     },
     "unansweredCounts": {
+      "waitingLabel": "在侧栏显示待处理数量",
+      "waitingDescription": "统计有未答问题或待审批请求的对话。",
       "label": "在侧栏显示未回答的题数",
       "description": "统计各工作区对话中还没回答的字母题。启动时、应用打开期间每分钟一次、以及回合结束时都会刷新。"
     }
@@ -169,6 +175,12 @@
     "screenUntitled": "未命名对话",
     "screenOpenHint": "打开对话",
     "unanswered": {
+      "waiting": "等你处理（{{count}}）",
+      "collapseWaiting": "收起待处理列表",
+      "expandWaiting": "展开待处理列表",
+      "approval": "待审批",
+      "approvalTool": "待审批 · {{tool}}",
+      "approvalWaitUnknown": "等待时间未知",
       "title": "还没答的题（{{count}}）",
       "titleOne": "还没答的题（1）",
       "questions": "{{count}} 道题",
@@ -290,6 +302,9 @@
   },
   "unansweredBadge": {
     "itemTitle": "未回答的问题",
+    "waitingItemTitle": "等你处理",
+    "waiting": "{{count}} 个对话待处理",
+    "waitingOne": "1 个对话待处理",
     "workspace": "{{count}} 个对话等待回答",
     "workspaceOne": "1 个对话等待回答",
     "sidebar": "{{count}} 个对话未回答",

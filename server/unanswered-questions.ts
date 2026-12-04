@@ -1,6 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { isSystemEnvelope } from "../shared/envelope";
+import { pendingApprovalFrom } from "../shared/pending-approvals";
 import {
   UNANSWERED_ACTIVE_WINDOW_MS,
   UNANSWERED_BUDGET_MS,
@@ -47,7 +48,7 @@ type PageEntry = Page["entries"][number];
 export interface UnansweredQuestionsOptions {
   /** Injected by tests so the seven-day window and the read budget can be driven. */
   now?: () => number;
-  /** Milliseconds the whole answer may spend reading timelines. */
+  /** Milliseconds the whole answer may spend on directory and agent reads. */
   budgetMs?: number;
   /** Tests turn the fingerprint cache off when they need every page parsed. */
   cache?: boolean;
@@ -165,6 +166,7 @@ function acquireLane(
 const DIRECTORY_REUSE_MS = 5_000;
 let directoryEpoch = 0;
 let directoryCache = new WeakMap<PaseoApi, { epoch: number; at: number; list: HistoryConversationList }>();
+let approvalRevisions = new WeakMap<PaseoApi, number>();
 
 /**
  * The whole screen answer is reused for a moment too. Several windows or surfaces can ask
@@ -217,6 +219,8 @@ export interface UnansweredScanOptions {
    * one scan). Same effect on the listing as `requireAgentId`.
    */
   freshDirectory?: boolean;
+  includeApprovals?: boolean;
+  knownApprovalIds?: readonly string[];
 }
 
 /** One waiting conversation, with the identity of the reply that asked. */
@@ -232,6 +236,7 @@ export interface UnansweredScanRow extends UnansweredQuestionRow {
 
 export interface UnansweredScanResult {
   rows: UnansweredScanRow[];
+  approvals?: HistoryConversationList["approvals"];
   unchecked: UnansweredConversation[];
   /**
    * Conversations whose latest page was read successfully. A conversation here whose row is
@@ -263,6 +268,13 @@ export function invalidateUnansweredAnswerCache(paseo: PaseoApi | null | undefin
   if (paseo) answerCache.delete(paseo);
 }
 
+/** A permission hook also invalidates the directory and any pre-hook cache writes. */
+export function invalidatePendingApprovals(paseo: PaseoApi): void {
+  approvalRevisions.set(paseo, (approvalRevisions.get(paseo) ?? 0) + 1);
+  directoryCache.delete(paseo);
+  invalidateUnansweredAnswerCache(paseo);
+}
+
 /** Test hook: drop every cached conversation, cached answer and in-flight read. */
 export function clearUnansweredCache(): void {
   cache.clear();
@@ -271,6 +283,7 @@ export function clearUnansweredCache(): void {
   computed = 0;
   directoryEpoch += 1;
   directoryCache = new WeakMap();
+  approvalRevisions = new WeakMap();
   answerCache = new WeakMap();
   laneWaiters = [];
   lanesInUse = 0;
@@ -525,6 +538,38 @@ const processTimers: DeadlineTimers = {
   clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
+/** A directory omission does not settle an approval. Look up the reader's unseen rows directly. */
+async function reconcileKnownApprovals(
+  approvals: NonNullable<HistoryConversationList["approvals"]>,
+  knownIds: readonly string[],
+  agents: Agents,
+  deadline: number,
+  now: () => number,
+  timers: DeadlineTimers,
+): Promise<void> {
+  const checked = new Set(approvals.checked);
+  const missing = [...new Set(knownIds)].filter(id => id && !checked.has(id));
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(missing.length, UNANSWERED_READ_LANES) }, async () => {
+    while (next < missing.length && now() < deadline) {
+      const id = missing[next++]!;
+      try {
+        const result = await withinDeadline(
+          agents.ref(id).refresh().then(snapshot => ({ snapshot })), deadline, now, timers,
+        );
+        if (result === null) return; // Timeout is not evidence that the agent was removed.
+        const { snapshot } = result;
+        if (snapshot !== null && snapshot?.agent?.id !== id) continue;
+        approvals.checked.push(id);
+        const row = snapshot === null ? null : pendingApprovalFrom(snapshot.agent);
+        if (row) approvals.rows.push(row);
+      } catch {
+        // An unavailable read leaves the previous approval alone.
+      }
+    }
+  }));
+}
+
 /**
  * One scan of the conversation directory: the shared "unanswered questions" rules, with the
  * identity of each reply that asked. The history RPC and the background question-notification
@@ -537,7 +582,8 @@ export async function scanUnansweredQuestions(
   const { paseo } = options;
   const now = options.now;
   const agents = paseo?.agents;
-  if (!agents || typeof agents.ref !== "function") {
+  const hasTimeline = typeof agents?.ref === "function";
+  if (!agents || typeof agents.list !== "function" || (!hasTimeline && !options.includeApprovals)) {
     return {
       rows: [], unchecked: [], checkedConversations: [], listedConversations: [],
       directoryPartial: false, unsupported: true, readMs: 0, listedAt: null,
@@ -547,6 +593,7 @@ export async function scanUnansweredQuestions(
   const budgetMs = options.budgetMs;
   const started = now();
   const deadline = started + budgetMs;
+  const approvalRevision = approvalRevisions.get(paseo);
   // The directory listing is part of the answer's ceiling too. If it loses the race, the
   // candidate list is unknown, which the screen already reports as a partial directory.
   // Archived conversations are out of scope and an activity window cannot reach them, so
@@ -559,6 +606,7 @@ export async function scanUnansweredQuestions(
   const reusable = !turnJustEnded
     && cachedDirectory !== undefined
     && cachedDirectory.epoch === directoryEpoch
+    && (!options.includeApprovals || cachedDirectory.list.approvals !== undefined)
     && now() - cachedDirectory.at <= DIRECTORY_REUSE_MS;
   let listed: HistoryConversationList | null;
   let listedAt: number | null = null;
@@ -568,18 +616,38 @@ export async function scanUnansweredQuestions(
     // it may carry a message the snapshot does not.
     listedAt = cachedDirectory!.at;
   } else {
-    listed = await withinDeadline(
-      listHistoryConversations(paseo, {
+    if (options.includeApprovals) {
+      let laterPageDeadline: number | undefined;
+      // With rows to reconcile, leave time to check their IDs even if page one hangs.
+      const firstPageDeadline = options.knownApprovalIds?.length
+        ? started + Math.floor(budgetMs * 0.75)
+        : deadline;
+      listed = await listHistoryConversations(paseo, {
+        includeArchived: false,
+        includeApprovals: true,
+        async readPage(load, page) {
+          // After the first page, reserve half the remaining time for recent timelines and
+          // direct approval checks. Older pages must not use up that part of the budget.
+          const pageDeadline = page === 0 ? firstPageDeadline : (laterPageDeadline ??= Math.floor((now() + deadline) / 2));
+          if (now() >= pageDeadline) return null;
+          return withinDeadline(load(), pageDeadline, now, timers);
+        },
+      });
+    } else {
+      listed = await withinDeadline(listHistoryConversations(paseo, {
         includeArchived: false,
         notBefore: started - UNANSWERED_ACTIVE_WINDOW_MS,
-      }),
-      deadline,
-      now,
-      timers,
-    );
-    if (listed !== null) {
+      }), deadline, now, timers);
+    }
+    if (listed !== null && (!listed.approvals || listed.approvals.checked.length > 0 || !listed.directoryPartial)) {
       listedAt = started;
-      directoryCache.set(paseo, { epoch: directoryEpoch, at: listedAt, list: listed });
+      if (!(listed.approvals && listed.directoryPartial) && approvalRevision === approvalRevisions.get(paseo)) {
+        const current = directoryCache.get(paseo);
+        // Do not replace a concurrent full directory with a question-only listing.
+        if (!current?.list.approvals || listed.approvals || cachedDirectory === current) {
+          directoryCache.set(paseo, { epoch: directoryEpoch, at: listedAt, list: listed });
+        }
+      }
     }
   }
   if (listed === null) {
@@ -588,14 +656,18 @@ export async function scanUnansweredQuestions(
       unchecked: [],
       checkedConversations: [],
       listedConversations: [],
+      approvals: options.includeApprovals ? { rows: [], checked: [] } : undefined,
       directoryPartial: true,
-      unsupported: false,
+      unsupported: !hasTimeline,
       readMs: Math.max(0, now() - started),
       listedAt: null,
     };
   }
   const { conversations, directoryPartial } = listed;
-  const candidates = conversations
+  const approvalChecks = directoryPartial && listed.approvals && hasTimeline && options.knownApprovalIds?.length
+    ? reconcileKnownApprovals(listed.approvals, options.knownApprovalIds, agents, deadline, now, timers)
+    : Promise.resolve();
+  const candidates = (hasTimeline ? conversations : [])
     .filter(conversation => unansweredDirectoryCandidate({
       activityAt: conversation.activityAt ?? conversation.lastActiveAt,
       archivedAt: conversation.archivedAt,
@@ -715,7 +787,7 @@ export async function scanUnansweredQuestions(
       }
     })());
   }
-  await Promise.all(workers);
+  await Promise.all([...workers, approvalChecks]);
   const checkedConversations: string[] = [];
   for (const conversation of limited) {
     const outcome = outcomes.get(conversation.id);
@@ -729,11 +801,12 @@ export async function scanUnansweredQuestions(
   }
   return {
     rows: sortUnansweredRows(rows),
+    approvals: listed.approvals,
     unchecked,
     checkedConversations,
     listedConversations: candidates.map(conversation => conversation.id),
     directoryPartial,
-    unsupported: false,
+    unsupported: !hasTimeline,
     readMs: Math.max(0, now() - started),
     listedAt,
   };
@@ -800,6 +873,7 @@ export function registerUnansweredQuestions(
       // The instant this answer's scan starts is its freshness stamp. A caller receives the
       // stamp and a cache hit keeps the stamp of the scan it reuses.
       const startedAt = now();
+      const approvalRevision = approvalRevisions.get(context.paseo);
       const fresh = input?.fresh === true;
       if (useCache && !fresh) {
         const cached = answerCache.get(context.paseo);
@@ -812,6 +886,8 @@ export function registerUnansweredQuestions(
         cache: useCache,
         timers: options.timers,
         freshDirectory: fresh,
+        includeApprovals: true,
+        knownApprovalIds: input?.knownApprovalIds,
       });
       // The reply's text hash is an internal identity; it never crosses to the screen.
       const result: UnansweredQuestionsResult = {
@@ -825,6 +901,8 @@ export function registerUnansweredQuestions(
           workspaceId: row.workspaceId ?? null,
         })),
         unchecked: scan.unchecked,
+        permissions: scan.approvals?.rows,
+        approvalCheckedConversations: scan.directoryPartial ? scan.approvals?.checked : undefined,
         checkedConversations: scan.checkedConversations,
         listedConversations: scan.listedConversations,
         directoryPartial: scan.directoryPartial,
@@ -837,7 +915,7 @@ export function registerUnansweredQuestions(
       // the newest truth, and a plain poll right after it must not serve the pre-answer copy.
       // Two overlapping scans may finish out of order; only a scan that started after the
       // stored one may replace it.
-      if (useCache && !result.directoryPartial) {
+      if (useCache && !result.directoryPartial && approvalRevision === approvalRevisions.get(context.paseo)) {
         const previous = answerCache.get(context.paseo);
         if (!previous || previous.generatedAt <= startedAt) {
           answerCache.set(context.paseo, { at: now(), generatedAt: startedAt, result });

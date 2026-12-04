@@ -4,9 +4,9 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
 const LABELS = {
-  en: "Show unanswered counts in the sidebar",
-  "zh-CN": "在侧栏显示未回答的题数",
-  ja: "未回答の質問数をサイドバーに表示",
+  en: "Show waiting counts in the sidebar",
+  "zh-CN": "在侧栏显示待处理数量",
+  ja: "対応待ちの件数をサイドバーに表示",
 };
 
 /** A revision-checked in-memory settings host, like the real settings RPC. */
@@ -39,8 +39,8 @@ test("the sidebar count switch is on by default", () => {
 test("every locale carries the sidebar count copy", () => {
   for (const locale of ["en", "zh-CN", "ja"]) {
     const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
-    assert.equal(resources.settings.unansweredCounts.label, LABELS[locale], `${locale}: settings label`);
-    for (const key of ["itemTitle", "workspace", "workspaceOne", "sidebar", "sidebarOne"]) {
+    assert.equal(resources.settings.unansweredCounts.waitingLabel, LABELS[locale], `${locale}: settings label`);
+    for (const key of ["waitingItemTitle", "waiting", "waitingOne", "workspace", "workspaceOne", "sidebar", "sidebarOne"]) {
       assert.equal(typeof resources.unansweredBadge[key], "string", `${locale}: unansweredBadge.${key}`);
     }
   }
@@ -68,5 +68,30 @@ test("the settings page shows the sidebar count switch and stores an explicit of
     assert.equal(server.values.preferences.showUnansweredCounts, false, `${locale}: stored off`);
     h.unmount();
     h.dispose();
+  }
+});
+
+test("waiting copy preserves the legacy sidebar count keys in every locale", () => {
+  const legacy = {
+    "en": [
+      "Show unanswered counts in the sidebar",
+      "Counts the lettered questions still waiting in each workspace's conversations. It refreshes on start, once a minute while the app is open, and when a turn ends.",
+      "Unanswered questions"
+    ],
+    "zh-CN": [
+      "在侧栏显示未回答的题数",
+      "统计各工作区对话中还没回答的字母题。启动时、应用打开期间每分钟一次、以及回合结束时都会刷新。",
+      "未回答的问题"
+    ],
+    "ja": [
+      "未回答の質問数をサイドバーに表示",
+      "各ワークスペースの会話で回答待ちの選択式質問を数えます。起動時、アプリを開いている間は 1 分に 1 回、ターン終了時にも更新します。",
+      "未回答の質問"
+    ]
+  };
+  for (const [locale, expected] of Object.entries(legacy)) {
+    const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
+    const { label, description } = resources.settings.unansweredCounts;
+    assert.deepEqual([label, description, resources.unansweredBadge.itemTitle], expected, locale);
   }
 });

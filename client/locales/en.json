@@ -26,6 +26,10 @@
       "quietStart": "Quiet hours start",
       "quietEnd": "Quiet hours end"
     },
+    "approvalNotifications": {
+      "label": "Notify me about approvals",
+      "description": "Send a notification when a new request needs approval. Off by default."
+    },
     "answerContext": {
       "label": "Show what led to the question above the card",
       "description": "The last message you sent before the reply, and what that turn did. The compact sheet shows the last message only."
@@ -43,6 +47,8 @@
       "description": "Under a sent card: sent, picked up with the time, or no new activity for ten minutes."
     },
     "unansweredCounts": {
+      "waitingLabel": "Show waiting counts in the sidebar",
+      "waitingDescription": "Counts conversations with unanswered questions or pending approvals.",
       "label": "Show unanswered counts in the sidebar",
       "description": "Counts the lettered questions still waiting in each workspace's conversations. It refreshes on start, once a minute while the app is open, and when a turn ends."
     }
@@ -169,6 +175,12 @@
     "screenUntitled": "Untitled conversation",
     "screenOpenHint": "Opens the conversation",
     "unanswered": {
+      "waiting": "Waiting for you ({{count}})",
+      "collapseWaiting": "Collapse waiting list",
+      "expandWaiting": "Expand waiting list",
+      "approval": "Approval needed",
+      "approvalTool": "Approval needed · {{tool}}",
+      "approvalWaitUnknown": "Wait time unavailable",
       "title": "Unanswered questions ({{count}})",
       "titleOne": "Unanswered question (1)",
       "questions": "{{count}} questions",
@@ -290,6 +302,9 @@
   },
   "unansweredBadge": {
     "itemTitle": "Unanswered questions",
+    "waitingItemTitle": "Waiting for you",
+    "waiting": "{{count}} conversations waiting",
+    "waitingOne": "1 conversation waiting",
     "workspace": "{{count}} conversations waiting",
     "workspaceOne": "1 conversation waiting",
     "sidebar": "{{count}} unanswered conversations",

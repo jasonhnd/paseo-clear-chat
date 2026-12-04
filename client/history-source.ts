@@ -6,6 +6,7 @@ import {
 } from "../shared/history-rpc";
 import {
   historyUnansweredRpc,
+  type UnansweredQuestionsInput,
   type UnansweredQuestionsResult,
 } from "../shared/unanswered-questions";
 import {
@@ -47,7 +48,7 @@ export interface HistoryCalls {
   days?: (input: { timeZone: string }) => Promise<unknown>;
   day?: (input: { day: string; timeZone: string }) => Promise<unknown>;
   search?: (input: { query: string; timeZone: string }) => Promise<unknown>;
-  unanswered?: (input: Record<string, never>) => Promise<unknown>;
+  unanswered?: (input: UnansweredQuestionsInput) => Promise<unknown>;
 }
 
 export interface HistorySource {
@@ -62,7 +63,7 @@ export interface HistorySource {
   days(): Promise<HistoryDaysState>;
   day(day: string): Promise<HistoryDayState>;
   search(query: string): Promise<HistorySearchState>;
-  unanswered(): Promise<HistoryUnansweredState>;
+  unanswered(input?: UnansweredQuestionsInput): Promise<HistoryUnansweredState>;
 }
 
 export function createHistorySource(
@@ -93,8 +94,8 @@ export function createHistorySource(
     search(query) {
       return request(invokeSearch, historySearchRpc.output, { query, timeZone: zone });
     },
-    unanswered() {
-      return request(invokeUnanswered, historyUnansweredRpc.output, {});
+    unanswered(input = {}) {
+      return request(invokeUnanswered, historyUnansweredRpc.output, input);
     },
   };
 }
