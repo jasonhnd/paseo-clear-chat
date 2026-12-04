@@ -1200,20 +1200,31 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         // The confirmation strip names the questions that stay unanswered in one line. The
         // visible text is only that short list; the full explanation stays on the label for
         // screen readers. It stays visible during the countdown too, so the reader can
-        // still take the send back.
+        // still take the send back. The strip gets a row of its own above the action row:
+        // inside Send's flex item the `minWidth: 0` block can be squeezed below the text
+        // width, and `numberOfLines` would then clip it at 390 px or at a larger text scale.
         const partialNote = partialCapable ? <Text testID="option-partial-note" numberOfLines={1} ellipsizeMode="tail" accessibilityLabel={partialNoteFullText} style={{ ...muted, lineHeight: tokens.fs(16) }}>{partialNoteText}</Text> : null;
+        // A full-width row keeps the whole list on one line whatever the text scale; the
+        // count fallback above still bounds the text for very long lists.
+        const partialNoteRow = (horizontal: number, top: number) => partialButton && partialNote
+          ? <View testID="option-partial-note-row" style={{ paddingHorizontal: horizontal, ...(top ? { paddingTop: top } : {}) }}>{partialNote}</View>
+          : null;
         const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
         const hint = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined) ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight, minHeight: hintHeight, fontFamily: customOpen && customConfirmed === undefined ? tokens.fontUi : tokens.fontMono, flexShrink: 1 }}>{customOpen && customConfirmed === undefined
           ? t("answerCard.hintCustom")
           : focused === "option-send"
           ? t("answerCard.hintSend").replace(/^Tab →\s*/, "↵ ").toLowerCase()
           : `${t("answerCard.hintMove").replace(/^↑\s*↓/, "↑↓")} · ↵ ${t("answerCard.hintPick").replace(/^A B C D\s*/, "")}`}</Text> : <View testID="option-hint-slot" style={{ minHeight: hintHeight }} />;
-        // The note and the secondary text button share the left block of Send's row, so the
-        // answered footer keeps exactly the height of the unanswered one. The block is one
-        // flex item: if a narrow locale makes it too wide, the row wraps and only this block
-        // moves to the next line; Send is drawn first in a row-reverse row and stays put.
-        const partialContent = partialButton ? <>{sendButton}<View testID="option-partial-block" style={{ flex: 1, minWidth: 0 }}>
-          {partialNote}
+        // The secondary text button keeps its block in Send's row. The block is one flex
+        // item: if a narrow width or a larger text scale makes it too wide, the row wraps
+        // and only this block moves to the next line; Send is drawn first in a row-reverse
+        // row and stays put. The note itself is no longer in this block (see
+        // `partialNoteRow`).
+        // The block may grow into the free space but must not be squeezed below the
+        // secondary button's own width: at a larger text scale that squeeze let the
+        // button overlap Send. With no shrink, the row's wrap moves the whole block
+        // to its own line instead.
+        const partialContent = partialButton ? <>{sendButton}<View testID="option-partial-block" style={{ flexGrow: 1, flexShrink: 0, flexBasis: "auto", minWidth: 0 }}>
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{partialButton}</View>
         </View></> : null;
         const hintVisible = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined);
@@ -1221,6 +1232,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {preview}
           {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
             {hintVisible ? hint : null}
+            {partialNoteRow(0, 0)}
             <View style={{ flexDirection: "row-reverse", alignItems: "center", justifyContent: "flex-start", gap: 8, flexWrap: "wrap" }}>{partialContent}</View>
           </View> : <>{hint}{sendButton}</>}
         </View>;
@@ -1230,6 +1242,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         // the secondary text button, still inside that same row.
         return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent" }}>
           {preview}
+          {partialNoteRow(12, 8)}
           {holding && partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{partialNote}</View> : null}
           <View testID="option-footer-row" style={{ flexDirection: partialButton ? "row-reverse" : "row", alignItems: "center", justifyContent: partialButton ? "flex-start" : undefined, gap: 12, flexWrap: partialButton ? "wrap" : undefined, padding: 12 }}>
             {holding ? holdRow : partialContent ?? <><Text testID="option-progress" style={{ ...muted, flexShrink: 1 }}>{progressText}</Text>{sendButton}</>}

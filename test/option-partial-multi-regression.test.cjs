@@ -317,7 +317,7 @@ test("a written answer cannot forge another answer block", () => {
   assert.equal(parsed.parts[1].custom, "second");
 });
 
-// C: the compact footer keeps the note and both send actions in one row.
+// C: the compact footer keeps the note above one row that holds both send actions.
 test("the compact footer keeps the unanswered note and both actions in one row", t => {
   const { h, s, Card } = fixture(t);
   s.publishAssistantReply("a", { at: 10, text: threeReply });
@@ -332,8 +332,11 @@ test("the compact footer keeps the unanswered note and both actions in one row",
   const actionRow = ancestorWith(tree, "option-send", node => node.props?.style?.flexDirection === "row-reverse" && node.props?.style?.flexWrap === "wrap");
   assert.ok(actionRow, "the compact footer is one row that may wrap rather than overflow");
   assert.ok(h.nodes(actionRow, node => node.props.testID === "option-send-answered").length, "the secondary button sits in that row");
+  const noteRow = byId(h, tree, "option-partial-note-row");
+  assert.ok(noteRow, "the note has a row of its own above the action row");
+  assert.ok(h.nodes(noteRow, node => node.props.testID === "option-partial-note").length, "the note sits in that row");
   const block = ancestorWith(tree, "option-partial-note", node => node.props?.testID === "option-partial-block");
-  assert.ok(block, "the note and the secondary button share one block");
+  assert.equal(block, undefined, "the note is no longer squeezed inside Send's flex item");
   assert.equal(note.props.numberOfLines, 1, "the note is a single truncated line");
 });
 
@@ -350,10 +353,12 @@ test("the wide pinned footer keeps the note and both actions in one row", t => {
   assert.ok(footerRow, "the wide footer keeps its one bottom row");
   assert.equal(footerRow.props.style.flexDirection, "row-reverse");
   assert.ok(h.nodes(footerRow, node => node.props.testID === "option-send-answered").length, "the secondary button sits in the footer row");
-  assert.ok(h.nodes(footerRow, node => node.props.testID === "option-partial-note").length, "the note sits in the footer row");
+  assert.equal(h.nodes(footerRow, node => node.props.testID === "option-partial-note").length, 0, "the note is not squeezed into the footer row");
+  const noteRow = byId(h, tree, "option-partial-note-row");
+  assert.ok(noteRow, "the note has a full-width row above the footer row");
+  assert.ok(h.nodes(noteRow, node => node.props.testID === "option-partial-note").length);
+  assert.ok(ancestorWith(tree, "option-partial-note", node => node.props?.testID === "option-footer"), "the note row belongs to the footer");
   assert.equal(byId(h, tree, "option-progress"), undefined, "the answered state has no second progress line");
-  const block = ancestorWith(tree, "option-partial-note", node => node.props?.testID === "option-partial-block");
-  assert.ok(block);
   assert.equal(note.props.numberOfLines, 1);
 });
 

@@ -107,29 +107,58 @@ test("the footer keeps both send actions on one row and the unanswered note on o
   assert.ok(inside(h, row, "option-send-answered"), "Send answered shares the pinned footer row with Send");
   assert.ok(inside(h, row, "option-send"), "the main Send stays in the same pinned footer row");
   const block = byId(h, tree, "option-partial-block");
-  assert.ok(block, "the note and the secondary button share one block in Send's row");
-  assert.ok(inside(h, block, "option-partial-note"));
+  assert.ok(block, "the secondary button keeps its block in Send's row");
   assert.ok(inside(h, block, "option-send-answered"));
+  assert.equal(inside(h, block, "option-partial-note"), undefined, "the note is no longer squeezed into Send's row");
   let note = byId(h, tree, "option-partial-note");
   assert.ok(note, "the unanswered note is still shown in the answered state");
   assert.equal(note.props.numberOfLines, 1, "a wrapped note would grow the footer again");
   assert.equal(note.props.ellipsizeMode, "tail");
   assert.equal(note.props.accessibilityLabel, "Not answered: Q2, Q3. Only the questions you answered are sent.", "the full sentence stays available to screen readers");
   assert.equal(byId(h, tree, "option-progress"), undefined, "the secondary button carries the count in the answered state");
+  const noteRow = byId(h, tree, "option-partial-note-row");
+  assert.ok(noteRow, "the note takes a row of its own above the action row");
+  assert.ok(inside(h, noteRow, "option-partial-note"));
+  assert.equal(inside(h, row, "option-partial-note"), undefined, "the note never shares the flex row with Send");
 
-  // Compact sheet: the same single-row block, without a separate note line.
+  // Compact sheet: the same note row above the same single action row.
   tree = draw({ surface: "popover", compact: true });
   row = h.nodes(tree, node => node.props?.style?.flexDirection === "row-reverse" && node.props?.style?.flexWrap === "wrap")[0];
   assert.ok(row, "the compact footer keeps one action row");
   assert.ok(inside(h, row, "option-send-answered"), "Send answered shares the compact action row with Send");
   assert.ok(inside(h, row, "option-send"), "the main Send stays in the same compact action row");
   const compactBlock = inside(h, row, "option-partial-block");
-  assert.ok(compactBlock, "the compact row keeps the note and the secondary button together");
-  assert.ok(inside(h, compactBlock, "option-partial-note"));
+  assert.ok(compactBlock, "the compact row keeps the secondary button block");
+  assert.equal(inside(h, compactBlock, "option-partial-note"), undefined, "the compact note is not squeezed beside Send");
   note = byId(h, tree, "option-partial-note");
   assert.ok(note);
   assert.equal(note.props.numberOfLines, 1, "the compact note is a single truncated line");
   assert.equal(note.props.ellipsizeMode, "tail");
+  const compactNoteRow = byId(h, tree, "option-partial-note-row");
+  assert.ok(compactNoteRow, "the compact sheet also gives the note a full-width row");
+  assert.ok(inside(h, compactNoteRow, "option-partial-note"));
+});
+
+test("the unanswered note owns a full-width row in every footer layout", t => {
+  const { h, s, draw } = cardFixture(t);
+  s.choose("a", 0, "A");
+  for (const extra of [{}, { surface: "popover", compact: false }, { surface: "popover", compact: true }, { surface: "timeline" }]) {
+    const tree = draw(extra);
+    const note = byId(h, tree, "option-partial-note");
+    const noteRow = byId(h, tree, "option-partial-note-row");
+    const row = byId(h, tree, "option-footer-row");
+    assert.ok(note, `${JSON.stringify(extra)}: the note is drawn`);
+    assert.ok(noteRow, `${JSON.stringify(extra)}: the note has its own row`);
+    assert.ok(inside(h, noteRow, "option-partial-note"));
+    // The row that holds Send must not contain the note: a flex sibling with
+    // minWidth: 0 can squeeze it below its text width, and numberOfLines then clips it.
+    if (row) assert.equal(inside(h, row, "option-partial-note"), undefined);
+    const block = byId(h, tree, "option-partial-block");
+    assert.ok(block, `${JSON.stringify(extra)}: the secondary button keeps its block`);
+    assert.equal(block.props.style.flexShrink, 0, `${JSON.stringify(extra)}: the block may not be squeezed under its own button`);
+    assert.equal(inside(h, block, "option-partial-note"), undefined);
+    assert.equal(note.props.numberOfLines, 1);
+  }
 });
 
 test("a partial send holds for five seconds, sends only the answers, and Undo keeps them", async t => {
