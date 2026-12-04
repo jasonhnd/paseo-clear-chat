@@ -131,6 +131,8 @@
     "nextQuestion": "下一题",
     "jumpToQuestion": "跳到指定题目",
     "pillLabel": "回答 {{chosen}}/{{total}}",
+    "dockToSide": "停靠到右侧",
+    "dockTitle": "回答卡片",
     "pillTitle": "回答卡片 · 已答 {{chosen}}/{{total}}",
     "pillLabelWaitUnderMinute": "{{chosen}}/{{total}}·<1分",
     "pillLabelWaitMinutes": "{{chosen}}/{{total}}·{{minutes}}分",

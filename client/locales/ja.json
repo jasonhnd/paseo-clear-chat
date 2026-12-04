@@ -131,6 +131,8 @@
     "nextQuestion": "次の質問",
     "jumpToQuestion": "質問へ移動",
     "pillLabel": "回答 {{chosen}}/{{total}}",
+    "dockToSide": "右側に固定",
+    "dockTitle": "回答カード",
     "pillTitle": "回答カード · 回答済み {{chosen}}/{{total}}",
     "pillLabelWaitUnderMinute": "{{chosen}}/{{total}}·<1分",
     "pillLabelWaitMinutes": "{{chosen}}/{{total}}·{{minutes}}分",

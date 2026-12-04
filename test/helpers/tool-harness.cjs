@@ -333,6 +333,8 @@ function createToolHarness(platform = "ios", options = {}) {
     addSettingsScreen(value) { settingsScreens.set(value.id, value); return noop; },
     addSidebarHeaderItem(value) { sidebarHeaderItems.set(value.id, value); return noop; },
     ...(options.addWorkspaceRowBadgeItem ? { addWorkspaceRowBadgeItem: options.addWorkspaceRowBadgeItem } : {}),
+    ...(options.addAgentPanel ? { addAgentPanel: options.addAgentPanel } : {}),
+    ...(options.workspaceLayout ? { workspaceLayout: options.workspaceLayout } : {}),
     // The app validates every composer pill on load: an id, a workspace, an agent and a button.
     ...(options.noComposerPill ? {} : {
       addComposerPill(value) {

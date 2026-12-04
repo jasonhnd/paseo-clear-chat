@@ -13,6 +13,7 @@ import { createAnswerPill, type AnswerPillFocus } from "./client/answer-pill";
 import type { AnswerCardSummary } from "./client/answer-feed";
 import { waitAge, waitBucket } from "./client/answer-wait";
 import { AnswerPillContent } from "./client/components/answer-pill-content";
+import { registerAnswerDock } from "./client/components/answer-dock";
 import {
   initializeEnhancerPreferences,
   areEnhancerPreferencesReady,
@@ -463,26 +464,55 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     return null;
   };
 
+  // Taking focus in the side tab can unset the focused composer. The dock and the pill
+  // keep the same tail feed alive without opening a duplicate subscription.
+  const feeds = new Map<string, { refs: number; stop(): void }>();
+  const retainFeed = (agentId: string) => {
+    let feed = feeds.get(agentId);
+    if (!feed) {
+      feed = { refs: 0, stop: startAnswerFeed({ serverId: "", agentId, client: client.paseo, history: "tail" }).stop };
+      feeds.set(agentId, feed);
+    }
+    feed.refs += 1;
+    const retained = feed;
+    return () => {
+      if (--retained.refs !== 0) return;
+      feeds.delete(agentId);
+      retained.stop();
+    };
+  };
+  const dock = registerAnswerDock(client, {
+    enabled: showAnswerCard,
+    isFocused: agentId => {
+      const focused = focusedComposer();
+      if (!focused) return false;
+      try { return composers({ agentId })[0] === focused; } catch { return false; }
+    },
+    retainFeed,
+  });
   const pill = createAnswerPill({
     focusedAgent: resolveFocusedAgent,
     register: addComposerPill,
     showAnswerCard,
     // The pin only needs the newest reply, so the feed reads the tail page first; `serverId`
     // only names the default client.
-    startFeed: agentId => startAnswerFeed({ serverId: "", agentId, client: client.paseo, history: "tail" }).stop,
+    startFeed: retainFeed,
     // Plugin messages, not resolved strings: the host re-resolves them on a language switch.
     // The button is at most 160 px wide with one line: a short label keeps the count and the
     // waited time visible, and the full name goes to the tooltip and screen readers.
     title: card => pillWaitCopy(card)?.title ?? messages.message("answerCard.pillTitle", { chosen: card.answeredCount, total: card.questionCount }),
     label: card => pillWaitCopy(card)?.label ?? messages.message("answerCard.pillLabel", { chosen: card.answeredCount, total: card.questionCount }),
     waitBucket: card => waitBucket(card.at),
-    content: AnswerPillContent,
+    content: dock?.Content ?? AnswerPillContent,
+    cardIcon: dock?.Icon,
+    isDocked: dock?.isDocked,
     showAnswerReceipt,
     receiptLabel: receipt => pillReceiptCopy(receipt).label,
     receiptTitle: receipt => pillReceiptCopy(receipt).title,
     subscribe: listener => {
       const stopSessions = subscribeOptionSession(listener);
       const stopPreferences = subscribeEnhancerPreferences(listener);
+      const stopDock = dock?.subscribe(listener);
       const stopUnanswered = subscribeUnansweredBadgeStore(() => {
         if (cachedAgent) return;
         const composer = focusedComposer();
@@ -491,7 +521,7 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         listRetryAt = 0;
         listener();
       });
-      return () => { stopSessions(); stopPreferences(); stopUnanswered(); };
+      return () => { stopSessions(); stopPreferences(); stopUnanswered(); stopDock?.(); };
     },
     agentStatus: watchAgentStatus,
     agentActivity: watchAgentActivity,
@@ -621,5 +651,6 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     watchedAgentId = null;
     releaseAgentStream();
     pill.stop();
+    dock?.stop();
   };
 }

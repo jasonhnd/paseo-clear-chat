@@ -84,7 +84,7 @@ function AnswerReceiptPanel({ agentId, at, receipt, tokens, close }: {
  *
  * The host marks a compact layout as a bottom sheet, where the card drops the keyboard hint.
  */
-export function AnswerPillContent(props: PluginButtonContentProps) {
+export function AnswerPillContent(props: PluginButtonContentProps & { onDock?(at: number): void }) {
   const { t } = useTranslation(messages);
   const agentId = props.context === "agent" ? props.agentId : null;
   const compact = props.layout?.compact === true;
@@ -103,5 +103,6 @@ export function AnswerPillContent(props: PluginButtonContentProps) {
   if (answerCardHiddenWhileAgentRuns(session, status)) {
     return <Text testID="option-pill-waiting" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), paddingVertical: 8 }}>{t("answerCard.waitingForReply")}</Text>;
   }
-  return <OptionCard agentId={agentId} at={card.at} tokens={tokens} surface="popover" compact={compact} />;
+  return <OptionCard agentId={agentId} at={card.at} tokens={tokens} surface="popover" compact={compact}
+    onDock={!compact && props.onDock ? () => props.onDock?.(card.at) : undefined} />;
 }
