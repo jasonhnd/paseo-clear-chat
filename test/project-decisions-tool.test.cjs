@@ -210,6 +210,29 @@ test("the dropped-line notice counts the lines that are actually shown", async (
   assert.ok(Buffer.byteLength(mediumText, "utf8") <= shared.PROJECT_DECISIONS_MAX_TEXT_BYTES);
 });
 
+test("the formatter clips a line that fits by itself but not with the notice", () => {
+  const item = { at: NOW, question: "Q", letter: "A".repeat(1950), optionText: "B" };
+  const text = shared.formatProjectDecisions({
+    items: [item], totalForProject: 2, usableForProject: 2, inWindow: 2, olderForProject: 0, matched: 2,
+  });
+  assert.equal(decisionLines(text).length, 1);
+  assert.ok(decisionLines(text)[0].endsWith("…"));
+  assert.match(text, /Showing the newest 1 of 2 matching decisions\.$/);
+  assert.ok(Buffer.byteLength(text, "utf8") <= shared.PROJECT_DECISIONS_MAX_TEXT_BYTES);
+});
+
+test("the formatter reserves both newlines when clipping an oversized first line", () => {
+  // A synthetic letter label lets the formatter hit a branch ordinary capped ledger rows cannot.
+  const item = { at: NOW, question: "Q", letter: "A".repeat(2131), optionText: "B" };
+  const text = shared.formatProjectDecisions({
+    items: [item], totalForProject: 2, usableForProject: 2, inWindow: 2, olderForProject: 0, matched: 2,
+  });
+  assert.equal(decisionLines(text).length, 1);
+  assert.ok(decisionLines(text)[0].endsWith("…"));
+  assert.match(text, /Showing the newest 1 of 2 matching decisions\.$/);
+  assert.ok(Buffer.byteLength(text, "utf8") <= shared.PROJECT_DECISIONS_MAX_TEXT_BYTES);
+});
+
 test("an empty ledger says the ledger has no records, not that nothing was decided", async () => {
   const { tool } = toolFor([]);
   assert.equal((await run(tool)).text, shared.NO_PROJECT_RECORDS_TEXT);
@@ -421,6 +444,52 @@ test("the registered open hook survives a missing payload and refuses an incompl
   }
 });
 
+for (const field of ["title", "labels"]) {
+  test(`the open hook ignores a request missing only ${field}`, async () => {
+    let reads = 0;
+    const { tool } = toolFor([]);
+    const hook = server.createProjectDecisionOpenHook({
+      readEnabled: async () => { reads += 1; return true; },
+      tool,
+    });
+    const request = openRequest();
+    delete request[field];
+    assert.equal(await hook(request), undefined, `a missing ${field} must not be echoed to the host`);
+    assert.equal(reads, 0);
+  });
+}
+
+test("the open hook ignores invalid request fields and preserves valid settings and transports", async () => {
+  const { tool } = toolFor([]);
+  const hook = server.createProjectDecisionOpenHook({ readEnabled: async () => true, tool });
+  for (const [field, value] of [
+    ["title", 42], ["labels", []], ["labels", { owner: false }], ["reason", "restart"],
+    ["env", { MODE: 42 }], ["mcpServers", { broken: null }],
+    ["mcpServers", { broken: { type: "stdio", command: "mcp", args: [42] } }],
+    ["mcpServers", { broken: { type: "http", url: "https://example.test/mcp", headers: { Accept: 42 } } }],
+  ]) {
+    assert.equal(await hook(openRequest({ [field]: value })), undefined, `invalid ${field}`);
+  }
+  const request = openRequest({
+    workspaceId: null,
+    title: "A conversation",
+    labels: { scope: "local" },
+    env: { MODE: "test" },
+    mcpServers: {
+      stdio: { type: "stdio", command: "mcp", args: ["serve"], env: { MODE: "test" } },
+      http: { type: "http", url: "https://example.test/mcp", headers: { Accept: "application/json" } },
+      sse: { type: "sse", url: "https://example.test/events", alwaysLoad: true },
+    },
+    appendSystemPrompt: ["First existing instruction", "Second existing instruction"],
+  });
+  delete request.background;
+  delete request.metadata;
+  for (const reason of ["create", "resume", "refresh", "import"]) {
+    const valid = { ...request, reason };
+    assert.deepEqual(await hook(valid), { ...valid, tools: [tool] });
+  }
+});
+
 test("a ledger failure is an error result, never a crash", async () => {
   const broken = toolFor([], { fail: true });
   const thrown = await run(broken.tool);
@@ -509,6 +578,151 @@ test("a failed settings save restores the switch to the stored value", async () 
       && node.props?.accessibilityLabel === en.settings.projectDecisions.label)[0];
     assert.ok(toggle, "the project decisions switch is drawn");
     assert.equal(toggle.props["aria-checked"], true, "the switch shows the stored value");
+  } finally {
+    h.unmount();
+    h.dispose();
+  }
+});
+
+function settingsHost() {
+  const host = {
+    values: { preferences: { allowProjectDecisionLookup: true, showAnswerContext: true, notificationLanguage: "en" }, legacyMigrated: true },
+    revision: 0,
+    async save(input) {
+      host.values = structuredClone(input.values);
+      host.revision += 1;
+      return { status: "saved", revision: String(host.revision), values: structuredClone(host.values) };
+    },
+    async read() {
+      return { status: "ready", revision: String(host.revision), values: structuredClone(host.values) };
+    },
+    async rpc(contract, input) {
+      if (contract.name.endsWith(".read")) return host.read();
+      assert.equal(input.revision, String(host.revision));
+      return host.save(input);
+    },
+  };
+  return host;
+}
+
+for (const firstKey of ["allowProjectDecisionLookup", "showAnswerContext"]) {
+  test(`failed edits to two different switches both roll back with ${firstKey} first`, async () => {
+    const preferences = createTsModules().load(join(repositoryRoot, "client/preferences.ts"));
+    const host = settingsHost();
+    const { tool } = toolFor([]);
+    const open = server.createProjectDecisionOpenHook({ readEnabled: () => server.projectDecisionLookupEnabled(host), tool });
+    await preferences.initializeEnhancerPreferences(host.rpc);
+    const save = host.save;
+    const writes = [];
+    host.save = async input => {
+      writes.push(input.values.preferences[firstKey]);
+      throw new Error("host unavailable");
+    };
+    const secondKey = firstKey === "allowProjectDecisionLookup" ? "showAnswerContext" : "allowProjectDecisionLookup";
+    await Promise.all([
+      preferences.updateEnhancerPreferences({ [firstKey]: false }),
+      preferences.updateEnhancerPreferences({ [secondKey]: false }),
+    ]);
+    assert.deepEqual(writes, [false, true], "both writes ran, and the second used the stored value for the first switch");
+    assert.equal(preferences.getEnhancerPreferences()[firstKey], host.values.preferences[firstKey], "first switch matches the host");
+    assert.equal(preferences.getEnhancerPreferences()[secondKey], host.values.preferences[secondKey], "second switch matches the host");
+    assert.match(preferences.getEnhancerPreferencesError(), /cannot save its host settings/);
+    assert.equal((await open(openRequest())).tools.at(-1), tool);
+
+    host.save = save;
+    await preferences.updateEnhancerPreferences({ allowProjectDecisionLookup: false });
+    assert.equal(preferences.getEnhancerPreferences().allowProjectDecisionLookup, false);
+    assert.equal(host.values.preferences.allowProjectDecisionLookup, false);
+    assert.equal(await open(openRequest()), undefined);
+    assert.equal(preferences.getEnhancerPreferencesError(), null);
+  });
+}
+
+test("an earlier failure does not undo a newer edit to the same switch", async () => {
+  const preferences = createTsModules().load(join(repositoryRoot, "client/preferences.ts"));
+  const host = settingsHost();
+  await preferences.initializeEnhancerPreferences(host.rpc);
+  let rejectWrite;
+  const writes = [];
+  host.save = input => {
+    writes.push(input.values.preferences.showAnswerContext);
+    return new Promise((_resolve, reject) => { rejectWrite = reject; });
+  };
+  const first = preferences.updateEnhancerPreferences({ showAnswerContext: false });
+  const second = preferences.updateEnhancerPreferences({ showAnswerContext: false });
+  await new Promise(setImmediate);
+  rejectWrite(new Error("first write failed"));
+  await first;
+  await new Promise(setImmediate);
+  assert.equal(preferences.getEnhancerPreferences().showAnswerContext, false, "the newer edit is still pending");
+  rejectWrite(new Error("second write failed"));
+  await second;
+  assert.deepEqual(writes, [false, false]);
+  assert.equal(preferences.getEnhancerPreferences().showAnswerContext, host.values.preferences.showAnswerContext);
+});
+
+test("a failed lookup edit uses the freshly read value saved by another window", async () => {
+  const preferences = createTsModules().load(join(repositoryRoot, "client/preferences.ts"));
+  const host = settingsHost();
+  await preferences.initializeEnhancerPreferences(host.rpc);
+  await host.save({ values: { ...host.values, preferences: { ...host.values.preferences, allowProjectDecisionLookup: false } } });
+  assert.equal(preferences.getEnhancerPreferences().allowProjectDecisionLookup, true, "the local window has not refreshed yet");
+  const read = host.read;
+  host.save = async () => {
+    host.read = async () => { throw new Error("host unavailable"); };
+    throw new Error("host unavailable");
+  };
+  await preferences.updateEnhancerPreferences({ allowProjectDecisionLookup: false });
+  assert.match(preferences.getEnhancerPreferencesError(), /cannot save its host settings/);
+  assert.equal(preferences.getEnhancerPreferences().allowProjectDecisionLookup, host.values.preferences.allowProjectDecisionLookup,
+    "rollback shows the latest value even if only the pre-write read succeeded");
+  host.read = read;
+  const { tool } = toolFor([]);
+  const open = server.createProjectDecisionOpenHook({ readEnabled: () => server.projectDecisionLookupEnabled(host), tool });
+  assert.equal(await open(openRequest()), undefined);
+});
+
+test("a lost write response reconciles the switch with the value the host saved", async () => {
+  const preferences = createTsModules().load(join(repositoryRoot, "client/preferences.ts"));
+  const host = settingsHost();
+  await preferences.initializeEnhancerPreferences(host.rpc);
+  const save = host.save;
+  host.save = async input => {
+    await save(input);
+    throw new Error("write response lost");
+  };
+  await preferences.updateEnhancerPreferences({ allowProjectDecisionLookup: false });
+  assert.equal(host.values.preferences.allowProjectDecisionLookup, false);
+  assert.equal(preferences.getEnhancerPreferences().allowProjectDecisionLookup, false);
+});
+
+test("the lookup switch shows the confirmed value while a write is pending", async () => {
+  const host = settingsHost();
+  const save = host.save;
+  let completeWrite;
+  host.save = input => new Promise(resolve => { completeWrite = () => resolve(save(input)); });
+  const h = createToolHarness("ios", { locale: "en-US", settingsPage: true, presentationHost: { rpc: host.rpc } });
+  try {
+    await new Promise(setImmediate);
+    const en = require("../client/locales/en.json");
+    const Page = h.load("client/settings-page.tsx").ClearChatSettingsPage;
+    const drawLookup = () => h.nodes(h.draw({ type: Page, props: { theme: { colors: {} } } }), node =>
+      node.props?.accessibilityRole === "switch" && node.props.accessibilityLabel === en.settings.projectDecisions.label)[0];
+
+    drawLookup().props.onPress();
+    await new Promise(setImmediate);
+    const pending = drawLookup().props;
+    assert.equal(pending["aria-checked"], true, "the host has not saved Off yet");
+    assert.equal(pending.accessibilityState.busy, true);
+    assert.equal(pending.disabled, true);
+    assert.equal(host.values.preferences.allowProjectDecisionLookup, true);
+
+    completeWrite();
+    await new Promise(setImmediate);
+    const confirmed = drawLookup().props;
+    assert.equal(confirmed["aria-checked"], false);
+    assert.ok(!confirmed.disabled);
+    assert.equal(host.values.preferences.allowProjectDecisionLookup, false);
   } finally {
     h.unmount();
     h.dispose();

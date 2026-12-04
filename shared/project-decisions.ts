@@ -10,9 +10,8 @@ import { normalizeRecallText } from "./decision-recall";
  * already holds the earlier answer. This module turns the ledger into a short answer an agent
  * can read, and nothing else:
  *
- * 1. No prompt text. The tool is attached in `agent.open.before`; that hook returns tools only.
- *    Nothing is appended to a system prompt, so a session that never calls the tool pays no
- *    token cost.
+ * 1. No prompt text. `agent.open.before` returns the full request with only `tools` changed.
+ *    Nothing is appended to a system prompt.
  * 2. No project files. The tool reads the plugin's own decision ledger under the Paseo home and
  *    never writes anywhere. Its description never asks an agent to create a project file.
  * 3. Project identity is the agent's `cwd`, compared as an exact string, the same rule the
@@ -247,34 +246,25 @@ export function formatProjectDecisions(
     const query = clip(options.query ?? "", 80);
     return `No decisions for this project match "${query}" in the last ${days} days.`;
   }
-  const lines = selection.items.map(lineFor);
-  const kept: string[] = [];
-  for (const line of lines) {
-    const tentative = [HEADER, ...kept, line].join("\n");
-    if (utf8Length(tentative) > PROJECT_DECISIONS_MAX_TEXT_BYTES) break;
+  const footer = (count: number) => count < selection.matched ? `\n${trailerFor(count, selection.matched)}` : "";
+  const kept = [HEADER];
+  for (const item of selection.items) {
+    const line = lineFor(item);
+    if (utf8Length([...kept, line].join("\n")) > PROJECT_DECISIONS_MAX_TEXT_BYTES) break;
     kept.push(line);
   }
-  // A line can be larger than the budget on its own; keep the first one, cut to fit, and
-  // reserve the room the dropped-line notice will need.
-  if (kept.length === 0 && lines.length > 0) {
-    const reserve = selection.matched > 1 ? utf8Length(`\n${trailerFor(1, selection.matched)}`) : 0;
-    kept.push(cutToBytes(lines[0]!, PROJECT_DECISIONS_MAX_TEXT_BYTES - utf8Length(HEADER) - reserve));
-  }
-  let text = [HEADER, ...kept].join("\n");
-  // Rebuild the notice after every drop, so the count it names is the number of lines the
-  // answer really shows.
-  while (kept.length > 0 && kept.length < selection.matched) {
-    const trailer = trailerFor(kept.length, selection.matched);
-    if (utf8Length(`${text}\n${trailer}`) <= PROJECT_DECISIONS_MAX_TEXT_BYTES) {
-      return `${text}\n${trailer}`;
-    }
+  while (kept.length > 1) {
+    const text = kept.join("\n") + footer(kept.length - 1);
+    if (utf8Length(text) <= PROJECT_DECISIONS_MAX_TEXT_BYTES) return text;
     kept.pop();
-    text = [HEADER, ...kept].join("\n");
   }
-  if (kept.length === 0 && selection.matched > 0) {
-    // Not even one line fits beside the notice; still report the count, not a bare header.
-    const trailer = trailerFor(0, selection.matched);
-    if (utf8Length(`${text}\n${trailer}`) <= PROJECT_DECISIONS_MAX_TEXT_BYTES) text = `${text}\n${trailer}`;
+  // A lone line can be oversized by itself or need clipping only to make room for the notice.
+  const first = selection.items[0];
+  if (first) {
+    const prefix = `${HEADER}\n`;
+    const notice = footer(1);
+    const room = PROJECT_DECISIONS_MAX_TEXT_BYTES - utf8Length(prefix) - utf8Length(notice);
+    return `${prefix}${cutToBytes(lineFor(first), room)}${notice}`;
   }
-  return cutToBytes(text, PROJECT_DECISIONS_MAX_TEXT_BYTES);
+  return HEADER + footer(0);
 }

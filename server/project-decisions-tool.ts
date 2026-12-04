@@ -2,7 +2,6 @@ import {
   defineAgentTool,
   type AgentToolDefinition,
   type PluginHookResult,
-  type PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 import {
   formatProjectDecisions,
@@ -19,8 +18,7 @@ import type { DecisionLedger } from "./decision-recall";
  * The agent-facing side of "what did this project already decide?".
  *
  * The tool is attached in `agent.open.before` and only for `purpose: "interactive"`. That hook
- * returns `tools` and nothing else: no `appendSystemPrompt`, so the plugin never adds text to a
- * system prompt, and an agent that does not call the tool costs nothing.
+ * returns the whole request with only `tools` changed. The plugin never adds system-prompt text.
  *
  * The tool is read-only. It reads the plugin's ledger through the same revision-checked copy
  * the "last time" hint uses, never touches the person's project directory, and returns either a
@@ -40,7 +38,7 @@ export interface ProjectDecisionSettings {
   >;
 }
 
-/** On unless stored off; a stores that cannot be read leaves the tool off. */
+/** On unless stored off; an unreadable store leaves the tool off. */
 export async function projectDecisionLookupEnabled(settings: ProjectDecisionSettings): Promise<boolean> {
   const state = await settings.read();
   return state.status === "ready" && state.values.preferences.allowProjectDecisionLookup !== false;
@@ -111,23 +109,48 @@ export interface ProjectDecisionOpenHookOptions {
   tool: AgentToolDefinition;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isStringRecord(value: unknown): boolean {
+  return isRecord(value) && Object.values(value).every(entry => typeof entry === "string");
+}
+
+function isMcpServerConfig(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (value.alwaysLoad !== undefined && typeof value.alwaysLoad !== "boolean") return false;
+  switch (value.type) {
+    case "stdio":
+      return typeof value.command === "string"
+        && (value.args === undefined || (Array.isArray(value.args) && value.args.every(arg => typeof arg === "string")))
+        && (value.env === undefined || isStringRecord(value.env));
+    case "http":
+    case "sse":
+      return typeof value.url === "string" && (value.headers === undefined || isStringRecord(value.headers));
+    default:
+      return false;
+  }
+}
+
+type OpenResult = Exclude<PluginHookResult<"agent.open.before">, void>;
+
 /**
- * The required fields of a launch request, checked before the hook echoes anything back.
- * A payload that misses one is dropped, never returned for the host to reject: the host
- * treats a returned object as the whole request.
+ * Check the required fields of the request we would return. The SDK allows `metadata`
+ * and `background` to be absent in a hook result even though both are required on input.
  */
-function isCompleteOpenRequest(request: unknown): request is PluginSessionOpenRequest {
-  if (!request || typeof request !== "object" || Array.isArray(request)) return false;
-  const value = request as Record<string, unknown>;
-  for (const field of ["agentId", "provider", "cwd", "reason"] as const) {
+function isCompleteOpenRequest(value: unknown): value is OpenResult {
+  if (!isRecord(value)) return false;
+  for (const field of ["agentId", "provider", "cwd"] as const) {
     if (typeof value[field] !== "string" || value[field] === "") return false;
   }
   if (value.workspaceId !== null && typeof value.workspaceId !== "string") return false;
+  if (value.title !== null && typeof value.title !== "string") return false;
+  if (!isStringRecord(value.labels) || !isStringRecord(value.env)) return false;
+  if (value.reason !== "create" && value.reason !== "resume" && value.reason !== "refresh" && value.reason !== "import") return false;
   if (value.purpose !== "interactive" && value.purpose !== "history") return false;
   if (!Array.isArray(value.tools)) return false;
-  if (!value.env || typeof value.env !== "object" || Array.isArray(value.env)) return false;
-  if (!value.mcpServers || typeof value.mcpServers !== "object" || Array.isArray(value.mcpServers)) return false;
-  return true;
+  return isRecord(value.mcpServers) && Object.values(value.mcpServers).every(isMcpServerConfig);
 }
 
 /**
@@ -140,7 +163,7 @@ function isCompleteOpenRequest(request: unknown): request is PluginSessionOpenRe
  */
 export function createProjectDecisionOpenHook(
   options: ProjectDecisionOpenHookOptions,
-): (request: PluginSessionOpenRequest | null | undefined) => Promise<PluginHookResult<"agent.open.before">> {
+): (request: unknown) => Promise<PluginHookResult<"agent.open.before">> {
   return async request => {
     try {
       if (!isCompleteOpenRequest(request) || request.purpose !== "interactive") return;
