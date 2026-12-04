@@ -63,7 +63,7 @@ test("the creation hook links a foreground child even when the agent list has no
   assert.equal(rows[0].parent.agentId, "parent");
 });
 
-test("archiving a parent keeps a detached child's waiting question as a top-level row", async t => {
+test("archiving a parent keeps a detached child's hidden-workspace question as a top-level row", async t => {
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = createHome(t);
   t.after(() => {
@@ -83,9 +83,9 @@ test("archiving a parent keeps a detached child's waiting question as a top-leve
   const at = new Date(Date.now() - 60_000).toISOString();
   const parent = { id: "parent", workspaceId: "parent-workspace", status: "running", updatedAt: at };
   const children = [
-    { id: "detached", workspaceId: "child-workspace" },
+    { id: "detached", workspaceId: "child-workspace", workspaceHidden: true },
     { id: "archived", workspaceId: "parent-workspace" },
-    { id: "helper", workspaceId: "child-workspace" },
+    { id: "helper", workspaceId: "child-workspace", workspaceHidden: true },
   ].map(child => ({
     ...child, status: "idle", updatedAt: at, labels: { "paseo.parent-agent-id": parent.id },
   }));
@@ -95,7 +95,8 @@ test("archiving a parent keeps a detached child's waiting question as a top-leve
   const paseo = {
     agents: {
       list: async ({ filter }) => ({
-        entries: agents.filter(agent => filter.includeArchived || !agent.archivedAt).map(agent => ({ agent })),
+        entries: agents.filter(agent => (filter.includeArchived || !agent.archivedAt)
+          && (filter.includeBackground || !agent.workspaceHidden)).map(agent => ({ agent })),
       }),
       ref: id => ({
         refresh: async () => {

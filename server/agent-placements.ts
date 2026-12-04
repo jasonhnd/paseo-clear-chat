@@ -38,9 +38,14 @@ export function forgetArchivedAgentPlacement(
   placements.delete(agentId);
   for (const [childId, placement] of placements) {
     if (placement.parentAgentId !== agentId) continue;
-    // The host may detach a surviving child on archive. Let the directory decide where
-    // the foreground child belongs, but keep the independent fact that a helper is hidden.
-    if (placement.background) placements.set(childId, { parentAgentId: null, background: true });
-    else placements.delete(childId);
+    // Drop the cached link. For a foreground child, let the directory confirm the detach
+    // while remembering that this is not an unrelated agent from a hidden workspace.
+    if (placement.background === false) {
+      placements.set(childId, { parentAgentId: null, background: false, detached: true });
+    } else if (placement.background === true) {
+      placements.set(childId, { parentAgentId: null, background: true });
+    } else {
+      placements.delete(childId);
+    }
   }
 }

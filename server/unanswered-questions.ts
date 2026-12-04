@@ -551,8 +551,8 @@ async function listUnansweredDirectory(
   };
   const [visible, children] = await Promise.all([
     withinDeadline(listHistoryConversations(paseo, options), deadline, now, timers),
-    // The regular directory stays authoritative for top-level agents. Opting into hidden
-    // workspaces must not make their unrelated top-level agents start asking for attention.
+    // Only a known foreground child can become a top-level row from the hidden-workspace
+    // pass. Unrelated top-level agents still come from the regular directory alone.
     agentPlacements
       ? withinDeadline(
         listHistoryConversations(paseo, { ...options, childrenInAnyWorkspace: true })
@@ -799,10 +799,8 @@ export async function scanUnansweredQuestions(
           activityAt: conversationActivity(conversation),
           lastUserMessageAt: conversation.lastUserMessageAt ?? null,
           workspaceId: conversation.workspaceId ?? null,
-          ...(conversation.parentAgentId ? {
-            ...children.get(conversation.id),
-            createdAt: conversation.createdAt,
-          } : {}),
+          ...children.get(conversation.id),
+          ...(conversation.createdAt !== undefined ? { createdAt: conversation.createdAt } : {}),
         },
       });
     } finally {

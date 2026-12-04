@@ -41,13 +41,15 @@ export interface HistoryConversationOptions {
   notBefore?: number;
   /** Only the unanswered scan uses lifecycle facts and includes foreground children. */
   unansweredAgents?: ReadonlyMap<string, UnansweredAgentPlacement>;
-  /** Also look in hidden workspaces, but return only children from this pass. */
+  /** Also look in hidden workspaces, but return only known children, including detached ones. */
   childrenInAnyWorkspace?: boolean;
 }
 
 export interface UnansweredAgentPlacement {
   readonly parentAgentId: string | null;
   readonly background: boolean;
+  /** This foreground child's cached parent was archived. Check the directory for its current parent. */
+  readonly detached?: true;
 }
 
 /**
@@ -69,12 +71,11 @@ export function historyConversationFromAgent(
   options: HistoryConversationOptions,
 ): HistoryConversation | null {
   const placement = options.unansweredAgents?.get(agent.id);
-  const parentAgentId = placement
-    ? placement.parentAgentId
-    : agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() || null;
+  const directoryParent = agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() || null;
+  const parentAgentId = placement && !placement.detached ? placement.parentAgentId : directoryParent;
   if (options.unansweredAgents) {
     if (isBackgroundAgent(agent, placement)) return null;
-    if (options.childrenInAnyWorkspace && !parentAgentId) return null;
+    if (options.childrenInAnyWorkspace && !parentAgentId && !placement?.detached) return null;
   } else if (parentAgentId) return null;
   const archived = Date.parse(agent.archivedAt ?? "");
   return {
@@ -89,10 +90,10 @@ export function historyConversationFromAgent(
     status: typeof agent.status === "string" ? agent.status : null,
     cwd: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null,
     workspaceId: typeof agent.workspaceId === "string" ? agent.workspaceId : null,
-    ...(options.unansweredAgents && parentAgentId ? {
-      parentAgentId,
+    ...(options.unansweredAgents && (parentAgentId || placement?.detached) ? {
       createdAt: timestampOf(agent.createdAt),
     } : {}),
+    ...(parentAgentId ? { parentAgentId } : {}),
   };
 }
 

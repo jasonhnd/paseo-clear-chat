@@ -41,6 +41,7 @@ import { decisionRecallRpc } from "./shared/decision-recall";
  */
 const FOCUS_POLL_MS = 750;
 const LIST_RETRY_MS = 3000;
+const DISCOVERY_RETRY_MS = 60_000;
 
 /** One line per distinct reason: the pin is the card's only mount, so silence hides a bug. */
 function warnOnce(key: string, message: string, detail?: unknown): void {
@@ -299,25 +300,27 @@ function registerAnswerPill(client: PluginClientContext): () => void {
   let cachedAgent: AnswerPillFocus | null = null;
   // A host that lists no agents must not be asked on every tick.
   let listRetryAt = 0;
-  // Directory retries must not force another unanswered scan for the same unmatched composer.
-  let promptedComposer: unknown = null;
+  // A missed discovery can retry, but not on every normal directory lookup.
+  let discoveryComposer: unknown = null;
+  let discoveryRetryAt = 0;
 
   const rememberFocus = (composer: unknown, focus: AnswerPillFocus): AnswerPillFocus => {
     cachedComposer = composer;
     cachedAgent = focus;
     listRetryAt = 0;
-    promptedComposer = null;
+    discoveryComposer = null;
     return focus;
   };
 
-  const matchChildComposer = (composer: unknown): AnswerPillFocus | null => {
+  const matchUnansweredComposer = (composer: unknown): AnswerPillFocus | null => {
     // A child from a hidden workspace is absent from the normal directory. Its unanswered
-    // row carries the workspace of its own composer, separate from the parent's workspace.
+    // row carries its own workspace separately while grouped, or directly once detached.
     for (const row of activeUnansweredBadgeSnapshot().rows) {
-      if (!row.parent || !row.conversationWorkspaceId) continue;
+      const workspaceId = row.parent ? row.conversationWorkspaceId : row.workspaceId;
+      if (!workspaceId) continue;
       try {
         if (composers({ agentId: row.agentId })[0] === composer) {
-          return { workspaceId: row.conversationWorkspaceId, agentId: row.agentId };
+          return { workspaceId, agentId: row.agentId };
         }
       } catch { /* One unresolvable agent must not hide the others. */ }
     }
@@ -331,14 +334,14 @@ function registerAnswerPill(client: PluginClientContext): () => void {
       releaseAgentStream();
       cachedComposer = null;
       cachedAgent = null;
-      promptedComposer = null;
+      discoveryComposer = null;
       return null;
     }
     const composer = focusedComposer();
     if (!composer) {
       cachedComposer = null;
       cachedAgent = null;
-      promptedComposer = null;
+      discoveryComposer = null;
       return null;
     }
     if (composer === cachedComposer && cachedAgent) return cachedAgent;
@@ -350,8 +353,6 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         }
       } catch { /* Fall through to the agent list. */ }
     }
-    const child = matchChildComposer(composer);
-    if (child) return rememberFocus(composer, child);
     if (Date.now() < listRetryAt) return null;
     const agents = await agentList();
     for (const agent of agents) {
@@ -361,16 +362,19 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         }
       } catch { /* One unresolvable agent must not hide the others. */ }
     }
+    const unanswered = matchUnansweredComposer(composer);
+    if (unanswered) return rememberFocus(composer, unanswered);
     // The unanswered store is normally already scanning because the counts are on or the
     // "What I said" list is mounted. With the counts off and no list open it is paused, so a
-    // child in a hidden workspace has no row above. Give the shared store one chance to
-    // find it, even when the normal directory is empty.
+    // child in a hidden workspace has no row above. Ask the shared store now, then at most
+    // once a minute for the same unmatched composer in case a question arrives later.
     const store = activeUnansweredBadgeStore();
-    if (store && promptedComposer !== composer) {
-      promptedComposer = composer;
+    if (store && (discoveryComposer !== composer || Date.now() >= discoveryRetryAt)) {
+      discoveryComposer = composer;
+      discoveryRetryAt = Date.now() + DISCOVERY_RETRY_MS;
       await store.discoverChildren();
       if (stopped || !showAnswerCard() || focusedComposer() !== composer) return null;
-      const discovered = matchChildComposer(composer);
+      const discovered = matchUnansweredComposer(composer);
       if (discovered) return rememberFocus(composer, discovered);
     }
     // The composer belongs to an agent the list does not carry (background or archived): the
@@ -407,10 +411,12 @@ function registerAnswerPill(client: PluginClientContext): () => void {
       const stopSessions = subscribeOptionSession(listener);
       const stopPreferences = subscribeEnhancerPreferences(listener);
       const stopUnanswered = subscribeUnansweredBadgeStore(() => {
-        if (!activeUnansweredBadgeSnapshot().rows.some(row => row.parent)) return;
-        // A child row is new information even if the last attempt backed off.
+        if (cachedAgent) return;
+        const composer = focusedComposer();
+        if (!composer || !matchUnansweredComposer(composer)) return;
+        // A matching row is new information even if the last attempt backed off.
         listRetryAt = 0;
-        if (!cachedAgent) listener();
+        listener();
       });
       return () => { stopSessions(); stopPreferences(); stopUnanswered(); };
     },

@@ -204,6 +204,33 @@ test("children share their parent's notification across scans, while a different
   assert.equal(sent.at(-1).open.agentId, "sibling");
 });
 
+test("a detached child in a hidden workspace can notify before its first user message", async () => {
+  const { noteAgentPlacement, forgetArchivedAgentPlacement } = tsModules.load(
+    join(repositoryRoot, "server/agent-placements.ts"),
+  );
+  const agentPlacements = new Map();
+  const createdAt = START + MINUTE;
+  const askedAt = createdAt + MINUTE;
+  const parentId = "archived-parent";
+  const child = conversation("detached", {
+    workspaceId: "hidden", createdAt: new Date(createdAt).toISOString(),
+    updatedAt: new Date(askedAt).toISOString(), lastUserMessageAt: null,
+  });
+  const pages = new Map([[child.agent.id, tail([assistantRow(SINGLE, askedAt)])]]);
+  const paseo = fakePaseo([], pages);
+  paseo.agents.list = async ({ filter }) => ({
+    entries: filter.includeBackground ? [child] : [], pageInfo: { hasMore: false },
+  });
+  noteAgentPlacement(agentPlacements, { id: child.agent.id, parentAgentId: parentId, background: false });
+  forgetArchivedAgentPlacement(agentPlacements, parentId);
+
+  const { instance, sent } = service(paseo, { now: () => askedAt + MINUTE, agentPlacements });
+  await instance.runOnce();
+  assert.deepEqual(sent.map(item => item.open), [{ type: "agent", agentId: child.agent.id }]);
+  await instance.runOnce({ freshDirectory: true });
+  assert.equal(sent.length, 1, "the detached reply still has just one notification identity");
+});
+
 // ---------------------------------------------------------------------------
 // Rule 1: what counts as a new question.
 // ---------------------------------------------------------------------------

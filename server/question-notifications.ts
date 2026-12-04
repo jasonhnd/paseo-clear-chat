@@ -588,9 +588,9 @@ export function createQuestionNotifications(
       state.pruneConversation(agentId, waitingByAgent.get(agentId) ?? null);
     }
     const waitingKeys = new Set(waitingByAgent.values());
-    // Rule 3: a waiting reply whose conversation's last user message is null or at or
-    // before the install instant was already there when the plugin was installed; remember
-    // it and do not send it. This runs on every start, not only the first one, so a question
+    // Rule 3: use the last user message, or a known child's creation time if it has none.
+    // A missing instant or one at or before install means the reply was already waiting;
+    // remember it and do not send it. This runs on every start, so a question
     // the first run never read (the 41st, or any conversation outside that scan's window)
     // stays a baseline after a restart.
     const installedAt = state.installedAt ?? startedAt;
@@ -598,7 +598,7 @@ export function createQuestionNotifications(
     const scanDay = localDateKey(scanNow);
     const candidates: QuestionNotificationRow[] = [];
     for (const row of rows) {
-      const baselineAt = row.lastUserMessageAt ?? (row.parent ? row.createdAt : null);
+      const baselineAt = row.lastUserMessageAt ?? row.createdAt;
       if (questionWasWaitingBefore(baselineAt, installedAt)) {
         remember(row, waitingKeys);
         continue;
