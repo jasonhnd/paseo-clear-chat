@@ -59,6 +59,9 @@ export interface HistoryConversation {
    * for. The search coverage check uses this field, not `lastActiveAt`.
    */
   lastUserMessageAt?: number | null;
+  /** Only the unanswered scan includes foreground children and their host creation stamp. */
+  parentAgentId?: string;
+  createdAt?: number;
   /** Milliseconds the host archived this conversation; null when it is not archived. */
   archivedAt?: number | null;
   /** The host's agent status at directory time (`idle`, `running`, ...); null when absent. */

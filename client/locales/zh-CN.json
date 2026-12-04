@@ -181,6 +181,7 @@
       "approval": "待审批",
       "approvalTool": "待审批 · {{tool}}",
       "approvalWaitUnknown": "等待时间未知",
+      "subAgent": "子代理 · {{title}}",
       "title": "还没答的题（{{count}}）",
       "titleOne": "还没答的题（1）",
       "questions": "{{count}} 道题",

@@ -14,6 +14,7 @@ import { backfillStatus } from "./decision-backfill";
 import { collectDecisions } from "./decision-scan";
 import { registerHistorySearch } from "./history-search";
 import { registerUnansweredQuestions } from "./unanswered-questions";
+import type { UnansweredAgentPlacement } from "./history-conversations";
 import { registerDecisionRecall } from "./decision-recall";
 import type { DecisionLedger } from "./decision-recall";
 import { registerDecisionsForAgent } from "./decisions-for-agent";
@@ -59,6 +60,7 @@ import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
  */
 
 export interface HistoryHandlerOptions {
+  unansweredAgents?: ReadonlyMap<string, UnansweredAgentPlacement>;
   /** Injected by tests so no test ever opens the real Hermes data directory. */
   root?: string;
   /** Paseo home for the archive; injected by tests, defaulted from PASEO_HOME at merge time. */
@@ -219,6 +221,7 @@ export function registerHistoryHandlers(
   // the calendar and search working.
   registerUnansweredQuestions(server, {
     now: options.now,
+    agentPlacements: options.unansweredAgents,
     log,
   });
   // The "last time" hint is another additive read over the same decision archive. A host that

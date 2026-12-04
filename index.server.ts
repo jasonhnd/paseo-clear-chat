@@ -11,7 +11,13 @@ import {
   createProjectDecisionTool,
   projectDecisionLookupEnabled,
 } from "./server/project-decisions-tool";
-import { invalidatePendingApprovals, invalidateUnansweredAnswerCache } from "./server/unanswered-questions";
+import {
+  invalidatePendingApprovals,
+  invalidateUnansweredAnswerCache,
+  invalidateUnansweredDirectory,
+} from "./server/unanswered-questions";
+import type { UnansweredAgentPlacement } from "./server/history-conversations";
+import { forgetArchivedAgentPlacement, noteAgentPlacement } from "./server/agent-placements";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { questionNotificationStateFile } from "./server/question-notification-state";
@@ -38,7 +44,10 @@ function registerServer(server: PluginServerContext) {
   // One ledger copy serves the "last time" hint and the agent tool; both answer from the same
   // revision-checked cache, so a decision write costs one re-read rather than one per reader.
   const decisions = createDecisionLedger({ archive });
-  registerHistoryHandlers(server, { archive, ledger: decisions });
+  // Foreground children can ask their own questions; the placement map is how the directory
+  // tells a child from a helper without reading a page for every agent on every scan.
+  const agentPlacements = new Map<string, UnansweredAgentPlacement>();
+  registerHistoryHandlers(server, { archive, ledger: decisions, unansweredAgents: agentPlacements });
   // The read-only project-decisions tool. The hook attaches it to interactive opens only and
   // returns no prompt text: nothing is added to a system prompt, and the ledger is read only
   // when the agent itself calls the tool.
@@ -49,6 +58,7 @@ function registerServer(server: PluginServerContext) {
   // the switch and the interface language follow whatever the last client stored.
   const notifications = createQuestionNotifications({
     paseo: currentPaseo,
+    agentPlacements,
     readSettings: async () => {
       const state = await settings.read();
       return state.status === "ready" ? questionNotificationSettings(state.values.preferences) : null;
@@ -94,22 +104,33 @@ function registerServer(server: PluginServerContext) {
   try {
     removeHooks.push(server.addHook("agent.turn.after", async (event, context) => {
       rememberPaseo(context.paseo);
-      invalidateUnansweredAnswerCache(context.paseo);
-      // A child or background agent works for its parent conversation: its turn cannot ask
-      // the person a question of its own, so it must not add a scan.
       const agent = event?.agent;
-      if (agent && (agent.parentAgentId || agent.background)) return;
+      noteAgentPlacement(agentPlacements, agent);
+      if (agent?.parentAgentId || agent?.background) invalidateUnansweredDirectory(context.paseo);
+      else invalidateUnansweredAnswerCache(context.paseo);
+      if (agent?.background) return;
       notifications.scheduleSoon(agent?.id);
     }));
   } catch {
     // No lifecycle hooks on this host; the RPC path still remembers its own context.
   }
   try {
-    removeHooks.push(server.addHook("agent.archive.after", async (_event, context) => {
+    removeHooks.push(server.addHook("agent.archive.after", async (event, context) => {
+      if (event?.agent?.id) forgetArchivedAgentPlacement(agentPlacements, event.agent.id);
+      invalidateUnansweredDirectory(context.paseo);
       invalidatePendingApprovals(context.paseo);
     }));
   } catch {
     // No archive hook on this host; the next scan still omits the archived conversation.
+  }
+  try {
+    removeHooks.push(server.addHook("agent.create.after", async (event, context) => {
+      noteAgentPlacement(agentPlacements, event?.agent);
+      rememberPaseo(context.paseo);
+      invalidateUnansweredDirectory(context.paseo);
+    }));
+  } catch {
+    // Turn hooks and directory labels still identify children when creation hooks are absent.
   }
   const stopApprovalHooks = registerPendingApprovalHooks(server, async () => {
     const state = await settings.read();
@@ -136,5 +157,6 @@ function registerServer(server: PluginServerContext) {
       }
     }
     forgetPaseo();
+    agentPlacements.clear();
   };
 }

@@ -7,11 +7,11 @@ import { pendingApprovalRowSchema } from "./pending-approvals";
 /**
  * "Unanswered questions" rules (v2).
  *
- * Scope: the conversations the "What I said" page already lists.
+ * Scope: the conversations the "What I said" page already lists and their foreground children.
  *
- * 1. The directory is the history reader's directory: every top-level agent (a conversation
- *    carrying `paseo.parent-agent-id` is a child and never a candidate), and archived
- *    conversations are out of scope. A conversation is a candidate only when its latest
+ * 1. The directory includes foreground children with a live parent. They are shown below
+ *    the parent and counted in its workspace, but keep their own conversation identity.
+ *    Background helpers and archived conversations are out of scope. A candidate's latest
  *    activity - its last user message or the host's own update stamp, whichever is later -
  *    is within the last seven days. A host that touches `updatedAt` for a model or mode
  *    change can therefore re-enter an old conversation; the activity stamp is accepted as
@@ -203,8 +203,12 @@ export interface UnansweredQuestionRow {
   askedAt: number;
   questionCount: number;
   firstQuestionTitle: string;
-  /** The host workspace of the conversation; the reminder snooze is keyed by it (rule 13). */
+  /** For a child, the parent's visible workspace, never the child's own workspace. */
   workspaceId?: string | null;
+  /** Display grouping only. Opening and answering always use agentId. */
+  parent?: { agentId: string; title: string | null };
+  /** The child's actual workspace, for its composer pill. Never a badge destination. */
+  conversationWorkspaceId?: string | null;
 }
 
 /** A conversation that could not be read inside the budget. */
@@ -277,6 +281,8 @@ export const unansweredQuestionRowSchema = z.object({
   firstQuestionTitle: z.string(),
   /** The workspace a reminder snooze is keyed by; null when the host did not name one. */
   workspaceId: z.string().nullable().optional(),
+  parent: z.object({ agentId: z.string(), title: z.string().nullable() }).optional(),
+  conversationWorkspaceId: z.string().nullable().optional(),
 });
 
 export const unansweredConversationSchema = z.object({

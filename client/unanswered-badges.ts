@@ -27,23 +27,27 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  *
  * 1. Source: the `history.unanswered` answer. That method
  *    decides what a waiting question is (latest reply asks lettered questions, the turn
- *    has ended, no human message after it, top-level conversation active in the last seven
- *    days). This module adds no question detection of its own. The two client-only
- *    exclusions the "What I said" block applies - a card dismissed with "Not options" and
- *    a card whose send is counting down or in flight - apply here too, so both surfaces
- *    agree while the page is open. Permission approvals come from agent snapshots and are
- *    independent of answer-card state. A conversation with both still counts once.
+ *    has ended, no human message after it, conversation active in the last seven days).
+ *    A top-level conversation counts on its own; a foreground child counts under its
+ *    parent and is labelled as a sub-agent. This module adds no question detection of its
+ *    own. The two client-only exclusions the "What I said" block applies - a card dismissed
+ *    with "Not options" and a card whose send is counting down or in flight - apply here
+ *    too, so both surfaces agree while the page is open. Permission approvals come from
+ *    agent snapshots and are independent of answer-card state. A conversation with both
+ *    still counts once.
  * 2. One shared source per client. The store below is created once at client registration;
  *    every workspace row badge, the sidebar row and any other reader subscribe to its
  *    snapshot. Rendering N badges never costs N RPC calls. A partial answer never replaces
  *    a good count with zero: rows of conversations the answer did not check stay, and only
  *    a conversation read successfully with no waiting reply loses its row.
- * 3. Workspace mapping: the daemon's rows carry no workspace id. The store reads the
- *    agent directory (`agents.list`) and maps each row's `agentId` through the agent's
- *    `workspaceId`. A row whose agent is not in that directory is counted in the sidebar
- *    total and in no workspace badge. Directory answers are merged, so a short page or a
- *    failed read never erases a mapping already known. Agents that move between workspaces
- *    are re-mapped when the directory or an `agent_update` says so.
+ * 3. Workspace mapping: a top-level row may carry a workspace id, but the store uses the
+ *    agent directory (`agents.list`) as the authority for that agent's workspace. A child
+ *    row carries its parent's workspace and counts there without a directory lookup.
+ *    A row whose agent is not in that directory
+ *    is counted in the sidebar total and in no workspace badge. Directory answers are
+ *    merged, so a short page or a failed read never erases a mapping already known. Agents
+ *    that move between workspaces are re-mapped when the directory or an `agent_update`
+ *    says so.
  * 4. Refresh: once at start, at most once every `UNANSWERED_BADGE_REFRESH_MS` while the
  *    plugin is loaded, and once after a turn ends. A turn end is seen on the
  *    `agent_update` stream (`running` to any other status); several ends inside
@@ -89,6 +93,7 @@ export interface UnansweredBadgeAgentEntry {
   readonly workspaceId?: string;
   readonly status?: string;
   readonly background?: boolean;
+  readonly parentAgentId?: string | null;
   readonly labels?: Readonly<Record<string, string>>;
   readonly archivedAt?: string | null;
   readonly requiresAttention?: boolean;
@@ -162,7 +167,8 @@ export function countUnansweredQuestions(
   const byWorkspace = new Map<string, number>();
   const waiting = new Map<string, string | null | undefined>();
   for (const row of rows) {
-    waiting.set(row.agentId, workspaces.get(row.agentId));
+    // A child counts under its parent's visible workspace, never its own.
+    waiting.set(row.agentId, row.parent ? row.workspaceId : workspaces.get(row.agentId));
   }
   for (const approval of permissions) {
     waiting.set(approval.agentId, approval.workspaceId ?? workspaces.get(approval.agentId));
@@ -190,7 +196,7 @@ export function countableUnansweredRows(
       pending.push({ agentId: row.agentId, at: row.askedAt });
     }
   }
-  return visibleUnansweredRows(rows, dismissed, pending);
+  return visibleUnansweredRows([...new Map(rows.map(row => [row.agentId, row])).values()], dismissed, pending);
 }
 
 export interface MergedUnansweredAnswer {
@@ -220,7 +226,7 @@ export function mergeUnansweredAnswer(
   const listed = !result.directoryPartial && Array.isArray(result.listedConversations)
     ? new Set(result.listedConversations)
     : null;
-  const merged: UnansweredQuestionRow[] = [...result.rows];
+  const merged: UnansweredQuestionRow[] = [...new Map(result.rows.map(row => [row.agentId, row])).values()];
   if (checked !== null) {
     for (const row of previous) {
       if (incomingIds.has(row.agentId) || checked.has(row.agentId)) continue;
@@ -268,6 +274,8 @@ export interface UnansweredBadgeStore {
   idle(): Promise<void>;
   /** One scan now, shared with a scan already running. */
   refresh(options?: { fresh?: boolean }): Promise<void>;
+  /** Discover children for a composer, joining any current scan without queuing a second. */
+  discoverChildren(): Promise<void>;
   /**
    * Registers a surface that shows the unanswered list itself. While at least one is held,
    * the store keeps scanning even with the sidebar switch off: the switch only hides its
@@ -409,15 +417,23 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       next.set(agent.id, agent.workspaceId);
       emit(snapshot.rows, snapshot.unchecked, snapshot.directoryPartial, next, snapshot.stale, snapshot.unsupported);
     }
-    // A child or background agent's turn is not a conversation's turn: the unanswered list
-    // never includes it, so its end must not spend a whole scan.
-    if (agent.background === true || agent.labels?.["paseo.parent-agent-id"]) return;
+    // A helper's turn is not a conversation's turn: the unanswered list never includes it,
+    // so its end must not spend a whole scan. A foreground child can ask now, so its turn
+    // does count (`canTrackTurn`).
+    if (!canTrackTurn(agent)) return;
     const known = snapshot.permissions.find(row => row.agentId === agent.id);
     const approval = pendingApprovalFrom(agent);
     if (Boolean(known) !== Boolean(approval)
       || (known && approval && (known.toolName !== approval.toolName || known.since !== approval.since
         || known.workspaceId !== approval.workspaceId))) scheduleFreshScan();
     if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
+  }
+
+  function canTrackTurn(agent: UnansweredBadgeAgentEntry): boolean {
+    // A foreground child can ask its own question now, so its turn end is a conversation's
+    // turn end too. Helpers stay out. The parent label is not used to skip: the real payload
+    // often carries only that label, never `background: false`.
+    return agent.background !== true;
   }
 
   function attachAgentEvents(): void {
@@ -449,7 +465,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
         const agent = entry?.agent;
         if (!agent?.id) continue;
         if (agent.workspaceId) found.set(agent.id, agent.workspaceId);
-        if (typeof agent.status === "string") noteStatus(agent.id, agent.status, false);
+        if (canTrackTurn(agent) && typeof agent.status === "string") noteStatus(agent.id, agent.status, false);
       }
       return found;
     } catch {
@@ -651,6 +667,16 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     };
   }
 
+  async function discoverChildren(): Promise<void> {
+    if (inFlight) return inFlight;
+    const release = retain();
+    try {
+      await (inFlight ?? refresh({ fresh: true }));
+    } finally {
+      release();
+    }
+  }
+
   function stop(): void {
     if (stopped) return;
     stopped = true;
@@ -683,6 +709,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     start,
     idle,
     refresh,
+    discoverChildren,
     retain,
     stop,
     subscribe,

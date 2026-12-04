@@ -8,6 +8,7 @@ import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSen
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { registerUnansweredBadges } from "./client/components/unanswered-badges";
+import { activeUnansweredBadgeSnapshot, activeUnansweredBadgeStore, subscribeUnansweredBadgeStore } from "./client/unanswered-badges";
 import { createAnswerPill, type AnswerPillFocus } from "./client/answer-pill";
 import type { AnswerCardSummary } from "./client/answer-feed";
 import { waitAge, waitBucket } from "./client/answer-wait";
@@ -42,6 +43,7 @@ import { decisionsForAgentRpc } from "./shared/decisions-for-agent";
  */
 const FOCUS_POLL_MS = 750;
 const LIST_RETRY_MS = 3000;
+const DISCOVERY_RETRY_MS = 60_000;
 
 /** One line per distinct reason: the pin is the card's only mount, so silence hides a bug. */
 function warnOnce(key: string, message: string, detail?: unknown): void {
@@ -156,8 +158,8 @@ function registerClient(client: PluginClientContext) {
     Component: ClearChatSettingsPage,
   });
 
-  const stopAnswerPill = registerAnswerPill(client);
   const stopUnansweredBadges = registerUnansweredBadges(client);
+  const stopAnswerPill = registerAnswerPill(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client);
 
   return () => {
@@ -302,6 +304,32 @@ function registerAnswerPill(client: PluginClientContext): () => void {
   let cachedAgent: AnswerPillFocus | null = null;
   // A host that lists no agents must not be asked on every tick.
   let listRetryAt = 0;
+  // A missed discovery can retry, but not on every normal directory lookup.
+  let discoveryComposer: unknown = null;
+  let discoveryRetryAt = 0;
+
+  const rememberFocus = (composer: unknown, focus: AnswerPillFocus): AnswerPillFocus => {
+    cachedComposer = composer;
+    cachedAgent = focus;
+    listRetryAt = 0;
+    discoveryComposer = null;
+    return focus;
+  };
+
+  const matchUnansweredComposer = (composer: unknown): AnswerPillFocus | null => {
+    // A child from a hidden workspace is absent from the normal directory. Its unanswered
+    // row carries its own workspace separately while grouped, or directly once detached.
+    for (const row of activeUnansweredBadgeSnapshot().rows) {
+      const workspaceId = row.parent ? row.conversationWorkspaceId : row.workspaceId;
+      if (!workspaceId) continue;
+      try {
+        if (composers({ agentId: row.agentId })[0] === composer) {
+          return { workspaceId, agentId: row.agentId };
+        }
+      } catch { /* One unresolvable agent must not hide the others. */ }
+    }
+    return null;
+  };
 
   const resolveFocusedAgent = async (): Promise<AnswerPillFocus | null> => {
     // The switch is read before anything else: a turned-off pin, or one whose stored value is
@@ -310,12 +338,14 @@ function registerAnswerPill(client: PluginClientContext): () => void {
       releaseAgentStream();
       cachedComposer = null;
       cachedAgent = null;
+      discoveryComposer = null;
       return null;
     }
     const composer = focusedComposer();
     if (!composer) {
       cachedComposer = null;
       cachedAgent = null;
+      discoveryComposer = null;
       return null;
     }
     if (composer === cachedComposer && cachedAgent) return cachedAgent;
@@ -329,26 +359,36 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     }
     if (Date.now() < listRetryAt) return null;
     const agents = await agentList();
-    if (!agents.length) {
-      // An empty list is a host state, not a transient miss: ask again later, and say so once.
-      listRetryAt = Date.now() + LIST_RETRY_MS;
-      warnOnce("empty-list", "Clear Chat answer pin found no agents on this host; retrying in the background");
-      return null;
-    }
     for (const agent of agents) {
       try {
         if (composers({ agentId: agent.id })[0] === composer) {
-          cachedComposer = composer;
-          cachedAgent = { workspaceId: agent.workspaceId, agentId: agent.id };
-          listRetryAt = 0;
-          return cachedAgent;
+          return rememberFocus(composer, { workspaceId: agent.workspaceId, agentId: agent.id });
         }
       } catch { /* One unresolvable agent must not hide the others. */ }
+    }
+    const unanswered = matchUnansweredComposer(composer);
+    if (unanswered) return rememberFocus(composer, unanswered);
+    // The unanswered store is normally already scanning because the counts are on or the
+    // "What I said" list is mounted. With the counts off and no list open it is paused, so a
+    // child in a hidden workspace has no row above. Ask the shared store now, then at most
+    // once a minute for the same unmatched composer in case a question arrives later.
+    const store = activeUnansweredBadgeStore();
+    if (store && (discoveryComposer !== composer || Date.now() >= discoveryRetryAt)) {
+      discoveryComposer = composer;
+      discoveryRetryAt = Date.now() + DISCOVERY_RETRY_MS;
+      await store.discoverChildren();
+      if (stopped || !showAnswerCard() || focusedComposer() !== composer) return null;
+      const discovered = matchUnansweredComposer(composer);
+      if (discovered) return rememberFocus(composer, discovered);
     }
     // The composer belongs to an agent the list does not carry (background or archived): the
     // pin stays away and the list is not read again on every tick.
     listRetryAt = Date.now() + LIST_RETRY_MS;
-    warnOnce("no-match", "Clear Chat answer pin cannot match the focused composer to a listed agent");
+    if (agents.length) {
+      warnOnce("no-match", "Clear Chat answer pin cannot match the focused composer to a listed agent");
+    } else {
+      warnOnce("empty-list", "Clear Chat answer pin found no agents on this host; retrying in the background");
+    }
     cachedComposer = null;
     cachedAgent = null;
     return null;
@@ -374,7 +414,15 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     subscribe: listener => {
       const stopSessions = subscribeOptionSession(listener);
       const stopPreferences = subscribeEnhancerPreferences(listener);
-      return () => { stopSessions(); stopPreferences(); };
+      const stopUnanswered = subscribeUnansweredBadgeStore(() => {
+        if (cachedAgent) return;
+        const composer = focusedComposer();
+        if (!composer || !matchUnansweredComposer(composer)) return;
+        // A matching row is new information even if the last attempt backed off.
+        listRetryAt = 0;
+        listener();
+      });
+      return () => { stopSessions(); stopPreferences(); stopUnanswered(); };
     },
     agentStatus: watchAgentStatus,
     agentActivity: watchAgentActivity,

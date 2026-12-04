@@ -152,6 +152,85 @@ function temporaryStateFile(t, name = "question-notifications.json") {
   return join(directory, name);
 }
 
+test("children share their parent's notification across scans, while a different workspace gets its own", async () => {
+  const parentLabel = parent => ({ "paseo.parent-agent-id": parent });
+  const creation = START + MINUTE;
+  const askedAt = creation + MINUTE;
+  const siblingAt = askedAt + 5 * MINUTE;
+  const c = clock(askedAt + 1);
+  const at = value => new Date(value).toISOString();
+  const lead = (id, workspaceId) => conversation(id, { workspaceId, updatedAt: at(creation) });
+  const child = (id, parent, overrides = {}) => conversation(id, {
+    labels: parentLabel(parent), workspaceId: "hidden", createdAt: at(creation), updatedAt: at(askedAt),
+    lastUserMessageAt: null, ...overrides,
+  });
+  const visible = [lead("lead-a", "workspace-a"), lead("lead-b", "workspace-b")];
+  const hidden = [
+    child("first", "lead-a"), child("second", "lead-a"), child("sibling", "lead-a", { status: "running" }),
+    child("another-workspace", "lead-b"), child("helper", "lead-a", { background: true }),
+    child("old-child", "lead-a", { createdAt: at(START - MINUTE) }),
+  ];
+  const pages = new Map(hidden.map(({ agent }) => [agent.id, tail([assistantRow(SINGLE, askedAt)])]));
+  const paseo = fakePaseo(visible, pages);
+  paseo.agents.list = async ({ filter }) => ({
+    entries: filter.includeBackground ? [...visible, ...hidden] : visible,
+    pageInfo: { hasMore: false },
+  });
+  const { instance, sent } = service(paseo, { now: c.now, startedAt: START, agentPlacements: new Map() });
+  await instance.runOnce();
+  assert.equal(sent.length, 2, "one alert per parent workspace, including children with no user message");
+  assert.deepEqual(sent.map(item => item.open.agentId).sort(), ["another-workspace", "first"]);
+  assert.match(sent.find(item => item.open.agentId === "first").title, /2 conversations/);
+  assert.ok(!paseo.reads.some(read => read.id === "helper"));
+
+  const sibling = hidden.find(({ agent }) => agent.id === "sibling").agent;
+  Object.assign(sibling, { status: "idle", updatedAt: at(siblingAt) });
+  pages.set("sibling", tail([assistantRow(SINGLE, siblingAt)]));
+  c.set(siblingAt + 1);
+  await instance.runOnce({ freshDirectory: true });
+  assert.equal(sent.length, 2, "a later sibling joins the workspace's active alert");
+
+  const nextAt = siblingAt + MINUTE;
+  for (const id of ["first", "second", "sibling"]) {
+    pages.set(id, tail([assistantRow(SINGLE, askedAt), userRow("1A", nextAt - 1)]));
+  }
+  c.set(nextAt);
+  await instance.runOnce({ freshDirectory: true });
+  pages.set("sibling", tail([assistantRow(SINGLE, nextAt + 1)]));
+  Object.assign(sibling, { lastUserMessageAt: at(nextAt), updatedAt: at(nextAt + 1) });
+  c.set(nextAt + 2);
+  await instance.runOnce({ freshDirectory: true });
+  assert.equal(sent.length, 3, "a new question can notify after the prior batch is no longer waiting");
+  assert.equal(sent.at(-1).open.agentId, "sibling");
+});
+
+test("a detached child in a hidden workspace can notify before its first user message", async () => {
+  const { noteAgentPlacement, forgetArchivedAgentPlacement } = tsModules.load(
+    join(repositoryRoot, "server/agent-placements.ts"),
+  );
+  const agentPlacements = new Map();
+  const createdAt = START + MINUTE;
+  const askedAt = createdAt + MINUTE;
+  const parentId = "archived-parent";
+  const child = conversation("detached", {
+    workspaceId: "hidden", createdAt: new Date(createdAt).toISOString(),
+    updatedAt: new Date(askedAt).toISOString(), lastUserMessageAt: null,
+  });
+  const pages = new Map([[child.agent.id, tail([assistantRow(SINGLE, askedAt)])]]);
+  const paseo = fakePaseo([], pages);
+  paseo.agents.list = async ({ filter }) => ({
+    entries: filter.includeBackground ? [child] : [], pageInfo: { hasMore: false },
+  });
+  noteAgentPlacement(agentPlacements, { id: child.agent.id, parentAgentId: parentId, background: false });
+  forgetArchivedAgentPlacement(agentPlacements, parentId);
+
+  const { instance, sent } = service(paseo, { now: () => askedAt + MINUTE, agentPlacements });
+  await instance.runOnce();
+  assert.deepEqual(sent.map(item => item.open), [{ type: "agent", agentId: child.agent.id }]);
+  await instance.runOnce({ freshDirectory: true });
+  assert.equal(sent.length, 1, "the detached reply still has just one notification identity");
+});
+
 // ---------------------------------------------------------------------------
 // Rule 1: what counts as a new question.
 // ---------------------------------------------------------------------------

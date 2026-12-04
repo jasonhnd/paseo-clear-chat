@@ -181,6 +181,7 @@
       "approval": "Approval needed",
       "approvalTool": "Approval needed · {{tool}}",
       "approvalWaitUnknown": "Wait time unavailable",
+      "subAgent": "Sub-agent · {{title}}",
       "title": "Unanswered questions ({{count}})",
       "titleOne": "Unanswered question (1)",
       "questions": "{{count}} questions",

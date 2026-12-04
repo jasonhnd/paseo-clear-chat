@@ -181,6 +181,7 @@
       "approval": "承認待ち",
       "approvalTool": "承認待ち · {{tool}}",
       "approvalWaitUnknown": "待ち時間不明",
+      "subAgent": "子エージェント · {{title}}",
       "title": "未回答の質問（{{count}}）",
       "titleOne": "未回答の質問（1）",
       "questions": "{{count}}件の質問",
