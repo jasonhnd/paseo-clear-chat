@@ -5,7 +5,7 @@ import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions"
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
 import type { ConfirmedOptionAnswer } from "./option-custom-answer";
 import { parseCustomAnswerHistory } from "./option-custom-history";
-import { getEnhancerPreferences, onEnhancerPreferencesReady, saveDismissedOptionReply } from "./preferences";
+import { DraftCacheUnavailable, getEnhancerPreferences, onEnhancerPreferencesReady, saveDismissedOptionReply } from "./preferences";
 
 /**
  * Answer-card send state. This table is the contract; `test/answer-card-state-table.test.cjs`
@@ -15,7 +15,7 @@ import { getEnhancerPreferences, onEnhancerPreferencesReady, saveDismissedOption
  * checking), `sent`, `undone`. A card key is `agentId + reply time`.
  *
  *  1. `idle` + ordinary chat message -> readOnly; the message is the recorded answer
- *     (`waiting` with a readable draft, otherwise `ended`).
+ *     (`waiting` with a recoverable draft, `unsafe` while unverified, otherwise `ended`).
  *  2. `undone` + reload -> `idle`; `ignoredAnswerTimes` comes back from the draft and
  *     no interruption notice is shown.
  *  3. `undone` + a message after Undo -> readOnly; only the messages present at Undo
@@ -85,7 +85,8 @@ export interface AnswerDraftV1 {
 export interface AnswerDraftStore {
   /** Returns whatever was stored; the caller validates before using it. */
   read(key: string): unknown;
-  write(key: string, draft: AnswerDraftV1): void | Promise<void>;
+  /** A store that reports DraftCacheUnavailable must support merging against a fresh read. */
+  write(key: string, draft: AnswerDraftV1 | ((previous: unknown) => AnswerDraftV1)): void | Promise<void>;
   clear?(key: string): void | Promise<void>;
 }
 
@@ -182,7 +183,7 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   };
 }
 
-type DraftRead = { kind: "valid"; value: AnswerDraftV1 } | { kind: "absent" | "invalid" | "unavailable" };
+type DraftRead = { kind: "valid"; value: AnswerDraftV1 } | { kind: "absent" | "invalid" | "unavailable" | "stale" };
 function inspectDraft(agentId: string, at: number): DraftRead {
   if (!draftStore) return { kind: "unavailable" };
   try {
@@ -190,7 +191,44 @@ function inspectDraft(agentId: string, at: number): DraftRead {
     if (raw === undefined || raw === null) return { kind: "absent" };
     const value = decodeDraft(raw);
     return value ? { kind: "valid", value } : { kind: "invalid" };
-  } catch { return { kind: "unavailable" }; }
+  } catch (error) {
+    return { kind: DraftCacheUnavailable && error instanceof DraftCacheUnavailable ? "stale" : "unavailable" };
+  }
+}
+
+/** Resolve unfinished answers and their modes together for both write and restore. */
+function mergeDraftQuestions(session: OptionSession, draft: AnswerDraftV1 | null, skipChoices?: ReadonlySet<number>, skipMulti?: ReadonlySet<number>) {
+  const choices = { ...session.choices };
+  const multi = { ...session.multi };
+  const customConfirmed = { ...session.customConfirmed };
+  let touched = false;
+  session.set.questions.forEach((question, index) => {
+    const local = choices[index];
+    const choiceEdited = skipChoices?.has(index);
+    const switchEdited = skipMulti?.has(index);
+    const localRun = choiceLetters(local ?? "").length > 1;
+    const mode = choiceEdited || switchEdited || localRun ? multi[index] : draft?.multi?.[index] ?? multi[index];
+    if (mode !== undefined && mode !== multi[index]) {
+      multi[index] = mode;
+      touched = true;
+    }
+    const stored = draft?.choices[index];
+    if (local !== undefined || choiceEdited || stored === undefined) return;
+    const letters = choiceLetters(stored);
+    // An explicit local switch-off rejects a late run, not just its extra letters.
+    if (switchEdited && mode !== true && letters.length > 1) return;
+    const draftText = draft?.customDrafts[index];
+    if (customAnswerLetter(question) === stored && draftText !== undefined) {
+      if (!draftText.trim()) return;
+      choices[index] = stored;
+      customConfirmed[index] = draftText;
+    } else {
+      if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) return;
+      choices[index] = mode === true ? letters.join(",") : letters[0]!;
+    }
+    touched = true;
+  });
+  return { choices, multi, customConfirmed, touched };
 }
 
 /**
@@ -250,47 +288,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       resumed: false,
     };
   }
-  let touched = false;
-  const choices = { ...session.choices };
-  const multi = { ...session.multi };
-  const customConfirmed = { ...session.customConfirmed };
-  for (const [index, letter] of Object.entries(draft.choices)) {
-    const i = Number(index);
-    if (skipChoices?.has(i) || choices[i] !== undefined || !session.set.questions[i]) continue;
-    const question = session.set.questions[i]!;
-    const draftText = draft.customDrafts[index];
-    const custom = customAnswerLetter(question) === letter && draftText !== undefined;
-    const letters = choiceLetters(letter);
-    // The reader flipped this question's switch off. A late run may not be painted
-    // back on it; a stored single letter still may.
-    const switchSingle = skipMulti?.has(i) === true && multi[i] !== true;
-    if (letters.length > 1 && switchSingle) continue;
-    if (custom) {
-      if (!draftText.trim()) continue;
-      choices[i] = letter;
-      customConfirmed[i] = draftText;
-      touched = true;
-      continue;
-    }
-    if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) continue;
-    const allowMulti = !switchSingle && (draft.multi?.[index] === true || (draft.multi?.[index] === undefined && multi[i] === true));
-    choices[i] = letters.length > 1 && !allowMulti ? letters[0]! : letters.join(",");
-    if (letters.length > 1 && allowMulti && multi[i] !== true) { multi[i] = true; touched = true; }
-    touched = true;
-  }
-  for (const [index, on] of Object.entries(draft.multi ?? {})) {
-    const i = Number(index);
-    if (!session.set.questions[i] || skipChoices?.has(i) || skipMulti?.has(i)) continue;
-    const localComma = session.choices[i] !== undefined && choiceLetters(session.choices[i] ?? "").length > 1;
-    if (on === false && localComma) continue;
-    if (on === false) {
-      const current = choiceLetters(choices[i] ?? "");
-      if (current.length > 1) choices[i] = current[0];
-    }
-    if (multi[i] === on) continue;
-    multi[i] = on;
-    touched = true;
-  }
+  let { choices, multi, customConfirmed, touched } = mergeDraftQuestions(session, draft, skipChoices, skipMulti);
   const customDrafts = { ...session.customDrafts };
   for (const [index, text] of Object.entries(draft.customDrafts)) {
     const i = Number(index);
@@ -430,7 +428,7 @@ function restoreDraft(agentId: string, at: number): boolean {
   const inspected = inspectDraft(agentId, at);
   // A failed read is not "no draft". Remember the card and try again when the
   // store can answer. A successful absence or a rejected shape is final.
-  if (inspected.kind === "unavailable") {
+  if (inspected.kind === "unavailable" || inspected.kind === "stale") {
     pendingDraftReads.add(key);
     return false;
   }
@@ -498,8 +496,11 @@ export function initializeAnswerState(agentId: string, at: number): void {
   try { answerStatePublisher.initialize(agentId, Math.max(0, total - answered), total); } catch { /* A hint must not break rendering. */ }
 }
 
-type DraftPending = { timer: ReturnType<typeof setTimeout>; completion: Promise<boolean>; cancel(): void; deferring: boolean };
+type DraftWrite = { value: AnswerDraftV1; previous: AnswerDraftV1 | null };
+type DraftPending = { timer: ReturnType<typeof setTimeout>; completion: Promise<DraftWrite | null>; cancel(): void; deferring: boolean };
 const draftTimers = new Map<string, DraftPending>();
+/** Writes that have not landed, including edits whose bounded retry window expired. */
+const unsavedDrafts = new Set<string>();
 
 /** A queued write that cannot read the stored draft waits this long before trying again. */
 const DRAFT_WRITE_READ_RETRY_MS = 200;
@@ -542,77 +543,81 @@ function buildDraft(session: OptionSession): AnswerDraftV1 {
 
 /** Question fields this client has edited; used to tell an untouched answer from a cleared one. */
 function draftEdits(key: string): { choices: ReadonlySet<number>; multi: ReadonlySet<number> } {
-  return { choices: clearedDraftChoices.get(key) ?? new Set<number>(), multi: editedMultiSwitches.get(key) ?? new Set<number>() };
+  return { choices: new Set(clearedDraftChoices.get(key)), multi: new Set(editedMultiSwitches.get(key)) };
 }
 
-/**
- * Lay one session snapshot over the latest stored draft. Questions this client never
- * touched keep their stored answer, and a question leaves the draft only when the
- * reader cleared it here. A switch the reader flipped keeps its local value.
- */
-function mergeWrittenDraft(snapshot: AnswerDraftV1, stored: AnswerDraftV1, edits: ReturnType<typeof draftEdits>): AnswerDraftV1 {
-  const choices: Record<string, string> = { ...stored.choices };
-  for (const [index, letter] of Object.entries(snapshot.choices)) choices[index] = letter;
-  for (const index of edits.choices) if (snapshot.choices[index] === undefined) delete choices[String(index)];
-  const multi: Record<string, boolean> = { ...(stored.multi ?? {}) };
-  for (const [index, on] of Object.entries(snapshot.multi ?? {})) {
-    if (edits.multi.has(Number(index)) || multi[index] === undefined) multi[index] = on;
-  }
-  for (const index of edits.multi) if (snapshot.multi?.[String(index)] === undefined) delete multi[String(index)];
+function mergeWrittenDraft(session: OptionSession, snapshot: AnswerDraftV1, stored: AnswerDraftV1 | null, edits: ReturnType<typeof draftEdits>): AnswerDraftV1 {
+  const { choices, multi } = mergeDraftQuestions(session, stored, edits.choices, edits.multi);
   const next: AnswerDraftV1 = {
     ...snapshot,
-    choices,
-    customDrafts: { ...stored.customDrafts, ...snapshot.customDrafts },
-    customOpen: { ...stored.customOpen, ...snapshot.customOpen },
+    choices: Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+    customDrafts: { ...stored?.customDrafts, ...snapshot.customDrafts },
+    customOpen: { ...stored?.customOpen, ...snapshot.customOpen },
   };
   if (Object.keys(multi).length) next.multi = multi; else delete next.multi;
   return next;
 }
 
-function persistDraft(agentId: string, session: OptionSession, immediate = false): void {
+function persistDraft(agentId: string, session: OptionSession, immediate = false, retryFollowup = false): void {
   const store = draftStore;
   if (!store || typeof store.write !== "function") return;
   const key = answerDraftKey(agentId, session.at);
   draftTimers.get(key)?.cancel();
-  let settle!: (ok: boolean) => void;
-  const completion = new Promise<boolean>(resolve => { settle = resolve; });
+  let settle!: (written: DraftWrite | null) => void;
+  const completion = new Promise<DraftWrite | null>(resolve => { settle = resolve; });
   const draft = buildDraft(session);
   const sentAnswer = draft.sentAnswer;
+  const clear = session.readOnly && !sentAnswer && !retryFollowup;
+  if (!clear && !sentAnswer) unsavedDrafts.add(key);
+  const edits = draftEdits(key);
   const entry: DraftPending = {
     completion,
     timer: undefined as unknown as ReturnType<typeof setTimeout>,
     deferring: false,
-    cancel: () => { clearTimeout(entry.timer); settle(false); },
+    cancel: () => { clearTimeout(entry.timer); settle(null); },
   };
-  const finish = () => { if (draftTimers.get(key) === entry) draftTimers.delete(key); };
+  const finish = (written: DraftWrite | null, saved: boolean) => {
+    settle(written);
+    if (draftTimers.get(key) !== entry) return;
+    draftTimers.delete(key);
+    if (!saved || draftStore !== store) return;
+    unsavedDrafts.delete(key);
+    if (written) savedDraftCards.add(key); else savedDraftCards.delete(key);
+    const current = getOptionSessionAt(agentId, session.at);
+    if (!resumeInFlight.has(key) && (current?.followupStatus === "waiting" || current?.draftUnread) && reconcileAnswers(agentId)) notify();
+  };
   const arm = (attempt: number) => {
     entry.deferring = attempt > 0;
     entry.timer = setTimeout(() => { void run(attempt); }, attempt === 0 ? (session.readOnly || immediate ? 0 : 400) : DRAFT_WRITE_READ_RETRY_MS);
   };
   const run = async (attempt: number) => {
     try {
-      if (draftStore !== store) { settle(false); finish(); return; }
-      if (session.readOnly && !sentAnswer) {
+      if (draftStore !== store) { finish(null, false); return; }
+      if (clear) {
         await store.clear?.(key);
-        savedDraftCards.delete(key);
-        settle(true);
-        finish();
+        finish(null, true);
         return;
       }
-      const stored: DraftRead = session.readOnly ? { kind: "absent" } : inspectDraft(agentId, session.at);
+      const stored: DraftRead = sentAnswer ? { kind: "absent" } : inspectDraft(agentId, session.at);
       // A queued write must not replace a draft it cannot read: that is how a question
       // saved before the read failed used to lose its answer. Wait for the store, then
       // merge; if it never answers, keep the stored draft instead of guessing.
       if (stored.kind === "unavailable" && attempt + 1 < DRAFT_WRITE_READ_ATTEMPTS) { arm(attempt + 1); return; }
-      if (stored.kind === "unavailable") { settle(false); finish(); return; }
-      const value = stored.kind === "valid" ? mergeWrittenDraft(draft, stored.value, draftEdits(key)) : draft;
-      try {
-        await store.write(key, value);
-        savedDraftCards.add(key);
-        settle(true);
-      } catch { settle(false); }
-      finish();
-    } catch { settle(false); finish(); }
+      if (stored.kind === "unavailable") { finish(null, false); return; }
+      let written: DraftWrite | null = null;
+      const merge = (previous: AnswerDraftV1 | null) => {
+        const value = sentAnswer ? draft : mergeWrittenDraft(session, draft, previous, edits);
+        written = { value, previous };
+        return value;
+      };
+      if (stored.kind === "stale") {
+        // This store can read and merge inside the revision-checked host save.
+        await store.write(key, previous => merge(decodeDraft(previous)));
+      } else {
+        await store.write(key, merge(stored.kind === "valid" ? stored.value : null));
+      }
+      finish(written, written !== null);
+    } catch { finish(null, false); }
   };
   draftTimers.set(key, entry);
   arm(0);
@@ -625,6 +630,10 @@ function canonicalDraft(draft: AnswerDraftV1): string {
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
   return canonicalDraft(stored) === canonicalDraft(written) && stored.resumed === written.resumed;
+}
+
+function mergeFollowupDraft(session: OptionSession, draft: AnswerDraftV1, key: string): OptionSession {
+  return mergeDraft(session, draft, clearedDraftChoices.get(key), editedMultiSwitches.get(key)) ?? session;
 }
 
 /** One resume per card. An overlapping press shares that call and must not write again. */
@@ -653,24 +662,23 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
   const pending = draftTimers.get(key);
   if (before.kind !== "valid" && !pending) return false;
   // Also yields once when there is no pending write so click-time mutations are visible.
-  const settled = pending ? await pending.completion : (await Promise.resolve(), true);
-  if (!settled || draftStore !== store || replies.get(agentId) !== latest || getOptionSessionAt(agentId, at) !== original || hasNewerAnswerCard(agentId, at) || draftTimers.has(key)) return false;
+  const settled = await (pending?.completion ?? Promise.resolve(null));
+  if ((pending && !settled) || draftStore !== store || replies.get(agentId) !== latest || getOptionSessionAt(agentId, at) !== original || hasNewerAnswerCard(agentId, at) || draftTimers.has(key) || unsavedDrafts.has(key)) return false;
   const after = inspectDraft(agentId, at);
-  if (after.kind !== "valid") return false;
-  if (!pending && (before.kind !== "valid" || canonicalDraft(before.value) !== canonicalDraft(after.value))) return false;
-  if (pending) {
-    // The queued write merges the snapshot with the draft it read, so the value it
-    // produces is that merge, not the bare snapshot. `before` is the stored pre-image.
-    const snapshot = buildDraft(original);
-    const expected = before.kind === "valid" ? mergeWrittenDraft(snapshot, before.value, draftEdits(key)) : snapshot;
-    if (canonicalDraft(expected) !== canonicalDraft(after.value)) return false;
+  if (after.kind !== "valid" || after.value.sentAnswer) return false;
+  if (settled) {
+    // Verify the actual queued merge, including any stored answers uncovered by a retry.
+    if (!sameWrittenDraft(settled.value, after.value)) return false;
+    if (before.kind === "valid" && !sameWrittenDraft(before.value, after.value)
+      && (!settled.previous || !sameWrittenDraft(before.value, settled.previous))) return false;
+    if (before.kind === "absent" && settled.previous) return false;
+  } else if (before.kind !== "valid" || !sameWrittenDraft(before.value, after.value)) {
+    return false;
   }
   const sessions = snapshots.get(agentId);
   if (!sessions || sessions.get(at) !== original) return false;
-  const stored = inspectDraft(agentId, at);
-  if (stored.kind !== "valid") return false;
-  const preImage = stored.value;
-  const written: AnswerDraftV1 = { ...preImage, resumed: true };
+  const preImage = after.value;
+  const written = mergeWrittenDraft(original, { ...preImage, resumed: true }, preImage, draftEdits(key));
   try { await store.write(key, written); } catch { return false; }
   const postCheckFailed = draftStore !== store || replies.get(agentId) !== latest || sessions.get(at) !== original || hasNewerAnswerCard(agentId, at);
   if (postCheckFailed) {
@@ -690,7 +698,8 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
     }
     return false;
   }
-  sessions.set(at, { ...original, readOnly: false, followupStatus: undefined, draftUnread: false, resumed: true });
+  pendingDraftReads.delete(key);
+  sessions.set(at, { ...mergeFollowupDraft(original, preImage, key), readOnly: false, followupStatus: undefined, draftUnread: false, resumed: true });
   notify();
   return true;
 }
@@ -908,24 +917,26 @@ function isCardLocked(snapshot: OptionSession): boolean {
 
 /** Chat that is not a typed choice, a custom answer, or the send already in flight. */
 function isOrdinaryFollowup(session: OptionSession, text: string): boolean {
-  const parsed = parseCustomAnswerHistory(session.set, text);
-  const typed = typedChoices(session.set, text);
-  const sent = (session.sending || (session.answerAt === null && session.answeredText === text)) && sessionAnswerText(session) === text;
-  return !parsed && Object.keys(typed).length === 0 && !sent && !containsCardAnswerShape(session.set, text);
+  try {
+    const parsed = parseCustomAnswerHistory(session.set, text);
+    const typed = typedChoices(session.set, text);
+    const sent = (session.sending || (session.answerAt === null && session.answeredText === text)) && sessionAnswerText(session) === text;
+    return !parsed && Object.keys(typed).length === 0 && !sent && !containsCardAnswerShape(session.set, text);
+  } catch { return false; }
 }
 
-/** How a card with a later ordinary user message is presented.
- * `waiting` needs the reader's explicit Continue; `ended` is the legacy read-only history.
- * `unsafe` means the draft could not be read, so neither is claimed yet. */
-function inspectFollowup(agentId: string, at: number): { status: "waiting" | "ended" | "unsafe"; draft: AnswerDraftV1 | null } {
-  if (hasNewerAnswerCard(agentId, at)) return { status: "ended", draft: null };
+/** `unsafe` means storage cannot yet confirm that the draft is waiting or ended. */
+function inspectFollowup(agentId: string, at: number): { status: "waiting" | "ended" | "unsafe"; draft: AnswerDraftV1 | null; canRetry: boolean } {
+  if (hasNewerAnswerCard(agentId, at)) return { status: "ended", draft: null, canRetry: false };
   const draft = inspectDraft(agentId, at);
-  if (draft.kind === "valid") return { status: "waiting", draft: draft.value };
+  if (draft.kind === "valid") return { status: "waiting", draft: draft.value, canRetry: true };
   // A write that is merely waiting for an unreadable store is not the "write in flight"
   // that promises a draft; the card stays unsafe until a read succeeds.
-  const pending = draftTimers.get(answerDraftKey(agentId, at));
-  if (pending && !pending.deferring) return { status: "waiting", draft: null };
-  return { status: draft.kind === "unavailable" ? "unsafe" : "ended", draft: null };
+  const key = answerDraftKey(agentId, at);
+  const pending = draftTimers.get(key);
+  if (pending && !pending.deferring) return { status: "waiting", draft: null, canRetry: false };
+  const unsafe = draft.kind === "unavailable" || draft.kind === "stale" || unsavedDrafts.has(key);
+  return { status: unsafe ? "unsafe" : "ended", draft: null, canRetry: draft.kind !== "unavailable" };
 }
 
 function reconcileAnswers(agentId: string): boolean {
@@ -1002,41 +1013,42 @@ function reconcileAnswers(agentId: string): boolean {
     const answer = (session.answeredText === null ? undefined : candidates.find(([, text]) => text === session.answeredText))
       ?? (preferTyped ? candidates.find(([, text]) => isTypedAnswer(session.set, text)) : undefined)
       ?? candidates[0];
+    const key = answerDraftKey(agentId, at);
     if (answer && session.answerAt === answer[0] && session.answeredText === answer[1] && (session.followupStatus === "waiting" || session.resumed) && hasNewerAnswerCard(agentId, at)) {
       sessions.set(at, { ...session, readOnly: true, resumed: false, followupStatus: "ended" });
-      clearedDraftChoices.delete(answerDraftKey(agentId, at));
-      editedMultiSwitches.delete(answerDraftKey(agentId, at));
-      pendingDraftReads.delete(answerDraftKey(agentId, at));
+      clearedDraftChoices.delete(key);
+      editedMultiSwitches.delete(key);
+      pendingDraftReads.delete(key);
+      unsavedDrafts.delete(key);
       changed = true;
       continue;
     }
-    // A draft that could not be read at classification time is re-read on every later
-    // timeline event: a read failure while another draft write is in flight must not
-    // hold the card out of reach for the rest of the session. The card keeps the
-    // read-only presentation until that read succeeds, then rebuilds exactly the saved
-    // draft, never what was once selected in memory.
-    if (answer && session.followupStatus === "unsafe" && session.draftUnread === true && session.answerAt === answer[0] && session.answeredText === answer[1]) {
-      const { status, draft } = inspectFollowup(agentId, at);
-      // Only a draft that was actually read may lift the card: a pending write keeps the
-      // unsafe state for the next event instead of offering a card with nothing in it.
+    // Reconcile the same ordinary message after a store recovery or queued save.
+    // A Continue already waiting for that save owns its own identity check and merge.
+    if (answer && (session.followupStatus === "waiting" || (session.followupStatus === "unsafe" && session.draftUnread)) && session.answerAt === answer[0] && session.answeredText === answer[1]) {
+      if (resumeInFlight.has(key)) continue;
+      const { status, draft, canRetry } = inspectFollowup(agentId, at);
+      const unsaved = unsavedDrafts.has(key);
+      if (unsaved && canRetry && !draftTimers.has(key)) persistDraft(agentId, session, true, true);
       if (status === "waiting" && draft) {
-        const merged = mergeDraft(session, draft, clearedDraftChoices.get(answerDraftKey(agentId, at)), editedMultiSwitches.get(answerDraftKey(agentId, at)));
-        const base = merged ?? session;
-        const key = answerDraftKey(agentId, at);
-        let ordinary = false;
-        try { ordinary = isOrdinaryFollowup(session, answer[1]); } catch { ordinary = false; }
-        // A stored Continue survives the failed first read. A message that is itself
-        // an answer, or a newer card, still leaves the read-only waiting presentation.
-        if (draft.resumed === true && !hasNewerAnswerCard(agentId, at) && ordinary) {
+        const base = mergeFollowupDraft(session, draft, key);
+        // A stored Continue survives a failed first read, but cannot bypass this
+        // client's unsaved edits or stand in for a Continue on an already waiting card.
+        if (session.draftUnread && draft.resumed && !unsaved && isOrdinaryFollowup(session, answer[1])) {
           sessions.set(at, { ...base, readOnly: false, resumed: true, followupStatus: undefined, draftUnread: false });
-        } else {
+          changed = true;
+        } else if (base !== session || session.followupStatus !== "waiting") {
           sessions.set(at, { ...base, readOnly: true, followupStatus: "waiting", draftUnread: false });
+          changed = true;
         }
         pendingDraftReads.delete(key);
-        changed = true;
       } else if (status === "ended") {
-        sessions.set(at, { ...session, choices: {}, customConfirmed: {}, customOpen: {}, readOnly: true, followupStatus: "ended", draftUnread: false });
-        pendingDraftReads.delete(answerDraftKey(agentId, at));
+        sessions.set(at, { ...session, ...(unsaved ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, followupStatus: "ended", draftUnread: false });
+        pendingDraftReads.delete(key);
+        unsavedDrafts.delete(key);
+        changed = true;
+      } else if (status === "unsafe" && session.followupStatus !== "unsafe") {
+        sessions.set(at, { ...session, followupStatus: "unsafe", draftUnread: true });
         changed = true;
       }
       continue;
@@ -1052,12 +1064,14 @@ function reconcileAnswers(agentId: string): boolean {
             changed = true;
             continue;
           }
-          const { status } = inspectFollowup(agentId, at);
+          const { status, draft, canRetry } = inspectFollowup(agentId, at);
           // A store that threw is not "no draft": keep the local snapshot so a later
           // successful read can resume it instead of opening Continue on an empty card.
-          // A host without a draft store keeps the legacy blank presentation.
-          const keepLocal = status === "waiting" || (status === "unsafe" && savedDraftCards.has(answerDraftKey(agentId, at)));
-          sessions.set(at, { ...session, ...(keepLocal ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null });
+          // A host without draft persistence keeps the legacy blank presentation.
+          const keepLocal = status === "waiting" || unsavedDrafts.has(key) || draftTimers.has(key) || (status === "unsafe" && savedDraftCards.has(key));
+          const base = draft ? mergeFollowupDraft(session, draft, key) : session;
+          sessions.set(at, { ...base, ...(keepLocal ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null });
+          if (unsavedDrafts.has(key) && canRetry && !draftTimers.has(key)) persistDraft(agentId, session, true, true);
           changed = true;
           continue;
         }
@@ -1324,6 +1338,7 @@ export function dismiss(agentId: string, at?: number): void {
   pendingDraftReads.delete(answerDraftKey(agentId, session.at));
   clearedDraftChoices.delete(answerDraftKey(agentId, session.at));
   editedMultiSwitches.delete(answerDraftKey(agentId, session.at));
+  unsavedDrafts.delete(answerDraftKey(agentId, session.at));
   retireOptionSession(agentId, session.at);
   void saveDismissedOptionReply(agentId, session.at);
 }
