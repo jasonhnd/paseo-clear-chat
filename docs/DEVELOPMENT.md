@@ -171,6 +171,12 @@ The composer pill uses the normal directory first, then matches a waiting row to
 
 Known limits: a conversation the RPC could not check is named in `unchecked`; its last known row stays and the snapshot is marked stale, which the **Unanswered questions** list shows while the badge and the total cannot. A child omitted from the client agent stream cannot trigger a turn-end refresh there, so its question may first reach the list and badge on the next minute tick. The workspace badge is a `WorkspaceRowBadge`, which has no press handler in plugin 0.18.2, so it does not open the list (the sidebar row itself does); and a directory page that omits an agent keeps that agent's last known workspace mapping. The 40-conversation cap belongs to the separate question-notification scan, not to this RPC.
 
+### Rechecking conversations
+
+The waiting list names up to three unchecked conversations and shows how many more are unchecked. The names use the same conversation navigation as the waiting rows. **Check these again** sends all unchecked IDs, including those not shown, as `recheckAgentIds` on `history.unanswered`. The scan can reuse the recent directory or list it to determine eligibility and parent placement, but reads timelines for only those IDs within the usual budget and read lanes. It leaves approvals and the rest of the waiting list alone. A retry that cannot confirm an ID keeps it unchecked. It does not replace the full scan or its schedule.
+
+A settled empty list shows the seven-day question-scan scope. When there are waiting rows, the same note is behind the question-scan info button. This window does not apply to approvals.
+
 ### Pending approvals
 
 The waiting list and sidebar include live agents with pending host permissions, even while the host reports them as running. Approvals do not expire at the question activity cutoff. The hidden-workspace pass includes linked foreground and background children for approvals only. Archived and internal agents, unrelated hidden agents, and background helpers without a parent stay out. A child uses the workspace of its live lead and is indented under its immediate parent. A question and an approval can both have a row, but the badges and list heading count their conversation once. The directory walk keeps completed pages when a later read times out. A partial walk rechecks previously displayed approvals by agent ID. A resolved or missing approval loses its row, while an inconclusive read keeps the last known row.

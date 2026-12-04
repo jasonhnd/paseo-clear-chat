@@ -4,6 +4,8 @@ import type { HistoryUnansweredState } from "./history-source";
 import { currentTimers } from "./my-messages-clock";
 import {
   activeUnansweredBadgeStore,
+  mergeUnansweredRecheck,
+  uncheckedRecheckIds,
   type UnansweredBadgeSnapshot,
 } from "./unanswered-badges";
 
@@ -50,7 +52,7 @@ function fromBadgeSnapshot(snapshot: UnansweredBadgeSnapshot): UnansweredSnapsho
     return { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
   }
   return {
-    status: "ready",
+    status: snapshot.hasAnswer || snapshot.stale ? "ready" : "reading",
     rows: snapshot.rows,
     permissions: snapshot.permissions,
     unchecked: snapshot.unchecked,
@@ -79,6 +81,7 @@ interface Session {
 export function createMyMessagesUnansweredFeed(request: Request | null) {
   let active: Session | null = null;
   let refreshActive: (() => Promise<void>) | undefined;
+  let recheckActive: ((agentIds: readonly string[]) => Promise<void>) | undefined;
 
   function stopSession(session: Session): void {
     session.stopped = true;
@@ -106,12 +109,15 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         publish();
         const unsubscribe = shared.subscribe(publish);
         const refresh = () => shared.refresh({ fresh: true });
+        const recheck = shared.recheckUnchecked;
         refreshActive = refresh;
+        recheckActive = recheck;
         return {
           ready: Promise.resolve(),
           stop() {
             stopped = true;
             if (refreshActive === refresh) refreshActive = undefined;
+            if (recheckActive === recheck) recheckActive = undefined;
             unsubscribe();
             release();
           },
@@ -120,6 +126,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       const session: Session = { stopped: false, timer: null };
       active = session;
       refreshActive = undefined;
+      recheckActive = undefined;
       if (!request) {
         input.publish({ status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false });
         return {
@@ -132,7 +139,10 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       }
 
       let lastReady: UnansweredSnapshot | null = null;
+      let lastRecheckAt: number | undefined;
+      let fullRefreshFailed = false;
       let inFlight: Promise<void> | undefined;
+      let pollQueued = false;
       let freshQueued = false;
       let settleReady: () => void = () => {};
       const ready = new Promise<void>(resolve => { settleReady = resolve; });
@@ -144,20 +154,32 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         const wait = Math.max(0, UNANSWERED_REFRESH_MS - elapsedMs);
         session.timer = currentTimers().set(() => {
           session.timer = null;
-          void run();
+          if (inFlight) pollQueued = true;
+          else void run();
         }, wait);
       };
 
-      const read = async (fresh: boolean): Promise<void> => {
+      const read = async (fresh: boolean, recheckAgentIds?: string[]): Promise<void> => {
         if (session.stopped) return;
         const startedAt = Date.now();
         let next: UnansweredSnapshot;
         try {
           const knownApprovalIds = lastReady?.permissions?.map(row => row.agentId);
-          const answer = await request(fresh || knownApprovalIds?.length ? {
+          const answer = await request(recheckAgentIds ? { recheckAgentIds } : fresh || knownApprovalIds?.length ? {
             ...(fresh ? { fresh: true } : {}), ...(knownApprovalIds?.length ? { knownApprovalIds } : {}),
           } : undefined);
-          if (answer.status === "ready" && answer.snapshot.unsupported
+          if (recheckAgentIds && lastReady) {
+            if (answer.status !== "ready" || answer.snapshot.unsupported) throw new Error("Question recheck is unavailable");
+            const merged = mergeUnansweredRecheck(lastReady, answer.snapshot, recheckAgentIds);
+            lastRecheckAt = answer.snapshot.generatedAt ?? lastRecheckAt;
+            lastReady = { ...lastReady, ...merged };
+            next = { ...lastReady, stale: fullRefreshFailed };
+          } else if (answer.status === "ready" && lastRecheckAt !== undefined
+            && answer.snapshot.generatedAt !== undefined && answer.snapshot.generatedAt < lastRecheckAt) {
+            // A reused full answer may predate the targeted updates this page already holds.
+            schedule(Date.now() - startedAt);
+            return;
+          } else if (answer.status === "ready" && answer.snapshot.unsupported
             && answer.snapshot.permissions === undefined) {
             next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
           } else if (answer.status === "ready") {
@@ -180,6 +202,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
           next = { status: "error", rows: [], unchecked: [], directoryPartial: false, stale: false };
         }
         if (session.stopped) return;
+        if (!recheckAgentIds) fullRefreshFailed = next.status === "error";
         // A failed refresh keeps the last good rows but marks them stale, so the block can say
         // it may not be current; the next tick retries.
         if (next.status === "error" && lastReady) {
@@ -187,30 +210,41 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         } else {
           input.publish(next);
         }
-        schedule(Date.now() - startedAt);
+        if (!recheckAgentIds) schedule(Date.now() - startedAt);
       };
 
-      const run = (fresh = false): Promise<void> => {
+      const run = (fresh = false, recheckAgentIds?: string[]): Promise<void> => {
         if (session.stopped) return Promise.resolve();
         if (inFlight) {
           freshQueued ||= fresh;
           return inFlight;
         }
-        if (session.timer !== null) currentTimers().clear(session.timer);
-        session.timer = null;
-        const next = read(fresh).finally(() => {
+        if (!recheckAgentIds) {
+          if (session.timer !== null) currentTimers().clear(session.timer);
+          session.timer = null;
+        }
+        const next = read(fresh, recheckAgentIds).finally(() => {
           inFlight = undefined;
           settleReady();
-          if (freshQueued) {
+          if (freshQueued || pollQueued) {
+            const nextFresh = freshQueued;
             freshQueued = false;
-            return run(true);
+            pollQueued = false;
+            return run(nextFresh);
           }
         });
         inFlight = next;
         return next;
       };
       const refresh = () => run(true);
+      const recheck = async (agentIds: readonly string[]): Promise<void> => {
+        while (inFlight) await inFlight;
+        if (session.stopped || !lastReady) return;
+        const targets = uncheckedRecheckIds(lastReady.unchecked, agentIds);
+        if (targets.length > 0) await run(false, targets);
+      };
       refreshActive = refresh;
+      recheckActive = recheck;
 
       // The block is hidden while this empty reading snapshot is published.
       input.publish(emptyUnansweredSnapshot());
@@ -220,15 +254,18 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         stop() {
           stopSession(session);
           if (refreshActive === refresh) refreshActive = undefined;
+          if (recheckActive === recheck) recheckActive = undefined;
           if (active === session) active = null;
         },
       };
     },
     refresh: () => refreshActive?.() ?? Promise.resolve(),
+    recheckUnchecked: (agentIds: readonly string[]) => recheckActive?.(agentIds) ?? Promise.resolve(),
     stop() {
       if (active) stopSession(active);
       active = null;
       refreshActive = undefined;
+      recheckActive = undefined;
     },
   };
 }

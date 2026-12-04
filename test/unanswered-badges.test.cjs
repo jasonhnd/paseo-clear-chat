@@ -396,6 +396,113 @@ test("a partial answer never zeroes the previous count", async () => {
   store.stop();
 });
 
+test("a scoped recheck updates shared counts without clearing approvals or the full directory warning", async t => {
+  const permissions = [{ agentId: "approval", workspaceId: "w1" }];
+  const calls = [];
+  const answers = [
+    ANSWER([ROW("keep"), ROW("cleared")], {
+      unchecked: [{ agentId: "cleared", title: "Cleared" }, { agentId: "new", title: "New" }, { agentId: "missing", title: "Missing" }],
+      permissions, directoryPartial: true,
+    }),
+    ANSWER([ROW("new", 5), ROW("unrelated")], {
+      checkedConversations: ["new", "cleared", "unrelated"],
+      listedConversations: ["new", "cleared", "unrelated"],
+      directoryPartial: true,
+    }),
+    new Error("recheck failed"),
+    ANSWER([], { listedConversations: [] }),
+  ];
+  let listings = 0;
+  const { store } = createStore({
+    request: async input => {
+      calls.push(input);
+      const answer = answers.shift();
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+    agents: { list: async () => {
+      listings += 1;
+      return { entries: ["keep", "new", "cleared"].map(id => ({ agent: { id, workspaceId: "w1" } })) };
+    } },
+  });
+  t.after(store.stop);
+  await store.start();
+  await store.recheckUnchecked(["cleared", "new", "missing", "keep"]);
+  const updated = store.getSnapshot();
+  assert.deepEqual(updated.rows.map(row => row.agentId), ["keep", "new"]);
+  assert.deepEqual(updated.unchecked.map(row => row.agentId), ["missing"], "omission from a partial retry cannot clear a target");
+  assert.deepEqual(updated.permissions, permissions);
+  assert.equal(updated.directoryPartial, true);
+  assert.equal(badges.countUnansweredQuestions(updated.rows, updated.workspaces, updated.permissions).byWorkspace.get("w1"), 3);
+
+  await store.recheckUnchecked(["missing", "keep"]);
+  assert.deepEqual(store.getSnapshot().rows, updated.rows);
+  assert.deepEqual(store.getSnapshot().unchecked, updated.unchecked);
+  assert.equal(store.getSnapshot().stale, true);
+  await store.recheckUnchecked(["missing"]);
+  assert.deepEqual(store.getSnapshot().unchecked, [], "a complete retry can rule out an omitted target");
+  assert.equal(store.getSnapshot().directoryPartial, true, "a good subset does not settle the full directory");
+  await store.recheckUnchecked(["keep", "missing"]);
+
+  assert.deepEqual(calls, [
+    undefined,
+    { recheckAgentIds: ["cleared", "new", "missing"] },
+    { recheckAgentIds: ["missing"] },
+    { recheckAgentIds: ["missing"] },
+  ]);
+  assert.equal(listings, 1, "the client does not remap the agent directory for a targeted recheck");
+});
+
+test("a recheck requested during a poll retries only the clicked IDs still unchecked after that poll", async t => {
+  const calls = [];
+  let finishPoll;
+  const poll = new Promise(resolve => { finishPoll = resolve; });
+  const { store } = createStore({
+    request: async input => {
+      calls.push(input);
+      if (calls.length === 1) return ANSWER([], {
+        unchecked: [{ agentId: "a", title: "A" }, { agentId: "b", title: "B" }],
+      });
+      if (calls.length === 2) return poll;
+      return ANSWER([ROW("b")], { listedConversations: ["b"] });
+    },
+  });
+  t.after(store.stop);
+  await store.start();
+  const pendingPoll = store.refresh();
+  const pendingRetry = store.recheckUnchecked(["a", "b"]);
+  finishPoll(ANSWER([], {
+    checkedConversations: ["a"],
+    unchecked: [{ agentId: "b", title: "B" }, { agentId: "c", title: "C" }],
+  }));
+  await Promise.all([pendingPoll, pendingRetry]);
+  assert.deepEqual(calls, [undefined, undefined, { recheckAgentIds: ["b"] }]);
+  assert.deepEqual(store.getSnapshot().unchecked.map(row => row.agentId), ["c"]);
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["b"]);
+});
+
+test("composer discovery does not mistake an in-flight recheck for a full scan", async t => {
+  const calls = [];
+  let finishRecheck;
+  const recheck = new Promise(resolve => { finishRecheck = resolve; });
+  const { store } = createStore({
+    request: async input => {
+      calls.push(input);
+      if (calls.length === 1) return ANSWER([], { unchecked: [{ agentId: "slow", title: "Slow" }] });
+      if (input?.recheckAgentIds) return recheck;
+      return ANSWER([ROW("child")]);
+    },
+  });
+  t.after(store.stop);
+  await store.start();
+  const pendingRetry = store.recheckUnchecked(["slow"]);
+  const discovery = store.discoverChildren();
+  finishRecheck(ANSWER([], { checkedConversations: ["slow"] }));
+  await Promise.all([pendingRetry, discovery]);
+  assert.deepEqual(calls, [undefined, { recheckAgentIds: ["slow"] }, { fresh: true }]);
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["child"]);
+});
+
 // ---------------------------------------------------------------------------
 // A hidden page does not scan on a turn end, and catches up when visible.
 // ---------------------------------------------------------------------------

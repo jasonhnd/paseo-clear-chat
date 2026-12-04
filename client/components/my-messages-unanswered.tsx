@@ -35,13 +35,13 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
  * countdown or dismissal is reflected at once, and runs its own one-minute clock so the
  * wait label and its thirty-minute emphasis move while the page stays open.
  *
- * Visibility follows rule 5: rows, an unchecked conversation, a partial directory, a failed
- * read or a stale refresh draw the block. With no rows and nothing unfinished it is absent;
- * with no rows but something unfinished it is one sentence. Default is expanded with at most
- * five rows; "N more" opens the rest. The header folds the whole block.
+ * A complete empty list shows only the scan scope. With rows, the scope is behind an info
+ * toggle. An incomplete list names the unchecked conversations. Default is expanded with
+ * at most five rows; "N more" opens the rest. The header folds the whole list.
  */
 
 export const UNANSWERED_VISIBLE_ROWS = 5;
+const UNCHECKED_VISIBLE_NAMES = 3;
 const WAIT_TICK_MS = 60_000;
 
 export function formatWaitText(t: Translate, at: number, now: number = nowMs()): string | null {
@@ -162,8 +162,10 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   const [snapshot, setSnapshot] = React.useState<UnansweredSnapshot>(() => emptyUnansweredSnapshot());
   const [open, setOpen] = React.useState(true);
   const [showAll, setShowAll] = React.useState(false);
+  const [showScope, setShowScope] = React.useState(false);
+  const [rechecking, setRechecking] = React.useState(false);
   const [now, setNow] = React.useState(() => nowMs());
-  const wasVisible = React.useRef(false);
+  const hadRows = React.useRef(false);
   // Any answer-card change (draft, dismissal, countdown, send) re-renders the block at once;
   // the version is the cached snapshot `useSyncExternalStore` compares. A snooze is also a
   // preference change, so the row label follows it without waiting for the next poll.
@@ -178,21 +180,22 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   const rows = snapshot.status === "unsupported" ? [] : countableUnansweredRows(snapshot.rows);
   const approvals = snapshot.permissions ?? [];
   const waitingIds = new Set([...rows, ...approvals].map(row => row.agentId));
+  const hasRows = waitingIds.size > 0;
   const uncheckedCount = snapshot.unchecked.length;
   const partial = snapshot.directoryPartial;
   const failed = snapshot.status === "error";
   const unfinished = uncheckedCount > 0 || partial || failed;
   const stale = snapshot.stale;
-  const visible = snapshot.status !== "unsupported" && (waitingIds.size > 0 || unfinished || stale);
-  // A block that was hidden while the clock moved must show the real age on the first frame
-  // it is visible again, not the mount-time value; later frames use the one-minute state.
-  const displayNow = visible && !wasVisible.current ? nowMs() : now;
-  wasVisible.current = visible;
+  const showEmptyScope = snapshot.status === "ready" && !hasRows && !unfinished && !stale;
+  const visible = snapshot.status !== "unsupported" && (hasRows || unfinished || stale || showEmptyScope);
+  // Rows that appear after an empty list must show their real age on the first frame.
+  const displayNow = hasRows && !hadRows.current ? nowMs() : now;
+  hadRows.current = hasRows;
 
   // One slow tick keeps the waited time and its thirty-minute emphasis moving. It runs only
-  // while the block is visible, so a hidden block schedules nothing.
+  // while there are waiting rows.
   React.useEffect(() => {
-    if (!visible) return;
+    if (!hasRows) return;
     setNow(nowMs());
     const timers = currentTimers();
     let handle: unknown = null;
@@ -207,11 +210,12 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
       stopped = true;
       if (handle !== null) timers.clear(handle);
     };
-  }, [visible]);
+  }, [hasRows]);
 
   // A new answer can shrink the list below the "show all" threshold; the extra state must not
   // survive into a different set of rows.
   React.useEffect(() => { setShowAll(false); }, [snapshot.rows.length, approvals.length]);
+  React.useEffect(() => { if (!hasRows) setShowScope(false); }, [hasRows]);
 
   if (!visible) return null;
 
@@ -226,10 +230,69 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
     backgroundColor: tokens.surface1, borderWidth: 1, borderColor: tokens.borderSubtle,
   };
 
-  if (waitingIds.size === 0) {
-    // No rows and something unfinished: one sentence, no header and no list. A failed read
-    // comes first, then a stale refresh, then the count of unchecked conversations when it
-    // is known; a partial directory is the generic fallback.
+  const scopeNote = (
+    <Text testID="my-messages-unanswered-scope" style={small}>
+      {t("myMessages.unanswered.scanScope")}
+    </Text>
+  );
+  const uncheckedNames = snapshot.unchecked.slice(0, UNCHECKED_VISIBLE_NAMES);
+  const uncheckedMore = uncheckedCount - uncheckedNames.length;
+  const uncheckedDetails = uncheckedCount > 0 ? (
+    <>
+      <View testID="my-messages-unchecked-names" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline" }}>
+        <Text style={small}>{t("myMessages.unanswered.uncheckedPrefix")}</Text>
+        {uncheckedNames.map(({ agentId, title }, index) => {
+          const name = title?.trim() || t("myMessages.screenUntitled");
+          const separator = index < uncheckedNames.length - 1 ? t("myMessages.unanswered.uncheckedSeparator") : "";
+          return (
+            <View key={agentId} style={{ flexDirection: "row", alignItems: "baseline", maxWidth: "100%" }}>
+              {openAgent ? (
+                <Pressable
+                  testID="my-messages-unchecked-conversation"
+                  accessibilityRole="button"
+                  accessibilityLabel={name}
+                  accessibilityHint={t("myMessages.screenOpenHint")}
+                  onPress={() => openAgent(agentId)}
+                  style={{ flexShrink: 1, paddingVertical: compact ? 6 : 0 }}
+                >
+                  <Text numberOfLines={1} style={{ ...small, color: tokens.accent, textDecorationLine: "underline" }}>{name}</Text>
+                </Pressable>
+              ) : (
+                <Text numberOfLines={1} style={{ ...small, flexShrink: 1 }}>{name}</Text>
+              )}
+              {separator ? <Text style={small}>{separator}</Text> : null}
+            </View>
+          );
+        })}
+        {uncheckedMore > 0 ? (
+          <Text testID="my-messages-unchecked-more" style={small}>
+            {t("myMessages.unanswered.uncheckedMore", { count: uncheckedMore })}
+          </Text>
+        ) : null}
+      </View>
+      <Pressable
+        testID="my-messages-unchecked-recheck"
+        accessibilityRole="button"
+        accessibilityState={{ disabled: rechecking, busy: rechecking }}
+        disabled={rechecking}
+        style={{ ...button, alignSelf: "flex-start" }}
+        onPress={async () => {
+          if (rechecking) return;
+          setRechecking(true);
+          try {
+            await feed.recheckUnchecked(snapshot.unchecked.map(row => row.agentId));
+          } finally {
+            setRechecking(false);
+          }
+        }}
+      >
+        <Text style={small}>{t(rechecking ? "myMessages.unanswered.rechecking" : "myMessages.unanswered.recheck")}</Text>
+      </Pressable>
+    </>
+  ) : null;
+
+  if (!hasRows) {
+    // An incomplete empty list keeps the existing notice order and has no fold header.
     const notice = failed
       ? t("myMessages.unanswered.failed")
       : stale
@@ -241,13 +304,16 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
           : t("myMessages.unanswered.partial");
     return (
       <View testID="my-messages-unanswered" style={blockStyle}>
-        <Text
-          testID={stale && !failed ? "my-messages-unanswered-stale" : "my-messages-unanswered-incomplete"}
-          accessibilityRole="alert"
-          style={stale ? danger : warning}
-        >
-          {notice}
-        </Text>
+        {showEmptyScope ? scopeNote : (
+          <Text
+            testID={stale && !failed ? "my-messages-unanswered-stale" : "my-messages-unanswered-incomplete"}
+            accessibilityRole="alert"
+            style={stale ? danger : warning}
+          >
+            {notice}
+          </Text>
+        )}
+        {uncheckedDetails}
       </View>
     );
   }
@@ -269,21 +335,38 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
 
   return (
     <View testID="my-messages-unanswered" style={blockStyle}>
-      <Pressable
-        testID="my-messages-unanswered-toggle"
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        accessibilityLabel={title}
-        accessibilityHint={approvals.length > 0
-          ? open ? t("myMessages.unanswered.collapseWaiting") : t("myMessages.unanswered.expandWaiting")
-          : open ? t("myMessages.unanswered.collapse") : t("myMessages.unanswered.expand")}
-        onPress={() => setOpen(value => !value)}
-        style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: compact ? 44 : undefined }}
-      >
-        <Text style={{ ...body, fontWeight: "600", flex: 1 }} numberOfLines={1}>
-          {open ? "▾ " : "▸ "}{title}
-        </Text>
-      </Pressable>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Pressable
+          testID="my-messages-unanswered-toggle"
+          accessibilityRole="button"
+          accessibilityState={{ expanded: open }}
+          accessibilityLabel={title}
+          accessibilityHint={approvals.length > 0
+            ? open ? t("myMessages.unanswered.collapseWaiting") : t("myMessages.unanswered.expandWaiting")
+            : open ? t("myMessages.unanswered.collapse") : t("myMessages.unanswered.expand")}
+          onPress={() => {
+            setOpen(value => !value);
+            setShowScope(false);
+          }}
+          style={{ flex: 1, justifyContent: "center", minHeight: compact ? 44 : undefined }}
+        >
+          <Text style={{ ...body, fontWeight: "600" }} numberOfLines={1}>
+            {open ? "▾ " : "▸ "}{title}
+          </Text>
+        </Pressable>
+        {open ? (
+          <Pressable
+            testID="my-messages-unanswered-scope-toggle"
+            accessibilityRole="button"
+            accessibilityLabel={t("myMessages.unanswered.scanScopeLabel")}
+            accessibilityState={{ expanded: showScope }}
+            onPress={() => setShowScope(value => !value)}
+            style={{ alignItems: "center", justifyContent: "center", minWidth: compact ? 44 : 24, minHeight: compact ? 44 : 24 }}
+          >
+            <Text style={{ ...small, fontWeight: "600" }}>?</Text>
+          </Pressable>
+        ) : null}
+      </View>
       {open ? (
         <>
           <View style={{ gap: 6 }}>
@@ -413,6 +496,8 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
               {t("myMessages.unanswered.partial")}
             </Text>
           ) : null}
+          {uncheckedDetails}
+          {showScope ? scopeNote : null}
         </>
       ) : null}
     </View>
