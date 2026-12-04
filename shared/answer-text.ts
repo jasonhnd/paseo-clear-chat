@@ -32,9 +32,12 @@
  *   ledger's whitespace (space, tab, the ideographic space U+3000, newlines); a
  *   nonbreaking space is not a separator, so `１Ａ\u00A0２Ｂ` stays unselected while the
  *   ledger keeps Q1 and the rest as its note. A conservative run is an answer shape
- *   only when this tokenizer restores the whole message. Leftover text (`1A,C hello`,
- *   `1A,C 2B hello`) is not an answer shape, and a prefix run cannot lock an empty
- *   card.
+ *   only when this tokenizer restores the whole message. A run starts only at a token
+ *   boundary (the start, a card gap, or the comma before the next question number), and
+ *   every extra letter must be one the question offers; with no such run, main's two
+ *   shape checks answer (`1A, D 2B` stays a shape through its later `2B`). Leftover text
+ *   (`1A,C hello`, `1A,C 2B hello`) is not an answer shape, and a prefix run cannot lock
+ *   an empty card.
  * - A note in parentheses uses main's depth scan (a backslash is an ordinary character).
  *   The formatter escapes a note only when its parentheses are unbalanced, and the reader
  *   decodes that form only when it closes later than main's scan and re-encodes to the
@@ -375,6 +378,23 @@ export function containsMultipleRun(text: string): boolean {
 }
 
 /**
+ * A conservative run this card can actually restore. The run must start at a token
+ * boundary (the start, a card gap, or the comma before another question number), and
+ * every extra letter must be one the question offers. Main's shape check still answers
+ * for a comma that only introduces prose (`1A, D 2B` when D is not an option).
+ */
+function containsCardMultipleRun(text: string, questions: readonly CardQuestionRef[]): boolean {
+  const value = foldFullWidth(text.trim()).toUpperCase();
+  for (let start = 0; start < value.length; start += 1) {
+    const before = start === 0 ? undefined : value[start - 1];
+    if (before !== undefined && !isCardGap(before) && before !== ",") continue;
+    const token = readCardToken(value, start, questions);
+    if (token && token.letters.length > 1) return true;
+  }
+  return false;
+}
+
+/**
  * Main's answer-shape test, byte for byte, for every message without a recognized
  * multiple run. A run is an answer shape only when `questions` are supplied and this
  * tokenizer restores the whole message, so on a card `1A,C 2B hello` stays ordinary chat
@@ -382,11 +402,12 @@ export function containsMultipleRun(text: string): boolean {
  * a card's option list the run rule does not apply and main's two checks answer.
  */
 export function containsAnswerShape(text: string, questions?: readonly CardQuestionRef[]): boolean {
-  if (questions !== undefined && questions.length > 0 && containsMultipleRun(text)) {
-    return Object.keys(matchCardChoices(text, questions)).length > 0;
+  const refs = questions !== undefined && questions.length > 0 ? questions : undefined;
+  if (refs && containsCardMultipleRun(text, refs)) {
+    return Object.keys(matchCardChoices(text, refs)).length > 0;
   }
   const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
   if (/^(?:[A-Z]?\d+[A-H](?:\s+|$))+/i.test(firstLine.trim())) return true;
   if (text.split(/\s+/).some(raw => /^[A-Z]?[0-9]+[A-H]$/i.test(raw.replace(/^[.,;:!?()[\]"']+|[.,;:!?()[\]"']+$/g, "")))) return true;
-  return questions !== undefined && questions.length > 0 && Object.keys(matchCardChoices(text, questions)).length > 0;
+  return refs !== undefined && Object.keys(matchCardChoices(text, refs)).length > 0;
 }

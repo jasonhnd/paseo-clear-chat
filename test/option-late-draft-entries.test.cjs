@@ -96,6 +96,19 @@ const rows = [
     },
   },
   {
+    name: "turning Multiple off while no letter is chosen",
+    agent: "n",
+    act(s) {
+      s.toggleMulti("n", 0, 10);
+    },
+    draft: { choices: { 0: "A,C", 1: "A" }, multi: { 0: true } },
+    check(card) {
+      assert.equal(card.choices[0], undefined, "a late draft must not paint the run back");
+      assert.notEqual(card.multi[0], true, "the switch stays off");
+      assert.equal(card.choices[1], "A", "an untouched question is still restored");
+    },
+  },
+  {
     name: "turning Multiple off",
     agent: "m",
     act(s) {
@@ -153,6 +166,45 @@ const rows = [
     },
   },
 ];
+
+test("a failed draft read and an ordinary message keep the saved answer for Continue", async t => {
+  const h = createToolHarness("web", { width: 390, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  let blocked = false;
+  const drafts = new Map();
+  s.setAnswerDraftStore({
+    read: key => { if (blocked) throw new Error("draft write in flight"); return drafts.get(key); },
+    write: (key, value) => { drafts.set(key, value); },
+    clear: key => { drafts.delete(key); },
+  });
+  t.after(() => s.setAnswerDraftStore(null));
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  s.publishAssistantReply("lost", { at: 10, text: reply });
+  s.choose("lost", 0, "A", 10);
+  await sleep(450); // the card's 400 ms draft write
+  assert.deepEqual(drafts.get(s.answerDraftKey("lost", 10))?.choices, { 0: "A" });
+
+  blocked = true;
+  s.publishUserMessage("lost", 11, "hello");
+  let card = s.getOptionSessionAt("lost", 10);
+  assert.equal(card.followupStatus, "unsafe");
+  assert.equal(card.readOnly, true);
+  assert.equal(card.choices[0], "A", "the local snapshot survives the unread state");
+
+  blocked = false;
+  s.publishAssistantReply("lost", { at: 12, text: "later" });
+  card = s.getOptionSessionAt("lost", 10);
+  assert.equal(card.followupStatus, "waiting");
+  assert.equal(card.choices[0], "A", "the saved answer is still in the card");
+
+  assert.equal(await s.resumeAnswerDraft("lost", 10), true);
+  card = s.getOptionSessionAt("lost", 10);
+  assert.equal(card.readOnly, false);
+  assert.equal(card.choices[0], "A", "Continue opens with the answer the draft still holds");
+  assert.deepEqual(drafts.get(s.answerDraftKey("lost", 10))?.choices, { 0: "A" });
+});
 
 test("a late draft cannot paint back any question the reader cleared or rewrote", t => {
   const f = fixture(t);

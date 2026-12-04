@@ -145,7 +145,7 @@ test("an unreadable draft store hides the card but keeps its answer for a later 
   const unread = f.session.getOptionSessionAt("a", 10);
   assert.equal(unread.followupStatus, "unsafe");
   assert.equal(unread.readOnly, true);
-  assert.deepEqual(unread.choices, {}, "the unreadable state keeps the legacy presentation, not an unsent selection");
+  assert.deepEqual(unread.choices, { 0: "B" }, "the local snapshot survives the unreadable state");
   assert.equal(f.pill.currentPillCard("a"), null, "the unreadable state offers no composer button");
   await f.controller.refresh();
   assert.equal(f.registrations.length, 0);

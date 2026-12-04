@@ -51,6 +51,24 @@ export function popoverCardMaxHeight(windowHeight: number): number {
 }
 
 /**
+ * Question labels for the compact unanswered line. A consecutive run of three or more
+ * becomes one range (`Q2–Q6`); anything else stays a short list. More than two pieces
+ * fall back to a count in the caller, so a narrow footer never truncates an ID.
+ */
+function unansweredQuestionRanges(numbers: readonly number[]): string[] {
+  const sorted = [...new Set(numbers)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  for (let start = 0; start < sorted.length;) {
+    let end = start;
+    while (end + 1 < sorted.length && sorted[end + 1] === sorted[end]! + 1) end += 1;
+    if (end - start + 1 >= 3) parts.push(`Q${sorted[start]}–Q${sorted[end]}`);
+    else for (let index = start; index <= end; index += 1) parts.push(`Q${sorted[index]}`);
+    start = end + 1;
+  }
+  return parts;
+}
+
+/**
  * The Recommended badge sits on a tinted accent background. On dark themes the
  * accent itself falls below 4.5:1 against that tint, so the badge uses the host
  * foreground there. Light themes keep the accent exactly as before.
@@ -654,9 +672,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const draftReady = customOpen && customConfirmed === undefined && !!session.customDrafts[index]?.trim();
   const sendDisabled = disabled || (answer === null && !draftReady);
   const number = (i: number) => questionNumber(session.set, i);
-  // A partial send needs at least one answer and at least one open question. The note names
-  // the open questions so the reader sees, before pressing, what the agent will not get.
-  const unansweredList = unansweredQuestionNumbers(agentId, at).map(n => `Q${n}`).join(", ");
+  // The compact line names only the open questions. More than two pieces (after
+  // consecutive ranges are folded) become a count so the one-line footer never clips.
+  const unansweredNumbers = unansweredQuestionNumbers(agentId, at);
+  const unansweredRanges = unansweredQuestionRanges(unansweredNumbers);
+  const unansweredList = unansweredRanges.join(t("answerCard.questionListSeparator"));
+  const partialNoteText = unansweredRanges.length > 2
+    ? t("answerCard.partialNoteMany", { count: unansweredNumbers.length })
+    : t("answerCard.partialNote", { questions: unansweredList });
+  const partialNoteFullText = t("answerCard.partialNoteFull", { note: partialNoteText });
   const partialCapable = !readOnly && !session.sending && session.sendState !== "sending" && status !== "running" && answeredCount > 0 && missing !== null;
   const partialAvailable = partialCapable && !holding;
   const firstCustomIndex = session.set.questions.findIndex((_, i) => session.customConfirmed[i] !== undefined);
@@ -1070,9 +1094,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
           {!readOnly && !session.sending && session.sendState !== "sending" && !holding ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
           </>;
-          if (!pinnedPopover) return <View testID="option-tabs" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>{tabs}</View>;
-          // A long card can name twelve questions; wrapped tabs would eat the whole card, so in
-          // the popover the tab strip keeps one row and scrolls sideways instead.
+          // A long card can name twelve questions; wrapped tabs would eat the whole card, so
+          // the tab strip keeps one row and scrolls sideways on every surface.
           return <ScrollView horizontal testID="option-tabs" showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0, maxHeight: 36 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{tabs}</ScrollView>;
         })()}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
@@ -1175,10 +1198,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           <Text style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>
         </Pressable> : null;
         // The confirmation strip names the questions that stay unanswered in one line. The
-        // ellipsis is visual only; the full sentence stays on the label for screen readers.
-        // It stays visible during the countdown too, so the reader can still take the send back.
-        const partialNoteText = t("answerCard.partialNote", { questions: unansweredList, count: session.set.questions.length - answeredCount });
-        const partialNote = partialCapable ? <Text testID="option-partial-note" numberOfLines={1} ellipsizeMode="tail" accessibilityLabel={partialNoteText} style={{ ...muted, lineHeight: tokens.fs(16) }}>{partialNoteText}</Text> : null;
+        // visible text is only that short list; the full explanation stays on the label for
+        // screen readers. It stays visible during the countdown too, so the reader can
+        // still take the send back.
+        const partialNote = partialCapable ? <Text testID="option-partial-note" numberOfLines={1} ellipsizeMode="tail" accessibilityLabel={partialNoteFullText} style={{ ...muted, lineHeight: tokens.fs(16) }}>{partialNoteText}</Text> : null;
         const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
         const hint = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined) ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight, minHeight: hintHeight, fontFamily: customOpen && customConfirmed === undefined ? tokens.fontUi : tokens.fontMono, flexShrink: 1 }}>{customOpen && customConfirmed === undefined
           ? t("answerCard.hintCustom")

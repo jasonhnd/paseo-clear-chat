@@ -8,6 +8,8 @@ const repositoryRoot = resolve(__dirname, "..");
 const mainSnapshot = require("./legacy-main-snapshot.json");
 const modules = createTsModules();
 const ledger = modules.load(join(repositoryRoot, "shared/decision-ledger.ts"));
+const answerText = modules.load(join(repositoryRoot, "shared/answer-text.ts"));
+const questionSets = modules.load(join(repositoryRoot, "shared/option-questions.ts"));
 const history = modules.load(join(repositoryRoot, "client/option-custom-history.ts"));
 const optionQuestions = modules.load(join(repositoryRoot, "client/option-questions.ts"));
 
@@ -67,7 +69,7 @@ test("answers without a multi-letter run keep main's ledger and card result", t 
   const h = createToolHarness("web", { width: 390, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
-  assert.equal(mainSnapshot.length, 37);
+  assert.equal(mainSnapshot.length, 38);
   mainSnapshot.forEach((row, index) => {
     const reply = replies[row.card];
     const at = 1000 + index * 10;
@@ -75,6 +77,13 @@ test("answers without a multi-letter run keep main's ledger and card result", t 
     s.publishAssistantReply(agent, { at, text: reply });
     s.publishUserMessage(agent, at + 1, row.text);
     const session = s.getOptionSessionAt(agent, at);
+    const refs = questionSets.parseOptionQuestions(reply).questions.map((question, i) => ({
+      identifier: String(question.number ?? i + 1).toUpperCase(),
+      letters: question.options.map(option => option.letter),
+    }));
+    if (row.shape !== undefined) {
+      assert.equal(answerText.containsAnswerShape(row.text, refs), row.shape, `${row.text} shape`);
+    }
     const rows = ledger.decisionsFromExchange({ replyText: reply, messageText: row.text, at: 1, agentId: "a", title: null, messageId: null });
     const decoded = history.parseCustomAnswerHistory(optionQuestions.parseOptionQuestions(reply), row.text);
     const head = {

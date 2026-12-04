@@ -351,6 +351,9 @@ export function __testPendingDraftReadCount(): number {
 /** Questions the reader has edited, so a late draft must not overwrite that question. */
 const clearedDraftChoices = new Map<string, Set<number>>();
 
+/** Cards whose draft this client has read or written, so a later failed read is transient. */
+const savedDraftCards = new Set<string>();
+
 /** Remember that the reader now owns this question's answer and switch. */
 function markQuestionEdited(agentId: string, at: number, questionIndex: number): void {
   const key = answerDraftKey(agentId, at);
@@ -411,7 +414,11 @@ function restoreDraft(agentId: string, at: number): boolean {
     return false;
   }
   pendingDraftReads.delete(key);
-  if (inspected.kind !== "valid") return false;
+  if (inspected.kind !== "valid") {
+    savedDraftCards.delete(key);
+    return false;
+  }
+  savedDraftCards.add(key);
   const merged = mergeDraft(session, inspected.value, clearedDraftChoices.get(key));
   const resumed = inspected.value.resumed === true;
   if (!merged && !resumed) return false;
@@ -516,8 +523,8 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
       void (async () => {
         try {
           if (draftStore !== store) { settle(false); return; }
-          if (session.readOnly && !sentAnswer) await store.clear?.(key);
-          else await store.write(key, draft);
+          if (session.readOnly && !sentAnswer) { await store.clear?.(key); savedDraftCards.delete(key); }
+          else { await store.write(key, draft); savedDraftCards.add(key); }
           settle(true);
         } catch { settle(false); }
         finally { if (draftTimers.get(key) === entry) draftTimers.delete(key); }
@@ -957,7 +964,11 @@ function reconcileAnswers(agentId: string): boolean {
             continue;
           }
           const { status } = inspectFollowup(agentId, at);
-          sessions.set(at, { ...session, ...(status === "waiting" ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null });
+          // A store that threw is not "no draft": keep the local snapshot so a later
+          // successful read can resume it instead of opening Continue on an empty card.
+          // A host without a draft store keeps the legacy blank presentation.
+          const keepLocal = status === "waiting" || (status === "unsafe" && savedDraftCards.has(answerDraftKey(agentId, at)));
+          sessions.set(at, { ...session, ...(keepLocal ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null });
           changed = true;
           continue;
         }
@@ -1118,11 +1129,11 @@ export function toggleMulti(agentId: string, questionIndex: number, at?: number)
     const choices = { ...snapshot.choices };
     if (on) {
       const chosen = choiceLetters(choices[questionIndex] ?? "");
-      if (chosen.length > 1) {
-        choices[questionIndex] = chosen[0]!;
-        markQuestionEdited(agentId, snapshot.at, questionIndex);
-      }
+      if (chosen.length > 1) choices[questionIndex] = chosen[0]!;
     }
+    // The switch is an edit even when there is no local letter to trim: a draft saved
+    // before the reader turned Multiple off must not restore the run and turn it on.
+    markQuestionEdited(agentId, snapshot.at, questionIndex);
     return { ...snapshot, multi, choices };
   }, at);
 }
@@ -1157,9 +1168,9 @@ export function confirmCustom(agentId: string, questionIndex: number, at?: numbe
     if (!draft.trim()) {
       result = "blank";
       if (snapshot.customConfirmed[questionIndex] === undefined) return snapshot;
-      const customConfirmed = { ...snapshot.customConfirmed };
-      delete customConfirmed[questionIndex];
-      return { ...snapshot, customConfirmed };
+      // Leaving a confirmed written answer blank is the same edit as clearing it: the
+      // synthetic letter goes too, and a late draft must not paint it back.
+      return clearQuestion(snapshot, agentId, questionIndex);
     }
     result = "confirmed";
     markQuestionEdited(agentId, snapshot.at, questionIndex);

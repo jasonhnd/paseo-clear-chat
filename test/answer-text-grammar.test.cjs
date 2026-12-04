@@ -262,6 +262,34 @@ test("a comma run is an answer shape only when the tokenizer restores the whole 
   assert.deepEqual(answer.matchCardChoices("１Ａ ２Ｂ", offered), { 0: "A", 1: "B" });
 });
 
+test("a comma before a non-offered letter keeps main's answer shape", () => {
+  // Main's second check reads the later `2B`; the new run rule must not suppress it
+  // just because the comma prose after the first letter is not a valid multiple answer.
+  const offered = [
+    { identifier: "1", letters: ["A", "B", "C"] },
+    { identifier: "2", letters: ["A", "B"] },
+  ];
+  const one = [{ identifier: "1", letters: ["A", "B", "C"] }];
+  for (const [text, refs, expected] of [
+    ["1A, D 2B", offered, true],
+    ["1A, D 2B hello", offered, true],
+    ["1A, D 2B (note)", offered, true],
+    ["1A, D", offered, true],
+    ["1A, D 2B", one, true],
+    ["1A, D 2B", [{ identifier: "1", letters: ["A", "B", "C", "D"] }, { identifier: "2", letters: ["A", "B"] }], true],
+  ]) {
+    assert.equal(answer.containsAnswerShape(text, refs), expected, text);
+  }
+});
+
+test("a run inside a word or a note is not an answer shape", () => {
+  const offered = [{ identifier: "1", letters: ["A", "B", "C"] }];
+  // No token boundary before the digit, and the offered letter check keeps a note
+  // from turning into a run.
+  assert.equal(answer.containsAnswerShape("Q1A,C", offered), false);
+  assert.equal(answer.containsAnswerShape("(1A,C)", offered), false);
+});
+
 test("a comma run with trailing prose leaves a saved draft resumable", t => {
   const h = createToolHarness("web", { width: 390, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
   t.after(() => { h.unmount(); h.dispose(); });

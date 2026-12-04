@@ -852,5 +852,24 @@
     "custom": {},
     "readOnly": true,
     "history": null
+  },
+  {
+    "card": "plain",
+    "text": "1A, D 2B",
+    "multi": true,
+    "ledger": [
+      {
+        "q": 1,
+        "letter": "A",
+        "letters": null,
+        "note": "D 2B"
+      }
+    ],
+    "choices": {},
+    "notes": {},
+    "custom": {},
+    "readOnly": true,
+    "history": null,
+    "shape": true
   }
 ]

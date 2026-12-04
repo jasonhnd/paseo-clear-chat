@@ -22,6 +22,32 @@ B No
 
 Reply with a letter for each.`;
 
+const sixReply = `1) Which storage?
+A Server
+B File
+
+2) Which region?
+A Tokyo
+B Osaka
+
+3) Ship now?
+A Yes
+B No
+
+4) Which window?
+A Morning
+B Evening
+
+5) Who signs?
+A Me
+B Bot
+
+6) Which channel?
+A Email
+B Chat
+
+Reply with a letter for each.`;
+
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const inside = (h, root, id) => h.nodes(root, node => node.props.testID === id)[0];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -52,14 +78,14 @@ test("the partial button appears only between one answer and all of them", t => 
   assert.equal(partial.props.style[0].backgroundColor, undefined, "the secondary exit carries no fill");
   assert.equal(partial.props.style[0].borderWidth, undefined, "and no outline of its own");
   assert.equal(partial.props.style[0].borderRadius, undefined, "it is a text button, not a boxed control");
-  assert.match(h.text(byId(h, tree, "option-partial-note")), /Unanswered: Q2, Q3/);
+  assert.equal(h.text(byId(h, tree, "option-partial-note")), "Not answered: Q2, Q3");
   assert.match(h.text(byId(h, tree, "option-send")), /Choose an answer for Q2/, "Send still names the open question");
   assert.equal(byId(h, tree, "option-send").props.disabled, true);
 
   s.choose("a", 2, "B");
   tree = draw();
   assert.equal(h.text(byId(h, tree, "option-send-answered")), "Send answered (2/3)");
-  assert.match(h.text(byId(h, tree, "option-partial-note")), /Unanswered: Q2\./);
+  assert.equal(h.text(byId(h, tree, "option-partial-note")), "Not answered: Q2");
 
   s.choose("a", 1, "A");
   tree = draw();
@@ -88,7 +114,7 @@ test("the footer keeps both send actions on one row and the unanswered note on o
   assert.ok(note, "the unanswered note is still shown in the answered state");
   assert.equal(note.props.numberOfLines, 1, "a wrapped note would grow the footer again");
   assert.equal(note.props.ellipsizeMode, "tail");
-  assert.match(note.props.accessibilityLabel, /Only the questions you answered are sent/, "the full sentence stays available to screen readers");
+  assert.equal(note.props.accessibilityLabel, "Not answered: Q2, Q3. Only the questions you answered are sent.", "the full sentence stays available to screen readers");
   assert.equal(byId(h, tree, "option-progress"), undefined, "the secondary button carries the count in the answered state");
 
   // Compact sheet: the same single-row block, without a separate note line.
@@ -207,13 +233,61 @@ test("a partial answer keeps the note out of the message and in the ledger", t =
   assert.equal(rows[1].note, "before friday");
 });
 
-test("every locale names the partial send and the open questions", () => {
-  for (const locale of ["en", "zh-CN", "ja"]) {
+test("every locale names the partial send, the open questions and the full screen-reader line", () => {
+  const expected = {
+    en: {
+      sendAnswered: "Send answered ({{chosen}}/{{total}})",
+      partialNote: "Not answered: {{questions}}",
+      partialNoteMany: "Not answered: {{count}} questions",
+      partialNoteFull: "{{note}}. Only the questions you answered are sent.",
+      questionListSeparator: ", ",
+    },
+    "zh-CN": {
+      sendAnswered: "先发已答的（{{chosen}}/{{total}}）",
+      partialNote: "未答：{{questions}}",
+      partialNoteMany: "未答：{{count}} 题",
+      partialNoteFull: "{{note}}。只发送已答的题。",
+      questionListSeparator: "、",
+    },
+    ja: {
+      sendAnswered: "回答済みを送信（{{chosen}}/{{total}}）",
+      partialNote: "未回答：{{questions}}",
+      partialNoteMany: "未回答：{{count}} 問",
+      partialNoteFull: "{{note}}。回答済みの質問だけを送信します。",
+      questionListSeparator: "、",
+    },
+  };
+  for (const [locale, keys] of Object.entries(expected)) {
     const card = require(`../client/locales/${locale}.json`).answerCard;
-    assert.match(card.sendAnswered, /\{\{chosen\}\}\/\{\{total\}\}/, `${locale} sendAnswered`);
-    assert.match(card.partialNote, /\{\{questions\}\}/, `${locale} partialNote`);
+    for (const [key, value] of Object.entries(keys)) assert.equal(card[key], value, `${locale} ${key}`);
+    assert.doesNotMatch(card.sendAnswered, /\{\{questions\}\}/, `${locale} sendAnswered carries the count`);
   }
-  assert.equal(require("../client/locales/en.json").answerCard.sendAnswered, "Send answered ({{chosen}}/{{total}})");
-  assert.equal(require("../client/locales/zh-CN.json").answerCard.sendAnswered, "先发已答的（{{chosen}}/{{total}}）");
-  assert.equal(require("../client/locales/ja.json").answerCard.sendAnswered, "回答済みを送信（{{chosen}}/{{total}}）");
+});
+
+test("the three locales show only the short unanswered line and keep the explanation off it", t => {
+  for (const [locale, text] of [["en", "Not answered: Q2, Q3"], ["zh-CN", "未答：Q2、Q3"], ["ja", "未回答：Q2、Q3"]]) {
+    const h = createToolHarness("web", { width: 390, locale, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
+    t.after(() => { h.unmount(); h.dispose(); });
+    const s = h.load("client/option-session.ts");
+    const Card = h.load("client/components/option-card.tsx").OptionCard;
+    s.publishAssistantReply("a", { at: 10, text: reply });
+    s.choose("a", 0, "A");
+    const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens } });
+    const note = byId(h, tree, "option-partial-note");
+    assert.equal(h.text(note), text, locale);
+    assert.doesNotMatch(h.text(note), /agent|由 agent|agent が/, `${locale} makes no promise about the agent`);
+    assert.match(note.props.accessibilityLabel, /Q2/, `${locale} label still names the open questions`);
+  }
+});
+
+test("five consecutive open questions compress to a range that stays short", t => {
+  const h = createToolHarness("web", { width: 390, locale: "en", agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const Card = h.load("client/components/option-card.tsx").OptionCard;
+  s.publishAssistantReply("a", { at: 10, text: sixReply });
+  s.choose("a", 0, "A");
+  const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens } });
+  assert.equal(h.text(byId(h, tree, "option-partial-note")), "Not answered: Q2–Q6");
+  assert.equal(h.text(byId(h, tree, "option-send-answered")), "Send answered (1/6)");
 });
