@@ -178,6 +178,7 @@
     "receiptCanceled": "キャンセル済み",
     "lastTime": "前回（{{date}}、「{{title}}」）：{{letter}} — {{text}}",
     "lastTimeDifferent": "前回と違う選択です",
+    "lastTimeReuse": "前回の{{letter}}を使う",
     "lastTimeExpand": "前回の質問と選択肢を表示",
     "lastTimeCollapse": "前回の質問と選択肢を閉じる",
     "lastTimeQuestion": "前回の質問",

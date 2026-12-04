@@ -1361,6 +1361,23 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
   }, at);
 }
 
+/** Fill one open question in a single edit, without toggling letters or advancing the card. */
+export function reuseOptionAnswer(agentId: string, questionIndex: number, letters: readonly string[], at: number): void {
+  update(agentId, snapshot => {
+    const question = snapshot.set.questions[questionIndex];
+    if (isCardLocked(snapshot) || snapshot.dismissed || snapshot.superseded || snapshot.activeQuestion !== questionIndex
+      || snapshot.choices[questionIndex] !== undefined || snapshot.customConfirmed[questionIndex] !== undefined
+      || !question || !letters.length || !letters.every(letter => question.options.some(option => option.letter === letter))) return snapshot;
+    markQuestionEdited(agentId, snapshot.at, questionIndex);
+    return {
+      ...snapshot,
+      choices: { ...snapshot.choices, [questionIndex]: [...letters].sort().join(",") },
+      multi: letters.length > 1 ? { ...snapshot.multi, [questionIndex]: true } : snapshot.multi,
+      customOpen: { ...snapshot.customOpen, [questionIndex]: false },
+    };
+  }, at);
+}
+
 /**
  * Switch one question between a single answer and several. Turning Multiple off keeps the
  * first chosen letter, so the card never holds an answer its own radio layout cannot show.

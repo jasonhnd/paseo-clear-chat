@@ -5,12 +5,13 @@ import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { useLastDecisions } from "../last-decision";
+import { mapRecalledLetters } from "../../shared/decision-recall";
 import { useDecisionsForAgent } from "../decisions-for-agent";
 import { ConversationDecisions } from "./conversation-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
@@ -1000,6 +1001,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const customConfirmed = session.customConfirmed[index];
     const multi = session.multi[index] === true;
     const chosenLetters = choiceLetters(session.choices[index] ?? "");
+    const previous = previousDecisions.get(index);
+    const recalled = previous ? mapRecalledLetters(previous, question.options) : null;
+    const sameChoice = customConfirmed === undefined && recalled !== null
+      && recalled.length === chosenLetters.length && recalled.every(letter => chosenLetters.includes(letter));
+    const reuse = !disabled && recalled && customConfirmed === undefined && (!chosenLetters.length || sameChoice) ? () => {
+      const current = getOptionSessionAt(agentId, at);
+      if (current?.set !== session.set || (!current.resumed && !getOptionSession(agentId, at)) || (queue && !queue.isCurrent())) return;
+      reuseOptionAnswer(agentId, index, recalled, at);
+    } : undefined;
     const multiToggle = readOnly
       ? (multi ? <Text testID={measure ? undefined : "option-multi-flag"} style={muted}>{t("answerCard.multiple")}</Text> : null)
       : <Pressable {...focusProps("option-multi-toggle")} testID={measure ? undefined : "option-multi-toggle"} accessibilityRole="checkbox" accessibilityState={{ checked: multi, disabled }} accessibilityLabel={t("answerCard.multiple")} disabled={disabled} onPress={() => toggleMulti(agentId, index, at)} style={[{ minHeight: queue ? 44 : 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: multi ? tokens.accent : tokens.border, backgroundColor: multi ? tokens.accentBg : "transparent" }, focusStyle("option-multi-toggle")]}>
@@ -1011,12 +1021,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1 }}>{question.text}</Text>
             {multiToggle}
           </View>
-          {previousDecisions.get(index) ? (
+          {previous ? (
             <LastDecisionHint
-              match={previousDecisions.get(index)!}
-              chosenText={session.choices[index] === undefined || session.customConfirmed[index] !== undefined
+              match={previous}
+              chosenText={!chosenLetters.length || customConfirmed !== undefined || sameChoice
                 ? undefined
                 : chosenLetters.map(letter => question.options.find(option => option.letter === letter)?.text).filter((text): text is string => !!text).join("; ")}
+              onReuse={reuse}
               tokens={tokens}
             />
           ) : null}
