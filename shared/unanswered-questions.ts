@@ -2,6 +2,8 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { questionTitles } from "./decision-ledger";
 import { parseOptionQuestions } from "./option-questions";
+import { isSystemEnvelope } from "./envelope";
+import { classifyUserMessage } from "./user-message-kind";
 
 /**
  * "Unanswered questions" rules (v2).
@@ -103,6 +105,24 @@ export interface UnansweredTimelineEntry {
    * a caller that cannot classify a message must not let it hide an unanswered question.
    */
   human?: boolean;
+}
+
+/** Reduce a projected host row to the facts used by the scan and the queue's send check. */
+export function unansweredTimelineEntry(entry: {
+  timestamp: string;
+  item: { type: string; text?: unknown };
+}): UnansweredTimelineEntry {
+  const parsed = Date.parse(entry.timestamp);
+  const at = Number.isFinite(parsed) ? parsed : 0;
+  const { type, text } = entry.item;
+  if (type === "assistant_message" && typeof text === "string" && !isSystemEnvelope(text)) {
+    return { kind: "assistant", at, text };
+  }
+  if (type === "user_message" && typeof text === "string") {
+    const message = classifyUserMessage(text);
+    return { kind: "user", at, text: message.text, human: message.kind === "human" };
+  }
+  return { kind: "other", at };
 }
 
 /** The reply that asked, as the row and the cache keep it. */
@@ -259,6 +279,10 @@ export const unansweredQuestionsInputSchema = z.object({
    * can still say the agent is `running`, which would hide the reply that just finished.
    */
   fresh: z.boolean().optional(),
+  /** The explicitly opened queue checks live conversations regardless of activity age. */
+  queue: z.literal(true).optional(),
+  /** On a retry, give previously unchecked conversations the first available read lanes. */
+  queueUnchecked: z.array(z.string()).max(10_000).optional(),
 });
 
 export const unansweredQuestionRowSchema = z.object({
@@ -292,7 +316,7 @@ export const unansweredQuestionsResultSchema = z.object({
   checkedConversations: z.array(z.string()).default([]),
   /**
    * Every conversation in this answer's candidate window (not archived, not running,
-   * inside the seven-day activity window). A complete answer names the whole window, so a
+   * and inside the seven-day activity window unless this is the queue). A complete answer names the whole window, so a
    * client row whose conversation is not named has left the directory. Absent on daemons
    * that predate the field; such an answer must not delete anything.
    */

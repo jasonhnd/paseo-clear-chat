@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ANSWER_QUEUE_SCREEN_ID } from "../shared/answer-queue";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginNotificationSendInput, PluginNotificationSendResult } from "@getpaseo/plugin/server";
 import {
@@ -396,7 +397,7 @@ export function createQuestionNotifications(
           title: notification.title,
           body: notification.body,
           key,
-          open: { type: "agent", agentId: notification.agentId },
+          open: { type: "screen", screenId: ANSWER_QUEUE_SCREEN_ID, params: { agentId: notification.agentId } },
         }),
         timers,
         sendTimeoutMs,
@@ -477,7 +478,7 @@ export function createQuestionNotifications(
           title: notification.title,
           body: notification.body,
           key: hostReminderKey(first),
-          open: { type: "agent", agentId: notification.agentId },
+          open: { type: "screen", screenId: ANSWER_QUEUE_SCREEN_ID, params: { agentId: notification.agentId } },
         }),
         timers,
         sendTimeoutMs,

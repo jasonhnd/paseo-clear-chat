@@ -126,10 +126,12 @@
  *    title and body are cut below the host's limits (160 and 500 UTF-16 units, the unit the
  *    host counts), never splitting a surrogate pair.
  *
- * 7. The tap opens the conversation: `open: { type: "agent", agentId }` of the named row.
- *    The host suppresses the banner while a visible client that was active in the last
- *    three minutes is already focused on that agent, so the person is not told about the
- *    reply they are reading.
+ * 7. The tap opens the Answer queue with the named conversation marked, without changing
+ *    which card comes first. Because the tap no longer focuses the conversation, the host's
+ *    rule that hides a banner while that agent is already on screen does not cover the queue:
+ *    a person reading the queue can still receive the banner for a reply waiting in it. That
+ *    is accepted; the queue cannot report which conversation it is showing to the sender of
+ *    the notification.
  *
  * 8. The setting. `preferences.showQuestionNotifications` on (the default) allows the
  *    notification; an explicit off stops it. Settings that cannot be read are treated as

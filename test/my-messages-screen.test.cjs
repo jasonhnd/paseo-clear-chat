@@ -717,9 +717,10 @@ test("the client entry registers the localized screen and SidebarRow and removes
     addScreen(value) { screens.set(value.id, value); return () => screens.delete(value.id); },
     addSidebarHeaderItem(value) { sidebar.set(value.id, value); return () => sidebar.delete(value.id); },
   });
-  assert.equal(screens.size, 1);
+  assert.equal(screens.size, 2);
   assert.equal(sidebar.size, 1);
-  const [screen] = screens.values();
+  const screen = screens.get("my-messages-today");
+  assert.equal(h.translations.runtime.resolve(screens.get("answer-queue").title), "答题队列");
   const [item] = sidebar.values();
   assert.deepEqual(screen.title, item.title);
   assert.equal(h.translations.runtime.resolve(item.title), "我说的话");

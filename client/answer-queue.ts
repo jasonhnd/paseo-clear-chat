@@ -1,0 +1,31 @@
+import type { PaseoAgentHandle } from "@getpaseo/client";
+import { unansweredQuestionIn, unansweredTimelineEntry } from "../shared/unanswered-questions";
+
+export const QUEUE_RECEIPT_MS = 1_500;
+
+export interface QueueReply {
+  at: number;
+  text: string;
+}
+
+/** Null means the listed reply is no longer waiting. A failed read must not be treated as null. */
+export async function readQueueReply(handle: PaseoAgentHandle): Promise<QueueReply | null> {
+  const page = await handle.timeline.refetch({ direction: "tail", projection: "projected", wholeTurns: true });
+  if (!page || page.error || page.gap || page.staleCursor || page.hasNewer || !Array.isArray(page.entries)
+    || page.agentId !== handle.id || page.agent?.id !== handle.id) {
+    throw new Error("Could not verify the latest conversation");
+  }
+  if (page.agent.archivedAt || page.agent.status === "running") return null;
+  const entries = page.entries.map(unansweredTimelineEntry);
+  const waiting = unansweredQuestionIn(entries);
+  if (!waiting) return null;
+  const reply = entries.reverse().find(entry => entry.kind === "assistant");
+  if (reply?.text === undefined) return null;
+  // If the snapshot knows about a newer user message that the projected tail did not
+  // include, the read has not proved this question is still waiting.
+  const userAt = Date.parse(page.agent.lastUserMessageAt ?? "");
+  if (userAt > waiting.at && !entries.some(entry => entry.kind === "user" && entry.at === userAt)) {
+    throw new Error("The conversation is newer than its timeline");
+  }
+  return { at: waiting.at, text: reply.text };
+}

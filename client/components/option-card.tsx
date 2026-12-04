@@ -6,6 +6,7 @@ import { TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import type { GuardedOptionSender } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
@@ -96,7 +97,14 @@ function scrollRowIntoView(node: HTMLElement | null): void {
   if (next !== scroller.scrollTop) scroller.scrollTop = Math.max(0, Math.min(next, max));
 }
 
-export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false }: { agentId: string; at: number; tokens: ExtendedThemeTokens; surface?: "timeline" | "popover"; compact?: boolean }) {
+export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue }: {
+  agentId: string;
+  at: number;
+  tokens: ExtendedThemeTokens;
+  surface?: "timeline" | "popover";
+  compact?: boolean;
+  queue?: { title: string; send: GuardedOptionSender };
+}) {
   const { t } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
   const composers = useComposers ? useComposers({ agentId }) : [];
@@ -588,7 +596,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     readOnlyTransition.current?.();
     clearScrollSpace();
   }, []);
-  if (!session || session.at !== at || session.dismissed || session.superseded || (!session.resumed && !getOptionSession(agentId, at)) || answerCardHiddenWhileAgentRuns(session, status)) return null;
+  if (!session || session.at !== at || session.dismissed || session.superseded || (!session.resumed && !getOptionSession(agentId, at)) || (!queue && answerCardHiddenWhileAgentRuns(session, status))) return null;
 
   const question = session.set.questions[index]!;
   const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
@@ -974,7 +982,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const chosenLetters = choiceLetters(session.choices[index] ?? "");
     const multiToggle = readOnly
       ? (multi ? <Text testID={measure ? undefined : "option-multi-flag"} style={muted}>{t("answerCard.multiple")}</Text> : null)
-      : <Pressable {...focusProps("option-multi-toggle")} testID={measure ? undefined : "option-multi-toggle"} accessibilityRole="checkbox" accessibilityState={{ checked: multi, disabled }} accessibilityLabel={t("answerCard.multiple")} disabled={disabled} onPress={() => toggleMulti(agentId, index, at)} style={[{ minHeight: 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: multi ? tokens.accent : tokens.border, backgroundColor: multi ? tokens.accentBg : "transparent" }, focusStyle("option-multi-toggle")]}>
+      : <Pressable {...focusProps("option-multi-toggle")} testID={measure ? undefined : "option-multi-toggle"} accessibilityRole="checkbox" accessibilityState={{ checked: multi, disabled }} accessibilityLabel={t("answerCard.multiple")} disabled={disabled} onPress={() => toggleMulti(agentId, index, at)} style={[{ minHeight: queue ? 44 : 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: multi ? tokens.accent : tokens.border, backgroundColor: multi ? tokens.accentBg : "transparent" }, focusStyle("option-multi-toggle")]}>
         <Text style={{ ...muted, color: multi ? tokens.accent : tokens.foregroundMuted, fontWeight: multi ? "700" : "400" }}>{multi ? `✓ ${t("answerCard.multiple")}` : t("answerCard.multiple")}</Text>
       </Pressable>;
     return (
@@ -1032,12 +1040,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   // In the popover the saved replies move inside the question body, below the options; on the
   // timeline and the sheet they keep their own row under the card body.
-  const savedRepliesRow = !readOnly && preferences.savedReplies.length > 0 ? <View testID="saved-replies-row" accessibilityLabel={t("answerStyle.savedRepliesLabel")} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: pinnedPopover ? 0 : 16, paddingBottom: 12, ...(pinnedPopover ? { paddingTop: 12 } : {}) }}>
+  const savedRepliesRow = !queue && !readOnly && preferences.savedReplies.length > 0 ? <View testID="saved-replies-row" accessibilityLabel={t("answerStyle.savedRepliesLabel")} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: pinnedPopover ? 0 : 16, paddingBottom: 12, ...(pinnedPopover ? { paddingTop: 12 } : {}) }}>
     {preferences.savedReplies.map((phrase, index) => <Pressable key={index} testID={`saved-reply-${index}`} accessibilityRole="button" accessibilityLabel={phrase} {...(Platform.OS === "web" ? { onMouseDown: (event: React.MouseEvent) => event.preventDefault() } : {})} onPress={() => { const target = latestComposer.current; if (!target) return; const prompt = target.prompt; const selection = target.selection; if (!selection) { const last = prompt.charAt(prompt.length - 1); target.insertText(last !== "" && !/\s/.test(last) ? ` ${phrase}` : phrase); return; } const start = Math.max(0, Math.min(selection.start, prompt.length)); const previous = start > 0 ? prompt.charAt(start - 1) : ""; target.insertText(previous !== "" && !/\s/.test(previous) ? ` ${phrase}` : phrase); }} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: tokens.border, borderRadius: 18 }}><Text style={label}>{phrase}</Text></Pressable>)}
   </View> : null;
-  return (
-    <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly }} style={{ marginTop: surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, opacity: readOnly && !session.followupStatus ? 0.55 : 1, ...(pinnedPopover ? { maxHeight: popoverCardMaxHeight(height), overflow: "hidden" } : {}) }}>
-      <View style={{ padding: pinnedPopover ? 12 : 16, gap: pinnedPopover ? 8 : 12, ...(pinnedPopover ? { flexShrink: 1, minHeight: 0 } : {}) }}>
+  const sendError = session.error ? <Text testID="option-send-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.error", { reason: session.error })}</Text> : null;
+  const cardBody = <View style={{ padding: pinnedPopover ? 12 : 16, gap: pinnedPopover ? 8 : 12, ...(pinnedPopover ? { flexShrink: 1, minHeight: 0 } : {}) }}>
         {showContext ? <View testID="option-context" style={{ gap: 2 }}>
           <Pressable
             {...focusProps("option-context-asked")}
@@ -1074,7 +1081,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               : (readOnly || i !== index) && chosenText
               ? `✓ ${chosenText.length > 18 ? `${chosenText.slice(0, 17).trimEnd()}…` : chosenText}`
               : `Q${number(i)} · ${optionShortName(q.title, number(i))}`;
-            const tabStyle = { minHeight: 36, justifyContent: "center" as const, borderRadius: 18, paddingHorizontal: 12, backgroundColor: i === index ? tokens.surface2 : "transparent" };
+            const tabStyle = { minHeight: queue ? 44 : 36, justifyContent: "center" as const, borderRadius: 18, paddingHorizontal: 12, backgroundColor: i === index ? tokens.surface2 : "transparent" };
             const tabLabel = <Text style={{ ...label, color: i === index ? tokens.foreground : tokens.foregroundMuted, fontWeight: i === index ? "700" : "400" }}>{Platform.OS === "web" && !readOnly && i === index && answer !== null && customText !== undefined ? <><Text testID="option-confirmed-check" style={{ display: "inline-block" } as unknown as ViewStyle}>✓</Text>{tabText.slice(1)}</> : tabText}</Text>;
             if (session.followupStatus === "ended") return <View key={i} testID={`option-question-${i}`} accessibilityState={{ selected: i === index, disabled: true }} style={tabStyle}>{tabLabel}</View>;
             return <Pressable key={i} testID={`option-question-${i}`} accessibilityRole="tab" accessibilityState={{ selected: i === index }} disabled={!readOnly && disabled} {...(Platform.OS === "web" && readOnly ? { focusable: true, tabIndex: 0, onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => { if (event.key === " ") { event.preventDefault(); switchQuestion(i); } } } : {})} onPress={() => switchQuestion(i)} style={tabStyle}>{tabLabel}</Pressable>;
@@ -1096,7 +1103,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </>;
           // A long card can name twelve questions; wrapped tabs would eat the whole card, so
           // the tab strip keeps one row and scrolls sideways on every surface.
-          return <ScrollView horizontal testID="option-tabs" showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0, maxHeight: 36 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{tabs}</ScrollView>;
+          return <ScrollView horizontal testID="option-tabs" showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0, maxHeight: queue ? 44 : 36 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{tabs}</ScrollView>;
         })()}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
         {pinnedPopover ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}
@@ -1125,8 +1132,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             {popoverScrollCue.bottom ? <View testID="option-scroll-fade-bottom" pointerEvents="none" style={scrollFade("bottom")} /> : null}
           </View>;
         })()}
-        {session.error ? <Text testID="option-send-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.error", { reason: session.error })}</Text> : null}
-      </View>
+        {queue ? null : sendError}
+      </View>;
+  return (
+    <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly }} style={{ marginTop: !queue && surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, opacity: readOnly && !session.followupStatus ? 0.55 : 1, ...(pinnedPopover ? { maxHeight: popoverCardMaxHeight(height), overflow: "hidden" } : {}), ...(queue ? { flex: 1, minHeight: 0, overflow: "hidden" } : {}) }}>
+      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled">{cardBody}</ScrollView> : cardBody}
       {pinnedPopover ? null : savedRepliesRow}
       {readOnly ? <View style={{ padding: 16, borderTopWidth: 1, borderColor: tokens.border }}>
         <Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text>
@@ -1153,13 +1163,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           if (sendHoldEnabled) {
             // The countdown row replaces Send. The timer lives in the store, so closing the
             // panel or switching conversations cannot drop the answer or send it elsewhere.
-            if (startSendHold(agentId, at)) focus("option-hold-undo");
+            if (startSendHold(agentId, at, SEND_HOLD_MS, queue?.send)) focus("option-hold-undo");
             return;
           }
           if (missingQuestion(agentId, at) === null) {
             pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
           }
-          prepareSend(draftReady);
+          if (!queue) prepareSend(draftReady);
           const pending = pendingSend.current;
           const finishSend = () => {
             if (!getOptionSessionAt(agentId, at)?.readOnly) {
@@ -1173,14 +1183,18 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               }, 0);
             }
           };
-          void sendAnswer(agentId, at).then(finishSend).catch(finishSend);
-        }} style={[{ minHeight: 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
-          <Text style={{ ...label, color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700" }}>{customOpen && customConfirmed === undefined ? t("answerCard.sendAction") : missing === null ? t("answerCard.send", { answer: answerIndex(agentId, at) ?? "" }) : t("answerCard.missing", { question: number(missing) })}</Text>
+          void sendAnswer(agentId, at, queue?.send).then(finishSend).catch(finishSend);
+        }} style={[{ minHeight: queue ? 50 : 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
+          <Text style={{ ...label, color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700", textAlign: queue ? "center" : undefined }} numberOfLines={queue ? 2 : undefined}>{queue
+            ? draftReady ? t("answerQueue.confirm", { question: number(index), title: queue.title })
+              : missing !== null ? t("answerQueue.missing", { question: number(missing), title: queue.title })
+              : t("answerQueue.send", { title: queue.title })
+            : customOpen && customConfirmed === undefined ? t("answerCard.sendAction") : missing === null ? t("answerCard.send", { answer: answerIndex(agentId, at) ?? "" }) : t("answerCard.missing", { question: number(missing) })}</Text>
         </Pressable>;
         const holdRow = <View testID="option-send-hold" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <Text testID="option-hold-countdown" style={{ ...label, color: tokens.foregroundMuted }}>{t("answerCard.holdCountdown", { seconds: holdSeconds })}</Text>
           <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if (cancelSendHold(agentId, at)) focus(partialCapable ? "option-send-answered" : "option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
-          <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" onPress={() => { void sendHeldAnswer(agentId, at); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent }, focusStyle("option-hold-send")]}><Text style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{t("answerCard.holdSendNow")}</Text></Pressable>
+          <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" onPress={() => { void sendHeldAnswer(agentId, at, queue?.send); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent, ...(queue ? { flexShrink: 1 } : {}) }, focusStyle("option-hold-send")]}><Text numberOfLines={queue ? 2 : undefined} style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{queue ? t("answerQueue.sendNow", { title: queue.title }) : t("answerCard.holdSendNow")}</Text></Pressable>
         </View>;
         // The secondary exit. It never replaces Send: the main Send still means "every
         // question is answered", this one means "only these are". It is a compact text
@@ -1189,20 +1203,27 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at) return;
           if (sendHoldEnabled) {
-            if (startPartialSendHold(agentId, at)) focus("option-hold-undo");
+            if (startPartialSendHold(agentId, at, SEND_HOLD_MS, queue?.send)) focus("option-hold-undo");
             return;
           }
           pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
-          void sendPartialAnswer(agentId, at).catch(() => {});
-        }} style={[{ minHeight: 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
-          <Text style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>
+          void sendPartialAnswer(agentId, at, queue?.send).catch(() => {});
+        }} style={[{ minHeight: queue ? 44 : 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
+          <Text numberOfLines={queue ? 2 : undefined} style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{queue ? t("answerQueue.sendAnswered", { title: queue.title, chosen: answeredCount, total: session.set.questions.length }) : t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>
         </Pressable> : null;
         // The confirmation strip names the questions that stay unanswered in one line. The
         // visible text is only that short list; the full explanation stays on the label for
         // screen readers. It stays visible during the countdown too, so the reader can
         // still take the send back.
         const partialNote = partialCapable ? <Text testID="option-partial-note" numberOfLines={1} ellipsizeMode="tail" accessibilityLabel={partialNoteFullText} style={{ ...muted, lineHeight: tokens.fs(16) }}>{partialNoteText}</Text> : null;
-        const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
+        const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
+        if (queue) return <View testID="answer-queue-footer" style={{ flexShrink: 0, gap: 4, padding: 12, borderTopWidth: 1, borderColor: tokens.border, backgroundColor: tokens.surface2 }}>
+          {sendError}
+          {session.sending ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.checking")}</Text> : null}
+          {preview}
+          {partialNote}
+          {holding ? holdRow : <>{sendButton}{partialButton}</>}
+        </View>;
         const hint = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined) ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight, minHeight: hintHeight, fontFamily: customOpen && customConfirmed === undefined ? tokens.fontUi : tokens.fontMono, flexShrink: 1 }}>{customOpen && customConfirmed === undefined
           ? t("answerCard.hintCustom")
           : focused === "option-send"

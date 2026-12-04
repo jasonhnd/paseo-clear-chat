@@ -14,6 +14,7 @@ import { useEnhancerPreferences } from "../preferences";
 import { isEmptyMessageText, messagePreview } from "../../shared/user-message-kind";
 import { MyMessagesRowActions } from "./my-messages-row-actions";
 import { buildThemeTokens } from "./theme-tokens";
+import { AnswerQueueEntry } from "./answer-queue-entry";
 
 type Feed = ReturnType<typeof createMyMessagesScreenFeed>;
 
@@ -22,9 +23,10 @@ interface ScreenCapabilities {
     openAgent?: (input: { agentId: string; serverId?: string; focusHost?: boolean }) => void;
   };
   composerHost?: MyMessagesComposerHost;
+  openAnswerQueue?: () => void;
 }
 
-export function MyMessagesTodayScreen({ theme, layout, host, navigation, composerHost, feed }: PluginScreenProps & ScreenCapabilities & { feed: Feed }) {
+export function MyMessagesTodayScreen({ theme, layout, host, navigation, composerHost, feed, openAnswerQueue }: PluginScreenProps & ScreenCapabilities & { feed: Feed }) {
   const { t } = useTranslation(messages);
   const { agents } = usePaseo();
   const agentsRef = React.useRef(agents);
@@ -68,6 +70,7 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
   return (
     <View style={{ flex: 1, backgroundColor: tokens.surface0 }}>
       <View style={{ padding, gap: 8 }}>
+        <AnswerQueueEntry open={openAnswerQueue} tokens={tokens} />
         {directoryKnown ? (
           <Text testID="my-messages-screen-summary" style={body}>
             {stale

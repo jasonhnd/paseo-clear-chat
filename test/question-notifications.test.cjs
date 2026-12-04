@@ -166,8 +166,8 @@ test("rule 1: a reply with lettered questions that arrives after start sends one
   const result = await instance.runOnce();
   assert.equal(result.status, "sent");
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].open.agentId, "agent-a");
-  assert.deepEqual(sent[0].open, { type: "agent", agentId: "agent-a" });
+  assert.equal(sent[0].open.params.agentId, "agent-a");
+  assert.deepEqual(sent[0].open, { type: "screen", screenId: "answer-queue", params: { agentId: "agent-a" } });
   assert.match(sent[0].title, /agent-a/);
   assert.match(sent[0].body, /2 questions/);
   assert.deepEqual(paseo.reads.map(read => read.options.direction), ["tail"]);
@@ -637,7 +637,7 @@ test("rule 3: a daemon restart reads the identity file; a replay stays quiet and
   assert.equal(result.fresh, 1, "only the reply that arrived during downtime is new");
   assert.doesNotMatch(second.sent[0].title, /2 conversations/,
     "the replayed old reply must not be merged into the notification");
-  assert.deepEqual(second.sent.map(item => item.open.agentId), ["agent-b"],
+  assert.deepEqual(second.sent.map(item => item.open.params.agentId), ["agent-b"],
     "the replayed old reply is suppressed and the downtime reply is announced");
 });
 
@@ -705,7 +705,7 @@ test("rule 3: a first install never announces questions that were already waitin
   const result = await instance.runOnce();
   assert.equal(result.status, "sent");
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].open.agentId, "agent-00", "a reply to a post-install user message is news");
+  assert.equal(sent[0].open.params.agentId, "agent-00", "a reply to a post-install user message is news");
 });
 
 test("rule 3: an old question first read after a restart is still a baseline", async (t) => {
@@ -958,7 +958,7 @@ test("rule 5: two waiting conversations become one notification naming the longe
   assert.match(sent[0].body, /2 questions/);
   assert.match(sent[0].body, /Which plan\?/);
   assert.match(sent[0].body, /and 1 more/);
-  assert.equal(sent[0].open.agentId, "agent-a", "the longest wait is the one opened");
+  assert.equal(sent[0].open.params.agentId, "agent-a", "the longest wait is highlighted in the queue");
 });
 
 // ---------------------------------------------------------------------------
@@ -1039,17 +1039,17 @@ test("rule 6: the title and body cut points stay below the host's limits", () =>
 });
 
 // ---------------------------------------------------------------------------
-// Rule 7: the tap opens the conversation.
+// Rule 7: the tap opens the Answer queue.
 // ---------------------------------------------------------------------------
 
-test("rule 7: the notification opens the named conversation", async () => {
+test("rule 7: the notification opens the Answer queue on the named conversation", async () => {
   const when = clock(START + 10 * MINUTE);
   const paseo = fakePaseo([conversation("agent-b")], new Map([
     ["agent-b", tail([assistantRow(SINGLE, START + 4 * MINUTE)])],
   ]));
   const { instance, sent } = service(paseo, { now: when.now });
   await instance.runOnce();
-  assert.deepEqual(sent[0].open, { type: "agent", agentId: "agent-b" });
+  assert.deepEqual(sent[0].open, { type: "screen", screenId: "answer-queue", params: { agentId: "agent-b" } });
 });
 
 // ---------------------------------------------------------------------------
@@ -1182,7 +1182,7 @@ test("rule 10: one scan reads only the most recently active conversations", asyn
   const { instance, sent } = service(paseo, { now: when.now, maxConversations: 1 });
   await instance.runOnce();
   assert.deepEqual(paseo.reads.map(read => read.id), ["agent-b"]);
-  assert.equal(sent[0].open.agentId, "agent-b");
+  assert.equal(sent[0].open.params.agentId, "agent-b");
 });
 
 test("rule 10: every scan reads at most the forty most recently active conversations", async () => {
@@ -1270,7 +1270,7 @@ test("rule 10: a read that hangs spends its own slice, so later candidates are s
   const { instance, sent } = service(paseo, { now: when.now, timers, budgetMs: 50 });
   const result = await instance.runOnce();
   assert.equal(result.status, "sent");
-  assert.deepEqual(sent.map(item => item.open.agentId), ["agent-a"]);
+  assert.deepEqual(sent.map(item => item.open.params.agentId), ["agent-a"]);
   assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a", "agent-b", "agent-c"],
     "agent-c is read after the hung read spent only its share");
 });
@@ -1311,7 +1311,7 @@ test("rule 10: a conversation whose read never settles cannot starve the next on
   const { instance, sent } = service(paseo, { now: when.now, timers, budgetMs: 50 });
   const first = await instance.runOnce();
   assert.equal(first.status, "sent", "the waiting conversation behind the hang still notified");
-  assert.deepEqual(sent.map(item => item.open.agentId), ["agent-b"]);
+  assert.deepEqual(sent.map(item => item.open.params.agentId), ["agent-b"]);
   assert.deepEqual(paseo.reads.map(read => read.id), ["agent-a", "agent-b"]);
   // The host finally answers the read the first scan gave up on; its page is not a question.
   release(tail([assistantRow("Done. Anything else?", START + 4 * MINUTE)]));

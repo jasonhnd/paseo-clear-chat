@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { containsAnswerShape, matchCardChoices } from "../shared/answer-text";
+import { classifyUserMessage } from "../shared/user-message-kind";
 import { choiceLetters, formatPartialAnswers, parseOptionQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
@@ -629,6 +630,8 @@ export type CardSendState = "idle" | "holding" | "sending" | "sent" | "undone";
 
 export interface OptionSession {
   at: number;
+  /** The exact reply rendered by this session, used by the queue's send check. */
+  replyText: string;
   set: OptionQuestionSet;
   /** One letter, or a comma run (`A,C`) when the question is Multiple. */
   choices: Record<number, string | undefined>;
@@ -652,6 +655,8 @@ export interface OptionSession {
   sentAt?: number;
   /** A reload restored an in-flight send; the timeline decides whether it already landed. */
   restoredSendCheck?: boolean;
+  /** A queue send is confirmed by its guarded dispatch, not by a matching remote echo. */
+  guardedSend?: boolean;
   /** Messages already present when a hold was undone; they are not this card's answer. */
   ignoredAnswerTimes?: number[];
   /** A send waiting out its undo window; the card is locked until it fires or is cancelled. */
@@ -854,7 +859,7 @@ function reconcileAnswers(agentId: string): boolean {
       // The host echo of the card's own answer may arrive before send() resolves. It is
       // the same text, so confirm the card; any other message waits for the send result.
       const echo = session.sentText === undefined ? undefined : userMessages.find(([time, text]) => time > at && text === session.sentText);
-      if (echo && session.sentText !== undefined) {
+      if (!session.guardedSend && echo && session.sentText !== undefined) {
         sessions.set(at, sentSession(session, session.sentText, session.sentAt ?? echo[0], echo[0]));
         changed = true;
       }
@@ -1046,7 +1051,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     let sessions = snapshots.get(agentId);
     if (!sessions) snapshots.set(agentId, sessions = new Map());
     sessions.set(reply.at, {
-      at: reply.at, set,
+      at: reply.at, replyText: reply.text, set,
       choices: {},
       multi: Object.fromEntries(set.questions.map((question, index) => [index, question.multi === true]).filter(([, on]) => on)) as Record<number, boolean>,
       notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, activeQuestion: 0,
@@ -1316,11 +1321,15 @@ export function setOptionSender(next: Sender | null): void { sender = next; }
 /** Five seconds between pressing Send and the message leaving for the chat. */
 export const SEND_HOLD_MS = 5000;
 
+/** A queue dispatch performs its own fresh check and is already bound to one card. */
+export type GuardedOptionSender = (text: string) => Promise<void>;
+
 interface SendHold {
   timer: ReturnType<typeof setTimeout>;
   deadline: number;
   /** The answer as it was when Send was pressed; later edits or messages cannot change it. */
   text: string;
+  guardedSend?: GuardedOptionSender;
 }
 
 const sendHolds = new Map<string, SendHold>();
@@ -1411,6 +1420,16 @@ function findAnswerMessage(agentId: string, at: number, text: string): { time: n
   return found ? { time: found[0], text: found[1] } : null;
 }
 
+/** A live feed may have seen a response while the queue's latest-page request was in flight. */
+export function hasObservedHumanResponse(agentId: string, at: number): boolean {
+  const observed = messages.get(agentId);
+  if (!observed) return false;
+  for (const [time, text] of observed) {
+    if (time > at && classifyUserMessage(text).kind === "human") return true;
+  }
+  return false;
+}
+
 function sentSession(session: OptionSession, text: string, sentAt: number, answerAt: number | null = null): OptionSession {
   return {
     ...session,
@@ -1422,6 +1441,7 @@ function sentSession(session: OptionSession, text: string, sentAt: number, answe
     sentText: text,
     sentAt,
     restoredSendCheck: false,
+    guardedSend: undefined,
     ignoredAnswerTimes: undefined,
     interruptedSend: false,
     sendUnconfirmed: false,
@@ -1460,6 +1480,7 @@ function setSendError(agentId: string, at: number, error: unknown): void {
     sentAt: undefined,
     sentChoices: undefined,
     restoredSendCheck: false,
+    guardedSend: undefined,
     interruptedSend: false,
     sendUnconfirmed: false,
     error: message,
@@ -1469,7 +1490,7 @@ function setSendError(agentId: string, at: number, error: unknown): void {
 }
 
 /** Move a card into `sending` and persist the snapshot before the host call can race a reload. */
-function markSending(agentId: string, at: number, text: string): void {
+function markSending(agentId: string, at: number, text: string, guardedSend?: GuardedOptionSender): void {
   const now = Date.now();
   replaceSession(agentId, at, current => ({
     ...current,
@@ -1480,6 +1501,7 @@ function markSending(agentId: string, at: number, text: string): void {
     sentAt: now,
     sentChoices: validatedChoices(current),
     restoredSendCheck: false,
+    ...(guardedSend ? { guardedSend: true } : {}),
     interruptedSend: true,
     sendUnconfirmed: false,
     error: null,
@@ -1488,12 +1510,15 @@ function markSending(agentId: string, at: number, text: string): void {
   if (current) persistDraft(agentId, current, true);
 }
 
-async function runSend(agentId: string, at: number, text: string): Promise<void> {
+async function runSend(agentId: string, at: number, text: string, guardedSend?: GuardedOptionSender): Promise<void> {
+  // A queued task may have waited behind an earlier send while the plugin was unloaded.
+  if (guardedSend && !getOptionSessionAt(agentId, at)?.sending) return;
   replaceSession(agentId, at, current => ({ ...current, sending: true, sendState: "sending", sentText: text, error: null }));
   const send = sender;
-  if (!send) { setSendError(agentId, at, "Sender unavailable"); return; }
+  if (!guardedSend && !send) { setSendError(agentId, at, "Sender unavailable"); return; }
   try {
-    await send(agentId, text);
+    if (guardedSend) await guardedSend(text);
+    else await send!(agentId, text);
     const sentAt = getOptionSessionAt(agentId, at)?.sentAt ?? Date.now();
     settleSent(agentId, at, text, sentAt);
   } catch (error) {
@@ -1534,12 +1559,12 @@ function scheduleRestoredSendCheck(agentId: string, at: number): void {
  * store, so closing the panel or switching conversations cannot drop it.
  * Passing `delayMs` is for tests; the card always uses `SEND_HOLD_MS`.
  */
-export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS): boolean {
+export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS, guardedSend?: GuardedOptionSender): boolean {
   const session = sessionForOperation(agentId, at);
   if (!session || session.readOnly || session.sending || session.sendState === "sending" || session.holdUntil !== null) return false;
   const text = sessionAnswerText(session);
   if (text === null) return false;
-  return beginSendHold(agentId, session, text, delayMs);
+  return beginSendHold(agentId, session, text, delayMs, guardedSend);
 }
 
 /**
@@ -1559,23 +1584,23 @@ export function partialAnswerText(agentId: string, at?: number): string | null {
  * answer and at least one open question qualifies: an empty card has nothing to send, and a
  * fully answered card goes through Send. The unanswered questions stay off the message.
  */
-export function startPartialSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS): boolean {
+export function startPartialSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS, guardedSend?: GuardedOptionSender): boolean {
   const session = sessionForOperation(agentId, at);
   if (!session || session.readOnly || session.sending || session.sendState === "sending" || session.holdUntil !== null) return false;
   if (missingQuestion(agentId, session.at) === null) return false;
   const text = partialAnswerText(agentId, session.at);
   if (text === null) return false;
-  return beginSendHold(agentId, session, text, delayMs);
+  return beginSendHold(agentId, session, text, delayMs, guardedSend);
 }
 
-function beginSendHold(agentId: string, session: OptionSession, text: string, delayMs: number): boolean {
+function beginSendHold(agentId: string, session: OptionSession, text: string, delayMs: number, guardedSend?: GuardedOptionSender): boolean {
   const key = sendHoldKey(agentId, session.at);
   if (sendHolds.has(key)) return false;
   const delay = Math.max(0, delayMs);
   const deadline = Date.now() + delay;
   const timer = setTimeout(() => { void expireSendHold(agentId, session.at, deadline); }, delay);
   (timer as unknown as { unref?: () => void }).unref?.();
-  sendHolds.set(key, { timer, deadline, text });
+  sendHolds.set(key, { timer, deadline, text, guardedSend });
   const held: OptionSession = {
     ...session,
     holdUntil: deadline,
@@ -1601,7 +1626,11 @@ async function expireSendHold(agentId: string, at: number, deadline: number): Pr
   const entry = sendHolds.get(key);
   if (!entry || entry.deadline !== deadline) return;
   sendHolds.delete(key);
-  markSending(agentId, at, entry.text);
+  markSending(agentId, at, entry.text, entry.guardedSend);
+  if (entry.guardedSend) {
+    await queueSend(agentId, () => runSend(agentId, at, entry.text, entry.guardedSend));
+    return;
+  }
   // Let a same answer typed at the last instant reach the timeline before sending.
   if (!(await waitForDuplicateWindow(key, SEND_DUPLICATE_GRACE_MS))) return;
   const duplicate = findAnswerMessage(agentId, at, entry.text);
@@ -1638,18 +1667,19 @@ export function cancelSendHold(agentId: string, at?: number): boolean {
 }
 
 /** Send the held answer now; the snapshot from Send time leaves, not a later edit. */
-export async function sendHeldAnswer(agentId: string, at?: number): Promise<void> {
+export async function sendHeldAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const session = sessionForOperation(agentId, at);
   if (!session || session.holdUntil === null) return;
   const entry = takeSendHold(agentId, session.at);
   if (!entry) { cancelSendHold(agentId, session.at); return; }
-  markSending(agentId, session.at, entry.text);
-  const duplicate = findAnswerMessage(agentId, session.at, entry.text);
+  const dispatch = entry.guardedSend ?? guardedSend;
+  markSending(agentId, session.at, entry.text, dispatch);
+  const duplicate = dispatch ? null : findAnswerMessage(agentId, session.at, entry.text);
   if (duplicate) {
     settleSent(agentId, session.at, entry.text, duplicate.time, duplicate.time);
     return;
   }
-  await queueSend(agentId, () => runSend(agentId, session.at, entry.text));
+  await queueSend(agentId, () => runSend(agentId, session.at, entry.text, dispatch));
 }
 
 /** Whole seconds left in the undo window, or null when nothing is held. */
@@ -1660,30 +1690,30 @@ export function sendHoldRemaining(agentId: string, at: number, now = Date.now())
 }
 
 /** Send only the answered questions at once, for a reader who turned the undo window off. */
-export async function sendPartialAnswer(agentId: string, at?: number): Promise<void> {
+export async function sendPartialAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
   if (!snapshot || snapshot.readOnly || snapshot.sending || snapshot.sendState === "sending" || snapshot.holdUntil !== null || queuedSends.has(agentId)) return;
   if (missingQuestion(agentId, snapshot.at) === null) return;
   const text = partialAnswerText(agentId, snapshot.at);
   if (text === null) return;
   queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text);
+  markSending(agentId, snapshot.at, text, guardedSend);
   try {
-    await queueSend(agentId, () => runSend(agentId, snapshot.at, text));
+    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend));
   } finally {
     queuedSends.delete(agentId);
   }
 }
 
-export async function sendAnswer(agentId: string, at?: number): Promise<void> {
+export async function sendAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
   const text = snapshot ? sessionAnswerText(snapshot) : null;
   if (!snapshot || snapshot.readOnly || snapshot.sendState === "sending" || text === null || queuedSends.has(agentId)) return;
   if (snapshot.holdUntil !== null || snapshot.sendState === "holding") return;
   queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text);
+  markSending(agentId, snapshot.at, text, guardedSend);
   try {
-    await queueSend(agentId, () => runSend(agentId, snapshot.at, text));
+    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend));
   } finally {
     queuedSends.delete(agentId);
   }

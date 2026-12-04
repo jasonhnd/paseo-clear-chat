@@ -1,4 +1,26 @@
 {
+  "answerQueue": {
+    "title": "Answer queue",
+    "showList": "Waiting ({{count}}) ▾",
+    "hideList": "Waiting ({{count}}) ▴",
+    "loading": "Looking for questions…",
+    "loadingCard": "Loading questions…",
+    "empty": "No questions waiting.",
+    "allSkipped": "All waiting questions were skipped.",
+    "notification": "Notification: {{title}}",
+    "listError": "Couldn’t load the answer queue.",
+    "listPartial": "Some conversations couldn’t be checked.",
+    "send": "Send to {{title}}",
+    "sendNow": "Send now to {{title}}",
+    "sendAnswered": "Send {{chosen}}/{{total}} to {{title}}",
+    "missing": "Answer Q{{question}} to send to {{title}}",
+    "confirm": "Confirm Q{{question}} to send to {{title}}",
+    "checking": "Checking before sending…",
+    "checkFailed": "Couldn’t verify the conversation.",
+    "changed": "{{title}} is no longer waiting on this card.",
+    "sent": "Sent to {{title}}",
+    "skip": "Skip for now"
+  },
   "settings": {
     "version": "Clear Chat version {{version}}",
     "versionNote": "This is the version of the build this install was made from. A directory install keeps the version metadata already in that directory, so it can show an older release.",
