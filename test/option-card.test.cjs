@@ -230,7 +230,7 @@ test("failed sends remain retryable; successful sends leave a read-only card", a
   assert.equal(byId(h, draw(), "option-send").props.disabled, true);
   assert.equal(byId(h, draw(), "option-dismiss"), undefined);
   reject(new Error("Unavailable")); await flush();
-  assert.equal(h.text(byId(h, draw(), "option-send-error")), "Your answer was not sent. Press Send to try again.");
+  assert.equal(h.text(byId(h, draw(), "option-send-error")), "The last send may not have gone through. You can send again.");
   s.setOptionSender(async (agent, answer) => { calls.push([agent, answer]); });
   byId(h, draw(), "option-send").props.onPress(); await flush();
   assert.deepEqual(calls, [["a", "1B 2A"], ["a", "1B 2A"]]);

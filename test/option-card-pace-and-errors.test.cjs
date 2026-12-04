@@ -23,8 +23,8 @@ function settingsHost(preferences = {}) {
   };
 }
 
-async function fixture(t, { platform = "web", surface = "popover", count = 1, host = settingsHost(), queue } = {}) {
-  const h = createToolHarness(platform, { agents: { a: { status: "idle" }, b: { status: "idle" } }, presentationHost: host, mountClient: false });
+async function fixture(t, { platform = "web", locale = "en", surface = "popover", count = 1, host = settingsHost(), queue } = {}) {
+  const h = createToolHarness(platform, { locale, agents: { a: { status: "idle" }, b: { status: "idle" } }, presentationHost: host, mountClient: false });
   t.after(() => { h.unmount(); h.dispose(); });
   const prefs = h.load("client/preferences.ts");
   await prefs.initializeEnhancerPreferences(host.rpc);
@@ -101,7 +101,6 @@ test("letter and Enter activation still advance an open single choice, but not e
 
 const connection = "Couldn't reach Paseo. Your answer was not sent and is still on the card; press Send again when connected.";
 const ended = "This conversation has ended, so the answer was not sent. Open the conversation to check.";
-const other = "Your answer was not sent. Press Send to try again.";
 const unconfirmed = require("../client/locales/en.json").answerCard.sendUnconfirmed;
 const sdkError = (reason, code) => Object.assign(new Error(reason), { code });
 
@@ -113,7 +112,7 @@ test("send errors use fixed copy and keep the raw reason in a fresh, collapsed D
     [sdkError("Timed out waiting for connection to send message", "DAEMON_REQUEST_TIMEOUT"), connection],
     [new Error("Agent is archived: sample"), ended],
     [new Error("Conversation has ended"), ended],
-    [new Error("Host rejected the answer\nAdditional diagnostic"), other],
+    [new Error("Host rejected the answer\nAdditional diagnostic"), unconfirmed],
     [sdkError("No response to send_agent_message_request after 30000ms", "DAEMON_REQUEST_TIMEOUT"), unconfirmed],
     [sdkError("Relay lost after dispatch", "DAEMON_CONNECTION_LOST"), unconfirmed],
     [new Error("Timed out"), unconfirmed],
@@ -147,6 +146,26 @@ test("send errors use fixed copy and keep the raw reason in a fresh, collapsed D
   assert.equal(f.host.preferences.cardIntroSeen, true);
 });
 
+for (const [locale, notSent] of [["en", /was not sent/i], ["zh-CN", /没发出去/]]) {
+  for (const [scenario, reason] of [
+    ["a missing outcome", "agent_request_outcome_unknown"],
+    ["a run-start deadline", "Codex run did not start within 30 seconds (phase: run start)"],
+  ]) {
+    test(`${scenario} leaves the send unconfirmed in ${locale}`, async t => {
+      const f = await fixture(t, { locale });
+      f.press("option-row-B");
+      f.s.setOptionSender(async () => { throw new Error(reason); });
+      await f.s.sendAnswer("a", at);
+      const notice = f.label("option-send-error");
+      assert.doesNotMatch(notice, notSent, "the main notice must not claim the answer was not sent");
+      assert.equal(notice, require(`../client/locales/${locale}.json`).answerCard.sendUnconfirmed);
+      assert.equal(f.one("option-send-error-reason"), undefined);
+      f.press("option-send-error-details");
+      assert.equal(f.label("option-send-error-reason"), reason);
+    });
+  }
+}
+
 test("a timeline echo wins if the transport later loses the acknowledgement", async t => {
   const f = await fixture(t);
   f.press("option-row-B");
@@ -163,6 +182,9 @@ test("a timeline echo wins if the transport later loses the acknowledgement", as
 
 test("Got it dismisses the intro across cards and fresh clients, and the copy follows Undo", async t => {
   const f = await fixture(t);
+  f.setDecisionsForAgentReader(async () => ({ decisions: [] }));
+  f.draw();
+  await new Promise(setImmediate);
   assert.equal(f.prefs.getEnhancerPreferences().cardIntroSeen, false);
   assert.equal(f.label("option-card-intro-text"), "Pick an option and press Send. Your answer is sent as a chat message; you can undo it for 5 seconds.");
   await f.prefs.updateEnhancerPreferences({ sendHold: false });
@@ -174,6 +196,9 @@ test("Got it dismisses the intro across cards and fresh clients, and the copy fo
   await f.prefs.refreshEnhancerPreferences();
   assert.equal(f.host.preferences.cardIntroSeen, true);
   const fresh = await fixture(t, { host: f.host, surface: "dock" });
+  fresh.setDecisionsForAgentReader(async () => ({ decisions: [] }));
+  fresh.draw();
+  await new Promise(setImmediate);
   assert.equal(fresh.one("option-card-intro"), undefined);
 });
 
@@ -195,8 +220,31 @@ test("the intro waits for decisions, stays hidden in the queue, and does not con
   assert.ok(f.one("option-card-intro", f.draw("b")));
 });
 
+test("a failed decision read hides the intro without marking it seen", async t => {
+  const f = await fixture(t);
+  let reads = 0;
+  f.setDecisionsForAgentReader(async () => {
+    reads++;
+    throw new Error("Decision read failed");
+  });
+  f.draw();
+  await new Promise(setImmediate);
+  assert.equal(reads, 1);
+  assert.equal(f.one("option-card-intro"), undefined, "a failed read is not proof that there are no decisions");
+  assert.equal(f.prefs.getEnhancerPreferences().cardIntroSeen, false);
+  assert.equal(Object.hasOwn(f.host.preferences, "cardIntroSeen"), false);
+});
+
+test("the intro stays hidden when there is no decision reader", async t => {
+  const f = await fixture(t);
+  assert.equal(f.one("option-card-intro"), undefined);
+});
+
 test("a failed send and an undone hold keep the intro, but a completed held partial send persists it", async t => {
   const f = await fixture(t, { count: 2, surface: "dock" });
+  f.setDecisionsForAgentReader(async () => ({ decisions: [] }));
+  f.draw();
+  await new Promise(setImmediate);
   f.press("option-row-A");
   f.press("option-send-answered");
   assert.ok(f.one("option-card-intro"));
@@ -212,8 +260,13 @@ test("a failed send and an undone hold keep the intro, but a completed held part
   f.press("option-send-answered");
   await f.s.sendHeldAnswer("a", at);
   assert.deepEqual(sent, ["1A"]);
+  f.draw("b");
+  await new Promise(setImmediate);
   assert.equal(f.one("option-card-intro", f.draw("b")), undefined);
   await f.prefs.refreshEnhancerPreferences();
   const fresh = await fixture(t, { host: f.host });
+  fresh.setDecisionsForAgentReader(async () => ({ decisions: [] }));
+  fresh.draw();
+  await new Promise(setImmediate);
   assert.equal(fresh.one("option-card-intro"), undefined);
 });

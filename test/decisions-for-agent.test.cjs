@@ -117,13 +117,13 @@ test("rows without a conversation ID never reach a conversation", async () => {
   assert.deepEqual(result.decisions.map(row => row.key), ["kept"]);
 });
 
-test("a read that failed in any month answers with no rows", async () => {
+test("a read that failed in any month rejects instead of reporting no decisions", async () => {
   const archive = {
     decisionRevision: 4,
     async readDecisions() { return { decisions: [record("readable")], cacheError: true }; },
   };
   const lookup = handlersFor(archive).get(contract.name);
-  assert.deepEqual(await lookup({ agentId: "chat-a" }), { decisions: [] });
+  await assert.rejects(() => lookup({ agentId: "chat-a" }), /Could not read conversation decisions/);
 });
 
 test("a long conversation answers with at most its newest fifty decisions", async () => {

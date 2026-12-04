@@ -3,7 +3,6 @@ import type { DecisionsForAgentInput, DecisionsForAgentResult } from "../shared/
 
 type Reader = (input: DecisionsForAgentInput) => Promise<DecisionsForAgentResult>;
 type Decisions = readonly DecisionsForAgentResult["decisions"][number][];
-const EMPTY: Decisions = [];
 let reader: Reader | null = null;
 
 export function setDecisionsForAgentReader(next: Reader | null): void {
@@ -17,16 +16,16 @@ export function useDecisionsForAgent(agentId: string | null, at: number, activit
     const read = reader;
     if (!agentId || !read) return;
     let live = true;
-    const settle = (decisions: Decisions) => {
-      if (live && reader === read) setState({ agentId, at, decisions });
+    const settle = (decisions: Decisions | null) => {
+      if (live && reader === read) setState(decisions === null ? null : { agentId, at, decisions });
     };
     void Promise.resolve().then(() => read({ agentId })).then(
-      result => settle(result?.decisions ?? EMPTY),
-      () => settle(EMPTY),
+      result => settle(result?.decisions ?? null),
+      () => settle(null),
     );
     return () => { live = false; };
   }, [agentId, at, activityAt]);
-  // The intro can wait for the first read without flashing in an existing conversation.
-  if (!agentId || !reader) return EMPTY;
+  // The intro requires a successful empty read, not an unavailable history.
+  if (!agentId || !reader) return null;
   return state?.agentId === agentId && state.at === at ? state.decisions : null;
 }
