@@ -37,7 +37,8 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.1.1
 ```
 
 1. Paseo で **Settings → Plugins → Clear Chat** を開きます。最初のカードが **回答カード** で、回答カードは既定でオンです。
-2. チャットを再読み込みすると、すでにある返信にもカードが出ます。
+2. Paseo 0.19.1 では、Clear Chat を初めてアプリで動かすときに **Allow plugin in this app?** と聞かれます。**Allow** を選んでください。許可するまで回答カードは開けません。**Settings → General → Run plugins without asking** でこの確認を止められます。0.19.1 ではこのスイッチは **General** ページにあり、オンにする前に確認が入ります。
+3. チャットを再読み込みすると、すでにある返信にもカードが出ます。
 
 あとから更新するとき（設定とデータは残ります）:
 

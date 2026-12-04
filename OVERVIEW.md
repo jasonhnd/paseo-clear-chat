@@ -1,6 +1,6 @@
 Clear Chat is a Paseo plugin for the answer card and **What I said**. When a reply asks lettered questions, the card lets you pick an option or write your own, preview the answer, and send it. When the latest reply is still waiting for an answer, Paseo can send one notification that names the conversation and the first question, and pressing it opens that conversation. **What I said** is a full screen, opened from a row in the sidebar header: a calendar of the days you typed, a search over everything you typed, a record of the decisions you made, and the list of questions still waiting for an answer. The sidebar can count what is waiting. Every row has **Copy** and **Quote**, and pressing a row opens the conversation. Clear Chat does not draw the conversation; use the separate plugin Better Paseo for that view.
 
-This version is Clear Chat 0.19.1.1, for Paseo 0.19.1. The minimum host is Paseo 0.18.0; a daemon on Paseo 0.16 or 0.17 stays on the previous release. Partial send, several-answer questions and the ordinary single-choice card were checked in the web interface of an isolated Paseo 0.19.1 daemon at 1440×900 and 390×844, in English, with a synthetic agent that used no model and no network; the desktop app, phone notifications, a real agent provider and Paseo 0.18.0/0.18.1 were not checked.
+This version is Clear Chat 0.19.1.1, for Paseo 0.19.1. The minimum host is Paseo 0.18.0; a daemon on Paseo 0.16 or 0.17 stays on Clear Chat 0.18.2.1. Partial send was checked in the web interface of an isolated Paseo 0.19.1 daemon at 1440×900 and 390×844, and several-answer questions and the ordinary single-choice card at 1440×900 only, in English, with a synthetic agent that used no model and no network; the desktop app, phone notifications, a real agent provider and Paseo 0.18.0/0.18.1 were not checked.
 
 The interface text follows the app language: English, Simplified Chinese, or Japanese. The plugin list shows the English description.
 
@@ -27,7 +27,7 @@ The notification runs on the daemon while the plugin is loaded, about once a min
 
 ## Setup
 
-This version needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it; stay on the previous release until Paseo is updated. On Paseo 0.15.x it cannot run normally; stay on Clear Chat 0.15.4.x.
+This version needs Paseo 0.18.0 or later. A daemon on Paseo 0.16 or 0.17 refuses it; stay on Clear Chat 0.18.2.1 until Paseo is updated. On Paseo 0.15.x it cannot run normally; stay on Clear Chat 0.15.4.x.
 
 Installation runs `npm ci --include=dev --ignore-scripts` on the daemon host, so Node.js and npm must be available there and the host must be able to reach the npm registry.
 
