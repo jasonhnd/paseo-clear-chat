@@ -2,8 +2,8 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-function fixture(t, numbers, { platform = "web", locale = "en", surface = "popover", compact = true } = {}) {
-  const h = createToolHarness(platform, { locale, width: 390, agents: { a: { status: "idle" } }, storeRedraw: true });
+function fixture(t, numbers, { platform = "web", locale = "en", surface = "popover", compact = true, textScale = 1 } = {}) {
+  const h = createToolHarness(platform, { locale, width: 390, agents: { a: { status: "idle" } }, storeRedraw: true, preferences: { textScale } });
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
   const Card = h.load("client/components/option-card.tsx").OptionCard;
@@ -42,6 +42,31 @@ test("the 390-wide card shows all three short labels, the current step and the t
   assert.equal(f.one("option-question-1").props.accessibilityLabel, "Question 2 of 3");
   assert.equal(f.one("option-question-1").props.style[0].backgroundColor, f.h.tokens.accentBg);
   assert.deepEqual(f.session().choices, {});
+});
+
+test("at 390 px extra-large card text wraps without reducing the question and send targets", t => {
+  const base = fixture(t, [1, 2, 3]);
+  const large = fixture(t, [1, 2, 3], { textScale: 1.3 });
+  base.press("option-row-A");
+  large.press("option-row-A");
+  const tree = large.draw();
+  assert.equal(large.h.dimensions.width, 390);
+  assert.equal(large.h.nodes(tree, node => node.props.horizontal === true).length, 0);
+  assert.equal(large.one("option-question-labels", tree).props.style.flexWrap, "wrap");
+  const partialRow = large.h.nodes(tree, node => node.props.style?.flexDirection === "row-reverse"
+    && large.one("option-partial-block", node)).at(-1);
+  assert.equal(partialRow.props.style.flexWrap, "wrap");
+  assert.equal(large.one("option-partial-block", tree).props.style.maxWidth, "100%");
+  assert.equal(large.one("option-send", tree).props.style[0].maxWidth, "100%");
+  for (const [id, minHeight, copy] of [["option-question-1", 44, "Q2"], ["option-row-A", 48, "One"], ["option-send", 44, "Choose an answer for Q2"]]) {
+    const button = large.one(id, tree);
+    const label = large.h.nodes(button, node => node.type === "Text" && large.h.text(node) === copy)[0];
+    assert.equal(label.props.style.fontSize, 17, id);
+    assert.equal(button.props.style[0].minHeight, minHeight, id);
+    assert.equal(button.props.style[0].minHeight, base.one(id).props.style[0].minHeight, id);
+  }
+  const note = large.one("option-partial-note", tree);
+  assert.equal(note.props.style.lineHeight, 21);
 });
 
 test("a tap on Q2 navigates and one answer tap on Q2 leaves Q3 unanswered after advancing", t => {

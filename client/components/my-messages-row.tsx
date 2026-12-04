@@ -46,7 +46,7 @@ export function MyMessagesRow({ row, tokens, t, compact, wideWeb, answerCount, o
       style={{ flex: 1, minWidth: 0, gap: 3, paddingVertical: 2, alignSelf: "center" }}
     >
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-        <Text testID="my-message-title" style={{ ...muted, flex: 1 }} numberOfLines={1} ellipsizeMode="tail">{title}</Text>
+        <Text testID="my-message-title" style={{ ...muted, flex: 1, minWidth: 0 }} numberOfLines={1} ellipsizeMode="tail">{title}</Text>
         <Text style={muted}>{time}</Text>
       </View>
       <Text style={body} numberOfLines={3}>{answerCount === undefined ? label : row.text}</Text>

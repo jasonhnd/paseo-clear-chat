@@ -1,5 +1,5 @@
 import { publishAnswerMetadata } from "./client/answer-state-events";
-import { messages } from "./client/messages";
+import { answerQueueKeywords, messages } from "./client/messages";
 import { initializeClientTranslations, translate as t } from "./client/translation";
 import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
@@ -187,6 +187,15 @@ function registerClient(client: PluginClientContext) {
     title: messages.message("answerQueue.title"),
     Component: props => <AnswerQueueScreen key={props.host.id} {...props} />,
   });
+  const stopAnswerQueueCommand = typeof client.addScreen === "function" && typeof client.addCommandCenterItem === "function"
+    ? client.addCommandCenterItem({
+      id: ANSWER_QUEUE_SCREEN_ID,
+      title: messages.message("answerQueue.title"),
+      icon: "ListChecks",
+      context: "global",
+      keywords: answerQueueKeywords,
+      onSelect: context => context.openScreen({ screenId: ANSWER_QUEUE_SCREEN_ID }),
+    }) : undefined;
 
   return async () => {
     stopped = true;
@@ -203,7 +212,11 @@ function registerClient(client: PluginClientContext) {
     try {
       await stopMyMessagesScreen();
     } finally {
-      await stopAnswerQueue?.();
+      try {
+        await stopAnswerQueueCommand?.();
+      } finally {
+        await stopAnswerQueue?.();
+      }
     }
   };
 }

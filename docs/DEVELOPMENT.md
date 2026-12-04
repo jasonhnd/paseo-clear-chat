@@ -30,6 +30,12 @@ Known limits: an older build that reads and rewrites the settings can strip the 
 
 The ordinary card, dock, and Answer queue share one inline text renderer. It renders bold, italics, selectable monospace code, and links without adding block spacing. Links use the plugin's existing external opener and do not choose an answer. A fenced continuation becomes inline code, and long spans wrap at the card width. The card's display text is kept separate from the parsed question set used for answers and the decision ledger.
 
+## Text size and command center
+
+The settings page writes `preferences.textScale` through the selected host's settings store. Small, Default, Large, and Extra large update open plugin surfaces immediately. Text and line heights use the theme scale. Touch and calendar grid minimums stay independent of it. On compact layouts, the calendar's monthly conversation ranking wraps when text is larger than Default.
+
+The global **Answer queue** command is registered only when the host supports both command center items and screens. It opens the same screen as the **What I said** entry, without a count or a notification target. The title follows the interface language and all three languages are searchable regardless of that choice.
+
 ## Docked answer card
 
 On a wide web layout with workspace split support, **Dock to the side** moves the popover card into an agent tab beside the conversation. The card shares the same session, timeline feed and sender with the composer pill. The host owns the pane width and the close button. The card uses up to 420 px of that width and keeps the send controls outside the scrolling question body.

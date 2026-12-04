@@ -69,6 +69,7 @@ export function MyMessagesSearchBox({ value, onChange, onClear, tokens, t, compa
         autoCapitalize="none"
         style={{
           flex: 1,
+          minWidth: 0,
           minHeight: compact ? 44 : 32,
           paddingVertical: 4,
           paddingHorizontal: 2,

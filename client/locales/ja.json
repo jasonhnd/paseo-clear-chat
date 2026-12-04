@@ -4,6 +4,7 @@
     "agentArchived": "会話はアーカイブ済みです",
     "confirmContinue": "Q{{question}} を確定して続ける",
     "title": "回答キュー",
+    "keywords": { "answer": "回答", "question": "質問", "queue": "キュー" },
     "showList": "回答待ち（{{count}}）▾",
     "hideList": "回答待ち（{{count}}）▴",
     "loading": "回答待ちの質問を検索中…",
@@ -32,8 +33,15 @@
     "report": "問題を報告",
     "retry": "再試行",
     "answerCard": {
-      "label": "アルファベットの選択肢がある返信の下に回答カードを表示",
-      "description": "既存の返信を更新するにはチャットを再読み込みしてください。"
+      "label": "入力欄の上に回答ボタンを表示",
+      "description": "返信にアルファベットの選択肢がある質問が含まれると、ボタンが表示されます。押すと回答カードが開きます。回答済みの質問は左側の「自分の発言」に記録されます。"
+    },
+    "textSize": {
+      "label": "文字サイズ",
+      "small": "小",
+      "default": "標準",
+      "large": "大",
+      "extraLarge": "特大"
     },
     "sendHold": {
       "label": "送信前に 5 秒間の取り消しを設ける",
