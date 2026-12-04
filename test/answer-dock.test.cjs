@@ -29,21 +29,35 @@ async function fixture(t, options = {}) {
   const agents = { a: { status: "idle" }, b: { status: "idle" } };
   let panel, tab;
   let shown = "a", focused = "a";
+  let layoutReady = !options.layoutThrows && !options.coldStart;
+  let layoutHydrated = !options.coldStart;
+  let chatActive = !options.noActiveChat;
+  const chatPaneKind = options.chatPaneKind ?? "main";
+  const chatPaneId = options.chatPaneId ?? chatPaneKind;
   let serial = 0;
   const notify = () => [...listeners].forEach(listener => listener({ type: "changed" }));
   const layout = {
     workspaceId: "w",
     get() {
-      const chat = { id: "chat", paneId: "main", panelId: "paseo/agent", params: { agentId: shown } };
-      const panes = [{ id: "main", kind: "main", activeTabId: tab?.paneId === "main" ? tab.id : chat.id, tabIds: [chat.id] }];
-      if (tab?.paneId === "side") panes.push({ id: "side", kind: "main", activeTabId: tab.id, tabIds: [tab.id] });
-      return { panes, tabs: tab ? [chat, tab] : [chat], focusedPaneId: focused ? "main" : tab?.paneId ?? null,
-        focusedTabId: focused ? chat.id : tab?.id ?? null, explorer: { visible: false } };
+      if (!layoutHydrated) return { panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } };
+      const chat = options.subagentChat
+        ? { id: "chat", paneId: chatPaneId, panelId: "paseo/subagent", params: { parentAgentId: "p", subagentId: shown } }
+        : { id: "chat", paneId: chatPaneId, panelId: "paseo/agent", params: { agentId: shown } };
+      const panes = [...new Set(["main", chatPaneId, ...(tab ? [tab.paneId] : [])])].map(id => ({
+        id, kind: id === chatPaneId ? chatPaneKind : "main",
+        activeTabId: tab?.paneId === id ? tab.id : chatActive && id === chatPaneId ? chat.id : null,
+        tabIds: [chat, tab].filter(item => item?.paneId === id).map(item => item.id),
+      }));
+      const focusedPaneId = focused ? (chatPaneKind === "explorer" ? "main" : chatPaneId) : tab?.paneId ?? null;
+      return { panes, tabs: tab ? [chat, tab] : [chat], focusedPaneId,
+        focusedTabId: panes.find(pane => pane.id === focusedPaneId)?.activeTabId ?? null,
+        explorer: { visible: chatPaneKind === "explorer" } };
     },
     open(target, settings) {
       calls.push(["open", target, settings]);
       if (options.openThrows) throw new Error("Cannot open a panel");
-      tab = { id: `dock-${++serial}`, paneId: options.noSplits ? "main" : "side", panelId: target.panelId, params: target.params };
+      const paneId = options.noSplits ? "main" : settings?.placement.type === "pane" ? settings.placement.paneId : "side";
+      tab = { id: `dock-${++serial}`, paneId, panelId: target.panelId, params: target.params };
       if (options.focusPanel) focused = null;
       notify();
       return { tabId: tab.id, paneId: tab.paneId };
@@ -59,6 +73,7 @@ async function fixture(t, options = {}) {
   };
   const h = createToolHarness("web", {
     agents, preferences: { sendHold: true }, locale: options.locale ?? "en",
+    storeRedraw: options.storeRedraw,
     ui: { Icon: props => ({ type: "SDK.Icon", props }) },
     ...(options.noPanel ? {} : { addAgentPanel(value) {
       if (options.registrationThrows) throw new Error("Cannot register an agent panel");
@@ -67,7 +82,7 @@ async function fixture(t, options = {}) {
     } }),
     ...(options.noLayout ? {} : { workspaceLayout: workspaceId => {
       assert.equal(workspaceId, "w");
-      if (options.layoutThrows) throw new Error("No layout for this workspace");
+      if (!layoutReady) throw new Error("No layout for this workspace");
       return options.incompleteLayout ? { open: layout.open } : layout;
     } }),
     composers: selector => {
@@ -99,7 +114,7 @@ async function fixture(t, options = {}) {
 
   const byId = (tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
   const props = (compact = false, agentId = shown) => ({ context: "agent", agentId, workspaceId: "w",
-    theme: { colors: {} }, host: { id: "test-host" }, layout: { compact, platform: "web" } });
+    theme: { colors: {} }, host: { id: "test-host" }, layout: { compact, platform: options.platform ?? "web" } });
   const button = () => {
     const record = h.composerPills.find(item => !item.removed && item.contribution.agentId === shown);
     return record ? Object.assign({}, record.contribution.button, ...record.patches) : undefined;
@@ -117,14 +132,18 @@ async function fixture(t, options = {}) {
   } }, "panel");
   return { h, at, session, agents, calls, sent, listeners, timelineListeners, byId, button, publish,
     drawPopover, drawIcon, drawPanel, openEvents, get panel() { return panel; }, get tab() { return tab; },
+    get focused() { return focused; },
     closePanel() { layout.close(tab.id); },
     show(agentId) { shown = focused = agentId; notify(); },
+    setChatActive(value) { chatActive = value; notify(); },
+    makeLayoutReady() { layoutReady = true; },
+    hydrateLayout() { layoutHydrated = true; },
     restoreTab() { return layout.open({ panelId: panel.id, params: { agentId: shown } }); },
   };
 }
 
 test("a wide card opts in once and the side panel shares the existing answer draft", async t => {
-  const f = await fixture(t, { focusPanel: true });
+  const f = await fixture(t);
   const { h, byId, drawPopover, drawPanel, calls, button, session, at } = f;
   const Content = button().behavior.Content;
   f.drawIcon();
@@ -140,6 +159,7 @@ test("a wide card opts in once and the side panel shares the existing answer dra
   dock.props.onPress();
   await settle();
   assert.deepEqual(calls, [["open", { panelId: f.panel.id, params: { agentId: "a" } }, { placement: { type: "beside" } }], ["popover-close"]]);
+  assert.equal(f.focused, "a", "the chat composer is still focused after docking");
   assert.equal(button(), undefined, "the pill cannot open another surface while docked");
   assert.equal(drawPopover(false, Content), null, "a late popover mount cannot render a second card");
   const side = drawPanel();
@@ -150,6 +170,43 @@ test("a wide card opts in once and the side panel shares the existing answer dra
   assert.equal(byId(side, "option-dock"), undefined);
   assert.equal(session.getOptionSessionAt("a", at).choices[0], "A");
   assert.equal(f.timelineListeners.get("a").size, 1, "docking does not create a second timeline feed");
+});
+
+for (const [label, options] of [
+  ["a subagent conversation", { subagentChat: true }],
+  ["an agent conversation in Explorer", { chatPaneKind: "explorer" }],
+  ["an agent conversation in the existing side pane", { chatPaneId: "side" }],
+]) {
+  test(`the Dock control opens a separate answer panel for ${label}`, async t => {
+    const f = await fixture(t, options);
+    const dock = f.byId(f.drawPopover(), "option-dock");
+    assert.ok(dock, "a supported chat offers docking");
+    dock.props.onPress();
+    assert.equal(f.openEvents().length, 1, "pressing Dock asks the host to open a panel");
+    assert.ok(f.tab, "the answer tab stays open alongside the chat");
+    assert.notEqual(f.tab.paneId, options.chatPaneId ?? options.chatPaneKind ?? "main");
+    assert.ok(f.byId(f.drawPanel(), "option-card"));
+  });
+}
+
+test("a wide card only offers docking while its conversation is visible in a pane", async t => {
+  const f = await fixture(t, { noActiveChat: true, storeRedraw: true });
+  const tree = f.drawPopover();
+  assert.ok(f.byId(tree, "option-card"));
+  assert.equal(f.byId(tree, "option-dock"), undefined);
+  assert.deepEqual(f.calls, []);
+  f.setChatActive(true);
+  assert.ok(f.byId(f.h.currentTree(), "option-dock"));
+  f.setChatActive(false);
+  assert.equal(f.byId(f.h.currentTree(), "option-dock"), undefined);
+});
+
+test("a wide native tablet keeps the popover without offering a split", async t => {
+  const f = await fixture(t, { platform: "ios", noSplits: true });
+  const tree = f.drawPopover();
+  assert.ok(f.byId(tree, "option-card"));
+  assert.equal(f.byId(tree, "option-dock"), undefined);
+  assert.deepEqual(f.calls, []);
 });
 
 test("the dock uses the same Multiple, Other, partial send, Undo, and composer receipt", async t => {
@@ -254,7 +311,9 @@ for (const failure of ["openThrows", "noSplits"]) {
     f.byId(f.drawPopover(), "option-dock").props.onPress();
     assert.equal(f.tab, undefined);
     assert.equal(f.calls.some(([operation]) => operation === "popover-close"), false);
-    assert.ok(f.byId(f.drawPopover(), "option-card"));
+    const tree = f.drawPopover();
+    assert.ok(f.byId(tree, "option-card"));
+    assert.equal(f.byId(tree, "option-dock"), undefined, "a rejected placement is not offered again in this popover");
     f.publish("a", f.at + 1);
     await settle();
     f.drawIcon();
@@ -271,6 +330,35 @@ test("restored or stale tabs cannot show an answer or open a panel on first use"
   f.restoreTab();
   assert.equal(f.drawPanel(), null);
   assert.equal(f.tab, undefined, "the host cannot restore a blank answer tab without an active dock");
+});
+
+test("a host-restored tab closes when its cold-start layout becomes available", async t => {
+  const f = await fixture(t, { coldStart: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { tabId } = f.restoreTab();
+  assert.equal(f.drawPanel(), null);
+  assert.equal(f.tab.id, tabId, "the layout cannot close the restored tab yet");
+  f.makeLayoutReady();
+  t.mock.timers.tick(1000);
+  assert.equal(f.openEvents().length, 1, "recovery does not open another tab");
+  assert.equal(f.tab.id, tabId, "the tab has not appeared in the layout snapshot yet");
+  assert.deepEqual(f.calls.map(([operation]) => operation), ["open"]);
+  f.hydrateLayout();
+  t.mock.timers.tick(1000);
+  assert.equal(f.tab, undefined, "the restored tab closes without a panel rerender");
+  assert.deepEqual(f.calls.at(-1), ["close", tabId]);
+});
+
+test("unmounting a restored panel cancels its pending layout retry", async t => {
+  const f = await fixture(t, { coldStart: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.restoreTab();
+  assert.equal(f.drawPanel(), null);
+  f.h.unmount();
+  f.makeLayoutReady();
+  f.hydrateLayout();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(f.calls.map(([operation]) => operation), ["open"]);
 });
 
 test("dismissal and an answer typed in chat close the dock without touching the sender", async t => {
@@ -316,8 +404,10 @@ test("turning off the answer card also closes its dock", async t => {
 });
 
 test("plugin shutdown closes its dock and releases the tab and timeline watchers", async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { focusPanel: true });
   f.byId(f.drawPopover(), "option-dock").props.onPress();
+  assert.equal(f.focused, null);
+  f.h.unmount();
   assert.equal(f.listeners.size, 1);
   await f.h.dispose();
   assert.equal(f.listeners.size, 0);

@@ -26,9 +26,14 @@ interface DockedCard extends AnswerPillFocus {
 }
 
 function chatPane(state: PluginWorkspaceLayoutState, agentId: string): string | undefined {
-  return state.panes.find(pane => pane.kind === "main" && state.tabs.some(tab =>
-    tab.id === pane.activeTabId && tab.panelId === "paseo/agent" && tab.params.agentId === agentId))?.id;
+  return state.panes.find(pane => state.tabs.some(tab => tab.id === pane.activeTabId && (
+    (tab.panelId === "paseo/agent" && tab.params.agentId === agentId)
+    || (tab.panelId === "paseo/subagent" && tab.params.subagentId === agentId)
+  )))?.id;
 }
+
+// Wide native layouts can show Explorer, but only wide web layouts support workspace splits.
+const supportsDocking = (layout: PluginButtonContentProps["layout"]) => layout?.compact === false && layout.platform === "web";
 
 /** Presentation only. The answer session and its draft, hold and sender do not belong to a tab. */
 export function registerAnswerDock(client: PluginClientContext, deps: {
@@ -60,7 +65,8 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     } catch { return null; }
   };
   const closeTab = (layout: PluginWorkspaceLayout | null, tabId: string) => {
-    try { layout?.close(tabId); } catch { /* The workspace may already be gone. */ }
+    if (!layout) return false;
+    try { layout.close(tabId); return true; } catch { return false; }
   };
   const release = (dock: DockedCard, close: boolean) => {
     if (active.get(dock.workspaceId) !== dock) return;
@@ -88,23 +94,30 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     }
   };
 
-  function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void): void {
+  function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void): "unavailable" | void {
     if (!deps.enabled() || active.get(focus.workspaceId)?.agentId === focus.agentId
       || currentPillCard(focus.agentId, status)?.at !== at) return;
     const session = getOptionSessionAt(focus.agentId, at);
     const layout = lookup(focus.workspaceId);
-    if (!session || !layout) return;
+    if (!session) return;
+    if (!layout) return "unavailable";
     let dock: DockedCard | undefined;
     try {
-      if (!chatPane(layout.get(), focus.agentId)) return;
-      const { tabId } = layout.open({ panelId: PANEL_ID, params: { agentId: focus.agentId } }, { placement: { type: "beside" } });
+      const state = layout.get();
+      const chat = chatPane(state, focus.agentId);
+      if (!chat) return "unavailable";
+      // The host's remembered side pane may already be showing this conversation.
+      const other = state.panes.find(pane => pane.kind === "main" && pane.id !== chat);
+      const { tabId } = layout.open({ panelId: PANEL_ID, params: { agentId: focus.agentId } }, {
+        placement: other ? { type: "pane", paneId: other.id } : { type: "beside" },
+      });
       const next: DockedCard = { ...focus, at, replyText: session.replyText, layout, tabId, stopWatching: () => {} };
       dock = next;
       // A touch tablet or a workspace with no room for another split may accept the request
       // in the chat's own pane. Undo that open and leave the composer card available.
       if (!isTogether(layout.get(), dock)) {
         closeTab(layout, tabId);
-        return;
+        return "unavailable";
       }
       dock.stopWatching = layout.subscribe(() => checkLayout(next));
       dock.releaseFeed = deps.retainFeed(focus.agentId);
@@ -122,13 +135,14 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
         dock.releaseFeed?.();
         closeTab(layout, dock.tabId);
       }
+      return "unavailable";
     }
   }
 
   function DockPillIcon(props: PluginButtonIconProps) {
     const agentId = props.context === "agent" ? props.agentId : "";
     const { workspaceId } = props;
-    const compact = props.layout?.compact !== false;
+    const canSplit = supportsDocking(props.layout);
     const card = useCurrentPillCard(agentId);
     const status = useAgent(agentId, agent => agent.status) ?? null;
     useEffect(() => {
@@ -139,8 +153,8 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       // Observing the pill gives us the current host breakpoint without opening any UI.
       // Do not move a reply already offered on a narrow screen when it later grows wide.
       handled.set(key(focus), card.at);
-      if (!compact) open(focus, card.at, status);
-    }, [agentId, workspaceId, card?.at, compact, status]);
+      if (canSplit) open(focus, card.at, status);
+    }, [agentId, workspaceId, card?.at, canSplit, status]);
     return <Icon name="ListChecks" size={props.size} color={props.color} />;
   }
 
@@ -150,6 +164,13 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     const id = key({ workspaceId, agentId });
     const read = useCallback(() => active.get(workspaceId)?.agentId === agentId, [workspaceId, agentId]);
     const docked = useSyncExternalStore(subscribe, read, read);
+    const [failed, setFailed] = React.useState(false);
+    const layout = agentId && !docked && !failed && supportsDocking(props.layout) ? lookup(workspaceId) : null;
+    const watchLayout = useCallback((listener: () => void) => layout?.subscribe(listener) ?? (() => {}), [layout]);
+    const readChat = useCallback(() => {
+      try { return layout ? chatPane(layout.get(), agentId) : undefined; } catch { return undefined; }
+    }, [layout, agentId]);
+    const chat = useSyncExternalStore(watchLayout, readChat, readChat);
     const status = useAgent(agentId, agent => agent.status) ?? null;
     useEffect(() => {
       if (!agentId || docked) return;
@@ -162,8 +183,9 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       };
     }, [agentId, id, close, docked]);
     if (docked) return null;
-    const onDock = agentId && props.layout?.compact === false && lookup(workspaceId)
-      ? (at: number) => open({ workspaceId, agentId }, at, status, close) : undefined;
+    const onDock = chat ? (at: number) => {
+      if (open({ workspaceId, agentId }, at, status, close) === "unavailable") setFailed(true);
+    } : undefined;
     return <AnswerPillContent {...props} onDock={onDock} />;
   }
 
@@ -175,16 +197,26 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     const tokens = React.useMemo(() => buildThemeTokens(props.theme.colors, preferences), [props.theme, preferences]);
     const status = useAgent(agentId, agent => agent.status) ?? null;
     const ownsTab = dock?.tabId === id && dock.agentId === agentId;
-    const visible = ownsTab && props.layout?.compact === false && currentPillCard(agentId, status)?.at === dock.at;
+    const visible = ownsTab && supportsDocking(props.layout) && currentPillCard(agentId, status)?.at === dock.at;
     useEffect(() => {
       if (visible) return;
       const current = active.get(workspaceId);
       if (current?.tabId === id && current.agentId === agentId) {
         if (ownsTab) release(current, true);
-      } else {
-        // A tab restored by the host (or opened outside the card) is not an opt-in.
-        closeTab(lookup(workspaceId), id);
+        return;
       }
+      // A restored tab is not an opt-in. Its component can mount before the workspace layout is ready.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const closeRestored = () => {
+        if (stopped || active.get(workspaceId)?.tabId === id) return;
+        const layout = lookup(workspaceId);
+        try {
+          if (layout?.get().tabs.some(tab => tab.id === id) && closeTab(layout, id)) return;
+        } catch { /* The layout can still be loading. */ }
+        timer = setTimeout(closeRestored, 250);
+      };
+      closeRestored();
+      return () => clearTimeout(timer);
     }, [workspaceId, agentId, id, ownsTab, visible]);
     if (!visible) return null;
     return <View testID="answer-dock" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 420, alignSelf: "center", padding: 8 }}>
