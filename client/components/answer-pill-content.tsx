@@ -8,6 +8,7 @@ import { useLatestSentAnswer, useOptionSession } from "../option-session";
 import { messages } from "../messages";
 import { useEnhancerPreferences } from "../preferences";
 import { dismissAnswerReceipt, formatReceiptTime, useAnswerReceipt, type AnswerReceipt } from "../answer-receipt";
+import { answerOutcomeCopy } from "../answer-outcome-copy";
 import { buildThemeTokens } from "./theme-tokens";
 import { OptionCard } from "./option-card";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -47,7 +48,8 @@ function AnswerReceiptPanel({ agentId, at, receipt, tokens, close }: {
     dismissAnswerReceipt(agentId, at);
     close();
   };
-  const label = receipt.phase === "picked-up"
+  const outcomeCopy = receipt.outcome ? answerOutcomeCopy(receipt.outcome) : null;
+  const label = outcomeCopy ? t(outcomeCopy[0], outcomeCopy[1]) : receipt.phase === "picked-up"
     ? t("answerCard.receiptPickedUp", { time: formatReceiptTime(receipt.pickedUpAt ?? at) })
     : receipt.phase === "quiet" ? t("answerCard.receiptQuiet")
     : receipt.phase === "error" ? t("answerCard.receiptError")

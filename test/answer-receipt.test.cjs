@@ -62,9 +62,9 @@ function fixture(t, options = {}) {
   const s = h.load("client/option-session.ts");
   const receipt = h.load("client/answer-receipt.ts");
   const pill = h.load("client/answer-pill.ts");
-  const data = {};
+  const data = options.data ?? {};
   s.setAnswerDraftStore({ read: key => data[key], write: (key, value) => { data[key] = value; }, clear: key => { delete data[key]; } });
-  s.setOptionSender(async () => {});
+  s.setOptionSender(options.sender ?? (async () => {}), options.trackOutcome === true);
   s.publishAssistantReply("a", { at: 10, text: reply });
   s.choose("a", 0, "A");
   s.choose("a", 1, "B");
@@ -112,7 +112,7 @@ function fixture(t, options = {}) {
     h.dispose();
   });
   return {
-    h, s, receipt, clock, agents, controller, registrations, focusState, draw,
+    h, s, receipt, clock, agents, controller, registrations, focusState, draw, data,
     live: () => registrations.filter(record => !record.removed),
     label: record => record.patches.at(-1)?.label ?? record.input.button.label,
     icon: record => record.patches.at(-1)?.icon ?? record.input.button.icon,
@@ -327,5 +327,220 @@ test("the settings page offers the receipt switch in every language", async t =>
     assert.equal(receipt[0].props["aria-checked"], true, `${locale}: on by default`);
     h.unmount();
     h.dispose();
+  }
+});
+
+const terminal = (kind, overrides = {}) => ({
+  turnId: "turn-1", kind, at: new Date(2026, 0, 1, 18, 52).getTime(),
+  files: 2, commands: 3, failed: 1, failedCommands: 1, ...overrides,
+});
+
+function deliver(f, outcome, overrides = {}) {
+  const messageId = f.s.getOptionSessionAt("a", 10).sentMessageId;
+  assert.ok(messageId, "the card issued a correlation ID");
+  f.s.receiveAnswerOutcome({ agentId: "a", messageId, outcome, ...overrides });
+}
+
+test("the terminal receipt returns after pickup fades and survives a reload", async t => {
+  const f = fixture(t, { trackOutcome: true });
+  f.s.setAnswerDraftStore({
+    read: key => f.data[key],
+    write: (key, draft) => {
+      const next = typeof draft === "function" ? draft(f.data[key]) : draft;
+      if (next !== undefined) f.data[key] = next;
+    },
+  });
+  await send(f);
+  f.agents.a.status = "running";
+  await f.controller.refresh();
+  f.clock.tick(10_000);
+  await f.controller.refresh();
+  assert.equal(f.live().length, 0);
+
+  deliver(f, terminal("completed"));
+  f.s.publishAssistantReply("a", { at: 20, text: "A later reply with no questions." });
+  await f.controller.refresh();
+  assert.equal(f.receipt.__answerReceiptTimerCount(), 0);
+  assert.equal(statusText(f, f.draw()), "Done 18:52 · 2 files · 3 commands (1 failed)");
+
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const schema = f.h.load("shared/settings.ts").presentationSettings.schema;
+  const data = schema.parse({ answerDrafts: f.data }).answerDrafts;
+  const stored = data[f.s.answerDraftKey("a", 10)].sentAnswer;
+  assert.deepEqual(stored.outcome, terminal("completed"));
+  const restored = fixture(t, { data });
+  await restored.controller.refresh();
+  assert.equal(statusText(restored, restored.draw()), "Done 18:52 · 2 files · 3 commands (1 failed)");
+
+  const legacy = structuredClone(data);
+  delete legacy[f.s.answerDraftKey("a", 10)].sentAnswer.outcome;
+  delete legacy[f.s.answerDraftKey("a", 10)].sentAnswer.messageId;
+  const old = fixture(t, { data: schema.parse({ answerDrafts: legacy }).answerDrafts });
+  await old.controller.refresh();
+  assert.equal(statusText(old, old.draw()), "Sent", "old drafts keep the original receipt");
+
+  const malformed = structuredClone(data);
+  malformed[f.s.answerDraftKey("a", 10)].sentAnswer.outcome = { kind: "completed", files: -1 };
+  const degraded = schema.parse({ answerDrafts: malformed }).answerDrafts[f.s.answerDraftKey("a", 10)].sentAnswer;
+  assert.equal(degraded.outcome, undefined);
+  assert.equal(degraded.text, stored.text, "bad optional data must not discard the sent answer");
+});
+
+test("a fast outcome waits for send confirmation and later unrelated turns cannot replace it", async t => {
+  let confirm;
+  const f = fixture(t, { trackOutcome: true, sender: () => new Promise(resolve => { confirm = resolve; }) });
+  const sending = f.s.sendAnswer("a", 10);
+  await new Promise(setImmediate);
+  deliver(f, terminal("canceled"));
+  await f.controller.refresh();
+  assert.equal(f.s.getOptionSessionAt("a", 10).sentOutcome, undefined);
+  assert.equal(byId(f.h, f.draw(), "option-receipt"), undefined);
+  confirm();
+  await sending;
+  await f.controller.refresh();
+  assert.equal(statusText(f, f.draw()), "Canceled");
+
+  deliver(f, terminal("completed", { turnId: "later" }));
+  deliver(f, terminal("failed", { turnId: "other-agent" }), { agentId: "b" });
+  deliver(f, terminal("failed", { turnId: "different-send" }), { messageId: "clear-chat-answer:10:different" });
+  await f.controller.refresh();
+  assert.equal(f.s.getOptionSessionAt("a", 10).sentOutcome.turnId, "turn-1");
+  assert.equal(statusText(f, f.draw()), "Canceled");
+});
+
+test("outcomes respect dismissal, newer cards and the receipt setting", async t => {
+  const dismissed = fixture(t, { trackOutcome: true });
+  await send(dismissed);
+  byId(dismissed.h, dismissed.draw(), "option-receipt-close").props.onPress();
+  deliver(dismissed, terminal("completed"));
+  await dismissed.controller.refresh();
+  assert.equal(dismissed.live().length, 0);
+
+  const replaced = fixture(t, { trackOutcome: true });
+  await send(replaced);
+  replaced.s.publishAssistantReply("a", { at: 30, text: reply });
+  deliver(replaced, terminal("completed"));
+  await replaced.controller.refresh();
+  assert.ok(byId(replaced.h, replaced.draw(), "option-card"));
+  assert.equal(byId(replaced.h, replaced.draw(), "option-receipt"), undefined);
+
+  const disabled = fixture(t, { trackOutcome: true, showReceipt: false });
+  await send(disabled);
+  assert.equal(disabled.s.getOptionSessionAt("a", 10).sentMessageId, undefined);
+  assert.equal(disabled.live().length, 0);
+});
+
+test("long, silent work still reports only a lack of new activity", async t => {
+  const f = fixture(t, { trackOutcome: true, agents: { a: { status: "running" } } });
+  await send(f);
+  f.clock.tick(600_000);
+  await f.controller.refresh();
+  assert.equal(statusText(f, f.draw()), "No new activity for 10 minutes");
+  assert.equal(f.s.getOptionSessionAt("a", 10).sentOutcome, undefined);
+});
+
+test("terminal summaries localize counts, errors and cancellations", async t => {
+  const copy = {
+    en: ["Done 18:52 · 1 file · 0 commands · 1 tool failed", "Failed: Timed out", "Canceled"],
+    "zh-CN": ["18:52 完成 · 1 个文件 · 0 条命令 · 1 个工具调用失败", "失败：Timed out", "已取消"],
+    ja: ["18:52 完了 · ファイル 1 件 · コマンド 0 件 · ツール呼び出し 1 件が失敗", "失敗：Timed out", "キャンセル済み"],
+  };
+  for (const [locale, expected] of Object.entries(copy)) {
+    const cases = [terminal("completed", { files: 1, commands: 0, failedCommands: 0 }), terminal("failed", { error: "Timed out" }), terminal("canceled")];
+    for (const [index, outcome] of cases.entries()) {
+      const f = fixture(t, { locale, trackOutcome: true });
+      await send(f);
+      deliver(f, outcome);
+      await f.controller.refresh();
+      assert.equal(statusText(f, f.draw()), expected[index], locale);
+    }
+  }
+});
+
+test("a late outcome cannot overwrite a newer saved answer for the same card", async t => {
+  let revision = 0;
+  let values = { preferences: {}, legacyMigrated: true, answerDrafts: {} };
+  const rpc = async (contract, input) => {
+    if (contract.name.endsWith(".read")) return { status: "ready", revision: String(revision), values };
+    assert.equal(input.revision, String(revision));
+    revision += 1;
+    values = input.values;
+    return { status: "saved", revision: String(revision), values };
+  };
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc } });
+  t.after(() => h.dispose());
+  const prefs = h.load("client/preferences.ts");
+  const s = h.load("client/option-session.ts");
+  await prefs.initializeEnhancerPreferences(rpc);
+  s.setOptionSender(async () => {}, true);
+  s.setAnswerDraftStore({
+    read: prefs.getStoredAnswerDraft, write: prefs.storeAnswerDraft, writeOutcome: prefs.storeAnswerOutcome,
+  });
+  s.publishAssistantReply("a", { at: 10, text: reply });
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  await s.sendAnswer("a", 10);
+  const key = s.answerDraftKey("a", 10);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const stored = values.answerDrafts[key];
+  assert.equal(stored.sentAnswer.text, "1A 2B");
+  const newer = { ...stored, activeQuestion: 1, choices: { 0: "B" },
+    sentAnswer: { text: "1B", choices: { 0: "B" }, sentAt: 50, answerAt: 51, messageId: "clear-chat-answer:10:newer" } };
+  await prefs.storeAnswerDraft(key, newer);
+
+  deliver({ s }, terminal("completed"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(values.answerDrafts[key], newer);
+});
+
+test("an outcome patch retries a settings conflict without touching a replacement answer", async t => {
+  const h = createToolHarness("web", { mountClient: false, presentationHost: {} });
+  t.after(() => h.dispose());
+  const prefs = h.load("client/preferences.ts");
+  const messageId = "clear-chat-answer:10:original";
+  const original = { text: "1A", sentAt: 20, answerAt: 21, choices: { 0: "A" }, messageId };
+  const newer = { text: "1B", sentAt: 30, answerAt: 31, choices: { 0: "B" }, messageId: "clear-chat-answer:10:newer" };
+  const draft = { schema: 1, choices: {}, customDrafts: {}, customOpen: {}, activeQuestion: 1, block: "kept" };
+  let values = { preferences: {}, legacyMigrated: true, answerDrafts: {
+    card: { ...draft, sentAnswer: original },
+    matched: { ...draft, sentAnswer: original },
+  } };
+  let revision = 0;
+  let writes = 0;
+  await prefs.initializeEnhancerPreferences(async (contract, input) => {
+    if (contract.name.endsWith(".read")) return { status: "ready", revision: String(revision), values };
+    writes += 1;
+    assert.equal(input.revision, String(revision));
+    revision += 1;
+    if (writes === 1) {
+      values.answerDrafts.card = { ...draft, sentAnswer: newer };
+      return { status: "conflict", error: "stale revision" };
+    }
+    values = input.values;
+    return { status: "saved", revision: String(revision), values };
+  });
+  const outcome = terminal("completed");
+  await prefs.storeAnswerOutcome("card", messageId, outcome);
+  assert.deepEqual(values.answerDrafts.card, { ...draft, sentAnswer: newer });
+  assert.equal(writes, 1, "no retry write after the fresh read discovers a different send");
+  await prefs.storeAnswerOutcome("matched", messageId, outcome);
+  assert.deepEqual(values.answerDrafts.matched, { ...draft, sentAnswer: { ...original, outcome } });
+  assert.equal(writes, 2);
+  await prefs.storeAnswerOutcome("matched", messageId, terminal("canceled"));
+  await prefs.storeAnswerOutcome("missing", messageId, outcome);
+  assert.equal(writes, 2, "the first result wins and a patch cannot create a draft");
+});
+
+test("a receipt with no exact file total keeps command and failure counts in every locale", async t => {
+  for (const [locale, copy] of Object.entries({
+    en: "Done 18:52 · 3 commands (1 failed)",
+    "zh-CN": "18:52 完成 · 3 条命令（1 条失败）",
+    ja: "18:52 完了 · コマンド 3 件（1 件失敗）",
+  })) {
+    const f = fixture(t, { locale, trackOutcome: true });
+    await send(f);
+    deliver(f, terminal("completed", { files: undefined }));
+    await f.controller.refresh();
+    assert.equal(statusText(f, f.draw()), copy, locale);
   }
 });

@@ -1,5 +1,6 @@
 import { defineSettings, settingsRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { answerMessageIdSchema, answerTurnOutcomeSchema } from "./answer-outcome";
 
 export const customAccentSchema = z.string().trim()
   .regex(/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i, "Enter a HEX colour as #RGB or #RRGGBB.")
@@ -93,6 +94,7 @@ export const answerDraftSchema = z.object({
   pendingSendText: z.string().optional(),
   pendingSendPhase: z.enum(["holding", "sending"]).optional(),
   pendingSendAt: z.number().finite().optional(),
+  pendingSendMessageId: answerMessageIdSchema.optional().catch(undefined),
   pendingSendChoices: z.record(z.string(), z.string()).optional(),
   ignoredAnswerTimes: z.array(z.number().finite()).optional(),
   sentAnswer: z.object({
@@ -100,6 +102,8 @@ export const answerDraftSchema = z.object({
     sentAt: z.number().finite(),
     choices: z.record(z.string(), z.string()).default({}),
     answerAt: z.number().finite().optional(),
+    messageId: answerMessageIdSchema.optional().catch(undefined),
+    outcome: answerTurnOutcomeSchema.optional().catch(undefined),
   }).optional(),
   sendUnconfirmed: z.literal(true).optional(),
 });

@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { STARTUP_MESSAGES } from "../shared/startup-diagnostics";
+import { answerTurnOutcomeSchema, type AnswerTurnOutcome } from "../shared/answer-outcome";
 import { localDateKey } from "../shared/local-day";
 import {
   preferenceOverridesSchema,
@@ -289,6 +290,7 @@ async function readHostSettings(rpc: PluginClientContext["rpc"]) {
 async function savePreferences(
   change: (values: PresentationSettings) => PresentationSettings,
   reconcileUncertainWrite = false,
+  includeDirtyBlocks = true,
 ): Promise<PresentationSettings> {
   const rpc = invoke;
   if (!rpc) throw new SettingsFailure(STARTUP_MESSAGES.incompatibleHost);
@@ -297,7 +299,7 @@ async function savePreferences(
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const { revision, values: current } = await readHostSettings(rpc);
     let next = change(current);
-    if (dirtyAnswerBlocks.size) {
+    if (includeDirtyBlocks && dirtyAnswerBlocks.size) {
       const drafts = { ...(next.answerDrafts ?? {}) };
       for (const [key, block] of dirtyAnswerBlocks) {
         if (drafts[key]) drafts[key] = { ...drafts[key], block };
@@ -367,12 +369,23 @@ export function getStoredAnswerDraft(key: string): unknown {
 }
 
 /** Best effort: a draft write never blocks or breaks the card. */
-export function storeAnswerDraft(key: string, draft: AnswerDraft | ((previous: unknown) => AnswerDraft)): Promise<void> {
+export function storeAnswerDraft(
+  key: string,
+  draft: AnswerDraft | ((previous: unknown) => AnswerDraft | undefined),
+  includeDirtyBlocks = true,
+): Promise<void> {
   return enqueue((values) => {
     const previous = values.answerDrafts?.[key];
     // A recovery merge uses the host value from this revision, not the stale cache.
     const merged = typeof draft === "function" ? draft(previous) : draft;
-    const nextDraft = previous?.block === undefined ? merged : { ...merged, block: previous.block };
+    // A field-level patch that does not apply leaves the stored draft exactly as it was.
+    if (merged === undefined) return values;
+    let nextDraft = previous?.block === undefined ? merged : { ...merged, block: previous.block };
+    const priorAnswer = previous?.sentAnswer;
+    // A stale client may still write the same sent draft. The first saved outcome wins.
+    if (priorAnswer?.outcome && priorAnswer.messageId && nextDraft.sentAnswer?.messageId === priorAnswer.messageId) {
+      nextDraft = { ...nextDraft, sentAnswer: { ...nextDraft.sentAnswer, outcome: priorAnswer.outcome } };
+    }
     const entries = Object.entries({ ...(values.answerDrafts ?? {}), [key]: nextDraft });
     // Count the two kinds separately. A run of sent cards must never push out a draft
     // the reader is still working on; each kind keeps its own newest entries.
@@ -393,7 +406,31 @@ export function storeAnswerDraft(key: string, draft: AnswerDraft | ((previous: u
     }
     kept.reverse();
     return { ...values, answerDrafts: Object.fromEntries(kept) };
-  }, true);
+  }, true, [], includeDirtyBlocks);
+}
+
+/**
+ * A field-level patch for a saved answer: only the outcome of the same message ID changes.
+ * Anything else (a different draft, a different send, an outcome already saved) leaves the
+ * stored draft exactly as the host has it, so a late result never replaces a newer draft.
+ */
+export function patchStoredAnswerOutcome(
+  previous: unknown,
+  messageId: string,
+  outcome: AnswerTurnOutcome,
+): AnswerDraft | undefined {
+  const draft = previous as AnswerDraft | undefined;
+  const sent = draft?.sentAnswer;
+  if (!draft || !sent || sent.messageId !== messageId || sent.outcome) return undefined;
+  return { ...draft, sentAnswer: { ...sent, outcome } };
+}
+
+/** Re-check the send ID against the fresh host revision on every write attempt. */
+export function storeAnswerOutcome(key: string, messageId: string, outcome: AnswerTurnOutcome): Promise<void> {
+  const safe = answerTurnOutcomeSchema.safeParse(outcome).data;
+  if (!safe) return Promise.resolve();
+  // The same merge path as any draft write: one revision-checked read, one field-level patch.
+  return storeAnswerDraft(key, previous => patchStoredAnswerOutcome(previous, messageId, safe), false);
 }
 
 export function clearStoredAnswerDraft(key: string): Promise<void> {
@@ -409,13 +446,14 @@ function enqueue(
   change: (values: PresentationSettings) => PresentationSettings,
   propagateFailure = false,
   editedKeys: readonly PreferenceKey[] = [],
+  includeDirtyBlocks = true,
 ): Promise<void> {
   const version = localVersion;
   const reset = resetVersion;
   if (propagateFailure) pendingDraftOperations += 1;
   const operation = pending.then(async () => {
     try {
-      const values = await savePreferences(change, editedKeys.length > 0);
+      const values = await savePreferences(change, editedKeys.length > 0, includeDirtyBlocks);
       applySavedPreferences(values, version, reset, editedKeys);
     } catch (error) {
       if (propagateFailure) draftCacheReliable = false;

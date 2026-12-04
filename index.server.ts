@@ -22,6 +22,8 @@ import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle"
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { questionNotificationStateFile } from "./server/question-notification-state";
 import { registerPendingApprovalHooks } from "./server/pending-approvals";
+import { createAnswerOutcomes } from "./server/answer-outcomes";
+import { answerOutcomes, answerSentRpc } from "./shared/answer-outcome";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 
 export default function contribute(server: PluginServerContext) {
@@ -36,6 +38,18 @@ export default function contribute(server: PluginServerContext) {
 function registerServer(server: PluginServerContext) {
   migrateHostSettings();
   const settings = server.registerSettings(presentationSettings);
+  const outcomes = createAnswerOutcomes();
+  try {
+    server.handle(answerOutcomes, (_input, context) => outcomes.subscribe(context));
+    // The client names the card send before the message leaves; only turns of an agent with
+    // such a pending send are read when they end.
+    server.handle(answerSentRpc, input => ({
+      accepted: outcomes.noteSent(input.agentId, input.messageId),
+    }));
+  } catch {
+    // A host without subscriptions keeps the existing activity-only receipt.
+    outcomes.stop();
+  }
   // One archive for the RPC handlers and the background run: they serialize on its queue and
   // share its lock file, so a merge the screen triggers and a timed merge cannot write at the
   // same time. The history reader is additive: on a host without the RPC surface this
@@ -94,7 +108,8 @@ function registerServer(server: PluginServerContext) {
     // No lifecycle hooks on this host; the tool is absent and everything else starts unchanged.
   }
   try {
-    removeHooks.push(server.addHook("agent.turn.before", async (_event, context) => {
+    removeHooks.push(server.addHook("agent.turn.before", async (event, context) => {
+      outcomes.startTurn(event);
       rememberPaseo(context.paseo);
       invalidateUnansweredAnswerCache(context.paseo);
     }));
@@ -110,6 +125,7 @@ function registerServer(server: PluginServerContext) {
       else invalidateUnansweredAnswerCache(context.paseo);
       if (agent?.background) return;
       notifications.scheduleSoon(agent?.id);
+      await outcomes.observe(event, context.paseo);
     }));
   } catch {
     // No lifecycle hooks on this host; the RPC path still remembers its own context.
@@ -146,6 +162,7 @@ function registerServer(server: PluginServerContext) {
   // hook must not keep a stopped plugin's handle, and the handle itself must not outlive the
   // plugin it belongs to.
   return () => {
+    outcomes.stop();
     scheduler.stop();
     notifications.stop();
     stopApprovalHooks();

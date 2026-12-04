@@ -1,10 +1,10 @@
 import { publishAnswerMetadata } from "./client/answer-state-events";
 import { messages } from "./client/messages";
 import { initializeClientTranslations, translate as t } from "./client/translation";
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 import { ClearChatSettingsPage } from "./client/settings-page";
-import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds } from "./client/option-session";
+import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome } from "./client/option-session";
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { registerUnansweredBadges } from "./client/components/unanswered-badges";
@@ -27,6 +27,8 @@ import {
 } from "./client/preferences";
 import { subscribeOptionSession } from "./client/option-session";
 import { formatReceiptTime, lastActivityTime, type AnswerReceipt } from "./client/answer-receipt";
+import { answerOutcomeCopy } from "./client/answer-outcome-copy";
+import { answerOutcomes, answerSentRpc } from "./shared/answer-outcome";
 import { setLastDecisionReader } from "./client/last-decision";
 import { decisionRecallRpc } from "./shared/decision-recall";
 import { setDecisionsForAgentReader } from "./client/decisions-for-agent";
@@ -46,6 +48,7 @@ import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 const FOCUS_POLL_MS = 750;
 const LIST_RETRY_MS = 3000;
 const DISCOVERY_RETRY_MS = 60_000;
+const ANSWER_REGISTRATION_TIMEOUT_MS = 750;
 
 /** One line per distinct reason: the pin is the card's only mount, so silence hides a bug. */
 function warnOnce(key: string, message: string, detail?: unknown): void {
@@ -78,8 +81,13 @@ function pillWaitCopy(card: AnswerCardSummary): { label: unknown; title: unknown
   };
 }
 
-/** The strip that replaces the answer button after the send; label and title are the same. */
+/** The strip that replaces the answer button after the send. */
 function pillReceiptCopy(receipt: AnswerReceipt): { label: unknown; title: unknown } {
+  if (receipt.outcome) {
+    const [label, labelArgs] = answerOutcomeCopy(receipt.outcome, true);
+    const [title, titleArgs] = answerOutcomeCopy(receipt.outcome);
+    return { label: messages.message(label, labelArgs), title: messages.message(title, titleArgs) };
+  }
   if (receipt.phase === "picked-up") {
     const text = messages.message("answerCard.receiptPickedUp", { time: formatReceiptTime(receipt.pickedUpAt ?? Date.now()) });
     return { label: text, title: text };
@@ -112,7 +120,17 @@ export default function contribute(client: PluginClientContext) {
 }
 
 function registerClient(client: PluginClientContext) {
-  setOptionSender((agentId, text) => client.paseo.agents.ref(agentId).send(text));
+  let stopped = false;
+  const outcomeStream = subscribeAnswerOutcomes(client);
+  const releaseSender = setOptionSender((agentId, text, messageId) => {
+    const agent = client.paseo.agents.ref(agentId);
+    // The host already defaults human sends to interrupt rather than steer.
+    // Make that contract explicit for a send whose ID can claim a turn outcome.
+    return messageId ? agent.send(text, { messageId, activeTurnBehavior: "interrupt" }) : agent.send(text);
+  }, {
+    ready: () => !stopped && outcomeStream.ready(),
+    register: (agentId, messageId) => registerAnswerSend(client, agentId, messageId),
+  });
   // The "last time" hint asks the daemon once per card open. A host without the RPC reports it
   // as unavailable on the first call; the card then draws without the line.
   setLastDecisionReader(input => client.rpc(decisionRecallRpc, input));
@@ -170,13 +188,16 @@ function registerClient(client: PluginClientContext) {
   });
 
   return async () => {
+    stopped = true;
+    outcomeStream.stop();
     stopNotificationLanguage();
     discardPendingNotificationLanguage();
     stopAnswerPill();
     stopUnansweredBadges();
-    abortSendHolds();
-    setOptionSender(null);
-    setLastDecisionReader(null);
+    if (releaseSender()) {
+      abortSendHolds();
+      setLastDecisionReader(null);
+    }
     setDecisionsForAgentReader(null);
     try {
       await stopMyMessagesScreen();
@@ -184,6 +205,43 @@ function registerClient(client: PluginClientContext) {
       await stopAnswerQueue?.();
     }
   };
+}
+
+function subscribeAnswerOutcomes(client: PluginClientContext) {
+  let handle: PluginSubscriptionHandle | undefined;
+  let ready = false;
+  let closed = false;
+  const close = () => { closed = true; ready = false; };
+  try {
+    handle = client.subscribe?.(answerOutcomes, {}, event => {
+      if (!closed) receiveAnswerOutcome(event);
+    }, { onClosed: close });
+    const acknowledgement = handle?.ready;
+    if (typeof handle === "function" && typeof acknowledgement?.then === "function") {
+      void Promise.resolve(acknowledgement).then(() => { ready = !closed; }, close);
+    }
+  } catch { close(); }
+  return {
+    ready: () => ready,
+    stop() {
+      close();
+      try { if (typeof handle === "function") handle(); } catch { /* The host may already have released it. */ }
+    },
+  };
+}
+
+async function registerAnswerSend(client: PluginClientContext, agentId: string, messageId: string): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), ANSWER_REGISTRATION_TIMEOUT_MS); }),
+      Promise.resolve(client.rpc(answerSentRpc, { agentId, messageId })).then(result => result?.accepted === true),
+    ]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
