@@ -97,6 +97,8 @@ export interface EnhancerPreferences {
   showAnswerReceipt: boolean;
   /** Add "Last time (date, conversation): B — option" under a repeated question. */
   showLastDecision: boolean;
+  /** Let the agent call one read-only tool that lists this project's earlier decisions. */
+  allowProjectDecisionLookup: boolean;
   /** One Paseo notification when a reply asks lettered questions. */
   showQuestionNotifications: boolean;
   /** Counts of waiting questions on workspace rows and on the "What I said" row. */
@@ -151,6 +153,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   sendHold: true,
   showAnswerReceipt: true,
   showLastDecision: true,
+  allowProjectDecisionLookup: true,
   showQuestionNotifications: true,
   showUnansweredCounts: true,
   showAnswerContext: true,
@@ -205,7 +208,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     const valid: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showLastDecision", "showAnswerReceipt", "showQuestionNotifications", "showUnansweredCounts", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showUnansweredCounts", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }

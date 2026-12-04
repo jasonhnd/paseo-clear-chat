@@ -10,15 +10,15 @@ import {
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 
 /**
- * The daemon side of the "last time" hint.
+ * The daemon side of the "last time" hint, and the ledger copy the agent tool shares.
  *
  * The decision ledger is a set of month files (`decisions-YYYY-MM.json`); reading and parsing
  * all of them per card open would cost more than the hint is worth. This module keeps one
  * in-memory copy of the stored decisions and a per-project index, both keyed by the archive's
- * `decisionRevision`: a merge that wrote anything bumps the revision, the next card open
- * re-reads once, and every other card open in between answers from memory. A read failure
- * answers `{ matches: [] }`; the card then shows nothing, which is the documented fallback,
- * and the RPC itself still succeeds.
+ * `decisionRevision`: a merge that wrote anything bumps the revision, the next reader re-reads
+ * once, and every other reader in between answers from memory. A read failure answers
+ * `cacheError: true`; the hint then shows nothing (the documented fallback) and the RPC itself
+ * still succeeds, while the agent tool reports that the ledger could not be read.
  */
 
 export interface DecisionRecallArchive {
@@ -33,6 +33,18 @@ export interface DecisionRecallOptions {
   /** How far back an answer counts; 90 days unless a test asks for another span. */
   windowMs?: number;
   log?: (message: string, error?: unknown) => void;
+  /**
+   * The shared ledger copy. The server hands one instance to the "last time" hint and the
+   * agent tool, so both answer from the same revision-checked cache and one decision write
+   * costs one re-read rather than one per reader.
+   */
+  ledger?: DecisionLedger;
+}
+
+/** One read of a project's matchable rows, from a copy shared by every reader. */
+export interface DecisionLedger {
+  /** The project's matchable rows, newest first; `cacheError` means "could not read", not "empty". */
+  projectRows(project: string): Promise<{ rows: DecisionRecord[]; cacheError: boolean }>;
 }
 
 interface LedgerCopy {
@@ -93,8 +105,14 @@ export function recallMatches(
   return matches;
 }
 
-export function createDecisionRecall(options: DecisionRecallOptions) {
-  const now = options.now ?? Date.now;
+/**
+ * One revision-checked copy of the decision ledger, shared by every daemon-side reader.
+ *
+ * A read failure answers `cacheError: true` and is not remembered: the next reader tries
+ * again instead of keeping the answer off for the rest of the session. A successful copy is
+ * kept until a decision write bumps the archive's revision.
+ */
+export function createDecisionLedger(options: DecisionRecallOptions): DecisionLedger {
   const log = options.log ?? ((message: string, error?: unknown) => {
     try {
       console.warn(`[clear-chat] ${message}`, error ?? "");
@@ -113,29 +131,52 @@ export function createDecisionRecall(options: DecisionRecallOptions) {
     const promise = options.archive.readDecisions().then(
       (read): LedgerCopy => ({ revision, rows: read.decisions ?? [], cacheError: read.cacheError === true }),
       (error): LedgerCopy => {
-        log("could not read the decision ledger for the last-time hint", error);
+        log("could not read the decision ledger", error);
         return { revision, rows: [], cacheError: true };
       },
     );
     loading = { revision, promise };
     const settled = await promise;
     if (loading?.promise === promise) loading = null;
-    // A failed read is not remembered: the next card open tries again instead of keeping the
-    // hint off for the rest of the session. A successful copy is kept until a decision write.
     if (!settled.cacheError) copy = settled;
     return settled;
   }
 
+  return {
+    async projectRows(project: string) {
+      try {
+        const store = await ledger();
+        if (store.cacheError) return { rows: [], cacheError: true };
+        const revision = store.revision;
+        if (!index || index.revision !== revision) {
+          index = { revision, byProject: buildProjectIndex(store.rows) };
+        }
+        return { rows: index.byProject.get(project) ?? [], cacheError: false };
+      } catch (error) {
+        log("could not read the decision ledger", error);
+        return { rows: [], cacheError: true };
+      }
+    },
+  };
+}
+
+export function createDecisionRecall(options: DecisionRecallOptions) {
+  const now = options.now ?? Date.now;
+  const log = options.log ?? ((message: string, error?: unknown) => {
+    try {
+      console.warn(`[clear-chat] ${message}`, error ?? "");
+    } catch {
+      // Logging must never take the plugin down.
+    }
+  });
+  const ledger = options.ledger ?? createDecisionLedger(options);
+
   return async function handle(input: DecisionRecallInput): Promise<DecisionRecallResult> {
     try {
-      const store = await ledger();
-      if (store.cacheError) return { matches: [] };
-      const revision = store.revision;
-      if (!index || index.revision !== revision) {
-        index = { revision, byProject: buildProjectIndex(store.rows) };
-      }
+      const read = await ledger.projectRows(input.project);
+      if (read.cacheError) return { matches: [] };
       return {
-        matches: recallMatches(index.byProject, input, {
+        matches: recallMatches(new Map([[input.project, read.rows]]), input, {
           now: now(),
           windowMs: options.windowMs ?? RECALL_WINDOW_MS,
           project: input.project,

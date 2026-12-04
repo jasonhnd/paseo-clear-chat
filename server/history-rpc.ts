@@ -15,6 +15,7 @@ import { collectDecisions } from "./decision-scan";
 import { registerHistorySearch } from "./history-search";
 import { registerUnansweredQuestions } from "./unanswered-questions";
 import { registerDecisionRecall } from "./decision-recall";
+import type { DecisionLedger } from "./decision-recall";
 import { rememberPaseo } from "./paseo-handle";
 import { listHistoryConversations } from "./history-conversations";
 import { countDaysAndConversationMonths } from "./history-conversation-months";
@@ -71,6 +72,8 @@ export interface HistoryHandlerOptions {
    * serialize on the same queue and the same lock file; tests may inject their own.
    */
   archive?: HistoryArchive;
+  /** The shared decision-ledger copy for the "last time" hint; one instance per plugin. */
+  ledger?: DecisionLedger;
   log?: (message: string, error?: unknown) => void;
 }
 
@@ -221,6 +224,7 @@ export function registerHistoryHandlers(
   // refuses it keeps every other surface; the card then draws without the line.
   registerDecisionRecall(server, {
     archive,
+    ledger: options.ledger,
     now: options.now,
     log,
   });

@@ -300,6 +300,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           first={false}
         />
         <ToggleRow
+          title={t("settings.projectDecisions.label")}
+          description={t("settings.projectDecisions.description")}
+          value={preferences.allowProjectDecisionLookup !== false}
+          onChange={(allowProjectDecisionLookup) => updateEnhancerPreferences({ allowProjectDecisionLookup })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
           title={t("settings.answerReceipt.label")}
           description={t("settings.answerReceipt.description")}
           value={preferences.showAnswerReceipt !== false}
