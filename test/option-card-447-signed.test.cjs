@@ -58,7 +58,7 @@ test('category 4 focus replaces border', t => {
 
 test('category 5 Send confirms draft then navigates or sends exactly once', async t => {
   const f = fixture(t, three); const sent = []; f.s.setOptionSender(async (_agent, text) => { sent.push(text); });
-  press(f, 'option-row-A'); press(f, 'option-row-D'); change(f, 'second draft');
+  press(f, 'option-row-A'); press(f, 'option-question-1'); press(f, 'option-row-D'); change(f, 'second draft');
   assert.equal(byId(f.h, f.draw(), 'option-send').props.disabled, false);
   press(f, 'option-send'); await new Promise(setImmediate);
   assert.deepEqual(sent, []); assert.equal(f.s.getOptionSession('a').customConfirmed[1], 'second draft');

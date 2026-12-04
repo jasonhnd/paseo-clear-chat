@@ -120,6 +120,7 @@ test("sent answers can be viewed by question without changing the answers or mes
     byId(h, draw(), "option-card").props.onKeyDown({ key, target, nativeEvent: {}, preventDefault() {}, stopPropagation() {} });
   };
   press("option-row-B");
+  press("option-question-1");
   press("option-row-E");
   byId(h, draw(), "option-custom-input").props.onChangeText("line one\nline two");
   draw();

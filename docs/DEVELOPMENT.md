@@ -26,6 +26,14 @@ A queued save reads before merging. If a failed save invalidates the settings ca
 
 Known limits: an older build that reads and rewrites the settings can strip the Multiple field, so downgrade, rescan and re-upgrade is not supported; an instruction after the options decides the default only when it starts with `select`, `choose`, `check`, `tick`, `pick` or one of the CJK phrases above; and the negation check is a fixed word list, so `You cannot select multiple options` can still open Multiple while `Not only can you select multiple options` can stay single. Holding a letter key ticks once; holding an arrow key still moves.
 
+## Choice pace, send errors, and the first-card intro
+
+Mouse and touch choices stay on the current question. **Next question** moves to the next unanswered question, wrapping if needed, and the stepper still goes to a specific question. Keyboard choices still advance on a first single answer. Edits and Multiple choices do not advance automatically.
+
+Send failures keep the draft. The main message distinguishes a connection failure before sending, a closed conversation, and other failures. When a send may have reached the host but confirmation was lost, the card uses the existing unconfirmed wording. The raw reason is shown only in collapsed-by-default **Details**. Agent receipt failures are unchanged.
+
+The intro below the header follows the Undo setting and does not appear in the Answer queue or in a conversation with recorded decisions. **Got it** and the first completed card send save `preferences.cardIntroSeen` in host settings.
+
 ## Docked answer card
 
 On a wide web layout with workspace split support, **Dock to the side** moves the popover card into an agent tab beside the conversation. The card shares the same session, timeline feed and sender with the composer pill. The host owns the pane width and the close button. The card uses up to 420 px of that width and keeps the send controls outside the scrolling question body.

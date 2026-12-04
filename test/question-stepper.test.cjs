@@ -44,21 +44,22 @@ test("the 390-wide card shows all three short labels, the current step and the t
   assert.deepEqual(f.session().choices, {});
 });
 
-test("a tap on Q2 navigates and one answer tap on Q2 leaves Q3 unanswered after advancing", t => {
+test("a tap on Q2 navigates and one answer tap stays on Q2 until Next question", t => {
   const f = fixture(t, [1, 2, 3]);
   f.press("option-row-A");
-  assert.equal(f.session().activeQuestion, 1);
-  const observed = [];
-  t.after(f.s.subscribeOptionSession(() => observed.push({ ...f.session().choices })));
+  assert.equal(f.session().activeQuestion, 0);
   f.press("option-question-1");
   assert.deepEqual(f.session().choices, { 0: "A" }, "the navigation tap records no answer");
+  const observed = [];
+  t.after(f.s.subscribeOptionSession(() => observed.push({ ...f.session().choices })));
   const tapBOnQ2 = f.one("option-row-B").props.onPress;
   tapBOnQ2();
   const after = f.h.currentTree();
-  assert.equal(f.session().activeQuestion, 2);
-  assert.equal(f.one("option-question-2", after).props.accessibilityState.selected, true);
-  assert.equal(f.one("option-row-B", after).props.accessibilityState.selected, false);
+  assert.equal(f.session().activeQuestion, 1);
+  assert.equal(f.one("option-question-1", after).props.accessibilityState.selected, true);
+  assert.equal(f.one("option-row-B", after).props.accessibilityState.selected, true);
   assert.deepEqual(observed, [{ 0: "A", 1: "B" }], "no intermediate snapshot answers Q3");
+  f.press("option-next-question");
   tapBOnQ2();
   assert.deepEqual(f.session().choices, { 0: "A", 1: "B" }, "reusing a stale handler cannot answer the new question");
   assert.equal(f.h.text(f.one("option-question-1")), "Q2 ✓");

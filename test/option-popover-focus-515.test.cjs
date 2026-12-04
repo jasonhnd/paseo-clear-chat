@@ -52,7 +52,7 @@ test("focusing an option below the popover viewport scrolls only the question bo
   assert.equal(s.getOptionSession("a").activeQuestion, 0, "precondition: the arrow only moves within Q1");
 });
 
-test("choosing an option that advances to the next question resets the popover scroll", async t => {
+test("choosing an option keeps the popover scroll until Next question", async t => {
   const { h, draw } = fixture(t);
   const row = {
     focus() {},
@@ -73,6 +73,10 @@ test("choosing an option that advances to the next question resets the popover s
   const tree = draw();
   byId(h, tree, "option-card").props.ref(card);
   byId(h, tree, "option-row-A").props.onPress();
+  assert.equal(scroller.scrollTop, 180, "the current question does not jump after a click");
+  const selected = draw();
+  byId(h, selected, "option-card").props.ref(card);
+  byId(h, selected, "option-next-question").props.onPress();
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(scroller.scrollTop, 0, `a new question starts at the top, scrollTop=${scroller.scrollTop}`);
 });

@@ -11,7 +11,7 @@ export function setDecisionsForAgentReader(next: Reader | null): void {
 }
 
 /** Read on card open and after new activity. A late reply must not cross card or agent boundaries. */
-export function useDecisionsForAgent(agentId: string | null, at: number, activityAt: string | null): Decisions {
+export function useDecisionsForAgent(agentId: string | null, at: number, activityAt: string | null): Decisions | null {
   const [state, setState] = useState<{ agentId: string; at: number; decisions: Decisions } | null>(null);
   useEffect(() => {
     const read = reader;
@@ -26,5 +26,7 @@ export function useDecisionsForAgent(agentId: string | null, at: number, activit
     );
     return () => { live = false; };
   }, [agentId, at, activityAt]);
-  return state?.agentId === agentId && state.at === at ? state.decisions : EMPTY;
+  // The intro can wait for the first read without flashing in an existing conversation.
+  if (!agentId || !reader) return EMPTY;
+  return state?.agentId === agentId && state.at === at ? state.decisions : null;
 }
