@@ -8,9 +8,8 @@ import { answerReceiptFor, observeAnswerReceipt, subscribeAnswerReceipt, type An
  * The answer card as a composer pill.
  *
  * The pin sits above the input of the conversation in front of the user and opens the whole
- * card in the host's popover (a sheet on compact layouts). The card body only draws the
- * conversation's current reply, so a card from an older reply cannot be shown in the popover:
- * `currentPillCard` drops it and the pin stays away instead of opening onto nothing.
+ * card in the host's popover (a sheet on compact layouts). The pin offers the current reply
+ * or a draft that can still be continued. An already open popover tracks its own card.
  *
  * After the answer is sent the same pill becomes the receipt strip: the answer card no longer
  * opens, and the label says what happened to the answer. A newer answer card takes the pill

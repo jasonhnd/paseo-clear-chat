@@ -165,6 +165,7 @@
     "sendChecking": "正在确认是否已发出……",
     "sendUnconfirmed": "上次的发送可能没有发出，可以重新发送。",
     "waitingForReply": "回复还在生成，结束后才能作答。",
+    "newerQuestion": "有新问题待回答 · 查看",
     "context": {
       "asked": "你最后说：{{text}}",
       "turn": "这一轮：{{parts}}",

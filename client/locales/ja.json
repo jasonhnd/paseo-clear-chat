@@ -165,6 +165,7 @@
     "sendChecking": "送信されたか確認しています……",
     "sendUnconfirmed": "前回の送信は完了していない可能性があります。もう一度送信できます。",
     "waitingForReply": "返信を生成中です。完了後に回答できます。",
+    "newerQuestion": "新しい質問があります · 表示する",
     "context": {
       "asked": "最後に送ったメッセージ：{{text}}",
       "turn": "このターン：{{parts}}",
