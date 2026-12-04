@@ -34,7 +34,7 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
   const actions = agents && !parentRunning && pair && approvalHandle(agents, agentId) ? pair : null;
   const open = openAgent && (() => openAgent(agentId));
   const toggle = () => { setExpanded(value => !value); setConfirm(null); };
-  const mainPress = open ?? (request ? toggle : undefined);
+  const mainPress = request && (!parent || !open) ? toggle : open;
   const buttonStyle = { paddingVertical: compact ? 10 : 6, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: tokens.border };
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { ...body, color: tokens.foregroundMuted, fontSize: tokens.fs(12) };
@@ -79,7 +79,7 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
           <Text style={body} numberOfLines={1}>{label}</Text>
           {lead ? <Text style={muted}>{lead}</Text> : null}
         </Pressable>
-        {request && open ? (
+        {request && parent && open ? (
           <Pressable testID="my-messages-approval-details-toggle" accessibilityRole="button"
             accessibilityLabel={t("myMessages.unanswered.approvalDetails")} accessibilityState={{ expanded }}
             style={{ ...buttonStyle, minWidth: compact ? 44 : undefined, minHeight: compact ? 44 : undefined,

@@ -119,10 +119,10 @@ test("the three screen groups keep questions and approvals separate from running
   assert.ok(f.one(waiting, "my-messages-unanswered-approval"));
   for (const node of [f.one(waiting, "my-messages-unanswered-row"), f.one(waiting, "my-messages-unanswered-approval"),
     ...f.all(tree, "my-messages-status-row")]) node.props.onPress();
-  assert.deepEqual(f.opened, ["waiting", "approval", "running", "stopped"].map(agentId => ({ agentId, serverId: "host" })));
-  f.one(waiting, "my-messages-approval-details-toggle").props.onPress();
+  // An approval row keeps its existing press: it expands Allow once / Deny in place.
+  assert.deepEqual(f.opened, ["waiting", "running", "stopped"].map(agentId => ({ agentId, serverId: "host" })));
   assert.ok(f.one(f.draw(), "my-messages-approval-details"));
-  assert.equal(f.opened.length, 4);
+  assert.equal(f.opened.length, 3);
 });
 
 test("a zero background-work count is supported but appears only as None, like other settled empty groups", async t => {
@@ -274,7 +274,7 @@ test("at 390 px the groups stack within the vertical page scroll and long titles
     assert.equal(title.props.style.minWidth, 0);
     assert.ok(title.props.style.fontSize > 12, "titles follow the selected text scale");
   }
-  f.one(strip, "my-messages-approval-details-toggle").props.onPress();
+  f.one(strip, "my-messages-unanswered-approval").props.onPress();
   const approvalRow = f.one(f.draw(), "my-messages-unanswered-approval");
   const [approvalTitle] = f.h.nodes(approvalRow, node => node.type === "Text" && node.props.children === long);
   assert.equal(approvalTitle.props.numberOfLines, 1);
