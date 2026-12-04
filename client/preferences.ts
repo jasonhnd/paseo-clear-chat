@@ -97,6 +97,8 @@ export interface EnhancerPreferences {
   showAnswerReceipt: boolean;
   /** Add "Last time (date, conversation): B — option" under a repeated question. */
   showLastDecision: boolean;
+  /** Let the agent call one read-only tool that lists this project's earlier decisions. */
+  allowProjectDecisionLookup: boolean;
   /** One Paseo notification when a reply asks lettered questions. */
   showQuestionNotifications: boolean;
   /** Counts of waiting questions on workspace rows and on the "What I said" row. */
@@ -151,6 +153,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   sendHold: true,
   showAnswerReceipt: true,
   showLastDecision: true,
+  allowProjectDecisionLookup: true,
   showQuestionNotifications: true,
   showUnansweredCounts: true,
   showAnswerContext: true,
@@ -205,7 +208,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     const valid: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showLastDecision", "showAnswerReceipt", "showQuestionNotifications", "showUnansweredCounts", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showUnansweredCounts", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }
@@ -216,10 +219,14 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
 }
 
 let preferences: EnhancerPreferences = { ...DEFAULT_PREFERENCES };
+/** The values from the most recent validated host read or write. */
+let confirmedPreferences: EnhancerPreferences = { ...DEFAULT_PREFERENCES };
 let invoke: PluginClientContext["rpc"] | undefined;
 let pending = Promise.resolve();
 let localVersion = 0;
 let resetVersion = 0;
+type PreferenceKey = keyof EnhancerPreferences;
+const pendingPreferenceVersions = new Map<PreferenceKey, number>();
 let ready = false;
 let storageError: string | null = null;
 /** A language write that arrived before the first settings read answered. */
@@ -267,18 +274,26 @@ export function getEnhancerPreferencesError(): string | null {
   return storageError;
 }
 
+async function readHostSettings(rpc: PluginClientContext["rpc"]) {
+  const result = await rpc(presentationSettingsRpc.read, {}).catch(() => {
+    throw new SettingsFailure(STARTUP_MESSAGES.settingsRead);
+  });
+  if (result.status !== "ready") throw new SettingsFailure(STARTUP_MESSAGES.settingsInvalid);
+  const values = parseSettings(result.values);
+  confirmedPreferences = { ...DEFAULT_PREFERENCES, ...values.preferences };
+  return { revision: result.revision, values };
+}
+
 async function savePreferences(
   change: (values: PresentationSettings) => PresentationSettings,
+  reconcileUncertainWrite = false,
 ): Promise<PresentationSettings> {
-  if (!invoke) throw new SettingsFailure(STARTUP_MESSAGES.incompatibleHost);
+  const rpc = invoke;
+  if (!rpc) throw new SettingsFailure(STARTUP_MESSAGES.incompatibleHost);
   // Every write merges against a fresh revision. Retry bounded conflicts so
   // another client's unrelated changes are retained rather than overwritten.
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const result = await invoke(presentationSettingsRpc.read, {}).catch(() => {
-      throw new SettingsFailure(STARTUP_MESSAGES.settingsRead);
-    });
-    if (result.status !== "ready") throw new SettingsFailure(STARTUP_MESSAGES.settingsInvalid);
-    const current = parseSettings(result.values);
+    const { revision, values: current } = await readHostSettings(rpc);
     let next = change(current);
     if (dirtyAnswerBlocks.size) {
       const drafts = { ...(next.answerDrafts ?? {}) };
@@ -288,26 +303,43 @@ async function savePreferences(
       next = { ...next, answerDrafts: drafts };
     }
     if (next === current) return current;
-    const saved = await invoke(presentationSettingsRpc.write, {
-      revision: result.revision,
+    const saved = await rpc(presentationSettingsRpc.write, {
+      revision,
       values: next,
-    }).catch(() => { throw new SettingsFailure(STARTUP_MESSAGES.settingsWrite); });
+    }).catch(async () => {
+      // The write may have reached the host even if its response never reached us.
+      if (reconcileUncertainWrite) await readHostSettings(rpc).catch(() => {});
+      throw new SettingsFailure(STARTUP_MESSAGES.settingsWrite);
+    });
     if (saved.status === "saved") return parseSettings(saved.values);
     if (saved.status === "invalid") throw new SettingsFailure(STARTUP_MESSAGES.settingsInvalid);
   }
   throw new SettingsFailure(STARTUP_MESSAGES.settingsConflict);
 }
 
-function applySavedPreferences(values: PresentationSettings, version: number, reset: number): void {
+function applySavedPreferences(
+  values: PresentationSettings, version: number, reset: number, editedKeys: readonly PreferenceKey[] = [],
+): void {
   answerDrafts = (values.answerDrafts ?? {}) as Record<string, unknown>;
   for (const [key, block] of dirtyAnswerBlocks) {
     const entry = answerDrafts[key] as AnswerDraft | undefined;
     if (entry && entry.block === block) dirtyAnswerBlocks.delete(key);
   }
   draftCacheReliable = true;
+  const stored: EnhancerPreferences = { ...DEFAULT_PREFERENCES, ...values.preferences };
+  // Remember what the host actually stores even when a newer local edit keeps the display:
+  // a failed write must roll its switch back to this value, not to an optimistic guess.
+  confirmedPreferences = stored;
+  settlePreferenceEdit(editedKeys, version);
   // A queued edit must not be replaced by an older read/write response.
-  if (version === localVersion) preferences = { ...DEFAULT_PREFERENCES, ...values.preferences };
-  else if (reset === resetVersion) preferences = { ...preferences, dismissedOptionReplies: values.preferences.dismissedOptionReplies ?? [] };
+  if (version === localVersion) preferences = stored;
+  else if (reset === resetVersion) {
+    preferences = {
+      ...preferences,
+      allowProjectDecisionLookup: stored.allowProjectDecisionLookup,
+      dismissedOptionReplies: values.preferences.dismissedOptionReplies ?? [],
+    };
+  }
   ready = true;
   storageError = null;
   publish();
@@ -371,16 +403,21 @@ export function clearStoredAnswerDraft(key: string): Promise<void> {
   }, true);
 }
 
-function enqueue(change: (values: PresentationSettings) => PresentationSettings, propagateFailure = false): Promise<void> {
+function enqueue(
+  change: (values: PresentationSettings) => PresentationSettings,
+  propagateFailure = false,
+  editedKeys: readonly PreferenceKey[] = [],
+): Promise<void> {
   const version = localVersion;
   const reset = resetVersion;
   if (propagateFailure) pendingDraftOperations += 1;
   const operation = pending.then(async () => {
     try {
-      const values = await savePreferences(change);
-      applySavedPreferences(values, version, reset);
+      const values = await savePreferences(change, editedKeys.length > 0);
+      applySavedPreferences(values, version, reset, editedKeys);
     } catch (error) {
       if (propagateFailure) draftCacheReliable = false;
+      settlePreferenceEdit(editedKeys, version);
       throw error;
     } finally {
       if (propagateFailure) pendingDraftOperations -= 1;
@@ -490,17 +527,30 @@ export function rememberNotificationLanguage(
   }).catch(() => {});
 }
 
+/** Reconcile each settled key unless a newer edit to that key is still queued. */
+function settlePreferenceEdit(keys: readonly PreferenceKey[], version: number): void {
+  const owned = keys.filter(key => pendingPreferenceVersions.get(key) === version);
+  if (!owned.length) return;
+  for (const key of owned) pendingPreferenceVersions.delete(key);
+  preferences = { ...preferences, ...Object.fromEntries(owned.map(key => [key, confirmedPreferences[key]])) };
+}
+
 export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>): Promise<void> {
   const patch = preferenceOverridesSchema.parse(update);
+  const keys = Object.keys(patch) as PreferenceKey[];
   localVersion += 1;
-  preferences = { ...preferences, ...patch };
-  publish();
-  return enqueue((values) => ({
+  for (const key of keys) pendingPreferenceVersions.set(key, localVersion);
+  // Other switches stay responsive, but an unsaved lookup change must not misstate
+  // whether the host will attach the tool to the next conversation.
+  preferences = { ...preferences, ...patch, allowProjectDecisionLookup: preferences.allowProjectDecisionLookup };
+  const saved = enqueue((values) => ({
     ...values,
     preferences: { ...values.preferences, ...patch },
     legacyMigrated: true,
     answerDrafts: values.answerDrafts,
-  }));
+  }), false, keys);
+  publish();
+  return saved;
 }
 
 /**
@@ -576,6 +626,7 @@ export function saveOptionAnswerDraft(agentId: string, at: number, block: string
 export function resetEnhancerPreferences(): Promise<void> {
   localVersion += 1;
   resetVersion += 1;
+  pendingPreferenceVersions.clear();
   preferences = { ...DEFAULT_PREFERENCES };
   publish();
   // SDK reset would also clear the migration marker, so write an empty set of

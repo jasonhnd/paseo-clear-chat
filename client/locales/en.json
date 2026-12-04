@@ -34,6 +34,10 @@
       "label": "Show how I answered the same question last time",
       "description": "Looks for the same question in the same project within the last 90 days. It shows an earlier answer as a fact, never as advice."
     },
+    "projectDecisions": {
+      "label": "Let the AI look up what this project already decided",
+      "description": "Adds one read-only tool the agent may call before asking a question you already answered on a card. It reads Clear Chat's own decision ledger only when the agent calls it, and it never writes to your project folders."
+    },
     "answerReceipt": {
       "label": "Show whether the agent picked up my answer",
       "description": "Under a sent card: sent, picked up with the time, or no new activity for ten minutes."

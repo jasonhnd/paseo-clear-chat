@@ -1,10 +1,16 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { presentationSettings } from "./shared/settings";
 import { migrateHostSettings } from "./server/settings-migration";
 import { archiveRecent } from "./server/background-archive";
 import { startArchiveScheduler } from "./server/archive-scheduler";
 import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
+import { createDecisionLedger } from "./server/decision-recall";
+import {
+  createProjectDecisionOpenHook,
+  createProjectDecisionTool,
+  projectDecisionLookupEnabled,
+} from "./server/project-decisions-tool";
 import { invalidateUnansweredAnswerCache } from "./server/unanswered-questions";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
@@ -28,7 +34,14 @@ function registerServer(server: PluginServerContext) {
   // same time. The history reader is additive: on a host without the RPC surface this
   // registers nothing and the rest of the plugin starts unchanged.
   const archive = new HistoryArchive();
-  registerHistoryHandlers(server, { archive });
+  // One ledger copy serves the "last time" hint and the agent tool; both answer from the same
+  // revision-checked cache, so a decision write costs one re-read rather than one per reader.
+  const decisions = createDecisionLedger({ archive });
+  registerHistoryHandlers(server, { archive, ledger: decisions });
+  // The read-only project-decisions tool. The hook attaches it to interactive opens only and
+  // returns no prompt text: nothing is added to a system prompt, and the ledger is read only
+  // when the agent itself calls the tool.
+  const projectDecisions = createProjectDecisionTool({ ledger: decisions });
   // "Question notifications": the daemon watches for a reply that asks lettered questions and
   // sends one Paseo notification. It reads the same scan as the unanswered block, runs only
   // while the plugin is loaded, and never throws into the host. Settings are read per scan so
@@ -52,6 +65,23 @@ function registerServer(server: PluginServerContext) {
   // or a turn that ends changes what is waiting, so the next poll must scan rather than
   // serve the copy from before that turn. An archive removes a conversation from scope too.
   const removeHooks: (() => void)[] = [];
+  // The project-decisions tool is attached per open, never through a system prompt. The switch
+  // is read then, so turning it off reaches the next conversation without a plugin reload; a
+  // host without lifecycle hooks simply never offers the tool.
+  const projectDecisionHook = createProjectDecisionOpenHook({
+    readEnabled: () => projectDecisionLookupEnabled(settings),
+    tool: projectDecisions,
+  });
+  try {
+    removeHooks.push(server.addHook("agent.open.before", payload => {
+      // Keep the destructuring out of the host call frame: a payload with no `request` must
+      // open without the tool, not throw before the hook can guard itself.
+      const request = (payload as { request?: PluginSessionOpenRequest } | null | undefined)?.request;
+      return projectDecisionHook(request);
+    }));
+  } catch {
+    // No lifecycle hooks on this host; the tool is absent and everything else starts unchanged.
+  }
   try {
     removeHooks.push(server.addHook("agent.turn.before", async (_event, context) => {
       rememberPaseo(context.paseo);

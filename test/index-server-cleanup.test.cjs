@@ -60,8 +60,8 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
     },
   });
 
-  assert.deepEqual(hooks, ["agent.turn.before", "agent.turn.after", "agent.archive.after"],
-    "a turn start, a turn end and an archive each drop the reused answer");
+  assert.deepEqual(hooks, ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.archive.after"],
+    "an open, a turn start, a turn end and an archive are all registered");
   assert.deepEqual(scheduled, [60_000, 15_000],
     "the archive waits a minute and the first question scan fifteen seconds");
   assert.equal(typeof cleanup, "function");
@@ -87,7 +87,7 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   assert.notEqual(handle.currentPaseo(), null);
 
   cleanup();
-  assert.equal(removed, 3, "all three hook registrations were removed");
+  assert.equal(removed, 4, "all four hook registrations were removed");
   assert.deepEqual(cleared, [{ stub: 1 }, { stub: 2 }, { stub: 3 }],
     "the archive timer, the loop timer and the turn-end timer were all cleared");
   assert.equal(handle.currentPaseo(), null, "the host handle did not outlive the plugin");

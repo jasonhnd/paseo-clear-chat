@@ -60,7 +60,7 @@ test("the settings page shows the question notification switch in every language
     const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
     assert.ok(h.text(tree).includes(label), `${locale}: ${label}`);
     const switches = h.nodes(tree, node => node.props.accessibilityRole === "switch");
-    assert.equal(switches.length, 9, `${locale}: nine switches`);
+    assert.equal(switches.length, 10, `${locale}: ten switches`);
     const question = switches.filter(node => node.props.accessibilityLabel === label);
     assert.equal(question.length, 1, `${locale}: the question switch`);
     assert.equal(question[0].props["aria-checked"], true, `${locale}: on by default`);

@@ -34,6 +34,10 @@
       "label": "显示上次我是怎么答同一道题的",
       "description": "只在同一个项目的最近 90 天里找同一道题。显示的是当时的选择，是事实，不是建议。"
     },
+    "projectDecisions": {
+      "label": "让 AI 可以查本项目以前定过什么",
+      "description": "给 agent 加一个只读工具，在问你一道可能已经答过的题之前先查。只有 agent 自己调用时才读 Clear Chat 自己的决定账本，不会往你的项目文件夹写任何东西。"
+    },
     "answerReceipt": {
       "label": "显示 agent 是否已接上我的回答",
       "description": "在已发出的卡片下显示：已发送、已接上及时间，或十分钟没有新活动。"

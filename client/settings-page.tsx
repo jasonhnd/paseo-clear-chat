@@ -70,11 +70,13 @@ function Toggle({
   onChange,
   label,
   tokens,
+  pending,
 }: {
   value: boolean;
   onChange(next: boolean): void;
   label: string;
   tokens: ExtendedThemeTokens;
+  pending?: boolean;
 }) {
   const position = useRef(new Animated.Value(value ? 1 : 0)).current;
 
@@ -94,8 +96,9 @@ function Toggle({
       // React Native Web does not map `accessibilityState.checked` onto a
       // Pressable, so the ARIA attribute is set directly as well.
       aria-checked={value}
-      accessibilityState={{ checked: value }}
+      accessibilityState={{ checked: value, ...(pending ? { busy: true, disabled: true } : {}) }}
       accessibilityLabel={label}
+      disabled={pending}
       onPress={() => onChange(!value)}
       style={[
         styles.track,
@@ -103,6 +106,7 @@ function Toggle({
           backgroundColor: value ? tokens.accent : tokens.surface2,
           borderColor: value ? tokens.accent : tokens.border,
         },
+        pending ? { opacity: 0.5 } : null,
       ]}
     >
       <Animated.View
@@ -133,6 +137,7 @@ function ToggleRow({
   onChange,
   tokens,
   first = true,
+  pending,
 }: {
   title: string;
   description: string;
@@ -140,6 +145,7 @@ function ToggleRow({
   onChange(next: boolean): void;
   tokens: ExtendedThemeTokens;
   first?: boolean;
+  pending?: boolean;
 }) {
   return (
     <View style={[styles.row, styles.toggleRow, first ? styles.firstRow : null, { borderTopColor: tokens.borderSubtle }]}>
@@ -156,7 +162,7 @@ function ToggleRow({
           {description}
         </Text>
       </View>
-      <Toggle value={value} onChange={onChange} label={title} tokens={tokens} />
+      <Toggle value={value} onChange={onChange} label={title} tokens={tokens} pending={pending} />
     </View>
   );
 }
@@ -224,6 +230,7 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
   const { t, locale } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
   const storageError = useEnhancerPreferencesError();
+  const [lookupPending, setLookupPending] = useState(false);
   // Opening the settings page is an explicit visit by a person whose language is known;
   // this is the one place a connect-time language write is acceptable. A language switch
   // while the page is open also lands here through `locale`.
@@ -296,6 +303,18 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           description={t("settings.lastDecision.description")}
           value={preferences.showLastDecision !== false}
           onChange={(showLastDecision) => updateEnhancerPreferences({ showLastDecision })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
+          title={t("settings.projectDecisions.label")}
+          description={t("settings.projectDecisions.description")}
+          value={preferences.allowProjectDecisionLookup !== false}
+          pending={lookupPending}
+          onChange={(allowProjectDecisionLookup) => {
+            setLookupPending(true);
+            void updateEnhancerPreferences({ allowProjectDecisionLookup }).finally(() => setLookupPending(false));
+          }}
           tokens={tokens}
           first={false}
         />
