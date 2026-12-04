@@ -127,6 +127,10 @@ test("the client tags card sends and updates the pill from a matching outcome ev
       receive = onEvent;
       return Object.assign(() => { released = true; }, { ready: Promise.resolve() });
     },
+    rpc(contract) {
+      if (contract.name === "answers.sent") return Promise.resolve({ accepted: true });
+      return Promise.resolve({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } });
+    },
     async send(text, options) {
       assert.equal(text, "1A 2B");
       messageId = options.messageId;
@@ -159,6 +163,7 @@ test("the client registers the card send before the message leaves", async t => 
     pluginSubscribe() { return Object.assign(() => {}, { ready: Promise.resolve() }); },
     rpc(contract, input) {
       events.push({ name: contract.name, input });
+      if (contract.name === "answers.sent") return Promise.resolve({ accepted: true });
       return Promise.resolve({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } });
     },
     async send(text, options) { events.push({ name: "send" }); messageId = options?.messageId; },
@@ -318,4 +323,131 @@ test("the switched-off card does not read the agent list at all", async t => {
   await settle(8);
   assert.equal(h.composerPills.length, 0, "the switch is off");
   assert.equal(listCalls.count, 0, "a switched-off pin asks the host for nothing");
+});
+
+test("a callable subscription without ready keeps ordinary card sends working", async t => {
+  const at = Date.now() - 60_000;
+  const sends = [];
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe() { return () => {}; },
+    async send(...args) { sends.push(args); },
+  });
+  await settle();
+  assert.equal(h.composerPills.filter(record => !record.removed).length, 1);
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  await s.sendAnswer("a", at);
+  assert.deepEqual(sends, [["1A 2B"]]);
+});
+
+test("a stream that closes before queued dispatch sends without an outcome ID", async t => {
+  const at = Date.now() - 60_000;
+  const sends = [];
+  let closeStream;
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe(_contract, _input, _receive, options) {
+      closeStream = options?.onClosed;
+      return Object.assign(() => {}, { ready: Promise.resolve() });
+    },
+    async send(...args) { sends.push(args); },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  const sending = s.sendAnswer("a", at);
+  closeStream?.({});
+  await sending;
+  assert.deepEqual(sends, [["1A 2B"]]);
+  assert.equal(s.getOptionSessionAt("a", at).sentMessageId, undefined);
+});
+
+test("a tagged send waits for the daemon to acknowledge registration", async t => {
+  const at = Date.now() - 60_000;
+  const sends = [];
+  let acknowledge;
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe() { return Object.assign(() => {}, { ready: Promise.resolve() }); },
+    rpc(contract) {
+      if (contract.name === "answers.sent") return new Promise(resolve => { acknowledge = resolve; });
+      return Promise.resolve({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } });
+    },
+    async send(...args) { sends.push(args); },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  const sending = s.sendAnswer("a", at);
+  await settle(1);
+  assert.equal(typeof acknowledge, "function");
+  try {
+    assert.equal(sends.length, 0, "invoking the RPC is not an acknowledgement");
+  } finally {
+    acknowledge({ accepted: true });
+    await sending;
+  }
+  assert.match(sends[0][1].messageId, /^clear-chat-answer:/);
+});
+
+test("a registration timeout falls back to one plain send", async t => {
+  const at = Date.now() - 60_000;
+  const sends = [];
+  let finishRegistration;
+  const { h } = registrationHarness(t, {
+    snapshots: { a: [replyEntry(at, questions)] },
+    pluginSubscribe() { return Object.assign(() => {}, { ready: Promise.resolve() }); },
+    rpc(contract) {
+      if (contract.name === "answers.sent") return new Promise(resolve => { finishRegistration = resolve; });
+      return Promise.resolve({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } });
+    },
+    async send(...args) { sends.push(args); },
+  });
+  await settle();
+  const s = h.load("client/option-session.ts");
+  s.choose("a", 0, "A", at);
+  s.choose("a", 1, "B", at);
+  await s.sendAnswer("a", at);
+  assert.deepEqual(sends, [["1A 2B"]]);
+  assert.equal(s.getOptionSessionAt("a", at).sentMessageId, undefined);
+  finishRegistration({ accepted: true });
+  await settle(1);
+  assert.equal(sends.length, 1);
+});
+
+test("late readiness and cleanup cannot replace a newer contribution's sender", async t => {
+  const { h } = registrationHarness(t, { noComposerPill: true });
+  const contribute = h.load("index.client.tsx").default;
+  const sends = [];
+  let readyOlder;
+  const base = {
+    i18n: h.translations.runtime, addSettingsScreen() {},
+    rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
+  };
+  const makeClient = (name, extra) => ({
+    ...base, ...extra,
+    paseo: { agents: agentApi({}, [], { count: 0 }, async text => sends.push([name, text])) },
+  });
+  const stopOlder = contribute(makeClient("older", {
+    subscribe: () => Object.assign(() => {}, { ready: new Promise(resolve => { readyOlder = resolve; }) }),
+  }));
+  const stopNewer = contribute(makeClient("newer"));
+  t.after(stopNewer);
+  await settle();
+  const s = h.load("client/option-session.ts");
+  async function sendAt(at) {
+    s.publishAssistantReply("shared-agent", { at, text: questions });
+    s.choose("shared-agent", 0, "A", at);
+    s.choose("shared-agent", 1, "B", at);
+    await s.sendAnswer("shared-agent", at);
+  }
+  readyOlder();
+  await settle();
+  try { await sendAt(10); } finally { stopOlder(); }
+  await sendAt(20);
+  assert.deepEqual(sends, [["newer", "1A 2B"], ["newer", "1A 2B"]]);
 });

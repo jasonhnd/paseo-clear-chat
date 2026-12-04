@@ -2,102 +2,124 @@ import { isAbsolute, normalize, resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookEvents, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
-  ANSWER_OUTCOME_HISTORY_LIMIT, answerCardTime, answerMessageIdSchema, type AnswerOutcomeEvent, type AnswerTurnOutcome,
+  ANSWER_OUTCOME_HISTORY_LIMIT, answerAgentIdSchema, answerCardTime, answerMessageIdSchema, safeAnswerFailure,
+  type AnswerOutcomeEvent, type AnswerTurnOutcome,
 } from "../shared/answer-outcome";
 
+type TurnStarted = PluginHookEvents["agent.turn.before"];
 type TurnEnded = PluginHookEvents["agent.turn.after"];
 type TimelinePage = Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["timeline"]["refetch"]>>;
+type ToolItem = Extract<TimelinePage["entries"][number]["item"], { type: "tool_call" }>;
 
-/** A turn that opened this long before the card existed cannot belong to that card's answer. */
 const SEND_TIME_SKEW_MS = 60_000;
-/** A registered send that never opened a turn stops asking for a timeline read after this. */
 const PENDING_SEND_TTL_MS = 24 * 60 * 60_000;
+const MAX_PENDING = 512;
+const MAX_PENDING_PER_AGENT = 16;
+const MAX_PENDING_EXPIRATIONS = 8;
+const MAX_CONCURRENT_READS = 16;
 
-const unsafeError = /[\\/\u0000-\u001f\u007f]|\b[\w.-]+\.[a-z\d]+\b|(?:^|\W)\.[\w-]+|(?:^|\s)[a-z]:\S/i;
-const commandShaped = /\b(?:command|commands|exec|spawn|shell|npm|npx|node|nodejs|git|sh|bash|zsh|fish|python[\d.]*|pip[\d.]*|curl|wget|docker|kubectl|podman|make|cargo|go|ruby|java|deno|bun|yarn|pnpm|ssh|scp|rsync|sudo|chmod|chown|rm|cp|mv|ls|cat|grep|sed|awk)\b|(?:^|\s)--?[\w-]|[$`|<>;]|&&|\|\|/i;
+const keyFor = (agentId: string, id: string) => `${agentId}\u0000${id}`;
 
-/** Never copy paths or command text into the receipt. An unsafe first line falls back to a
- * short code, and a line that looks like a command or a path contributes no detail at all. */
-function shortError(error: { message: string; code?: string }): string | undefined {
-  const line = error.message.split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() ?? "";
-  if (line && !unsafeError.test(line) && !commandShaped.test(line)) {
-    return line.length <= 120 ? line : `${line.slice(0, 119).trimEnd()}…`;
+function patchPaths(item: ToolItem): string[] | null {
+  // Some projections keep the structured input, others keep only the first edit
+  // path and a preview. Neither a single projected path nor a diff preview proves
+  // that we saw every file, even if the preview has no truncation marker.
+  const input = item.detail?.type === "unknown" ? item.detail.input : undefined;
+  const files = input && typeof input === "object" && "files" in input ? input.files : undefined;
+  if (!Array.isArray(files) || !files.length) return null;
+  const paths: string[] = [];
+  for (const file of files) {
+    if (!file || typeof file !== "object" || Array.isArray(file) || typeof file.path !== "string" || !file.path.trim()) return null;
+    paths.push(file.path);
   }
-  return /^[A-Z][A-Z0-9_]{1,39}$/.test(error.code ?? "") ? error.code : undefined;
+  return paths;
 }
 
-function outcomeFromPage(page: TimelinePage, event: TurnEnded & { turnId: string }, at: number) {
-  if (page.error || page.gap || page.staleCursor) return null;
-  const { turnId, outcome, agent } = event;
-  const entries = page.entries.filter(entry => entry.turnId === turnId).sort((a, b) => a.seqStart - b.seqStart);
-  // A queued answer that opens the next turn qualifies. An answer steered into a turn
-  // already in progress, or a page missing the opening message, does not.
-  const opener = entries[0];
-  if (opener?.item.type !== "user_message") return null;
-  const id = answerMessageIdSchema.safeParse(opener.item.clientMessageId ?? opener.item.messageId);
-  if (!id.success) return null;
-  // The turn must have started when the answer could have been sent, not before the card
-  // existed: a provider-started turn that swallowed a steered answer must not count.
-  const cardAt = answerCardTime(id.data);
-  const openedAt = Date.parse(opener.timestamp);
-  if (cardAt === undefined || !Number.isFinite(openedAt) || openedAt + SEND_TIME_SKEW_MS < cardAt) return null;
-
-  const tools = new Map<string, Extract<TimelinePage["entries"][number]["item"], { type: "tool_call" }>>();
+function summarize(entries: TimelinePage["entries"], event: TurnEnded & { turnId: string }, at: number): AnswerTurnOutcome {
+  const tools = new Map<string, ToolItem>();
   for (const { item } of entries) if (item.type === "tool_call") tools.set(item.callId, item);
-
   const files = new Set<string>();
+  const cwd = event.agent.cwd;
+  const addPath = (path: string) => files.add(cwd && isAbsolute(cwd) ? resolve(cwd, path) : normalize(path));
+  let filesComplete = true;
   let commands = 0;
   let failed = 0;
   let failedCommands = 0;
-  for (const { detail, status } of tools.values()) {
+  for (const item of tools.values()) {
+    const { detail, status, name } = item;
     if (status === "failed") failed += 1;
     if (detail?.type === "shell") {
       commands += 1;
       if (status === "failed") failedCommands += 1;
-    } else if (status === "completed" && (detail?.type === "edit" || detail?.type === "write")) {
-      const path = detail.filePath?.trim();
-      if (path) files.add(agent.cwd && isAbsolute(agent.cwd) ? resolve(agent.cwd, path) : normalize(path));
+    } else if (status === "completed") {
+      if (name === "apply_patch" || name === "apply_diff") {
+        const paths = patchPaths(item);
+        if (paths) paths.forEach(addPath);
+        else filesComplete = false;
+      } else if (detail?.type === "edit" || detail?.type === "write") {
+        const path = detail.filePath?.trim();
+        if (path) addPath(path);
+      }
     }
   }
-  const error = outcome.kind === "failed" ? shortError(outcome.error) : undefined;
-  const result: AnswerTurnOutcome = { turnId, kind: outcome.kind, at, files: files.size, commands, failed, failedCommands, ...(error ? { error } : {}) };
-  return { messageId: id.data, outcome: result };
+  const { turnId, outcome } = event;
+  const error = outcome.kind === "failed" ? safeAnswerFailure(outcome.error) : undefined;
+  return { turnId, kind: outcome.kind, at, ...(filesComplete ? { files: files.size } : {}), commands, failed, failedCommands, ...(error ? { error } : {}) };
 }
+
+type PendingSend = { agentId: string; sequence: number; expiresAt: number };
+type TurnStart = { at: number; sequence: number };
 
 /** Short replay for clients that reconnect before they can save the outcome in the sent draft. */
 export function createAnswerOutcomes() {
   const recent = new Map<string, AnswerOutcomeEvent>();
-  const reading = new Set<string>();
   const subscribers = new Set<PluginSubscriptionContext<AnswerOutcomeEvent>>();
-  // Only a turn that follows a registered card send is read. A client registers the send
-  // before the message leaves, so every other turn (any agent, any ordinary message) costs
-  // no timeline read at all.
-  const pending = new Map<string, Map<string, number>>();
+  const pending = new Map<string, PendingSend>();
+  const pendingCounts = new Map<string, number>();
+  const starts = new Map<string, TurnStart>();
+  const reading = new Set<string>();
+  let sequence = 0;
   let stopped = false;
 
+  function settlePending(key: string, send: PendingSend): void {
+    pending.delete(key);
+    const remaining = (pendingCounts.get(send.agentId) ?? 1) - 1;
+    if (remaining > 0) pendingCounts.set(send.agentId, remaining);
+    else pendingCounts.delete(send.agentId);
+  }
+
   function prunePending(now: number): void {
-    for (const [agentId, sends] of pending) {
-      for (const [messageId, registeredAt] of sends) {
-        if (now - registeredAt > PENDING_SEND_TTL_MS) sends.delete(messageId);
-      }
-      if (!sends.size) pending.delete(agentId);
+    // Insertion order keeps the usual expiration work at the head of the map.
+    // Even a mass expiry cannot turn a single registration into a full scan.
+    let budget = MAX_PENDING_EXPIRATIONS;
+    for (const [key, send] of pending) {
+      if (budget-- === 0 || send.expiresAt > now) break;
+      settlePending(key, send);
     }
   }
 
-  function noteSent(agentId: string, messageId: string): void {
-    if (stopped) return;
+  function noteSent(agentId: string, messageId: string): boolean {
+    if (stopped || !answerAgentIdSchema.safeParse(agentId).success || !answerMessageIdSchema.safeParse(messageId).success) return false;
     const now = Date.now();
+    if (answerCardTime(messageId)! > now + SEND_TIME_SKEW_MS) return false;
     prunePending(now);
-    let sends = pending.get(agentId);
-    if (!sends) pending.set(agentId, sends = new Map());
-    sends.set(messageId, now);
+    const key = keyFor(agentId, messageId);
+    // Do not renew a registration or admit an ID that has already been published.
+    if (pending.has(key) || recent.has(key)) return false;
+    const count = pendingCounts.get(agentId) ?? 0;
+    if (pending.size >= MAX_PENDING || count >= MAX_PENDING_PER_AGENT) return false;
+    pending.set(key, { agentId, sequence: ++sequence, expiresAt: now + PENDING_SEND_TTL_MS });
+    pendingCounts.set(agentId, count + 1);
+    return true;
   }
 
-  function settlePending(agentId: string, messageId: string): void {
-    const sends = pending.get(agentId);
-    if (!sends) return;
-    sends.delete(messageId);
-    if (!sends.size) pending.delete(agentId);
+  function startTurn(event: TurnStarted): void {
+    if (stopped || !event?.agent?.id || event.agent.parentAgentId || event.agent.background || !event.turnId) return;
+    if (!pendingCounts.has(event.agent.id)) return;
+    const key = keyFor(event.agent.id, event.turnId);
+    if (starts.has(key) || reading.has(key)) return;
+    starts.set(key, { at: Date.now(), sequence });
+    if (starts.size > MAX_PENDING) starts.delete(starts.keys().next().value!);
   }
 
   function publish(subscriber: PluginSubscriptionContext<AnswerOutcomeEvent>, event: AnswerOutcomeEvent): void {
@@ -107,6 +129,7 @@ export function createAnswerOutcomes() {
 
   return {
     noteSent,
+    startTurn,
     subscribe(subscriber: PluginSubscriptionContext<AnswerOutcomeEvent>) {
       if (stopped || subscriber.signal.aborted) return;
       subscribers.add(subscriber);
@@ -115,24 +138,40 @@ export function createAnswerOutcomes() {
     },
     async observe(event: TurnEnded, paseo: PaseoApi) {
       if (stopped || !event?.agent?.id || !event.turnId || !event.outcome) return;
-      const agentId = event.agent.id;
-      prunePending(Date.now());
-      if (!pending.get(agentId)?.size) return;
-      const turnKey = `${agentId}\u0000${event.turnId}`;
-      if (reading.has(turnKey)) return;
-      reading.add(turnKey);
+      const { agent: { id: agentId }, turnId } = event;
+      const turnKey = keyFor(agentId, turnId);
+      const start = starts.get(turnKey);
+      if (!start) return;
+      starts.delete(turnKey);
       const at = Date.now();
+      prunePending(at);
+      if (!pendingCounts.has(agentId) || reading.has(turnKey) || reading.size >= MAX_CONCURRENT_READS) return;
+      reading.add(turnKey);
       try {
         const page = await paseo.agents.ref(agentId).timeline.refetch({
           direction: "tail", limit: 1, wholeTurns: true, projection: "projected",
         });
-        if (stopped) return;
-        const result = outcomeFromPage(page, { ...event, turnId: event.turnId }, at);
-        if (!result) return;
-        settlePending(agentId, result.messageId);
-        const key = `${agentId}\u0000${result.messageId}`;
-        if (recent.has(key)) return;
-        const update: AnswerOutcomeEvent = { agentId, ...result };
+        if (stopped || page.error || page.gap || page.staleCursor) return;
+        const entries = page.entries.filter(entry => entry.turnId === turnId).sort((a, b) => a.seqStart - b.seqStart);
+        const opener = entries[0];
+        if (opener?.item.type !== "user_message") return;
+        // Prefer the client ID. Some host projections carry the ID only in messageId.
+        const messageId = answerMessageIdSchema.safeParse(opener.item.clientMessageId).data
+          ?? answerMessageIdSchema.safeParse(opener.item.messageId).data;
+        if (!messageId) return;
+        const cardAt = answerCardTime(messageId)!;
+        const openedAt = Date.parse(opener.timestamp);
+        const key = keyFor(agentId, messageId);
+        const send = pending.get(key);
+        // A user row on its own cannot prove admission. Require the exact send to
+        // have been registered before this host turn started, then consume it only
+        // after the whole turn has confirmed that the send was its opener.
+        if (!send || send.sequence > start.sequence) return;
+        if (send.expiresAt <= Date.now()) { settlePending(key, send); return; }
+        if (!Number.isFinite(openedAt) || Math.min(start.at, openedAt) + SEND_TIME_SKEW_MS < cardAt) return;
+        settlePending(key, send);
+        const outcome = summarize(entries, { ...event, turnId }, at);
+        const update: AnswerOutcomeEvent = { agentId, messageId, outcome };
         recent.set(key, update);
         if (recent.size > ANSWER_OUTCOME_HISTORY_LIMIT) recent.delete(recent.keys().next().value!);
         for (const subscriber of subscribers) publish(subscriber, update);
@@ -144,6 +183,8 @@ export function createAnswerOutcomes() {
       subscribers.clear();
       recent.clear();
       pending.clear();
+      pendingCounts.clear();
+      starts.clear();
     },
   };
 }

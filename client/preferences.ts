@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { STARTUP_MESSAGES } from "../shared/startup-diagnostics";
+import { answerTurnOutcomeSchema, type AnswerTurnOutcome } from "../shared/answer-outcome";
 import { localDateKey } from "../shared/local-day";
 import {
   preferenceOverridesSchema,
@@ -266,6 +267,7 @@ export function getEnhancerPreferencesError(): string | null {
 
 async function savePreferences(
   change: (values: PresentationSettings) => PresentationSettings,
+  includeDirtyBlocks = true,
 ): Promise<PresentationSettings> {
   if (!invoke) throw new SettingsFailure(STARTUP_MESSAGES.incompatibleHost);
   // Every write merges against a fresh revision. Retry bounded conflicts so
@@ -277,7 +279,7 @@ async function savePreferences(
     if (result.status !== "ready") throw new SettingsFailure(STARTUP_MESSAGES.settingsInvalid);
     const current = parseSettings(result.values);
     let next = change(current);
-    if (dirtyAnswerBlocks.size) {
+    if (includeDirtyBlocks && dirtyAnswerBlocks.size) {
       const drafts = { ...(next.answerDrafts ?? {}) };
       for (const [key, block] of dirtyAnswerBlocks) {
         if (drafts[key]) drafts[key] = { ...drafts[key], block };
@@ -370,13 +372,28 @@ export function clearStoredAnswerDraft(key: string): Promise<void> {
   }, true);
 }
 
-function enqueue(change: (values: PresentationSettings) => PresentationSettings, propagateFailure = false): Promise<void> {
+/** Re-check the send ID against the fresh host revision on every write attempt. */
+export function storeAnswerOutcome(key: string, messageId: string, outcome: AnswerTurnOutcome): Promise<void> {
+  const safe = answerTurnOutcomeSchema.safeParse(outcome).data;
+  if (!safe) return Promise.resolve();
+  return enqueue(values => {
+    const draft = values.answerDrafts?.[key];
+    const sentAnswer = draft?.sentAnswer;
+    if (!draft || !sentAnswer || sentAnswer.messageId !== messageId || sentAnswer.outcome) return values;
+    return {
+      ...values,
+      answerDrafts: { ...values.answerDrafts, [key]: { ...draft, sentAnswer: { ...sentAnswer, outcome: safe } } },
+    };
+  }, true, false);
+}
+
+function enqueue(change: (values: PresentationSettings) => PresentationSettings, propagateFailure = false, includeDirtyBlocks = true): Promise<void> {
   const version = localVersion;
   const reset = resetVersion;
   if (propagateFailure) pendingDraftOperations += 1;
   const operation = pending.then(async () => {
     try {
-      const values = await savePreferences(change);
+      const values = await savePreferences(change, includeDirtyBlocks);
       applySavedPreferences(values, version, reset);
     } catch (error) {
       if (propagateFailure) draftCacheReliable = false;

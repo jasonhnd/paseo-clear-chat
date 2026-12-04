@@ -343,6 +343,14 @@ function deliver(f, outcome, overrides = {}) {
 
 test("the terminal receipt returns after pickup fades and survives a reload", async t => {
   const f = fixture(t, { trackOutcome: true });
+  f.s.setAnswerDraftStore({
+    read: key => f.data[key],
+    write: (key, draft) => { f.data[key] = draft; },
+    writeOutcome(key, messageId, outcome) {
+      const stored = f.data[key]?.sentAnswer;
+      if (stored?.messageId === messageId) stored.outcome = outcome;
+    },
+  });
   await send(f);
   f.agents.a.status = "running";
   await f.controller.refresh();
@@ -447,5 +455,93 @@ test("terminal summaries localize counts, errors and cancellations", async t => 
       await f.controller.refresh();
       assert.equal(statusText(f, f.draw()), expected[index], locale);
     }
+  }
+});
+
+test("a late outcome cannot overwrite a newer saved answer for the same card", async t => {
+  let revision = 0;
+  let values = { preferences: {}, legacyMigrated: true, answerDrafts: {} };
+  const rpc = async (contract, input) => {
+    if (contract.name.endsWith(".read")) return { status: "ready", revision: String(revision), values };
+    assert.equal(input.revision, String(revision));
+    revision += 1;
+    values = input.values;
+    return { status: "saved", revision: String(revision), values };
+  };
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc } });
+  t.after(() => h.dispose());
+  const prefs = h.load("client/preferences.ts");
+  const s = h.load("client/option-session.ts");
+  await prefs.initializeEnhancerPreferences(rpc);
+  s.setOptionSender(async () => {}, true);
+  s.setAnswerDraftStore({
+    read: prefs.getStoredAnswerDraft, write: prefs.storeAnswerDraft, writeOutcome: prefs.storeAnswerOutcome,
+  });
+  s.publishAssistantReply("a", { at: 10, text: reply });
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  await s.sendAnswer("a", 10);
+  const key = s.answerDraftKey("a", 10);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const stored = values.answerDrafts[key];
+  assert.equal(stored.sentAnswer.text, "1A 2B");
+  const newer = { ...stored, activeQuestion: 1, choices: { 0: "B" },
+    sentAnswer: { text: "1B", choices: { 0: "B" }, sentAt: 50, answerAt: 51, messageId: "clear-chat-answer:10:newer" } };
+  await prefs.storeAnswerDraft(key, newer);
+
+  deliver({ s }, terminal("completed"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(values.answerDrafts[key], newer);
+});
+
+test("an outcome patch retries a settings conflict without touching a replacement answer", async t => {
+  const h = createToolHarness("web", { mountClient: false, presentationHost: {} });
+  t.after(() => h.dispose());
+  const prefs = h.load("client/preferences.ts");
+  const messageId = "clear-chat-answer:10:original";
+  const original = { text: "1A", sentAt: 20, answerAt: 21, choices: { 0: "A" }, messageId };
+  const newer = { text: "1B", sentAt: 30, answerAt: 31, choices: { 0: "B" }, messageId: "clear-chat-answer:10:newer" };
+  const draft = { schema: 1, choices: {}, customDrafts: {}, customOpen: {}, activeQuestion: 1, block: "kept" };
+  let values = { preferences: {}, legacyMigrated: true, answerDrafts: {
+    card: { ...draft, sentAnswer: original },
+    matched: { ...draft, sentAnswer: original },
+  } };
+  let revision = 0;
+  let writes = 0;
+  await prefs.initializeEnhancerPreferences(async (contract, input) => {
+    if (contract.name.endsWith(".read")) return { status: "ready", revision: String(revision), values };
+    writes += 1;
+    assert.equal(input.revision, String(revision));
+    revision += 1;
+    if (writes === 1) {
+      values.answerDrafts.card = { ...draft, sentAnswer: newer };
+      return { status: "conflict", error: "stale revision" };
+    }
+    values = input.values;
+    return { status: "saved", revision: String(revision), values };
+  });
+  const outcome = terminal("completed");
+  await prefs.storeAnswerOutcome("card", messageId, outcome);
+  assert.deepEqual(values.answerDrafts.card, { ...draft, sentAnswer: newer });
+  assert.equal(writes, 1, "no retry write after the fresh read discovers a different send");
+  await prefs.storeAnswerOutcome("matched", messageId, outcome);
+  assert.deepEqual(values.answerDrafts.matched, { ...draft, sentAnswer: { ...original, outcome } });
+  assert.equal(writes, 2);
+  await prefs.storeAnswerOutcome("matched", messageId, terminal("canceled"));
+  await prefs.storeAnswerOutcome("missing", messageId, outcome);
+  assert.equal(writes, 2, "the first result wins and a patch cannot create a draft");
+});
+
+test("a receipt with no exact file total keeps command and failure counts in every locale", async t => {
+  for (const [locale, copy] of Object.entries({
+    en: "Done 18:52 · 3 commands (1 failed)",
+    "zh-CN": "18:52 完成 · 3 条命令（1 条失败）",
+    ja: "18:52 完了 · コマンド 3 件（1 件失敗）",
+  })) {
+    const f = fixture(t, { locale, trackOutcome: true });
+    await send(f);
+    deliver(f, terminal("completed", { files: undefined }));
+    await f.controller.refresh();
+    assert.equal(statusText(f, f.draw()), copy, locale);
   }
 });

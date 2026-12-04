@@ -6,6 +6,7 @@ const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 
 const root = resolve(__dirname, "..");
+const agentId = "00000000-0000-4000-8000-000000000001";
 const cardMessageId = "clear-chat-answer:10:example";
 const answered = { type: "user_message", clientMessageId: cardMessageId, text: "1A" };
 const openedAt = "2026-01-01T00:00:00.000Z";
@@ -36,13 +37,17 @@ function fixture(t) {
   // The client names the card send before the message leaves; the turn hook reads only
   // agents with such a pending send.
   const register = (agentId, messageId) => handlers.get("answers.sent")({ agentId, messageId });
-  const end = (entries, outcome = done, { turnId = "next", agent = { id: "a" }, page = {}, refetch } = {}) =>
-    hooks.get("agent.turn.after")({ agent, turnId, outcome }, { paseo: { agents: { ref: agentId => ({ timeline: {
+  const start = (turnId, agent = { id: agentId }) =>
+    hooks.get("agent.turn.before")({ agent, turnId }, { paseo: {} });
+  const end = async (entries, outcome = done, { turnId = "next", agent = { id: agentId }, page = {}, refetch, startTurn = true } = {}) => {
+    if (startTurn) await start(turnId, agent);
+    return hooks.get("agent.turn.after")({ agent, turnId, outcome }, { paseo: { agents: { ref: agentId => ({ timeline: {
       async refetch(options) {
         reads.push({ agentId, options });
         return refetch ? await refetch() : { entries, ...page };
       },
     } }) } } });
+  };
 
   function watch() {
     const controller = new AbortController();
@@ -51,12 +56,12 @@ function fixture(t) {
     return { updates, stop: () => controller.abort() };
   }
 
-  return { end, register, reads, watch, stop };
+  return { end, start, register, reads, watch, stop, modules };
 }
 
 test("the turn hook counts distinct touched files and the final state of each tool item", async t => {
   const f = fixture(t);
-  f.register("a", cardMessageId);
+  f.register(agentId, cardMessageId);
   const { updates } = f.watch();
   const shell = { type: "shell", command: "run-check" };
   const started = Date.now();
@@ -77,10 +82,10 @@ test("the turn hook counts distinct touched files and the final state of each to
     row(12, tool("edit-without-path", "completed", { type: "edit" })),
     row(13, tool("future", "failed", shell), "later"),
   ]);
-  assert.deepEqual(f.reads, [{ agentId: "a", options: { direction: "tail", limit: 1, wholeTurns: true, projection: "projected" } }]);
+  assert.deepEqual(f.reads, [{ agentId, options: { direction: "tail", limit: 1, wholeTurns: true, projection: "projected" } }]);
   assert.equal(updates.length, 1);
-  const { outcome: { at, ...summary }, agentId, messageId } = updates[0];
-  assert.equal(agentId, "a");
+  const { outcome: { at, ...summary }, agentId: updatedAgentId, messageId } = updates[0];
+  assert.equal(updatedAgentId, agentId);
   assert.equal(messageId, cardMessageId);
   assert.ok(at >= started && at <= Date.now());
   assert.deepEqual(summary, { kind: "completed", turnId: "next", files: 2, commands: 3, failed: 2, failedCommands: 1 });
@@ -94,7 +99,7 @@ test("only turns that follow a registered card send are read", async t => {
   assert.equal(f.reads.length, 0, "a turn with no pending card send costs no timeline read");
   assert.deepEqual(updates, []);
 
-  f.register("a", cardMessageId);
+  f.register(agentId, cardMessageId);
   await f.end([row(1, answered, "next2")], done, { turnId: "next2" });
   assert.equal(f.reads.length, 1);
   assert.equal(updates.length, 1);
@@ -105,11 +110,11 @@ test("only turns that follow a registered card send are read", async t => {
 });
 
 test("a turn that opened before the card cannot be attributed to its answer", async t => {
-  const cardAt = Date.parse("2027-01-01T00:00:00.000Z");
+  const cardAt = Date.now() - 1000;
   const f = fixture(t);
   const { updates } = f.watch();
   const id = `clear-chat-answer:${cardAt}:late`;
-  f.register("a", id);
+  f.register(agentId, id);
 
   const early = new Date(cardAt - 10 * 60_000).toISOString();
   await f.end([row(1, { ...answered, clientMessageId: id }, "early", early)], done, { turnId: "early" });
@@ -122,7 +127,7 @@ test("a turn that opened before the card cannot be attributed to its answer", as
 
   // No timestamp can prove the turn started after the card either.
   const missingId = `clear-chat-answer:${cardAt}:missing`;
-  f.register("a", missingId);
+  f.register(agentId, missingId);
   await f.end([row(1, { ...answered, clientMessageId: missingId }, "missing", null)], done, { turnId: "missing" });
   assert.equal(updates.length, 1);
 });
@@ -133,15 +138,15 @@ test("command-shaped failure text never reaches the result", async t => {
   const second = "clear-chat-answer:20:second";
   const third = "clear-chat-answer:30:third";
   const fourth = "clear-chat-answer:40:fourth";
-  f.register("a", cardMessageId);
+  f.register(agentId, cardMessageId);
   await f.end([row(1, answered)], { kind: "failed", error: { message: "Command failed: npm test -- --runInBand" } });
-  f.register("a", second);
+  f.register(agentId, second);
   await f.end([row(1, { ...answered, clientMessageId: second }, "second")],
     { kind: "failed", error: { message: "Command failed: npm test", code: "E_COMMAND_FAILED" } }, { turnId: "second" });
-  f.register("a", third);
+  f.register(agentId, third);
   await f.end([row(1, { ...answered, clientMessageId: third }, "third")],
     { kind: "failed", error: { message: "Rate limit exceeded" } }, { turnId: "third" });
-  f.register("a", fourth);
+  f.register(agentId, fourth);
   await f.end([row(1, { ...answered, clientMessageId: fourth }, "fourth")],
     { kind: "failed", error: { message: "Cannot read C:secret" } }, { turnId: "fourth" });
 
@@ -153,11 +158,15 @@ test("command-shaped failure text never reaches the result", async t => {
 
 test("no result is guessed from a missing turn, an old run, or an incomplete read", async t => {
   const f = fixture(t);
-  f.register("a", cardMessageId);
+  f.register(agentId, cardMessageId);
   const { updates } = f.watch();
   await f.end([row(1, answered)], done, { turnId: null });
-  await f.end([row(1, answered)], done, { agent: { id: "child", parentAgentId: "a" } });
-  await f.end([row(1, answered)], done, { agent: { id: "helper", background: true } });
+  const child = { id: "00000000-0000-4000-8000-000000000002", parentAgentId: agentId };
+  const background = { id: "00000000-0000-4000-8000-000000000003", background: true };
+  f.register(child.id, cardMessageId);
+  f.register(background.id, cardMessageId);
+  await f.end([row(1, answered)], done, { agent: child });
+  await f.end([row(1, answered)], done, { agent: background });
   assert.equal(f.reads.length, 0);
   await f.end([row(1, answered, "later")]);
   await f.end([
@@ -173,7 +182,7 @@ test("no result is guessed from a missing turn, an old run, or an incomplete rea
 
 test("the first terminal outcome wins and is replayed without raw paths or cancellation reasons", async t => {
   const f = fixture(t);
-  f.register("a", cardMessageId);
+  f.register(agentId, cardMessageId);
   const live = f.watch();
   await f.end([row(1, answered)], { kind: "failed", error: { message: "Timed out\nAdditional output" } });
   await f.end([row(1, answered)], done);
@@ -184,10 +193,10 @@ test("the first terminal outcome wins and is replayed without raw paths or cance
 
   const second = "clear-chat-answer:20:second";
   const third = "clear-chat-answer:30:third";
-  f.register("a", second);
+  f.register(agentId, second);
   const privateError = { kind: "failed", error: { message: "Cannot open src/private file.ts", code: "ENOENT" } };
   await f.end([row(1, { ...answered, clientMessageId: second }, "second")], privateError, { turnId: "second" });
-  f.register("a", third);
+  f.register(agentId, third);
   await f.end([row(1, { ...answered, clientMessageId: third }, "third")], { kind: "canceled", reason: "Private reason" }, { turnId: "third" });
   const { updates } = f.watch();
   assert.deepEqual(updates.map(({ outcome }) => [outcome.kind, outcome.error]), [["failed", "Timed out"], ["failed", "ENOENT"], ["canceled", undefined]]);
@@ -197,12 +206,120 @@ test("the first terminal outcome wins and is replayed without raw paths or cance
 
 test("an in-flight timeline read cannot publish after contribution cleanup", async t => {
   const f = fixture(t);
-  f.register("a", cardMessageId);
+  f.register(agentId, cardMessageId);
   const { updates } = f.watch();
   let finish;
   const pending = f.end([], done, { refetch: () => new Promise(resolve => { finish = resolve; }) });
+  await Promise.resolve();
   f.stop();
   finish({ entries: [row(1, answered)] });
   await pending;
   assert.deepEqual(updates, []);
+});
+
+test("failure receipts never expose arbitrary text or codes, including in stored drafts", async t => {
+  const f = fixture(t);
+  const { updates } = f.watch();
+  const errors = [
+    { message: "Cannot open README" },
+    { message: 'Cannot read "C:private"' },
+    { message: "Cannot open .秘密" },
+    { message: "terraform plan failed" },
+    { message: "Invalid API key example-token-value" },
+    { message: "Command failed", code: "README" },
+    { message: "Cannot open README", code: "ENOENT" },
+  ];
+  for (const [i, error] of errors.entries()) {
+    const messageId = `clear-chat-answer:10:error-${i}`;
+    const turnId = `failure-${i}`;
+    f.register(agentId, messageId);
+    await f.end([row(1, { ...answered, clientMessageId: messageId }, turnId)], { kind: "failed", error }, { turnId });
+  }
+  assert.deepEqual(updates.map(({ outcome }) => outcome.error), [...Array(6).fill(undefined), "ENOENT"]);
+
+  const { answerDraftSchema } = f.modules.load(join(root, "shared/settings.ts"));
+  const failed = updates[0].outcome;
+  const stored = answerDraftSchema.parse({ schema: 1, sentAnswer: { text: "1A", sentAt: 10,
+    outcome: { ...failed, error: "Cannot open README" } } }).sentAnswer;
+  assert.equal(stored.outcome.kind, "failed");
+  assert.equal(stored.outcome.error, undefined, "legacy draft text must not reach a restored receipt");
+  assert.equal(stored.text, "1A");
+});
+
+test("an unregistered opener does not borrow a different pending send", async t => {
+  const f = fixture(t);
+  const { updates } = f.watch();
+  const other = "clear-chat-answer:10:other";
+  f.register(agentId, other);
+  await f.end([row(1, answered)]);
+  assert.deepEqual(updates.map(update => update.messageId), []);
+  await f.end([row(1, { ...answered, clientMessageId: other }, "second")], done, { turnId: "second" });
+  assert.deepEqual(updates.map(update => update.messageId), [other]);
+});
+
+test("a turn that starts before registration cannot claim an answer steered into it", async t => {
+  const f = fixture(t);
+  const { updates } = f.watch();
+  const other = "clear-chat-answer:10:other";
+  f.register(agentId, other);
+  await f.start("next");
+  f.register(agentId, cardMessageId);
+  await f.end([row(1, answered)], done, { startTurn: false });
+  assert.deepEqual(updates, [], "the first recorded user row is not proof of turn admission");
+
+  await f.end([row(1, answered, "unknown-start")], done, { turnId: "unknown-start", startTurn: false });
+  assert.deepEqual(updates, [], "a missing start hook is not proof of turn admission");
+});
+
+test("answer registration rejects noncanonical agent IDs and out-of-range card timestamps", t => {
+  const f = fixture(t);
+  const { answerSentRpc } = f.modules.load(join(root, "shared/answer-outcome.ts"));
+  const accepts = (agent, id) => answerSentRpc.input.safeParse({ agentId: agent, messageId: id }).success;
+  assert.equal(accepts(agentId, cardMessageId), true);
+  assert.equal(accepts("x".repeat(1_000_000), cardMessageId), false);
+  assert.equal(accepts("not-an-agent", cardMessageId), false);
+  assert.equal(accepts(agentId, "clear-chat-answer:8640000000000001:too-late"), false);
+});
+
+test("unmatched registrations are capped per agent and across agents", async t => {
+  const f = fixture(t);
+  const { updates } = f.watch();
+  for (let i = 0; i < 300; i++) f.register(agentId, `clear-chat-answer:10:one-${i}`);
+  await f.end([row(1, { ...answered, clientMessageId: "clear-chat-answer:10:one-299" })]);
+  assert.equal(updates.length, 0, "the per-agent cap rejects new unmatched sends");
+
+  // Fill the global cap with syntactically valid, distinct agents.
+  for (let i = 2; i < 1200; i++) {
+    const id = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+    f.register(id, cardMessageId);
+    if (i === 1199) await f.end([row(1, answered, "flood")], done, { turnId: "flood", agent: { id } });
+  }
+  assert.equal(updates.length, 0, "the global cap rejects new unmatched sends");
+});
+
+test("a lossy apply_patch projection does not report its first path as the exact total", async t => {
+  const f = fixture(t);
+  const { updates } = f.watch();
+  f.register(agentId, cardMessageId);
+  const patch = { ...tool("patch", "completed", {
+    type: "edit", filePath: "first.txt", unifiedDiff: "diff --git a/first.txt b/first.txt\n[Diff truncated]",
+  }), name: "apply_patch" };
+  await f.end([row(1, answered), row(2, patch), row(3, tool("run", "completed", { type: "shell" }))]);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].outcome.files, undefined, "the count is unknown, not one");
+  assert.equal(updates[0].outcome.commands, 1);
+  assert.doesNotMatch(JSON.stringify(updates), /first\.txt/);
+});
+
+test("a structured multi-file patch counts all distinct paths", async t => {
+  const f = fixture(t);
+  const { updates } = f.watch();
+  f.register(agentId, cardMessageId);
+  const patch = { ...tool("patch", "completed", {
+    type: "unknown", input: { files: [{ path: "first.txt" }, { path: "second.txt" }, { path: "./first.txt" }] }, output: null,
+  }), name: "apply_patch" };
+  await f.end([row(1, answered), row(2, patch), row(3, tool("write", "completed", { type: "write", filePath: "first.txt" }))]);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].outcome.files, 2);
+  assert.doesNotMatch(JSON.stringify(updates), /first\.txt|second\.txt/);
 });

@@ -93,6 +93,7 @@ export interface AnswerDraftStore {
   /** Returns whatever was stored; the caller validates before using it. */
   read(key: string): unknown;
   write(key: string, draft: AnswerDraftV1): void | Promise<void>;
+  writeOutcome?(key: string, messageId: string, outcome: AnswerTurnOutcome): void | Promise<void>;
   clear?(key: string): void | Promise<void>;
 }
 
@@ -248,8 +249,8 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       sendState: "sent",
       sentText: sent.text,
       sentAt: sent.sentAt,
-      ...(sent.messageId ? { sentMessageId: sent.messageId } : {}),
-      ...(sent.outcome ? { sentOutcome: sent.outcome } : {}),
+      sentMessageId: sent.messageId,
+      sentOutcome: sent.outcome ?? (sent.messageId && sent.messageId === session.sentMessageId ? session.sentOutcome : undefined),
       answeredText: sent.text,
       answerAt: sent.answerAt ?? null,
       interruptedSend: false,
@@ -441,7 +442,7 @@ function restoreDraft(agentId: string, at: number): boolean {
   const applied = next.sendState === "sent"
     ? next
     : resumed ? { ...next, readOnly: false, resumed: true, followupStatus: undefined, draftUnread: false } : next;
-  sessions.set(at, withAnswerOutcome(agentId, applied));
+  sessions.set(at, attachSavedAnswerOutcome(agentId, applied));
   if (applied.sendState === "sending" && applied.restoredSendCheck) scheduleRestoredSendCheck(agentId, at);
   return true;
 }
@@ -693,14 +694,17 @@ export interface OptionSession {
 }
 
 type Sender = (agentId: string, text: string, messageId?: string) => Promise<unknown>;
+type OutcomeRegistration = boolean | {
+  ready(): boolean;
+  register(agentId: string, messageId: string): Promise<boolean>;
+};
 const replies = new Map<string, number>();
 const messages = new Map<string, Map<number, string>>();
 const replyTimes = new Map<string, Set<number>>();
 const answerCardTimes = new Map<string, Set<number>>();
 const snapshots = new Map<string, Map<number, OptionSession>>();
 const listeners = new Set<() => void>();
-let sender: Sender | null = null;
-let trackSendOutcome = false;
+let sender: { send: Sender; registerOutcome: OutcomeRegistration } | null = null;
 let sessionVersion = 0;
 
 // The hook can finish before send() resolves or before a replayed draft is read.
@@ -711,21 +715,35 @@ function withAnswerOutcome(agentId: string, session: OptionSession): OptionSessi
   if (session.sendState !== "sent" || !session.sentMessageId || session.sentOutcome) return session;
   const outcome = receivedOutcomes.get(outcomeKey(agentId, session.sentMessageId));
   if (!outcome) return session;
-  const next = { ...session, sentOutcome: outcome };
-  persistDraft(agentId, next, true);
+  return { ...session, sentOutcome: outcome };
+}
+
+/** A late outcome can amend only an already-saved answer with the same send ID. */
+function attachSavedAnswerOutcome(agentId: string, session: OptionSession): OptionSession {
+  const next = withAnswerOutcome(agentId, session);
+  const store = draftStore;
+  const messageId = next.sentMessageId;
+  const outcome = next.sentOutcome;
+  if (next === session || !store?.writeOutcome || !messageId || !outcome) return next;
+  const key = answerDraftKey(agentId, session.at);
+  // Let any in-flight save of this card finish before attempting the patch.
+  void Promise.resolve(draftTimers.get(key)?.completion).then(() => {
+    if (draftStore === store) return store.writeOutcome?.(key, messageId, outcome);
+  }).catch(() => { /* The receipt still works in this client. */ });
   return next;
 }
 
 export function receiveAnswerOutcome({ agentId, messageId, outcome }: AnswerOutcomeEvent): void {
   const at = answerCardTime(messageId);
-  if (at === undefined) return;
+  const safe = answerTurnOutcomeSchema.safeParse(outcome).data;
+  if (at === undefined || !safe) return;
   const key = outcomeKey(agentId, messageId);
   if (receivedOutcomes.has(key)) return;
-  receivedOutcomes.set(key, outcome);
+  receivedOutcomes.set(key, safe);
   if (receivedOutcomes.size > ANSWER_OUTCOME_HISTORY_LIMIT) receivedOutcomes.delete(receivedOutcomes.keys().next().value!);
   const session = getOptionSessionAt(agentId, at);
   if (!session || session.sentMessageId !== messageId) return;
-  const next = withAnswerOutcome(agentId, session);
+  const next = attachSavedAnswerOutcome(agentId, session);
   if (next !== session) {
     snapshots.get(agentId)!.set(at, next);
     notify();
@@ -983,7 +1001,7 @@ function reconcileAnswers(agentId: string): boolean {
       // unsafe state for the next event instead of offering a card with nothing in it.
       if (status === "waiting" && draft) {
         const merged = mergeDraft(session, draft, clearedDraftChoices.get(answerDraftKey(agentId, at)));
-        const base = withAnswerOutcome(agentId, merged ?? session);
+        const base = attachSavedAnswerOutcome(agentId, merged ?? session);
         const key = answerDraftKey(agentId, at);
         let ordinary = false;
         try { ordinary = isOrdinaryFollowup(session, answer[1]); } catch { ordinary = false; }
@@ -1362,9 +1380,15 @@ export function answerIndex(agentId: string, at?: number): string | null {
   return snapshot ? sessionAnswer(snapshot)?.index ?? null : null;
 }
 
-export function setOptionSender(next: Sender | null, trackOutcome = false): void {
-  sender = next;
-  trackSendOutcome = trackOutcome;
+/** Release only this registration, never a newer contribution's sender. */
+export function setOptionSender(next: Sender | null, registerOutcome: OutcomeRegistration = false): () => boolean {
+  const owner = next ? { send: next, registerOutcome } : null;
+  sender = owner;
+  return () => {
+    if (!owner || sender !== owner) return false;
+    sender = null;
+    return true;
+  };
 }
 
 /** Five seconds between pressing Send and the message leaving for the chat. */
@@ -1534,7 +1558,7 @@ function markSending(agentId: string, at: number, text: string): void {
     sendState: "sending",
     sentText: text,
     sentAt: now,
-    sentMessageId: trackSendOutcome && getEnhancerPreferences().showAnswerReceipt !== false ? answerMessageId(at) : undefined,
+    sentMessageId: undefined,
     sentOutcome: undefined,
     sentChoices: validatedChoices(current),
     restoredSendCheck: false,
@@ -1548,10 +1572,26 @@ function markSending(agentId: string, at: number, text: string): void {
 
 async function runSend(agentId: string, at: number, text: string): Promise<void> {
   replaceSession(agentId, at, current => ({ ...current, sending: true, sendState: "sending", sentText: text, error: null }));
-  const send = sender;
-  if (!send) { setSendError(agentId, at, "Sender unavailable"); return; }
+  const dispatch = sender;
+  if (!dispatch) { setSendError(agentId, at, "Sender unavailable"); return; }
   try {
-    const messageId = getOptionSessionAt(agentId, at)?.sentMessageId;
+    const { send, registerOutcome } = dispatch;
+    const trackingReady = () => getEnhancerPreferences().showAnswerReceipt !== false
+      && (typeof registerOutcome === "boolean" ? registerOutcome : registerOutcome.ready());
+    const candidate = trackingReady() ? answerMessageId(at) : undefined;
+    let messageId: string | undefined;
+    if (candidate) {
+      let registered = false;
+      try { registered = typeof registerOutcome === "boolean" ? registerOutcome : await registerOutcome.register(agentId, candidate); }
+      catch { /* Registration is optional. */ }
+      if (sender !== dispatch) { setSendError(agentId, at, "Sender unavailable"); return; }
+      if (registered && trackingReady()) {
+        messageId = candidate;
+        replaceSession(agentId, at, current => ({ ...current, sentMessageId: messageId }));
+        const current = getOptionSessionAt(agentId, at);
+        if (current) persistDraft(agentId, current, true);
+      }
+    }
     if (messageId) await send(agentId, text, messageId);
     else await send(agentId, text);
     const sentAt = getOptionSessionAt(agentId, at)?.sentAt ?? Date.now();

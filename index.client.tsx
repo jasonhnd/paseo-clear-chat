@@ -19,6 +19,7 @@ import {
   getEnhancerPreferencesError,
   getStoredAnswerDraft,
   storeAnswerDraft,
+  storeAnswerOutcome,
   clearStoredAnswerDraft,
   rememberNotificationLanguage,
   discardPendingNotificationLanguage,
@@ -42,6 +43,7 @@ import { decisionRecallRpc } from "./shared/decision-recall";
  */
 const FOCUS_POLL_MS = 750;
 const LIST_RETRY_MS = 3000;
+const ANSWER_REGISTRATION_TIMEOUT_MS = 750;
 
 /** One line per distinct reason: the pin is the card's only mount, so silence hides a bug. */
 function warnOnce(key: string, message: string, detail?: unknown): void {
@@ -114,25 +116,16 @@ export default function contribute(client: PluginClientContext) {
 
 function registerClient(client: PluginClientContext) {
   let stopped = false;
-  // The send names the card correlation ID to the daemon before the message leaves, so the
-  // daemon reads a turn's timeline only when that turn may carry this card's answer. The
-  // announcement never delays the send: a failed registration only loses the later outcome.
-  const sendAnswer = (agentId: string, text: string, messageId?: string) => {
+  const outcomeStream = subscribeAnswerOutcomes(client);
+  const releaseSender = setOptionSender((agentId, text, messageId) => {
     const agent = client.paseo.agents.ref(agentId);
-    if (!messageId) return agent.send(text);
-    void Promise.resolve(client.rpc(answerSentRpc, { agentId, messageId })).catch(() => {});
-    return agent.send(text, { messageId });
-  };
-  const stopAnswerOutcomes = subscribeAnswerOutcomes(client);
-  // The correlation ID is only attached after the outcome stream is established: a host
-  // whose subscription never becomes ready keeps the activity-only receipt and plain sends.
-  setOptionSender(sendAnswer, false);
-  if (stopAnswerOutcomes) {
-    void stopAnswerOutcomes.ready.then(
-      () => { if (!stopped) setOptionSender(sendAnswer, true); },
-      () => { if (!stopped) setOptionSender(sendAnswer, false); },
-    );
-  }
+    // The host already defaults human sends to interrupt rather than steer.
+    // Make that contract explicit for a send whose ID can claim a turn outcome.
+    return messageId ? agent.send(text, { messageId, activeTurnBehavior: "interrupt" }) : agent.send(text);
+  }, {
+    ready: () => !stopped && outcomeStream.ready(),
+    register: (agentId, messageId) => registerAnswerSend(client, agentId, messageId),
+  });
   // The "last time" hint asks the daemon once per card open. A host without the RPC reports it
   // as unavailable on the first call; the card then draws without the line.
   setLastDecisionReader(input => client.rpc(decisionRecallRpc, input));
@@ -150,7 +143,7 @@ function registerClient(client: PluginClientContext) {
   // every connect: two clients with different languages must not flip the value on load.
   const stopNotificationLanguage = watchNotificationLanguage(client);
   // Drafts of an unfinished answer card live in host settings, one entry per card.
-  setAnswerDraftStore({ read: getStoredAnswerDraft, write: storeAnswerDraft, clear: clearStoredAnswerDraft });
+  setAnswerDraftStore({ read: getStoredAnswerDraft, write: storeAnswerDraft, writeOutcome: storeAnswerOutcome, clear: clearStoredAnswerDraft });
   // Open-question counts are stored on the agent so a later surface can list them.
   setAnswerStatePublisher({
     initialize(agentId, pending, total) {
@@ -185,24 +178,53 @@ function registerClient(client: PluginClientContext) {
 
   return () => {
     stopped = true;
-    stopAnswerOutcomes?.();
+    outcomeStream.stop();
     stopNotificationLanguage();
     discardPendingNotificationLanguage();
     stopAnswerPill();
     stopUnansweredBadges();
-    abortSendHolds();
-    setOptionSender(null);
-    setLastDecisionReader(null);
+    if (releaseSender()) {
+      abortSendHolds();
+      setLastDecisionReader(null);
+    }
     return stopMyMessagesScreen();
   };
 }
 
-function subscribeAnswerOutcomes(client: PluginClientContext): PluginSubscriptionHandle | null {
-  if (typeof client.subscribe !== "function") return null;
+function subscribeAnswerOutcomes(client: PluginClientContext) {
+  let handle: PluginSubscriptionHandle | undefined;
+  let ready = false;
+  let closed = false;
+  const close = () => { closed = true; ready = false; };
   try {
-    return client.subscribe(answerOutcomes, {}, receiveAnswerOutcome);
+    handle = client.subscribe?.(answerOutcomes, {}, event => {
+      if (!closed) receiveAnswerOutcome(event);
+    }, { onClosed: close });
+    const acknowledgement = handle?.ready;
+    if (typeof handle === "function" && typeof acknowledgement?.then === "function") {
+      void Promise.resolve(acknowledgement).then(() => { ready = !closed; }, close);
+    }
+  } catch { close(); }
+  return {
+    ready: () => ready,
+    stop() {
+      close();
+      try { if (typeof handle === "function") handle(); } catch { /* The host may already have released it. */ }
+    },
+  };
+}
+
+async function registerAnswerSend(client: PluginClientContext, agentId: string, messageId: string): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), ANSWER_REGISTRATION_TIMEOUT_MS); }),
+      Promise.resolve(client.rpc(answerSentRpc, { agentId, messageId })).then(result => result?.accepted === true),
+    ]);
   } catch {
-    return null;
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

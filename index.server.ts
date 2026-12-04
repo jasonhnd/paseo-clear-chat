@@ -30,10 +30,9 @@ function registerServer(server: PluginServerContext) {
     server.handle(answerOutcomes, (_input, context) => outcomes.subscribe(context));
     // The client names the card send before the message leaves; only turns of an agent with
     // such a pending send are read when they end.
-    server.handle(answerSentRpc, input => {
-      outcomes.noteSent(input.agentId, input.messageId);
-      return {};
-    });
+    server.handle(answerSentRpc, input => ({
+      accepted: outcomes.noteSent(input.agentId, input.messageId),
+    }));
   } catch {
     // A host without subscriptions keeps the existing activity-only receipt.
     outcomes.stop();
@@ -68,7 +67,8 @@ function registerServer(server: PluginServerContext) {
   // serve the copy from before that turn. An archive removes a conversation from scope too.
   const removeHooks: (() => void)[] = [];
   try {
-    removeHooks.push(server.addHook("agent.turn.before", async (_event, context) => {
+    removeHooks.push(server.addHook("agent.turn.before", async (event, context) => {
+      outcomes.startTurn(event);
       rememberPaseo(context.paseo);
       invalidateUnansweredAnswerCache(context.paseo);
     }));
