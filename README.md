@@ -78,7 +78,7 @@ When a reply asks numbered questions with lettered options, a button appears abo
 
 ### Send the answers you have
 
-If a reply asks three questions and you want to answer two for now, the card adds a line of its own above the buttons naming the questions that stay open: `Not answered: Q3`, or `Not answered: Q2, Q3` with more of them open. A run of three or more folds into a range (`Not answered: Q2–Q6`), and a longer list becomes a count (`Not answered: 4 questions`), so the line stays short. In the button row, a text button sits beside the main button: **Send answered (2/3)**. It sends just the answers you have, as one normal message such as `1A 3A`, and holds them for five seconds with **Undo** while **Hold sends for 5 seconds so you can undo** is on (the default); with that switch off, it sends at once. The note stays on the card, never in the message; screen readers also hear that only the answered questions are sent. The main button still waits until every question has an answer; while the agent is still working on its reply it stays disabled, and the **Send answered** button is not shown until the reply finishes.
+If a reply asks three questions and you want to answer two for now, the card adds a line of its own above the buttons naming the questions that stay open: `Not answered: Q3`, or `Not answered: Q2, Q3` with more of them open. A run of three or more folds into a range (`Not answered: Q2–Q6`), and a longer list becomes a count (`Not answered: 4 questions`), so the line stays short. In the button row, a text button sits beside the main button: **Send answered (2/3)**. It sends just the answers you have, as one normal message such as `1A 3A`, and holds them for five seconds with **Undo** while **Hold sends for 5 seconds so you can undo** is on (the default); with that switch off, it sends at once. The note stays on the card, never in the message; screen readers also hear that only the answered questions are sent. The main button still waits until every question has an answer. While the agent is still working on its reply, a card you can still edit has no button above the message box, and a panel that is already open says the reply is still running; the button and the answers come back when the agent finishes.
 
 <img width="800" alt="An answer card for three questions with two answered: the one-line note “Not answered: Q3” above the button row, then the text button “Send answered (2/3)” and a main button that still asks for an answer to Q3." src="docs/images/readme/send-answered.png">
 
@@ -133,9 +133,9 @@ Everything is in **Settings → Plugins → Clear Chat**: the answer card, the f
 - **The card reads the wording, not the intent.** Checkboxes turn on for phrases such as **select all that apply**, **可多选** and **複数選択**; a phrase the card does not recognise stays single until you press **Multiple**, and a question that only mentions several answers can be switched back. Turning **Multiple** off keeps the first letter of the run.
 - **A typed several-answer message has one compact form.** Type `1A,C` or `1A, C` and the card restores the ticked options and turns **Multiple** on. A comma, a space and then a word — `1A, B is better` — reads as a note on a single answer, and so does a full-width comma (`1A，C`) or two spaces after the comma.
 - **A partial send leaves the open questions to the agent.** It can answer them itself or ask again. The card names them; the message carries only the answers you sent.
-- **An older Clear Chat knows one letter.** A several-answer record reads as its first letter in a release before this one, and an older release that rescans or rewrites the archive can drop the other letters.
+- **An older Clear Chat knows one letter.** A several-answer record reads as its first letter in a release before this one.
 
-The full list, including what the checks did not cover, is in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#known-limitations).
+More known limitations, including what this version's checks did not cover, are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#known-limitations).
 
 ## More
 
