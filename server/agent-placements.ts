@@ -30,3 +30,17 @@ export function noteAgentPlacement(
     placements.delete(oldest);
   }
 }
+
+export function forgetArchivedAgentPlacement(
+  placements: Map<string, UnansweredAgentPlacement>,
+  agentId: string,
+): void {
+  placements.delete(agentId);
+  for (const [childId, placement] of placements) {
+    if (placement.parentAgentId !== agentId) continue;
+    // The host may detach a surviving child on archive. Let the directory decide where
+    // the foreground child belongs, but keep the independent fact that a helper is hidden.
+    if (placement.background) placements.set(childId, { parentAgentId: null, background: true });
+    else placements.delete(childId);
+  }
+}

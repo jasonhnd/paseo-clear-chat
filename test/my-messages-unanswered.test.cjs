@@ -1223,15 +1223,16 @@ test("a parent without a question is a heading and does not increase the list co
   assert.equal(heading.props.onPress, undefined);
   const rows = fixture.all(tree, "my-messages-unanswered-row");
   assert.equal(rows.length, 1);
-  assert.ok(rows[0].props.accessibilityLabel.startsWith("子エージェント · API review"));
+  const japanese = require("../client/locales/ja.json");
+  const childLabel = japanese.myMessages.unanswered.subAgent.replace("{{title}}", child.title);
+  assert.ok(rows[0].props.accessibilityLabel.startsWith(childLabel));
   assert.equal(fixture.one(tree, "my-messages-unanswered-toggle").props.accessibilityLabel,
     fixture.h.translations.runtime.resolve(fixture.h.load("client/messages.ts").messages.message("myMessages.unanswered.titleOne")));
 });
 
 test("a parent below the preview limit is not repeated as a heading when the list expands", async t => {
-  // The parent's own waiting row sorts last, so the first five entries are its children.
-  // The nested view must be built from every row: otherwise the collapsed preview invents
-  // a heading for the parent, and expanding then draws the same title twice.
+  // The RPC returns the parent after its children. The nested view puts the parent's own
+  // row where the first child references it, before the collapsed preview takes five rows.
   const parent = { ...screenRow(5), title: "Planning" };
   const children = Array.from({ length: 5 }, (_, index) => ({
     ...screenRow(index), title: `Child ${index}`, parent: { agentId: parent.agentId, title: parent.title },

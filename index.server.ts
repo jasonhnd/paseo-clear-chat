@@ -7,7 +7,7 @@ import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
 import { invalidateUnansweredAnswerCache, invalidateUnansweredDirectory } from "./server/unanswered-questions";
 import type { UnansweredAgentPlacement } from "./server/history-conversations";
-import { noteAgentPlacement } from "./server/agent-placements";
+import { forgetArchivedAgentPlacement, noteAgentPlacement } from "./server/agent-placements";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { questionNotificationStateFile } from "./server/question-notification-state";
@@ -79,7 +79,7 @@ function registerServer(server: PluginServerContext) {
   }
   try {
     removeHooks.push(server.addHook("agent.archive.after", async (event, context) => {
-      if (event?.agent?.id) agentPlacements.delete(event.agent.id);
+      if (event?.agent?.id) forgetArchivedAgentPlacement(agentPlacements, event.agent.id);
       invalidateUnansweredDirectory(context.paseo);
     }));
   } catch {

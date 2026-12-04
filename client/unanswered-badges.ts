@@ -36,10 +36,10 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  *    snapshot. Rendering N badges never costs N RPC calls. A partial answer never replaces
  *    a good count with zero: rows of conversations the answer did not check stay, and only
  *    a conversation read successfully with no waiting reply loses its row.
- * 3. Workspace mapping: a top-level row carries no workspace id, so the store reads the
- *    agent directory (`agents.list`) and maps each row's `agentId` through the agent's
- *    `workspaceId`. A child row carries its parent's visible workspace instead, so it
- *    counts there without a directory lookup. A row whose agent is not in that directory
+ * 3. Workspace mapping: a top-level row may carry a workspace id, but the store uses the
+ *    agent directory (`agents.list`) as the authority for that agent's workspace. A child
+ *    row carries its parent's workspace and counts there without a directory lookup.
+ *    A row whose agent is not in that directory
  *    is counted in the sidebar total and in no workspace badge. Directory answers are
  *    merged, so a short page or a failed read never erases a mapping already known. Agents
  *    that move between workspaces are re-mapped when the directory or an `agent_update`
@@ -258,6 +258,8 @@ export interface UnansweredBadgeStore {
   idle(): Promise<void>;
   /** One scan now, shared with a scan already running. */
   refresh(options?: { fresh?: boolean }): Promise<void>;
+  /** Discover children for a composer, joining any current scan without queuing a second. */
+  discoverChildren(): Promise<void>;
   /**
    * Registers a surface that shows the unanswered list itself. While at least one is held,
    * the store keeps scanning even with the sidebar switch off: the switch only hides its
@@ -627,6 +629,16 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     };
   }
 
+  async function discoverChildren(): Promise<void> {
+    if (inFlight) return inFlight;
+    const release = retain();
+    try {
+      await (inFlight ?? refresh({ fresh: true }));
+    } finally {
+      release();
+    }
+  }
+
   function stop(): void {
     if (stopped) return;
     stopped = true;
@@ -658,6 +670,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     start,
     idle,
     refresh,
+    discoverChildren,
     retain,
     stop,
     subscribe,

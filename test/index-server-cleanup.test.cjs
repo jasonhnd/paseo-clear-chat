@@ -63,6 +63,75 @@ test("the creation hook links a foreground child even when the agent list has no
   assert.equal(rows[0].parent.agentId, "parent");
 });
 
+test("archiving a parent keeps a detached child's waiting question as a top-level row", async t => {
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = createHome(t);
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+  });
+  const server = createTsModules().load(join(repositoryRoot, "index.server.ts"));
+  const handlers = new Map();
+  const hooks = new Map();
+  const cleanup = server.default({
+    registerSettings: () => ({ read: async () => ({ status: "invalid" }) }),
+    handle(contract, handler) { handlers.set(contract.name, handler); },
+    addHook(name, handler) { hooks.set(name, handler); return () => {}; },
+  });
+  t.after(cleanup);
+
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const parent = { id: "parent", workspaceId: "parent-workspace", status: "running", updatedAt: at };
+  const children = [
+    { id: "detached", workspaceId: "child-workspace" },
+    { id: "archived", workspaceId: "parent-workspace" },
+    { id: "helper", workspaceId: "child-workspace" },
+  ].map(child => ({
+    ...child, status: "idle", updatedAt: at, labels: { "paseo.parent-agent-id": parent.id },
+  }));
+  const agents = [parent, ...children];
+  const snapshots = [];
+  const questions = "**1) Deploy now?**\nA. Yes\nB. No\n\nRecommended: B";
+  const paseo = {
+    agents: {
+      list: async ({ filter }) => ({
+        entries: agents.filter(agent => filter.includeArchived || !agent.archivedAt).map(agent => ({ agent })),
+      }),
+      ref: id => ({
+        refresh: async () => {
+          snapshots.push(id);
+          return { agent: agents.find(agent => agent.id === id) };
+        },
+        timeline: { refetch: async () => ({
+          entries: [{ timestamp: at, seqStart: 1, item: { type: "assistant_message", text: questions } }],
+          hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null,
+        }) },
+      }),
+    },
+  };
+  for (const { id } of children) {
+    await hooks.get("agent.create.after")({ agent: {
+      id, parentAgentId: parent.id, background: id === "helper",
+    } }, { paseo });
+  }
+  const rpc = handlers.get("history.unanswered");
+  const waiting = (await rpc({}, { paseo })).rows;
+  assert.deepEqual(waiting.map(row => row.agentId).sort(), ["archived", "detached"]);
+  assert.ok(waiting.every(row => row.parent?.agentId === parent.id && row.workspaceId === parent.workspaceId));
+
+  // The host archives the parent and same-workspace child, but detaches the survivors.
+  parent.archivedAt = children[1].archivedAt = new Date().toISOString();
+  children[0].labels = children[2].labels = {};
+  await hooks.get("agent.archive.after")({ agent: { id: parent.id } }, { paseo });
+
+  const after = await rpc({}, { paseo });
+  assert.deepEqual(after.rows.map(row => row.agentId), ["detached"],
+    "the detached question survives, without restoring the archived child or background helper");
+  assert.equal(after.rows[0].parent, undefined);
+  assert.equal(after.rows[0].workspaceId, "child-workspace");
+  assert.deepEqual(snapshots, [], "a detached conversation no longer needs its archived parent's snapshot");
+});
+
 test("the placement map keeps only the newest entries within its limit", () => {
   const placementsModule = createTsModules().load(join(repositoryRoot, "server/agent-placements.ts"));
   const placements = new Map();

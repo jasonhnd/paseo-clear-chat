@@ -138,7 +138,13 @@ test("the focused child in a hidden workspace gets its own pill and receives the
   assert.deepEqual(sent, [{ agentId: "child", text: "1A 2B" }]);
 });
 
-test("a hidden child composer still gets its pill when the counts are off and no list is mounted", async t => {
+for (const emptyDirectory of [false, true]) {
+  test(`a hidden child gets its pill with counts off and a ${emptyDirectory ? "missing" : "visible"} parent in the directory`, async t => {
+    await assertHiddenChildPillWithCountsOff(t, emptyDirectory);
+  });
+}
+
+async function assertHiddenChildPillWithCountsOff(t, emptyDirectory) {
   const recent = Date.now() - 1_000;
   const composer = composerObject();
   const h = createToolHarness("web", {
@@ -154,7 +160,7 @@ test("a hidden child composer still gets its pill when the counts are off and no
     composers: selector => "focused" in selector || selector.agentId === "child" ? [composer] : [],
     paseo: {
       agents: {
-        list: async () => ({ entries: [{ agent: { id: "parent", workspaceId: "parent-workspace" } }] }),
+      list: async () => ({ entries: emptyDirectory ? [] : [{ agent: { id: "parent", workspaceId: "parent-workspace" } }] }),
         ref: agentId => ({
           refresh: async () => ({ agent: { status: "idle", activeTurn: null } }),
           timeline: {
@@ -176,6 +182,50 @@ test("a hidden child composer still gets its pill when the counts are off and no
   const live = h.composerPills.filter(record => !record.removed);
   assert.deepEqual(live.map(({ contribution }) => [contribution.agentId, contribution.workspaceId]),
     [["child", "child-workspace"]]);
+}
+
+test("an unmatched composer does not repeat child discovery on each directory retry", async t => {
+  const composer = composerObject();
+  const unmatched = { entries: [{ agent: { id: "other", workspaceId: "other-workspace" } }] };
+  const unanswered = [];
+  let focusPoll;
+  let now = Date.now();
+  const set = globalThis.setTimeout;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 750) {
+      focusPoll = callback;
+      return { unref() {} };
+    }
+    return set(callback, delay, ...args);
+  });
+  const h = createToolHarness("web", {
+    addWorkspaceRowBadgeItem: () => () => {},
+    presentationHost: {
+      rpc: async (contract, input) => {
+        if (contract.name === "history.unanswered") {
+          unanswered.push(input);
+          return { rows: [], unchecked: [], directoryPartial: false, unsupported: false, readMs: 0 };
+        }
+        return { status: "ready", revision: "0", values: {
+          preferences: { showUnansweredCounts: false }, legacyMigrated: true,
+        } };
+      },
+    },
+    composers: selector => "focused" in selector ? [composer] : [],
+    paseo: { agents: { list: async () => unmatched } },
+  });
+  t.after(() => h.dispose());
+  await settle(8);
+  const first = unanswered.length;
+  for (let i = 0; i < 2; i += 1) {
+    now += 3_001;
+    focusPoll();
+    await settle();
+  }
+  assert.equal(unanswered.length, first, "retrying the normal directory adds no unanswered scan");
+  assert.equal(first, 1, "a paused store performs exactly one scan for discovery");
+  assert.deepEqual(h.composerPills, []);
 });
 
 test("every language registers the same localized label", async t => {

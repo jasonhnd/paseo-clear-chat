@@ -299,8 +299,30 @@ function registerAnswerPill(client: PluginClientContext): () => void {
   let cachedAgent: AnswerPillFocus | null = null;
   // A host that lists no agents must not be asked on every tick.
   let listRetryAt = 0;
-  // The store itself is only prompted when the normal paths find no owner for the composer.
-  let storePromptAt = 0;
+  // Directory retries must not force another unanswered scan for the same unmatched composer.
+  let promptedComposer: unknown = null;
+
+  const rememberFocus = (composer: unknown, focus: AnswerPillFocus): AnswerPillFocus => {
+    cachedComposer = composer;
+    cachedAgent = focus;
+    listRetryAt = 0;
+    promptedComposer = null;
+    return focus;
+  };
+
+  const matchChildComposer = (composer: unknown): AnswerPillFocus | null => {
+    // A child from a hidden workspace is absent from the normal directory. Its unanswered
+    // row carries the workspace of its own composer, separate from the parent's workspace.
+    for (const row of activeUnansweredBadgeSnapshot().rows) {
+      if (!row.parent || !row.conversationWorkspaceId) continue;
+      try {
+        if (composers({ agentId: row.agentId })[0] === composer) {
+          return { workspaceId: row.conversationWorkspaceId, agentId: row.agentId };
+        }
+      } catch { /* One unresolvable agent must not hide the others. */ }
+    }
+    return null;
+  };
 
   const resolveFocusedAgent = async (): Promise<AnswerPillFocus | null> => {
     // The switch is read before anything else: a turned-off pin, or one whose stored value is
@@ -309,12 +331,14 @@ function registerAnswerPill(client: PluginClientContext): () => void {
       releaseAgentStream();
       cachedComposer = null;
       cachedAgent = null;
+      promptedComposer = null;
       return null;
     }
     const composer = focusedComposer();
     if (!composer) {
       cachedComposer = null;
       cachedAgent = null;
+      promptedComposer = null;
       return null;
     }
     if (composer === cachedComposer && cachedAgent) return cachedAgent;
@@ -326,66 +350,37 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         }
       } catch { /* Fall through to the agent list. */ }
     }
-    // The normal agent list omits hidden workspaces. A child from the unanswered list
-    // can still own the focused composer, and its pill must use that child's workspace.
-    for (const row of activeUnansweredBadgeSnapshot().rows) {
-      if (!row.parent || !row.conversationWorkspaceId) continue;
-      try {
-        if (composers({ agentId: row.agentId })[0] === composer) {
-          cachedComposer = composer;
-          cachedAgent = { workspaceId: row.conversationWorkspaceId, agentId: row.agentId };
-          listRetryAt = 0;
-          return cachedAgent;
-        }
-      } catch { /* One unresolvable agent must not hide the others. */ }
-    }
+    const child = matchChildComposer(composer);
+    if (child) return rememberFocus(composer, child);
     if (Date.now() < listRetryAt) return null;
     const agents = await agentList();
-    if (!agents.length) {
-      // An empty list is a host state, not a transient miss: ask again later, and say so once.
-      listRetryAt = Date.now() + LIST_RETRY_MS;
-      warnOnce("empty-list", "Clear Chat answer pin found no agents on this host; retrying in the background");
-      return null;
-    }
     for (const agent of agents) {
       try {
         if (composers({ agentId: agent.id })[0] === composer) {
-          cachedComposer = composer;
-          cachedAgent = { workspaceId: agent.workspaceId, agentId: agent.id };
-          listRetryAt = 0;
-          return cachedAgent;
+          return rememberFocus(composer, { workspaceId: agent.workspaceId, agentId: agent.id });
         }
       } catch { /* One unresolvable agent must not hide the others. */ }
     }
     // The unanswered store is normally already scanning because the counts are on or the
     // "What I said" list is mounted. With the counts off and no list open it is paused, so a
-    // child in a hidden workspace has no row above. Hold the store for one fresh scan before
-    // concluding that no listed agent owns this composer.
+    // child in a hidden workspace has no row above. Give the shared store one chance to
+    // find it, even when the normal directory is empty.
     const store = activeUnansweredBadgeStore();
-    if (store && Date.now() >= storePromptAt) {
-      storePromptAt = Date.now() + LIST_RETRY_MS;
-      const release = store.retain();
-      try {
-        await store.refresh({ fresh: true });
-      } finally {
-        release();
-      }
-      for (const row of activeUnansweredBadgeSnapshot().rows) {
-        if (!row.parent || !row.conversationWorkspaceId) continue;
-        try {
-          if (composers({ agentId: row.agentId })[0] === composer) {
-            cachedComposer = composer;
-            cachedAgent = { workspaceId: row.conversationWorkspaceId, agentId: row.agentId };
-            listRetryAt = 0;
-            return cachedAgent;
-          }
-        } catch { /* One unresolvable agent must not hide the others. */ }
-      }
+    if (store && promptedComposer !== composer) {
+      promptedComposer = composer;
+      await store.discoverChildren();
+      if (stopped || !showAnswerCard() || focusedComposer() !== composer) return null;
+      const discovered = matchChildComposer(composer);
+      if (discovered) return rememberFocus(composer, discovered);
     }
     // The composer belongs to an agent the list does not carry (background or archived): the
     // pin stays away and the list is not read again on every tick.
     listRetryAt = Date.now() + LIST_RETRY_MS;
-    warnOnce("no-match", "Clear Chat answer pin cannot match the focused composer to a listed agent");
+    if (agents.length) {
+      warnOnce("no-match", "Clear Chat answer pin cannot match the focused composer to a listed agent");
+    } else {
+      warnOnce("empty-list", "Clear Chat answer pin found no agents on this host; retrying in the background");
+    }
     cachedComposer = null;
     cachedAgent = null;
     return null;
