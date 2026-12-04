@@ -647,7 +647,7 @@ test("the screen renders progressive rows and queues Try again for an incomplete
   assert.equal(readIds(host).filter(id => id === "next").length, 1);
 });
 
-test("the compact screen wraps titles, shows local times, and copies an original or explains image-only rows", async t => {
+test("the compact screen truncates titles, shows local times, and copies an original or explains image-only rows", async t => {
   const host = fakeHost([[agent("a", at(0, 11), { title: "A conversation with a long title that can wrap on a phone" }), agent("b", at(0, 10), { title: null })]]);
   const original = "  first line\r\nsecond line\r\nthird line\r\nfourth line  ";
   host.histories.set("a", [[message(original, at(0, 9, 5), 1)]]);
@@ -668,7 +668,8 @@ test("the compact screen wraps titles, shows local times, and copies an original
   assert.match(h.text(image), /Untitled conversation\n10:00\n\(image\)/);
   assert.match(h.text(text), /09:05/);
   assert.doesNotMatch(h.text(text), /fourth line/);
-  assert.ok(h.nodes(text, n => n.type === "Text" && n.props.style.flex === 1 && n.props.numberOfLines === undefined).length);
+  assert.ok(h.nodes(text, n => n.type === "Text" && n.props.testID === "my-message-title"
+    && n.props.numberOfLines === 1 && n.props.ellipsizeMode === "tail").length);
   assert.equal(h.nodes(text, n => n.props.numberOfLines === 3).length, 1);
   image.props.onPress();
   await settle();

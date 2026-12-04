@@ -26,7 +26,7 @@ function fixture(t, options = {}) {
     ["blue", page("blue", [assistant(SECOND)])],
     ["older", page("older", [assistant(OLDER)])],
   ]) };
-  const reads = [], sends = [], scans = [], refs = [];
+  const reads = [], sends = [], sendOptions = [], scans = [], refs = [];
   const agentListeners = new Map();
   const agents = {
     ref(ref) {
@@ -39,8 +39,9 @@ function fixture(t, options = {}) {
       } }, subscribe(listener) {
         agentListeners.set(id, listener);
         return () => { if (agentListeners.get(id) === listener) agentListeners.delete(id); };
-      }, async send(text) {
+      }, async send(text, sendOption) {
         sends.push([id, text]);
+        sendOptions.push(sendOption);
         await options.onSend?.(id, text);
       } };
     },
@@ -78,7 +79,7 @@ function fixture(t, options = {}) {
     return draw();
   }
   const updateAgent = agent => agentListeners.get(agent.id)?.({ kind: "upsert", agent });
-  return { h, state, reads, refs, sends, scans, session, one, all, press, settle, updateAgent };
+  return { h, state, reads, refs, sends, sendOptions, scans, session, one, all, press, settle, updateAgent };
 }
 
 test("a live running update explains the disabled Send and advances after verifying the reply", async t => {
@@ -263,6 +264,7 @@ test("compact queue orders the list, uses large controls, pins Send and advances
   q.press("option-send");
   await q.settle();
   assert.deepEqual(q.sends, [["amber", "1A"]]);
+  assert.match(q.sendOptions[0].messageId, new RegExp(`^clear-chat-answer:${FIRST}:`));
   assert.deepEqual(q.reads.map(([id]) => id), ["amber", "amber"]);
   assert.equal(q.h.text(q.one("answer-queue-receipt")), "Sent to Amber conversation");
   assert.equal(q.all("option-card").length, 0, "no second card is shown over the receipt");

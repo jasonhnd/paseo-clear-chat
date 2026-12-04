@@ -87,7 +87,9 @@ function timelineEntry(type, text, at, seq) {
   };
 }
 
-function fakePaseo() {
+function fakePaseo(clientMessageId) {
+  const user = timelineEntry("user", "1A", ANSWER_AT, 2);
+  if (clientMessageId) user.item.clientMessageId = clientMessageId;
   return {
     agents: {
       async list() {
@@ -100,7 +102,7 @@ function fakePaseo() {
               return {
                 entries: [
                   timelineEntry("assistant", REPLY, CARD_AT, 1),
-                  timelineEntry("user", "1A", ANSWER_AT, 2),
+                  user,
                 ],
                 hasOlder: false,
                 startCursor: null,
@@ -185,6 +187,37 @@ test("the day RPC writes nothing at all", async t => {
     Object.keys(after).map(name => fs.statSync(join(home, "plugin-data", "clear-chat", "history", name)).mtimeMs),
     mtimes,
   );
+});
+
+test("day and search reads distinguish card sends from identically shaped typed text", async t => {
+  const home = createHome(t);
+  const handlers = register(t, home, createRoot(t));
+  const day = { day: "2026-12-01", timeZone: "Asia/Tokyo" };
+  const refresh = paseo => handlers.get("history.days")({ timeZone: day.timeZone }, { paseo });
+  const detail = paseo => handlers.get("history.day")(day, { paseo });
+  const search = paseo => handlers.get("history.search")({ query: "1A", timeZone: day.timeZone }, { paseo });
+  const plain = fakePaseo();
+  const sent = fakePaseo(`clear-chat-answer:${CARD_AT}:send-id`);
+
+  await refresh(plain);
+  const unmarked = (await detail(plain)).decisions[0];
+  assert.equal(unmarked.source, "card", "the old parser still recognizes the layout");
+  assert.equal(unmarked.cardSent, undefined);
+  assert.equal((await search(plain)).results[0].cardAnswer, undefined);
+
+  await refresh(sent);
+  const marked = (await detail(sent)).decisions[0];
+  assert.equal(marked.cardSent, true);
+  const found = await search(sent);
+  assert.equal(found.total, 1);
+  assert.equal(found.results[0].kind, "message");
+  assert.equal(found.results[0].text, "1A");
+  assert.equal(found.results[0].cardAnswer, true);
+
+  await refresh(plain);
+  const decisions = (await detail(plain)).decisions;
+  assert.equal(decisions.length, 1, "the client send ID is not a new ledger key");
+  assert.equal(decisions[0].cardSent, true, "a projection that omits the client ID does not erase known provenance");
 });
 
 test("two page opens of the same exchange store one decision", async t => {

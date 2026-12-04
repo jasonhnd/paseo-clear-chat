@@ -257,6 +257,13 @@
       "snooze": "今日は再通知しない",
       "snoozed": "今日は再通知しない（設定済み）"
     },
+    "fold": {
+      "setting": "回答カードの回答を折りたたむ",
+      "answeredOne": "1 問に回答",
+      "answered": "{{count}} 問に回答",
+      "expand": "回答を展開",
+      "collapse": "回答を折りたたむ"
+    },
     "search": {
       "placeholder": "自分の発言を検索",
       "escapeHint": "2 文字以上入力してください。Esc でカレンダーに戻ります。",
@@ -275,6 +282,7 @@
       "timelinePartialMore": "一部の会話を最後まで検索できませんでした：{{names}} ほか {{count}} 件。古いメッセージは見つからない可能性があります。",
       "decisionsPending": "古い決定の記録がまだ完了していません。",
       "empty": "見つかりませんでした",
+      "cardAnswerTag": "回答カードの回答",
       "decisionTag": "決定",
       "jumpHint": "カレンダーでこの日を開く"
     },
@@ -334,6 +342,9 @@
       "notice": "一部の会話を読み切れず、件数が正確でない場合があります。",
       "dayCellLabelOne": "{{date}}、1 件",
       "dayTooltipOne": "{{date}} · 1 件",
+      "hasDecisions": "決定あり",
+      "dayDecisionOne": "決定 1 件",
+      "dayDecisionCount": "決定 {{count}} 件",
       "dayTooltipShort": "{{date}} · {{count}}",
       "yearMonthLabelOne": "{{month}} · 1 件",
       "monthTotalOne": "1 件",

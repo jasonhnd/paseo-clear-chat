@@ -1063,8 +1063,11 @@ export function applyDecisions(
   const changed = new Set<string>();
   for (const record of incoming) {
     const previous = records.get(record.key);
-    if (previous && sameDecision(previous, record)) continue;
-    records.set(record.key, record);
+    // A later projection may omit the client ID. Retain positive evidence for the same utterance.
+    const next = previous?.cardSent && previous.at === record.at && previous.text === record.text
+      ? { ...record, cardSent: true as const } : record;
+    if (previous && sameDecision(previous, next)) continue;
+    records.set(record.key, next);
     changed.add(utcMonthOf(record.at));
   }
   return { records, changed };
@@ -1075,6 +1078,7 @@ function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
     && left.at === right.at
     && (left.project ?? null) === (right.project ?? null)
     && left.messageId === right.messageId
+    && left.cardSent === right.cardSent
     && left.title === right.title
     && left.question === right.question
     && (left.ambiguousQuestions ?? null) === (right.ambiguousQuestions ?? null)
@@ -1192,6 +1196,7 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
     && typeof record.agentId === "string" && record.agentId.length > 0
     && isArchiveInstant(record.at)
     && nullableString(record.messageId)
+    && (record.cardSent === undefined || record.cardSent === true)
     && nullableString(record.title)
     && Number.isInteger(record.question) && (record.question as number) >= 0
     // Question zero means "no question could be chosen", which only an unmatched record may be.

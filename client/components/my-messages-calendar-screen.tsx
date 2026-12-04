@@ -3,6 +3,7 @@ import { FlatList, Platform, Pressable, ScrollView, Text, View } from "react-nat
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { formatClock, localDateKey } from "../../shared/local-day";
 import { formatDecisionCopy } from "../../shared/decision-ledger";
+import { historyUtteranceKey, indexPlainCardAnswers } from "../../shared/history-card-answer";
 import { weekStartOf } from "../../shared/decision-week";
 import type { HistorySearchHit } from "../../shared/history-search";
 import { messages } from "../messages";
@@ -29,13 +30,13 @@ import { displayedDayCount, type MyMessagesCalendarSnapshot } from "../my-messag
 import { formatDayLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
 import { nowMs } from "../my-messages-clock";
 import type { MyMessagesSearch } from "../my-messages-search";
-import { useEnhancerPreferences } from "../preferences";
-import { isEmptyMessageText, messagePreview } from "../../shared/user-message-kind";
+import { updateEnhancerPreferences, useEnhancerPreferences } from "../preferences";
+import { isEmptyMessageText } from "../../shared/user-message-kind";
 import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill } from "./my-messages-calendar-views";
 import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
 import { DecisionCard } from "./my-messages-decision-card";
 import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
-import { MyMessagesRowActions } from "./my-messages-row-actions";
+import { MyMessagesRow } from "./my-messages-row";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
 import { MyMessagesUnanswered } from "./my-messages-unanswered";
 import type { ApprovalAgents } from "../approval-actions";
@@ -434,6 +435,17 @@ export function MyMessagesCalendarScreen({
     || (snapshot.decisionPartial
       && (visibleMonth === monthKeyOfDay(today) || visibleMonth === monthKeyOfDay(addDays(today, -1))));
   const decisionPartial = snapshot.decisionPartial && detail.decisionsKnown;
+  const foldAnswers = preferences.foldAnswerCardAnswers !== false;
+  // Neither a missing coverage report nor a day outside the sweep's window proves completeness.
+  // A new month count can also arrive before the matching day detail.
+  const ledgerSettled = snapshot.daysStatus === "ready" && snapshot.decisionsKnown
+    && backfill !== null && detail.day >= backfill.fromDay && !backfillPending && !snapshot.decisionPartial
+    && detail.status === "ready" && detail.decisionsKnown && !detail.directoryPartial
+    && detail.decisions.length === (snapshot.decisionDays[detail.day] ?? 0);
+  const cardAnswers = React.useMemo(() => foldAnswers && ledgerSettled
+    ? indexPlainCardAnswers(detail.rows, detail.decisions) : null,
+  [foldAnswers, ledgerSettled, detail.rows, detail.decisions]);
+  const wideWeb = layout.platform === "web" && !layout.compact;
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;
   // Each warning is scoped to what the reader can see. A filtered conversation answers only
@@ -534,20 +546,27 @@ export function MyMessagesCalendarScreen({
           onToday={goToday}
         />
       )}
-      <View testID="my-messages-calendar-legend" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <Text style={small}>{t("myMessages.calendar.less")}</Text>
-        {palette.backgrounds.map((background, level) => (
-          <View key={level} style={{
-            width: LEGEND_SIZE, height: LEGEND_SIZE, borderRadius: 4, overflow: "hidden",
-            backgroundColor: level === 0 ? emptyFill : background ?? tokens.surface0,
-            borderWidth: 1, borderColor: tokens.borderSubtle,
-          }}>
-            {palette.washes[level] !== null ? (
-              <View style={{ flex: 1, backgroundColor: tokens.accent, opacity: palette.washes[level] ?? 0 }} />
-            ) : null}
-          </View>
-        ))}
-        <Text style={small}>{t("myMessages.calendar.more")}</Text>
+      <View testID="my-messages-calendar-legend" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          <Text style={small}>{t("myMessages.calendar.less")}</Text>
+          {palette.backgrounds.map((background, level) => (
+            <View key={level} style={{
+              width: LEGEND_SIZE, height: LEGEND_SIZE, borderRadius: 4, overflow: "hidden",
+              backgroundColor: level === 0 ? emptyFill : background ?? tokens.surface0,
+              borderWidth: 1, borderColor: tokens.borderSubtle,
+            }}>
+              {palette.washes[level] !== null ? (
+                <View style={{ flex: 1, backgroundColor: tokens.accent, opacity: palette.washes[level] ?? 0 }} />
+              ) : null}
+            </View>
+          ))}
+          <Text style={small}>{t("myMessages.calendar.more")}</Text>
+        </View>
+        <View testID="my-messages-calendar-decision-legend"
+          style={{ flexDirection: "row", alignItems: "center", gap: 4, marginLeft: 6, flexShrink: 1 }}>
+          <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: tokens.accent }} />
+          <Text style={{ ...small, flexShrink: 1 }}>{t("myMessages.calendar.hasDecisions")}</Text>
+        </View>
       </View>
       {view === "month" && layout.compact ? (
         <Pressable testID="my-messages-calendar-expand" accessibilityRole="button" style={{ ...button, alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}
@@ -563,40 +582,13 @@ export function MyMessagesCalendarScreen({
   );
 
   const renderRow = (row: (typeof listRows)[number]) => {
-    const title = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
-    const { preview, truncated } = messagePreview(row.text);
-    const label = isEmptyMessageText(row.text) ? t("myMessages.imageOnly") : preview + (truncated ? "…" : "");
-    const time = formatClock(row.at);
     const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
-    return (
-      <View style={{ paddingVertical: 8, paddingHorizontal: layout.compact ? 8 : 10, borderRadius: 8, backgroundColor: tokens.surface1, gap: 4 }}>
-        <Pressable
-          testID="my-messages-screen-row"
-          accessibilityRole="button"
-          accessibilityLabel={`${title}, ${time}, ${label}`}
-          accessibilityHint={openConversation ? t("myMessages.screenOpenHint") : undefined}
-          onPress={() => {
-            if (openConversation) openConversation();
-            else void copy(row.text, isEmptyMessageText(row.text));
-          }}
-          style={{ gap: 3 }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-            <Text style={{ ...muted, flex: 1 }}>{title}</Text>
-            <Text style={muted}>{time}</Text>
-          </View>
-          <Text style={body} numberOfLines={3}>{label}</Text>
-        </Pressable>
-        <MyMessagesRowActions
-          copyLabel={t("myMessages.copy")}
-          quoteLabel={t("myMessages.quote")}
-          onCopy={() => { void copy(row.text, isEmptyMessageText(row.text)); }}
-          onQuote={() => { void quote(row.text, row.agentId, openConversation); }}
-          labelStyle={muted}
-          borderColor={tokens.border}
-        />
-      </View>
-    );
+    return <MyMessagesRow row={row} tokens={tokens} t={t} compact={layout.compact} wideWeb={wideWeb}
+      answerCount={cardAnswers?.get(historyUtteranceKey(row))}
+      onOpen={openConversation}
+      onCopy={() => { void copy(row.text, isEmptyMessageText(row.text)); }}
+      onQuote={() => { void quote(row.text, row.agentId, openConversation); }}
+    />;
   };
 
   const searchPanel = (
@@ -607,6 +599,7 @@ export function MyMessagesCalendarScreen({
       locale={locale}
       compact={layout.compact}
       untitled={t("myMessages.screenUntitled")}
+      wideWeb={wideWeb}
       onOpen={openSearchConversation}
       onJumpDay={jumpToSearchDay}
       onCopy={hit => {
@@ -851,6 +844,14 @@ export function MyMessagesCalendarScreen({
       style={{ flex: 1, backgroundColor: tokens.surface0, padding, gap: 8 }}
     >
       <AnswerQueueEntry open={openAnswerQueue} tokens={tokens} />
+      <Pressable testID="my-messages-fold-answers" accessibilityRole="switch"
+        accessibilityLabel={t("myMessages.fold.setting")} accessibilityState={{ checked: foldAnswers }}
+        onPress={() => { void updateEnhancerPreferences({ foldAnswerCardAnswers: !foldAnswers }); }}
+        style={{ ...button, alignSelf: "flex-start", minHeight: layout.compact ? 44 : 32,
+          justifyContent: "center", borderColor: foldAnswers ? tokens.accent : tokens.border,
+          backgroundColor: foldAnswers ? tokens.accentBg : "transparent" }}>
+        <Text style={body}>{foldAnswers ? "✓ " : ""}{t("myMessages.fold.setting")}</Text>
+      </Pressable>
       {searchVisible ? (
         <MyMessagesSearchBox
           value={searchDraft}

@@ -1,4 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
+import { hasCardSendId } from "../shared/history-card-answer";
 import {
   decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
 } from "../shared/decision-ledger";
@@ -64,6 +65,7 @@ interface Turn {
   kind: "user" | "assistant";
   text: string;
   messageId: string | null;
+  cardSent?: true;
 }
 
 function warn(message: string, error?: unknown): void {
@@ -168,6 +170,7 @@ export async function readTurns(
         kind: item.type === "user_message" ? "user" : "assistant",
         text: item.text,
         messageId: item.messageId ?? null,
+        ...(item.type === "user_message" && hasCardSendId(item.clientMessageId) ? { cardSent: true as const } : {}),
       });
     }
     // Stop once the read has crossed into the day before the window: the answer's reply is
@@ -233,7 +236,8 @@ export function decisionsOfConversation(
         title: conversation.title ?? null,
         messageId: turn.messageId,
       })) {
-        decisions.push({ ...row, key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
+        decisions.push({ ...row, ...(turn.cardSent ? { cardSent: true as const } : {}),
+          key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
       }
     }
     // Only an answer that found a card sets the barrier; one that found nothing names no card

@@ -257,6 +257,13 @@
       "snooze": "今天不再提醒",
       "snoozed": "今天已不再提醒"
     },
+    "fold": {
+      "setting": "折叠答题卡答案",
+      "answeredOne": "回答了 1 题",
+      "answered": "回答了 {{count}} 题",
+      "expand": "展开答案",
+      "collapse": "收起答案"
+    },
     "search": {
       "placeholder": "搜索我说过的话",
       "escapeHint": "输入至少 2 个字符；按 Esc 回到日历。",
@@ -275,6 +282,7 @@
       "timelinePartialMore": "有些对话没搜全：{{names}} 等 {{count}} 个。其中较早的消息可能没有搜到。",
       "decisionsPending": "有些较早的决定还在补记。",
       "empty": "没有找到",
+      "cardAnswerTag": "答题卡答案",
       "decisionTag": "决定",
       "jumpHint": "在日历里打开这一天"
     },
@@ -334,6 +342,9 @@
       "notice": "有对话没能读全，部分条数可能不准。",
       "dayCellLabelOne": "{{date}}，1 条",
       "dayTooltipOne": "{{date}} · 1 条",
+      "hasDecisions": "有决定",
+      "dayDecisionOne": "1 项决定",
+      "dayDecisionCount": "{{count}} 项决定",
       "dayTooltipShort": "{{date}} · {{count}}",
       "yearMonthLabelOne": "{{month}} · 1 条",
       "monthTotalOne": "1 条",

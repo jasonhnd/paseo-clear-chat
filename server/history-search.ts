@@ -11,7 +11,7 @@ import {
 import { HistoryArchive, type ArchiveFileHooks } from "./history-archive";
 import { backfillStatus } from "./decision-backfill";
 import { listHistoryConversations } from "./history-conversations";
-import { readHistoryData } from "./history-reader";
+import { readHistoryData, zoneDayKey } from "./history-reader";
 import { rememberPaseo } from "./paseo-handle";
 import { collectTimelineSearchMessages, type TimelinePartialConversation } from "./search-timeline";
 import { localDateKey } from "../shared/local-day";
@@ -144,7 +144,8 @@ export function registerHistorySearch(
         collector.addDecision(decision);
       }
 
-      const found = collector.finish();
+      const found = collector.finish(archiveDecisions?.cacheError === false && !directoryPartial
+        ? archiveDecisions.decisions : undefined);
       // The answer's own hits: an archived instant the answer carries cannot support "older
       // messages may not have been found", because that message is on screen.
       const hitInstants = new Set(found.results.map(hit => `${hit.agentId}\u0000${hit.at}`));
@@ -203,8 +204,16 @@ export function registerHistorySearch(
         ...(archiveDecisions?.failedMonths ?? []),
       ])].sort();
       const backfill = await backfillStatus(archive, conversations, now(), input.timeZone);
+      const results = found.results.map(hit => {
+        if (!hit.cardAnswer || backfill.pendingThroughDay === null) return hit;
+        const day = zoneDayKey(hit.at, input.timeZone);
+        if (day < backfill.fromDay || day > backfill.pendingThroughDay) return hit;
+        const { cardAnswer: _, ...untagged } = hit;
+        return untagged;
+      });
       return {
         ...found,
+        results,
         unreadableMonths,
         // A shard that could not be read, or a directory that could not be listed, means the
         // answer may be short even when it can name no month.

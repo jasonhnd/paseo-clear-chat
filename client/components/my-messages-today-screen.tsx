@@ -1,7 +1,7 @@
 import React from "react";
 import { FlatList, Pressable, Text, View } from "react-native";
 import { usePaseo, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { formatClock, localDateKey } from "../../shared/local-day";
+import { localDateKey } from "../../shared/local-day";
 import { messages } from "../messages";
 import { useMyMessageActions, type MyMessagesComposerHost } from "../my-messages-actions";
 import { nowMs } from "../my-messages-clock";
@@ -11,8 +11,8 @@ import {
   type MyMessagesScreenRow,
 } from "../my-messages-screen-feed";
 import { useEnhancerPreferences } from "../preferences";
-import { isEmptyMessageText, messagePreview } from "../../shared/user-message-kind";
-import { MyMessagesRowActions } from "./my-messages-row-actions";
+import { isEmptyMessageText } from "../../shared/user-message-kind";
+import { MyMessagesRow } from "./my-messages-row";
 import { buildThemeTokens } from "./theme-tokens";
 import { AnswerQueueEntry } from "./answer-queue-entry";
 
@@ -121,47 +121,16 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
         onScroll={checkDay}
         scrollEventThrottle={250}
         renderItem={({ item: row }) => {
-          const title = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
-          const { preview, truncated } = messagePreview(row.text);
-          const label = isEmptyMessageText(row.text) ? t("myMessages.imageOnly") : preview + (truncated ? "…" : "");
-          const time = formatClock(row.at);
           const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
-          return (
-            <View style={{ paddingVertical: 8, paddingHorizontal: layout.compact ? 8 : 10, borderRadius: 8, backgroundColor: tokens.surface1, gap: 4 }}>
-              <Pressable
-                testID="my-messages-screen-row"
-                accessibilityRole="button"
-                accessibilityLabel={`${title}, ${time}, ${label}`}
-                accessibilityHint={openConversation ? t("myMessages.screenOpenHint") : undefined}
-                onPress={() => {
-                  if (openConversation) {
-                    checkDay();
-                    openConversation();
-                  } else {
-                    void copyRow(row);
-                  }
-                }}
-                style={{ gap: 3 }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                  <Text style={{ ...muted, flex: 1 }}>{title}</Text>
-                  <Text style={muted}>{time}</Text>
-                </View>
-                <Text style={body} numberOfLines={3}>{label}</Text>
-              </Pressable>
-              <MyMessagesRowActions
-                copyLabel={t("myMessages.copy")}
-                quoteLabel={t("myMessages.quote")}
-                onCopy={() => { void copyRow(row); }}
-                onQuote={() => {
-                  checkDay();
-                  void quote(row.text, row.agentId, openConversation);
-                }}
-                labelStyle={muted}
-                borderColor={tokens.border}
-              />
-            </View>
-          );
+          return <MyMessagesRow row={row} tokens={tokens} t={t} compact={layout.compact}
+            wideWeb={layout.platform === "web" && !layout.compact}
+            onOpen={openConversation && (() => { checkDay(); openConversation(); })}
+            onCopy={() => { void copyRow(row); }}
+            onQuote={() => {
+              checkDay();
+              void quote(row.text, row.agentId, openConversation);
+            }}
+          />;
         }}
       />
     </View>

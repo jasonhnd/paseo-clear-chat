@@ -52,6 +52,7 @@ export const preferenceOverridesSchema = z.object({
   showApprovalNotifications: z.boolean().optional(),
   /** Sidebar unanswered counts; on unless stored off. */
   showUnansweredCounts: z.boolean().optional(),
+  foldAnswerCardAnswers: z.boolean().optional(),
   /** Two grey lines above the card; on unless stored off. */
   showAnswerContext: z.boolean().optional(),
   /** The interface language the notification text follows; written by a connected client. */
