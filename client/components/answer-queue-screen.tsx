@@ -113,14 +113,14 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
   const notificationAgentId = params.agentId;
   const target = notification?.agentId === notificationAgentId ? notification : null;
   const landing = !!notificationAgentId && !target;
-  const notifiedRow = landing ? rows.find(row => row.agentId === notificationAgentId) : undefined;
+  const notifiedRow = landing ? list.rows.find(row => row.agentId === notificationAgentId) : undefined;
   const locked = navigationLocked(active);
 
-  // Resolve notification entry before selecting any ordinary card. Remember the exact
-  // scanned reply so a refresh cannot turn a replacement into the notification target.
+  // A display filter can hide a held or sending card. Only a complete scan can
+  // establish that the target is absent. Remember the exact reply once found.
   React.useEffect(() => {
-    if (landing) {
-      if (locked || (list.status !== "ready" && list.status !== "partial")) return;
+    if (landing && (notifiedRow || list.status === "ready")) {
+      if (locked) return;
       setExpanded(true);
       setNotification({ agentId: notificationAgentId, key: notifiedRow ? rowKey(notifiedRow) : null });
       const first = notifiedRow ?? next ?? null;
@@ -132,7 +132,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
   }, [landing, locked, list.status, notificationAgentId, notifiedRow, next, active, activeKey]);
 
   const staleNotification = !!target && !target.sent && (target.key === null
-    || (target.key !== activeKey && list.status === "ready" && !rows.some(row => rowKey(row) === target.key)));
+    || (target.key !== activeKey && list.status === "ready" && !list.rows.some(row => rowKey(row) === target.key)));
   const answeringNotification = !!target && !target.sent && active && target.key === activeKey
     && verifiedRow === active && getOptionSessionAt(active.agentId, active.askedAt)?.sendState !== "sent";
   const titleFor = (row: UnansweredQuestionRow) => row.title?.trim() || `${t("myMessages.screenUntitled")} · ${row.agentId.slice(0, 8)}`;

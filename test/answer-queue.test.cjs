@@ -21,7 +21,7 @@ function page(id, entries, patch = {}) {
 const turn = () => new Promise(setImmediate);
 
 function fixture(t, options = {}) {
-  const state = { rows: [blue, amber], unchecked: [], failure: false, pages: new Map([
+  const state = { rows: [blue, amber], unchecked: [], directoryPartial: false, failure: false, pages: new Map([
     ["amber", page("amber", [assistant(FIRST, options.reply)])],
     ["blue", page("blue", [assistant(SECOND)])],
     ["older", page("older", [assistant(OLDER)])],
@@ -53,7 +53,7 @@ function fixture(t, options = {}) {
     historyRpc: { async unanswered(input) {
       scans.push(input);
       if (state.failure) throw new Error("offline");
-      return { rows: state.rows, unchecked: state.unchecked, checkedConversations: state.rows.map(row => row.agentId), listedConversations: [...state.rows, ...state.unchecked].map(row => row.agentId), directoryPartial: false };
+      return { rows: state.rows, unchecked: state.unchecked, checkedConversations: state.rows.map(row => row.agentId), listedConversations: [...state.rows, ...state.unchecked].map(row => row.agentId), directoryPartial: state.directoryPartial };
     } },
     preferences: { sendHold: options.hold ?? false },
   });
@@ -516,6 +516,81 @@ test("a notification header waits for the timeline check before claiming the car
   finish(page("blue", [assistant(SECOND)]));
   await q.settle();
   assert.match(q.h.text(q.one("answer-queue-target")), /Blue conversation/);
+});
+
+test("a notification opens a card already in the Undo countdown and lets the reader undo it", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const q = fixture(t, { params: { agentId: "blue" }, hold: true });
+  q.session.publishAssistantReply("blue", { at: SECOND, text: reply }, true);
+  q.session.choose("blue", 0, "A", SECOND);
+  assert.equal(q.session.startSendHold("blue", SECOND, 5000, async text => { q.sends.push(["blue", text]); }), true);
+
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title]);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+  q.press("option-hold-undo");
+  t.mock.timers.tick(5000);
+  await q.settle();
+  assert.deepEqual(q.sends, []);
+  assert.equal(q.one("option-row-A").props.accessibilityState.selected, true);
+});
+
+test("a notification opens a card already sending and keeps its row selected", async t => {
+  const q = fixture(t, { params: { agentId: "blue" } });
+  q.session.publishAssistantReply("blue", { at: SECOND, text: reply }, true);
+  q.session.choose("blue", 0, "A", SECOND);
+  let finish;
+  const dispatch = new Promise(resolve => { finish = resolve; });
+  const sending = q.session.sendAnswer("blue", SECOND, () => dispatch);
+  try {
+    assert.equal(q.session.getOptionSessionAt("blue", SECOND).sending, true);
+    await q.settle();
+    assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+    assert.deepEqual(q.rowTitles(), [amber.title, blue.title]);
+    assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+  } finally {
+    finish();
+    await sending;
+  }
+});
+
+test("a notification waits for a complete scan before declaring an unchecked target answered", async t => {
+  const q = fixture(t, { params: { agentId: "blue" } });
+  q.state.rows = [amber];
+  q.state.unchecked = [{ agentId: "blue", title: blue.title }];
+  await q.settle();
+  assert.equal(q.one("answer-queue-target"), undefined, "an unchecked target has no notification banner");
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+
+  q.state.rows = [blue, amber];
+  q.state.unchecked = [];
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.deepEqual(q.scans.at(-1), { fresh: true, queue: true, queueUnchecked: ["blue"] });
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+});
+
+test("a notification waits for a complete scan before declaring a missing target answered", async t => {
+  const q = fixture(t, { params: { agentId: "blue" } });
+  q.state.rows = [amber];
+  q.state.directoryPartial = true;
+  await q.settle();
+  assert.equal(q.one("answer-queue-target"), undefined, "a partial directory does not settle a missing target");
+
+  q.state.failure = true;
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.equal(q.one("answer-queue-target"), undefined, "a scan error does not settle a missing target");
+
+  q.state.failure = false;
+  q.state.directoryPartial = false;
+  q.press("answer-queue-refresh");
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-target")), "The question from the notification was already answered");
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
 });
 
 test("selecting a row switches the card and keeps a draft when returning to it", async t => {
