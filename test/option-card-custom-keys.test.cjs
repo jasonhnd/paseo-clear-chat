@@ -72,14 +72,13 @@ function dispatchTabKey(f, index, key) {
 
 function assertReadOnlyView(f, selected) {
   const tree = f.draw();
-  const expected = ["✓ Two", "✓ custom an…", "✓ One"];
   for (let i = 0; i < 3; i++) {
     const tab = byId(f.h, tree, `option-question-${i}`);
     assert.equal(tab.props.accessibilityRole, "tab");
     assert.equal(tab.props.focusable, true);
     assert.equal(tab.props.accessibilityState.selected, i === selected);
-    assert.equal(tab.props.style.backgroundColor, i === selected ? f.h.tokens.surface2 : "transparent");
-    assert.equal(f.h.text(tab), expected[i]);
+    assert.equal(tab.props.style[0].backgroundColor, i === selected ? f.h.tokens.accentBg : "transparent");
+    assert.equal(f.h.text(tab), `Q${i + 1} ✓`);
   }
   const row = byId(f.h, tree, selected === 0 ? "option-row-B" : selected === 1 ? "option-row-E" : "option-row-A");
   assert.match(f.h.text(row), /✓/);

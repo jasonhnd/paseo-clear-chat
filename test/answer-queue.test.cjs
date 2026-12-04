@@ -46,7 +46,7 @@ function fixture(t, options = {}) {
     },
   };
   const h = createToolHarness(options.platform ?? "ios", {
-    locale: "en", width: options.compact === false ? 1280 : 325,
+    locale: "en", width: options.width ?? (options.compact === false ? 1280 : 325),
     agents: options.agents,
     paseo: { agents },
     historyRpc: { async unanswered(input) {
@@ -455,13 +455,34 @@ test("a notification names its conversation after the list is collapsed and does
     "the highlighted conversation is not moved to the front");
 });
 
-test("the queue enlarges the tab strip and partial Send and names the missing question", async t => {
+test("the compact queue exposes Q3 directly and uses the jump dialog for longer cards", async t => {
+  for (const count of [3, 5]) {
+    const reply = Array.from({ length: count }, (_, i) => `${i + 1}) Plan ${i + 1}?\nA Ship\nB Wait`).join("\n\n") + "\n\nReply with one letter per question.";
+    const q = fixture(t, { width: 390, reply });
+    await q.settle();
+    const card = q.one("answer-queue-card-scroll");
+    assert.equal(q.one("option-tabs", card).type, "View");
+    assert.equal(q.h.nodes(card, node => node.type === "ScrollView" && node.props.horizontal).length, 0);
+    if (count === 5) {
+      assert.equal(q.one("option-question-2", card), undefined);
+      assert.equal(q.one("option-question-picker", card).props.style[0].minHeight, 44);
+      q.press("option-question-picker");
+    }
+    q.press("option-question-2");
+    assert.equal(q.h.text(q.one("option-question-position")), `3/${count}`);
+    assert.deepEqual(q.session.getOptionSessionAt("amber", FIRST).choices, {});
+    assert.ok(q.one("option-send", q.one("answer-queue-footer")));
+  }
+});
+
+test("the queue keeps touch-sized question steps and partial Send and names the missing question", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
   const q = fixture(t, { reply: two });
   await q.settle();
   const options = q.one("answer-queue-card-scroll");
   const footer = q.one("answer-queue-footer");
-  assert.equal(q.one("option-tabs", options).props.style.maxHeight, 44, "question tabs grow from 36 to 44");
+  assert.equal(q.one("option-tabs", options).type, "View");
+  assert.equal(q.one("option-question-0", options).props.style[0].minHeight, 44);
   assert.equal(q.one("option-send", footer).props.style[0].minHeight, 50);
   assert.equal(q.h.text(q.one("option-send", footer)), "Answer Q1 to send to Amber conversation");
   q.press("option-row-B");

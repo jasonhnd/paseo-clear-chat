@@ -58,20 +58,20 @@ test("inline card advances only for a first choice and changes an existing choic
   assert.match(h.text(byId(h, tree, "option-send")), /Send 1A 2A/);
 });
 
-test("tabs show short names or the chosen answer", t => {
+test("question tabs keep their number and mark answered questions even when selected", t => {
   const { h, s, draw } = fixture(t);
   let tree = draw();
-  assert.equal(h.text(byId(h, tree, "option-question-0")), "Q1 · Storage");
-  assert.equal(h.text(byId(h, tree, "option-question-1")), "Q2 · Ship now");
+  assert.equal(h.text(byId(h, tree, "option-question-0")), "Q1");
+  assert.equal(h.text(byId(h, tree, "option-question-1")), "Q2");
   assert.doesNotMatch(h.text(byId(h, tree, "option-card")), /Options detected/);
   s.choose("a", 0, "B");
   tree = draw();
-  assert.equal(h.text(byId(h, tree, "option-question-0")), "✓ File (recommended)");
-  assert.equal(h.text(byId(h, tree, "option-question-1")), "Q2 · Ship now");
+  assert.equal(h.text(byId(h, tree, "option-question-0")), "Q1 ✓");
+  assert.equal(h.text(byId(h, tree, "option-question-1")), "Q2");
   s.getOptionSession("a").set.questions[0].options[1].text = "An unusually long answer";
-  assert.equal(h.text(byId(h, draw(), "option-question-0")), "✓ An unusually long…");
+  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 ✓");
   byId(h, tree, "option-question-0").props.onPress();
-  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 · Storage");
+  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 ✓");
 });
 
 test("disabled Send is marked inaccessible and cannot be focused", t => {
@@ -96,8 +96,8 @@ test("typed answers leave a read-only frame beside a new operable frame", t => {
   assert.equal(byId(h, tree, "option-card").props.accessibilityState.disabled, true);
   assert.equal(byId(h, tree, "option-row-B").props.accessibilityState.selected, true);
   assert.match(h.text(byId(h, tree, "option-row-B")), /✓/);
-  assert.equal(h.text(byId(h, tree, "option-question-0")), "✓ File (recommended)");
-  assert.equal(h.text(byId(h, tree, "option-question-1")), "✓ Yes");
+  assert.equal(h.text(byId(h, tree, "option-question-0")), "Q1 ✓");
+  assert.equal(h.text(byId(h, tree, "option-question-1")), "Q2 ✓");
   assert.equal(h.text(byId(h, tree, "option-answered")), "Answered in the chat: 1B 2A");
   for (const id of ["option-send", "option-hint", "option-dismiss"]) assert.equal(byId(h, tree, id), undefined);
   assert.equal(byId(h, tree, "option-row-B").props.onPress, undefined);
