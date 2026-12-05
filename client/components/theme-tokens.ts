@@ -224,6 +224,29 @@ function contrast(first: string, second: string): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
+/** Find the first discrete passing blend when the target already passes. */
+function firstReadableMix(requested: string, target: string, readable: (color: string) => boolean): string {
+  let low = 1, high = 255;
+  while (low < high) {
+    const step = Math.floor((low + high) / 2);
+    if (readable(mix(requested, target, step / 255))) high = step;
+    else low = step + 1;
+  }
+  return mix(requested, target, low / 255);
+}
+
+function accessibleMutedText(colors: PluginSurfaceColors): string {
+  const { foregroundMuted, foreground, surface0 } = colors;
+  if (!parseColor(surface0) || !parseColor(foregroundMuted)) return foregroundMuted;
+  const paintedMuted = composite(foregroundMuted, surface0);
+  const readable = (color: string) => contrast(color, surface0) >= 4.5;
+  if (readable(paintedMuted)) return foregroundMuted;
+  if (!parseColor(foreground)) return foreground;
+  const paintedForeground = composite(foreground, surface0);
+  if (!readable(paintedForeground)) return foreground;
+  return firstReadableMix(paintedMuted, paintedForeground, readable);
+}
+
 /** Preserve the requested colour when readable; otherwise mix towards black or white. */
 function accessibleAccent(requested: string, colors: PluginSurfaceColors, isDark: boolean): { accent: string; solidSurfaces: boolean } {
   const base = colors.surface0;
@@ -240,15 +263,7 @@ function accessibleAccent(requested: string, colors: PluginSurfaceColors, isDark
   const targets = isDark ? ["#ffffff", "#000000"] : ["#000000", "#ffffff"];
   for (const target of targets) {
     if (!readable(target)) continue;
-    let low = 1, high = 255;
-    // Contrast grows monotonically towards a passing black/white endpoint.
-    // Find the first discrete passing step without scanning all 255 colours.
-    while (low < high) {
-      const step = Math.floor((low + high) / 2);
-      if (readable(mix(requested, target, step / 255))) high = step;
-      else low = step + 1;
-    }
-    return { accent: mix(requested, target, low / 255), solidSurfaces: false };
+    return { accent: firstReadableMix(requested, target, readable), solidSurfaces: false };
   }
   // On midtone themes, dark code surfaces and light raised surfaces can need
   // opposite text colours. Use one solid host surface instead of returning
@@ -340,7 +355,7 @@ export function buildThemeTokens(
         : withAlpha(fg, 0.03)),
 
     foreground: fg,
-    foregroundMuted: colors.foregroundMuted,
+    foregroundMuted: accessibleMutedText(colors),
     foregroundSubtle: withAlpha(colors.foregroundMuted, 0.7),
 
     accent,
