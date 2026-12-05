@@ -1,8 +1,9 @@
-import React, { useRef } from "react";
+import React, { useRef, useState } from "react";
 import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { FlatList, Modal } from "@getpaseo/plugin/client/ui";
+import { FlatList, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { decisionLetterLabel } from "../../shared/decision-ledger";
+import { normalizeRecallText } from "../../shared/decision-recall";
 import type { DecisionsForAgentResult } from "../../shared/decisions-for-agent";
 import { messages } from "../messages";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -19,6 +20,7 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 type Decision = DecisionsForAgentResult["decisions"][number];
 const PREVIEW_ITEMS = 3;
 const ITEM_LENGTH = 18;
+const FILTER_MIN_CHARS = 2;
 
 function shortChoice(row: Decision): string {
   const text = row.optionText?.replace(/\s+/g, " ").trim() || decisionLetterLabel(row);
@@ -38,11 +40,15 @@ export function ConversationDecisions({ decisions, tokens, compact, open, onOpen
 }) {
   const { t, locale } = useTranslation(messages);
   const toggle = useRef<View>(null);
+  const [filter, setFilter] = useState("");
   if (!decisions.length) return null;
   const title = t("answerCard.decisions.title");
   const summary = t("answerCard.decisions.summary", { items: decisions.slice(0, PREVIEW_ITEMS).map(shortChoice).join(" · ") });
   const remaining = decisions.length - PREVIEW_ITEMS;
   const more = remaining > 0 ? `+${remaining}` : "";
+  const query = open && [...filter.trim()].length >= FILTER_MIN_CHARS ? normalizeRecallText(filter) : "";
+  const visibleDecisions = [...query].length < FILTER_MIN_CHARS ? decisions : decisions.filter(row =>
+    normalizeRecallText(row.questionText).includes(query) || normalizeRecallText(row.optionText).includes(query));
   const date = open ? new Intl.DateTimeFormat(locale, { year: "numeric", month: "short", day: "numeric" }) : null;
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12), lineHeight: tokens.fs(16) };
   const body = { ...muted, color: tokens.foreground };
@@ -50,6 +56,7 @@ export function ConversationDecisions({ decisions, tokens, compact, open, onOpen
   const touchHeight = compact || Platform.OS !== "web" ? { minHeight: 44 } : {};
   // Closing the modal returns the caret to the line that opened it.
   const changeOpen = (next: boolean) => {
+    if (next) setFilter("");
     onOpenChange(next);
     if (next || Platform.OS !== "web") return;
     setTimeout(() => (toggle.current as unknown as HTMLElement | null)?.focus?.({ preventScroll: true }), 0);
@@ -72,11 +79,27 @@ export function ConversationDecisions({ decisions, tokens, compact, open, onOpen
     </Pressable>
     {open ? <Modal title={title} open={open} onOpenChange={changeOpen}>
       <Modal.Content scrollable={false}>
-        <FlatList
+        <TextInput
+          testID="option-decisions-filter"
+          accessibilityLabel={t("answerCard.decisions.filter")}
+          placeholder={t("answerCard.decisions.filter")}
+          placeholderTextColor={tokens.foregroundMuted}
+          value={filter}
+          onChangeText={setFilter}
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={{
+            ...body, fontSize: tokens.fs(14), lineHeight: tokens.fs(20),
+            minHeight: touchHeight.minHeight ?? 32,
+            paddingVertical: 4, paddingHorizontal: 8,
+            borderWidth: 1, borderColor: tokens.border, borderRadius: 8, backgroundColor: tokens.surface1,
+          }}
+        />
+        {visibleDecisions.length ? <FlatList
           testID="option-decisions-detail"
           style={{ maxHeight: 280 }}
           contentContainerStyle={{ gap: 8 }}
-          data={decisions}
+          data={visibleDecisions}
           keyExtractor={row => row.key}
           renderItem={({ item }) => {
             const letters = decisionLetterLabel(item);
@@ -87,7 +110,9 @@ export function ConversationDecisions({ decisions, tokens, compact, open, onOpen
               <Text style={body} selectable>{option ? `${letters} — ${option}` : letters}</Text>
             </View>;
           }}
-        />
+        /> : <Text testID="option-decisions-no-matches" accessibilityLiveRegion="polite" style={muted}>
+          {t("answerCard.decisions.noMatches")}
+        </Text>}
       </Modal.Content>
     </Modal> : null}
   </>;
