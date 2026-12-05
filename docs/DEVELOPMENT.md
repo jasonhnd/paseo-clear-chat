@@ -223,6 +223,8 @@ The expanded row offers **Allow once**, **Deny**, and **Open conversation** when
 
 Approval notifications are separately opt-in and only announce new permission hooks. They use the stored interface language and open the pertinent conversation. Child requests in one lead workspace share a notification while any of its announced batch is still waiting. Resolution or archive clears that request from the batch. Notification keys use hashes, and notification content contains no request text, tool name, or actions. A request that resolves before its notification is handed to the host is not announced.
 
+When approval notifications are off, the first approval row in **Waiting for me** shows a hint after host settings load. On hosts with `openSettings`, the hint opens the plugin's settings page. Otherwise it is plain text. Dismissing it saves `preferences.approvalNotificationHintSeen` alongside `preferences.cardIntroSeen` without changing either the answer-card intro or the notification switch.
+
 ## Answer queue
 
 The row in **What I said** and the question notifications open the same full screen. It asks `history.unanswered` for non-archived, non-running conversations with no activity-age cutoff. The existing recent list, badge counts and notification scan keep their own scope. The queue is ordered by the reply time. A partial scan is marked incomplete, and refresh prioritizes conversations not checked on the last pass.

@@ -25,6 +25,7 @@ interface ScreenCapabilities {
   };
   composerHost?: MyMessagesComposerHost;
   openAnswerQueue?: () => void;
+  openApprovalSettings?: () => void;
 }
 
 type Props = PluginScreenProps & ScreenCapabilities & {

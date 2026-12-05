@@ -57,6 +57,7 @@ type CalendarProps = PluginScreenProps & {
   history: HistorySource;
   composerHost?: MyMessagesComposerHost;
   openAnswerQueue?: () => void;
+  openApprovalSettings?: () => void;
   search: MyMessagesSearch;
   searchAvailable: boolean;
   unansweredFeed: ReturnType<typeof createMyMessagesUnansweredFeed>;
@@ -68,7 +69,8 @@ type CalendarView = "month" | "year";
 const LEGEND_SIZE = 12;
 
 export function MyMessagesCalendarScreen({
-  theme, layout, host, navigation, composerHost, openAnswerQueue, snapshot, actions, history, search, searchAvailable, unansweredFeed, approvalAgents,
+  theme, layout, host, navigation, composerHost, openAnswerQueue, openApprovalSettings,
+  snapshot, actions, history, search, searchAvailable, unansweredFeed, approvalAgents,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
   const { copy, quote } = useMyMessageActions(t, composerHost);
@@ -865,6 +867,7 @@ export function MyMessagesCalendarScreen({
           hostId={host.id}
           feed={unansweredFeed}
           approvalAgents={approvalAgents}
+          openApprovalSettings={openApprovalSettings}
           tokens={tokens}
           t={t}
           compact={layout.compact}

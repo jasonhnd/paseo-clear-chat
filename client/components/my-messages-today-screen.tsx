@@ -26,10 +26,11 @@ interface ScreenCapabilities {
   };
   composerHost?: MyMessagesComposerHost;
   openAnswerQueue?: () => void;
+  openApprovalSettings?: () => void;
   unansweredFeed?: MyMessagesUnansweredProps["feed"];
 }
 
-export function MyMessagesTodayScreen({ theme, layout, host, navigation, composerHost, feed, openAnswerQueue, unansweredFeed }: PluginScreenProps & ScreenCapabilities & { feed: Feed }) {
+export function MyMessagesTodayScreen({ theme, layout, host, navigation, composerHost, feed, openAnswerQueue, openApprovalSettings, unansweredFeed }: PluginScreenProps & ScreenCapabilities & { feed: Feed }) {
   const { t } = useTranslation(messages);
   const { agents } = usePaseo();
   const agentsRef = React.useRef(agents);
@@ -72,7 +73,7 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
 
   const statusStrip = (
     <MyMessagesStatusStrip hostId={host.id} feed={unansweredFeed} approvalAgents={agents}
-      t={t} tokens={tokens} compact={layout.compact} wideInset={padding}
+      t={t} tokens={tokens} compact={layout.compact} wideInset={padding} openApprovalSettings={openApprovalSettings}
       openAgent={openAgent ? agentId => openAgent({ agentId, serverId: host.id }) : undefined}
       onCopyFallback={text => { void copy(text, isEmptyMessageText(text)); }} />
   );

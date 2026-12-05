@@ -274,6 +274,8 @@
       "approval": "Approval needed",
       "approvalTool": "Approval needed · {{tool}}",
       "approvalWaitUnknown": "Wait time unavailable",
+      "approvalNotificationHint": "Approvals don't notify by default. Turn it on in Settings.",
+      "approvalNotificationHintDismiss": "Dismiss approval notification hint",
       "approvalLeadMayHandle": "The lead agent may handle this",
       "approvalDetails": "Approval details",
       "approvalAllow": "Allow once",

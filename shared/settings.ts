@@ -2,6 +2,8 @@ import { defineSettings, settingsRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { answerMessageIdSchema, answerTurnOutcomeSchema } from "./answer-outcome";
 
+export const PRESENTATION_SETTINGS_SCREEN_ID = "chat-presentation";
+
 export const customAccentSchema = z.string().trim()
   .regex(/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i, "Enter a HEX colour as #RGB or #RRGGBB.")
   .transform((value) => {
@@ -51,6 +53,7 @@ export const preferenceOverridesSchema = z.object({
   showQuestionNotifications: z.boolean().optional(),
   /** A separate opt-in for new host permission requests. */
   showApprovalNotifications: z.boolean().optional(),
+  approvalNotificationHintSeen: z.boolean().optional(),
   /** Sidebar unanswered counts; on unless stored off. */
   showUnansweredCounts: z.boolean().optional(),
   foldAnswerCardAnswers: z.boolean().optional(),
