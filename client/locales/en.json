@@ -125,6 +125,8 @@
     "sendErrorEnded": "This conversation has ended, so the answer was not sent. Open the conversation to check.",
     "sendErrorOther": "Your answer was not sent. Press Send to try again.",
     "sendErrorDetails": "Details",
+    "choiceMayNotBeSaved": "This choice may not be saved. Details are in Settings.",
+    "draftCouldNotBeRead": "This draft could not be read back. Please choose again.",
     "intro": "Pick an option and press Send. Your answer is sent as a chat message.",
     "introWithUndo": "Pick an option and press Send. Your answer is sent as a chat message; you can undo it for 5 seconds.",
     "introDismiss": "Got it",

@@ -494,6 +494,10 @@ function restoreDraft(agentId: string, at: number): boolean {
   pendingDraftReads.delete(key);
   if (inspected.kind !== "valid" || !draftMatchesReply(session, inspected.value)) {
     savedDraftCards.delete(key);
+    if (inspected.kind === "invalid" && session.invalidDraft === undefined) {
+      sessions.set(at, { ...session, invalidDraft: true });
+      return true;
+    }
     return false;
   }
   savedDraftCards.add(key);
@@ -657,7 +661,10 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
     unsavedDrafts.delete(key);
     if (written) savedDraftCards.add(key); else savedDraftCards.delete(key);
     const current = getOptionSessionAt(agentId, session.at);
-    if (!resumeInFlight.has(key) && (current?.followupStatus === "waiting" || current?.draftUnread) && reconcileAnswers(agentId)) notify();
+    const repaired = !!written && current?.invalidDraft === true;
+    if (repaired) snapshots.get(agentId)?.set(session.at, { ...current, invalidDraft: false });
+    const reconciled = !resumeInFlight.has(key) && (current?.followupStatus === "waiting" || current?.draftUnread) && reconcileAnswers(agentId);
+    if (repaired || reconciled) notify();
   };
   const arm = (attempt: number) => {
     entry.deferring = attempt > 0;
@@ -856,6 +863,8 @@ export interface OptionSession {
   followupStatus?: "waiting" | "ended" | "unsafe";
   /** The `unsafe` state came from an unreadable draft store, not from a parsing failure. */
   draftUnread?: boolean;
+  /** True for a rejected saved draft. False after a new answer or a successful rewrite. */
+  invalidDraft?: boolean;
   resumed?: boolean;
   superseded?: boolean;
   sending: boolean;
@@ -1409,13 +1418,13 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
       const next = chosen.includes(letter) ? chosen.filter(candidate => candidate !== letter) : [...chosen, letter].sort();
       if (!next.length) {
         // The last letter was unticked. A late draft must not paint it back.
-        return clearQuestion(snapshot, agentId, questionIndex, { customOpen: { ...snapshot.customOpen, [questionIndex]: false } });
+        return clearQuestion(snapshot, agentId, questionIndex, { invalidDraft: false, customOpen: { ...snapshot.customOpen, [questionIndex]: false } });
       }
       const choices = { ...snapshot.choices, [questionIndex]: next.join(",") };
       const customConfirmed = { ...snapshot.customConfirmed };
       delete customConfirmed[questionIndex];
       markQuestionEdited(agentId, snapshot.at, questionIndex);
-      return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false } };
+      return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false } };
     }
     if (snapshot.choices[questionIndex] === letter) return snapshot;
     markQuestionEdited(agentId, snapshot.at, questionIndex);
@@ -1428,7 +1437,7 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
       : -1;
     const customConfirmed = { ...snapshot.customConfirmed };
     delete customConfirmed[questionIndex];
-    return { ...snapshot, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: next < 0 ? snapshot.activeQuestion : next };
+    return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: next < 0 ? snapshot.activeQuestion : next };
   }, at);
 }
 
@@ -1442,6 +1451,7 @@ export function reuseOptionAnswer(agentId: string, questionIndex: number, letter
     markQuestionEdited(agentId, snapshot.at, questionIndex);
     return {
       ...snapshot,
+      invalidDraft: false,
       choices: { ...snapshot.choices, [questionIndex]: [...letters].sort().join(",") },
       multi: letters.length > 1 ? { ...snapshot.multi, [questionIndex]: true } : snapshot.multi,
       customOpen: { ...snapshot.customOpen, [questionIndex]: false },
@@ -1516,7 +1526,7 @@ export function confirmCustom(agentId: string, questionIndex: number, at?: numbe
     const count = snapshot.set.questions.length;
     const next = Array.from({ length: count }, (_, offset) => (questionIndex + 1 + offset) % count)
       .find(i => choices[i] === undefined) ?? -1;
-    return { ...snapshot, choices, customConfirmed: { ...snapshot.customConfirmed, [questionIndex]: draft }, customOpen: { ...snapshot.customOpen, [questionIndex]: true }, activeQuestion: wasAnswered || next < 0 ? snapshot.activeQuestion : next };
+    return { ...snapshot, invalidDraft: false, choices, customConfirmed: { ...snapshot.customConfirmed, [questionIndex]: draft }, customOpen: { ...snapshot.customOpen, [questionIndex]: true }, activeQuestion: wasAnswered || next < 0 ? snapshot.activeQuestion : next };
   }, at);
   return result;
 }

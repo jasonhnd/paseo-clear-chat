@@ -50,6 +50,12 @@ Send failures keep the draft. The main message distinguishes a connection failur
 
 The intro below the header follows the Undo setting and does not appear in the Answer queue or in a conversation with recorded decisions. **Got it** and the first completed card send save `preferences.cardIntroSeen` in host settings.
 
+## Draft save warnings
+
+The card shows a fixed warning while the preferences store reports an error and removes it after a successful settings read or write. Details stay in Settings. The warning does not change Send availability or send-error wording.
+
+If the card cannot decode a saved draft, it asks the reader to choose again without restoring any choices from that draft. A new answer or a successful rewrite clears the warning. Missing drafts and valid drafts do not show it.
+
 ## Composer answer panel
 
 The web panel focuses the recommended option on open, or the first option if there is no recommendation. A read-only card or a card with a send in progress or on hold does not take option focus.
