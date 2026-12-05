@@ -146,8 +146,9 @@ for (const [locale, note] of [
   });
 }
 
-test("existing reply fixtures keep their full parse and display output", () => {
-  // Hashes capture the pre-overflow output without duplicating the fixture text.
+test("existing reply fixtures keep their full parse and display text apart from stem fences", () => {
+  // Keep the original hashes for the parse and prose. The new stem code blocks are
+  // tested in the card renderer rather than treated as a change to the old prose.
   const before = {
     t1: "c671532a7438395a119024576995efca127a8837ebf916aa8eda9e3990ded1dc",
     t6: "7cc987e62245e4b4e5161135c698e91ddc55fe0e073e77e10d8737e33c1919cc",
@@ -157,7 +158,11 @@ test("existing reply fixtures keep their full parse and display output", () => {
   for (const sample of samples) {
     const display = [];
     const set = parseOptionQuestions(sample.text, (_question, entry) => display.push(entry));
-    const hash = createHash("sha256").update(JSON.stringify({ set, display })).digest("hex");
+    const prose = display.map(({ question, options }) => ({
+      question: question.filter(part => part.kind !== "code").map(part => part.text).join("\n").trim(),
+      options: Object.fromEntries(Object.entries(options).map(([letter, parts]) => [letter, parts.map(part => part.text).join("\n")])),
+    }));
+    const hash = createHash("sha256").update(JSON.stringify({ set, display: prose })).digest("hex");
     assert.equal(hash, before[sample.name], sample.name);
   }
 });

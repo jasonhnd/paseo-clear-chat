@@ -108,6 +108,8 @@
   "answerCard": {
     "optionLabel": "{{letter}}：{{text}}",
     "openLinkHint": "打开外部链接",
+    "codeBlock": "代码块",
+    "tableBlock": "表格",
     "other": "自己写",
     "otherHint": "写下你自己的回答",
     "otherEmpty": "请先写下你的回答",

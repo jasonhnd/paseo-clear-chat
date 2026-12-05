@@ -182,7 +182,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const source = event.target as HTMLElement;
-      if (source.isContentEditable || source.closest?.('input, textarea, select, [role="textbox"], [data-testid="option-custom-input"]')) return;
+      if (source.isContentEditable || source.closest?.('input, textarea, select, [role="textbox"], [data-testid="option-custom-input"], [data-answer-card-block]')) return;
       const listRow = source.closest?.('[data-testid="answer-queue-row"]');
       const key = event.key.toLowerCase();
       if (key === "l") {
