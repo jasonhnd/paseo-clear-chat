@@ -120,6 +120,7 @@
     "followupAddNote": "Add a note",
     "followupChange": "Change answer",
     "followupCancel": "Cancel",
+    "readOnlyOptionHint": "This option can’t be changed.",
     "recommended": "Recommended",
     "waitedLessThanMinute": "Waited <1 min",
     "waitedMinutes": "Waited {{minutes}} min",

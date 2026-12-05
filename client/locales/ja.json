@@ -120,6 +120,7 @@
     "followupAddNote": "補足を追加",
     "followupChange": "回答を変更",
     "followupCancel": "キャンセル",
+    "readOnlyOptionHint": "この選択肢は変更できません。",
     "recommended": "おすすめ",
     "waitedLessThanMinute": "待ち時間 1 分未満",
     "waitedMinutes": "{{minutes}} 分経過",
