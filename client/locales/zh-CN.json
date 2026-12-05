@@ -132,6 +132,8 @@
     "sendErrorEnded": "对话已结束，答案没发出去。请打开对话查看。",
     "sendErrorOther": "答案没发出去。请再按一次「发送」。",
     "sendErrorDetails": "详情",
+    "choiceMayNotBeSaved": "这次选择可能没存上。原因在设置页。",
+    "draftCouldNotBeRead": "这份草稿读不回来，选择要重选。",
     "intro": "选好后按「发送」。答案会作为聊天消息发出。",
     "introWithUndo": "选好后按「发送」。答案会作为聊天消息发出，5 秒内可以撤销。",
     "introDismiss": "知道了",

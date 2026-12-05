@@ -10,7 +10,7 @@ import { closeAnswerFollowup, composerQueueAgent, noteComposerAnswerStatus, open
 import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
-import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences } from "../preferences";
+import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { useLastDecisions } from "../last-decision";
 import { mapRecalledLetters, normalizeRecallText } from "../../shared/decision-recall";
@@ -136,6 +136,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
 }) {
   const { t, locale } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
+  const storageError = useEnhancerPreferencesError();
   const composers = useComposers ? useComposers({ agentId }) : [];
   const composer = composers[0];
   const latestComposer = useRef(composer);
@@ -1448,6 +1449,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
         {pinnedBody && !readOnly ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}
         {waitedLabel ? <Text testID="option-waited" style={{ ...muted, color: waitedColor }}>{waitedLabel}</Text> : null}
+        {storageError ? <Text testID="option-storage-warning" accessibilityLiveRegion="polite" style={contextLine}>{t("answerCard.choiceMayNotBeSaved")}</Text> : null}
+        {!readOnly && session.invalidDraft ? <Text testID="option-invalid-draft" accessibilityLiveRegion="polite" style={contextLine}>{t("answerCard.draftCouldNotBeRead")}</Text> : null}
         {showChecking ? <Text testID="option-send-checking" accessibilityRole="alert" style={{ ...muted, color: tokens.foregroundMuted }}>{t("answerCard.sendChecking")}</Text> : null}
         {showUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendUnconfirmed")}</Text> : null}
         {showInterrupted ? <Text testID="option-send-interrupted" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendInterrupted")}</Text> : null}
