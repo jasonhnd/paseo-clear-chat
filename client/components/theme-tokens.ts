@@ -2,6 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Platform } from "react-native";
 import { DEFAULT_PREFERENCES, type EnhancerPreferences, ACCENT_PRESETS } from "../preferences";
 import { resolveCodeFonts } from "./code-fonts";
+import { optionCardSurfaces } from "./option-card-surfaces";
 
 export type PluginSurfaceColors = PluginTheme["colors"];
 
@@ -238,22 +239,30 @@ function firstReadableMix(requested: string, target: string, readable: (color: s
   return mix(requested, target, low / 255);
 }
 
-function accessibleMutedText(colors: PluginSurfaceColors, surface1: string, surface2: string): string {
+function accessibleMutedText(colors: PluginSurfaceColors, fills: ReturnType<typeof optionCardSurfaces>, isDark: boolean): string {
   const { foregroundMuted, foreground, surface0 } = colors;
   if (!parseColor(surface0) || !parseColor(foregroundMuted)) return foregroundMuted;
-  const cardSurface = composite(surface1, surface0);
-  const rowSurface = composite(surface2, cardSurface);
   // A renderer can also round each composited layer to 8-bit channels.
-  const roundedCard = composite(surface1, surface0, true);
-  const roundedRow = composite(surface2, roundedCard, true);
-  const surfaces = [[cardSurface, false], [rowSurface, false], [roundedCard, true], [roundedRow, true]] as const;
-  const readable = (color: string) => surfaces.every(([surface, roundChannels]) =>
-    contrast(composite(color, surface, roundChannels), surface) >= 4.5);
+  const surfaces = fills.mutedStacks().flatMap(([base, ...layers]) => [false, true].map(round => ({
+    surface: layers.reduce((under, layer) => composite(layer, under, round), base),
+    round,
+  })));
+  const contrastOn = (color: string, { surface, round }: (typeof surfaces)[number]) =>
+    contrast(composite(color, surface, round), surface);
+  const readable = (color: string) => surfaces.every(surface => contrastOn(color, surface) >= 4.5);
   if (readable(foregroundMuted)) return foregroundMuted;
-  if (!parseColor(foreground)) return foreground;
+
+  const cardSurface = composite(fills.card.normal, surface0);
+  const start = composite(foregroundMuted, cardSurface);
   const paintedForeground = composite(foreground, cardSurface);
-  if (!readable(paintedForeground)) return foreground;
-  return firstReadableMix(composite(foregroundMuted, cardSurface), paintedForeground, readable);
+  const [first, second] = isDark ? ["#ffffff", "#000000"] as const : ["#000000", "#ffffff"] as const;
+  // Search an opaque, quantized endpoint, just like the candidates from mix().
+  const target = [mix(paintedForeground, paintedForeground, 1), first, second].find(readable);
+  if (target) return firstReadableMix(start, target, readable);
+  // Some palettes can require opposite ink on different surfaces. When neither
+  // extreme passes, keep the one with the better minimum rather than changing a fill.
+  const minContrast = (color: string) => Math.min(...surfaces.map(surface => contrastOn(color, surface)));
+  return minContrast(first) >= minContrast(second) ? first : second;
 }
 
 /** Preserve the requested colour when readable; otherwise mix towards black or white. */
@@ -320,6 +329,8 @@ export function buildThemeTokens(
   const solidSurface = custom?.solidSurfaces ? colors.surface0 : undefined;
   const surface1 = solidSurface ?? withAlpha(fg, isDark ? 0.03 : 0.025);
   const surface2 = solidSurface ?? withAlpha(fg, isDark ? 0.06 : 0.045);
+  const accentBg = solidSurface ?? withAlpha(accent, isDark ? 0.14 : 0.1);
+  const cardSurfaces = optionCardSurfaces({ isDark, surface0: colors.surface0, surface1, surface2, accentBg });
   const success = isDark ? "#4cb782" : "#1f8a5b";
   const warning = isDark ? "#d9a53f" : "#a36a00";
   const danger = colors.statusDanger;
@@ -366,14 +377,14 @@ export function buildThemeTokens(
         : withAlpha(fg, 0.03)),
 
     foreground: fg,
-    foregroundMuted: accessibleMutedText(colors, surface1, surface2),
+    foregroundMuted: accessibleMutedText(colors, cardSurfaces, isDark),
     foregroundSubtle: withAlpha(colors.foregroundMuted, 0.7),
 
     accent,
     accentForeground: customAccent
       ? contrast(accent, "#ffffff") >= contrast(accent, "#000000") ? "#ffffff" : "#000000"
       : colors.accentForeground,
-    accentBg: solidSurface ?? withAlpha(accent, isDark ? 0.14 : 0.1),
+    accentBg,
     userSurface: withAlpha(fg, isDark ? 0.1 : 0.06),
     userBorder: withAlpha(fg, isDark ? 0.14 : 0.12),
     userText: fg,

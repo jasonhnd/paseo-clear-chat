@@ -21,6 +21,7 @@ import { answerCardText, choiceLetters, questionNumber } from "../option-questio
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
+import { optionCardSurfaces } from "./option-card-surfaces";
 import { optionShortName } from "../option-short-name";
 import { cardMarkdown, InlineCardMarkdown, plainCardMarkdown } from "./inline-card-markdown";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -671,7 +672,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const docked = surface === "dock";
   const compactSheet = cappedPopover && compact;
   const pinnedBody = docked || cappedPopover;
-  const cardBackground = session.followupStatus === "waiting" ? (tokens.isDark ? tokens.surface0 : "#ffffff") : session.followupStatus === "ended" ? (tokens.isDark ? tokens.surface1 : "#f0f0f0") : tokens.surface1;
+  const fills = optionCardSurfaces(tokens);
+  const cardBackground = fills.card[session.followupStatus ?? "normal"];
   const updatePopoverScrollCue = (offset: number, viewport: number, content: number) => {
     popoverScrollMetrics.current = { viewport, content, offset };
     const next = { top: offset > 1, bottom: viewport > 0 && content > 0 && offset + viewport < content - 1 };
@@ -1098,7 +1100,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             const continuation = rest.length ? cardMarkdown(rest.join("\n")) : null;
             const plain = plainCardMarkdown(main) + (continuation ? `\n${plainCardMarkdown(continuation)}` : "");
             const optionLabel = t("answerCard.optionLabel", { letter: option.letter, text: plain });
-            const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: readOnly ? tokens.surface2 : selected ? tokens.accentBg : tokens.surface1 };
+            const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: fills.row[readOnly ? "readOnly" : selected ? "selected" : "editable"] };
             const contents = <>
               {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
               <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
@@ -1137,7 +1139,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             const customFocused = focused === rowId || focused === "option-custom-input";
             const customSelected = customConfirmed !== undefined;
             const customText = customConfirmed ?? t("answerCard.other");
-            const rowStyle = { minHeight: 44, flexDirection: "row" as const, alignItems: "flex-start" as const, gap: 10, paddingHorizontal: customFocused ? 9 : 10, paddingVertical: 0, borderRadius: 8, borderWidth: customFocused ? 2 : 1, borderColor: readOnly ? tokens.border : customFocused ? (tokens.isDark ? tokens.foreground : tokens.accent) : customOpen ? (tokens.isDark ? tokens.foreground : withAlpha(tokens.accent, 0.55)) : tokens.border, backgroundColor: readOnly ? tokens.surface2 : customOpen ? tokens.accentBg : tokens.surface1 };
+            const rowStyle = { minHeight: 44, flexDirection: "row" as const, alignItems: "flex-start" as const, gap: 10, paddingHorizontal: customFocused ? 9 : 10, paddingVertical: 0, borderRadius: 8, borderWidth: customFocused ? 2 : 1, borderColor: readOnly ? tokens.border : customFocused ? (tokens.isDark ? tokens.foreground : tokens.accent) : customOpen ? (tokens.isDark ? tokens.foreground : withAlpha(tokens.accent, 0.55)) : tokens.border, backgroundColor: fills.row[readOnly ? "readOnly" : customOpen ? "selected" : "editable"] };
             const contents = <>
               <Text style={{ ...label, color: !readOnly && customOpen ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: !readOnly && customOpen ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3, marginTop: customFocused ? 8 : 9 }}>{customLetter}</Text>
               <View style={{ flex: 1, minWidth: 0 }}>
@@ -1335,7 +1337,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               accessibilityLabel={isAnswered(index) ? t("answerCard.questionPositionAnswered", { position: positionLabel(index) }) : positionLabel(index)}
               accessibilityHint={t("answerCard.jumpToQuestion")} disabled={navigationDisabled}
               onPress={() => { if (!navigationDisabled) setOpenQuestionPicker(cardKey); }}
-              style={[{ ...stepStyle, flexDirection: "row", gap: 4, backgroundColor: tokens.accentBg }, focusStyle(pickerId)]}
+              style={[{ ...stepStyle, flexDirection: "row", gap: 4, backgroundColor: fills.questionPicker }, focusStyle(pickerId)]}
             >
               <Text style={{ ...label, fontWeight: "700" }} testID="option-question-position">
                 {markedStep(`${index + 1}/${questionCount}`, index, true)}
@@ -1380,7 +1382,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {showUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendUnconfirmed")}</Text> : null}
         {showInterrupted ? <Text testID="option-send-interrupted" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendInterrupted")}</Text> : null}
         {(() => {
-          const body = readOnly && Platform.OS === "web" ? <View style={{ backgroundColor: tokens.surface1 }} ref={(node: View | null) => {
+          const body = readOnly && Platform.OS === "web" ? <View style={{ backgroundColor: fills.readOnlyWebBody }} ref={(node: View | null) => {
             const frame = node as unknown as HTMLElement | null;
             if (!frame?.style) return;
             frame.style.display = "grid";
@@ -1507,7 +1509,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialNoteRow = (horizontal: number, top: number) => partialButton && partialNote
           ? <View testID="option-partial-note-row" style={{ paddingHorizontal: horizontal, ...(top ? { paddingTop: top } : {}) }}>{partialNote}</View>
           : null;
-        if (queue) return <View testID="answer-queue-footer" style={{ flexShrink: 0, gap: 4, padding: 12, borderTopWidth: 1, borderColor: tokens.border, backgroundColor: tokens.surface2 }}>
+        if (queue) return <View testID="answer-queue-footer" style={{ flexShrink: 0, gap: 4, padding: 12, borderTopWidth: 1, borderColor: tokens.border, backgroundColor: fills.raisedFooter }}>
           {nextQuestion}
           {sendError}
           {session.sending ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.checking")}</Text> : null}
@@ -1533,7 +1535,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{partialButton}</View>
         </View></> : null;
         const hintVisible = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined);
-        if (!pinnedBody) return <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: tokens.surface2 }}>
+        if (!pinnedBody) return <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: fills.raisedFooter }}>
           {preview}
           {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
             {hintVisible ? hint : null}

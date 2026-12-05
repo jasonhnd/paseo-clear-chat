@@ -17,6 +17,12 @@ const light = {
 const dark = {
   ...light, surface0: "#000000", foreground: "#eeeeee", foregroundMuted: "#747474",
 };
+const contrastThemes = [
+  ["light", light],
+  ["dark", dark],
+  ["host light fixture", { ...light, foreground: "#1a1a1e", foregroundMuted: "#71717a" }],
+  ["low-contrast dark", { ...dark, surface0: "#161820", foreground: "#fafafa", foregroundMuted: "#6f7486" }],
+];
 const preferences = { accent: "host", textScale: 1.3 };
 
 function harness(t, options = {}) {
@@ -141,31 +147,111 @@ function luminance(channels) {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-function assertMutedContrast(tokens, name) {
-  for (const [precision, snap] of [["fractional", value => value], ["8-bit", Math.round]]) {
-    const cardSurface = paint(colorChannels(tokens.surface1), colorChannels(tokens.surface0)).map(snap);
-    const rowSurface = paint(colorChannels(tokens.surface2), cardSurface).map(snap);
-    for (const [layer, surface] of [["card", cardSurface], ["read-only row", rowSurface]]) {
+function flattenStyle(style) {
+  return Array.isArray(style) ? Object.assign({}, ...style.map(flattenStyle)) : style ?? {};
+}
+
+function renderedMutedText(tree, color, layers = [], path = []) {
+  if (Array.isArray(tree)) return tree.flatMap(child => renderedMutedText(child, color, layers, path));
+  if (!tree?.props) return [];
+  const { style, testID, children } = tree.props;
+  const { backgroundColor, color: ink, visibility } = flattenStyle(style);
+  if (visibility === "hidden") return [];
+  const backgrounds = !backgroundColor || backgroundColor === "transparent" ? layers : [...layers, backgroundColor];
+  const ids = testID ? [...path, testID] : path;
+  const result = renderedMutedText(children, color, backgrounds, ids);
+  if (tree.type === "Text" && ink === color) result.push({ ids, backgrounds, node: tree });
+  return result;
+}
+
+function checkRenderedContrast(entries, tokens, name) {
+  assert.ok(entries.length, `${name} did not render muted text`);
+  for (const { ids, backgrounds } of entries) {
+    for (const [precision, snap] of [["fractional", value => value], ["8-bit", Math.round]]) {
+      const surface = backgrounds.reduce((under, color) => paint(colorChannels(color), under).map(snap), colorChannels(tokens.surface0));
       const text = luminance(paint(colorChannels(tokens.foregroundMuted), surface).map(snap));
       const background = luminance(surface);
       const ratio = (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
-      assert.ok(ratio >= 4.5, `${name} ${layer} contrast at ${precision} precision was ${ratio}`);
+      assert.ok(ratio >= 4.5, `${name} ${ids.join(" > ")} contrast at ${precision} precision was ${ratio} over ${backgrounds.join(" > ")}`);
     }
   }
 }
 
-test("only muted text is corrected for both the card and read-only row surfaces", t => {
+for (const platform of ["web", "ios", "android"]) {
+  for (const status of [undefined, "waiting", "ended", "unsafe"]) {
+    test(`${platform} read-only ${status ?? "answered"}: muted text contrasts with the painted card and rows`, async t => {
+      const { h, s, buildThemeTokens } = card(t, { platform, mountClient: false });
+      const { OptionCard } = h.load("client/components/option-card.tsx");
+      if (status) {
+        s.setAnswerDraftStore({
+          read: () => {
+            if (status === "unsafe") throw new Error("Draft unavailable");
+            if (status === "waiting") return { schema: 1, choices: { 0: "B" }, customDrafts: {}, customOpen: {}, activeQuestion: 0 };
+          },
+          write() {},
+          clear() {},
+        });
+        s.publishUserMessage("a", 11, "Please wait until tomorrow.");
+      } else {
+        s.toggleMulti("a", 0);
+        s.choose("a", 0, "B");
+        await s.sendAnswer("a");
+      }
+      const session = s.getOptionSessionAt("a", 10);
+      assert.equal(session.readOnly, true);
+      assert.equal(session.followupStatus, status);
+      for (const [name, colors] of contrastThemes) {
+        const tokens = buildThemeTokens(colors, preferences);
+        for (const surface of ["timeline", "popover"]) {
+          const tree = h.draw({ type: OptionCard, props: { agentId: "a", at: 10, tokens, surface } });
+          const entries = renderedMutedText(tree, tokens.foregroundMuted);
+          // Check that both the card shell and actual row text were measured.
+          assert.ok(entries.some(({ ids }) => ids.includes("option-answered")));
+          assert.ok(entries.some(({ ids }) => ids.includes("option-row-A")));
+          assert.ok(entries.some(({ ids, node }) => ids.includes("option-row-B") && h.text(node).includes("stable")));
+          if (!status) assert.ok(entries.some(({ ids }) => ids.includes("option-multi-flag")));
+          checkRenderedContrast(entries, tokens, `${name} ${surface}`);
+        }
+      }
+    });
+  }
+}
+
+for (const platform of ["web", "ios"]) {
+  test(`${platform} editable: selected continuations, picker chevrons and footer text contrast with their fills`, t => {
+    const h = harness(t, { platform, mountClient: false });
+    const s = h.load("client/option-session.ts");
+    const { OptionCard } = h.load("client/components/option-card.tsx");
+    const { buildThemeTokens } = h.load("client/components/theme-tokens.ts");
+    const questions = [
+      "1) Which rollout?\nA. Keep the current rollout\nB. Try a canary\n   Use the **stable** build.",
+      ...[2, 3, 4].map(n => `${n}) Which plan for step ${n}?\nA. Start\nB. Wait`),
+    ];
+    s.publishAssistantReply("a", { at: 10, text: questions.join("\n\n") + "\n\nReply with one letter per question." });
+    s.choose("a", 0, "B");
+    s.setActiveQuestion("a", 0, 10);
+    assert.equal(s.getOptionSessionAt("a", 10).readOnly, false);
+    for (const [name, colors] of contrastThemes) {
+      const tokens = buildThemeTokens(colors, preferences);
+      const tree = h.draw({ type: OptionCard, props: { agentId: "a", at: 10, tokens } });
+      const entries = renderedMutedText(tree, tokens.foregroundMuted);
+      const continuation = entries.find(({ ids, node }) => ids.includes("option-row-B") && h.text(node).includes("stable"));
+      assert.equal(continuation?.backgrounds.at(-1), tokens.accentBg);
+      assert.ok(entries.some(({ ids }) => ids.includes("option-question-picker")));
+      assert.ok(entries.some(({ ids, backgrounds }) => ids.includes("option-send") && backgrounds.at(-1) === tokens.surface2));
+      checkRenderedContrast(entries, tokens, name);
+    }
+  });
+}
+
+test("correcting muted text does not alter neighboring tokens", t => {
   const h = harness(t);
   const { buildThemeTokens, withAlpha } = h.load("client/components/theme-tokens.ts");
   for (const [name, colors] of [
-    ["light", light],
-    ["dark", dark],
-    ["host light fixture", { ...light, foreground: "#1a1a1e", foregroundMuted: "#71717a" }],
-    ["low-contrast dark", { ...dark, surface0: "#161820", foreground: "#fafafa", foregroundMuted: "#6f7486" }],
+    ...contrastThemes,
     ["tinted foreground", { ...light, foreground: "#14285a", foregroundMuted: "#a0a0a0" }],
   ]) {
     const tokens = buildThemeTokens(colors, preferences);
-    assertMutedContrast(tokens, name);
     assert.notEqual(tokens.foregroundMuted, colors.foregroundMuted, name);
     assert.notEqual(tokens.foregroundMuted, colors.foreground, name);
     assert.equal(tokens.foreground, colors.foreground);
@@ -178,19 +264,26 @@ test("only muted text is corrected for both the card and read-only row surfaces"
 });
 
 test("passing muted colors keep their format and translucent colors are checked as painted", t => {
-  const h = harness(t);
-  const { buildThemeTokens } = h.load("client/components/theme-tokens.ts");
-  for (const [colors, foregroundMuted] of [[light, "rgb(105, 105, 105)"], [dark, "rgb(136, 136, 136)"], [light, "rgba(0, 0, 0, 0.8)"]]) {
+  const { h, s, draw, buildThemeTokens } = card(t);
+  s.setAnswerDraftStore({ read: () => undefined, write() {}, clear() {} });
+  s.publishUserMessage("a", 11, "Please wait until tomorrow.");
+  assert.equal(s.getOptionSessionAt("a", 10).followupStatus, "ended");
+  for (const [colors, foregroundMuted, passes] of [
+    [light, "rgb(98, 98, 98)", true],
+    [dark, "rgb(136, 136, 136)", true],
+    [light, "rgba(0, 0, 0, 0.8)", true],
+    [light, "rgba(0, 0, 0, 0.35)", false],
+    [light, "rgb(105, 105, 105)", false],
+    [{ ...light, foreground: "#767676" }, "#8a8a8a", false],
+  ]) {
     const tokens = buildThemeTokens({ ...colors, foregroundMuted }, preferences);
-    assertMutedContrast(tokens, foregroundMuted);
-    assert.equal(tokens.foregroundMuted, foregroundMuted);
+    const tree = draw(tokens);
+    const entries = renderedMutedText(tree, tokens.foregroundMuted);
+    checkRenderedContrast(entries, tokens, foregroundMuted);
+    if (passes) assert.equal(tokens.foregroundMuted, foregroundMuted);
+    else assert.notEqual(tokens.foregroundMuted, foregroundMuted);
+    assert.ok(entries.some(({ node }) => h.text(node).includes("stable")));
   }
-  const foregroundMuted = "rgba(0, 0, 0, 0.35)";
-  const tokens = buildThemeTokens({ ...light, foregroundMuted }, preferences);
-  assertMutedContrast(tokens, foregroundMuted);
-  assert.notEqual(tokens.foregroundMuted, foregroundMuted);
-  const lowContrast = { ...light, foreground: "#888888", foregroundMuted: "#aaaaaa" };
-  assert.equal(buildThemeTokens(lowContrast, preferences).foregroundMuted, lowContrast.foreground);
 });
 
 test("both popover fade edges use the host surface when no DOM backdrop is available", t => {
