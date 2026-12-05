@@ -57,6 +57,11 @@ export interface AnswerPillFocus {
   agentId: string;
 }
 
+export interface FocusedWorkspaceStore {
+  getSnapshot(): string | null;
+  subscribe(listener: () => void): () => void;
+}
+
 export interface AnswerPillRegistration {
   update(patch: AnswerPillRegistrationPatch): void;
   remove(): void;

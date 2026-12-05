@@ -12,6 +12,7 @@ import { messages } from "./messages";
 import type { MyMessagesComposerHost } from "./my-messages-actions";
 import { createMyMessagesCalendarFeed } from "./my-messages-calendar-feed";
 import { createMyMessagesScreenFeed } from "./my-messages-screen-feed";
+import type { FocusedWorkspaceStore } from "./answer-pill";
 
 const SCREEN_ID = "my-messages-today";
 let warnedMissingApis = false;
@@ -27,7 +28,10 @@ export function MyMessagesSidebarItem({ openScreen, currentScreen, theme }: Plug
   );
 }
 
-export function registerMyMessagesScreen(client: Partial<Pick<PluginClientContext, "addScreen" | "addSidebarHeaderItem" | "openScreen">> & MyMessagesComposerHost) {
+export function registerMyMessagesScreen(
+  client: Partial<Pick<PluginClientContext, "addScreen" | "addSidebarHeaderItem" | "openScreen">> & MyMessagesComposerHost,
+  focusedWorkspace?: FocusedWorkspaceStore,
+) {
   if (typeof client.addScreen !== "function" || typeof client.addSidebarHeaderItem !== "function") {
     if (!warnedMissingApis) {
       warnedMissingApis = true;
@@ -52,7 +56,8 @@ export function registerMyMessagesScreen(client: Partial<Pick<PluginClientContex
       () => createHistorySource({ days, day, search, unanswered }),
       [days, day, search, unanswered],
     );
-    return <MyMessagesScreen {...props} feed={feed} calendarFeed={calendarFeed} history={history} composerHost={client} openAnswerQueue={openAnswerQueue} />;
+    return <MyMessagesScreen {...props} feed={feed} calendarFeed={calendarFeed} history={history}
+      composerHost={client} openAnswerQueue={openAnswerQueue} focusedWorkspace={focusedWorkspace} />;
   }
 
   const removeScreen = client.addScreen({

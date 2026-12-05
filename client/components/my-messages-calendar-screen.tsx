@@ -40,6 +40,7 @@ import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
 import { MyMessagesRow } from "./my-messages-row";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
 import { MyMessagesStatusStrip } from "./my-messages-status-strip";
+import type { FocusedWorkspaceStore } from "../answer-pill";
 import type { ApprovalAgents } from "../approval-actions";
 import { AnswerQueueEntry } from "./answer-queue-entry";
 import type { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
@@ -61,6 +62,7 @@ type CalendarProps = PluginScreenProps & {
   searchAvailable: boolean;
   unansweredFeed: ReturnType<typeof createMyMessagesUnansweredFeed>;
   approvalAgents?: ApprovalAgents;
+  focusedWorkspace?: FocusedWorkspaceStore;
 };
 
 type CalendarView = "month" | "year";
@@ -68,7 +70,7 @@ type CalendarView = "month" | "year";
 const LEGEND_SIZE = 12;
 
 export function MyMessagesCalendarScreen({
-  theme, layout, host, navigation, composerHost, openAnswerQueue, snapshot, actions, history, search, searchAvailable, unansweredFeed, approvalAgents,
+  theme, layout, host, navigation, composerHost, openAnswerQueue, snapshot, actions, history, search, searchAvailable, unansweredFeed, approvalAgents, focusedWorkspace,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
   const { copy, quote } = useMyMessageActions(t, composerHost);
@@ -865,6 +867,7 @@ export function MyMessagesCalendarScreen({
           hostId={host.id}
           feed={unansweredFeed}
           approvalAgents={approvalAgents}
+          focusedWorkspace={focusedWorkspace}
           tokens={tokens}
           t={t}
           compact={layout.compact}

@@ -15,6 +15,7 @@ import { createMyMessagesSearch } from "../my-messages-search";
 import { MyMessagesCalendarScreen } from "./my-messages-calendar-screen";
 import { MyMessagesTodayScreen } from "./my-messages-today-screen";
 import { ConversationProviderCatalog } from "./conversation-provider-icon";
+import type { FocusedWorkspaceStore } from "../answer-pill";
 
 type TodayFeed = ReturnType<typeof createMyMessagesScreenFeed>;
 type CalendarFeed = ReturnType<typeof createMyMessagesCalendarFeed>;
@@ -31,6 +32,7 @@ type Props = PluginScreenProps & ScreenCapabilities & {
   feed: TodayFeed;
   calendarFeed: CalendarFeed;
   history: HistorySource;
+  focusedWorkspace?: FocusedWorkspaceStore;
 };
 
 /**
