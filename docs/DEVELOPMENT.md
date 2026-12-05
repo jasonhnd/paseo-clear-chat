@@ -308,6 +308,10 @@ Calendar, fallback Today, and search rows keep the full conversation title in th
 
 Status, unanswered and Answer queue rows use the optional host `ProviderIcon`. The SDK's icon names and the host provider snapshot identify providers with an icon. Unknown providers, and hosts without the component, leave titles unadorned.
 
+### Waiting list order
+
+Before the five-row preview is taken, **Waiting for me** moves the focused conversation's workspace to the front when the composer pill's lookup can identify it. Other workspaces snoozed today go after the rest, and each priority keeps the existing wait order and parent groups. A focused child does not move a group shown under a different workspace. Without a composer match, only the snooze priority applies. The expanded list uses the same order. Snoozed rows still count in the sidebar, and notification timing is unchanged.
+
 ## Answer receipt
 
 `client/answer-receipt.ts` keeps one line where the answer button was. Until a turn outcome is recorded, the receipt follows the agent snapshot's status and activity after the card's confirmed send. An agent that was already running when the answer left is not counted as a pickup. The pickup hides after ten seconds. The quiet receipt says only that there has been no new activity and offers **Open conversation**. All cards share one deadline timer. Dismissing the receipt leaves it hidden, and a newer answer card still takes the pill. Switching the receipt off hides it and stops tagging new sends for outcomes.

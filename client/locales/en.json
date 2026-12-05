@@ -323,6 +323,7 @@
       "rechecking": "Checking…",
       "scanScope": "Only conversations active in the last 7 days are checked",
       "scanScopeLabel": "About the question scan",
+      "order": "Current workspace first when known. Other waits go oldest first, with snoozed workspaces last.",
       "partial": "Some conversations were not checked.",
       "failed": "The list could not be read. Try again in a moment.",
       "stale": "The last refresh failed; this may not be current.",

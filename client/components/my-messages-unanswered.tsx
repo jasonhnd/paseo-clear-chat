@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { unansweredTitlePreview, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import type { PendingApprovalRow } from "../../shared/pending-approvals";
 import type { ApprovalAgents } from "../approval-actions";
+import type { FocusedWorkspaceStore } from "../answer-pill";
 import { ApprovalWaitingRow } from "./approval-waiting-row";
 import { MyMessagesHandoffCopy } from "./my-messages-handoff-copy";
 import { AgentConversationIcon } from "./conversation-provider-icon";
@@ -49,6 +50,8 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 export const UNANSWERED_VISIBLE_ROWS = 5;
 const UNCHECKED_VISIBLE_NAMES = 3;
 const WAIT_TICK_MS = 60_000;
+const subscribeNoFocus = () => () => {};
+const noFocusedWorkspace = () => null;
 
 interface WaitingConversation {
   agentId: string;
@@ -62,10 +65,12 @@ type UnansweredEntry =
   | { kind: "heading"; agentId: string; title: string | null; depth: number }
   | { kind: "approval"; row: PendingApprovalRow; depth: number };
 
-/** Both kinds of waiting rows share a parent heading. Unrelated approvals keep their wait order. */
+/** Keep parent groups intact and keep the wait order within each workspace priority. */
 function combinedUnansweredEntries(
   rows: readonly UnansweredQuestionRow[],
   approvals: readonly PendingApprovalRow[],
+  focusedWorkspaceId: string | null,
+  snoozedWorkspaces: ReadonlySet<string>,
 ): UnansweredEntry[] {
   const byId = new Map<string, WaitingConversation>();
   const children = new Map<string, WaitingConversation[]>();
@@ -97,7 +102,7 @@ function combinedUnansweredEntries(
     siblings.push(entry);
   }
 
-  type Group = { at: number; id: string; entries: UnansweredEntry[] };
+  type Group = { at: number; id: string; workspaceId?: string | null; entries: UnansweredEntry[] };
   const questionGroups: Group[] = [];
   const approvalGroups: Group[] = [];
   for (const root of byId.values()) {
@@ -105,18 +110,21 @@ function combinedUnansweredEntries(
     const group: UnansweredEntry[] = [];
     let firstQuestion: number | undefined;
     let oldestApproval = Infinity;
+    let workspaceId: string | null | undefined;
     const append = ({ agentId, title, question, approval }: WaitingConversation, depth: number) => {
       if (question) {
         firstQuestion ??= question.askedAt;
+        workspaceId ??= question.workspaceId;
         group.push({ kind: "question", agentId, title, depth, row: question });
       }
       if (approval) {
         const at = approval.since ?? Infinity;
         const entry = { kind: "approval" as const, row: approval, depth };
         if (question && depth === 0 && !children.has(agentId)) {
-          approvalGroups.push({ at, id: agentId, entries: [entry] });
+          approvalGroups.push({ at, id: agentId, workspaceId: approval.workspaceId, entries: [entry] });
         } else {
           oldestApproval = Math.min(oldestApproval, at);
+          workspaceId ??= approval.workspaceId;
           group.push(entry);
         }
       }
@@ -125,17 +133,21 @@ function combinedUnansweredEntries(
     };
     append(root, 0);
     const at = firstQuestion ?? oldestApproval;
-    (firstQuestion === undefined ? approvalGroups : questionGroups).push({ at, id: root.agentId, entries: group });
+    (firstQuestion === undefined ? approvalGroups : questionGroups).push({ at, id: root.agentId, workspaceId, entries: group });
   }
   approvalGroups.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const display: UnansweredEntry[] = [];
+  const display: Group[] = [];
   let next = 0;
   for (const group of questionGroups) {
-    while (next < approvalGroups.length && approvalGroups[next]!.at <= group.at) display.push(...approvalGroups[next++]!.entries);
-    display.push(...group.entries);
+    while (next < approvalGroups.length && approvalGroups[next]!.at <= group.at) display.push(approvalGroups[next++]!);
+    display.push(group);
   }
-  for (; next < approvalGroups.length; next += 1) display.push(...approvalGroups[next]!.entries);
-  return display;
+  for (; next < approvalGroups.length; next += 1) display.push(approvalGroups[next]!);
+  // Use the displayed workspace, not a child's separate conversation workspace.
+  const priority = ({ workspaceId }: Group) => !workspaceId ? 1
+    : workspaceId === focusedWorkspaceId ? 0
+    : snoozedWorkspaces.has(workspaceId) ? 2 : 1;
+  return display.sort((a, b) => priority(a) - priority(b)).flatMap(group => group.entries);
 }
 
 /** A heading only groups rows; it never counts as a row of its own. */
@@ -156,10 +168,11 @@ export interface MyMessagesUnansweredProps {
   onCopyFallback?: (text: string) => void;
   /** The current day's already-loaded decision list, if the week view has it. */
   handoffDay?: DecisionWeekDay;
+  focusedWorkspace?: FocusedWorkspaceStore;
 }
 
 export function MyMessagesUnanswered({
-  feed, tokens, t, compact, openAgent, onCopyFallback, approvalAgents, openApprovalSettings, handoffDay,
+  feed, tokens, t, compact, openAgent, onCopyFallback, approvalAgents, openApprovalSettings, handoffDay, focusedWorkspace,
 }: MyMessagesUnansweredProps) {
   const [snapshot, setSnapshot] = React.useState<UnansweredSnapshot>(() => emptyUnansweredSnapshot());
   const [open, setOpen] = React.useState(true);
@@ -183,6 +196,10 @@ export function MyMessagesUnanswered({
   const approvals = snapshot.permissions ?? [];
   const waitingIds = new Set([...rows, ...approvals].map(row => row.agentId));
   const hasRows = waitingIds.size > 0;
+  const focus = hasRows && open ? focusedWorkspace : undefined;
+  const focusedWorkspaceId = React.useSyncExternalStore(
+    focus?.subscribe ?? subscribeNoFocus, focus?.getSnapshot ?? noFocusedWorkspace, noFocusedWorkspace,
+  );
   const uncheckedCount = snapshot.unchecked.length;
   const partial = snapshot.directoryPartial;
   const failed = snapshot.status === "error";
@@ -332,15 +349,17 @@ export function MyMessagesUnanswered({
   // become a heading just because its row is below the preview limit. Approvals join the same
   // list by wait time. The preview then cuts the display list, headings included, so
   // expanding never draws the parent twice.
-  const display = combinedUnansweredEntries(rows, approvals);
+  const today = localDateKey(displayNow);
+  const snoozedWorkspaces = new Set(
+    (preferences.questionNudgeSnoozes ?? []).filter(entry => entry.day === today).map(entry => entry.workspaceId),
+  );
+  const display = combinedUnansweredEntries(rows, approvals, focusedWorkspaceId, snoozedWorkspaces);
   const shown = showAll ? display : display.slice(0, UNANSWERED_VISIBLE_ROWS);
   const firstHintRow = areEnhancerPreferencesReady() && preferences.showApprovalNotifications === false
     && preferences.approvalNotificationHintSeen === false
     ? shown.find(entry => entry.kind === "approval")
     : undefined;
   const hiddenCount = display.slice(shown.length).filter(isCountedEntry).length;
-  const today = localDateKey(displayNow);
-  const snoozes = preferences.questionNudgeSnoozes ?? [];
   const title = approvals.length > 0
     ? t("myMessages.unanswered.waiting", { count: waitingIds.size })
     : rows.length === 1
@@ -422,8 +441,7 @@ export function MyMessagesUnanswered({
               const openConversation = openAgent && (() => openAgent(question.agentId));
               // Rule 13: the snooze is per workspace and per local day; a row without a
               // workspace id cannot be muted, so no control is drawn.
-              const snoozed = Boolean(question.workspaceId)
-                && snoozes.some(entry => entry.workspaceId === question.workspaceId && entry.day === today);
+              const snoozed = !!question.workspaceId && snoozedWorkspaces.has(question.workspaceId);
               return (
                 <Pressable
                   key={`${question.agentId}:${question.askedAt}`}
@@ -520,7 +538,12 @@ export function MyMessagesUnanswered({
             </Text>
           ) : null}
           {uncheckedDetails}
-          {showScope ? scopeNote : null}
+          {showScope ? (
+            <>
+              {scopeNote}
+              <Text testID="my-messages-unanswered-order" style={small}>{t("myMessages.unanswered.order")}</Text>
+            </>
+          ) : null}
         </>
       ) : null}
     </View>
