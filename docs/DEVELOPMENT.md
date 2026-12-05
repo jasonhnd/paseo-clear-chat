@@ -58,7 +58,7 @@ The narrow web sheet scrolls the question body and keeps Send, Send answered, an
 
 Saved replies still insert at the conversation composer's cursor. In the floating panel, the insert closes the panel and reveals the draft without sending it or changing the card's answers.
 
-Answered cards keep full opacity and show **Answered · read-only** without Send. Their choice rows expose the same letter and plain-text name as before sending, with the saved selection state and no row press handler. The muted text token keeps the host color at 4.5:1 or better on the host base surface. Below that, it blends toward the host foreground using the accent search. If the foreground itself falls short, it replaces the muted token. Popover scroll fades use the measured backdrop when available and the host base surface otherwise.
+Answered cards keep full opacity and show **Answered · read-only** without Send. Their choice rows expose the same letter and plain-text name as before sending, with the saved selection state and no row press handler. The muted text token keeps the host color if it reaches 4.5:1 on both the composited card and read-only row surfaces. Below that, it blends toward the host foreground using the accent search. If the foreground itself falls short, it replaces the muted token. Popover scroll fades use the measured backdrop when available and the host base surface otherwise.
 
 ## Newer questions in the composer panel
 

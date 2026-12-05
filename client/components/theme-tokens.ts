@@ -195,11 +195,14 @@ function isDarkSurface(color: string): boolean {
   return (0.299 * rgba.r + 0.587 * rgba.g + 0.114 * rgba.b) / 255 < 0.5;
 }
 
-function composite(foreground: string, background: string): string {
+function composite(foreground: string, background: string, roundChannels = false): string {
   const color = parseColor(foreground);
   const base = parseColor(background);
   if (!color || !base) return background;
-  const channel = (value: number, under: number) => value * color.a + under * (1 - color.a);
+  const channel = (value: number, under: number) => {
+    const blended = value * color.a + under * (1 - color.a);
+    return roundChannels ? Math.round(blended) : blended;
+  };
   return `rgb(${channel(color.r, base.r)}, ${channel(color.g, base.g)}, ${channel(color.b, base.b)})`;
 }
 
@@ -235,16 +238,22 @@ function firstReadableMix(requested: string, target: string, readable: (color: s
   return mix(requested, target, low / 255);
 }
 
-function accessibleMutedText(colors: PluginSurfaceColors): string {
+function accessibleMutedText(colors: PluginSurfaceColors, surface1: string, surface2: string): string {
   const { foregroundMuted, foreground, surface0 } = colors;
   if (!parseColor(surface0) || !parseColor(foregroundMuted)) return foregroundMuted;
-  const paintedMuted = composite(foregroundMuted, surface0);
-  const readable = (color: string) => contrast(color, surface0) >= 4.5;
-  if (readable(paintedMuted)) return foregroundMuted;
+  const cardSurface = composite(surface1, surface0);
+  const rowSurface = composite(surface2, cardSurface);
+  // A renderer can also round each composited layer to 8-bit channels.
+  const roundedCard = composite(surface1, surface0, true);
+  const roundedRow = composite(surface2, roundedCard, true);
+  const surfaces = [[cardSurface, false], [rowSurface, false], [roundedCard, true], [roundedRow, true]] as const;
+  const readable = (color: string) => surfaces.every(([surface, roundChannels]) =>
+    contrast(composite(color, surface, roundChannels), surface) >= 4.5);
+  if (readable(foregroundMuted)) return foregroundMuted;
   if (!parseColor(foreground)) return foreground;
-  const paintedForeground = composite(foreground, surface0);
+  const paintedForeground = composite(foreground, cardSurface);
   if (!readable(paintedForeground)) return foreground;
-  return firstReadableMix(paintedMuted, paintedForeground, readable);
+  return firstReadableMix(composite(foregroundMuted, cardSurface), paintedForeground, readable);
 }
 
 /** Preserve the requested colour when readable; otherwise mix towards black or white. */
@@ -309,6 +318,8 @@ export function buildThemeTokens(
     : undefined;
   const accent = custom?.accent ?? ACCENT_PRESETS[preferences.accent] ?? colors.accent;
   const solidSurface = custom?.solidSurfaces ? colors.surface0 : undefined;
+  const surface1 = solidSurface ?? withAlpha(fg, isDark ? 0.03 : 0.025);
+  const surface2 = solidSurface ?? withAlpha(fg, isDark ? 0.06 : 0.045);
   const success = isDark ? "#4cb782" : "#1f8a5b";
   const warning = isDark ? "#d9a53f" : "#a36a00";
   const danger = colors.statusDanger;
@@ -338,8 +349,8 @@ export function buildThemeTokens(
     fs: (base) => Math.round(base * textScale * 2) / 2,
 
     surface0: colors.surface0,
-    surface1: solidSurface ?? withAlpha(fg, isDark ? 0.03 : 0.025),
-    surface2: solidSurface ?? withAlpha(fg, isDark ? 0.06 : 0.045),
+    surface1,
+    surface2,
     surfaceCode: solidSurface ?? (isDark ? "rgba(0, 0, 0, 0.22)" : withAlpha(fg, 0.03)),
     // Translucent so the blur behind them reads, but still dense enough to
     // keep text legible over whatever scrolls past.
@@ -355,7 +366,7 @@ export function buildThemeTokens(
         : withAlpha(fg, 0.03)),
 
     foreground: fg,
-    foregroundMuted: accessibleMutedText(colors),
+    foregroundMuted: accessibleMutedText(colors, surface1, surface2),
     foregroundSubtle: withAlpha(colors.foregroundMuted, 0.7),
 
     accent,

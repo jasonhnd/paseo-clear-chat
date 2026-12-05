@@ -124,13 +124,50 @@ test("the selected written answer's read-only name includes its letter and full 
   assert.equal(row.props.onPress, undefined);
 });
 
-test("only muted text is corrected to the first passing shade on light and dark host surfaces", t => {
+function colorChannels(color) {
+  if (color.startsWith("#")) return color.slice(1).match(/../g).map(channel => Number.parseInt(channel, 16));
+  return color.slice(color.indexOf("(") + 1, -1).split(",").map(Number);
+}
+
+function paint([r, g, b, alpha = 1], background) {
+  return [r, g, b].map((channel, index) => channel * alpha + background[index] * (1 - alpha));
+}
+
+function luminance(channels) {
+  const [r, g, b] = channels.map(value => {
+    const channel = value / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function assertMutedContrast(tokens, name) {
+  for (const [precision, snap] of [["fractional", value => value], ["8-bit", Math.round]]) {
+    const cardSurface = paint(colorChannels(tokens.surface1), colorChannels(tokens.surface0)).map(snap);
+    const rowSurface = paint(colorChannels(tokens.surface2), cardSurface).map(snap);
+    for (const [layer, surface] of [["card", cardSurface], ["read-only row", rowSurface]]) {
+      const text = luminance(paint(colorChannels(tokens.foregroundMuted), surface).map(snap));
+      const background = luminance(surface);
+      const ratio = (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+      assert.ok(ratio >= 4.5, `${name} ${layer} contrast at ${precision} precision was ${ratio}`);
+    }
+  }
+}
+
+test("only muted text is corrected for both the card and read-only row surfaces", t => {
   const h = harness(t);
   const { buildThemeTokens, withAlpha } = h.load("client/components/theme-tokens.ts");
-  // These adjacent shades straddle 4.5:1 on their respective surfaces.
-  for (const [colors, expected] of [[light, "#767676"], [dark, "#757575"]]) {
+  for (const [name, colors] of [
+    ["light", light],
+    ["dark", dark],
+    ["host light fixture", { ...light, foreground: "#1a1a1e", foregroundMuted: "#71717a" }],
+    ["low-contrast dark", { ...dark, surface0: "#161820", foreground: "#fafafa", foregroundMuted: "#6f7486" }],
+    ["tinted foreground", { ...light, foreground: "#14285a", foregroundMuted: "#a0a0a0" }],
+  ]) {
     const tokens = buildThemeTokens(colors, preferences);
-    assert.equal(tokens.foregroundMuted, expected);
+    assertMutedContrast(tokens, name);
+    assert.notEqual(tokens.foregroundMuted, colors.foregroundMuted, name);
+    assert.notEqual(tokens.foregroundMuted, colors.foreground, name);
     assert.equal(tokens.foreground, colors.foreground);
     assert.equal(tokens.userTextMuted, colors.foregroundMuted);
     assert.equal(tokens.foregroundSubtle, withAlpha(colors.foregroundMuted, 0.7));
@@ -138,17 +175,22 @@ test("only muted text is corrected to the first passing shade on light and dark 
     assert.equal(tokens.accent, colors.accent);
     assert.equal(tokens.border, withAlpha(colors.foreground, tokens.isDark ? 0.09 : 0.1));
   }
-  assert.equal(buildThemeTokens({ ...light, foreground: "#14285a", foregroundMuted: "#a0a0a0" }, preferences).foregroundMuted, "#6f7688");
 });
 
 test("passing muted colors keep their format and translucent colors are checked as painted", t => {
   const h = harness(t);
   const { buildThemeTokens } = h.load("client/components/theme-tokens.ts");
-  for (const [colors, foregroundMuted] of [[light, "rgb(118, 118, 118)"], [dark, "rgb(117, 117, 117)"], [light, "rgba(0, 0, 0, 0.8)"]]) {
-    assert.equal(buildThemeTokens({ ...colors, foregroundMuted }, preferences).foregroundMuted, foregroundMuted);
+  for (const [colors, foregroundMuted] of [[light, "rgb(105, 105, 105)"], [dark, "rgb(136, 136, 136)"], [light, "rgba(0, 0, 0, 0.8)"]]) {
+    const tokens = buildThemeTokens({ ...colors, foregroundMuted }, preferences);
+    assertMutedContrast(tokens, foregroundMuted);
+    assert.equal(tokens.foregroundMuted, foregroundMuted);
   }
-  assert.equal(buildThemeTokens({ ...light, foregroundMuted: "rgba(0, 0, 0, 0.35)" }, preferences).foregroundMuted, "#767676");
-  assert.equal(buildThemeTokens({ ...light, foreground: "#888888", foregroundMuted: "#aaaaaa" }, preferences).foregroundMuted, "#888888");
+  const foregroundMuted = "rgba(0, 0, 0, 0.35)";
+  const tokens = buildThemeTokens({ ...light, foregroundMuted }, preferences);
+  assertMutedContrast(tokens, foregroundMuted);
+  assert.notEqual(tokens.foregroundMuted, foregroundMuted);
+  const lowContrast = { ...light, foreground: "#888888", foregroundMuted: "#aaaaaa" };
+  assert.equal(buildThemeTokens(lowContrast, preferences).foregroundMuted, lowContrast.foreground);
 });
 
 test("both popover fade edges use the host surface when no DOM backdrop is available", t => {
