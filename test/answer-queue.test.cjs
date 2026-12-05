@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
 
 const NOW = Date.UTC(2026, 0, 4, 12);
 const FIRST = NOW - 600_000;
@@ -19,6 +20,34 @@ function page(id, entries, patch = {}) {
   return { agentId: id, agent: { id, status: "idle", lastUserMessageAt: null }, entries, ...patch };
 }
 const turn = () => new Promise(setImmediate);
+
+const { readQueueReply } = createTsModules().load("client/answer-queue.ts");
+const machine = at => user(at, "Supervised process worker started");
+function queueReadHandle(status, lastUserAt, entries) {
+  const agent = { id: "amber", status, lastUserMessageAt: new Date(lastUserAt).toISOString() };
+  return { id: agent.id, timeline: { refetch: async () => page(agent.id, entries, { agent }) } };
+}
+
+for (const [status, skew] of [["running", 6], ["idle", 8], ["running", 400]]) {
+  test(`readQueueReply keeps the waiting reply when a machine message has ${skew} ms of skew while ${status}`, async () => {
+    const machineAt = FIRST + 1000;
+    const handle = queueReadHandle(status, machineAt + skew, [assistant(FIRST), machine(machineAt)]);
+    const running = status === "running";
+    assert.deepEqual(await readQueueReply(handle, running), { at: FIRST, text: reply, running });
+  });
+}
+
+for (const [label, entries, lastUserAt] of [
+  ["the newer message is missing by 30 seconds", [assistant(FIRST), machine(FIRST + 1000)], FIRST + 31_000],
+  ["the newer message is missing by 5 seconds", [assistant(FIRST), machine(FIRST + 1000)], FIRST + 6000],
+  ["only a pre-question user row is present and the snapshot is far newer", [machine(FIRST - 1), assistant(FIRST)], FIRST + 1000],
+  ["only a pre-question user row is present even within the skew window", [machine(FIRST - 1), assistant(FIRST)], FIRST + 5],
+]) {
+  test(`readQueueReply rejects the tail when ${label}`, async () => {
+    const handle = queueReadHandle("idle", lastUserAt, entries);
+    await assert.rejects(readQueueReply(handle), { message: "The conversation is newer than its timeline" });
+  });
+}
 
 function fixture(t, options = {}) {
   const state = { rows: [blue, amber], unchecked: [], directoryPartial: false, failure: false, pages: new Map([

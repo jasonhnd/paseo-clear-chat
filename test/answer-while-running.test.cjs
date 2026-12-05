@@ -688,6 +688,19 @@ test("the Answer queue keeps the active card through refresh, withdraws, then ad
   assert.match(f.copy("answer-queue-receipt"), /Sent to Planning/);
 });
 
+test("the Answer queue dispatches once when a running machine message has timestamp skew", async t => {
+  const f = fixture(t, { screen: true });
+  await f.settle();
+  f.press("option-row-A");
+  const machineAt = now - 1000;
+  f.state.entries.push({ ...item("user_message", "Supervised process worker started", machineAt), turnId: "active-turn" });
+  f.snapshot.lastUserMessageAt = new Date(machineAt + 6).toISOString();
+  f.press("option-send");
+  await f.settle();
+  assert.deepEqual(f.sends.map(send => [send.text, send.activeTurnBehavior]), [["1A", "queue"]]);
+  assert.equal(f.copy("option-queue-status"), "Queued");
+});
+
 test("the Answer queue uses the same receipt and immediate behavior for an idle conversation", async t => {
   const f = fixture(t, { screen: true, status: "idle" });
   await f.settle();
