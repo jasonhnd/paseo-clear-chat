@@ -250,8 +250,19 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       return cancelRetry;
     }, [workspaceId, agentId, id, ownsTab, visible, queueAgent, queueSupported]);
     if (!visible) return null;
+    const openAgent = () => {
+      if (props.navigation?.openAgent) {
+        props.navigation.openAgent({ agentId, serverId: props.host.id });
+        return;
+      }
+      // The conversation is already open beside this dock on hosts without navigation.
+      const state = dock.layout.get();
+      const paneId = chatPane(state, agentId);
+      const chatTab = state.panes.find(pane => pane.id === paneId)?.activeTabId;
+      if (chatTab) dock.layout.focus?.(chatTab);
+    };
     return <View testID="answer-dock" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 420, alignSelf: "center", padding: 8 }}>
-      <OptionCard key={dock.at} agentId={agentId} at={dock.at} tokens={tokens} surface="dock" />
+      <OptionCard key={dock.at} agentId={agentId} serverId={props.host.id} at={dock.at} tokens={tokens} surface="dock" openAgent={openAgent} />
     </View>;
   }
 

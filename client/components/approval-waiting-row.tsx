@@ -1,7 +1,7 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
-import { approvalActionPair, type ApprovalAction, type PendingApprovalRow } from "../../shared/pending-approvals";
-import { approvalHandle, approvalWaitingLabel, respondToPendingApproval, type ApprovalAgents } from "../approval-actions";
+import type { ApprovalAction, PendingApprovalRow } from "../../shared/pending-approvals";
+import { approvalHandle, approvalWaitingLabel, inlineApprovalActionPair, respondToPendingApproval, type ApprovalAgents } from "../approval-actions";
 import { AgentConversationIcon } from "./conversation-provider-icon";
 import type { Translate } from "../translation";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -20,7 +20,7 @@ interface Props {
 }
 
 export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, waitLong, agents, openAgent, refresh }: Props) {
-  const { agentId, toolName, request, parent, parentRunning } = row;
+  const { agentId, request, parent, parentRunning } = row;
   const [expanded, setExpanded] = React.useState(false);
   const [confirm, setConfirm] = React.useState<ApprovalAction["behavior"] | null>(null);
   const [finished, setFinished] = React.useState(false);
@@ -28,9 +28,9 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
   const busy = React.useRef(false);
   const name = row.title?.trim() ? row.title : t("myMessages.screenUntitled");
   const conversation = parent ? t("myMessages.unanswered.subAgent", { title: name }) : name;
-  const label = approvalWaitingLabel(toolName, t);
+  const label = approvalWaitingLabel(row, t);
   const lead = parentRunning ? t("myMessages.unanswered.approvalLeadMayHandle") : undefined;
-  const pair = approvalActionPair(request);
+  const pair = inlineApprovalActionPair(request);
   const actions = agents && !parentRunning && pair && approvalHandle(agents, agentId) ? pair : null;
   const open = openAgent && (() => openAgent(agentId));
   const toggle = () => { setExpanded(value => !value); setConfirm(null); };

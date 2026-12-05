@@ -36,7 +36,7 @@ function fixture(t, options = {}) {
         reads.push([id, input]);
         const value = state.pages.get(id);
         return typeof value === "function" ? value() : value;
-      } }, subscribe(listener) {
+      } }, current: () => options.permissionSnapshot?.(id), subscribe(listener) {
         agentListeners.set(id, listener);
         return () => { if (agentListeners.get(id) === listener) agentListeners.delete(id); };
       }, async send(text, sendOption) {
@@ -64,7 +64,7 @@ function fixture(t, options = {}) {
   t.after(() => { h.unmount(); session.abortSendHolds(); h.dispose(); });
   const props = {
     theme: { colors: {} }, layout: { compact: options.compact ?? true, platform: options.platform ?? "ios" },
-    host: { id: "host" }, params: options.params ?? {},
+    host: { id: "host" }, params: options.params ?? {}, navigation: options.navigation,
   };
   const draw = () => h.draw({ type: Screen, props });
   function all(id, root = draw()) { return h.nodes(root, node => node.props.testID === id); }
@@ -93,6 +93,24 @@ function fixture(t, options = {}) {
   };
   return { h, state, reads, refs, sends, sendOptions, scans, session, one, all, press, settle, updateAgent, listRows, rowTitles, pick, key };
 }
+
+test("a pending question on the active queue card only opens that conversation", async t => {
+  const opened = [];
+  const q = fixture(t, {
+    navigation: { openAgent: target => opened.push(target) },
+    permissionSnapshot: id => ({ id, status: "idle", pendingPermissions: [{ id: "permission", kind: "plan" }] }),
+  });
+  await q.settle();
+  assert.match(q.h.text(q.one("option-pending-permission")), /waiting for you: plan approval/);
+  q.updateAgent({ id: "amber", status: "idle", pendingPermissions: [{ id: "permission", kind: "question", actions: null }] });
+  const notice = q.one("option-pending-permission");
+  assert.match(q.h.text(notice), /This conversation is also waiting for you: question/);
+  q.press("option-pending-permission-open");
+  assert.deepEqual(opened, [{ agentId: "amber", serverId: "host" }]);
+  assert.deepEqual(q.sends, []);
+  q.updateAgent({ id: "amber", status: "idle", pendingPermissions: [] });
+  assert.equal(q.one("option-pending-permission"), undefined);
+});
 
 test("a live running update explains the disabled Send and advances after verifying the reply", async t => {
   const agents = { amber: { status: "idle" } };

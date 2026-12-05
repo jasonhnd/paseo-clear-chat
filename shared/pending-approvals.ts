@@ -74,6 +74,9 @@ export const pendingApprovalsChanged = defineSubscription({
 
 export interface ApprovalRequest {
   name?: string;
+  requestedAt?: unknown;
+  createdAt?: unknown;
+  timestamp?: unknown;
   metadata?: unknown;
   detail?: unknown;
 }
@@ -184,23 +187,31 @@ function projectRequest(request: ApprovalRequest): PendingApprovalRow["request"]
   };
 }
 
+function approvalTimestamp(value: unknown): number | null {
+  const at = typeof value === "number" ? value
+    : typeof value === "string" && Number.isNaN(Number(value)) ? Date.parse(value) : NaN;
+  return Number.isFinite(at) && at > 0 && at <= 8.64e15 ? at : null;
+}
+
 /** Project display fields in memory. Input, provider metadata and tool output never travel. */
 export function pendingApprovalFrom(agent: ApprovalSnapshot): PendingApprovalRow | null {
   if (!agent.id || excludedApprovalAgent(agent) || (agent.background && !approvalParentId(agent))) return null;
   const request = Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions[0] : undefined;
   if (!request && !(agent.requiresAttention === true && agent.attentionReason === "permission")) return null;
-  // Only an attention stamped for this permission request can say how long it has waited.
-  // A finished or failed turn's timestamp belongs to that turn, not to the new request.
-  const since = agent.attentionReason === "permission"
-    ? Date.parse(agent.attentionTimestamp ?? "")
-    : NaN;
+  // Prefer a timestamp on the request itself. Unrelated attention and turn activity do not date it.
+  const metadata = request?.metadata;
+  const metadataRequestedAt = metadata && typeof metadata === "object" && "requestedAt" in metadata
+    ? metadata.requestedAt : undefined;
+  const since = approvalTimestamp(request?.requestedAt) ?? approvalTimestamp(request?.createdAt)
+    ?? approvalTimestamp(request?.timestamp) ?? approvalTimestamp(metadataRequestedAt)
+    ?? (agent.attentionReason === "permission" ? approvalTimestamp(agent.attentionTimestamp) : null);
   const projected = request ? projectRequest(request) : undefined;
   return {
     agentId: agent.id,
     workspaceId: agent.workspaceId ?? null,
     title: agent.title ?? null,
     toolName: request ? approvalToolName(agent.provider, request) : null,
-    since: Number.isFinite(since) && since > 0 ? since : null,
+    since,
     ...(projected ? { request: projected } : {}),
   };
 }

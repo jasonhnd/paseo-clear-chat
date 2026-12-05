@@ -23,6 +23,7 @@ import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
 import { optionShortName } from "../option-short-name";
 import { cardMarkdown, InlineCardMarkdown, plainCardMarkdown } from "./inline-card-markdown";
+import { AnswerCardPendingPermission, LiveAnswerCardPendingPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
 // The answer card only reads the draft and inserts text for saved replies.
@@ -114,8 +115,10 @@ function isInlineLink(target: Element | undefined): boolean {
   return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
 }
 
-export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, onDock, onClose, newerQuestion, keptEditable = false }: {
+export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, onDock, onClose, newerQuestion, keptEditable = false, serverId, openAgent }: {
   agentId: string;
+  serverId?: string;
+  openAgent?(): void;
   at: number;
   tokens: ExtendedThemeTokens;
   surface?: "timeline" | "popover" | "dock";
@@ -124,7 +127,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   onClose?(): void;
   newerQuestion?: React.ReactNode;
   keptEditable?: boolean;
-  queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; queueing: boolean; isCurrent(): boolean };
+  queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; queueing: boolean;
+    pendingPermission?: PendingCardPermission | null; isCurrent(): boolean };
 }) {
   const { t } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
@@ -1308,6 +1312,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             focusStyle={focusStyle("option-decisions-toggle")}
           /> : null}
         </View> : null}
+        {queue
+          ? <AnswerCardPendingPermission kind={queue.pendingPermission ?? null} openAgent={openAgent} tokens={tokens} t={t} />
+          : <LiveAnswerCardPendingPermission agentId={agentId} serverId={serverId} openAgent={openAgent} tokens={tokens} t={t} />}
         {session.followupStatus === "waiting" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusWaiting", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "ended" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusEnded", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-saved-position" style={muted}>{t("answerCard.savedPosition", { question: number(session.activeQuestion) })}</Text> : null}

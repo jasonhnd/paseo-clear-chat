@@ -1375,7 +1375,7 @@ test("pressing a row opens its conversation with the host id", async t => {
   assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
 });
 
-test("approval rows show safe tool names and wait times, and only open their conversation", async t => {
+test("untyped approval rows show generic labels and wait times, and only open their conversation", async t => {
   const opened = [];
   const approvals = [
     { agentId: "agent-0", title: "Conversation 0", workspaceId: "w1", toolName: "Shell", since: NOW - 18 * MINUTE,
@@ -1390,7 +1390,8 @@ test("approval rows show safe tool names and wait times, and only open their con
   assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-toggle")), /Waiting for you \(2\)/);
   assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1, "questions still have their own row");
   const [known, fallback] = fixture.all(tree, "my-messages-unanswered-approval");
-  assert.match(fixture.h.text(known), /Approval needed · Shell/);
+  assert.match(fixture.h.text(known), /Approval needed/);
+  assert.doesNotMatch(fixture.h.text(known), /Shell/);
   assert.match(fixture.h.text(known), /18 min/);
   assert.doesNotMatch(fixture.h.text(known), /private/);
   assert.match(fixture.h.text(fallback), /Wait time unavailable/);
@@ -1423,6 +1424,39 @@ const screenApprovalRequest = {
     { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
   ],
 };
+
+test("approval rows label the declared kind and only tools retain a tool name", async t => {
+  const opened = [];
+  const cases = [
+    ["tool", "Approval needed · Shell"],
+    ["plan", "Plan waiting for approval"],
+    ["question", "Question waiting for an answer"],
+    ["mode", "Mode change waiting"],
+    ["other", "Approval needed"],
+    [undefined, "Approval needed"],
+  ];
+  const permissions = cases.map(([kind], index) => pendingApprovalFrom({
+    id: `kind-${index}`, title: `Conversation ${index}`, provider: "claude", pendingPermissions: [{
+      ...screenApprovalRequest, kind, name: "Shell", timestamp: index === 5 ? undefined : NOW - 18 * MINUTE,
+    }],
+  }));
+  const fixture = screenFixture(t, {
+    approvalAgents: { ref: () => ({ refresh() {}, respondToPermission() { assert.fail("navigation must not respond"); } }) },
+    unanswered: async () => unansweredResult([], { permissions }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  const initial = await readyScreen(fixture);
+  fixture.one(initial, "my-messages-unanswered-more").props.onPress();
+  const rows = fixture.all(fixture.draw(), "my-messages-unanswered-approval");
+  assert.deepEqual(rows.map(row => row.props.accessibilityLabel), cases.map(([, label], index) =>
+    `Conversation ${index}, ${label}, ${index === 5 ? "Wait time unavailable" : "Waited 18 min"}`));
+  rows[2].props.onPress();
+  const details = fixture.one(fixture.draw(), "my-messages-approval-details");
+  const buttons = fixture.h.nodes(details, node => node.props.accessibilityRole === "button");
+  assert.deepEqual(buttons.map(button => fixture.h.text(button)), ["Open conversation"]);
+  buttons[0].props.onPress();
+  assert.deepEqual(opened, [{ agentId: "kind-2", serverId: "host" }]);
+});
 const screenApproval = { agentId: "agent-approval", title: "Awaiting review", workspaceId: "lead-workspace", toolName: "Shell",
   since: NOW - 20 * MINUTE, request: screenApprovalRequest };
 

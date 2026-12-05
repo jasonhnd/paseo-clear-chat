@@ -87,7 +87,7 @@ test("a missing timeline still allows approvals and an invalid tool label is dis
   assert.equal(result.permissions[0].since, null, "do not invent a request time");
 });
 
-test("only a permission attention supplies the wait time", () => {
+test("without a request timestamp only permission attention supplies the wait time", () => {
   const base = { id: "waiting", status: "running", pendingPermissions: [REQUEST] };
   const timestamp = new Date(SINCE).toISOString();
   const permission = pendingApprovalFrom({ ...base, requiresAttention: true, attentionReason: "permission", attentionTimestamp: timestamp });
@@ -96,6 +96,21 @@ test("only a permission attention supplies the wait time", () => {
   assert.equal(finished.since, null, "a finished turn's attention is not the request's age");
   const stale = pendingApprovalFrom({ ...base, requiresAttention: false, attentionTimestamp: timestamp });
   assert.equal(stale.since, null, "an attention without a permission reason is not a wait time");
+});
+
+test("a usable request timestamp takes precedence over attention without dating unrelated activity", () => {
+  const request = { id: "request", kind: "question", name: "Question" };
+  const base = { id: "waiting", status: "running", updatedAt: new Date(NOW).toISOString() };
+  const since = pending => pendingApprovalFrom({ ...base, ...pending }).since;
+  assert.equal(since({ ...ATTENTION, pendingPermissions: [{ ...request, requestedAt: new Date(SINCE - 1000).toISOString() }] }), SINCE - 1000);
+  assert.equal(since({ attentionReason: "finished", attentionTimestamp: ATTENTION.attentionTimestamp,
+    pendingPermissions: [{ ...request, requestedAt: "invalid", createdAt: SINCE }] }), SINCE);
+  assert.equal(since({ pendingPermissions: [{ ...request, requestedAt: 0, createdAt: Infinity, timestamp: ATTENTION.attentionTimestamp }] }), SINCE);
+  assert.equal(since({ pendingPermissions: [{ ...request, metadata: { requestedAt: SINCE } }] }), SINCE);
+  assert.equal(since({ ...ATTENTION, pendingPermissions: [{ ...request, timestamp: "-1" }] }), SINCE);
+  assert.equal(since({ pendingPermissions: [{ ...request, requestedAt: null, createdAt: -10, timestamp: "invalid" }] }), null);
+  assert.equal(since({ pendingPermissions: [{ ...request, metadata: { timestamp: SINCE } }] }), null);
+  assert.equal(since({ attentionReason: "finished", attentionTimestamp: ATTENTION.attentionTimestamp, pendingPermissions: [request] }), null);
 });
 
 test("partial directory reads do not clear an unseen approval, but checked or complete reads do", () => {
@@ -171,6 +186,33 @@ test("approval notifications require their own opt-in and carry only generic tex
   assert.match(sent[0].title, /承認待ち/);
   assert.deepEqual(sent[0].open, { type: "agent", agentId: "a" });
   assert.doesNotMatch(JSON.stringify(sent), /private|request-id|Shell|input|response/);
+});
+
+test("native questions refresh waiting rows without sending a duplicate approval notification", async t => {
+  const hooks = new Map();
+  const pushed = [];
+  const sent = [];
+  const abort = new AbortController();
+  const stop = registerPendingApprovalHooks({
+    handle(_contract, handler) { handler({}, { signal: abort.signal, push: value => pushed.push(value) }); },
+    addHook(name, handler) { hooks.set(name, handler); return () => {}; },
+    notifications: { async send(input) { sent.push(input); } },
+  }, async () => ({ showApprovalNotifications: true }));
+  t.after(() => { abort.abort(); stop(); });
+  const before = hooks.get("agent.permission.before");
+  const context = { paseo: {} };
+  await before({ agent: agent("native").agent, request: { ...REQUEST, kind: "question", actions: null } }, context);
+  assert.deepEqual(pushed, [{}]);
+  assert.deepEqual(sent, []);
+
+  for (const kind of ["tool", "plan", "mode", "other", undefined]) {
+    const id = kind ?? "untyped";
+    await before({ agent: agent(id).agent, request: { ...REQUEST, kind } }, context);
+    assert.equal(sent.at(-1)?.title, "Approval needed");
+    assert.deepEqual(sent.at(-1)?.open, { type: "agent", agentId: id });
+  }
+  assert.equal(sent.length, 5);
+  assert.equal(pushed.length, 6);
 });
 
 test("a host without background in the hook payload checks the agent before notifying", async t => {

@@ -6,7 +6,7 @@ const { createTsModules } = require("./helpers/ts-modules.cjs");
 const modules = createTsModules();
 const load = path => modules.load(resolve(__dirname, "..", path));
 const { approvalActionPair, pendingApprovalFrom } = load("shared/pending-approvals.ts");
-const { respondToPendingApproval } = load("client/approval-actions.ts");
+const { inlineApprovalActionPair, respondToPendingApproval } = load("client/approval-actions.ts");
 
 const allow = { id: "allow_once", label: "Allow once", behavior: "allow" };
 const deny = { id: "deny", label: "Deny", behavior: "deny", variant: "danger" };
@@ -42,6 +42,21 @@ test("a tool request with malformed actions or no visible text is not eligible f
     { ...nativeRequest, actions: null }, { ...nativeRequest, description: " " }]) {
     const row = pendingApprovalFrom({ ...snapshot, pendingPermissions: [pending] });
     assert.equal(approvalActionPair(row.request), null);
+  }
+});
+
+test("only tools get inline actions, even when a non-tool request supplies a one-shot pair", async () => {
+  assert.equal(inlineApprovalActionPair(nativeRequest).hostDefaults, true);
+  assert.deepEqual(inlineApprovalActionPair(request), { allow, deny });
+  for (const kind of ["plan", "question", "mode", "other", undefined]) {
+    const noActions = { ...nativeRequest, kind };
+    assert.equal(approvalActionPair(noActions), null);
+    for (const actions of [undefined, null, [allow, deny]]) {
+      const pending = { ...noActions, actions };
+      assert.equal(inlineApprovalActionPair(pending), null);
+      const row = pendingApprovalFrom({ ...snapshot, pendingPermissions: [pending] });
+      assert.equal(await respondToPendingApproval({ ref: () => assert.fail("no response handle needed") }, row, "allow", true), false);
+    }
   }
 });
 
