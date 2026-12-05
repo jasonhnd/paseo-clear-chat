@@ -10,10 +10,11 @@ import { composerQueueAgent, noteComposerAnswerStatus, recheckUnconfirmedQueuedA
 import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
-import { areEnhancerPreferencesReady, useEnhancerPreferences } from "../preferences";
+import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { useLastDecisions } from "../last-decision";
-import { mapRecalledLetters } from "../../shared/decision-recall";
+import { mapRecalledLetters, normalizeRecallText } from "../../shared/decision-recall";
+import { pinnedOptionKey } from "../../shared/pinned-option";
 import { useDecisionsForAgent } from "../decisions-for-agent";
 import { ConversationDecisions } from "./conversation-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
@@ -1062,6 +1063,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       if (current?.set !== session.set || !isReachable(current) || (queue && !queue.isCurrent())) return;
       reuseOptionAnswer(agentId, index, recalled, at);
     } : undefined;
+    const pinnedText = preferences.pinnedOptionText;
+    const pinnedKey = pinnedOptionKey(pinnedText);
+    const pinnedMatches = pinnedKey ? question.options.filter(option => normalizeRecallText(option.text) === pinnedKey) : [];
+    const editablePinnedQuestion = () => {
+      const current = getOptionSessionAt(agentId, at);
+      if (disabled || mountedFocusKey.current !== cardKey || current?.set !== session.set || current.activeQuestion !== index
+        || !isReachable(current) || current.dismissed || current.superseded || current.readOnly || current.sending
+        || current.holdUntil !== null || (current.sendState !== "idle" && current.sendState !== "undone")
+        || (queue && !queue.isCurrent())) return null;
+      return current;
+    };
+    const pinAction = (id: string, text: string, onPress: () => void, accessibilityLabel?: string) => (
+      <Pressable key={id} {...focusProps(id)} testID={id} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+        onPress={onPress} style={[{ alignSelf: "flex-start", maxWidth: "100%", minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }, focusStyle(id)]}>
+        <Text style={{ ...muted, color: tokens.foreground, lineHeight: tokens.fs(17), fontWeight: "600" }}>{text}</Text>
+      </Pressable>
+    );
     const multiToggle = readOnly
       ? (multi ? <Text testID={measure ? undefined : "option-multi-flag"} style={muted}>{t("answerCard.multiple")}</Text> : null)
       : <Pressable {...focusProps("option-multi-toggle")} testID={measure ? undefined : "option-multi-toggle"} accessibilityRole="checkbox" accessibilityState={{ checked: multi, disabled }} accessibilityLabel={t("answerCard.multiple")} disabled={disabled} onPress={() => toggleMulti(agentId, index, at)} style={[{ minHeight: queue ? 44 : 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: multi ? tokens.accent : tokens.border, backgroundColor: multi ? tokens.accentBg : "transparent" }, focusStyle("option-multi-toggle")]}>
@@ -1083,6 +1101,28 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               tokens={tokens}
             />
           ) : null}
+          {pinnedMatches.length && pinnedText ? (
+            <View style={{ gap: 4 }}>
+              <Text testID={measure ? undefined : "option-pinned-hint"} selectable style={{ ...muted, lineHeight: tokens.fs(17) }}>
+                {t("answerCard.pinnedOptionHint", { text: pinnedText })}
+              </Text>
+              {!disabled ? <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 8 }}>
+                {pinnedMatches.filter(option => !chosenLetters.includes(option.letter)).map(({ letter }) => (
+                  pinAction(`option-pinned-select-${letter}`, t("answerCard.selectPinnedOption", { letter }), () => {
+                    const current = editablePinnedQuestion();
+                    if (!current || getEnhancerPreferences().pinnedOptionText !== pinnedText
+                      || choiceLetters(current.choices[index] ?? "").includes(letter)) return;
+                    choose(agentId, index, letter, at, false);
+                  })
+                ))}
+                {pinAction("option-unpin", t("answerCard.unpinOption"), () => {
+                  if (editablePinnedQuestion() && getEnhancerPreferences().pinnedOptionText === pinnedText) {
+                    void updateEnhancerPreferences({ pinnedOptionText: null });
+                  }
+                })}
+              </View> : null}
+            </View>
+          ) : null}
           {question.options.map(option => {
             const selected = chosenLetters.includes(option.letter);
             const [first, ...rest] = (display?.options[option.letter] ?? option.text).split("\n");
@@ -1101,9 +1141,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               {selected && !multi ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
             </>;
             const state = multi ? { checked: selected, disabled } : { selected, disabled };
-            return readOnly
-              ? <View key={option.letter} testID={measure ? undefined : `option-row-${option.letter}`} accessibilityState={multi ? { checked: selected, disabled: true } : { selected, disabled: true }} style={rowStyle}>{contents}</View>
-              : <Pressable key={option.letter} {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: plain })} disabled={disabled} onPress={event => {
+            const row = readOnly
+              ? <View testID={measure ? undefined : `option-row-${option.letter}`} accessibilityState={multi ? { checked: selected, disabled: true } : { selected, disabled: true }} style={rowStyle}>{contents}</View>
+              : <Pressable {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: plain })} disabled={disabled} onPress={event => {
                 if (Platform.OS === "web") {
                   const target = event?.target as unknown as Element | undefined;
                   if (isInlineLink(target)) return;
@@ -1117,6 +1157,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                 const keyboard = Platform.OS === "web" && !input?.pointerType && (!!input?.key || input?.detail === 0);
                 select(option.letter, keyboard);
               }} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
+            const pinKey = !disabled && selected && customConfirmed === undefined ? pinnedOptionKey(option.text) : null;
+            return <React.Fragment key={option.letter}>
+              {row}
+              {pinKey && pinKey !== pinnedKey ? pinAction(`option-pin-${option.letter}`, t("answerCard.pinOption"), () => {
+                const current = editablePinnedQuestion();
+                if (!current || current.customConfirmed[index] !== undefined
+                  || !choiceLetters(current.choices[index] ?? "").includes(option.letter)
+                  || pinnedOptionKey(getEnhancerPreferences().pinnedOptionText) === pinKey) return;
+                void updateEnhancerPreferences({ pinnedOptionText: option.text });
+              }, t("answerCard.pinOptionLabel", { letter: option.letter })) : null}
+            </React.Fragment>;
           })}
           {question.extraLetters?.length ? (
             <Text testID={measure ? undefined : "option-extra-letters"} style={muted}>

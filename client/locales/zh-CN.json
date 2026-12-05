@@ -225,6 +225,11 @@
     "lastTimeQuestion": "当时的原题",
     "lastTimeChosen": "你当时的选择：{{letter}}",
     "lastTimeUntitled": "未命名对话",
+    "pinOption": "固定此选项",
+    "pinOptionLabel": "固定选项 {{letter}}",
+    "pinnedOptionHint": "已固定：{{text}}",
+    "selectPinnedOption": "选中 {{letter}}",
+    "unpinOption": "取消固定",
     "decisions": {
       "title": "本对话已定",
       "summary": "本对话已定：{{items}}",

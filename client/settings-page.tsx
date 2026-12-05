@@ -10,6 +10,7 @@ import { openLink } from "./components/open-link";
 import { radius, buildThemeTokens, type ExtendedThemeTokens } from "./components/theme-tokens";
 import {
   TEXT_SIZE_OPTIONS,
+  getEnhancerPreferences,
   retryEnhancerPreferences,
   updateEnhancerPreferences,
   useEnhancerPreferences,
@@ -351,6 +352,18 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           tokens={tokens}
           first={false}
         />
+        {preferences.pinnedOptionText ? <View style={[styles.row, { borderTopColor: tokens.borderSubtle }]}>
+          <Text selectable style={rowTypography(tokens).description}>
+            {t("answerCard.pinnedOptionHint", { text: preferences.pinnedOptionText })}
+          </Text>
+          <Pressable testID="settings-unpin-option" accessibilityRole="button" onPress={() => {
+            if (getEnhancerPreferences().pinnedOptionText === preferences.pinnedOptionText) {
+              void updateEnhancerPreferences({ pinnedOptionText: null });
+            }
+          }} style={[styles.textSizeOption, { alignSelf: "flex-start", borderColor: tokens.border, backgroundColor: tokens.surface1 }]}>
+            <Text style={rowTypography(tokens).title}>{t("answerCard.unpinOption")}</Text>
+          </Pressable>
+        </View> : null}
         <ToggleRow
           title={t("settings.projectDecisions.label")}
           description={t("settings.projectDecisions.description")}

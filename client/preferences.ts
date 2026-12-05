@@ -99,6 +99,7 @@ export interface EnhancerPreferences {
   showAnswerReceipt: boolean;
   /** Add "Last time (date, conversation): B — option" under a repeated question. */
   showLastDecision: boolean;
+  pinnedOptionText: string | null;
   /** Let the agent call one read-only tool that lists this project's earlier decisions. */
   allowProjectDecisionLookup: boolean;
   /** One Paseo notification when a reply asks lettered questions. */
@@ -159,6 +160,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   cardIntroSeen: false,
   showAnswerReceipt: true,
   showLastDecision: true,
+  pinnedOptionText: null,
   allowProjectDecisionLookup: true,
   showQuestionNotifications: true,
   showApprovalNotifications: false,
@@ -216,6 +218,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     const valid: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
+      if (key === "pinnedOptionText") continue;
       if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showApprovalNotifications", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;

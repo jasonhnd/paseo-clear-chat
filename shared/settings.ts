@@ -1,6 +1,7 @@
 import { defineSettings, settingsRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { answerMessageIdSchema, answerTurnOutcomeSchema } from "./answer-outcome";
+import { pinnedOptionKey } from "./pinned-option";
 
 export const customAccentSchema = z.string().trim()
   .regex(/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i, "Enter a HEX colour as #RGB or #RRGGBB.")
@@ -45,6 +46,8 @@ export const preferenceOverridesSchema = z.object({
   showAnswerReceipt: z.boolean().optional(),
   /** The "last time you answered this" line on an answer card; on unless stored off. */
   showLastDecision: z.boolean().optional(),
+  /** One full option sentence for this host, or null when unpinned. */
+  pinnedOptionText: z.string().refine(text => pinnedOptionKey(text) !== null).nullable().optional().catch(null),
   /** Let the agent call the read-only project-decisions tool; on unless stored off. */
   allowProjectDecisionLookup: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
