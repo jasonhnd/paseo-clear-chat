@@ -105,6 +105,7 @@ export interface EnhancerPreferences {
   /** One Paseo notification when a reply asks lettered questions. */
   showQuestionNotifications: boolean;
   showApprovalNotifications: boolean;
+  approvalNotificationHintSeen: boolean;
   /** Counts of waiting questions on workspace rows and on the "What I said" row. */
   showUnansweredCounts: boolean;
   /** Use compact rows for confirmed, plain card sends in What I said. */
@@ -164,6 +165,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   allowProjectDecisionLookup: true,
   showQuestionNotifications: true,
   showApprovalNotifications: false,
+  approvalNotificationHintSeen: false,
   showUnansweredCounts: true,
   foldAnswerCardAnswers: true,
   showAnswerContext: true,
@@ -219,7 +221,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
       if (key === "pinnedOptionText") continue;
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showApprovalNotifications", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showApprovalNotifications", "approvalNotificationHintSeen", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }

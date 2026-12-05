@@ -288,6 +288,8 @@
       "approvalQuestion": "问题待回答",
       "approvalMode": "模式切换待处理",
       "approvalWaitUnknown": "等待时间未知",
+      "approvalNotificationHint": "审批默认不通知。要响，去设置里打开。",
+      "approvalNotificationHintDismiss": "关闭审批通知提示",
       "approvalLeadMayHandle": "主助手可能会处理此请求",
       "approvalDetails": "审批详情",
       "approvalAllow": "仅允许一次",

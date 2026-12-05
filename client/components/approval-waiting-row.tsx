@@ -16,10 +16,11 @@ interface Props {
   waitLong: boolean;
   agents?: ApprovalAgents;
   openAgent?: (id: string) => void;
+  notificationHint?: { openSettings?: () => void; dismiss: () => void };
   refresh(): Promise<void>;
 }
 
-export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, waitLong, agents, openAgent, refresh }: Props) {
+export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, waitLong, agents, openAgent, notificationHint, refresh }: Props) {
   const { agentId, request, parent, parentRunning } = row;
   const [expanded, setExpanded] = React.useState(false);
   const [confirm, setConfirm] = React.useState<ApprovalAction["behavior"] | null>(null);
@@ -88,6 +89,26 @@ export function ApprovalWaitingRow({ row, depth, t, tokens, compact, waitText, w
           </Pressable>
         ) : null}
       </View>
+      {notificationHint ? (
+        <View testID="my-messages-approval-notification-hint" style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {notificationHint.openSettings ? (
+            <Pressable testID="my-messages-approval-notification-settings" accessibilityRole="link"
+              onPress={notificationHint.openSettings} style={{ flex: 1, minWidth: 0 }}>
+              <Text style={{ ...small, color: tokens.accent, textDecorationLine: "underline" }}>
+                {t("myMessages.unanswered.approvalNotificationHint")}
+              </Text>
+            </Pressable>
+          ) : (
+            <Text style={{ ...small, flex: 1, minWidth: 0 }}>{t("myMessages.unanswered.approvalNotificationHint")}</Text>
+          )}
+          <Pressable testID="my-messages-approval-notification-dismiss" accessibilityRole="button"
+            accessibilityLabel={t("myMessages.unanswered.approvalNotificationHintDismiss")}
+            onPress={notificationHint.dismiss} style={{ alignItems: "center", justifyContent: "center",
+              minWidth: compact ? 44 : 24, minHeight: compact ? 44 : 24 }}>
+            <Text style={muted}>×</Text>
+          </Pressable>
+        </View>
+      ) : null}
       {expanded && request ? (
         <View testID="my-messages-approval-details" style={{ gap: 7 }}>
           {[...new Set(texts)].map((text, index) => <Text key={index} selectable style={body}>{text}</Text>)}

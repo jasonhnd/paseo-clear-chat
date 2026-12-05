@@ -36,6 +36,7 @@ import { decisionRecallRpc } from "./shared/decision-recall";
 import { setDecisionsForAgentReader } from "./client/decisions-for-agent";
 import { decisionsForAgentRpc } from "./shared/decisions-for-agent";
 import { ANSWER_QUEUE_SCREEN_ID } from "./shared/answer-queue";
+import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 
 /**
@@ -181,7 +182,7 @@ function registerClient(client: PluginClientContext) {
   });
 
   client.addSettingsScreen({
-    id: "chat-presentation",
+    id: PRESENTATION_SETTINGS_SCREEN_ID,
     title: messages.message("settings.title"),
     icon: "Blocks",
     Component: ClearChatSettingsPage,

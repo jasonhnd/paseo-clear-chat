@@ -4,6 +4,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ANSWER_QUEUE_SCREEN_ID } from "../shared/answer-queue";
 import { historyDayRpc, historyDaysRpc } from "../shared/history-rpc";
 import { historySearchRpc } from "../shared/history-search";
+import { PRESENTATION_SETTINGS_SCREEN_ID } from "../shared/settings";
 import { historyUnansweredRpc } from "../shared/unanswered-questions";
 import { createHistorySource } from "./history-source";
 import { UnansweredSidebarCount } from "./components/unanswered-badges";
@@ -27,7 +28,7 @@ export function MyMessagesSidebarItem({ openScreen, currentScreen, theme }: Plug
   );
 }
 
-export function registerMyMessagesScreen(client: Partial<Pick<PluginClientContext, "addScreen" | "addSidebarHeaderItem" | "openScreen">> & MyMessagesComposerHost) {
+export function registerMyMessagesScreen(client: Partial<Pick<PluginClientContext, "addScreen" | "addSidebarHeaderItem" | "openScreen" | "openSettings">> & MyMessagesComposerHost) {
   if (typeof client.addScreen !== "function" || typeof client.addSidebarHeaderItem !== "function") {
     if (!warnedMissingApis) {
       warnedMissingApis = true;
@@ -42,6 +43,9 @@ export function registerMyMessagesScreen(client: Partial<Pick<PluginClientContex
   const openAnswerQueue = typeof client.openScreen === "function"
     ? () => client.openScreen!({ screenId: ANSWER_QUEUE_SCREEN_ID })
     : undefined;
+  const openApprovalSettings = typeof client.openSettings === "function"
+    ? () => client.openSettings!(PRESENTATION_SETTINGS_SCREEN_ID)
+    : undefined;
 
   function Screen(props: PluginScreenProps) {
     const days = useRpc(historyDaysRpc);
@@ -52,7 +56,8 @@ export function registerMyMessagesScreen(client: Partial<Pick<PluginClientContex
       () => createHistorySource({ days, day, search, unanswered }),
       [days, day, search, unanswered],
     );
-    return <MyMessagesScreen {...props} feed={feed} calendarFeed={calendarFeed} history={history} composerHost={client} openAnswerQueue={openAnswerQueue} />;
+    return <MyMessagesScreen {...props} feed={feed} calendarFeed={calendarFeed} history={history} composerHost={client}
+      openAnswerQueue={openAnswerQueue} openApprovalSettings={openApprovalSettings} />;
   }
 
   const removeScreen = client.addScreen({

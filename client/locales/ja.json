@@ -288,6 +288,8 @@
       "approvalQuestion": "質問への回答待ち",
       "approvalMode": "モード変更の対応待ち",
       "approvalWaitUnknown": "待ち時間不明",
+      "approvalNotificationHint": "承認リクエストの通知は初期設定ではオフです。設定でオンにできます。",
+      "approvalNotificationHintDismiss": "承認通知のヒントを閉じる",
       "approvalLeadMayHandle": "リードエージェントが対応する可能性があります",
       "approvalDetails": "承認の詳細",
       "approvalAllow": "今回のみ許可",

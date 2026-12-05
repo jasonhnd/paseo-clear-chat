@@ -20,9 +20,11 @@ import {
   subscribeOptionSession,
 } from "../option-session";
 import {
+  areEnhancerPreferencesReady,
   getEnhancerPreferences,
   snoozeQuestionNudges,
   subscribeEnhancerPreferences,
+  updateEnhancerPreferences,
 } from "../preferences";
 import { localDateKey } from "../../shared/local-day";
 import type { Translate } from "../translation";
@@ -149,13 +151,16 @@ export interface MyMessagesUnansweredProps {
   /** Opens the conversation; the caller supplies the same opener the day rows use. */
   openAgent?: (agentId: string) => void;
   approvalAgents?: ApprovalAgents;
+  openApprovalSettings?: () => void;
   /** Fallback when the host has no navigation: copy the first question's full title. */
   onCopyFallback?: (text: string) => void;
   /** The current day's already-loaded decision list, if the week view has it. */
   handoffDay?: DecisionWeekDay;
 }
 
-export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCopyFallback, approvalAgents, handoffDay }: MyMessagesUnansweredProps) {
+export function MyMessagesUnanswered({
+  feed, tokens, t, compact, openAgent, onCopyFallback, approvalAgents, openApprovalSettings, handoffDay,
+}: MyMessagesUnansweredProps) {
   const [snapshot, setSnapshot] = React.useState<UnansweredSnapshot>(() => emptyUnansweredSnapshot());
   const [open, setOpen] = React.useState(true);
   const [showAll, setShowAll] = React.useState(false);
@@ -164,10 +169,10 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   const [now, setNow] = React.useState(() => nowMs());
   const hadRows = React.useRef(false);
   // Any answer-card change (draft, dismissal, countdown, send) re-renders the block at once;
-  // the version is the cached snapshot `useSyncExternalStore` compares. A snooze is also a
-  // preference change, so the row label follows it without waiting for the next poll.
+  // the version is the cached snapshot `useSyncExternalStore` compares. Preference changes
+  // also reach the rows without waiting for the next poll.
   React.useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
-  React.useSyncExternalStore(subscribeEnhancerPreferences, getEnhancerPreferences, getEnhancerPreferences);
+  const preferences = React.useSyncExternalStore(subscribeEnhancerPreferences, getEnhancerPreferences, getEnhancerPreferences);
 
   React.useEffect(() => {
     const session = feed.mount({ publish: setSnapshot });
@@ -329,9 +334,13 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
   // expanding never draws the parent twice.
   const display = combinedUnansweredEntries(rows, approvals);
   const shown = showAll ? display : display.slice(0, UNANSWERED_VISIBLE_ROWS);
+  const firstHintRow = areEnhancerPreferencesReady() && preferences.showApprovalNotifications === false
+    && preferences.approvalNotificationHintSeen === false
+    ? shown.find(entry => entry.kind === "approval")
+    : undefined;
   const hiddenCount = display.slice(shown.length).filter(isCountedEntry).length;
   const today = localDateKey(displayNow);
-  const snoozes = getEnhancerPreferences().questionNudgeSnoozes ?? [];
+  const snoozes = preferences.questionNudgeSnoozes ?? [];
   const title = approvals.length > 0
     ? t("myMessages.unanswered.waiting", { count: waitingIds.size })
     : rows.length === 1
@@ -383,7 +392,11 @@ export function MyMessagesUnanswered({ feed, tokens, t, compact, openAgent, onCo
                 return <ApprovalWaitingRow key={JSON.stringify([agentId, request?.id])} row={entry.row} depth={entry.depth}
                   t={t} tokens={tokens} compact={compact} waitText={waitText}
                   waitLong={since !== null && waitIsLong(since, displayNow)}
-                  openAgent={openAgent} agents={approvalAgents} refresh={() => feed.refresh?.() ?? Promise.resolve()} />;
+                  openAgent={openAgent} agents={approvalAgents} refresh={() => feed.refresh?.() ?? Promise.resolve()}
+                  notificationHint={entry === firstHintRow ? {
+                    openSettings: openApprovalSettings,
+                    dismiss: () => { void updateEnhancerPreferences({ approvalNotificationHintSeen: true }); },
+                  } : undefined} />;
               }
               const { agentId, title, depth } = entry;
               const name = title?.trim() ? title : t("myMessages.screenUntitled");
