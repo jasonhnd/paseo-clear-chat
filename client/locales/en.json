@@ -229,6 +229,8 @@
       "title": "Decided here",
       "summary": "Decided here: {{items}}",
       "open": "View decisions in this conversation",
+      "filter": "Filter decisions",
+      "noMatches": "No matching decisions",
       "unknownQuestion": "Question unavailable"
     }
   },

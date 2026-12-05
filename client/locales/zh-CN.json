@@ -229,6 +229,8 @@
       "title": "本对话已定",
       "summary": "本对话已定：{{items}}",
       "open": "查看本对话已定的内容",
+      "filter": "筛选决定",
+      "noMatches": "没有匹配的决定",
       "unknownQuestion": "原题不可用"
     }
   },

@@ -122,6 +122,8 @@ Known limits: the ledger is filled by a background scan, so an answer sent a mom
 
 The context area gets one line for up to three short choices and a count of the rest. Pressing it opens a host modal with a scrolling list of dates, questions and choices, without taking space from the question body. On a compact layout the line grows to the host's 44-point touch height. If the line disappears, the list closes and stops blocking answer shortcuts. The line belongs to the context area, so turning the context switch off hides it. No rows or an unavailable RPC leave the card unchanged.
 
+The filter above the list checks for a substring in each loaded decision's question or chosen option text using `normalizeRecallText`. A query needs two characters after trimming and after normalization. The filter starts empty each time the list opens and does not make a new request or change how the "last time" hint matches. Decision rows remain display only.
+
 ## Project structure
 
 ```text
