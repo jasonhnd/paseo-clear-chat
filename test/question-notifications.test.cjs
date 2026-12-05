@@ -117,10 +117,15 @@ function clock(at = START) {
   };
 }
 
-/** Let the pending work run until `ready()` holds; fail the test if it never does. */
-async function until(ready) {
-  for (let tick = 0; tick < 500 && !ready(); tick += 1) {
-    await new Promise(resolveTick => setImmediate(resolveTick));
+/**
+ * Let the pending work run until `ready()` holds; fail the test if it never does.
+ * Bounded by time, not by a tick count: file I/O resolves on the thread pool, and on a busy
+ * machine a fixed number of event-loop turns can pass before a read or write completes.
+ */
+async function until(ready, limitMs = 5000) {
+  const stopAt = Date.now() + limitMs;
+  for (let tick = 0; !ready() && Date.now() < stopAt; tick += 1) {
+    await new Promise(resolveTick => (tick < 500 ? setImmediate(resolveTick) : setTimeout(resolveTick, 1)));
   }
   assert.equal(ready(), true, "the fixture reached the expected point");
 }
@@ -1768,9 +1773,7 @@ test("rule 10: a stop during the identity flush sends nothing and the reply surv
     },
   });
   const running = instance.runOnce();
-  for (let tick = 0; tick < 200 && !writerEntered; tick += 1) {
-    await new Promise(resolveTick => setImmediate(resolveTick));
-  }
+  await until(() => writerEntered);
   assert.equal(writerEntered, true, "the identity write started");
   instance.stop();
   release();
