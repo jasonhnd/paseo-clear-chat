@@ -132,7 +132,7 @@ test("the strip says Sent after the send and Picked up when the agent starts wor
   assert.equal(f.label(f.live()[0]), "Sent");
   let tree = f.draw();
   assert.equal(statusText(f, tree), "Sent");
-  assert.equal(byId(f.h, tree, "option-card"), undefined, "the strip never opens the answer card");
+  assert.ok(byId(f.h, tree, "option-followup-add-note"), "the strip opens the answered card");
 
   f.agents.a.status = "running";
   const pickedAt = f.clock.now() + 30_000;
@@ -144,7 +144,7 @@ test("the strip says Sent after the send and Picked up when the agent starts wor
 
   f.clock.tick(10_000);
   await f.controller.refresh();
-  assert.equal(f.live().length, 0, "a pickup note has ten seconds and then goes");
+  assert.equal(f.label(f.live()[0]), "Answered", "the pickup note has ten seconds and then gives way to the card");
   assert.equal(f.receipt.__answerReceiptTimerCount(), 0);
 });
 
@@ -219,14 +219,15 @@ test("the close control dismisses the strip for that card, and switching away do
   assert.ok(close);
   close.props.onPress();
   await f.controller.refresh();
-  assert.equal(f.live().length, 0, "close removes the strip");
+  assert.equal(byId(f.h, f.draw(), "option-receipt"), undefined, "close removes the receipt");
+  assert.equal(f.label(f.live()[0]), "Answered");
 
   f.focusState.current = { workspaceId: "w1", agentId: "b" };
   await f.controller.refresh();
   assert.equal(f.live().length, 0, "b has no receipt of its own");
   f.focusState.current = { workspaceId: "w1", agentId: "a" };
   await f.controller.refresh();
-  assert.equal(f.live().length, 0, "a closed receipt stays closed");
+  assert.equal(byId(f.h, f.draw(), "option-receipt"), undefined, "a closed receipt stays closed");
 });
 
 test("a newer answer card takes the pill back from the receipt", async t => {
@@ -248,7 +249,7 @@ test("a later reply never leaves a stale Sent strip", async t => {
   assert.equal(f.live().length, 1);
   f.s.publishAssistantReply("a", { at: 20, text: "Done." });
   await f.controller.refresh();
-  assert.equal(f.live().length, 0, "a newer reply cannot keep saying Sent");
+  assert.equal(f.label(f.live()[0]), "Answered", "a newer prose reply cannot keep saying Sent");
 });
 
 test("the setting is on by default and off hides the receipt and stops tracking", async t => {
@@ -261,7 +262,8 @@ test("the setting is on by default and off hides the receipt and stops tracking"
 
   const f = fixture(t, { showReceipt: false });
   await send(f);
-  assert.equal(f.live().length, 0, "switched off, a sent card leaves no button");
+  assert.equal(f.label(f.live()[0]), "Answered", "the card remains accessible without a receipt");
+  assert.equal(byId(f.h, f.draw(), "option-receipt"), undefined);
   assert.equal(f.receipt.__answerReceiptTrackingCount(), 0);
   assert.equal(f.receipt.__answerReceiptTimerCount(), 0);
 });
@@ -351,7 +353,7 @@ test("file names do not change the composer receipt copy or the pickup timer", a
   assert.match(statusText(f, f.draw()), /^Picked up at /);
   f.clock.tick(1);
   await f.controller.refresh();
-  assert.equal(f.live().length, 0);
+  assert.equal(byId(f.h, f.draw(), "option-receipt"), undefined);
 
   deliver(f, terminal("completed", { filePaths: ["src/one.ts", "src/two.ts"] }));
   await f.controller.refresh();
@@ -412,7 +414,7 @@ test("the terminal receipt returns after pickup fades and survives a reload", as
   await f.controller.refresh();
   f.clock.tick(10_000);
   await f.controller.refresh();
-  assert.equal(f.live().length, 0);
+  assert.equal(byId(f.h, f.draw(), "option-receipt"), undefined);
 
   deliver(f, terminal("completed"));
   f.s.publishAssistantReply("a", { at: 20, text: "A later reply with no questions." });
@@ -471,7 +473,7 @@ test("outcomes respect dismissal, newer cards and the receipt setting", async t 
   byId(dismissed.h, dismissed.draw(), "option-receipt-close").props.onPress();
   deliver(dismissed, terminal("completed"));
   await dismissed.controller.refresh();
-  assert.equal(dismissed.live().length, 0);
+  assert.equal(byId(dismissed.h, dismissed.draw(), "option-receipt"), undefined);
 
   const replaced = fixture(t, { trackOutcome: true });
   await send(replaced);
@@ -484,7 +486,7 @@ test("outcomes respect dismissal, newer cards and the receipt setting", async t 
   const disabled = fixture(t, { trackOutcome: true, showReceipt: false });
   await send(disabled);
   assert.equal(disabled.s.getOptionSessionAt("a", 10).sentMessageId, undefined);
-  assert.equal(disabled.live().length, 0);
+  assert.equal(byId(disabled.h, disabled.draw(), "option-receipt"), undefined);
 });
 
 test("long, silent work still reports only a lack of new activity", async t => {

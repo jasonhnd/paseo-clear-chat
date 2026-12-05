@@ -6,7 +6,7 @@ import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import { currentAnswerCard, useCurrentAnswerCard } from "../answer-feed";
 import { answerCardHiddenWhileAgentRuns, useCurrentPillCard } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
-import { composerQueueAgent, getOptionSessionAt, useLatestSentAnswer, useOptionSession } from "../option-session";
+import { composerQueueAgent, getOptionSessionAt, latestAssistantReplyAt, useAnswerFollowupAvailable, useLatestSentAnswer, useOptionSession } from "../option-session";
 import { messages } from "../messages";
 import { useEnhancerPreferences } from "../preferences";
 import { dismissAnswerReceipt, formatReceiptTime, useAnswerReceipt, type AnswerReceipt } from "../answer-receipt";
@@ -23,9 +23,8 @@ const useComposers = (pluginClient as unknown as { useComposers?: (selector: { a
 /**
  * The receipt panel opened from the strip that replaced the answer button.
  *
- * It never draws the card: the answer is already sent. The quiet state offers the
- * conversation, and every state can be closed. A narrow panel wraps the line instead of
- * widening the composer row.
+ * The quiet state offers the conversation, and every state can be closed.
+ * A narrow panel wraps the line instead of widening the composer row.
  */
 function AnswerReceiptPanel({ agentId, at, receipt, tokens, close }: {
   agentId: string;
@@ -105,6 +104,12 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
   const preferences = useEnhancerPreferences();
   const receiptAt = useLatestSentAnswer(agentId ?? "");
   const receipt = useAnswerReceipt(agentId ?? "", receiptAt ?? -1);
+  const latestReply = latestAssistantReplyAt(agentId ?? "");
+  const showReceipt = preferences.showAnswerReceipt !== false && !!receipt
+    && !(receipt.phase === "sent" && latestReply !== null && latestReply > receiptAt!);
+  const canFollowUp = useAnswerFollowupAvailable(agentId ?? "", receiptAt ?? -1, status);
+  const answeredAt = canFollowUp ? receiptAt : null;
+  const answered = useOptionSession(agentId ?? "", answeredAt ?? -1);
   const tokens = React.useMemo(() => buildThemeTokens(props.theme.colors, preferences), [props.theme, preferences]);
   const finished = keptAt !== undefined && (!session || session.dismissed || session.sendState === "sent");
   const keptEditable = keptAt !== undefined && !!session && !finished && !session.superseded
@@ -126,9 +131,11 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
   if (kept && keptAt === undefined) setKept(null);
   if (!agentId || closeForNext) return null;
   if (!newest && !keptEditable && newerAt === undefined) {
-    if (finished) setKept(null);
-    if (!receipt || preferences.showAnswerReceipt === false) return null;
-    return <AnswerReceiptPanel agentId={agentId} at={receiptAt!} receipt={receipt} tokens={tokens} close={props.close} />;
+    if (finished && answeredAt !== keptAt) setKept(null);
+    return <>
+      {showReceipt && !answered?.postSend ? <AnswerReceiptPanel agentId={agentId} at={receiptAt!} receipt={receipt} tokens={tokens} close={props.close} /> : null}
+      {answeredAt !== null ? <OptionCard key={answeredAt} agentId={agentId} at={answeredAt} tokens={tokens} surface="popover" compact={compact} onClose={props.close} /> : null}
+    </>;
   }
   if (answerCardHiddenWhileAgentRuns(newestSession, status, queueSupported) || answerCardHiddenWhileAgentRuns(session, status, queueSupported)) {
     return <Text testID="option-pill-waiting" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), paddingVertical: 8 }}>{t("answerCard.waitingForReply")}</Text>;

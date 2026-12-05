@@ -234,7 +234,8 @@ test("failed sends remain retryable; successful sends leave a read-only card", a
   s.setOptionSender(async (agent, answer) => { calls.push([agent, answer]); });
   byId(h, draw(), "option-send").props.onPress(); await flush();
   assert.deepEqual(calls, [["a", "1B 2A"], ["a", "1B 2A"]]);
-  assert.equal(byId(h, draw(), "option-card").props.accessibilityState.disabled, true);
+  assert.equal(byId(h, draw(), "option-row-B").props.accessibilityState.disabled, true);
+  assert.equal(byId(h, draw(), "option-send"), undefined);
   assert.equal(h.text(byId(h, draw(), "option-answered")), "Answered in the chat: 1B 2A");
 });
 
