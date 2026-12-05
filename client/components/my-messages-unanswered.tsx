@@ -357,7 +357,9 @@ export function MyMessagesUnanswered({
   const shown = showAll ? display : display.slice(0, UNANSWERED_VISIBLE_ROWS);
   const firstHintRow = areEnhancerPreferencesReady() && preferences.showApprovalNotifications === false
     && preferences.approvalNotificationHintSeen === false
-    ? shown.find(entry => entry.kind === "approval")
+    // A host-native question never sends this plugin's approval notification, so turning
+    // the setting on would not change it; keep the hint for a request it would announce.
+    ? shown.find(entry => entry.kind === "approval" && entry.row.request?.kind !== "question")
     : undefined;
   const hiddenCount = display.slice(shown.length).filter(isCountedEntry).length;
   const title = approvals.length > 0

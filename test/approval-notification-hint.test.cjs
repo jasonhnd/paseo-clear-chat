@@ -183,6 +183,24 @@ test("question rows never show the hint, and a folded-away approval gets it when
   assert.equal(f.one(LINK), undefined, "a non-callable capability stays plain text");
 });
 
+test("a host question request never carries the hint; the first request that would notify does", async t => {
+  const asking = (agentId, title, since) => ({
+    ...approval(agentId, title, since), request: { id: `${agentId}-request`, kind: "question", title: "Choose a release channel" },
+  });
+  const onlyQuestions = fixture(t, { permissions: [asking("ask-new", "Release plan", NOW - 30_000), asking("ask-old", "Deploy check", NOW - 60_000)] });
+  await onlyQuestions.ready();
+  assert.equal(onlyQuestions.all(APPROVAL).length, 2);
+  assert.equal(onlyQuestions.one(HINT), undefined);
+
+  const mixed = fixture(t, { permissions: [approval("tool", "Tool request", NOW - 30_000), asking("ask", "Release plan", NOW - 60_000)] });
+  await mixed.ready();
+  const waiting = mixed.one("my-messages-status-waiting");
+  assert.equal(mixed.all(HINT, waiting).length, 1);
+  const [row] = mixed.h.nodes(waiting, node => Array.isArray(node.props.children)
+    && node.props.children.some(child => child?.props?.testID === HINT));
+  assert.match(mixed.h.text(mixed.one(APPROVAL, row)), /Tool request/);
+});
+
 test("the approval notification hint is absent from the answer card and queue", async t => {
   const f = fixture(t);
   await f.ready();
