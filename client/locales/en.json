@@ -9,6 +9,7 @@
     "hideList": "Waiting ({{count}}) ▴",
     "loading": "Looking for questions…",
     "loadingCard": "Loading questions…",
+    "keyboardHint": "J / K to switch cards. Press an option’s letter to choose it.",
     "empty": "No questions waiting.",
     "allSkipped": "You skipped {{count}} questions",
     "oneSkipped": "You skipped 1 question",

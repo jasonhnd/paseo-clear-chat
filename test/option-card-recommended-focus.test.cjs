@@ -37,6 +37,20 @@ test("opening the panel focuses the first option when none is recommended", asyn
   assert.deepEqual(focused, [['[data-testid="option-row-A"]', { preventScroll: true }]]);
 });
 
+test("the popover keeps its opening focus when the composer has focus", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { h, Card } = fixture(t, reply);
+  const focused = [];
+  const input = { isContentEditable: true };
+  const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface: "popover" } });
+  byId(h, tree, "option-card").props.ref({
+    ownerDocument: { activeElement: input },
+    querySelector: selector => ({ focus: options => focused.push([selector, options]) }),
+  });
+  t.mock.timers.tick(0);
+  assert.deepEqual(focused, [['[data-testid="option-row-A"]', { preventScroll: true }]]);
+});
+
 for (const state of ["read-only", "empty options", "sending", "checking a restored send", "on hold"]) {
   test(`opening the panel does not focus an option when ${state}`, async t => {
     const { h, s, Card } = fixture(t, reply);

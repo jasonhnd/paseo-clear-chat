@@ -74,6 +74,7 @@ async function fixture(t, options = {}) {
   };
   const h = createToolHarness("web", {
     agents, preferences: { sendHold: true }, locale: options.locale ?? "en",
+    globals: options.globals,
     storeRedraw: options.storeRedraw,
     ui: { Icon: props => ({ type: "SDK.Icon", props }) },
     ...(options.noPanel ? {} : { addAgentPanel(value) {
@@ -141,6 +142,81 @@ async function fixture(t, options = {}) {
     hydrateLayout() { layoutHydrated = true; },
     restoreTab() { return layout.open({ panelId: panel.id, params: { agentId: shown } }); },
   };
+}
+
+function dockFocusProbe(f, document) {
+  const focused = [];
+  const draw = () => {
+    const tree = f.drawPanel();
+    const tabId = f.tab.id;
+    f.byId(tree, "option-card").props.ref({
+      ownerDocument: document,
+      querySelector(selector) {
+        const id = /^\[data-testid="([^"]+)"\]$/.exec(selector)?.[1];
+        if (!f.byId(tree, id)) return null;
+        return { focus(options) { focused.push([tabId, id, options]); } };
+      },
+    });
+  };
+  return { draw, focused };
+}
+
+test("each dock opening focuses its recommended option once across redraws and remounts", async t => {
+  const document = { activeElement: null };
+  const f = await fixture(t, { globals: { document }, reply: `${reply}\n\nRecommended: 1B` });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const probe = dockFocusProbe(f, document);
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  const first = f.tab.id;
+  probe.draw();
+  t.mock.timers.tick(0);
+  probe.draw();
+  t.mock.timers.tick(0);
+  f.h.unmount();
+  probe.draw();
+  t.mock.timers.tick(0);
+  const expected = id => [id, "option-row-B", { preventScroll: true }];
+  assert.deepEqual(probe.focused, [expected(first)]);
+
+  f.closePanel();
+  f.publish("a", f.at + 1);
+  await settle();
+  f.drawIcon();
+  assert.notEqual(f.tab.id, first);
+  probe.draw();
+  t.mock.timers.tick(0);
+  assert.deepEqual(probe.focused, [expected(first), expected(f.tab.id)]);
+});
+
+for (const [label, editor, beforeOpen] of [
+  ["a textarea held focus at open", { closest: selector => selector.includes("textarea") ? {} : null }, true],
+  ["an editable composer takes focus before the handoff", { isContentEditable: true }, false],
+]) {
+  test(`the dock skips its opening focus when ${label}`, async t => {
+    const document = { activeElement: beforeOpen ? editor : null };
+    const f = await fixture(t, { globals: { document } });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const probe = dockFocusProbe(f, document);
+    f.byId(f.drawPopover(), "option-dock").props.onPress();
+    // Exercise both the focus captured before the host opens the tab and the live focus check.
+    document.activeElement = beforeOpen ? null : editor;
+    probe.draw();
+    t.mock.timers.tick(0);
+    assert.equal(document.activeElement, beforeOpen ? null : editor);
+    document.activeElement = null;
+    f.h.unmount();
+    probe.draw();
+    t.mock.timers.tick(0);
+    assert.deepEqual(probe.focused, []);
+
+    f.closePanel();
+    f.publish("a", f.at + 1);
+    await settle();
+    f.drawIcon();
+    probe.draw();
+    t.mock.timers.tick(0);
+    assert.deepEqual(probe.focused, [[f.tab.id, "option-row-A", { preventScroll: true }]]);
+  });
 }
 
 test("a wide card opts in once and the side panel shares the existing answer draft", async t => {

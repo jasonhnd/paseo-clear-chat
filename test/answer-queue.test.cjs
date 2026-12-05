@@ -94,6 +94,117 @@ function fixture(t, options = {}) {
   return { h, state, reads, refs, sends, sendOptions, scans, session, one, all, press, settle, updateAgent, listRows, rowTitles, pick, key };
 }
 
+function queueFocusProbe(q, document = { visibilityState: "visible", activeElement: null }) {
+  const focused = [];
+  const attach = (tree, title, visibility = {}) => {
+    const card = q.one("option-card", tree);
+    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send)$/.test(node.props.testID ?? "")).map(({ props }) => {
+      const id = props.testID;
+      const element = {
+        getAttribute: name => name === "data-testid" ? id : null,
+        closest: selector => selector === '[data-testid^="option-row-"]' && id.startsWith("option-row-") ? element : null,
+        matches: () => !!props.disabled,
+        focus(options) { document.activeElement = element; focused.push([title, id, options]); },
+      };
+      return [`[data-testid="${id}"]`, element];
+    }));
+    card.props.ref({ ownerDocument: document, querySelector: selector => nodes.get(selector) ?? null, ...visibility });
+  };
+  const key = (value, overrides = {}) => {
+    let stopped = false;
+    const event = {
+      key: value, nativeEvent: {}, target: document.activeElement, currentTarget: {}, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; }, stopPropagation() { stopped = true; }, ...overrides,
+    };
+    if (event.target?.getAttribute) q.one("option-card").props.onKeyDown(event);
+    if (!stopped) q.one("answer-queue").props.onKeyDown(event);
+    return event.defaultPrevented;
+  };
+  return { attach, focused, key };
+}
+
+for (const [label, text, letter] of [
+  ["recommended option", "1) Pick one?\nA. Ship\nB. Wait\n\nRecommended: B", "B"],
+  ["first option when there is no recommendation", "1) Pick one?\nA. Ship\nB. Wait\n\nReply with a letter.", "A"],
+]) {
+  test(`a card in the visible queue focuses its ${label} without refocusing on redraw`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const q = fixture(t, { compact: false, platform: "web", reply: text, textScale: 1.3 });
+    const probe = queueFocusProbe(q);
+    const tree = await q.settle();
+    probe.attach(tree, amber.title);
+    assert.equal(q.one("answer-queue-keyboard-hint", tree).props.style.fontSize, q.h.tokens.fs(13));
+    assert.deepEqual(probe.focused, [], "focus waits until the new card has committed");
+    t.mock.timers.tick(0);
+    probe.attach(await q.settle(), amber.title);
+    t.mock.timers.tick(0);
+    assert.deepEqual(probe.focused, [[amber.title, `option-row-${letter}`, { preventScroll: true }]]);
+  });
+}
+
+test("a queue card does not take focus if its screen is hidden at handoff", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const q = fixture(t, { compact: false, platform: "web" });
+  const probe = queueFocusProbe(q);
+  probe.attach(await q.settle(), amber.title, { checkVisibility: () => false });
+  t.mock.timers.tick(0);
+  assert.deepEqual(probe.focused, []);
+});
+
+test("J and K give the verified destination card focus and its letter key still reaches Send", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const q = fixture(t, { compact: false, platform: "web" });
+  const probe = queueFocusProbe(q);
+  const expected = (title, id) => [title, id, { preventScroll: true }];
+  const bluePage = page("blue", [assistant(SECOND, "1) Pick one?\nA. Ship\nB. Wait\n\nRecommended: B")]);
+  let finishVerification;
+  q.state.pages.set("blue", () => new Promise(resolve => { finishVerification = resolve; }));
+
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  assert.equal(probe.key("j"), true);
+  const loading = await q.settle();
+  assert.equal(q.one("option-card", loading), undefined);
+  t.mock.timers.tick(0);
+  assert.deepEqual(probe.focused, [expected(amber.title, "option-row-A")]);
+
+  finishVerification(bluePage);
+  probe.attach(await q.settle(), blue.title);
+  t.mock.timers.tick(0);
+  assert.equal(probe.key("k"), true);
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  assert.equal(probe.key("b"), true);
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "B");
+  assert.deepEqual(q.sends, []);
+  assert.deepEqual(probe.focused, [expected(amber.title, "option-row-A"), expected(blue.title, "option-row-B"),
+    expected(amber.title, "option-row-A"), expected(amber.title, "option-send")]);
+});
+
+test("list arrows keep row focus while J from the list hands focus to the new card", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const q = fixture(t, { compact: false, platform: "web" });
+  const probe = queueFocusProbe(q);
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  const rowFocus = [];
+  const rows = [0, 1].map(index => ({ focus: () => rowFocus.push(index) }));
+  const fromList = index => ({
+    target: { closest: selector => selector === '[data-testid="answer-queue-row"]' ? rows[index] : null },
+    currentTarget: { querySelectorAll: () => rows },
+  });
+  assert.equal(q.key("j", fromList(0)), true);
+  probe.attach(await q.settle(), blue.title);
+  t.mock.timers.tick(0);
+  assert.equal(q.key("ArrowUp", fromList(1)), true);
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  assert.deepEqual(rowFocus, [0]);
+  assert.deepEqual(probe.focused.map(([title, id]) => [title, id]), [[amber.title, "option-row-A"], [blue.title, "option-row-A"]]);
+});
+
 test("a live running update explains the disabled Send and advances after verifying the reply", async t => {
   const agents = { amber: { status: "idle" } };
   const q = fixture(t, { agents });
