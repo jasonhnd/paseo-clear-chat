@@ -30,7 +30,7 @@ export function formatTodayHandoff(
 
   const stillWaiting = [
     ...questions.map(row => `${title(row.title)} — ${oneLine(row.firstQuestionTitle) || t("myMessages.unanswered.untitledQuestion")}`),
-    ...(waiting.permissions ?? []).map(row => `${title(row.title)} — ${oneLine(approvalWaitingLabel(row.toolName, t))}`),
+    ...(waiting.permissions ?? []).map(row => `${title(row.title)} — ${oneLine(approvalWaitingLabel(row, t))}`),
   ];
   const count = waiting.unchecked.length;
   if (count > 0) {

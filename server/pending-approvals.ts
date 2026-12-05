@@ -66,6 +66,8 @@ export function registerPendingApprovalHooks(
     remove.push(server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
       if (stopped || excludedApprovalAgent(agent as ApprovalSnapshot)) return;
       notifyChange(paseo);
+      // The host already notifies for its native question card.
+      if (request?.kind === "question") return;
       // Only a new request can notify. No snapshot, request detail or response is persisted.
       const agentId = agent.id;
       const requestId = request?.id;

@@ -8,8 +8,20 @@ import type { Translate } from "./translation";
 
 export type ApprovalAgents = Pick<PaseoAgentActions, "ref">;
 
-export function approvalWaitingLabel(toolName: PendingApprovalRow["toolName"], t: Translate): string {
-  return toolName ? t("myMessages.unanswered.approvalTool", { tool: toolName }) : t("myMessages.unanswered.approval");
+export function approvalWaitingLabel({ request, toolName }: PendingApprovalRow, t: Translate): string {
+  switch (request?.kind) {
+    case "plan": return t("myMessages.unanswered.approvalPlan");
+    case "question": return t("myMessages.unanswered.approvalQuestion");
+    case "mode": return t("myMessages.unanswered.approvalMode");
+    case "tool":
+      if (toolName) return t("myMessages.unanswered.approvalTool", { tool: toolName });
+  }
+  return t("myMessages.unanswered.approval");
+}
+
+/** Non-tool requests are handled in the host conversation, not in the waiting list. */
+export function inlineApprovalActionPair(request: PendingApprovalRow["request"]) {
+  return request?.kind === "tool" ? approvalActionPair(request) : null;
 }
 
 export function approvalHandle(agents: ApprovalAgents | undefined, id: string): PaseoAgentHandle | undefined {
@@ -32,19 +44,20 @@ export async function respondToPendingApproval(
   confirmed: boolean,
   wait = pause,
 ): Promise<boolean> {
-  const handle = approvalHandle(agents, row.agentId);
   const request = row.request;
-  const pair = approvalActionPair(request);
+  const pair = inlineApprovalActionPair(request);
   const action = pair?.[choice];
-  if (!handle || !request || !pair || !action || row.parentRunning) return false;
+  if (!request || !pair || !action || row.parentRunning) return false;
   if (!pair.hostDefaults && action.variant === "danger" && !confirmed) return false;
+  const handle = approvalHandle(agents, row.agentId);
+  if (!handle) return false;
   try {
     const snapshot = (await handle.refresh())?.agent;
     if (snapshot?.id !== row.agentId) return false;
     const currentParent = approvalParentId(snapshot);
     if (currentParent && currentParent !== row.parent?.agentId) return false;
     const live = pendingApprovalFrom({ ...snapshot, parentAgentId: currentParent ?? row.parent?.agentId })?.request;
-    const livePair = approvalActionPair(live);
+    const livePair = inlineApprovalActionPair(live);
     const liveAction = livePair?.[choice];
     if (!live || !liveAction || live.id !== request.id || live.kind !== request.kind
       || live.title !== request.title || live.description !== request.description || live.command !== request.command

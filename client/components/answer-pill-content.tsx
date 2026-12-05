@@ -148,7 +148,9 @@ export function AnswerPillContent(props: PluginButtonContentProps & {
     <Text testID="option-ended-message" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13) }}>{t("answerCard.endedMessage")}</Text>
     {newerQuestion}
   </View> : null;
-  const card = <OptionCard key={at} agentId={agentId} at={at} tokens={tokens} surface="popover" compact={compact} keptEditable={keptEditable}
+  // A composer popover is already over the right conversation. Close it to reveal the chat.
+  const card = <OptionCard key={at} agentId={agentId} serverId={props.host?.id} at={at} tokens={tokens} surface="popover" compact={compact} keptEditable={keptEditable}
+    openAgent={props.close}
     newerQuestion={session.readOnly ? undefined : newerQuestion}
     onClose={props.close}
     onDock={!compact && !newerQuestion && newest?.at === at && props.onDock ? () => props.onDock?.(at) : undefined} />;

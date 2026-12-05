@@ -93,19 +93,22 @@ async function fixture(t, options = {}) {
     },
     paseo: { agents: {
       list: async () => ({ entries: Object.keys(agents).map(id => ({ agent: { id, workspaceId: "w", status: agents[id].status } })) }),
-      ref: agentId => ({
-        refresh: async () => ({ agent: { ...agents[agentId], activeTurn: null } }),
-        send: async text => { sent.push([agentId, text]); },
-        timeline: {
-          refetch: async () => ({ entries: [], hasOlder: false }),
-          subscribe(listener) {
-            const set = timelineListeners.get(agentId) ?? new Set();
-            set.add(listener);
-            timelineListeners.set(agentId, set);
-            return Object.assign(() => set.delete(listener), { ready: Promise.resolve() });
+      ref(ref) {
+        const agentId = typeof ref === "string" ? ref : ref.id;
+        return {
+          refresh: async () => ({ agent: { ...agents[agentId], id: agentId, activeTurn: null } }),
+          send: async text => { sent.push([agentId, text]); },
+          timeline: {
+            refetch: async () => ({ entries: [], hasOlder: false }),
+            subscribe(listener) {
+              const set = timelineListeners.get(agentId) ?? new Set();
+              set.add(listener);
+              timelineListeners.set(agentId, set);
+              return Object.assign(() => set.delete(listener), { ready: Promise.resolve() });
+            },
           },
-        },
-      }),
+        };
+      },
     } },
   });
   t.after(async () => { h.unmount(); await h.dispose(); });
@@ -130,7 +133,7 @@ async function fixture(t, options = {}) {
     if (typeof icon === "function") h.draw({ type: icon, props: { ...props(compact), size: 16, color: "#000" } }, "icon");
   };
   const drawPanel = (compact = false, target = tab) => h.draw({ type: panel.Component, props: {
-    ...props(compact, target.params.agentId), params: target.params, tab: { id: target.id }, revision: 0,
+    ...props(compact, target.params.agentId), params: target.params, tab: { id: target.id }, revision: 0, navigation: options.navigation,
   } }, "panel");
   return { h, at, session, agents, calls, sent, listeners, timelineListeners, byId, button, publish,
     drawPopover, drawIcon, drawPanel, openEvents, get panel() { return panel; }, get tab() { return tab; },
@@ -218,6 +221,20 @@ for (const [label, editor, beforeOpen] of [
     assert.deepEqual(probe.focused, [[f.tab.id, "option-row-A", { preventScroll: true }]]);
   });
 }
+
+test("the dock's pending-plan notice opens the same host conversation without sending", async t => {
+  const opened = [];
+  const f = await fixture(t, { navigation: { openAgent: input => opened.push(input) } });
+  f.agents.a.pendingPermissions = [{ id: "permission", kind: "plan", actions: null }];
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  f.drawPanel();
+  await settle();
+  const panel = f.drawPanel();
+  assert.match(f.h.text(f.byId(panel, "option-pending-permission")), /waiting for you: plan approval/);
+  f.byId(panel, "option-pending-permission-open").props.onPress();
+  assert.deepEqual(opened, [{ agentId: "a", serverId: "test-host" }]);
+  assert.deepEqual(f.sent, []);
+});
 
 test("a wide card opts in once and the side panel shares the existing answer draft", async t => {
   const f = await fixture(t);

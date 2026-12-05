@@ -17,6 +17,7 @@ import { useEnhancerPreferences } from "../preferences";
 import type { Translate } from "../translation";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { plainCardText } from "./inline-card-markdown";
+import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { OptionCard } from "./option-card";
 import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
@@ -38,7 +39,7 @@ function navigationLocked(row: UnansweredQuestionRow | null): boolean {
     && (card.sending || card.sendState === "sent");
 }
 
-export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenProps) {
+export function AnswerQueueScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
   const { t } = useTranslation(messages);
   const { agents } = usePaseo();
   const request = useRpc(historyUnansweredRpc);
@@ -238,6 +239,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
         {t("answerQueue.changed", { title: changedTitle })}
       </Text> : null}
       {active ? <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
+        openAgent={navigation?.openAgent ? () => navigation.openAgent({ agentId: active.agentId, serverId: host.id }) : undefined}
         hostId={host.id} agents={agents} advance={advance} onReady={reportReady} skip={skip} skipDisabled={locked || landing}
         focusOptionsOnOpen={!selection?.keepListFocus}
         missingFromScan={list.status === "ready" && !list.rows.some(row => rowKey(row) === rowKey(active))} />
@@ -349,12 +351,13 @@ type CardLoad =
 
 type AgentBlock = "archived" | "running" | null;
 
-function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onReady, skip, skipDisabled, focusOptionsOnOpen, missingFromScan }: {
+function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, advance, onReady, skip, skipDisabled, focusOptionsOnOpen, missingFromScan }: {
   row: UnansweredQuestionRow;
   title: string;
   tokens: ExtendedThemeTokens;
   compact: boolean;
   hostId: string;
+  openAgent?(): void;
   agents: ReturnType<typeof usePaseo>["agents"];
   advance(row: UnansweredQuestionRow, reason: AdvanceReason, title: string): void;
   onReady(row: UnansweredQuestionRow): void;
@@ -372,11 +375,14 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onRea
   const lifecycle = React.useMemo(() => ({
     mounted: false, retired: false, dispatching: false, blocked: null as AgentBlock, running: false, missingFromScan: false, revision: 0,
   }), [row]);
-  const [agentUpdate, setAgentUpdate] = React.useState<{ row: UnansweredQuestionRow; block: AgentBlock } | null>(null);
+  const [agentUpdate, setAgentUpdate] = React.useState<{ row: UnansweredQuestionRow; block: AgentBlock; pendingPermission: PendingCardPermission | null } | null>(null);
+  const [restoredPermission, setRestoredPermission] = React.useState<{ row: UnansweredQuestionRow; kind: PendingCardPermission } | null>(null);
   const running = useAgent(agentId, agent => agent.status === "running");
   const ready = load.status === "ready" && load.row === row;
   const rawBlock = agentUpdate?.row === row ? agentUpdate.block
     : (running ?? (ready && load.reply.running)) ? "running" : null;
+  const pendingPermission = agentUpdate?.row === row ? agentUpdate.pendingPermission
+    : ready ? pendingCardPermission(agentId, load.handle.current?.()) ?? (restoredPermission?.row === row ? restoredPermission.kind : null) : null;
   const previousBlock = React.useRef<AgentBlock>(null);
   React.useEffect(() => {
     // Share the turn-end transition with the composer and the agent stream.
@@ -408,6 +414,7 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onRea
     let unsubscribe: (() => void) | undefined;
     lifecycle.mounted = true;
     setLoad({ status: "loading" });
+    setRestoredPermission(null);
     void (async () => {
       try {
         const handle = agents.ref({ kind: "agent", key: agentId, hostId, id: agentId });
@@ -421,12 +428,20 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onRea
           lifecycle.running = block === "running";
           lifecycle.revision++;
           lifecycle.blocked = lifecycle.running && canQueueAnswer(handle) ? null : block;
-          setAgentUpdate({ row, block });
+          setAgentUpdate({ row, block, pendingPermission: pendingCardPermission(agentId, update.kind === "upsert" ? update.agent : null) });
         });
         const pending = getOptionSessionAt(agentId, askedAt);
-        let reply = pending?.sendState === "queued" && (row.replyText === undefined || pending.replyText === row.replyText)
+        const restoring = pending?.sendState === "queued" && (row.replyText === undefined || pending.replyText === row.replyText);
+        let reply = restoring
           ? { at: askedAt, text: pending.replyText, running: false }
           : await readQueueReply(handle, true);
+        if (restoring) {
+          // This path has no verification page to seed the handle's permission snapshot.
+          void handle.refresh?.().then(result => {
+            const kind = pendingCardPermission(agentId, result?.agent);
+            if (!cancelled && !lifecycle.retired && kind) setRestoredPermission({ row, kind });
+          }).catch(() => {});
+        }
         if (reply?.running && !await checkAnswerQueueSupport(handle)) reply = null;
         if (cancelled || lifecycle.retired) return;
         if (!reply || reply.at !== askedAt || (row.replyText !== undefined && row.replyText !== reply.text)) {
@@ -524,8 +539,8 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onRea
     <Text accessibilityRole="header" style={{ ...body, fontWeight: "700" }} numberOfLines={2}>{title}</Text>
     {sent ? <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
       : ready ? <>
-        <OptionCard agentId={agentId} at={askedAt} compact={compact} tokens={tokens} surface="queue"
-          queue={{ title, send, blocked, queueing, isCurrent, focusOptionsOnOpen }} />
+        <OptionCard agentId={agentId} openAgent={openAgent} at={askedAt} compact={compact} tokens={tokens} surface="queue"
+          queue={{ title, send, blocked, queueing, pendingPermission, isCurrent, focusOptionsOnOpen }} />
         {!queued && checkFailed ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
           <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
           <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setCheckAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
