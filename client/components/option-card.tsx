@@ -24,6 +24,7 @@ import { withAlpha } from "./theme-tokens";
 import { optionShortName } from "../option-short-name";
 import { cardMarkdown, InlineCardMarkdown, plainCardMarkdown } from "./inline-card-markdown";
 import type { ExtendedThemeTokens } from "./theme-tokens";
+import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
 // The answer card only reads the draft and inserts text for saved replies.
 // Sending never goes through the composer.
@@ -92,12 +93,12 @@ export function recommendedBadgeColor(tokens: ExtendedThemeTokens): string {
 }
 
 /**
- * Scroll a row into the popover's own question viewport. The host conversation
+ * Scroll a row into the card's own question viewport. The host conversation
  * scroller is never touched.
  */
-function scrollRowIntoView(node: HTMLElement | null): void {
+function scrollRowIntoView(node: HTMLElement | null, scrollerId = "option-question-scroll"): void {
   if (!node) return;
-  const scroller = node.closest?.('[data-testid="option-question-scroll"]') as HTMLElement | null;
+  const scroller = node.closest?.(`[data-testid="${scrollerId}"]`) as HTMLElement | null;
   if (!scroller || typeof scroller.getBoundingClientRect !== "function" || typeof node.getBoundingClientRect !== "function") return;
   const row = node.getBoundingClientRect();
   const view = scroller.getBoundingClientRect();
@@ -114,17 +115,18 @@ function isInlineLink(target: Element | undefined): boolean {
   return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
 }
 
-export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, onDock, onClose, newerQuestion, keptEditable = false }: {
+export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, takeDockOpenFocus, onDock, onClose, newerQuestion, keptEditable = false }: {
   agentId: string;
   at: number;
   tokens: ExtendedThemeTokens;
-  surface?: "timeline" | "popover" | "dock";
+  surface?: "timeline" | "popover" | "dock" | "queue";
   compact?: boolean;
+  takeDockOpenFocus?(): boolean;
   onDock?(): void;
   onClose?(): void;
   newerQuestion?: React.ReactNode;
   keptEditable?: boolean;
-  queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; queueing: boolean; isCurrent(): boolean };
+  queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; queueing: boolean; isCurrent(): boolean; focusOptionsOnOpen?: boolean };
 }) {
   const { t } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
@@ -248,21 +250,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     (timer as unknown as { unref?: () => void }).unref?.();
     return () => clearInterval(timer);
   }, [agentId, at, session?.holdUntil, waitsForAnswer]);
-  // Focus the recommended option on open, or the first option if none is recommended.
+  const focusOptionsOnOpen = surface === "popover" ? !readOnlyNow : cardVisible && (
+    (surface === "queue" && queue?.focusOptionsOnOpen === true) || (surface === "dock" && !!takeDockOpenFocus)
+  );
+  // Wait for the new card's rows to commit before giving it the keyboard.
   useEffect(() => {
-    if (Platform.OS !== "web" || surface !== "popover" || readOnlyNow) return;
+    if (Platform.OS !== "web" || !focusOptionsOnOpen) return;
     const timer = setTimeout(() => {
+      const card = root.current;
+      if (!card) return;
+      if (surface === "dock" && (!takeDockOpenFocus?.() || isTextEditor(card.ownerDocument?.activeElement))) return;
+      if (surface === "queue" && !queue?.isCurrent()) return;
+      if (surface !== "popover" && !isVisibleFocusSurface(card)) return;
       const current = getOptionSessionAt(agentId, at);
       if (!current || current.readOnly || current.sending || current.sendState === "sending" || current.holdUntil !== null) return;
       const options = current.set.questions[current.activeQuestion]?.options;
       const option = options?.find(option => option.recommended) ?? options?.[0];
       if (!option) return;
-      const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${option.letter}"]`);
+      const node = card.querySelector<HTMLElement>(`[data-testid="option-row-${option.letter}"]`);
+      if (surface !== "popover" && (current.sendState === "queued" || node?.matches?.(':disabled, [aria-disabled="true"]'))) return;
       node?.focus({ preventScroll: true });
-      scrollRowIntoView(node ?? null);
+      scrollRowIntoView(node, surface === "queue" ? "answer-queue-card-scroll" : undefined);
     }, 0);
     return () => clearTimeout(timer);
-  }, [agentId, at, surface, readOnlyNow]);
+  }, [agentId, at, surface, focusOptionsOnOpen, takeDockOpenFocus]);
   const cappedPopover = Platform.OS === "web" && surface === "popover" && !readOnlyNow;
   useEffect(() => {
     if (!cappedPopover) { setPopoverBackdrop(null); return; }

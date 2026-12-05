@@ -20,6 +20,7 @@ import { plainCardText } from "./inline-card-markdown";
 import { OptionCard } from "./option-card";
 import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
+import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
 const rowKey = (row: UnansweredQuestionRow) => JSON.stringify([row.agentId, row.askedAt, row.replyText]);
 const touch = { minHeight: 44, minWidth: 44, paddingHorizontal: 10, justifyContent: "center" as const };
@@ -28,6 +29,7 @@ type AdvanceReason = "sent" | "changed" | "dismissed" | "skipped";
 type QueueList = { rows: UnansweredQuestionRow[]; status: "loading" | "ready" | "partial" | "error" };
 type NotificationTarget = { agentId: string; key: string | null; sent?: true };
 type QueueOrder = { skipped: string[]; revisiting: string[] };
+type QueueSelection = { row: UnansweredQuestionRow; keepListFocus?: boolean };
 
 function navigationLocked(row: UnansweredQuestionRow | null): boolean {
   if (!row) return false;
@@ -43,7 +45,8 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
   const preferences = useEnhancerPreferences();
   const tokens = buildThemeTokens(theme.colors, preferences);
   const [list, setList] = React.useState<QueueList>({ rows: [], status: "loading" });
-  const [active, setActive] = React.useState<UnansweredQuestionRow | null>(null);
+  const [selection, setSelection] = React.useState<QueueSelection | null>(null);
+  const active = selection?.row ?? null;
   const [verifiedRow, setVerifiedRow] = React.useState<UnansweredQuestionRow | null>(null);
   const [removed, setRemoved] = React.useState<ReadonlySet<string>>(() => new Set());
   const [order, setOrder] = React.useState<QueueOrder>({ skipped: [], revisiting: [] });
@@ -90,7 +93,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
   }, [refresh]);
   React.useEffect(() => {
     const node = root.current;
-    if (node && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true });
+    if (node && isVisibleFocusSurface(node) && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true });
   }, []);
 
   const activeKey = active ? rowKey(active) : null;
@@ -131,14 +134,14 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
       setNotification({ agentId: notificationAgentId, key: notifiedRow ? rowKey(notifiedRow) : null });
       if (notifiedRow) {
         if (active && rowKey(notifiedRow) !== activeKey) cancelQueueSendHold(active.agentId, active.askedAt);
-        setActive(active && rowKey(notifiedRow) === activeKey ? active : notifiedRow);
+        if (rowKey(notifiedRow) !== activeKey) setSelection({ row: notifiedRow });
       } else if (!active) {
         // The target is confirmed absent. Keep whatever card the reader picked (and any
         // countdown on it); only an empty screen falls back to the oldest card.
-        setActive(next ?? null);
+        if (next) setSelection({ row: next });
       }
     } else if (!active && next) {
-      setActive(next);
+      setSelection({ row: next });
     }
   }, [landing, locked, notificationAgentId, notifiedRow, next, active, activeKey]);
 
@@ -158,16 +161,16 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
     }
     setChangedTitle(reason === "changed" ? title : null);
     setVerifiedRow(current => current === row ? null : current);
-    setActive(current => current && rowKey(current) === key ? null : current);
+    setSelection(current => current && rowKey(current.row) === key ? null : current);
     if (reason === "sent" || reason === "changed") void refresh();
   }, [refresh]);
   const restart = () => setOrder({ skipped: [], revisiting: skipped.map(rowKey) });
-  const pick = (row: UnansweredQuestionRow) => {
+  const pick = (row: UnansweredQuestionRow, keepListFocus = false) => {
     if (landing || rowKey(row) === activeKey || navigationLocked(active)) return false;
     if (active) cancelQueueSendHold(active.agentId, active.askedAt);
     setVerifiedRow(null);
     setChangedTitle(null);
-    setActive(row);
+    setSelection({ row, keepListFocus });
     return true;
   };
   const skip = () => {
@@ -182,7 +185,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const source = event.target as HTMLElement;
-      if (source.isContentEditable || source.closest?.('input, textarea, select, [role="textbox"], [data-testid="option-custom-input"]')) return;
+      if (isTextEditor(source)) return;
       const listRow = source.closest?.('[data-testid="answer-queue-row"]');
       const key = event.key.toLowerCase();
       if (key === "l") {
@@ -196,9 +199,11 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
         const index = listRow ? nodes.indexOf(listRow as HTMLElement) : rows.findIndex(row => rowKey(row) === activeKey);
         const destination = index === -1 ? (offset > 0 ? 0 : rows.length - 1)
           : Math.max(0, Math.min(rows.length - 1, index + offset));
-        if (pick(rows[destination]!)) {
-          if (listRow) nodes[destination]?.focus({ preventScroll: true });
-          else root.current?.focus({ preventScroll: true });
+        const listArrow = !!listRow && (key === "arrowdown" || key === "arrowup");
+        if (pick(rows[destination]!, listArrow)) {
+          if (listArrow) nodes[destination]?.focus({ preventScroll: true });
+          // Keep shortcuts available while the next card is being verified.
+          else if (!listRow) root.current?.focus({ preventScroll: true });
         }
       }
       event.preventDefault();
@@ -223,6 +228,9 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
       </Text> : null}
       {expanded && rows.length > 0 ? <QueueRows rows={rows} activeKey={activeKey} disabled={locked || landing}
         hostId={host.id} t={t} tokens={tokens} titleFor={titleFor} pick={pick} /> : null}
+      {Platform.OS === "web" && active && verifiedRow === active && !locked ? <Text testID="answer-queue-keyboard-hint" style={muted}>
+        {t("answerQueue.keyboardHint")}
+      </Text> : null}
       {list.status === "error" || list.status === "partial" ? <Text accessibilityRole="alert" style={muted}>
         {t(list.status === "error" ? "answerQueue.listError" : "answerQueue.listPartial")}
       </Text> : null}
@@ -231,6 +239,7 @@ export function AnswerQueueScreen({ theme, host, layout, params }: PluginScreenP
       </Text> : null}
       {active ? <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
         hostId={host.id} agents={agents} advance={advance} onReady={reportReady} skip={skip} skipDisabled={locked || landing}
+        focusOptionsOnOpen={!selection?.keepListFocus}
         missingFromScan={list.status === "ready" && !list.rows.some(row => rowKey(row) === rowKey(active))} />
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
         : !next && skipped.length ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
@@ -340,7 +349,7 @@ type CardLoad =
 
 type AgentBlock = "archived" | "running" | null;
 
-function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onReady, skip, skipDisabled, missingFromScan }: {
+function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onReady, skip, skipDisabled, focusOptionsOnOpen, missingFromScan }: {
   row: UnansweredQuestionRow;
   title: string;
   tokens: ExtendedThemeTokens;
@@ -351,6 +360,7 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onRea
   onReady(row: UnansweredQuestionRow): void;
   skip(): void;
   skipDisabled: boolean;
+  focusOptionsOnOpen: boolean;
   missingFromScan: boolean;
 }) {
   const { t } = useTranslation(messages);
@@ -514,7 +524,8 @@ function QueueCard({ row, title, tokens, compact, hostId, agents, advance, onRea
     <Text accessibilityRole="header" style={{ ...body, fontWeight: "700" }} numberOfLines={2}>{title}</Text>
     {sent ? <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
       : ready ? <>
-        <OptionCard agentId={agentId} at={askedAt} compact={compact} tokens={tokens} queue={{ title, send, blocked, queueing, isCurrent }} />
+        <OptionCard agentId={agentId} at={askedAt} compact={compact} tokens={tokens} surface="queue"
+          queue={{ title, send, blocked, queueing, isCurrent, focusOptionsOnOpen }} />
         {!queued && checkFailed ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
           <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
           <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setCheckAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>

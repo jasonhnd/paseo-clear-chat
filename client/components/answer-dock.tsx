@@ -14,6 +14,7 @@ import { messages } from "../messages";
 import { AnswerPillContent } from "./answer-pill-content";
 import { OptionCard } from "./option-card";
 import { buildThemeTokens } from "./theme-tokens";
+import { isTextEditor } from "./web-focus";
 
 const PANEL_ID = "answer-card";
 const RESTORE_RETRY_MS = 250;
@@ -24,6 +25,7 @@ interface DockedCard extends AnswerPillFocus {
   replyText: string;
   layout: PluginWorkspaceLayout;
   tabId: string;
+  takeOpenFocus(): boolean;
   stopWatching(): void;
   releaseFeed?: () => void;
 }
@@ -117,10 +119,19 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       if (!chat) return "unavailable";
       // The host's remembered side pane may already be showing this conversation.
       const other = state.panes.find(pane => pane.kind === "main" && pane.id !== chat);
+      // The layout open or popover close can move DOM focus before the dock commits.
+      let focusPending = !isTextEditor(globalThis.document?.activeElement);
       const { tabId } = layout.open({ panelId: PANEL_ID, params: { agentId: focus.agentId } }, {
         placement: other ? { type: "pane", paneId: other.id } : { type: "beside" },
       });
-      const next: DockedCard = { ...focus, at, replyText: session.replyText, layout, tabId, stopWatching: () => {} };
+      const next: DockedCard = {
+        ...focus, at, replyText: session.replyText, layout, tabId, stopWatching: () => {},
+        takeOpenFocus() {
+          if (!focusPending || active.get(focus.workspaceId) !== next) return false;
+          focusPending = false;
+          return true;
+        },
+      };
       dock = next;
       // A touch tablet or a workspace with no room for another split may accept the request
       // in the chat's own pane. Undo that open and leave the composer card available.
@@ -251,7 +262,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     }, [workspaceId, agentId, id, ownsTab, visible, queueAgent, queueSupported]);
     if (!visible) return null;
     return <View testID="answer-dock" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 420, alignSelf: "center", padding: 8 }}>
-      <OptionCard key={dock.at} agentId={agentId} at={dock.at} tokens={tokens} surface="dock" />
+      <OptionCard key={dock.at} agentId={agentId} at={dock.at} tokens={tokens} surface="dock" takeDockOpenFocus={dock.takeOpenFocus} />
     </View>;
   }
 

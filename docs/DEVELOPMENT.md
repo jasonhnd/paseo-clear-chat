@@ -68,6 +68,8 @@ On a wide web layout with workspace split support, **Dock to the side** moves th
 
 Opt-in belongs to the conversation on the current client and lasts until reload. Closing the tab returns the current card to the pill without losing its draft or reopening that card. A later card docks when its conversation is in focus and the host reports a wide layout, unless the popover is already showing a card. A card first offered on a compact layout or while the popover is keeping a card stays in the pill. A sent, dismissed or replaced card closes its tab, leaving the usual composer behavior, including the receipt when enabled. A tab restored by the host without an active dock is closed when its layout becomes available. The close is retried for up to ten seconds, and stopping the plugin cancels pending retries. Hosts without the layout API keep the popover or sheet. If the workspace layout was unavailable when the popover opened, reopening it retries layout discovery.
 
+On web, opening the dock gives keyboard focus to the recommended option, or the first option if none is recommended. If an input or composer has focus when the dock opens or before the focus handoff, that opening skips autofocus. Redrawing or remounting the still-open dock does not take focus again.
+
 ## Answer text grammar
 
 One tokenizer, `shared/answer-text.ts`, reads every answer message. The ledger, the card and the partial-send formatter call it. They do not keep private scanners.
@@ -230,6 +232,8 @@ The row in **What I said** and the question notifications open the same full scr
 A notification opens the list even in the compact layout and selects and reveals its conversation's row without reordering the list. The banner names the conversation only while its verified card is active, including when the list is collapsed. If the scan does not contain the target or the card check finds that it is no longer waiting, the banner reports it as already answered and the queue starts with the oldest waiting card. Notification links carry only a conversation ID, so a different waiting reply already present at the first scan cannot be distinguished from the original.
 
 Select any row to open its card. On web, J and K move down and up, the up and down arrows also work from a list row, and L skips. These shortcuts do not act in an editor or input. **Skip for now** moves a card to the end of this screen session in skip order, and refresh preserves that order. Skipped rows remain selectable. **Go through them again** restarts with those rows in skip order. Switching or skipping during the Undo countdown cancels the queue's pending send and keeps the draft. Navigation does not interrupt a send check, dispatch, or receipt.
+
+On the visible web queue, a newly loaded card focuses the recommended option, or its first option. J and K hand focus to the destination card after verification, while the list's arrow keys keep focus in the list. The card still handles option letters and moves focus to Send when the last unanswered question is answered from the keyboard.
 
 Each row gives the conversation title, question count and wait age, followed by the workspace title when the host supplies one and the first question title. The list grows with its contents up to 40 percent of the viewport height.
 
