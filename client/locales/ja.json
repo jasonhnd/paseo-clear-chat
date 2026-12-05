@@ -109,6 +109,8 @@
   "answerCard": {
     "optionLabel": "{{letter}}：{{text}}",
     "openLinkHint": "外部リンクを開きます",
+    "codeBlock": "コードブロック",
+    "tableBlock": "表",
     "other": "自分で書く",
     "otherHint": "自分の回答を書く",
     "otherEmpty": "先に回答を書いてください",

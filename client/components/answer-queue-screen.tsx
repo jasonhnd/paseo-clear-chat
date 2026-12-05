@@ -186,7 +186,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const source = event.target as HTMLElement;
-      if (isTextEditor(source)) return;
+      if (isTextEditor(source) || source.closest?.("[data-answer-card-block]")) return;
       const listRow = source.closest?.('[data-testid="answer-queue-row"]');
       const key = event.key.toLowerCase();
       if (key === "l") {

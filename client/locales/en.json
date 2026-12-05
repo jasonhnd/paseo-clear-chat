@@ -109,6 +109,8 @@
   "answerCard": {
     "optionLabel": "{{letter}}: {{text}}",
     "openLinkHint": "Opens an external link",
+    "codeBlock": "Code block",
+    "tableBlock": "Table",
     "other": "Other",
     "otherHint": "Write your own answer",
     "otherEmpty": "Write your answer first",

@@ -152,9 +152,59 @@ function firstSentence(text: string): string {
   return (end ? text.slice(0, end.index + 1) : text).slice(0, 100);
 }
 
+export type OptionQuestionDisplayPart = { kind: "text" | "code" | "table"; text: string };
+
 export interface OptionQuestionDisplayText {
-  question: string;
-  options: Readonly<Record<string, string>>;
+  question: readonly OptionQuestionDisplayPart[];
+  options: Readonly<Record<string, readonly OptionQuestionDisplayPart[]>>;
+}
+
+type DisplayLine = Line | { code: string };
+
+function isPipeRow(line: string): boolean {
+  // Allow tables without outer pipes, but don't count escaped pipes or inline code.
+  if (!line.includes("|")) return false;
+  const value = line.replace(/(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|\\\|/g, "x").trim();
+  return /^\|.*\|$/.test(value) || value.slice(1, -1).includes("|");
+}
+
+function displayParts(lines: readonly DisplayLine[], tables = false): OptionQuestionDisplayPart[] {
+  const parts: OptionQuestionDisplayPart[] = [];
+  let prose: string[] = [];
+  const flush = () => {
+    if (prose.length) parts.push({ kind: "text", text: prose.join("\n") });
+    prose = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if ("code" in line) {
+      flush();
+      parts.push({ kind: "code", text: line.code });
+      continue;
+    }
+    const text = line.displayText ?? line.text;
+    if (!tables || !isPipeRow(text)) {
+      prose.push(text);
+      continue;
+    }
+    const rows = [text];
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j]!;
+      if ("code" in next || next.index !== line.index + rows.length) break;
+      const nextText = next.displayText ?? next.text;
+      if (!isPipeRow(nextText)) break;
+      rows.push(nextText);
+    }
+    if (rows.length === 1) {
+      prose.push(text);
+      continue;
+    }
+    flush();
+    parts.push({ kind: "table", text: rows.join("\n") });
+    i += rows.length - 1;
+  }
+  flush();
+  return parts;
 }
 
 export function parseOptionQuestions(text: string, display?: (question: OptionQuestion, text: OptionQuestionDisplayText) => void): OptionQuestionSet | null {
@@ -207,21 +257,25 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
     const before: string[] = [];
     const after: string[] = [];
     const optionLines: string[][] = [];
-    const displayBefore: string[] = [];
-    const displayOptions: string[][] = [];
+    const displayBefore: DisplayLine[] = [];
+    const displayOptions: DisplayLine[][] = [];
+    let stemStarted = false;
     let optionStarted = false;
     let continuation: "option" | "extra" | undefined;
     let canAttachIndentedFence = false;
     let invalid = false;
-    // Closed fences still never take part in recognition. Only the display can attach
-    // an adjacent fence or an indented fence after a blank to the preceding option.
+    // Recognition never sees a fence. Display it in the stem, or keep the existing
+    // option attachment rule (adjacent, or indented after a blank).
     const addFencesBefore = (end: number) => {
       while (displayFences[fenceIndex] && displayFences[fenceIndex]!.start < end) {
         const { start, end: closing } = displayFences[fenceIndex++]!;
-        if (continuation === "option" || (canAttachIndentedFence && source[start]!.startsWith(' '))) {
-          const output = displayOptions[displayOptions.length - 1]!;
-          for (let index = start; index <= closing; index++) output.push(source[index]!);
-        }
+        const output = !optionStarted && stemStarted ? displayBefore
+          : continuation === "option" || (canAttachIndentedFence && source[start]!.startsWith(' '))
+            ? displayOptions[displayOptions.length - 1] : undefined;
+        if (!output) continue;
+        const indent = /^ */.exec(source[start]!)![0].length;
+        const code = source.slice(start + 1, closing).map(line => line.slice(Math.min(indent, /^ */.exec(line)![0].length)));
+        output.push({ code: code.join('\n') });
       }
     };
     for (const line of section.lines) {
@@ -238,10 +292,13 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
         canAttachIndentedFence = true;
         options.push({ ...option, recommended: false });
         optionLines.push([option.text]);
-        if (display) displayOptions.push([displayText ?? option.text]);
+        if (display) displayOptions.push([{ index: line.index, text: displayText ?? option.text }]);
       } else if (!optionStarted) {
         before.push(line.text);
-        if (display) displayBefore.push(line.displayText ?? line.text);
+        if (display) {
+          displayBefore.push(line);
+          stemStarted ||= !!line.text.trim();
+        }
       } else if (!line.text.trim()) {
         continuation = undefined;
       } else if (standaloneRecommendation(line.text)) {
@@ -256,7 +313,7 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
         canAttachIndentedFence = false;
       } else if (continuation === "option") {
         optionLines[optionLines.length - 1]!.push(line.text.trim());
-        if (display) displayOptions[displayOptions.length - 1]!.push(line.text.trim());
+        if (display) displayOptions[displayOptions.length - 1]!.push({ index: line.index, text: line.text.trim() });
       } else if (!continuation) {
         // A standalone line after the options may be this question's instruction
         // (`Select all that apply.`), not an option continuation.
@@ -296,8 +353,8 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
       recommendedFound = true;
     }
     questions.push(question);
-    display?.(question, { question: displayBefore.join('\n').trim(), options: Object.fromEntries(
-      options.map(({ letter }, index) => [letter, displayOptions[index]!.join('\n')]),
+    display?.(question, { question: displayParts(displayBefore, true), options: Object.fromEntries(
+      options.map(({ letter }, index) => [letter, displayParts(displayOptions[index]!)]),
     ) });
     if (firstQuestionIndex === undefined) firstQuestionIndex = section.lines[0]?.index;
   }

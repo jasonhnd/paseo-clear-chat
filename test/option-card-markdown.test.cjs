@@ -30,16 +30,19 @@ function text(node) {
   return typeof node === "object" ? text(node.props?.children) : String(node);
 }
 
-function fixture(t, { platform = "ios", locale = "en", source = reply, surface = "popover" } = {}) {
-  const h = createToolHarness(platform, { width: 390, locale, agents: { a: { status: "idle" } } });
+function fixture(t, { platform = "ios", locale = "en", source = reply, surface = "popover", textScale } = {}) {
+  const h = createToolHarness(platform, { width: 390, locale, themeTokens: textScale !== undefined, agents: { a: { status: "idle" } } });
+  const tokens = textScale === undefined ? h.tokens : h.load("client/components/theme-tokens.ts").buildThemeTokens({
+    surface0: "#171717", foreground: "#eeeeee", foregroundMuted: "#bbbbbb", accent: "#5896ee", accentForeground: "#0a0a0a", statusDanger: "#dd5555",
+  }, { textScale });
   const s = h.load("client/option-session.ts");
   const Card = h.load("client/components/option-card.tsx").OptionCard;
   s.publishAssistantReply("a", { at: 10, text: source });
   t.after(() => { h.unmount(); h.dispose(); });
-  const draw = () => h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface, compact: true } });
+  const draw = () => h.draw({ type: Card, props: { agentId: "a", at: 10, tokens, surface, compact: true } });
   const byId = (id, tree = draw()) => h.nodes(tree, node => node.props.testID === id)[0];
   const links = tree => h.nodes(tree, node => node.props.accessibilityRole === "link");
-  return { h, s, draw, byId, links };
+  return { h, s, draw, byId, links, tokens };
 }
 
 function bubblePress(link, parent) {
@@ -66,7 +69,11 @@ test("renders inline styles and an option fence without changing recognition or 
   assert.equal(h.nodes(body, node => node.props.style?.fontStyle === "italic" && text(node) === "the stable build").length, 1);
   const code = h.nodes(row, node => node.props.style?.fontFamily === h.tokens.fontMono && node.props.selectable);
   assert.equal(code.filter(node => text(node) === "_FLAG=on").length, 1);
-  assert.equal(code.filter(node => text(node) === "echo '*stars*'\nA Not an option").length, 1);
+  const fence = byId("option-code-block", body);
+  assert.equal(text(fence), "echo '*stars*'\nA Not an option");
+  assert.equal(fence.props.horizontal, true);
+  assert.doesNotMatch(text(row), /echo|Not an option/);
+  assert.ok(text(body).indexOf("echo '*stars*'") > text(body).indexOf("Recommended"));
   assert.equal(row.props.accessibilityLabel, "B: Choose stable\nSet _FLAG=on and see the notes.\necho '*stars*'\nA Not an option");
   assert.match(text(row), /Recommended/);
 
@@ -88,6 +95,110 @@ test("renders inline styles and an option fence without changing recognition or 
   byId("option-send").props.onPress();
   await new Promise(setImmediate);
   assert.deepEqual(sent, ["1B 2A"]);
+});
+
+test("closed stem fences render between prose without changing the recognized question or buttons", t => {
+  const heading = "1) Which implementation?";
+  const tail = ["Keep current behavior.", "A) Current", "B) Proposed", "", "Reply with A or B."];
+  const code = ["- oldCall()", "+ newCall()", "A) Not an option", "C) Not an option either", "Select all that apply.", "  indented"];
+  const source = [heading, "", "  ```diff", ...code.map(line => `  ${line}`), "  ```", "", ...tail].join("\r\n");
+  const { h, s, byId, tokens } = fixture(t, { platform: "web", source, textScale: 1.3 });
+  const body = byId("option-question-content");
+  const block = byId("option-code-block", body);
+  assert.equal(text(block), code.join("\n"));
+  assert.match(text(body), /Which implementation\?[\s\S]*- oldCall\(\)[\s\S]*Keep current behavior\.[\s\S]*Current/);
+  assert.equal(block.props.style.backgroundColor, tokens.surfaceCode);
+  const codeText = block.props.children;
+  assert.equal(codeText.props.style.fontFamily, tokens.fontMono);
+  assert.equal(codeText.props.style.fontWeight, "400");
+  assert.equal(codeText.props.style.fontSize, tokens.fs(13));
+  assert.equal(codeText.props.style.lineHeight, tokens.fs(18));
+  assert.equal(h.nodes(body, node => node.props.style?.fontWeight === "700" && text(node).includes("oldCall")).length, 0);
+  const minus = h.nodes(block, node => node.type === "Text" && text(node) === code[0])[0];
+  const plus = h.nodes(block, node => node.type === "Text" && text(node) === code[1])[0];
+  assert.deepEqual(minus.props.style, { color: tokens.syntax.diffRemoveMarker, backgroundColor: tokens.syntax.diffRemoveBg });
+  assert.deepEqual(plus.props.style, { color: tokens.syntax.diffAddMarker, backgroundColor: tokens.syntax.diffAddBg });
+
+  const { parseOptionQuestions } = h.load("shared/option-questions.ts");
+  const set = s.getOptionSession("a").set;
+  assert.deepEqual(set, parseOptionQuestions([heading, "", "", ...tail].join("\n")));
+  assert.deepEqual(set.questions[0].options.map(o => o.letter), ["A", "B"]);
+  assert.equal(h.nodes(body, node => node.props.testID === "option-row-A").length, 1);
+  assert.equal(h.nodes(body, node => node.props.accessibilityLabel === "A: Current").length, 1);
+  const other = h.nodes(body, node => node.props.testID === "option-row-C");
+  assert.deepEqual(other.map(text), ["COtherWrite your own answer"]);
+});
+
+test("an unclosed fence containing apparent options and a reply hint still produces no card", t => {
+  const source = ["1) Which implementation?", "```diff", "+ newCall()", "A) Current", "B) Proposed", "Reply with A or B."].join("\n");
+  const { h, s, byId } = fixture(t, { source });
+  assert.equal(h.load("shared/option-questions.ts").parseOptionQuestions(source), null);
+  assert.equal(s.getOptionSession("a"), null);
+  assert.equal(byId("option-card"), undefined);
+});
+
+test("a long option diff scrolls on both axes without wrapping or taking over the option row", t => {
+  const code = ["- previous", `+${"unbroken".repeat(100)}`, ...Array.from({ length: 8 }, (_, i) => `  context ${i}`)].join("\n");
+  const source = ["1) Which implementation?", "A) Proposed", "```diff", code, "```", "B) Current", "", "Reply with A or B."].join("\n");
+  const { s, byId, tokens } = fixture(t, { platform: "web", locale: "ja", source, textScale: 1.15 });
+  const row = byId("option-row-A");
+  const block = byId("option-code-block");
+  const codeText = block.props.children;
+  assert.equal(text(row), "AProposed");
+  assert.equal(row.props.accessibilityLabel, `A：Proposed\n${code}`);
+  assert.equal(s.getOptionSession("a").set.questions[0].options[0].text, "Proposed");
+  assert.equal(text(block), code);
+  assert.equal(block.props.accessibilityLabel, "コードブロック");
+  assert.equal(block.props.tabIndex, 0);
+  assert.equal(block.props.style.maxWidth, "100%");
+  assert.equal(block.props.style.overflowX, "auto");
+  assert.equal(block.props.style.overflowY, "auto");
+  assert.equal(block.props.style.maxHeight, 8 * tokens.fs(18) + 2 * codeText.props.style.padding);
+  assert.equal(codeText.props.style.whiteSpace, "pre");
+  assert.equal(codeText.props.style.overflowWrap, "normal");
+  assert.equal(codeText.props.selectable, true);
+  byId("option-card").props.onKeyDown({
+    key: "b", nativeEvent: {},
+    target: { closest: selector => selector === "[data-answer-card-block]" ? { hasAttribute: name => name === "data-answer-card-block" } : null },
+    preventDefault() { assert.fail("The card intercepted a key in the code block"); },
+    stopPropagation() { assert.fail("The card intercepted a key in the code block"); },
+  });
+  assert.deepEqual(s.getOptionSession("a").choices, {});
+});
+
+test("a tall native fence has a vertical viewport around its horizontal scroll view", t => {
+  const code = Array.from({ length: 12 }, (_, i) => `line ${i}`).join("\n");
+  const source = ["Pick?", "~~~", code, "~~~", "A) Yes", "B) No", "", "Reply: A"].join("\n");
+  const { h, byId, tokens } = fixture(t, { platform: "android", locale: "zh-CN", source, textScale: 1 });
+  const block = byId("option-code-block");
+  assert.equal(block.type, "ScrollView");
+  assert.notEqual(block.props.horizontal, true);
+  assert.equal(block.props.nestedScrollEnabled, true);
+  const inner = h.nodes(block, node => node.type === "ScrollView" && node.props.horizontal)[0];
+  assert.equal(inner.props.nestedScrollEnabled, true);
+  assert.equal(block.props.style.maxHeight, 8 * tokens.fs(18) + 2 * inner.props.contentContainerStyle.padding);
+  assert.equal(text(inner), code);
+  assert.equal(inner.props.children.props.accessibilityLabel, `代码块\n${code}`);
+});
+
+test("only consecutive pipe rows in the stem become a literal monospace table", t => {
+  const table = ["| Check | State |", "| --- | --- |", "| **Types** | `pending` |"].join("\n");
+  const bare = "Name | Status\n`lint | types` | Passed";
+  const source = ["1) Which check?", table, "", "| Single | row |", "> A skipped quote", "| Also | single |", "", bare,
+    "A) Types", "| Still | option text |", "| Still | option text |", "B) Lint", "", "Reply with A or B."].join("\n");
+  const { h, s, byId, tokens } = fixture(t, { platform: "web", source, textScale: 1 });
+  const body = byId("option-question-content");
+  const blocks = h.nodes(body, node => node.props.testID === "option-table-block");
+  assert.deepEqual(blocks.map(text), [table, bare]);
+  assert.equal(blocks[0].props.accessibilityLabel, "Table");
+  assert.equal(blocks[0].props.style.overflowX, "auto");
+  assert.equal(blocks[0].props.children.props.style.fontFamily, tokens.fontMono);
+  assert.equal(blocks[0].props.children.props.style.fontWeight, "400");
+  const bold = h.nodes(body, node => node.props.style?.fontWeight === "700").map(text);
+  assert.ok(bold.some(value => value.includes("| Single | row |\n| Also | single |")));
+  assert.ok(bold.every(value => !value.includes("| Check | State |")));
+  assert.match(text(byId("option-row-A", body)), /Still \| option text/);
+  assert.deepEqual(s.getOptionSession("a").set, h.load("shared/option-questions.ts").parseOptionQuestions(source));
 });
 
 test("an option link opens without choosing and an ordinary press still chooses", t => {

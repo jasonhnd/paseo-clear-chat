@@ -28,7 +28,9 @@ Known limits: an older build that reads and rewrites the settings can strip the 
 
 ## Inline Markdown on the answer card
 
-The ordinary card, dock, and Answer queue share one inline text renderer. It renders bold, italics, selectable monospace code, and links without adding block spacing. Links use the plugin's existing external opener and do not choose an answer. A fenced continuation becomes inline code, and long spans wrap at the card width. The card's display text is kept separate from the parsed question set used for answers and the decision ledger.
+The ordinary card, dock, and Answer queue share one inline text renderer. It renders bold, italics, selectable monospace code, and links without adding block spacing. Links use the plugin's existing external opener and do not choose an answer. Long inline spans wrap at the card width.
+
+Closed fences in the stem or attached to an option render as separate blocks. The option row keeps its accessible name, including its code. Two or more consecutive pipe rows in the stem render as a plain-text table block. Blocks use regular-weight monospace, respect the text-size setting, scroll sideways without wrapping, and scroll vertically after about eight lines. Code lines starting with `+` or `-` use theme diff colors. These blocks are display only. They do not change the parsed question set, the answer message, or the decision ledger.
 
 Question titles in Answer queue rows and in the unanswered, decision, and decision search rows in **What I said** use the card's plain-text Markdown output, keeping link labels and code text without formatting. The unanswered row's copy fallback uses the full plain title, while stored titles, search matching, and highlighted snippets stay unchanged.
 
