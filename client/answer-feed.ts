@@ -65,6 +65,7 @@ export function currentAnswerCard(agentId: string): AnswerCardSummary | null {
   let best: OptionSession | null = null;
   for (const session of listOptionSessions(agentId)) {
     if (session.dismissed || session.superseded) continue;
+    if (session.postSend && session.sendState !== "queued") continue;
     // A card with a valid draft that an ordinary follow-up message pushed into the
     // waiting state is read-only until the reader continues it, but it must stay
     // reachable: the composer button is the only way back to the card. A card that a

@@ -64,6 +64,12 @@ Saved replies still insert at the conversation composer's cursor. In the floatin
 
 The composer pill's label still tracks the newest available card. Opening the panel keeps that card in view. If a newer one becomes available, **A newer question is waiting · Show it** switches to the latest card without clearing the earlier draft. An ended card still uses its read-only presentation. A successful send or **Not options** closes the panel when another card is available, and reopening starts with the newest card. On a host that cannot queue messages, an editable card is still hidden while the agent runs; on a host that can, see “Queueing an answer during a running turn” below.
 
+## Following up on a sent answer
+
+The composer pill still opens the last card after a confirmed send, even when its receipt is hidden. Before the next question, **Add a note** opens a one-line field and **Change answer** reopens the choices. Each uses a separate Send press and the five-second Undo window. Undo or a confirmed host withdrawal restores the follow-up editor. Closed or archived conversations and cards with a newer question no longer offer these actions.
+
+Both actions send new messages. A note does not enter the decision ledger. A change carries a new message ID that links to the original question, so the next ledger scan can append the change without replacing the earlier rows. If the scan cannot reach the exact reply within its budget, it does not substitute another question. Follow-up editors and their countdowns live only in the current client. A reload leaves the saved original answer intact and does not resume a follow-up countdown or queue watch.
+
 ## Docked answer card
 
 On a wide web layout with workspace split support, **Dock to the side** moves the popover card into an agent tab beside the conversation. The card shares the same session, timeline feed and sender with the composer pill. The host owns the pane width and the close button. The card uses up to 420 px of that width and keeps the send controls outside the scrolling question body.

@@ -197,10 +197,11 @@ test("sending from a continued card leaves no stale receipt when a newer reply e
   await f.session.sendAnswer("a", 10);
   const sent = f.session.getOptionSessionAt("a", 10);
   assert.equal(sent.readOnly, true);
-  assert.equal(f.pill.currentPillCard("a"), null, "a sent card no longer opens the answer card");
+  assert.equal(f.pill.currentPillCard("a"), null, "a sent card is no longer an unanswered card");
   await f.controller.refresh();
-  assert.equal(f.live().length, 0, "a newer reply means the sent card's strip would be stale");
-  assert.equal(f.registrations[0].removed, true);
+  assert.equal(f.live().length, 1, "a newer prose reply keeps the answered card available");
+  const [pin] = f.live();
+  assert.equal(Object.assign({}, pin.input.button, ...pin.patches).label, "Answered", "the Sent receipt would be stale");
 });
 
 test("a settled draft write does not make an unreadable draft readable", async t => {

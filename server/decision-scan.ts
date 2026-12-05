@@ -1,5 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { hasCardSendId } from "../shared/history-card-answer";
+import { readAnswerFollowup } from "../shared/answer-followup";
 import {
   decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
 } from "../shared/decision-ledger";
@@ -80,6 +81,7 @@ interface Turn extends TurnEvidence {
   text: string;
   messageId: string | null;
   cardSent?: true;
+  followup?: NonNullable<ReturnType<typeof readAnswerFollowup>>;
 }
 
 function warn(message: string, error?: unknown): void {
@@ -146,6 +148,7 @@ export async function readTurns(
   let resumeCursor: Cursor | null = startCursor ?? null;
   let stale = false;
   let oldest = Number.POSITIVE_INFINITY;
+  let readFrom = from;
   let complete = false;
   for (let page = 0; page < maxPages; page += 1) {
     if (deadline !== undefined && Date.now() >= deadline) break;
@@ -200,6 +203,11 @@ export async function readTurns(
       const { item } = entry;
       if (item.type !== "user_message" && item.type !== "assistant_message") continue;
       if (typeof item.text !== "string") continue;
+      const clientMessageId = item.type === "user_message" ? item.clientMessageId : undefined;
+      const followup = item.type === "user_message"
+        ? readAnswerFollowup(clientMessageId, item.text) ?? readAnswerFollowup(item.messageId, item.text)
+        : null;
+      if (followup?.kind === "change" && at >= from && followup.at <= at) readFrom = Math.min(readFrom, followup.at);
       const message: Turn = {
         at,
         // A host that omits the sequence still gets a stable order: the timestamp decides,
@@ -208,14 +216,14 @@ export async function readTurns(
         kind: item.type === "user_message" ? "user" : "assistant",
         text: item.text,
         messageId: item.messageId ?? null,
+        ...(followup ? { followup, messageId: item.messageId ?? clientMessageId ?? null } : {}),
         ...(item.type === "user_message" && hasCardSendId(item.clientMessageId) ? { cardSent: true as const } : {}),
       };
       turns.push(message);
       if (turnId) messages?.set(entry, message);
     }
-    // Stop once the read has crossed into the day before the window: the answer's reply is
-    // then in hand, and older pages cannot change a decision inside the window.
-    if (!result.hasOlder || oldest < from) {
+    // A tagged change can point beyond the usual window. Keep the same page and time budgets.
+    if (!result.hasOlder || oldest < readFrom) {
       complete = true;
       break;
     }
@@ -255,13 +263,43 @@ export function decisionsOfConversation(
   // The barrier is that reply's own object, so a second message answering the same card still
   // reaches it, while an answer that paired with a different card stops the look-back there.
   const replies: Turn[] = [];
+  const changeTargets = new Set(turns.flatMap(turn => turn.followup?.kind === "change" ? [turn.followup.at] : []));
+  const targetReplies = new Map<number, string | null>();
   let barrier: Turn | null = null;
+  const record = (turn: Turn, messageText: string, replyTexts: string[]) => {
+    for (const row of decisionsFromExchange({
+      replyTexts,
+      messageText,
+      at: turn.at,
+      agentId: conversation.id,
+      project: conversation.cwd ?? null,
+      title: conversation.title ?? null,
+      messageId: turn.messageId,
+    })) {
+      decisions.push({ ...row, text: turn.followup ? turn.text : row.text,
+        ...(turn.cardSent ? { cardSent: true as const } : {}),
+        ...(turn.turnId ? { turnId: turn.turnId } : {}), ...(turn.outcome ? { outcome: turn.outcome } : {}),
+        key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
+    }
+  };
   for (const turn of turns) {
     if (turn.kind === "assistant") {
+      if (changeTargets.has(turn.at)) {
+        // A timestamp shared by different replies cannot safely identify the question.
+        const previous = targetReplies.get(turn.at);
+        targetReplies.set(turn.at, previous === undefined || previous === turn.text ? turn.text : null);
+      }
       replies.unshift(turn);
       if (replies.length > REPLY_LOOKBACK + 1) {
         replies.pop();
         if (barrier !== null && !replies.includes(barrier)) barrier = null;
+      }
+      continue;
+    }
+    if (turn.followup) {
+      if (turn.followup.kind === "change" && turn.at >= from && turn.at < until) {
+        const reply = targetReplies.get(turn.followup.at);
+        if (reply && parseOptionQuestions(reply)) record(turn, turn.followup.body, [reply]);
       }
       continue;
     }
@@ -280,19 +318,7 @@ export function decisionsOfConversation(
     }
     if (turn.at >= from && turn.at < until) {
       const reachable = cardIndex >= 0 ? candidates.slice(0, cardIndex + 1) : candidates;
-      for (const row of decisionsFromExchange({
-        replyTexts: reachable.map(candidate => candidate.text),
-        messageText: classified.text,
-        at: turn.at,
-        agentId: conversation.id,
-        project: conversation.cwd ?? null,
-        title: conversation.title ?? null,
-        messageId: turn.messageId,
-      })) {
-        decisions.push({ ...row, ...(turn.cardSent ? { cardSent: true as const } : {}),
-          ...(turn.turnId ? { turnId: turn.turnId } : {}), ...(turn.outcome ? { outcome: turn.outcome } : {}),
-          key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
-      }
+      record(turn, classified.text, reachable.map(candidate => candidate.text));
     }
     // Only an answer that found a card sets the barrier; one that found nothing names no card
     // and must not block the next message.

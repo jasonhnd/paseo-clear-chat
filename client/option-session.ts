@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { PaseoAgentHandle, PaseoAgentTimelineRefetchOptions } from "@getpaseo/client";
 import { containsAnswerShape, matchCardChoices } from "../shared/answer-text";
+import { answerFollowupId, formatAnswerFollowup, type AnswerFollowupKind } from "../shared/answer-followup";
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { choiceLetters, formatPartialAnswers, parseAnswerCardQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
@@ -423,6 +424,7 @@ const savedDraftCards = new Set<string>();
 
 /** Remember that the reader now owns this question's answer and switch. */
 function markQuestionEdited(agentId: string, at: number, questionIndex: number): void {
+  if (getOptionSessionAt(agentId, at)?.postSend) return;
   const key = answerDraftKey(agentId, at);
   const edited = clearedDraftChoices.get(key) ?? new Set<number>();
   edited.add(questionIndex);
@@ -434,6 +436,7 @@ function markQuestionEdited(agentId: string, at: number, questionIndex: number):
  * the reader changed how many answers the question takes, not which one they gave.
  */
 function markMultiEdited(agentId: string, at: number, questionIndex: number): void {
+  if (getOptionSessionAt(agentId, at)?.postSend) return;
   const key = answerDraftKey(agentId, at);
   const edited = editedMultiSwitches.get(key) ?? new Set<number>();
   edited.add(questionIndex);
@@ -542,7 +545,7 @@ export function setAnswerStatePublisher(publisher: AnswerStatePublisher | null):
 }
 
 function publishAnswerState(agentId: string, session: OptionSession): void {
-  if (!answerStatePublisher) return;
+  if (!answerStatePublisher || session.postSend) return;
   const total = session.set.questions.length;
   const answered = Object.keys(partialAnswers(session)).length;
   try { answerStatePublisher.publish(agentId, Math.max(0, total - answered), total); } catch { /* A hint must never break the card. */ }
@@ -551,7 +554,7 @@ function publishAnswerState(agentId: string, session: OptionSession): void {
 /** Initialise an unanswered card once it mounts; the publisher checks existing metadata. */
 export function initializeAnswerState(agentId: string, at: number): void {
   const session = getOptionSessionAt(agentId, at);
-  if (!session || session.readOnly || session.dismissed || !answerStatePublisher?.initialize) return;
+  if (!session || session.postSend || session.readOnly || session.dismissed || !answerStatePublisher?.initialize) return;
   const total = session.set.questions.length;
   const answered = Object.keys(partialAnswers(session)).length;
   try { answerStatePublisher.initialize(agentId, Math.max(0, total - answered), total); } catch { /* A hint must not break rendering. */ }
@@ -632,6 +635,8 @@ function mergeWrittenDraft(session: OptionSession, snapshot: AnswerDraftV1, stor
 }
 
 function persistDraft(agentId: string, session: OptionSession, immediate = false, retryFollowup = false): void {
+  // Follow-ups have their own send state and never replace the original saved answer.
+  if (session.postSend) return;
   const store = draftStore;
   if (!store || typeof store.write !== "function") return;
   const key = answerDraftKey(agentId, session.at);
@@ -864,6 +869,12 @@ export interface OptionSession {
   sendError?: Omit<ReturnType<typeof describeSendError>, "reason">;
   answeredText: string | null;
   answerAt: number | null;
+  postSend?: {
+    original: OptionSession;
+    kind: AnswerFollowupKind;
+    note: string;
+    attempt?: { text: string; messageId: string };
+  };
 }
 
 type Sender = (agentId: string, text: string, messageId?: string) => Promise<unknown>;
@@ -880,6 +891,7 @@ const listeners = new Set<() => void>();
 let sender: { send: Sender; registerOutcome: OutcomeRegistration; agent?: (id: string) => PaseoAgentHandle } | null = null;
 const composerAgents = new Map<string, PaseoAgentHandle>();
 const composerStatuses = new Map<string, string>();
+const archivedConversations = new Set<string>();
 
 export function composerQueueAgent(agentId: string): PaseoAgentHandle | null {
   if (!sender?.agent) return null;
@@ -893,15 +905,19 @@ export function composerQueueAgent(agentId: string): PaseoAgentHandle | null {
   return null;
 }
 
-export function noteComposerAnswerStatus(agentId: string, status: string | null): void {
-  if (status === null) return;
+export function noteComposerAnswerStatus(agentId: string, status: string | null, archived?: boolean): void {
+  const wasArchived = archivedConversations.has(agentId);
+  if (archived === true) archivedConversations.add(agentId);
+  else if (archived === false) archivedConversations.delete(agentId);
   const previous = composerStatuses.get(agentId);
-  composerStatuses.set(agentId, status);
-  if (previous === "running" && status !== "running") {
+  if (status !== null) composerStatuses.set(agentId, status);
+  if (previous === "running" && status !== null && status !== "running") {
     for (const [at, card] of snapshots.get(agentId) ?? []) {
       if (card.sendState === "queued") recheckUnconfirmedQueuedAnswer(agentId, at);
     }
   }
+  if (wasArchived !== archivedConversations.has(agentId)
+    || (status !== null && (status === "closed") !== (previous === "closed"))) notify();
 }
 let sessionVersion = 0;
 
@@ -942,11 +958,12 @@ export function receiveAnswerOutcome({ agentId, messageId, outcome }: AnswerOutc
   if (receivedOutcomes.has(key)) return;
   receivedOutcomes.set(key, safe);
   if (receivedOutcomes.size > ANSWER_OUTCOME_HISTORY_LIMIT) receivedOutcomes.delete(receivedOutcomes.keys().next().value!);
-  const session = getOptionSessionAt(agentId, at);
-  if (!session || session.sentMessageId !== messageId) return;
+  const current = getOptionSessionAt(agentId, at);
+  const session = current?.postSend?.original ?? current;
+  if (!current || !session || session.sentMessageId !== messageId) return;
   const next = attachSavedAnswerOutcome(agentId, session);
   if (next !== session) {
-    snapshots.get(agentId)!.set(at, next);
+    snapshots.get(agentId)!.set(at, current.postSend ? { ...current, postSend: { ...current.postSend, original: next } } : next);
     notify();
   }
 }
@@ -986,7 +1003,7 @@ export function getOptionSessionAgents(): string[] { return [...snapshots.keys()
 export function getOptionSession(agentId: string, at = replies.get(agentId)): OptionSession | null {
   if (at === undefined) return null;
   const session = snapshots.get(agentId)?.get(at);
-  return session && !session.superseded && (at === replies.get(agentId) || session.readOnly || session.sendState === "queued") ? session : null;
+  return session && !session.superseded && (at === replies.get(agentId) || session.readOnly || session.sendState === "queued" || session.postSend) ? session : null;
 }
 
 function sessionForOperation(agentId: string, at?: number): OptionSession | null {
@@ -1009,7 +1026,8 @@ export function listOptionSessions(agentId: string): OptionSession[] {
  */
 export function latestSentAnswerAt(agentId: string): number | null {
   let best: number | null = null;
-  for (const session of listOptionSessions(agentId)) {
+  for (const current of listOptionSessions(agentId)) {
+    const session = current.postSend?.original ?? current;
     if (session.dismissed || session.superseded) continue;
     if (session.sendState !== "sent" || session.sentAt === undefined || !Number.isFinite(session.sentAt)) continue;
     if (best === null || session.at > best) best = session.at;
@@ -1020,6 +1038,53 @@ export function latestSentAnswerAt(agentId: string): number | null {
 export function useLatestSentAnswer(agentId: string): number | null {
   const read = useCallback(() => latestSentAnswerAt(agentId), [agentId]);
   return useSyncExternalStore(subscribeOptionSession, read, read);
+}
+
+export function canFollowUpOnAnswer(agentId: string, at: number, status?: string | null): boolean {
+  const current = getOptionSessionAt(agentId, at);
+  const original = current?.postSend?.original ?? current;
+  if (original?.readOnly !== true || original.followupStatus || latestSentAnswerAt(agentId) !== at) return false;
+  if (archivedConversations.has(agentId) || status === "closed" || composerStatuses.get(agentId) === "closed") return false;
+  try {
+    const agent = sender?.agent?.(agentId);
+    if (agent?.archivedAt || agent?.status === "closed") return false;
+  } catch { /* The send path reports a missing transport. */ }
+  return true;
+}
+
+export function useAnswerFollowupAvailable(agentId: string, at: number, status?: string | null): boolean {
+  const read = useCallback(() => canFollowUpOnAnswer(agentId, at, status), [agentId, at, status]);
+  return useSyncExternalStore(subscribeOptionSession, read, read);
+}
+
+export function openAnswerFollowup(agentId: string, at: number, kind: AnswerFollowupKind): boolean {
+  const current = getOptionSessionAt(agentId, at);
+  if (!current || current.postSend || !canFollowUpOnAnswer(agentId, at)) return false;
+  replaceSession(agentId, at, original => ({
+    ...original,
+    postSend: { original, kind, note: "" },
+    sendState: "idle",
+    readOnly: kind === "note",
+    sentText: undefined, sentAt: undefined, sentChoices: undefined, sentMessageId: undefined,
+    sentOutcome: undefined, sentFromQueue: undefined, sendError: undefined,
+  }));
+  return true;
+}
+
+export function updateAnswerFollowupNote(agentId: string, at: number, note: string): void {
+  const card = getOptionSessionAt(agentId, at);
+  const followup = card?.postSend;
+  if (!card || followup?.kind !== "note" || card.holdUntil !== null || card.sending || card.sendState === "queued" || !canFollowUpOnAnswer(agentId, at)) return;
+  replaceSession(agentId, at, current => ({
+    ...current, postSend: { ...followup, note: note.replace(/[\r\n\u2028\u2029]+/g, " ") },
+  }));
+}
+
+export function closeAnswerFollowup(agentId: string, at: number): void {
+  const card = getOptionSessionAt(agentId, at);
+  const followup = card?.postSend;
+  if (!card || !followup || card.holdUntil !== null || card.sending || card.sendState === "queued") return;
+  replaceSession(agentId, at, () => followup.original);
 }
 
 /** The newest assistant reply recorded for this conversation, or null. */
@@ -1129,6 +1194,22 @@ function reconcileAnswers(agentId: string): boolean {
   let confirmedSend = false;
   for (const [at, entry] of sessions) {
     let session = entry;
+    if (session.postSend) {
+      if (hasNewerAnswerCard(agentId, at) && !session.sending && session.sendState !== "queued") {
+        takeSendHold(agentId, at);
+        sessions.set(at, session.postSend.original);
+        changed = true;
+      } else {
+        // The new message has its own identity and must never be adopted as the original.
+        const original = session.postSend.original;
+        const echo = original.answeredText === null || original.sentFromQueue ? null : findAnswerMessage(agentId, at, original.answeredText);
+        if (echo && original.answerAt !== echo.time) {
+          sessions.set(at, { ...session, postSend: { ...session.postSend, original: { ...original, answerAt: echo.time } } });
+          changed = true;
+        }
+      }
+      continue;
+    }
     // The card's own send state decides what a user message may mean.
     if (session.sendState === "holding" || session.sendState === "queued") continue;
     if (session.sendState === "sending" && session.sending) {
@@ -1566,7 +1647,7 @@ export function retireOptionSession(agentId: string, at = replies.get(agentId)):
 
 export function dismiss(agentId: string, at?: number): void {
   const session = sessionForOperation(agentId, at);
-  if (!session || isCardLocked(session)) return;
+  if (!session || session.postSend || isCardLocked(session)) return;
   takeSendHold(agentId, session.at);
   pendingDraftReads.delete(answerDraftKey(agentId, session.at));
   clearedDraftChoices.delete(answerDraftKey(agentId, session.at));
@@ -1655,6 +1736,7 @@ export function setOptionSender(next: Sender | null, registerOutcome: OutcomeReg
   const owner = next ? { send: next, registerOutcome, agent } : null;
   composerAgents.clear();
   composerStatuses.clear();
+  archivedConversations.clear();
   sender = owner;
   if (agent) for (const [id, sessions] of snapshots) {
     for (const [at, session] of sessions) {
@@ -1666,6 +1748,7 @@ export function setOptionSender(next: Sender | null, registerOutcome: OutcomeReg
     sender = null;
     composerAgents.clear();
     composerStatuses.clear();
+    archivedConversations.clear();
     return true;
   };
 }
@@ -1748,6 +1831,11 @@ export function abortSendHolds(): void {
   restoredSendTimers.clear();
   for (const [agentId, sessions] of snapshots) {
     for (const [at, session] of sessions) {
+      if (session.postSend) {
+        sessions.set(at, session.postSend.original);
+        notify();
+        continue;
+      }
       if (session.holdUntil === null && !(session.sendState === "sending" && session.sending)) continue;
       const next: OptionSession = session.sendState === "sending"
         ? { ...session, sending: false, sendState: "sending", restoredSendCheck: true, interruptedSend: false, sendUnconfirmed: false }
@@ -1824,6 +1912,10 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
   const timer = restoredSendTimers.get(key);
   if (timer) { clearTimeout(timer); restoredSendTimers.delete(key); }
   if (!current) return;
+  if (current.postSend) {
+    replaceSession(agentId, at, () => current.postSend!.original);
+    return;
+  }
   const settled = sentSession(agentId, current, text, sentAt, answerAt);
   snapshots.get(agentId)!.set(at, settled);
   clearedDraftChoices.delete(answerDraftKey(agentId, at));
@@ -2050,6 +2142,7 @@ export async function withdrawQueuedAnswer(agentId: string, at: number): Promise
     ...current, sendState: "undone", hostQueue: undefined, withdrawing: undefined, withdrawFailed: undefined,
     sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, guardedSend: undefined,
     interruptedSend: false, sendUnconfirmed: false, ignoredAnswerTimes: ignored, queueRetryMessageId: undefined,
+    ...(current.postSend ? { postSend: { ...current.postSend, attempt: undefined } } : {}),
   };
   snapshots.get(agentId)!.set(at, next);
   persistDraft(agentId, next, true);
@@ -2081,7 +2174,18 @@ function markSending(agentId: string, at: number, text: string, guardedSend?: Gu
 
 async function runSend(agentId: string, at: number, text: string, guardedSend?: GuardedOptionSender): Promise<void> {
   // A queued task may have waited behind an earlier send while the plugin was unloaded.
-  if (guardedSend && !getOptionSessionAt(agentId, at)?.sending) return;
+  const current = getOptionSessionAt(agentId, at);
+  const followup = current?.postSend;
+  if ((guardedSend || followup) && !current?.sending) return;
+  const checkFollowup = () => {
+    if (!followup) return true;
+    const live = getOptionSessionAt(agentId, at);
+    if (live?.postSend?.attempt !== followup.attempt || !live?.sending) return false;
+    if (canFollowUpOnAnswer(agentId, at)) return true;
+    replaceSession(agentId, at, () => live.postSend!.original);
+    return false;
+  };
+  if (!checkFollowup()) return;
   replaceSession(agentId, at, current => ({ ...current, sending: true, sendState: "sending", sentText: text, error: null }));
   const dispatch = sender;
   const retryMessageId = getOptionSessionAt(agentId, at)?.queueRetryMessageId;
@@ -2100,8 +2204,8 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
       const { send, registerOutcome } = dispatch!;
       const trackingReady = () => getEnhancerPreferences().showAnswerReceipt !== false
         && (typeof registerOutcome === "boolean" ? registerOutcome : registerOutcome.ready());
-      const candidate = trackingReady() ? retryMessageId ?? answerMessageId(at) : undefined;
-      let messageId = retryMessageId;
+      const candidate = !followup && trackingReady() ? retryMessageId ?? answerMessageId(at) : undefined;
+      let messageId = followup?.attempt?.messageId ?? retryMessageId;
       if (candidate) {
         let registered = false;
         try { registered = typeof registerOutcome === "boolean" ? registerOutcome : await registerOutcome.register(agentId, candidate); }
@@ -2122,12 +2226,15 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
         const fresh = await agent.refresh().catch(() => null);
         if (!fresh?.agent) throw new AnswerNotDispatchedError("Could not verify the agent status");
         status = fresh.agent.status;
+        if (followup && (fresh.agent.archivedAt || status === "closed")) {
+          noteComposerAnswerStatus(agentId, status, !!fresh.agent.archivedAt);
+        }
       }
-      if (sender !== dispatch || !getOptionSessionAt(agentId, at)?.sending) return;
+      if (sender !== dispatch || !getOptionSessionAt(agentId, at)?.sending || !checkFollowup()) return;
       if (status === "running") {
         const queuedId = messageId ?? answerMessageId(at);
         if (!agent || !queuedId || !await checkAnswerQueueSupport(agent)) throw new AnswerNotDispatchedError("The host cannot queue this answer");
-        if (sender !== dispatch || !getOptionSessionAt(agentId, at)?.sending) return;
+        if (sender !== dispatch || !getOptionSessionAt(agentId, at)?.sending || !checkFollowup()) return;
         await dispatchQueuedAnswer(agentId, at, text, agent, queuedId);
         return;
       }
@@ -2135,9 +2242,11 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
       if (messageId) await send(agentId, text, messageId);
       else await send(agentId, text);
     }
+    if (getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup?.attempt) return;
     const sentAt = getOptionSessionAt(agentId, at)?.sentAt ?? Date.now();
     settleSent(agentId, at, text, sentAt);
   } catch (error) {
+    if (getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup?.attempt) return;
     setSendError(agentId, at, error);
   }
 }
@@ -2177,10 +2286,24 @@ function scheduleRestoredSendCheck(agentId: string, at: number): void {
  */
 export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS, guardedSend?: GuardedOptionSender): boolean {
   const session = sessionForOperation(agentId, at);
-  if (!session || isCardLocked(session)) return false;
+  if (!session || session.postSend || isCardLocked(session)) return false;
   const text = sessionAnswerText(session);
   if (text === null) return false;
   return beginSendHold(agentId, session, text, delayMs, guardedSend);
+}
+
+export function startAnswerFollowupHold(agentId: string, at: number, locale: string): boolean {
+  const card = getOptionSessionAt(agentId, at);
+  const followup = card?.postSend;
+  if (!card || !followup || card.holdUntil !== null || card.sending || card.sendState === "queued"
+    || !canFollowUpOnAnswer(agentId, at)) return false;
+  const body = followup.kind === "note" ? followup.note.trim() : sessionAnswerText(card);
+  if (!body) return false;
+  const text = formatAnswerFollowup(followup.kind, locale, body);
+  const attempt = followup.attempt?.text === text ? followup.attempt : undefined;
+  const messageId = attempt?.messageId ?? answerFollowupId(followup.kind, at);
+  if (!messageId) return false;
+  return beginSendHold(agentId, { ...card, postSend: { ...followup, attempt: attempt ?? { text, messageId } } }, text, SEND_HOLD_MS);
 }
 
 /**
@@ -2202,7 +2325,7 @@ export function partialAnswerText(agentId: string, at?: number): string | null {
  */
 export function startPartialSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_MS, guardedSend?: GuardedOptionSender): boolean {
   const session = sessionForOperation(agentId, at);
-  if (!session || isCardLocked(session)) return false;
+  if (!session || session.postSend || isCardLocked(session)) return false;
   if (missingQuestion(agentId, session.at) === null) return false;
   const text = partialAnswerText(agentId, session.at);
   if (text === null) return false;
@@ -2244,9 +2367,10 @@ async function expireSendHold(agentId: string, at: number, deadline: number): Pr
   const entry = sendHolds.get(key);
   if (!entry || entry.deadline !== deadline) return;
   sendHolds.delete(key);
+  const followup = getOptionSessionAt(agentId, at)?.postSend;
   markSending(agentId, at, entry.text, entry.guardedSend);
-  if (entry.guardedSend) {
-    await queueSend(agentId, () => runSend(agentId, at, entry.text, entry.guardedSend));
+  if (entry.guardedSend || followup) {
+    await dispatchHeldSend(agentId, at, entry.text, entry.guardedSend, followup);
     return;
   }
   // Let a same answer typed at the last instant reach the timeline before sending.
@@ -2304,12 +2428,19 @@ export async function sendHeldAnswer(agentId: string, at?: number, guardedSend?:
   if (!entry) { cancelSendHold(agentId, session.at); return; }
   const dispatch = entry.guardedSend ?? guardedSend;
   markSending(agentId, session.at, entry.text, dispatch);
-  const duplicate = dispatch || session.queueRetryMessageId ? null : findAnswerMessage(agentId, session.at, entry.text);
+  const duplicate = dispatch || session.queueRetryMessageId || session.postSend ? null : findAnswerMessage(agentId, session.at, entry.text);
   if (duplicate) {
     settleSent(agentId, session.at, entry.text, duplicate.time, duplicate.time);
     return;
   }
-  await queueSend(agentId, () => runSend(agentId, session.at, entry.text, dispatch));
+  await dispatchHeldSend(agentId, session.at, entry.text, dispatch, session.postSend);
+}
+
+function dispatchHeldSend(agentId: string, at: number, text: string, guarded?: GuardedOptionSender, followup?: OptionSession["postSend"]): Promise<void> {
+  return queueSend(agentId, async () => {
+    if (followup && getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup.attempt) return;
+    await runSend(agentId, at, text, guarded);
+  });
 }
 
 /** Whole seconds left in the undo window, or null when nothing is held. */
@@ -2322,7 +2453,7 @@ export function sendHoldRemaining(agentId: string, at: number, now = Date.now())
 /** Send only the answered questions at once, for a reader who turned the undo window off. */
 export async function sendPartialAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
-  if (!snapshot || isCardLocked(snapshot) || queuedSends.has(agentId)) return;
+  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || queuedSends.has(agentId)) return;
   if (missingQuestion(agentId, snapshot.at) === null) return;
   const text = partialAnswerText(agentId, snapshot.at);
   if (text === null) return;
@@ -2338,7 +2469,7 @@ export async function sendPartialAnswer(agentId: string, at?: number, guardedSen
 export async function sendAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
   const text = snapshot ? sessionAnswerText(snapshot) : null;
-  if (!snapshot || isCardLocked(snapshot) || text === null || queuedSends.has(agentId)) return;
+  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || text === null || queuedSends.has(agentId)) return;
   queuedSends.add(agentId);
   markSending(agentId, snapshot.at, text, guardedSend);
   try {

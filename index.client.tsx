@@ -2,6 +2,7 @@ import { publishAnswerMetadata } from "./client/answer-state-events";
 import { answerQueueKeywords, messages } from "./client/messages";
 import { initializeClientTranslations, translate as t } from "./client/translation";
 import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
+import type { PaseoAgentUpdate } from "@getpaseo/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 import { ClearChatSettingsPage } from "./client/settings-page";
 import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome, composerQueueAgent, noteComposerAnswerStatus } from "./client/option-session";
@@ -531,6 +532,7 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     showAnswerReceipt,
     receiptLabel: receipt => pillReceiptCopy(receipt).label,
     receiptTitle: receipt => pillReceiptCopy(receipt).title,
+    answeredLabel: () => messages.message("answerCard.followupAnswered"),
     subscribe: listener => {
       const stopSessions = subscribeOptionSession(listener);
       const stopQueueSupport = subscribeAnswerQueueSupport(listener);
@@ -571,12 +573,19 @@ function registerAnswerPill(client: PluginClientContext): () => void {
   clearCachedStatus = () => { agentStatuses.clear(); agentActivities.clear(); };
   let watchedAgentId: string | null = null;
   let refreshGeneration = 0;
+  interface AgentStatusSnapshot {
+    readonly status?: string | null;
+    readonly lastActivityAt?: string | null;
+    readonly archivedAt?: string | null;
+  }
+  type AgentStatusUpdate = Extract<PaseoAgentUpdate, { kind: "remove" }>
+    | { kind: "upsert"; agent: AgentStatusSnapshot & { id: string } };
   interface AgentStatusHandle {
     readonly status?: string | null;
     readonly lastActivityAt?: string | null;
-    current?: () => { readonly status?: string | null; readonly lastActivityAt?: string | null } | null;
-    refresh?: () => Promise<{ agent?: { readonly status?: string | null; readonly lastActivityAt?: string | null } } | null>;
-    subscribe?: (handler: (update: { agent?: { readonly status?: string | null; readonly lastActivityAt?: string | null } }) => void) => () => void;
+    current?: () => AgentStatusSnapshot | null;
+    refresh?: () => Promise<{ agent?: AgentStatusSnapshot } | null>;
+    subscribe?: (handler: (update: AgentStatusUpdate) => void) => () => void;
   }
   function handleFor(agentId: string): AgentStatusHandle | null {
     if (agentHandles.has(agentId)) return agentHandles.get(agentId)!;
@@ -585,8 +594,9 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     if (handle) agentHandles.set(agentId, handle);
     return handle;
   }
-  function rememberStatus(agentId: string, status: string, lastActivityAt?: string | null): void {
-    noteComposerAnswerStatus(agentId, status);
+  function rememberStatus(agentId: string, status: string, lastActivityAt?: string | null, archivedAt?: string | null): void {
+    // The SDK's plugin snapshot does not carry archive state. Use the bound handle and raw stream.
+    noteComposerAnswerStatus(agentId, status, archivedAt === undefined ? undefined : archivedAt !== null);
     let changed = false;
     if (agentStatuses.get(agentId) !== status) {
       agentStatuses.set(agentId, status);
@@ -598,20 +608,22 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     }
     if (changed && agentId === watchedAgentId) void pill.refresh();
   }
-  function noteFromStream(agentId: string, status: string, lastActivityAt?: string | null): void {
+  function noteFromStream(agentId: string, status: string, lastActivityAt?: string | null, archivedAt?: string | null): void {
     streamSeen.add(agentId);
-    rememberStatus(agentId, status, lastActivityAt);
+    rememberStatus(agentId, status, lastActivityAt, archivedAt);
   }
   function attachAgentEvents(): void {
     if (stopAgentEvents) return;
     const subscribe = (client.paseo.agents as unknown as {
-      subscribe?: (handler: (update: { kind?: string; agent?: { id?: string; status?: string; lastActivityAt?: string } }) => void) => () => void;
+      subscribe?: (handler: (update: AgentStatusUpdate) => void) => () => void;
     }).subscribe;
     if (!subscribe) return;
     try {
       const stop = subscribe(update => {
         if (update?.kind === "upsert" && update.agent?.id && typeof update.agent.status === "string") {
-          noteFromStream(update.agent.id, update.agent.status, update.agent.lastActivityAt);
+          noteFromStream(update.agent.id, update.agent.status, update.agent.lastActivityAt, update.agent.archivedAt);
+        } else if (update?.kind === "remove") {
+          noteFromStream(update.agentId, "closed");
         }
       });
       if (typeof stop === "function") stopAgentEvents = stop;
@@ -627,25 +639,26 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         const stop = handle.subscribe?.(update => {
           // Keep this listener after the reader leaves, so a running update in the
           // background is already stored when they come back.
-          if (typeof update?.agent?.status === "string") noteFromStream(agentId, update.agent.status, update.agent.lastActivityAt);
+          if (update?.kind === "remove") noteFromStream(agentId, "closed");
+          else if (typeof update?.agent?.status === "string") noteFromStream(agentId, update.agent.status, update.agent.lastActivityAt, update.agent.archivedAt);
         });
         if (typeof stop === "function") agentListeners.set(agentId, stop);
       } catch { /* refresh below still answers when the stream has not. */ }
     }
     // The receipt needs the host's activity time as well as the status; a handle that is
     // already open answers both without a round trip.
-    let current: { readonly status?: string | null; readonly lastActivityAt?: string | null } | null = null;
+    let current: AgentStatusSnapshot | null = null;
     try { current = handle?.current?.() ?? null; } catch { current = null; }
-    if (typeof current?.status === "string") rememberStatus(agentId, current.status, current.lastActivityAt);
+    if (typeof current?.status === "string") rememberStatus(agentId, current.status, current.lastActivityAt, current.archivedAt);
     if (switched && !streamSeen.has(agentId)) {
       refreshGeneration += 1;
       const generation = refreshGeneration;
       if (handle?.refresh) {
         void handle.refresh().then(result => {
           if (watchedAgentId !== agentId || refreshGeneration !== generation || streamSeen.has(agentId)) return;
-          let snapshot: { readonly status?: string | null; readonly lastActivityAt?: string | null } | null = null;
+          let snapshot: AgentStatusSnapshot | null = null;
           try { snapshot = result?.agent ?? handle?.current?.() ?? null; } catch { snapshot = null; }
-          if (typeof snapshot?.status === "string") rememberStatus(agentId, snapshot.status, snapshot.lastActivityAt);
+          if (typeof snapshot?.status === "string") rememberStatus(agentId, snapshot.status, snapshot.lastActivityAt, snapshot.archivedAt);
         }).catch(() => {});
       }
     }
