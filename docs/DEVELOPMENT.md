@@ -106,6 +106,12 @@ On the ordinary card and in the Answer queue, **Use last time's …** names the 
 
 Known limits: old records carry no project or question text, so hints start only as answers are recorded; reworded options can push a real repeat below the half-overlap bar; two genuinely different questions that normalize to the same words and share half their options are treated as one. A miss is chosen over a wrong match on purpose. The line shows the earlier date and conversation name as a fact, and the difference line compares option text, not letters. An unreadable ledger or a missing RPC draws no line and reports no error.
 
+## Pinned option
+
+An editable card offers **Pin this option** below a selected option with at least 12 characters after trimming. The plugin stores one full parsed option text in the host's `preferences.pinnedOptionText`. Pinning another option replaces it. **Unpin option** is available on an editable matching card and in plugin settings.
+
+Each question compares its option text with the pin using `normalizeRecallText`. The question title, project, and decision history do not enter this comparison. If more than one letter matches, the hint offers each unselected letter separately. Pressing one changes only that question's draft and never sends or queues an answer. The pin hint and the **Last time** hint stay separate and can both appear.
+
 ## Project decisions tool
 
 `agent.open.before` attaches one read-only agent tool, `clear_chat_project_decisions`, to interactive opens. When it attaches the tool, it returns the full request with only `tools` changed. Any existing `appendSystemPrompt` is passed through unchanged. History opens get no tool, and only the agent calling the tool reads the ledger for this feature.

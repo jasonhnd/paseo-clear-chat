@@ -225,6 +225,11 @@
     "lastTimeQuestion": "前回の質問",
     "lastTimeChosen": "前回の回答：{{letter}}",
     "lastTimeUntitled": "無題の会話",
+    "pinOption": "この選択肢を固定",
+    "pinOptionLabel": "選択肢{{letter}}を固定",
+    "pinnedOptionHint": "固定した選択肢：{{text}}",
+    "selectPinnedOption": "{{letter}}を選択",
+    "unpinOption": "固定を解除",
     "decisions": {
       "title": "この会話で決めたこと",
       "summary": "この会話で決めたこと：{{items}}",

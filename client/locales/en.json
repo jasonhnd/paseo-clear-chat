@@ -225,6 +225,11 @@
     "lastTimeQuestion": "Earlier question",
     "lastTimeChosen": "Your answer then: {{letter}}",
     "lastTimeUntitled": "Untitled conversation",
+    "pinOption": "Pin this option",
+    "pinOptionLabel": "Pin option {{letter}}",
+    "pinnedOptionHint": "You pinned: {{text}}",
+    "selectPinnedOption": "Select {{letter}}",
+    "unpinOption": "Unpin option",
     "decisions": {
       "title": "Decided here",
       "summary": "Decided here: {{items}}",
