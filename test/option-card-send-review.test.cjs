@@ -103,7 +103,10 @@ test("a partial card names only the answers a partial send would carry", t => {
   s.choose("a", 2, "B");
   const tree = draw();
   const line = byId(h, tree, "option-send-review-text");
-  assert.equal(h.text(line), "Sending: Q1 A Server · Q3 B No", "no unanswered question is previewed as sent");
+  assert.equal(h.text(line), "Send answered: Q1 A Server · Q3 B No",
+    "the only sendable message is the partial action's, so it carries that action's label");
+  assert.equal(line.props.numberOfLines, 2, "a single action may use both lines");
+  assert.equal(byId(h, tree, "option-send-review-partial"), undefined, "there is only one sendable message");
   assert.doesNotMatch(h.text(line), /Q2|Q4/);
   assert.equal(h.text(byId(h, tree, "option-partial-note")), "Not answered: Q2, Q4",
     "the unanswered note keeps its own line");
@@ -150,9 +153,14 @@ test("the review stays visible next to the five-second countdown", t => {
   assert.ok(line, "the countdown still shows what will leave");
   assert.equal(h.text(line), "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 B Evening");
   const nodes = flat(tree);
-  assert.ok(nodes.indexOf(byId(h, tree, "option-send-review")) < nodes.indexOf(byId(h, tree, "option-send-hold")),
+  const review = byId(h, tree, "option-send-review");
+  assert.ok(review, "precondition: the review is drawn");
+  const hold = byId(h, tree, "option-send-hold");
+  assert.ok(hold, "precondition: the countdown row is drawn");
+  assert.ok(nodes.indexOf(review) < nodes.indexOf(hold),
     "the review sits above the countdown row");
   assert.equal(s.cancelSendHold("a", 10), true);
+  assert.equal(s.getOptionSessionAt("a", 10).sentReview, undefined, "Undo clears the attempt's snapshot");
 });
 
 test("pressing the review expands it into a capped scroller and leaves Send outside", t => {
@@ -168,9 +176,12 @@ test("pressing the review expands it into a capped scroller and leaves Send outs
   tree = draw();
   assert.equal(byId(h, tree, "option-send-review-text").props.numberOfLines, undefined, "the expanded line is not clamped");
   assert.equal(byId(h, tree, "option-send-review").props.accessibilityState.expanded, true);
+  assert.ok(byId(h, tree, "option-send"), "precondition: Send is still drawn");
   const scroller = byId(h, tree, "option-send-review-scroll");
   assert.ok(scroller, "the expanded review lives in a scroller");
   assert.ok(scroller.props.style.maxHeight > 0, "the scroller is height-capped");
+  assert.equal(scroller.props.accessibilityLabel, "Answers to send", "the scroller has its own accessible name");
+  assert.equal(inside(h, scroller, "option-send-review"), undefined, "the collapse button is not inside the scroller");
   assert.equal(inside(h, scroller, "option-send"), undefined, "Send stays outside the scrolling review");
   byId(h, tree, "option-send-review").props.onPress();
   tree = draw();
@@ -353,6 +364,243 @@ test("a multi-select answer keeps its A,C run and every option text in the revie
   assert.deepEqual(sent, ["1A,C"]);
 });
 
+test("an expanded review keeps a written answer's line breaks, indentation and repeated spaces", async t => {
+  const { h, s, draw } = cardFixture(t);
+  const sent = [];
+  s.setOptionSender(async (_agentId, text) => { sent.push(text); });
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  s.choose("a", 2, "A");
+  byId(h, draw(), "option-question-3").props.onPress();
+  let tree = draw();
+  byId(h, tree, "option-row-C").props.onPress();
+  tree = draw();
+  byId(h, tree, "option-custom-input").props.onChangeText("if ready:\n    deploy()  now");
+  tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")),
+    "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 C if ready: deploy() now",
+    "the collapsed state is a one-line summary");
+  byId(h, tree, "option-send-review").props.onPress();
+  tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")),
+    "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 C if ready:\n    deploy()  now",
+    "expanding restores the body exactly as the message carries it");
+  const nodes = flat(tree);
+  assert.ok(nodes.indexOf(byId(h, tree, "option-send-review")) >= 0);
+  const send = byId(h, tree, "option-send");
+  assert.ok(send, "precondition: Send is drawn next to the expanded review");
+  byId(h, tree, "option-send").props.onPress();
+  await flush();
+  assert.deepEqual(sent, ["1A 2B 3A 4C\n\n4C：\nif ready:\n    deploy()  now"],
+    "the message keeps the same whitespace the expanded review shows");
+});
+
+test("an expanded option note follows the message's own whitespace rule", t => {
+  const { h, s, draw } = cardFixture(t);
+  s.choose("a", 0, "A");
+  s.setNote("a", 0, "  slow\n but  sure  ");
+  let tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server (slow but sure)");
+  byId(h, tree, "option-send-review").props.onPress();
+  tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server (slow  but sure)",
+    "newlines become spaces and the ends are trimmed, but the body's repeated spaces stay");
+});
+
+test("both send actions are labelled apart, take one line each, and the open note names the partial action", t => {
+  const { h, s, draw } = cardFixture(t);
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  s.choose("a", 2, "A");
+  s.openCustom("a", 3);
+  s.setCustomDraft("a", 3, "Sunset hours");
+  const tree = draw();
+  const whole = byId(h, tree, "option-send-review-text");
+  const partial = byId(h, tree, "option-send-review-partial");
+  assert.equal(h.text(whole), "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 C Sunset hours",
+    "the whole-card line uses the action's own label");
+  assert.equal(whole.props.numberOfLines, 1, "two actions share the collapsed area, one line each");
+  assert.equal(h.text(partial), "Send answered: Q1 A Server · Q2 B Osaka · Q3 A Yes",
+    "the partial line uses the action's own label");
+  assert.equal(partial.props.numberOfLines, 1);
+  assert.equal(h.text(byId(h, tree, "option-partial-note")), "Send answered — not answered: Q4",
+    "the unanswered note says which action leaves it behind");
+});
+
+test("a restored send names only its frozen message, or hides the review when no snapshot was stored", t => {
+  const restored = extra => {
+    const h = createToolHarness("web", { width: 390, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true } });
+    const s = h.load("client/option-session.ts");
+    const Card = h.load("client/components/option-card.tsx").OptionCard;
+    const drafts = {};
+    drafts[s.answerDraftKey("a", 10)] = {
+      schema: 1, replyText: reply, choices: { 0: "A", 1: "B" }, customDrafts: {}, customOpen: {}, activeQuestion: 0,
+      interruptedSend: true, pendingSendText: "1A", pendingSendPhase: "sending", pendingSendAt: 1000,
+      pendingSendChoices: { 0: "A" }, ...extra,
+    };
+    s.setAnswerDraftStore({ read: key => drafts[key], write: (key, value) => { drafts[key] = value; }, clear: key => { delete drafts[key]; } });
+    s.__setRestoredSendTimeoutForTests(60_000);
+    s.publishAssistantReply("a", { at: 10, text: reply });
+    const session = s.getOptionSessionAt("a", 10);
+    assert.equal(session.sendState, "sending", "precondition: the restored send is being checked");
+    assert.equal(session.restoredSendCheck, true);
+    t.after(() => { h.unmount(); h.dispose(); });
+    return { h, tree: h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens } }) };
+  };
+  const frozen = restored({ pendingSendReview: { kind: "partial", segments: ["Q1 A Server"] } });
+  assert.equal(frozen.h.text(byId(frozen.h, frozen.tree, "option-send-review-text")), "Send answered: Q1 A Server",
+    "the checking card names the message it is checking");
+  assert.doesNotMatch(frozen.h.text(byId(frozen.h, frozen.tree, "option-send-review")), /Q2/,
+    "the live draft's extra answer is not shown as part of the message");
+  const missing = restored({});
+  assert.ok(byId(missing.h, missing.tree, "option-send-checking"), "precondition: the existing checking state is drawn");
+  assert.equal(byId(missing.h, missing.tree, "option-send-review"), undefined,
+    "without a trusted snapshot the checking card hides a new review");
+});
+
+test("the dock footer keeps the review above Send and Send outside the scroller", t => {
+  const { h, s, draw } = cardFixture(t);
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  s.choose("a", 2, "A");
+  s.choose("a", 3, "B");
+  let tree = draw({ surface: "dock" });
+  const footer = byId(h, tree, "option-footer");
+  assert.ok(footer, "precondition: the dock footer is drawn");
+  assert.ok(inside(h, footer, "option-send-review"), "the review belongs to the dock footer");
+  assert.ok(inside(h, footer, "option-send"), "Send is in the same footer");
+  const nodes = flat(tree);
+  assert.ok(nodes.indexOf(byId(h, tree, "option-send-review")) < nodes.indexOf(byId(h, tree, "option-send")),
+    "the dock review sits above Send");
+  byId(h, tree, "option-send-review").props.onPress();
+  tree = draw({ surface: "dock" });
+  const scroller = byId(h, tree, "option-send-review-scroll");
+  assert.ok(scroller, "the dock's expanded review scrolls");
+  assert.ok(byId(h, tree, "option-send"), "precondition: Send is still drawn");
+  assert.equal(inside(h, scroller, "option-send"), undefined, "Send stays outside the scroller");
+});
+
+test("the review keeps the frozen line while the message is in flight and drops it once sent", async t => {
+  const { h, s, draw } = cardFixture(t);
+  const sent = [];
+  let release;
+  s.setOptionSender(async (_agentId, text) => { sent.push(text); await new Promise(resolve => { release = resolve; }); });
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  s.choose("a", 2, "A");
+  s.choose("a", 3, "B");
+  byId(h, draw(), "option-send").props.onPress();
+  await flush();
+  assert.equal(s.getOptionSessionAt("a", 10).sendState, "sending", "precondition: the send is in flight");
+  const tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")),
+    "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 B Evening",
+    "the sending card still names the frozen message");
+  release();
+  await flush();
+  const settled = s.getOptionSessionAt("a", 10);
+  assert.equal(settled.readOnly, true);
+  assert.equal(settled.sentReview, undefined, "a terminal send clears the attempt's snapshot");
+});
+
+test("a failed send clears its frozen review and the retry shows the live answers", async t => {
+  const { h, s, draw } = cardFixture(t);
+  const sent = [];
+  let fail = true;
+  s.setOptionSender(async (_agentId, text) => {
+    if (fail) throw new Error("offline");
+    sent.push(text);
+  });
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  s.choose("a", 2, "A");
+  s.choose("a", 3, "B");
+  byId(h, draw(), "option-send").props.onPress();
+  await flush();
+  let session = s.getOptionSessionAt("a", 10);
+  assert.equal(session.sendState, "idle", "precondition: the failed send returned to idle");
+  assert.equal(session.sentReview, undefined, "a failed attempt does not keep its review");
+  s.choose("a", 3, "A");
+  let tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 A Morning",
+    "the retry previews the answers it would now carry");
+  fail = false;
+  byId(h, tree, "option-send").props.onPress();
+  await flush();
+  assert.deepEqual(sent, ["1A 2B 3A 4A"]);
+});
+
+test("a written answer typed after switching questions is reviewed only once it is confirmed", async t => {
+  const { h, s, draw } = cardFixture(t);
+  const sent = [];
+  s.setOptionSender(async (_agentId, text) => { sent.push(text); });
+  s.choose("a", 0, "A");
+  byId(h, draw(), "option-question-1").props.onPress();
+  let tree = draw();
+  byId(h, tree, "option-row-C").props.onPress();
+  tree = draw();
+  byId(h, tree, "option-custom-input").props.onChangeText("Kyoto side trip");
+  tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server",
+    "the unconfirmed draft is not part of the only sendable message");
+  byId(h, tree, "option-send").props.onPress();
+  await flush();
+  assert.deepEqual(sent, [], "Send only confirms the open question while others stay blank");
+  assert.equal(s.missingQuestion("a", 10), 2);
+  tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server · Q2 C Kyoto side trip",
+    "the confirmed draft now belongs to the answers a later send carries");
+  assert.doesNotMatch(h.text(byId(h, tree, "option-send-review")), /Q3/);
+});
+
+test("a whole-card multi answer previews and sends the same comma run", async t => {
+  const { h, s, draw } = cardFixture(t, {}, multiReply);
+  const sent = [];
+  s.setOptionSender(async (_agentId, text) => { sent.push(text); });
+  s.choose("a", 0, "A");
+  s.choose("a", 0, "C");
+  s.choose("a", 1, "B");
+  const tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Sending: Q1 A,C Build, Tests · Q2 B No");
+  byId(h, tree, "option-send").props.onPress();
+  await flush();
+  assert.deepEqual(sent, ["1A,C 2B"]);
+});
+
+test("a whole-card countdown that expires sends exactly the previewed message", async t => {
+  const { h, s, draw } = cardFixture(t);
+  const sent = [];
+  s.setOptionSender(async (_agentId, text) => { sent.push(text); });
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  s.choose("a", 2, "A");
+  s.choose("a", 3, "B");
+  assert.equal(s.startSendHold("a", 10, 20), true);
+  let tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")),
+    "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 B Evening");
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.deepEqual(sent, ["1A 2B 3A 4B"], "the expired countdown sends the text its review named");
+  assert.equal(s.getOptionSessionAt("a", 10).readOnly, true);
+});
+
+test("the queue's Send leaves exactly the reviewed message", async t => {
+  const { h, s, draw } = cardFixture(t);
+  const sent = [];
+  s.choose("a", 0, "A");
+  s.choose("a", 1, "B");
+  s.choose("a", 2, "A");
+  s.choose("a", 3, "B");
+  const queue = { title: "Which plan", send: async text => { sent.push(text); }, blocked: null, queueing: false, isCurrent: () => true };
+  const tree = draw({ surface: "queue", queue });
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 B Evening");
+  const send = byId(h, tree, "option-send");
+  assert.ok(send, "precondition: the queue's Send is drawn");
+  send.props.onPress();
+  await flush();
+  assert.deepEqual(sent, ["1A 2B 3A 4B"]);
+});
+
 test("a read-only card has no review line", async t => {
   const { h, s, draw } = cardFixture(t);
   s.setOptionSender(async () => {});
@@ -394,18 +642,27 @@ test("every locale names the review line, its partial line, and the expand state
       sendReviewPartial: "Send answered: {{answers}}",
       sendReviewExpand: "Show all answers",
       sendReviewCollapse: "Show fewer answers",
+      sendReviewList: "Answers to send",
+      sendReviewPartialNote: "Send answered — not answered: {{questions}}",
+      sendReviewPartialNoteMany: "Send answered — {{count}} questions not answered",
     },
     "zh-CN": {
       sendReview: "将发送：{{answers}}",
       sendReviewPartial: "先发已答：{{answers}}",
       sendReviewExpand: "展开全部答案",
       sendReviewCollapse: "收起答案",
+      sendReviewList: "将发送的答案",
+      sendReviewPartialNote: "先发已答 — 未答：{{questions}}",
+      sendReviewPartialNoteMany: "先发已答 — {{count}} 题未答",
     },
     ja: {
       sendReview: "送信予定：{{answers}}",
       sendReviewPartial: "回答済みを送信：{{answers}}",
       sendReviewExpand: "すべての回答を表示",
       sendReviewCollapse: "回答を折りたたむ",
+      sendReviewList: "送信する回答",
+      sendReviewPartialNote: "回答済みを送信 — 未回答：{{questions}}",
+      sendReviewPartialNoteMany: "回答済みを送信 — {{count}} 問が未回答",
     },
   };
   for (const [locale, keys] of Object.entries(expected)) {
