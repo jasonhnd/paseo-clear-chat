@@ -7,7 +7,7 @@ import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
 import { closeAnswerFollowup, composerQueueAgent, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, withdrawQueuedAnswer } from "../option-session";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReviewSegments, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
@@ -156,6 +156,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => { if (!queue) noteComposerAnswerStatus(agentId, status); }, [agentId, status, !!queue]);
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
+  const [reviewExpanded, setReviewExpanded] = useState<string | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
   // A queue card stays on screen while its agent runs. Hosts that can queue an answer
   // keep the card; older hosts show the waiting reason instead of dropping it.
@@ -1367,6 +1368,26 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     </Pressable>
     {errorDetailsOpen ? <Text testID="option-send-error-reason" selectable style={muted}>{session.error}</Text> : null}
   </View> : null;
+  // What Send will carry, named with each option's own text: the answer index alone cannot
+  // tell a wrong pick from a right one. Same validated answers as the message, so a partial
+  // send names only the questions that leave; the still-open written answer is included
+  // because Send confirms it on the way out. Two lines by default, one press to see the rest.
+  const reviewDraft = draftReady && session.customDrafts[index] !== undefined
+    ? { index, letter: customLetter, text: session.customDrafts[index]! } : undefined;
+  const reviewSegments = !readOnly && !postSend && !queued ? sendReviewSegments(agentId, at, reviewDraft) : [];
+  const reviewOpen = reviewExpanded === cardKey;
+  const reviewText = reviewSegments.length ? t("answerCard.sendReview", { answers: reviewSegments.join(" · ") }) : null;
+  const reviewLine = reviewText ? <Pressable
+    {...focusProps("option-send-review")}
+    testID="option-send-review"
+    accessibilityRole="button"
+    accessibilityState={{ expanded: reviewOpen }}
+    accessibilityLabel={reviewText}
+    accessibilityHint={t(reviewOpen ? "answerCard.sendReviewCollapse" : "answerCard.sendReviewExpand")}
+    onPress={() => setReviewExpanded(open => open === cardKey ? null : cardKey)}
+    style={[{ alignSelf: "stretch" }, focusStyle("option-send-review")]}>
+    <Text testID="option-send-review-text" numberOfLines={reviewOpen ? undefined : 2} ellipsizeMode="tail" style={{ ...muted, lineHeight: tokens.fs(16) }}>{reviewText}</Text>
+  </Pressable> : null;
   const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={shortPreview || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(shortPreview ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
     <ScrollView testID="option-question-scroll" {...popoverScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }}>
@@ -1641,6 +1662,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {nextQuestion}
           {sendError}
           {session.sending ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.checking")}</Text> : null}
+          {reviewLine}
           {preview}
           {partialNote}
           {holding ? holdRow : <>{sendButton}{partialButton}</>}
@@ -1663,19 +1685,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{partialButton}</View>
         </View></> : null;
         const hintVisible = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined);
-        if (!pinnedBody) return <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: fills.raisedFooter }}>
-          {preview}
-          {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
-            {hintVisible ? hint : null}
-            {partialNoteRow(0, 0)}
-            <View style={{ flexDirection: "row-reverse", alignItems: "center", justifyContent: "flex-start", gap: 8, flexWrap: "wrap" }}>{partialContent}</View>
-          </View> : <>{hint}{sendButton}</>}
+        if (!pinnedBody) return <View style={{ padding: 16, gap: 8, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: fills.raisedFooter }}>
+          {reviewLine}
+          <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined }}>
+            {preview}
+            {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
+              {hintVisible ? hint : null}
+              {partialNoteRow(0, 0)}
+              <View style={{ flexDirection: "row-reverse", alignItems: "center", justifyContent: "flex-start", gap: 8, flexWrap: "wrap" }}>{partialContent}</View>
+            </View> : <>{hint}{sendButton}</>}
+          </View>
         </View>;
         // One bottom row: progress on the left, Send on the right, and no keyboard hint. A written
         // answer may take its own line above that row. This leaves the question body the height.
         // A partial answer replaces the progress line with a block holding the one-line note and
         // the secondary text button, still inside that same row.
         return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent", ...(compactSheet ? { flexShrink: 0 } : {}) }}>
+          {reviewLine ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{reviewLine}</View> : null}
           {compactSheet ? null : preview}
           {partialNoteRow(12, 8)}
           {holding && partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{partialNote}</View> : null}

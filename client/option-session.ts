@@ -1741,6 +1741,46 @@ export function answerIndex(agentId: string, at?: number): string | null {
   return snapshot ? sessionAnswer(snapshot)?.index ?? null : null;
 }
 
+/** The still-open custom input: Send confirms it on the way out, so the review must name it. */
+export interface PendingAnswerDraft {
+  index: number;
+  letter: string;
+  text: string;
+}
+
+/**
+ * The answers a send would carry, one `Q2 B option text` segment per question.
+ *
+ * Built from `partialAnswers` — the same validated answers the message uses — so the
+ * review cannot name a question the send would leave out, and a partial send lists
+ * only what leaves. A written answer shows its body; an option's note follows in
+ * parentheses. A pending `draft` replaces that question's answer because that is what
+ * Send will carry once it confirms the input.
+ */
+export function sendReviewSegments(agentId: string, at?: number, draft?: PendingAnswerDraft): string[] {
+  const snapshot = sessionForOperation(agentId, at);
+  if (!snapshot) return [];
+  const answers = partialAnswers(snapshot);
+  const segments: string[] = [];
+  snapshot.set.questions.forEach((question, index) => {
+    const pending: { letter: string; note?: string; content?: string } | undefined =
+      draft && draft.index === index && draft.text.trim() ? { letter: draft.letter, content: draft.text } : answers[index];
+    if (!pending) return;
+    const number = questionNumber(snapshot.set, index);
+    if (pending.content !== undefined) {
+      const body = pending.content.replace(/\s+/g, " ").trim();
+      if (!body) return;
+      segments.push(`Q${number} ${pending.letter} ${body}`);
+      return;
+    }
+    const letters = choiceLetters(pending.letter);
+    const texts = letters.map(letter => question.options.find(option => option.letter === letter)?.text ?? "").filter(Boolean);
+    const note = pending.note?.replace(/\s+/g, " ").trim();
+    segments.push(`Q${number} ${letters.join(",")} ${texts.join(", ")}${note ? ` (${note})` : ""}`.trimEnd());
+  });
+  return segments;
+}
+
 /** Release only this registration, never a newer contribution's sender. */
 export function setOptionSender(next: Sender | null, registerOutcome: OutcomeRegistration = false, agent?: (id: string) => PaseoAgentHandle): () => boolean {
   const owner = next ? { send: next, registerOutcome, agent } : null;
