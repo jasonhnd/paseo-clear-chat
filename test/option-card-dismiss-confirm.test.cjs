@@ -275,6 +275,22 @@ test("holding Enter on Yes never confirms; a fresh press does", t => {
   assert.equal(s.getOptionSessionAt("a", 10), null);
 });
 
+test("one Enter keydown closes the card through a single dismiss call", t => {
+  const { h, s, draw, press, key } = fixture(t);
+  const original = s.dismiss;
+  let calls = 0;
+  s.dismiss = (...args) => { calls += 1; return original(...args); };
+  t.after(() => { s.dismiss = original; });
+  draw();
+  const open = press("option-dismiss");
+  key(open, "option-dismiss-yes", { key: "Enter", repeat: true });
+  assert.equal(calls, 0, "a repeated keydown does not dismiss");
+  key(open, "option-dismiss-yes", { key: "Enter" });
+  assert.equal(calls, 1, "one physical press dismisses once");
+  key(open, "option-dismiss-yes", { key: "Enter" });
+  assert.equal(calls, 1, "a later keydown on the closed card has nothing to dismiss");
+});
+
 test("a newer reply clears the confirmation on the kept card and refuses its stale Yes", t => {
   const { h, s, draw, press } = fixture(t, { surface: "popover", keptEditable: true });
   draw();

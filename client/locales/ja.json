@@ -128,7 +128,7 @@
     "waitedDays": "{{days}} 日経過",
     "next": "次へ",
     "notOptions": "選択肢ではない",
-    "dismissConfirm": "このカードは選択肢ではありませんか？",
+    "dismissConfirm": "選択肢ではないとして、このカードを閉じますか？",
     "dismissConfirmYes": "はい、閉じる",
     "dismissCancel": "キャンセル",
     "nextUnansweredQuestion": "次の質問 ›",

@@ -1101,6 +1101,16 @@ export function latestAssistantReplyAt(agentId: string): number | null {
   return replies.get(agentId) ?? null;
 }
 
+/**
+ * The newest assistant reply, re-read on every card notification. A card that keeps an
+ * older editable question subscribes here so a newer reply that does not replace the
+ * card still redraws it; the card can then drop state that belonged to the older reply.
+ */
+export function useLatestAssistantReplyAt(agentId: string): number | null {
+  const read = useCallback(() => latestAssistantReplyAt(agentId), [agentId]);
+  return useSyncExternalStore(subscribeOptionSession, read, read);
+}
+
 function isDismissed(agentId: string, at: number): boolean {
   return getEnhancerPreferences().dismissedOptionReplies.some(entry => entry.agentId === agentId && entry.at === at);
 }
