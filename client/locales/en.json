@@ -152,6 +152,8 @@
     "sendReviewPartialNote": "Send answered — not answered: {{questions}}",
     "sendReviewPartialNoteMany": "Send answered — {{count}} questions not answered",
     "multiple": "Multiple",
+    "clearQuestion": "Unanswer this question",
+    "clearMultiQuestion": "Clear this question",
     "partialNote": "Not answered: {{questions}}",
     "partialNoteMany": "Not answered: {{count}} questions",
     "partialNoteFull": "{{note}}. Only the questions you answered are sent.",

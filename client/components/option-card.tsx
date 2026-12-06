@@ -7,7 +7,7 @@ import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
 import { closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
@@ -1251,11 +1251,29 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       : <Pressable {...focusProps("option-multi-toggle")} testID={measure ? undefined : "option-multi-toggle"} accessibilityRole="checkbox" accessibilityState={{ checked: multi, disabled }} accessibilityLabel={t("answerCard.multiple")} disabled={disabled} onPress={() => toggleMulti(agentId, index, at)} style={[{ minHeight: queue ? 44 : 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: multi ? tokens.accent : tokens.border, backgroundColor: multi ? tokens.accentBg : "transparent" }, focusStyle("option-multi-toggle")]}>
         <Text style={{ ...muted, color: multi ? tokens.accent : tokens.foregroundMuted, fontWeight: multi ? "700" : "400" }}>{multi ? `✓ ${t("answerCard.multiple")}` : t("answerCard.multiple")}</Text>
       </Pressable>;
+    // Only the current question is drawn, so this sits beside Multiple and clears just it.
+    const clearControl = !readOnly && !disabled && !postSend && (chosenLetters.length > 0 || customConfirmed !== undefined) ? (
+      <Pressable {...focusProps("option-clear-question")} testID={measure ? undefined : "option-clear-question"} accessibilityRole="button"
+        onPress={() => {
+          const current = getOptionSessionAt(agentId, at);
+          if (!current || current.at !== at || current.activeQuestion !== index || current.readOnly || current.sending) return;
+          if (current.choices[index] === undefined && current.customConfirmed[index] === undefined) return;
+          clearChoice(agentId, index, at);
+          const after = getOptionSessionAt(agentId, at);
+          if (!after || after.choices[index] !== undefined || after.customConfirmed[index] !== undefined) return;
+          const first = after.set.questions[index]?.options[0];
+          if (first) focus(`option-row-${first.letter}`);
+        }}
+        style={[{ minHeight: queue ? 44 : 30, justifyContent: "center", paddingHorizontal: 8 }, focusStyle("option-clear-question")]}>
+        <Text style={{ ...muted, color: tokens.accent, fontWeight: "600" }}>{t(multi ? "answerCard.clearMultiQuestion" : "answerCard.clearQuestion")}</Text>
+      </Pressable>
+    ) : null;
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
             <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(hasHeading ? stem[0]!.text.trim() : "")} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
+            {clearControl}
           </View>
           {(hasHeading ? stem.slice(1) : stem).map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i)
             : text.trim() ? <InlineCardMarkdown key={i} {...markdownProps} parts={cardMarkdown(text.trim())} selectable style={{ ...label, fontWeight: "700" }} /> : null)}

@@ -52,6 +52,10 @@ Send failures keep the draft. The main message distinguishes a connection failur
 
 The intro below the header follows the Undo setting and does not appear in the Answer queue or in a conversation with recorded decisions. **Got it** and the first completed card send save `preferences.cardIntroSeen` in host settings.
 
+## Taking an answer back
+
+The current question offers **Unanswer this question** beside **Multiple** once it holds a tick or a confirmed written answer; a multiple question says **Clear this question**. One press empties only that question: its letters, its confirmed written answer and its note go, the Multiple switch stays as it was, and focus returns to the first option. No other question changes, the card stays open, nothing is sent, and no confirmation is asked, so choosing again restores the answer. A written answer's text stays in the closed Other field as an unconfirmed draft. The control is not drawn on a read-only card, during the five-second countdown, while a send is in flight or queued, or after the card was sent.
+
 ## Draft save warnings
 
 The card shows a fixed warning while the preferences store reports an error and removes it after a successful settings read or write. Details stay in Settings. The warning does not change Send availability or send-error wording.
