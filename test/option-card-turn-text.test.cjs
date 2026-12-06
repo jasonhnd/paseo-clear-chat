@@ -311,10 +311,10 @@ test("replacing the reply at the same time closes the viewer instead of swapping
   // The queue publishes a second reply for the same agent/turn; it is a new card even
   // though the button and the card key stay the same.
   f.session.publishAssistantReply("a", { at: f.at, text: otherReply }, true);
-  const listed = f.session.listOptionSessions("a").map(item => item.at);
   const prefs = f.h.load("client/preferences.ts").getEnhancerPreferences();
-  assert.deepEqual(listed, [f.at], `sessions after replacement: ${JSON.stringify(listed)}`);
   assert.equal(prefs.dismissedOptionReplies.length, 0, "the fixture dismissed the replacement");
+  const listed = f.session.listOptionSessions("a").map(item => item.at);
+  assert.deepEqual(listed, [f.at], `sessions after replacement: ${JSON.stringify(listed)}`);
   const replaced = f.current();
   assert.ok(replaced, "the replacement session is gone");
   assert.equal(replaced.replyText, otherReply, "the replacement reply was not stored");
