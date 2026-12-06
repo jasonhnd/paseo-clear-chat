@@ -93,6 +93,8 @@ export interface AnswerDraftV1 {
   pendingSendMessageId?: string;
   /** Choices captured with the pending text; kept apart from later edits. */
   pendingSendChoices?: Record<string, string>;
+  /** The review segments captured with the pending message; absent in older drafts. */
+  pendingSendReview?: { kind: "send" | "partial"; segments: string[] };
   /** Reuse the original ID after an inconclusive queue send is unlocked. */
   queueRetryMessageId?: string;
   /** User messages present when a hold was undone; they are not the card's answer. */
@@ -189,6 +191,14 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   const pendingSendAt = typeof value.pendingSendAt === "number" && Number.isFinite(value.pendingSendAt) ? value.pendingSendAt : undefined;
   const pendingSendMessageId = answerMessageIdSchema.safeParse(value.pendingSendMessageId).data;
   const pendingSendChoices = value.pendingSendChoices === undefined ? undefined : stringRecord(value.pendingSendChoices);
+  let pendingSendReview: { kind: "send" | "partial"; segments: string[] } | undefined;
+  if (value.pendingSendReview && typeof value.pendingSendReview === "object" && !Array.isArray(value.pendingSendReview)) {
+    const review = value.pendingSendReview as Record<string, unknown>;
+    if ((review.kind === "send" || review.kind === "partial") && Array.isArray(review.segments)
+      && review.segments.length <= 200 && review.segments.every(segment => typeof segment === "string")) {
+      pendingSendReview = { kind: review.kind, segments: review.segments as string[] };
+    }
+  }
   const queueRetryMessageId = answerMessageIdSchema.safeParse(value.queueRetryMessageId).data;
   const ignoredAnswerTimes = Array.isArray(value.ignoredAnswerTimes)
     ? value.ignoredAnswerTimes.filter((time): time is number => typeof time === "number" && Number.isFinite(time))
@@ -220,6 +230,7 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     ...(pendingSendAt !== undefined ? { pendingSendAt } : {}),
     ...(pendingSendMessageId ? { pendingSendMessageId } : {}),
     ...(pendingSendChoices ? { pendingSendChoices } : {}),
+    ...(pendingSendReview ? { pendingSendReview } : {}),
     ...(queueRetryMessageId ? { queueRetryMessageId } : {}),
     ...(ignoredAnswerTimes?.length ? { ignoredAnswerTimes } : {}),
     ...(sentAnswer ? { sentAnswer } : {}),
@@ -393,6 +404,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       ...(draft.pendingSendText !== undefined ? { sentText: draft.pendingSendText } : {}),
       ...(draft.pendingSendAt !== undefined ? { sentAt: draft.pendingSendAt } : {}),
       ...(draft.pendingSendMessageId ? { sentMessageId: draft.pendingSendMessageId } : {}),
+      sentReview: draft.pendingSendReview,
       ...(draft.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
       ...(snapshotChoices ? { sentChoices: snapshotChoices } : {}),
       ...(restoredPhase === "sending" || restoredPhase === "queued" ? { restoredSendCheck: true } : {}),
@@ -610,6 +622,7 @@ function buildDraft(session: OptionSession): AnswerDraftV1 {
     ...(session.interruptedSend && session.sentChoices
       ? { pendingSendChoices: Object.fromEntries(Object.entries(session.sentChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string")) }
       : {}),
+    ...(session.interruptedSend && session.sentReview ? { pendingSendReview: session.sentReview } : {}),
     ...(session.queueRetryMessageId ? { queueRetryMessageId: session.queueRetryMessageId } : {}),
     ...(session.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: session.ignoredAnswerTimes } : {}),
     ...(sentAnswer ? { sentAnswer } : {}),
@@ -715,7 +728,7 @@ function draftReplyIdentity(session: OptionSession): { replyText?: string } {
 
 function canonicalDraft(draft: AnswerDraftV1): string {
   function sort<T>(obj: Record<string, T>) { return Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b))); }
-  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices) } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
+  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices) } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
 }
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
@@ -1770,14 +1783,17 @@ function reviewSegmentsFor(snapshot: OptionSession, answers: Record<number, Part
     if (!answer) return;
     const number = questionNumber(snapshot.set, index);
     if (answer.content !== undefined) {
-      const body = answer.content.replace(/\s+/g, " ").trim();
-      if (!body) return;
-      segments.push(`Q${number} ${answer.letter} ${body}`);
+      // Keep the body exactly as the message carries it: the collapsed state builds its
+      // own one-line summary, so expanding can restore line breaks and indentation.
+      if (!answer.content.trim()) return;
+      segments.push(`Q${number} ${answer.letter} ${answer.content}`);
       return;
     }
     const letters = choiceLetters(answer.letter);
     const texts = letters.map(letter => question.options.find(option => option.letter === letter)?.text ?? "").filter(Boolean);
-    const note = answer.note?.replace(/\s+/g, " ").trim();
+    // Same whitespace rule as the message's note suffix: fold line breaks, trim the ends,
+    // keep repeated spaces, and never show the protocol's backslash escapes.
+    const note = answer.note?.replace(/\r\n|\r|\n/g, " ").trim();
     segments.push(`Q${number} ${letters.join(",")} ${texts.join(", ")}${note ? ` (${note})` : ""}`.trimEnd());
   });
   return segments;
@@ -1796,8 +1812,13 @@ function reviewSegmentsFor(snapshot: OptionSession, answers: Record<number, Part
 export function sendReview(agentId: string, at?: number, draft?: PendingAnswerDraft): SendReview {
   const snapshot = sessionForOperation(agentId, at);
   if (!snapshot) return { send: [], partial: [], differs: false };
-  const frozenState = snapshot.holdUntil !== null || snapshot.sendState === "holding" || snapshot.sendState === "sending";
-  if (snapshot.sentReview && frozenState) {
+  // A frozen send reads only the snapshot stored with its message. Older drafts carry
+  // the message but no review, and the live card may hold answers that message never
+  // had; showing them would claim the wrong content is on its way.
+  const frozenState = snapshot.holdUntil !== null || snapshot.sendState === "holding"
+    || snapshot.sendState === "sending" || snapshot.sendState === "queued";
+  if (frozenState) {
+    if (!snapshot.sentReview) return { send: [], partial: [], differs: false };
     const send = snapshot.sentReview.kind === "send" ? snapshot.sentReview.segments : [];
     const partial = snapshot.sentReview.kind === "partial" ? snapshot.sentReview.segments : [];
     return { send, partial, differs: false };
@@ -1933,7 +1954,7 @@ export function abortSendHolds(): void {
       if (session.holdUntil === null && !(session.sendState === "sending" && session.sending)) continue;
       const next: OptionSession = session.sendState === "sending"
         ? { ...session, sending: false, sendState: "sending", restoredSendCheck: true, interruptedSend: false, sendUnconfirmed: false }
-        : { ...session, holdUntil: null, sending: false, sendState: "idle", interruptedSend: true, sendUnconfirmed: false };
+        : { ...session, holdUntil: null, sending: false, sendState: "idle", interruptedSend: true, sendUnconfirmed: false, sentReview: undefined };
       sessions.set(at, next);
       if (next.sendState === "sending" && next.restoredSendCheck) scheduleRestoredSendCheck(agentId, at);
       notify();
@@ -1977,6 +1998,7 @@ function sentSession(agentId: string, session: OptionSession, text: string, sent
     queueRetryMessageId: undefined,
     sentText: text,
     sentAt,
+    sentReview: undefined,
     restoredSendCheck: false,
     guardedSend: undefined,
     hostQueue: undefined,
@@ -2035,6 +2057,7 @@ function setSendError(agentId: string, at: number, error: unknown): void {
     sentMessageId: undefined,
     sentOutcome: undefined,
     sentChoices: undefined,
+    sentReview: undefined,
     restoredSendCheck: false,
     guardedSend: undefined,
     hostQueue: undefined,
@@ -2138,6 +2161,7 @@ async function readQueuedAnswer(agentId: string, at: number, watch: QueueWatch, 
         ...getOptionSessionAt(agentId, at)!,
         sendState: "idle", hostQueue: undefined, withdrawFailed: undefined,
         sentText: undefined, sentAt: undefined, sentChoices: undefined, sentMessageId: undefined,
+        sentReview: undefined,
         guardedSend: undefined, restoredSendCheck: false, interruptedSend: false, sendUnconfirmed: true,
         queueRetryMessageId: watch.messageId,
         ignoredAnswerTimes: [...(messages.get(agentId)?.keys() ?? [])].filter(time => time > at),
@@ -2235,6 +2259,7 @@ export async function withdrawQueuedAnswer(agentId: string, at: number): Promise
   const next: OptionSession = {
     ...current, sendState: "undone", hostQueue: undefined, withdrawing: undefined, withdrawFailed: undefined,
     sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, guardedSend: undefined,
+    sentReview: undefined,
     interruptedSend: false, sendUnconfirmed: false, ignoredAnswerTimes: ignored, queueRetryMessageId: undefined,
     ...(current.postSend ? { postSend: { ...current.postSend, attempt: undefined } } : {}),
   };
@@ -2256,7 +2281,7 @@ function markSending(agentId: string, at: number, text: string, guardedSend?: Gu
     sentMessageId: current.queueRetryMessageId,
     sentOutcome: undefined,
     sentChoices: validatedChoices(current),
-    ...(review ? { sentReview: review } : {}),
+    sentReview: review,
     restoredSendCheck: false,
     ...(guardedSend || current.queueRetryMessageId || composerQueueAgent(agentId) ? { guardedSend: true } : {}),
     interruptedSend: true,
@@ -2359,7 +2384,7 @@ function scheduleRestoredSendCheck(agentId: string, at: number): void {
       settleSent(agentId, at, session.sentText, session.sentAt ?? match.time, match.time);
       return;
     }
-    const next: OptionSession = { ...session, sending: false, sendState: "idle", restoredSendCheck: false, interruptedSend: true, sendUnconfirmed: true };
+    const next: OptionSession = { ...session, sending: false, sendState: "idle", restoredSendCheck: false, interruptedSend: true, sendUnconfirmed: true, sentReview: undefined };
     snapshots.get(agentId)?.set(at, next);
     // The timeout is a state event: adopt a different answer that arrived while checking,
     // exactly as a later timeline event would.

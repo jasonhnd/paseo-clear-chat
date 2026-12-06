@@ -105,6 +105,11 @@ export const answerDraftSchema = z.object({
   pendingSendAt: z.number().finite().optional(),
   pendingSendMessageId: answerMessageIdSchema.optional().catch(undefined),
   pendingSendChoices: z.record(z.string(), z.string()).optional(),
+  /** The review segments frozen with `pendingSendText`; absent in older drafts, which hide the review. */
+  pendingSendReview: z.object({
+    kind: z.enum(["send", "partial"]),
+    segments: z.array(z.string()).max(200),
+  }).optional(),
   queueRetryMessageId: answerMessageIdSchema.optional().catch(undefined),
   ignoredAnswerTimes: z.array(z.number().finite()).optional(),
   sentAnswer: z.object({
