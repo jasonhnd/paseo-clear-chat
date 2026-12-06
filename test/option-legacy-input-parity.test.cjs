@@ -136,9 +136,8 @@ test("answers without a multi-letter run keep main's ledger and card result", t 
       return;
     }
     // A parenthetical note is now part of the token, so the card restores the letter and
-    // the note where main left the card blank. The ledger rows are unchanged. This is the
-    // round-14 review's second Must; `eight` keeps main's blank card because `2B` names no
-    // question there.
+    // the note where main left the card blank. The ledger rows are unchanged. `eight` keeps
+    // main's blank card because `2B` names no question there.
     const noteRow = row.card === "plain" ? {
       "1A (keep (old) plan)": { choices: { 0: "A" }, notes: { 0: "keep (old) plan" } },
       "1A (C:\\temp\\) 2B": { choices: { 0: "A", 1: "B" }, notes: { 0: "C:\\temp\\" } },
