@@ -51,6 +51,11 @@ function fixture(t, { platform = "web", locale = "en", width = 390 } = {}) {
 test("the card offers the turn's reply next to the context lines", t => {
   const f = fixture(t);
   const button = f.one("option-reply-open");
+  if (!button) console.error("DEBUG", JSON.stringify({
+    session: !!f.current(),
+    replyText: f.current()?.replyText?.slice(0, 20),
+    ids: f.h.nodes(f.draw(), node => typeof node.props?.testID === "string").map(node => node.props.testID),
+  }));
   assert.ok(button, "the reply button is missing");
   assert.equal(f.h.text(button), "Read this turn's reply");
   assert.equal(button.props.accessibilityRole, "button");
