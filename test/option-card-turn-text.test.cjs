@@ -311,7 +311,12 @@ test("replacing the reply at the same time closes the viewer instead of swapping
   // The queue publishes a second reply for the same agent/turn; it is a new card even
   // though the button and the card key stay the same.
   f.session.publishAssistantReply("a", { at: f.at, text: otherReply }, true);
+  const replaced = f.current();
+  assert.ok(replaced, "the replacement session is gone");
+  assert.equal(replaced.replyText, otherReply, "the replacement reply was not stored");
+  assert.equal(replaced.superseded, false, "the replacement session is superseded");
   const tree = f.drawAt();
+  assert.ok(f.one("option-card", tree), "the replacement card is not visible");
   assert.equal(f.one("option-reply-body", tree), undefined, "the viewer followed the replaced reply");
   assert.equal(f.one("option-reply-open", tree).props.accessibilityState.expanded, false);
   assert.ok(f.h.text(f.one("option-card", tree)).includes("Which replacement?"), "the replacement card is not drawn");
