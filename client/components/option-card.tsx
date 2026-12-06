@@ -7,7 +7,7 @@ import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
 import { closeAnswerFollowup, composerQueueAgent, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, withdrawQueuedAnswer } from "../option-session";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
@@ -156,6 +156,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => { if (!queue) noteComposerAnswerStatus(agentId, status); }, [agentId, status, !!queue]);
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
+  const [reviewExpanded, setReviewExpanded] = useState<string | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
   // A queue card stays on screen while its agent runs. Hosts that can queue an answer
   // keep the card; older hosts show the waiting reason instead of dropping it.
@@ -778,10 +779,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const unansweredNumbers = unansweredQuestionNumbers(agentId, at);
   const unansweredRanges = unansweredQuestionRanges(unansweredNumbers);
   const unansweredList = unansweredRanges.join(t("answerCard.questionListSeparator"));
-  const partialNoteText = unansweredRanges.length > 2
-    ? t("answerCard.partialNoteMany", { count: unansweredNumbers.length })
-    : t("answerCard.partialNote", { questions: unansweredList });
-  const partialNoteFullText = t("answerCard.partialNoteFull", { note: partialNoteText });
   const partialCapable = !postSend && !readOnly && !queued && !session.sending && session.sendState !== "sending"
     && !runningBlocked && !blocked && answeredCount > 0 && missing !== null;
   const partialAvailable = partialCapable && !holding;
@@ -1367,6 +1364,69 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     </Pressable>
     {errorDetailsOpen ? <Text testID="option-send-error-reason" selectable style={muted}>{session.error}</Text> : null}
   </View> : null;
+  // What each send action will carry, named with each option's own text: the answer index
+  // alone cannot tell a wrong pick from a right one. The whole-card line comes from the same
+  // formatter Send uses, so it exists only when the card is really sendable (a draft counts
+  // only if confirming it completes the card); the partial line comes from the partial
+  // message itself and never includes a draft. Each line uses its own action's label; when
+  // both actions would carry different answers they share the collapsed area one line each.
+  // A single action may use both lines. Expanding puts the list in a capped scroller with
+  // its own accessible name, and the collapse control stays outside it.
+  const reviewDraft = draftReady && session.customDrafts[index] !== undefined
+    ? { index, letter: customLetter, text: session.customDrafts[index]! } : undefined;
+  const review = !readOnly && !postSend && !queued
+    ? sendReview(agentId, at, reviewDraft)
+    : { send: [], partial: [], differs: false };
+  const reviewDual = review.send.length > 0 && review.partial.length > 0 && review.differs;
+  const reviewPrimarySegments = review.send.length ? review.send : review.partial;
+  const reviewPrimaryPartial = review.send.length === 0 && review.partial.length > 0;
+  const reviewSecondarySegments = reviewDual ? review.partial : [];
+  const reviewOpen = reviewExpanded === cardKey;
+  // Collapsed text is a one-line summary; expanded text keeps the body exactly as the
+  // message carries it (line breaks, indentation and repeated spaces).
+  const reviewValue = (segments: string[]) => reviewOpen ? segments.join(" · ") : segments.join(" · ").replace(/\s+/g, " ").trim();
+  const reviewPrimaryText = reviewPrimarySegments.length
+    ? t(reviewPrimaryPartial ? "answerCard.sendReviewPartial" : "answerCard.sendReview", { answers: reviewValue(reviewPrimarySegments) })
+    : null;
+  const reviewSecondaryText = reviewSecondarySegments.length
+    ? t("answerCard.sendReviewPartial", { answers: reviewValue(reviewSecondarySegments) })
+    : null;
+  const reviewBody = <View style={{ gap: 2 }}>
+    {reviewPrimaryText ? <Text testID="option-send-review-text" numberOfLines={reviewOpen ? undefined : reviewSecondaryText ? 1 : 2} ellipsizeMode="tail" style={{ ...muted, lineHeight: tokens.fs(16) }}>{reviewPrimaryText}</Text> : null}
+    {reviewSecondaryText ? <Text testID="option-send-review-partial" numberOfLines={reviewOpen ? undefined : 1} ellipsizeMode="tail" style={{ ...muted, lineHeight: tokens.fs(16) }}>{reviewSecondaryText}</Text> : null}
+  </View>;
+  const toggleReview = () => setReviewExpanded(open => open === cardKey ? null : cardKey);
+  const reviewLine = reviewPrimaryText ? (reviewOpen
+    ? <View testID="option-send-review-expanded" style={{ alignSelf: "stretch", gap: 4 }}>
+      <ScrollView testID="option-send-review-scroll" accessibilityLabel={t("answerCard.sendReviewList")} nestedScrollEnabled style={{ maxHeight: Math.round(tokens.fs(16) * 6) }}>{reviewBody}</ScrollView>
+      <Pressable {...focusProps("option-send-review")} testID="option-send-review" accessibilityRole="button"
+        accessibilityState={{ expanded: true }} accessibilityLabel={t("answerCard.sendReviewCollapse")}
+        accessibilityHint={t("answerCard.sendReviewCollapse")} onPress={toggleReview}
+        style={[{ alignSelf: "flex-start", justifyContent: "center", minHeight: 28 }, focusStyle("option-send-review")]}>
+        <Text style={{ ...muted, textDecorationLine: "underline" }}>{t("answerCard.sendReviewCollapse")}</Text>
+      </Pressable>
+    </View>
+    : <Pressable
+      {...focusProps("option-send-review")}
+      testID="option-send-review"
+      accessibilityRole="button"
+      accessibilityState={{ expanded: false }}
+      accessibilityLabel={[reviewPrimaryText, reviewSecondaryText].filter(Boolean).join(" ")}
+      accessibilityHint={t("answerCard.sendReviewExpand")}
+      onPress={toggleReview}
+      style={[{ alignSelf: "stretch" }, focusStyle("option-send-review")]}>
+      {reviewBody}
+    </Pressable>) : null;
+  // The unanswered note belongs to the partial action. When both action lines are shown,
+  // name that action in the note so it cannot read as a whole-card statement.
+  const partialNoteText = reviewDual
+    ? unansweredRanges.length > 2
+      ? t("answerCard.sendReviewPartialNoteMany", { count: unansweredNumbers.length })
+      : t("answerCard.sendReviewPartialNote", { questions: unansweredList })
+    : unansweredRanges.length > 2
+      ? t("answerCard.partialNoteMany", { count: unansweredNumbers.length })
+      : t("answerCard.partialNote", { questions: unansweredList });
+  const partialNoteFullText = t("answerCard.partialNoteFull", { note: partialNoteText });
   const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={shortPreview || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(shortPreview ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
     <ScrollView testID="option-question-scroll" {...popoverScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }}>
@@ -1641,6 +1701,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {nextQuestion}
           {sendError}
           {session.sending ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.checking")}</Text> : null}
+          {reviewLine}
           {preview}
           {partialNote}
           {holding ? holdRow : <>{sendButton}{partialButton}</>}
@@ -1663,19 +1724,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{partialButton}</View>
         </View></> : null;
         const hintVisible = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined);
-        if (!pinnedBody) return <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: fills.raisedFooter }}>
-          {preview}
-          {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
-            {hintVisible ? hint : null}
-            {partialNoteRow(0, 0)}
-            <View style={{ flexDirection: "row-reverse", alignItems: "center", justifyContent: "flex-start", gap: 8, flexWrap: "wrap" }}>{partialContent}</View>
-          </View> : <>{hint}{sendButton}</>}
+        if (!pinnedBody) return <View style={{ padding: 16, gap: 8, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: fills.raisedFooter }}>
+          {reviewLine}
+          <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined }}>
+            {preview}
+            {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
+              {hintVisible ? hint : null}
+              {partialNoteRow(0, 0)}
+              <View style={{ flexDirection: "row-reverse", alignItems: "center", justifyContent: "flex-start", gap: 8, flexWrap: "wrap" }}>{partialContent}</View>
+            </View> : <>{hint}{sendButton}</>}
+          </View>
         </View>;
         // One bottom row: progress on the left, Send on the right, and no keyboard hint. A written
         // answer may take its own line above that row. This leaves the question body the height.
         // A partial answer replaces the progress line with a block holding the one-line note and
         // the secondary text button, still inside that same row.
         return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent", ...(compactSheet ? { flexShrink: 0 } : {}) }}>
+          {reviewLine ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{reviewLine}</View> : null}
           {compactSheet ? null : preview}
           {partialNoteRow(12, 8)}
           {holding && partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{partialNote}</View> : null}
