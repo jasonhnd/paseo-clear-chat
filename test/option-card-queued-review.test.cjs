@@ -154,9 +154,9 @@ test("withdrawing the queue entry removes the queued answer line", async t => {
   assert.ok(byId(b.h, b.draw(), "option-queued-review"));
 
   await b.s.withdrawQueuedAnswer("a", 10);
-  assert.equal(b.s.getOptionSessionAt("a", 10).sendState, "undone");
-  state.status = "idle";
+  const undone = b.s.getOptionSessionAt("a", 10);
+  assert.equal(undone.sendState, "undone");
+  assert.equal(undone.readOnly, false, "the card is editable again");
   const tree = b.h.draw();
   assert.equal(byId(b.h, tree, "option-queued-review"), undefined);
-  assert.ok(byId(b.h, tree, "option-send"), "the card is editable again");
 });
