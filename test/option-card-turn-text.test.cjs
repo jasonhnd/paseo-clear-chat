@@ -414,6 +414,7 @@ test("Enter in the written answer stays inert while the viewer is open", t => {
   assert.equal(f.current().customConfirmed[0], undefined, "Enter confirmed the written answer behind the viewer");
   const modal = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];
   modal.props.onOpenChange(false);
+  f.drawAt();
   let prevented = false;
   keydown({ ...key, preventDefault() { prevented = true; } });
   assert.equal(prevented, true, "Enter no longer reaches the written answer after closing");

@@ -51,6 +51,12 @@ function sameAgentActivity(
 
 const pendingSendFocusAgents = new Map<string, number>();
 const focusCardKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
+/** The reply a viewer was opened on. A replacement at the same turn is a new viewer. */
+type ReplyViewerState = { card: string; reply: OptionSession["set"]; batch: number };
+// A host modal can live in a portal while its key events still bubble through the
+// card's ancestors. Those ancestors ask this before applying queue or tab shortcuts.
+let openReplyViewers = 0;
+export function replyViewerIsOpen(): boolean { return openReplyViewers > 0; }
 
 // The host opens a composer pill in a popover capped at 440 px (host `PluginPopoverSurface`).
 // Its body pads 12 px a side and the scroll content adds 4 px top and bottom, so the card may
@@ -155,7 +161,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const runningBlocked = !queue && status === "running" && !queueing;
   useEffect(() => { if (!queue) noteComposerAnswerStatus(agentId, status); }, [agentId, status, !!queue]);
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
-  const [openReplyCard, setOpenReplyCard] = useState<string | null>(null);
+  const [openReplyCard, setOpenReplyCard] = useState<ReplyViewerState | null>(null);
+  const replyViewer = useRef<ReplyViewerState | null>(null);
+  const replyBatch = useRef(0);
+  const replyFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
   // A queue card stays on screen while its agent runs. Hosts that can queue an answer
@@ -180,12 +189,24 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The queue screen keeps its own footer and header; the conversation line belongs to the card.
   const showConversationDecisions = cardVisible && !queue && showContext && conversationDecisions !== null && conversationDecisions.length > 0;
   const cardKey = focusCardKey(agentId, at);
+  const replyIdentity = session?.set ?? null;
+  replyViewer.current = openReplyCard;
   const decisionsOpen = showConversationDecisions && openDecisionsCard === cardKey;
-  const replyOpen = openReplyCard === cardKey;
-  // Do not carry an open modal across cards or let it reopen after its toggle disappears.
+  const replyOpen = openReplyCard !== null && openReplyCard.card === cardKey && openReplyCard.reply === replyIdentity;
+  // Do not carry an open modal across cards, let it reopen after its toggle disappears,
+  // or keep it showing when the same turn publishes a different reply.
   if (openDecisionsCard !== null && !decisionsOpen) setOpenDecisionsCard(null);
-  if (openReplyCard !== null && (!cardVisible || !replyAvailable || !replyOpen)) setOpenReplyCard(null);
+  if (openReplyCard !== null && (!cardVisible || !replyAvailable || !replyOpen)) {
+    if (replyFocusTimer.current !== null) { clearTimeout(replyFocusTimer.current); replyFocusTimer.current = null; }
+    setOpenReplyCard(null);
+  }
   if (openQuestionPicker !== null && (!cardVisible || openQuestionPicker !== cardKey)) setOpenQuestionPicker(null);
+  // Ancestors cannot see this state; the queue asks this before its own shortcuts.
+  useEffect(() => {
+    if (!replyOpen) return;
+    openReplyViewers += 1;
+    return () => { openReplyViewers -= 1; };
+  }, [replyOpen]);
   // The card feeds the shared receipt store while it is open; the composer pin keeps
   // feeding it after the send. The store owns the single timer, not this card.
   const showAnswerReceipt = preferences.showAnswerReceipt !== false;
@@ -220,8 +241,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
 
   const root = useRef<HTMLElement | null>(null);
   const replyEntry = useRef<HTMLElement | null>(null);
+  const replyEntryReply = useRef<OptionSession["set"] | null>(null);
   const mountedFocusKey = useRef(focusCardKey(agentId, at));
   mountedFocusKey.current = focusCardKey(agentId, at);
+  replyEntryReply.current = replyIdentity;
   const customInput = useRef<NativeTextInput | null>(null);
   const pendingCustomFocus = useRef(false);
   const customKeyHandler = useRef<(event: KeyboardEvent) => void>(() => {});
@@ -840,13 +863,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // One entry, two places: after the context lines when they are drawn, otherwise in the
   // card header so a queue card without a cached context block still offers it.
   const replyButton = <Pressable
-    ref={(node: View | null) => { replyEntry.current = node as unknown as HTMLElement | null; }}
+    ref={(node: View | null) => {
+      replyEntry.current = node as unknown as HTMLElement | null;
+      if (node) replyEntryReply.current = replyIdentity;
+    }}
     {...focusProps("option-reply-open")}
     testID="option-reply-open"
     accessibilityRole="button"
     accessibilityState={{ expanded: replyOpen }}
     accessibilityHint={t("answerCard.replyViewer.title")}
-    onPress={() => { setOpenQuestionPicker(null); setOpenReplyCard(cardKey); }}
+    onPress={() => {
+      if (!replyIdentity) return;
+      // A new open batch retires the previous close's pending focus callback.
+      if (replyFocusTimer.current !== null) { clearTimeout(replyFocusTimer.current); replyFocusTimer.current = null; }
+      replyBatch.current += 1;
+      setOpenQuestionPicker(null);
+      setOpenReplyCard({ card: cardKey, reply: replyIdentity, batch: replyBatch.current });
+    }}
     style={[focusStyle("option-reply-open"), { alignSelf: "flex-start", justifyContent: "center", ...(compact || Platform.OS !== "web" ? { minHeight: 44 } : {}) }]}
   >
     <Text style={{ ...contextLine, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.replyViewer.open")}</Text>
@@ -1305,22 +1338,32 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     setOpenQuestionPicker(null);
     if (Platform.OS === "web") setTimeout(focusPicker, 0);
   };
-  // Closing the reply viewer returns the caret to the line that opened it.
-  const closeReply = () => {
-    const closedKey = cardKey;
+  // Closing the viewer returns the caret to the line that opened it, but only while that
+  // same reply is still on the card and its entry is still attached and visible.
+  const dismissReplyViewer = () => {
+    if (replyFocusTimer.current !== null) { clearTimeout(replyFocusTimer.current); replyFocusTimer.current = null; }
     setOpenReplyCard(null);
+  };
+  const closeReply = (batch: number) => {
+    const closed = replyViewer.current;
+    // A late close from an older viewer must not close the one opened after it.
+    if (!closed || closed.batch !== batch) return;
+    dismissReplyViewer();
     if (Platform.OS !== "web") return;
-    // The entry may unmount or the card may change before this runs; focus only the same
-    // card's still-attached entry.
-    setTimeout(() => {
-      if (mountedFocusKey.current !== closedKey) return;
+    const closedKey = closed.card;
+    const closedReply = closed.reply;
+    replyFocusTimer.current = setTimeout(() => {
+      replyFocusTimer.current = null;
+      if (mountedFocusKey.current !== closedKey || replyEntryReply.current !== closedReply) return;
       const node = replyEntry.current;
-      if (!node || node.isConnected === false) return;
+      if (!node || node.isConnected === false || typeof node.focus !== "function") return;
+      if (node.hidden === true) return;
+      if (typeof node.getClientRects === "function" && node.getClientRects().length === 0) return;
       node.focus({ preventScroll: true });
     }, 0);
   };
   const onNavigationKey = (inPicker: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
-    if (navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
+    if (replyOpen || navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
       || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
     const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
     if (!step) return;
@@ -1460,7 +1503,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               accessibilityState={{ expanded: pickerOpen, disabled: navigationDisabled }}
               accessibilityLabel={isAnswered(index) ? t("answerCard.questionPositionAnswered", { position: positionLabel(index) }) : positionLabel(index)}
               accessibilityHint={t("answerCard.jumpToQuestion")} disabled={navigationDisabled}
-              onPress={() => { if (!navigationDisabled) { setOpenReplyCard(null); setOpenQuestionPicker(cardKey); } }}
+              onPress={() => { if (!navigationDisabled) { dismissReplyViewer(); setOpenQuestionPicker(cardKey); } }}
               style={[{ ...stepStyle, flexDirection: "row", gap: 4, backgroundColor: fills.questionPicker }, focusStyle(pickerId)]}
             >
               <Text style={{ ...label, fontWeight: "700" }} testID="option-question-position">
@@ -1500,7 +1543,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           <Modal.Content>{renderQuestionTabs(true)}</Modal.Content>
         </Modal> : null}
         {/* Mounted only while open: a long reply is not rendered on every card redraw. */}
-        {replyOpen && replyAvailable && !pickerOpen ? <Modal title={t("answerCard.replyViewer.title")} open={replyOpen} onOpenChange={open => { if (!open) closeReply(); }}>
+        {replyOpen && replyAvailable && !pickerOpen && openReplyCard !== null ? <Modal title={t("answerCard.replyViewer.title")} open={replyOpen} onOpenChange={open => { if (!open) closeReply(openReplyCard.batch); }}>
           <Modal.Content>
             <View testID="option-reply-body" style={{ width: "100%", alignSelf: "center", ...(replyMaxWidth ? { maxWidth: replyMaxWidth } : {}) }}>
               <Markdown>{session.replyText}</Markdown>
