@@ -46,10 +46,10 @@ function cardHandle(state) {
   };
 }
 
-function fixture(t, drafts, state) {
+function fixture(t, drafts, state, agentStatus = state.status) {
   const h = createToolHarness("web", {
     width: 390,
-    agents: { a: { status: state.status } },
+    agents: { a: { status: agentStatus } },
     preferences: { showAnswerCard: true },
     mountClient: false,
   });
@@ -149,7 +149,7 @@ test("withdrawing the queue entry removes the queued answer line", async t => {
   const state = { status: "idle", sends: [], queue: [], entries: [] };
   const a = await queueCard(t, drafts, state);
   a.s.abortSendHolds();
-  const b = fixture(t, drafts, state);
+  const b = fixture(t, drafts, state, "idle");
   await sleep(100);
   assert.ok(byId(b.h, b.draw(), "option-queued-review"));
 
