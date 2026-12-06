@@ -390,6 +390,32 @@ test("What I said search decision rows show question titles as plain text", asyn
   ]);
 });
 
+test("a decision hit shows the note its answer carried", async t => {
+  const hit = manyHits(1)[0];
+  const results = [{
+    ...hit,
+    kind: "decision",
+    text: "1A",
+    matchedField: null,
+    decision: {
+      at: hit.at, agentId: hit.agentId, title: hit.title,
+      question: 1, questionTitle: "Which plan?", letter: "A", optionText: "Roll out on Friday",
+      note: "先备份，再发", source: "card", unmatched: false, text: "1A (先备份，再发)",
+    },
+  }];
+  const { h, draw, one, timers } = fixture(t, {
+    search: async () => readySnapshot({ total: results.length, results }),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  const tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-search-note")), "Added: 先备份，再发");
+  assert.match(one(tree, "my-messages-search-open").props.accessibilityLabel, /Added: 先备份，再发/);
+});
+
 test("clearing the box and pressing Escape return the page to the calendar", async t => {
   const { draw, one, timers } = fixture(t, { search: async () => readySnapshot() });
   draw();

@@ -57,7 +57,7 @@ test("preserves custom content and labels multiple blocks in question order", ()
   assert.deepEqual(formatCustomAnswers(single, { 0: custom("C", "hello") }), { index: "1C", message: "1C\n\n1C：\nhello" });
 });
 
-test("rejects incomplete, invalid, draft and unsupported mixed-note answers", () => {
+test("rejects incomplete, invalid, draft and unsupported answers", () => {
   const set = questionSet(["1) First?\nA One\nC Three", "2) Second?\nA One\nB Two"]);
   for (const answers of [
     { 0: option("A") },
@@ -66,6 +66,18 @@ test("rejects incomplete, invalid, draft and unsupported mixed-note answers", ()
     { 0: custom("D", " \t\n\u3000"), 1: option("A") },
     { 0: { kind: "draft", letter: "D", content: "not confirmed" }, 1: option("A") },
     { 0: { letter: "D", content: "untagged" }, 1: option("A") },
-    { 0: custom("D", "confirmed"), 1: option("A", "important note") },
   ]) assert.equal(formatCustomAnswers(set, answers), null);
+});
+
+test("a note on a letter answer rides with a written answer for another question", () => {
+  const set = questionSet(["1) First?\nA One\nC Three", "2) Second?\nA One\nB Two"]);
+  const answers = { 0: custom("D", "confirmed"), 1: option("A", "important note") };
+  assert.deepEqual(formatCustomAnswers(set, answers), {
+    index: "1D 2A",
+    message: "1D 2A (important note)\n\n1D：\nconfirmed",
+  });
+  assert.deepEqual(formatCustomAnswers(set, { 0: option("A", "先备份"), 1: custom("C", "file it") }), {
+    index: "1A 2C",
+    message: "1A (先备份) 2C\n\n2C：\nfile it",
+  });
 });

@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { PaseoAgentHandle, PaseoAgentTimelineRefetchOptions } from "@getpaseo/client";
-import { containsAnswerShape, matchCardChoices } from "../shared/answer-text";
+import { containsAnswerShape, matchCardRestore, normalizeNote } from "../shared/answer-text";
 import { answerFollowupId, formatAnswerFollowup, type AnswerFollowupKind } from "../shared/answer-followup";
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { choiceLetters, formatPartialAnswers, parseAnswerCardQuestions, questionNumber } from "./option-questions";
@@ -66,6 +66,8 @@ export interface SentAnswerRecord {
   text: string;
   sentAt: number;
   choices: Record<string, string>;
+  /** The notes frozen with the letters at Send; absent in records from before they were kept. */
+  notes?: Record<string, string>;
   answerAt?: number;
   messageId?: string;
   outcome?: AnswerTurnOutcome;
@@ -78,6 +80,8 @@ export interface AnswerDraftV1 {
   choices: Record<string, string>;
   customDrafts: Record<string, string>;
   customOpen: Record<string, boolean>;
+  /** One note per question index; absent in drafts written before notes were stored. */
+  notes?: Record<string, string>;
   activeQuestion: number;
   /** The reader already pressed Continue. Survives a client remount; history cannot say this. */
   resumed?: true;
@@ -93,6 +97,8 @@ export interface AnswerDraftV1 {
   pendingSendMessageId?: string;
   /** Choices captured with the pending text; kept apart from later edits. */
   pendingSendChoices?: Record<string, string>;
+  /** Notes captured with the pending text; the host draft's own notes are not used. */
+  pendingSendNotes?: Record<string, string>;
   /** The review segments captured with the pending message; absent in older drafts. */
   pendingSendReview?: { kind: "send" | "partial"; segments: string[] };
   /** Reuse the original ID after an inconclusive queue send is unlocked. */
@@ -179,8 +185,9 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   const choices = stringRecord(value.choices);
   const customDrafts = stringRecord(value.customDrafts);
   const customOpen = booleanRecord(value.customOpen);
+  const notes = stringRecord(value.notes);
   const activeQuestion = value.activeQuestion;
-  if (!choices || !customDrafts || !customOpen) return null;
+  if (!choices || !customDrafts || !customOpen || !notes) return null;
   if (typeof activeQuestion !== "number" || !Number.isInteger(activeQuestion) || activeQuestion < 0) return null;
   const resumed = value.resumed === true ? true as const : undefined;
   const interruptedSend = value.interruptedSend === true ? true as const : undefined;
@@ -191,6 +198,7 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   const pendingSendAt = typeof value.pendingSendAt === "number" && Number.isFinite(value.pendingSendAt) ? value.pendingSendAt : undefined;
   const pendingSendMessageId = answerMessageIdSchema.safeParse(value.pendingSendMessageId).data;
   const pendingSendChoices = value.pendingSendChoices === undefined ? undefined : stringRecord(value.pendingSendChoices);
+  const pendingSendNotes = value.pendingSendNotes === undefined ? undefined : stringRecord(value.pendingSendNotes);
   let pendingSendReview: { kind: "send" | "partial"; segments: string[] } | undefined;
   if (value.pendingSendReview && typeof value.pendingSendReview === "object" && !Array.isArray(value.pendingSendReview)) {
     const review = value.pendingSendReview as Record<string, unknown>;
@@ -211,7 +219,9 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     if (typeof raw.text === "string" && typeof raw.sentAt === "number" && Number.isFinite(raw.sentAt) && answerChoices) {
       const messageId = answerMessageIdSchema.safeParse(raw.messageId).data;
       const outcome = answerTurnOutcomeSchema.safeParse(raw.outcome).data;
+      const answerNotes = raw.notes === undefined ? undefined : stringRecord(raw.notes);
       sentAnswer = { text: raw.text, sentAt: raw.sentAt, choices: answerChoices,
+        ...(answerNotes && Object.keys(answerNotes).length ? { notes: answerNotes } : {}),
         ...(answerAt !== undefined ? { answerAt } : {}), ...(messageId ? { messageId } : {}), ...(outcome ? { outcome } : {}) };
     }
   }
@@ -220,6 +230,7 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
   if (!multi) return null;
   return {
     schema: 1, choices, customDrafts, customOpen, activeQuestion,
+    ...(Object.keys(notes).length ? { notes } : {}),
     ...(typeof value.replyText === "string" ? { replyText: value.replyText } : {}),
     ...(Object.keys(multi).length ? { multi } : {}),
     ...(resumed ? { resumed } : {}),
@@ -230,6 +241,7 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     ...(pendingSendAt !== undefined ? { pendingSendAt } : {}),
     ...(pendingSendMessageId ? { pendingSendMessageId } : {}),
     ...(pendingSendChoices ? { pendingSendChoices } : {}),
+    ...(pendingSendNotes && Object.keys(pendingSendNotes).length ? { pendingSendNotes } : {}),
     ...(pendingSendReview ? { pendingSendReview } : {}),
     ...(queueRetryMessageId ? { queueRetryMessageId } : {}),
     ...(ignoredAnswerTimes?.length ? { ignoredAnswerTimes } : {}),
@@ -286,6 +298,25 @@ function mergeDraftQuestions(session: OptionSession, draft: AnswerDraftV1 | null
   return { choices, multi, customConfirmed, touched };
 }
 
+/** Notes a draft brings to questions the reader has not edited in this client. */
+function notesFromDraft(
+  session: OptionSession,
+  draft: AnswerDraftV1 | null,
+  skipNotes?: ReadonlySet<number>,
+): { notes: OptionSession["notes"]; touched: boolean } {
+  const notes = { ...session.notes };
+  let touched = false;
+  for (const [key, text] of Object.entries(draft?.notes ?? {})) {
+    const index = Number(key);
+    if (!session.set.questions[index] || notes[index] !== undefined || skipNotes?.has(index)) continue;
+    const value = normalizeNote(text);
+    if (!value) continue;
+    notes[index] = value;
+    touched = true;
+  }
+  return { notes, touched };
+}
+
 /**
  * Fill what history left open from a draft. History wins on any question it
  * answered; nothing is invented for a question the user never touched.
@@ -293,7 +324,7 @@ function mergeDraftQuestions(session: OptionSession, draft: AnswerDraftV1 | null
  * `skipMulti` holds questions whose Multiple switch they flipped. The two are
  * kept apart so a switch edit does not also discard a stored single answer.
  */
-function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: ReadonlySet<number>, skipMulti?: ReadonlySet<number>): OptionSession | null {
+function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: ReadonlySet<number>, skipMulti?: ReadonlySet<number>, skipNotes?: ReadonlySet<number>): OptionSession | null {
   // A draft written before replies carried their text has no identity to check; the queue
   // never prefills from one, while an ordinary card still restores it.
   const legacyDraft = draft.replyText === undefined ? { restoredUnboundDraft: true as const } : {};
@@ -323,11 +354,18 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       choices[i] = letters.join(",");
       if (letters.length > 1) multi[i] = true;
     }
+    const restoredSentNotes = sent.notes
+      ? normalizedNoteRecord(sent.notes)
+      : notesFromFrozenText(session.set, sent.text);
     return {
       ...session,
       ...legacyDraft,
       choices,
       multi,
+      // The editable draft stays the host's ordinary notes; the sent record above is a
+      // separate view of what actually left.
+      notes: notesFromDraft(session, draft, skipNotes).notes,
+      ...(Object.keys(restoredSentNotes).length ? { sentNotes: restoredSentNotes } : {}),
       customDrafts: { ...session.customDrafts, ...draft.customDrafts },
       customOpen: { ...session.customOpen, ...draft.customOpen },
       customConfirmed,
@@ -350,6 +388,15 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
     };
   }
   let { choices, multi, customConfirmed, touched } = mergeDraftQuestions(session, draft, skipChoices, skipMulti);
+  const draftNotes = notesFromDraft(session, draft, skipNotes);
+  if (draftNotes.touched) touched = true;
+  // A sending snapshot froze its notes with its letters and text. Keep those beside the
+  // draft's notes, never in place of them: a locked card still shows what left, while an
+  // editable one keeps the note its reader saved afterwards.
+  const frozenSentNotes = draft.interruptedSend
+    ? draft.pendingSendNotes ? normalizedNoteRecord(draft.pendingSendNotes)
+      : draft.pendingSendText !== undefined ? notesFromFrozenText(session.set, draft.pendingSendText) : {}
+    : undefined;
   const customDrafts = { ...session.customDrafts };
   for (const [index, text] of Object.entries(draft.customDrafts)) {
     const i = Number(index);
@@ -371,9 +418,13 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   if (draft.pendingSendText !== undefined && session.sentText !== draft.pendingSendText) touched = true;
   if (draft.queueRetryMessageId && session.queueRetryMessageId !== draft.queueRetryMessageId) touched = true;
   if (draft.ignoredAnswerTimes?.length) touched = true;
-  if (!touched) return null;
   const restoredPhase = draft.pendingSendQueued && draft.pendingSendMessageId && draft.pendingSendText !== undefined
     ? "queued" : draft.sendUnconfirmed ? "idle" : draft.pendingSendPhase === "sending" ? "sending" : "idle";
+  if (!touched) return null;
+  // The editable notes always come from the host draft (plus this client's unsaved edits);
+  // the frozen notes are a separate record used by the locked and sent views. Neither
+  // record ever stands in for the other.
+  const restoredNotes = draftNotes.notes;
   const snapshotChoices: Record<number, string> | undefined = draft.pendingSendChoices
     ? Object.fromEntries(Object.entries(draft.pendingSendChoices).flatMap(([index, letter]) => {
         if (typeof letter !== "string") return [];
@@ -394,7 +445,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       ? Object.fromEntries(Object.entries(choices).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([index, letter]) => [Number(index), letter]))
       : undefined;
   return {
-    ...session, choices, multi, customConfirmed, customDrafts, customOpen, activeQuestion: active,
+    ...session, choices, multi, notes: restoredNotes, customConfirmed, customDrafts, customOpen, activeQuestion: active,
     ...legacyDraft,
     ...(draft.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: draft.ignoredAnswerTimes } : {}),
     ...(draft.queueRetryMessageId ? { queueRetryMessageId: draft.queueRetryMessageId, sendUnconfirmed: draft.sendUnconfirmed === true } : {}),
@@ -407,6 +458,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       sentReview: restoredPhase === "sending" || restoredPhase === "queued" ? draft.pendingSendReview : undefined,
       ...(draft.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
       ...(snapshotChoices ? { sentChoices: snapshotChoices } : {}),
+      ...(frozenSentNotes && Object.keys(frozenSentNotes).length ? { sentNotes: frozenSentNotes } : {}),
       ...(restoredPhase === "sending" || restoredPhase === "queued" ? { restoredSendCheck: true } : {}),
       ...(restoredPhase === "queued" ? { hostQueue: "unconfirmed" as const } : {}),
     } : {}),
@@ -430,6 +482,10 @@ const clearedDraftChoices = new Map<string, Set<number>>();
 
 /** Questions whose Multiple switch the reader flipped, tracked apart from their answer. */
 const editedMultiSwitches = new Map<string, Set<number>>();
+
+/** Questions whose note this client wrote or cleared and has not yet written to the host. */
+const editedNotes = new Map<string, Map<number, number>>();
+let noteEditStamp = 0;
 
 /** Cards whose draft this client has read or written, so a later failed read is transient. */
 const savedDraftCards = new Set<string>();
@@ -456,6 +512,35 @@ function markMultiEdited(agentId: string, at: number, questionIndex: number): vo
 }
 
 /**
+ * Remember that this client wrote or cleared one question's note, with a stamp. A note the
+ * reader never touched stays with the host draft, and a stamp only counts until the write
+ * that carried it lands: another client's later value is never overwritten by this client's
+ * older copy.
+ */
+function markNoteEdited(agentId: string, at: number, questionIndex: number): void {
+  if (getOptionSessionAt(agentId, at)?.postSend) return;
+  const key = answerDraftKey(agentId, at);
+  const edited = editedNotes.get(key) ?? new Map<number, number>();
+  noteEditStamp += 1;
+  edited.set(questionIndex, noteEditStamp);
+  editedNotes.set(key, edited);
+}
+
+/** Drop the edits a successful write carried, keeping any stamp made while it was in flight. */
+function consumeNoteEdits(key: string, stamps: ReadonlyMap<number, number>): void {
+  const edited = editedNotes.get(key);
+  if (!edited) return;
+  for (const [index, stamp] of stamps) if (edited.get(index) === stamp) edited.delete(index);
+  if (!edited.size) editedNotes.delete(key);
+}
+
+/** The edited questions as a set, and the stamps that a successful write may consume. */
+function noteEdits(key: string): { indexes: ReadonlySet<number>; stamps: ReadonlyMap<number, number> } {
+  const stamps = new Map(editedNotes.get(key) ?? []);
+  return { indexes: new Set(stamps.keys()), stamps };
+}
+
+/**
  * Delete one question's answer and record the edit. Every path that leaves a question
  * empty goes through here, so a draft that arrives late cannot paint the letter back.
  */
@@ -472,6 +557,7 @@ function clearQuestion(
   delete customConfirmed[questionIndex];
   delete notes[questionIndex];
   markQuestionEdited(agentId, snapshot.at, questionIndex);
+  markNoteEdited(agentId, snapshot.at, questionIndex);
   return { ...snapshot, ...change, choices, customConfirmed, notes };
 }
 
@@ -518,7 +604,7 @@ function restoreDraft(agentId: string, at: number): boolean {
     return false;
   }
   savedDraftCards.add(key);
-  const merged = mergeDraft(session, inspected.value, clearedDraftChoices.get(key), editedMultiSwitches.get(key));
+  const merged = mergeDraft(session, inspected.value, clearedDraftChoices.get(key), editedMultiSwitches.get(key), noteEdits(key).indexes);
   const resumed = inspected.value.resumed === true;
   if (!merged && !resumed) return false;
   const next = readerHasAnswered(session) && merged ? { ...merged, activeQuestion: session.activeQuestion } : (merged ?? session);
@@ -589,6 +675,49 @@ const DRAFT_WRITE_READ_RETRY_MS = 200;
 /** Attempts (the first one included) to read before a write is dropped rather than blind. */
 const DRAFT_WRITE_READ_ATTEMPTS = 10;
 
+/** Normalized notes for a draft record; string keys, no empty value. */
+function frozenNoteRecord(notes: Record<number, string | undefined>): Record<string, string> {
+  return Object.fromEntries(Object.entries(notes).flatMap(([index, text]) => {
+    const value = typeof text === "string" ? normalizeNote(text) : "";
+    return value ? [[index, value] as [string, string]] : [];
+  }));
+}
+
+/** A stored note record with numeric keys and normalized values. */
+function normalizedNoteRecord(raw: Record<string, string>): Record<number, string> {
+  const notes: Record<number, string> = {};
+  for (const [index, text] of Object.entries(raw)) {
+    const value = normalizeNote(text);
+    if (value) notes[Number(index)] = value;
+  }
+  return notes;
+}
+
+/**
+ * The notes a send freezes beside its letters and text: only the questions whose answers
+ * this message actually carries. A note typed on an unanswered question stays in the
+ * editable draft instead of joining a snapshot that never mentions it.
+ */
+function frozenNotes(snapshot: OptionSession): Record<number, string> | undefined {
+  const notes = Object.fromEntries(Object.entries(partialAnswers(snapshot)).flatMap(([index, answer]) =>
+    answer.note ? [[Number(index), answer.note] as [number, string]] : []));
+  return Object.keys(notes).length ? notes : undefined;
+}
+
+/** The notes an old snapshot did not store: read them back from the message it froze. */
+function notesFromFrozenText(set: OptionQuestionSet, text: string): Record<number, string> {
+  const notes: Record<number, string> = {};
+  const parsed = parseCustomAnswerHistory(set, text);
+  if (parsed) {
+    for (const [index, answer] of Object.entries(parsed)) {
+      if (answer.kind === "option" && answer.note) notes[Number(index)] = answer.note;
+    }
+    return notes;
+  }
+  for (const [index, note] of Object.entries(typedChoiceRestore(set, text).notes)) notes[Number(index)] = note;
+  return notes;
+}
+
 /** The draft a session snapshot would write on its own. */
 function buildDraft(session: OptionSession): AnswerDraftV1 {
   const writtenChoices = Object.fromEntries(Object.entries(session.choices).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
@@ -600,17 +729,22 @@ function buildDraft(session: OptionSession): AnswerDraftV1 {
       text: session.answeredText,
       sentAt: session.sentAt ?? Date.now(),
       choices: frozenChoices,
+      ...(session.sentNotes ? { notes: frozenNoteRecord(session.sentNotes) } : {}),
       ...(session.answerAt !== null ? { answerAt: session.answerAt } : {}),
       ...(session.sentMessageId ? { messageId: session.sentMessageId } : {}),
       ...(session.sentOutcome ? { outcome: session.sentOutcome } : {}),
     }
     : undefined;
   const multi = multiRecord(session);
+  const notes = Object.fromEntries(Object.entries(session.notes)
+    .map(([index, text]) => [index, typeof text === "string" ? normalizeNote(text) : ""] as const)
+    .filter(([, text]) => text !== ""));
   return {
     schema: 1,
     ...draftReplyIdentity(session),
     choices: writtenChoices,
     customDrafts: { ...session.customDrafts }, customOpen: { ...session.customOpen }, activeQuestion: session.activeQuestion,
+    ...(Object.keys(notes).length ? { notes } : {}),
     ...(multi ? { multi } : {}),
     ...(session.resumed ? { resumed: true as const } : {}),
     ...(session.interruptedSend ? { interruptedSend: true as const } : {}),
@@ -624,6 +758,9 @@ function buildDraft(session: OptionSession): AnswerDraftV1 {
     ...(session.interruptedSend && session.sentChoices
       ? { pendingSendChoices: Object.fromEntries(Object.entries(session.sentChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string")) }
       : {}),
+    ...(session.interruptedSend && session.sentNotes
+      ? { pendingSendNotes: frozenNoteRecord(session.sentNotes) }
+      : {}),
     ...(session.interruptedSend && session.sentReview ? { pendingSendReview: session.sentReview } : {}),
     ...(session.queueRetryMessageId ? { queueRetryMessageId: session.queueRetryMessageId } : {}),
     ...(session.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: session.ignoredAnswerTimes } : {}),
@@ -633,8 +770,48 @@ function buildDraft(session: OptionSession): AnswerDraftV1 {
 }
 
 /** Question fields this client has edited; used to tell an untouched answer from a cleared one. */
-function draftEdits(key: string): { choices: ReadonlySet<number>; multi: ReadonlySet<number> } {
-  return { choices: new Set(clearedDraftChoices.get(key)), multi: new Set(editedMultiSwitches.get(key)) };
+function draftEdits(key: string): { choices: ReadonlySet<number>; multi: ReadonlySet<number>; notes: ReadonlySet<number>; noteStamps: ReadonlyMap<number, number> } {
+  const notes = noteEdits(key);
+  return {
+    choices: new Set(clearedDraftChoices.get(key)),
+    multi: new Set(editedMultiSwitches.get(key)),
+    notes: notes.indexes,
+    noteStamps: notes.stamps,
+  };
+}
+
+/**
+ * Ordinary notes for a stored draft: the host's current copy per question, plus only the
+ * questions this client edited or cleared and has not written yet. This is the one merge
+ * every draft write uses, including the sent-record write.
+ */
+function mergedOrdinaryNotes(snapshot: AnswerDraftV1, base: AnswerDraftV1 | null, edits: ReturnType<typeof draftEdits>): Record<string, string> | undefined {
+  // A note belongs to the question this client wrote it on; another client's untouched
+  // questions keep the host's copy. Only an explicit edit or clear here may change one,
+  // which is also what makes a cleared note stay cleared instead of returning from the
+  // stored draft. The frozen snapshot's notes live in `pendingSendNotes` and never stand
+  // in for the editable draft.
+  const notes: Record<string, string> = { ...(base?.notes ?? {}) };
+  const writtenNotes = snapshot.notes ?? {};
+  if (!base) for (const [index, text] of Object.entries(writtenNotes)) {
+    const value = normalizeNote(text);
+    if (value) notes[index] = value;
+  }
+  for (const index of edits.notes) {
+    const text = typeof writtenNotes[index] === "string" ? normalizeNote(writtenNotes[index]) : "";
+    if (text) notes[index] = text;
+    else delete notes[index];
+  }
+  return Object.keys(notes).length ? notes : undefined;
+}
+
+/** A sent record keeps its own `notes`; only the draft's ordinary notes need the merge. */
+function withMergedOrdinaryNotes(session: OptionSession, snapshot: AnswerDraftV1, stored: AnswerDraftV1 | null, edits: ReturnType<typeof draftEdits>): AnswerDraftV1 {
+  const base = stored && draftMatchesReply(session, stored) ? stored : null;
+  const next = { ...snapshot };
+  const notes = mergedOrdinaryNotes(snapshot, base, edits);
+  if (notes) next.notes = notes; else delete next.notes;
+  return next;
 }
 
 function mergeWrittenDraft(session: OptionSession, snapshot: AnswerDraftV1, stored: AnswerDraftV1 | null, edits: ReturnType<typeof draftEdits>): AnswerDraftV1 {
@@ -646,6 +823,8 @@ function mergeWrittenDraft(session: OptionSession, snapshot: AnswerDraftV1, stor
     customDrafts: { ...base?.customDrafts, ...snapshot.customDrafts },
     customOpen: { ...base?.customOpen, ...snapshot.customOpen },
   };
+  const notes = mergedOrdinaryNotes(snapshot, base, edits);
+  if (notes) next.notes = notes; else delete next.notes;
   // Merging a legacy draft does not establish its identity. An explicit queue send
   // does bind the captured answer and message ID to the reply the reader just saw.
   if (base && base.replyText === undefined && !snapshot.pendingSendQueued) delete next.replyText;
@@ -679,6 +858,7 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
     draftTimers.delete(key);
     if (!saved || draftStore !== store) return;
     unsavedDrafts.delete(key);
+    if (written) consumeNoteEdits(key, edits.noteStamps);
     if (written) savedDraftCards.add(key); else savedDraftCards.delete(key);
     const current = getOptionSessionAt(agentId, session.at);
     const repaired = !!written && current?.invalidDraft === true;
@@ -698,7 +878,7 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
         finish(null, true);
         return;
       }
-      const stored: DraftRead = sentAnswer ? { kind: "absent" } : inspectDraft(agentId, session.at);
+      const stored: DraftRead = inspectDraft(agentId, session.at);
       // A queued write must not replace a draft it cannot read: that is how a question
       // saved before the read failed used to lose its answer. Wait for the store, then
       // merge; if it never answers, keep the stored draft instead of guessing.
@@ -706,11 +886,15 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
       if (stored.kind === "unavailable") { finish(null, false); return; }
       let written: DraftWrite | null = null;
       const merge = (previous: AnswerDraftV1 | null) => {
-        const value = sentAnswer ? draft : mergeWrittenDraft(session, draft, previous, edits);
+        // A sent record writes its own `sentAnswer.notes`; the draft's ordinary notes still
+        // merge per question against the host copy, like every other draft write.
+        const value = sentAnswer
+          ? withMergedOrdinaryNotes(session, draft, previous, edits)
+          : mergeWrittenDraft(session, draft, previous, edits);
         written = { value, previous };
         return value;
       };
-      if (stored.kind === "stale" || (!sentAnswer && store.mergeOnWrite)) {
+      if (stored.kind === "stale" || store.mergeOnWrite) {
         // Merge again if the host rejects a revision, not just when the local cache is stale.
         await store.write(key, previous => merge(decodeDraft(previous)));
       } else {
@@ -730,7 +914,7 @@ function draftReplyIdentity(session: OptionSession): { replyText?: string } {
 
 function canonicalDraft(draft: AnswerDraftV1): string {
   function sort<T>(obj: Record<string, T>) { return Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b))); }
-  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices) } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
+  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), notes: sort(draft.notes ?? {}), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendNotes: draft.pendingSendNotes ? sort(draft.pendingSendNotes) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices), notes: draft.sentAnswer.notes ? sort(draft.sentAnswer.notes) : null } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
 }
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
@@ -738,7 +922,7 @@ function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolea
 }
 
 function mergeFollowupDraft(session: OptionSession, draft: AnswerDraftV1, key: string): OptionSession {
-  return mergeDraft(session, draft, clearedDraftChoices.get(key), editedMultiSwitches.get(key)) ?? session;
+  return mergeDraft(session, draft, clearedDraftChoices.get(key), editedMultiSwitches.get(key), noteEdits(key).indexes) ?? session;
 }
 
 /** One resume per card. An overlapping press shares that call and must not write again. */
@@ -785,8 +969,29 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
   const sessions = snapshots.get(agentId);
   if (!sessions || sessions.get(at) !== original) return false;
   const preImage = after.value;
-  const written = mergeWrittenDraft(original, { ...preImage, resumed: true }, preImage, draftEdits(key));
-  try { await store.write(key, written); } catch { return false; }
+  const edits = draftEdits(key);
+  const initial = mergeWrittenDraft(original, { ...preImage, resumed: true }, preImage, edits);
+  // Continue writes only its own fields on top of the host's current revision: the
+  // ordinary notes merge per question, so another client's note on a question this device
+  // never edited survives. The live stores merge inside their revision callback; a simple
+  // store falls back to the value just read.
+  let written: AnswerDraftV1 | null = null;
+  const merge = (previous: AnswerDraftV1 | null) => {
+    written = withMergedOrdinaryNotes(original, initial, previous, edits);
+    return written;
+  };
+  try {
+    if (store.mergeOnWrite) {
+      await store.write(key, previous => {
+        const base = decodeDraft(previous);
+        if (previous !== undefined && previous !== null && (!base || !draftMatchesReply(original, base))) return undefined;
+        return merge(base);
+      });
+    } else {
+      await store.write(key, merge(preImage));
+    }
+  } catch { return false; }
+  if (!written) return false;
   const postCheckFailed = draftStore !== store || replies.get(agentId) !== latest || sessions.get(at) !== original || hasNewerAnswerCard(agentId, at);
   if (postCheckFailed) {
     const current = sessions.get(at);
@@ -795,11 +1000,21 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
       try {
         const now = inspectDraft(agentId, at);
         // Only the value this call just wrote may be replaced, and only while the card is still locked.
-        if (now.kind === "valid" && sameWrittenDraft(now.value, written)) {
-          const rollback: AnswerDraftV1 = preImage.resumed === true
-            ? preImage
-            : { schema: preImage.schema, ...(preImage.replyText !== undefined ? { replyText: preImage.replyText } : {}), choices: preImage.choices, customDrafts: preImage.customDrafts, customOpen: preImage.customOpen, activeQuestion: preImage.activeQuestion, ...(preImage.multi ? { multi: preImage.multi } : {}), ...(preImage.interruptedSend ? { interruptedSend: true as const, ...(preImage.pendingSendText !== undefined ? { pendingSendText: preImage.pendingSendText } : {}), ...(preImage.pendingSendPhase ? { pendingSendPhase: preImage.pendingSendPhase } : {}), ...(preImage.pendingSendQueued ? { pendingSendQueued: preImage.pendingSendQueued } : {}), ...(preImage.pendingSendAt !== undefined ? { pendingSendAt: preImage.pendingSendAt } : {}), ...(preImage.pendingSendMessageId ? { pendingSendMessageId: preImage.pendingSendMessageId } : {}), ...(preImage.pendingSendChoices ? { pendingSendChoices: preImage.pendingSendChoices } : {}) } : {}), ...(preImage.queueRetryMessageId ? { queueRetryMessageId: preImage.queueRetryMessageId } : {}), ...(preImage.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: preImage.ignoredAnswerTimes } : {}), ...(preImage.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}), ...(preImage.sentAnswer ? { sentAnswer: preImage.sentAnswer } : {}) };
-          await store.write(key, rollback);
+        if (now.kind === "valid" && written && sameWrittenDraft(now.value, written)) {
+          if (store.mergeOnWrite) {
+            await store.write(key, previous => {
+              const stored = decodeDraft(previous);
+              if (!stored || !written || !sameWrittenDraft(stored, written)) return undefined;
+              if (preImage.resumed === true) return stored;
+              const { resumed, ...rest } = stored;
+              return rest;
+            });
+          } else if (preImage.resumed === true) {
+            await store.write(key, now.value);
+          } else {
+            const { resumed, ...rest } = now.value;
+            await store.write(key, rest);
+          }
         }
       } catch { /* A failed rollback must not surface. */ }
     }
@@ -859,6 +1074,8 @@ export interface OptionSession {
   sentText?: string;
   /** The choices captured at Send; frozen with the snapshot once sent. */
   sentChoices?: Record<number, string>;
+  /** The notes captured at Send, normalized; frozen with the snapshot once sent. */
+  sentNotes?: Record<number, string>;
   /**
    * The review segments frozen with the message at Send. The countdown and the sending
    * state render these instead of reading the live card (a still-open draft is not in it).
@@ -1089,12 +1306,15 @@ export function useAnswerFollowupAvailable(agentId: string, at: number, status?:
 export function openAnswerFollowup(agentId: string, at: number, kind: AnswerFollowupKind): boolean {
   const current = getOptionSessionAt(agentId, at);
   if (!current || current.postSend || !canFollowUpOnAnswer(agentId, at)) return false;
+  // A change message starts from the answer that was actually sent: the frozen copy in
+  // `sentNotes` (or its message text) is read by the follow-up formatter. The session's
+  // ordinary `notes` stay the editable draft and are not overwritten here.
   replaceSession(agentId, at, original => ({
     ...original,
     postSend: { original, kind, note: "" },
     sendState: "idle",
     readOnly: kind === "note",
-    sentText: undefined, sentAt: undefined, sentChoices: undefined, sentMessageId: undefined,
+    sentText: undefined, sentAt: undefined, sentChoices: undefined, sentNotes: undefined, sentMessageId: undefined,
     sentOutcome: undefined, sentFromQueue: undefined, sendError: undefined,
   }));
   return true;
@@ -1153,19 +1373,23 @@ export function useOptionSession(agentId: string, at?: number): OptionSession | 
 }
 
 // Only recognize complete, unambiguous letter answers; arbitrary chat text remains prose.
-function typedChoices(set: OptionQuestionSet, text: string): Record<number, string> {
-  const current = matchTypedChoices(set, text, false);
-  return Object.keys(current).length ? current : matchTypedChoices(set, text, true);
+function typedChoiceRestore(set: OptionQuestionSet, text: string): { choices: Record<number, string>; notes: Record<number, string> } {
+  const current = matchTypedRestore(set, text, false);
+  return Object.keys(current.choices).length ? current : matchTypedRestore(set, text, true);
 }
 
-function matchTypedChoices(set: OptionQuestionSet, text: string, legacyIdentifiers: boolean): Record<number, string> {
+function typedChoices(set: OptionQuestionSet, text: string): Record<number, string> {
+  return typedChoiceRestore(set, text).choices;
+}
+
+function matchTypedRestore(set: OptionQuestionSet, text: string, legacyIdentifiers: boolean) {
   const questions = set.questions.map((question, i) => ({
     identifier: String(legacyIdentifiers ? question.number ?? "" : questionNumber(set, i)).toUpperCase(),
     letters: question.options.map(option => option.letter),
   }));
   if (legacyIdentifiers && (questions.some(question => !/^(?:[0-9]+|[A-Z][0-9]+)$/.test(question.identifier))
-    || new Set(questions.map(question => question.identifier)).size !== questions.length)) return {};
-  return matchCardChoices(text, questions);
+    || new Set(questions.map(question => question.identifier)).size !== questions.length)) return { choices: {}, notes: {} };
+  return matchCardRestore(text, questions);
 }
 
 /** The card's own questions, as the shared shape test sees them. */
@@ -1301,7 +1525,7 @@ function reconcileAnswers(agentId: string): boolean {
         // the reader's answer, exactly as it would be on an idle card.
         const typed = candidates.find(([, text]) => isTypedAnswer(session.set, text));
         if (!typed) continue;
-        session = { ...session, interruptedSend: false, sendState: "idle", sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, sendUnconfirmed: false };
+        session = { ...session, interruptedSend: false, sendState: "idle", sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, sentNotes: undefined, sendUnconfirmed: false };
         sessions.set(at, session);
         preferTyped = true;
         changed = true;
@@ -1311,7 +1535,7 @@ function reconcileAnswers(agentId: string): boolean {
         // the countdown was running.
         const typed = candidates.find(([, text]) => isTypedAnswer(session.set, text));
         if (!typed) continue;
-        session = { ...session, interruptedSend: false, sendState: "idle", sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, sendUnconfirmed: false };
+        session = { ...session, interruptedSend: false, sendState: "idle", sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, sentNotes: undefined, sendUnconfirmed: false };
         sessions.set(at, session);
         preferTyped = true;
         changed = true;
@@ -1325,6 +1549,7 @@ function reconcileAnswers(agentId: string): boolean {
       sessions.set(at, { ...session, readOnly: true, resumed: false, followupStatus: "ended" });
       clearedDraftChoices.delete(key);
       editedMultiSwitches.delete(key);
+      editedNotes.delete(key);
       pendingDraftReads.delete(key);
       unsavedDrafts.delete(key);
       changed = true;
@@ -1411,7 +1636,8 @@ function reconcileAnswers(agentId: string): boolean {
           }
         }
       }
-      const restoredChoices = restored ? choices : typedChoices(session.set, answer[1]);
+      const typedRestore = restored ? null : typedChoiceRestore(session.set, answer[1]);
+      const restoredChoices = restored ? choices : typedRestore!.choices;
       // A comma run in the person's own message is a multiple answer even when the question
       // was not marked Multiple: the card rebuilds with those options ticked and the switch on.
       const answerMulti: Record<number, boolean> = {};
@@ -1420,7 +1646,7 @@ function reconcileAnswers(agentId: string): boolean {
         ...session,
         choices: sent ? session.choices : restoredChoices,
         multi: { ...session.multi, ...answerMulti },
-        notes: restored ? notes : session.notes,
+        notes: sent ? session.notes : restored ? notes : typedRestore!.notes,
         customConfirmed: sent ? session.customConfirmed : customConfirmed,
         customDrafts: sent ? session.customDrafts : restored ? { ...customConfirmed } : session.answerAt === null && session.answeredText === null ? session.customDrafts : {},
         customOpen: sent ? session.customOpen : customOpen,
@@ -1428,7 +1654,7 @@ function reconcileAnswers(agentId: string): boolean {
       });
       changed = true;
     } else if (!answer && session.answerAt !== null) {
-      sessions.set(at, { ...session, choices: {}, customConfirmed: {}, customDrafts: {}, customOpen: {}, readOnly: false, answeredText: null, answerAt: null });
+      sessions.set(at, { ...session, choices: {}, notes: {}, customConfirmed: {}, customDrafts: {}, customOpen: {}, readOnly: false, answeredText: null, answerAt: null });
       changed = true;
     }
   }
@@ -1463,6 +1689,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     draftTimers.delete(key);
     clearedDraftChoices.delete(key);
     editedMultiSwitches.delete(key);
+    editedNotes.delete(key);
     pendingDraftReads.delete(key);
     snapshots.get(agentId)?.delete(reply.at);
   }
@@ -1658,8 +1885,13 @@ export function clearChoice(agentId: string, questionIndex: number, at?: number)
 
 export function setNote(agentId: string, questionIndex: number, note: string, at?: number): void {
   update(agentId, snapshot => {
+    // The input keeps what the reader types, half-finished brackets and a trailing space
+    // included. `normalizeNote` runs when the note leaves the card (message and draft).
     if (isCardLocked(snapshot) || !snapshot.set.questions[questionIndex] || (snapshot.notes[questionIndex] ?? "") === note) return snapshot;
-    return { ...snapshot, notes: { ...snapshot.notes, [questionIndex]: note } };
+    const notes = { ...snapshot.notes };
+    if (note) notes[questionIndex] = note; else delete notes[questionIndex];
+    markNoteEdited(agentId, snapshot.at, questionIndex);
+    return { ...snapshot, notes };
   }, at);
 }
 
@@ -1694,6 +1926,7 @@ export function dismiss(agentId: string, at?: number): void {
   pendingDraftReads.delete(answerDraftKey(agentId, session.at));
   clearedDraftChoices.delete(answerDraftKey(agentId, session.at));
   editedMultiSwitches.delete(answerDraftKey(agentId, session.at));
+  editedNotes.delete(answerDraftKey(agentId, session.at));
   unsavedDrafts.delete(answerDraftKey(agentId, session.at));
   retireOptionSession(agentId, session.at);
   void saveDismissedOptionReply(agentId, session.at);
@@ -1715,7 +1948,8 @@ function partialAnswers(snapshot: OptionSession): Record<number, PartialAnswerCh
     const letters = choiceLetters(letter);
     if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) return;
     const sentLetter = letters.length > 1 && snapshot.multi[index] !== true ? letters[0]! : letters.join(",");
-    answers[index] = { letter: sentLetter, ...(snapshot.notes[index]?.trim() ? { note: snapshot.notes[index] } : {}) };
+    const note = normalizeNote(snapshot.notes[index] ?? "");
+    answers[index] = { letter: sentLetter, ...(note ? { note } : {}) };
   });
   return answers;
 }
@@ -1754,7 +1988,7 @@ function sessionAnswer(snapshot: OptionSession): ReturnType<typeof formatCustomA
     const content = snapshot.customConfirmed[index];
     if (letter !== undefined) choices[index] = content !== undefined
       ? { kind: "custom", letter, content }
-      : { kind: "option", letter, note: snapshot.notes[index] };
+      : { kind: "option", letter, note: normalizeNote(snapshot.notes[index] ?? "") || undefined };
   });
   return formatCustomAnswers(snapshot.set, choices);
 }
@@ -1847,8 +2081,8 @@ export function sendReview(agentId: string, at?: number, draft?: PendingAnswerDr
         customConfirmed: { ...snapshot.customConfirmed, [draft.index]: draft.text },
       }
     : snapshot;
-  // The whole-card formatter is the only gate: it rejects a missing question and the mixed
-  // custom-body/ordinary-note layout, so the review cannot promise a message Send refuses.
+  // The whole-card formatter is the only gate: it rejects a missing or invalid answer, so
+  // the review cannot promise a message Send refuses.
   const sendable = sessionAnswer(withDraft) !== null;
   const send = sendable ? reviewSegmentsFor(withDraft, partialAnswers(withDraft)) : [];
   return {
@@ -2001,9 +2235,13 @@ export function hasObservedHumanResponse(agentId: string, at: number): boolean {
 }
 
 function sentSession(agentId: string, session: OptionSession, text: string, sentAt: number, answerAt: number | null = null): OptionSession {
+  // The sent view keeps its own frozen notes; the session's ordinary `notes` stay the
+  // editable draft and are never replaced by this read-only view.
+  const sentNotes = session.sentNotes ?? notesFromFrozenText(session.set, text);
   return withAnswerOutcome(agentId, {
     ...session,
     choices: session.sentChoices ?? session.choices,
+    ...(Object.keys(sentNotes).length ? { sentNotes } : {}),
     sending: false,
     readOnly: true,
     holdUntil: null,
@@ -2050,8 +2288,13 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
   snapshots.get(agentId)!.set(at, settled);
   clearedDraftChoices.delete(answerDraftKey(agentId, at));
   editedMultiSwitches.delete(answerDraftKey(agentId, at));
+  // Note edit stamps stay until the write that carries them lands: the sent record's
+  // ordinary-notes merge must still see what this client changed.
   pendingDraftReads.delete(answerDraftKey(agentId, at));
-  persistDraft(agentId, settled);
+  // The sent view shows the frozen notes, but the stored draft's ordinary notes are still
+  // the editable draft that was on the card before the send (including notes on questions
+  // this message did not carry). Persist that, with sentAnswer.notes frozen separately.
+  persistDraft(agentId, { ...settled, notes: current.notes });
   publishAnswerState(agentId, settled);
   markCardIntroSeen();
   notify();
@@ -2070,7 +2313,7 @@ function setSendError(agentId: string, at: number, error: unknown): void {
     sentAt: undefined,
     sentMessageId: undefined,
     sentOutcome: undefined,
-    sentChoices: undefined,
+    sentChoices: undefined, sentNotes: undefined,
     sentReview: undefined,
     restoredSendCheck: false,
     guardedSend: undefined,
@@ -2174,7 +2417,7 @@ async function readQueuedAnswer(agentId: string, at: number, watch: QueueWatch, 
       const next: OptionSession = {
         ...getOptionSessionAt(agentId, at)!,
         sendState: "idle", hostQueue: undefined, withdrawFailed: undefined,
-        sentText: undefined, sentAt: undefined, sentChoices: undefined, sentMessageId: undefined,
+        sentText: undefined, sentAt: undefined, sentChoices: undefined, sentNotes: undefined, sentMessageId: undefined,
         sentReview: undefined,
         guardedSend: undefined, restoredSendCheck: false, interruptedSend: false, sendUnconfirmed: true,
         queueRetryMessageId: watch.messageId,
@@ -2272,7 +2515,7 @@ export async function withdrawQueuedAnswer(agentId: string, at: number): Promise
   const ignored = [...(messages.get(agentId)?.keys() ?? [])].filter(time => time > at);
   const next: OptionSession = {
     ...current, sendState: "undone", hostQueue: undefined, withdrawing: undefined, withdrawFailed: undefined,
-    sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, guardedSend: undefined,
+    sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, sentNotes: undefined, guardedSend: undefined,
     sentReview: undefined,
     interruptedSend: false, sendUnconfirmed: false, ignoredAnswerTimes: ignored, queueRetryMessageId: undefined,
     ...(current.postSend ? { postSend: { ...current.postSend, attempt: undefined } } : {}),
@@ -2295,6 +2538,7 @@ function markSending(agentId: string, at: number, text: string, guardedSend?: Gu
     sentMessageId: current.queueRetryMessageId,
     sentOutcome: undefined,
     sentChoices: validatedChoices(current),
+    sentNotes: frozenNotes(current),
     sentReview: review,
     restoredSendCheck: false,
     ...(guardedSend || current.queueRetryMessageId || composerQueueAgent(agentId) ? { guardedSend: true } : {}),
@@ -2398,7 +2642,7 @@ function scheduleRestoredSendCheck(agentId: string, at: number): void {
       settleSent(agentId, at, session.sentText, session.sentAt ?? match.time, match.time);
       return;
     }
-    const next: OptionSession = { ...session, sending: false, sendState: "idle", restoredSendCheck: false, interruptedSend: true, sendUnconfirmed: true, sentReview: undefined };
+    const next: OptionSession = { ...session, sending: false, sendState: "idle", restoredSendCheck: false, interruptedSend: true, sendUnconfirmed: true, sentNotes: undefined, sentReview: undefined };
     snapshots.get(agentId)?.set(at, next);
     // The timeout is a state event: adopt a different answer that arrived while checking,
     // exactly as a later timeline event would.
@@ -2426,12 +2670,33 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
   return beginSendHold(agentId, session, text, delayMs, guardedSend, { kind: "send", segments: sendReview(agentId, session.at).send });
 }
 
+/**
+ * The body a follow-up would send right now: the live choices, and for a change message
+ * the frozen notes of the answer that actually left. The ordinary `notes` of the card are
+ * its editable draft and never enter a change message.
+ */
+function answerFollowupBody(card: OptionSession, followup: NonNullable<OptionSession["postSend"]>): string {
+  if (followup.kind === "note") return followup.note.trim();
+  const sentNotes = followup.original.sentNotes
+    ?? (followup.original.sentText !== undefined ? notesFromFrozenText(card.set, followup.original.sentText) : {});
+  return sessionAnswerText({ ...card, notes: sentNotes }) ?? "";
+}
+
+/** The exact follow-up message, prefix included; the card preview uses the same text. */
+export function answerFollowupText(agentId: string, at: number, locale: string): string | null {
+  const card = getOptionSessionAt(agentId, at);
+  const followup = card?.postSend;
+  if (!card || !followup) return null;
+  const body = answerFollowupBody(card, followup);
+  return body ? formatAnswerFollowup(followup.kind, locale, body) : null;
+}
+
 export function startAnswerFollowupHold(agentId: string, at: number, locale: string): boolean {
   const card = getOptionSessionAt(agentId, at);
   const followup = card?.postSend;
   if (!card || !followup || card.holdUntil !== null || card.sending || card.sendState === "queued"
     || !canFollowUpOnAnswer(agentId, at)) return false;
-  const body = followup.kind === "note" ? followup.note.trim() : sessionAnswerText(card);
+  const body = answerFollowupBody(card, followup);
   if (!body) return false;
   const text = formatAnswerFollowup(followup.kind, locale, body);
   const attempt = followup.attempt?.text === text ? followup.attempt : undefined;
@@ -2483,6 +2748,7 @@ function beginSendHold(agentId: string, session: OptionSession, text: string, de
     sentMessageId: undefined,
     sentOutcome: undefined,
     sentChoices: validatedChoices(session),
+    sentNotes: frozenNotes(session),
     sentReview: review,
     restoredSendCheck: false,
     ignoredAnswerTimes: undefined,
@@ -2537,7 +2803,7 @@ function clearSendHold(agentId: string, at: number | undefined, ignoreObserved: 
     sentText: undefined,
     sentAt: undefined,
     sentMessageId: undefined,
-    sentChoices: undefined,
+    sentChoices: undefined, sentNotes: undefined,
     sentReview: undefined,
     restoredSendCheck: false,
     ignoredAnswerTimes: ignored,

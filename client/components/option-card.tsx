@@ -7,7 +7,8 @@ import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
 import { closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { answerFollowupText } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
@@ -52,6 +53,8 @@ function sameAgentActivity(
 
 const pendingSendFocusAgents = new Map<string, number>();
 const focusCardKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
+/** Same cap and one-line rule as the note suffix the message carries. */
+const NOTE_MAX_LENGTH = 200;
 /** The reply a viewer was opened on. A replacement at the same turn is a new viewer. */
 type ReplyViewerState = { card: string; reply: OptionSession["set"]; batch: number };
 // A host modal can live in a portal while its key events still bubble through the
@@ -308,6 +311,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const { width, height } = useWindowDimensions();
   const [viewed, setViewed] = useState<{ agentId: string; at: number; index: number } | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
+  const [noteEditing, setNoteEditing] = useState<string | null>(null);
   const [contextOpen, setContextOpen] = useState(false);
   const [resumeRetry, setResumeRetry] = useState(false);
   const [inputState, setInputState] = useState({ agentId, at, index: 0, height: 0, empty: false });
@@ -882,6 +886,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !queued && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
   const answer = answerText(agentId, at);
+  // A countdown, an in-flight send and a sent card show the snapshot they hold, never a
+  // live draft note. Without a frozen text the preview is absent instead of falling back
+  // to the editable notes.
+  const frozenPreview = holding || session.sending || session.sendState === "sending" || queued || readOnly
+    ? session.sentText ?? null : undefined;
   const answeredCount = answeredQuestionCount(agentId, at);
   const progressText = t("answerCard.progress", { chosen: answeredCount, total: session.set.questions.length, remaining: session.set.questions.length - answeredCount });
   const hasCustomAnswer = Object.keys(session.customConfirmed).length > 0;
@@ -902,7 +911,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     : `${number(firstCustomIndex)}${customLetterFor(agentId, firstCustomIndex, at) ?? customAnswerLetter(session.set.questions[firstCustomIndex]!)}：${firstCustomContent.replace(/\s+/g, " ").trim()}`;
   // Display only: the sent message still comes from `answerText`/`formatCustomAnswers`.
   const shortPreview = pinnedBody && !compactSheet;
-  const previewAnswer = shortPreview && customPreviewLine ? `${answerIndex(agentId, at) ?? ""}\n${customPreviewLine}` : answer;
+  // A change follow-up shows the exact message its Send will produce: the live choices
+  // formatted with the frozen notes of the answer that actually left.
+  const changePreview = postSend?.kind === "change" && frozenPreview === undefined
+    ? answerFollowupText(agentId, at, locale) : undefined;
+  const previewAnswer = changePreview !== undefined ? changePreview
+    : frozenPreview !== undefined ? frozenPreview
+    : shortPreview && customPreviewLine ? `${answerIndex(agentId, at) ?? ""}\n${customPreviewLine}` : answer;
   const label = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(13) };
   const muted = { ...label, color: tokens.foregroundMuted, fontSize: tokens.fs(12) };
   const readOnlyOptionHint = readOnly ? t("answerCard.readOnlyOptionHint") : undefined;
@@ -1107,6 +1122,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const switchQuestion = (nextIndex: number) => {
     if (navigationDisabled || nextIndex === index || !session.set.questions[nextIndex]) return;
+    setNoteEditing(null);
     if (readOnly) {
       resetPopoverScroll();
       prepareQuestionSwitch();
@@ -1180,6 +1196,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const current = getOptionSessionAt(agentId, at);
     if (!current || current.at !== at || current.activeQuestion !== index || disabled) return;
     if (!current.customOpen[index]) {
+      setNoteEditing(null);
       prepareResize(true);
       pendingCustomFocus.current = true;
       openCustom(agentId, index, at);
@@ -1491,6 +1508,50 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               : <Pressable {...focusProps(rowId)} {...(Platform.OS === "web" ? { "aria-pressed": customOpen } : {})} testID={rowId} accessibilityRole="button" accessibilityState={{ selected: customOpen, disabled }} disabled={disabled} onPress={openAndFocusCustom} style={[rowStyle, Platform.OS === "web" ? { outlineStyle: "none" } as unknown as ViewStyle : undefined]}>{contents}</Pressable>;
           })()}
           {!readOnly && customOpen ? <Pressable {...focusProps("option-custom-confirm")} testID="option-custom-confirm" accessibilityRole="button" disabled={disabled} onPress={confirmCustomInput} style={[{ minHeight: 44, justifyContent: "center", alignItems: "center" }, focusStyle("option-custom-confirm")]}><Text style={label}>{t("answerCard.next")}</Text></Pressable> : null}
+          {(() => {
+            // A note belongs to the letter answer on this question; Other's own body is
+            // already the sentence, so that answer never offers a second one.
+            const noteKey = `${cardKey}:${index}`;
+            // A change follow-up edits the answer that was actually sent, so it shows the
+            // frozen note and offers no note controls; the editable draft belongs to the
+            // original card.
+            const changeNotes = postSend?.kind === "change" ? postSend.original.sentNotes ?? {} : null;
+            const note = changeNotes !== null ? changeNotes[index] ?? "" : session.notes[index] ?? "";
+            if (readOnly || disabled || !chosenLetters.length || customConfirmed !== undefined || customOpen) return null;
+            if (changeNotes !== null) return note
+              ? <Text testID="option-note-text" selectable numberOfLines={1} ellipsizeMode="tail" style={muted}>{note}</Text>
+              : null;
+            const noteAction = (id: string, title: string, onPress: () => void) => (
+              <Pressable key={id} {...focusProps(id)} testID={id} accessibilityRole="button" onPress={onPress}
+                style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }, focusStyle(id)]}>
+                <Text style={{ ...muted, color: tokens.foreground, fontWeight: "600" }}>{title}</Text>
+              </Pressable>
+            );
+            if (noteEditing === noteKey) return <TextInput
+              testID="option-note-input"
+              accessibilityLabel={t("answerCard.addNote")}
+              placeholder={t("answerCard.notePlaceholder")}
+              value={note}
+              maxLength={NOTE_MAX_LENGTH}
+              multiline={false}
+              autoFocus
+              editable={!disabled}
+              onBlur={() => setNoteEditing(current => current === noteKey ? null : current)}
+              onChangeText={text => setNote(agentId, index, text, at)}
+              style={{ ...muted, minHeight: 44, paddingHorizontal: 10, paddingVertical: 8, borderWidth: 1, borderColor: tokens.border, borderRadius: 8, color: tokens.foreground, ...(Platform.OS === "web" ? { outlineStyle: "none" } as unknown as ViewStyle : {}) }}
+            />;
+            if (!note.trim()) return <Pressable {...focusProps("option-note-add")} testID="option-note-add" accessibilityRole="button"
+              accessibilityLabel={t("answerCard.addNote")}
+              onPress={() => { setNoteEditing(noteKey); focus("option-note-input"); }}
+              style={[{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }, focusStyle("option-note-add")]}>
+              <Text style={{ ...muted, color: tokens.foreground, fontWeight: "600" }}>{t("answerCard.addNote")}</Text>
+            </Pressable>;
+            return <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8 }}>
+              <Text testID="option-note-text" selectable numberOfLines={1} ellipsizeMode="tail" style={{ ...muted, flexShrink: 1 }}>{note}</Text>
+              {noteAction("option-note-edit", t("answerCard.editNote"), () => { setNoteEditing(noteKey); focus("option-note-input"); })}
+              {noteAction("option-note-clear", t("answerCard.clearNote"), () => { setNote(agentId, index, "", at); setNoteEditing(null); focus("option-note-add"); })}
+            </View>;
+          })()}
         </Animated.View>
     );
   };
@@ -1709,7 +1770,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       ? t("answerCard.partialNoteMany", { count: unansweredNumbers.length })
       : t("answerCard.partialNote", { questions: unansweredList });
   const partialNoteFullText = t("answerCard.partialNoteFull", { note: partialNoteText });
-  const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={shortPreview || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(shortPreview ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
+  const preview = hasCustomAnswer && previewAnswer !== null
+    ? <Text testID="option-send-preview" selectable numberOfLines={shortPreview || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(shortPreview ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
     <ScrollView testID="option-question-scroll" {...popoverScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }}>
       {body}
