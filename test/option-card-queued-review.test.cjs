@@ -48,9 +48,10 @@ function cardHandle(state) {
   };
 }
 
-function fixture(t, drafts, state, agentStatus = state.status) {
+function fixture(t, drafts, state, agentStatus = state.status, locale = "en") {
   const h = createToolHarness("web", {
     width: 390,
+    locale,
     agents: { a: { status: agentStatus } },
     preferences: { showAnswerCard: true },
     mountClient: false,
@@ -78,8 +79,8 @@ function fixture(t, drafts, state, agentStatus = state.status) {
   return { h, s, draw };
 }
 
-async function queueCard(t, drafts, state) {
-  const a = fixture(t, drafts, state);
+async function queueCard(t, drafts, state, locale = "en") {
+  const a = fixture(t, drafts, state, state.status, locale);
   a.s.choose("a", 0, "B", 10, false);
   a.s.setNote("a", 0, "旧注", 10);
   a.s.choose("a", 1, "A", 10);
@@ -101,6 +102,21 @@ test("a queued card shows the frozen answer line with its note", async t => {
   assert.equal(byId(a.h, a.draw(), "option-note-add"), undefined);
   assert.equal(byId(a.h, a.draw(), "option-note-edit"), undefined);
   assert.equal(byId(a.h, a.draw(), "option-note-clear"), undefined);
+});
+
+test("a queued card in Japanese labels the line with the same word as the queued status", async t => {
+  const drafts = {};
+  const state = { status: "idle", sends: [], queue: [], entries: [] };
+  const a = await queueCard(t, drafts, state, "ja");
+  const tree = a.draw();
+  const status = byId(a.h, tree, "option-queue-status");
+  assert.ok(status, "the confirmed queued card shows its status");
+  assert.equal(a.h.text(status), "送信予約済み", "precondition: the status area names the queued state");
+  const line = byId(a.h, tree, "option-queued-review");
+  assert.ok(line, "the queued card keeps the answer line");
+  assert.ok(a.h.text(line).startsWith("送信予約済み："), a.h.text(line));
+  assert.equal(a.h.text(line).slice("送信予約済み：".length), "Q1 B File (旧注) · Q2 A Today",
+    "only the label changes, the frozen answers stay as they were");
 });
 
 test("a queued card the host has not confirmed keeps the plain send label", async t => {
