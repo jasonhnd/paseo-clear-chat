@@ -1730,8 +1730,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // Collapsed text is a one-line summary; expanded text keeps the body exactly as the
   // message carries it (line breaks, indentation and repeated spaces).
   const reviewValue = (segments: string[]) => reviewOpen ? segments.join(" · ") : segments.join(" · ").replace(/\s+/g, " ").trim();
+  // Only a queue entry the host has confirmed may be called queued: while the read is
+  // still running, or has not found this entry, the frozen answers keep the ordinary
+  // label so the line cannot claim a queue position the host never reported.
   const reviewPrimaryText = reviewPrimarySegments.length
-    ? t(queued ? "answerCard.sendReviewQueued"
+    ? t(queued && session.hostQueue === "confirmed" ? "answerCard.sendReviewQueued"
       : reviewPrimaryPartial ? "answerCard.sendReviewPartial" : "answerCard.sendReview", { answers: reviewValue(reviewPrimarySegments) })
     : null;
   const reviewSecondaryText = reviewSecondarySegments.length
