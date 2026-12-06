@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// Fifth repair round for the round-14 note review.
+// Per-question notes: the editable draft and the frozen send view are separate copies.
 // The card keeps two separate note records: `notes` is always the editable draft, and
 // `sentNotes` is always the copy that left (or is still in flight). A lock must never
 // replace the draft, and an unlock must never leave the frozen copy in charge.

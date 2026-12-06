@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// Sixth repair round for the round-14 note review.
+// Per-question notes: locked previews and continue writes.
 // 1. A locked or sent mixed-answer card shows the frozen preview, never a draft note
 //    that has not left this client.
 // 2. Continue (resume) writes must merge ordinary notes against the host's current

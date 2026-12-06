@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// Seventh repair round: the change follow-up must preview the message it will send.
+// Per-question notes: the change follow-up previews the message it will send.
 // The answer that left keeps its own notes; the ordinary draft on the card may hold a
 // different note and must not appear in the change preview.
 

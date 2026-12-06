@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// Fourth repair round for the round-14 note review.
+// Per-question notes: editable notes kept apart from the frozen send snapshot.
 // 1. A reload during the countdown restores the frozen snapshot but an editable card
 //    keeps the note the reader types afterwards.
 // 2. A queued or sending snapshot must not replace the host draft's notes on other

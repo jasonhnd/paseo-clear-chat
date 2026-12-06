@@ -4,7 +4,7 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { join } = require("node:path");
 
-// Second repair round for the round-14 note review.
+// Per-question notes: input stays as typed, send-time normalization, scan priority, replay.
 // 1. The note input keeps what the reader types; the message and the draft carry the
 //    half-width brackets converted to full-width ones.
 // 2. A note that looks like the old `\(` escape stays one answer: the old priority is back.

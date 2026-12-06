@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// Third repair round for the round-14 note review.
+// Per-question notes: paired brackets and notes frozen with the sent snapshot.
 // 1. Only an unpaired bracket becomes the small form; a matched pair stays full-width.
 // 2. A queued or sending snapshot freezes its notes with its letters: a reload must not
 //    take the note from the host draft another client edited.

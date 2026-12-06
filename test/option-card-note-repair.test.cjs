@@ -3,7 +3,7 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 
-// Round-14 repair tests: one test per Must of the independent review.
+// Per-question note regressions: reading notes back, typing, ledger scans and shared drafts.
 // 1. A whole card may carry a note on one letter answer and Other on another.
 // 2. The plugin reads back its own `2B (note)` from chat history.
 // 3. Two unbalanced notes must not make the ledger swallow the next question.
