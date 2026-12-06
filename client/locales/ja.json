@@ -152,6 +152,8 @@
     "sendReviewPartialNote": "回答済みを送信 — 未回答：{{questions}}",
     "sendReviewPartialNoteMany": "回答済みを送信 — {{count}} 問が未回答",
     "multiple": "複数選択",
+    "clearQuestion": "この質問を未回答に戻す",
+    "clearMultiQuestion": "この質問をクリア",
     "partialNote": "未回答：{{questions}}",
     "partialNoteMany": "未回答：{{count}} 問",
     "partialNoteFull": "{{note}}。回答済みの質問だけを送信します。",

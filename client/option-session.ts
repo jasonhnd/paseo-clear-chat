@@ -467,10 +467,12 @@ function clearQuestion(
 ): OptionSession {
   const choices = { ...snapshot.choices };
   const customConfirmed = { ...snapshot.customConfirmed };
+  const notes = { ...snapshot.notes };
   delete choices[questionIndex];
   delete customConfirmed[questionIndex];
+  delete notes[questionIndex];
   markQuestionEdited(agentId, snapshot.at, questionIndex);
-  return { ...snapshot, ...change, choices, customConfirmed };
+  return { ...snapshot, ...change, choices, customConfirmed, notes };
 }
 
 /** The reader has moved this card since it was published, so a late draft must not take their place. */
@@ -1647,8 +1649,10 @@ export function customLetterFor(agentId: string, questionIndex: number, at?: num
 
 export function clearChoice(agentId: string, questionIndex: number, at?: number): void {
   update(agentId, snapshot => {
-    if (isCardLocked(snapshot) || snapshot.choices[questionIndex] === undefined) return snapshot;
-    return clearQuestion(snapshot, agentId, questionIndex);
+    if (isCardLocked(snapshot) || (snapshot.choices[questionIndex] === undefined && snapshot.customConfirmed[questionIndex] === undefined)) return snapshot;
+    // A confirmed written answer leaves its text in the field. Close it so the question is
+    // unanswered again and Send cannot carry the old draft; the text stays for editing.
+    return clearQuestion(snapshot, agentId, questionIndex, { customOpen: { ...snapshot.customOpen, [questionIndex]: false } });
   }, at);
 }
 
