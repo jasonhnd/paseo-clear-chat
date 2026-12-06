@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Animated, Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type TextInput as NativeTextInput, type ViewStyle } from "react-native";
 import * as pluginClient from "@getpaseo/plugin/client";
 import { useAgent, useTranslation } from "@getpaseo/plugin/client";
-import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
+import { Markdown, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
@@ -155,6 +155,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const runningBlocked = !queue && status === "running" && !queueing;
   useEffect(() => { if (!queue) noteComposerAnswerStatus(agentId, status); }, [agentId, status, !!queue]);
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
+  const [openReplyCard, setOpenReplyCard] = useState<string | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
   // A queue card stays on screen while its agent runs. Hosts that can queue an answer
@@ -177,8 +178,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const showConversationDecisions = cardVisible && !queue && showContext && conversationDecisions !== null && conversationDecisions.length > 0;
   const cardKey = focusCardKey(agentId, at);
   const decisionsOpen = showConversationDecisions && openDecisionsCard === cardKey;
+  const replyOpen = openReplyCard === cardKey;
   // Do not carry an open modal across cards or let it reopen after its toggle disappears.
   if (openDecisionsCard !== null && !decisionsOpen) setOpenDecisionsCard(null);
+  if (openReplyCard !== null && (!cardVisible || !replyOpen)) setOpenReplyCard(null);
   if (openQuestionPicker !== null && (!cardVisible || openQuestionPicker !== cardKey)) setOpenQuestionPicker(null);
   // The card feeds the shared receipt store while it is open; the composer pin keeps
   // feeding it after the send. The store owns the single timer, not this card.
@@ -817,6 +820,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     context.plan ? t("answerCard.context.plan", { text: context.plan }) : null,
   ].filter((part): part is string => part !== null) : [];
   const turnLine = turnParts.length > 0 ? t("answerCard.context.turn", { parts: turnParts.join(" · ") }) : null;
+  // The reply is always stored on the session; the viewer opens only when there is text.
+  const replyAvailable = session.replyText.trim().length > 0;
+  // A desktop dialog stays readable; a phone sheet uses the full width.
+  const replyMaxWidth = Platform.OS === "web" && width >= 720 ? 720 : undefined;
   // Reserve one hint row so the card does not jump when the hint appears or clears.
   // A hint that needs a second line grows once, on purpose.
   const hintHeight = tokens.fs(16);
@@ -1281,6 +1288,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     setOpenQuestionPicker(null);
     if (Platform.OS === "web") setTimeout(focusPicker, 0);
   };
+  // Closing the reply viewer returns the caret to the line that opened it.
+  const closeReply = () => {
+    setOpenReplyCard(null);
+    if (Platform.OS === "web") setTimeout(() => root.current?.querySelector<HTMLElement>('[data-testid="option-reply-open"]')?.focus({ preventScroll: true }), 0);
+  };
   const onNavigationKey = (inPicker: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
     if (navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
       || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -1391,6 +1403,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             </Text>
           </Pressable>
           {compact || !turnLine ? null : <Text testID="option-context-turn" style={contextLine} numberOfLines={2} ellipsizeMode="tail">{turnLine}</Text>}
+          {replyAvailable ? <Pressable
+            {...focusProps("option-reply-open")}
+            testID="option-reply-open"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: replyOpen }}
+            accessibilityHint={t("answerCard.replyViewer.title")}
+            onPress={() => setOpenReplyCard(cardKey)}
+            style={[focusStyle("option-reply-open"), { alignSelf: "flex-start", justifyContent: "center", ...(compact || Platform.OS !== "web" ? { minHeight: 44 } : {}) }]}
+          >
+            <Text style={{ ...contextLine, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.replyViewer.open")}</Text>
+          </Pressable> : null}
           {showConversationDecisions ? <ConversationDecisions
             key={cardKey}
             decisions={conversationDecisions}
@@ -1458,6 +1481,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         </View> : null}
         {pickerOpen ? <Modal title={t("answerCard.jumpToQuestion")} open={pickerOpen} onOpenChange={open => { if (!open) closePicker(); }}>
           <Modal.Content>{renderQuestionTabs(true)}</Modal.Content>
+        </Modal> : null}
+        {/* Mounted only while open: a long reply is not rendered on every card redraw. */}
+        {replyOpen ? <Modal title={t("answerCard.replyViewer.title")} open={replyOpen} onOpenChange={open => { if (!open) closeReply(); }}>
+          <Modal.Content>
+            <View testID="option-reply-body" style={{ width: "100%", alignSelf: "center", ...(replyMaxWidth ? { maxWidth: replyMaxWidth } : {}) }}>
+              <Markdown>{session.replyText}</Markdown>
+            </View>
+          </Modal.Content>
         </Modal> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
         {pinnedBody && !readOnly ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}

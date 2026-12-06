@@ -207,6 +207,10 @@
       "expand": "Show the full message",
       "collapse": "Collapse the message"
     },
+    "replyViewer": {
+      "open": "Read this turn's reply",
+      "title": "This turn's reply"
+    },
     "receiptSent": "Sent",
     "receiptPickedUp": "Picked up at {{time}}",
     "receiptQuiet": "No new activity for 10 minutes",

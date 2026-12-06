@@ -315,6 +315,7 @@ function createToolHarness(platform = "ios", options = {}) {
         copyText: async text => { copies.push(text); await options.copyText?.(text); },
         useToast: () => ({ show: message => toasts.push(message), error: message => toasts.push(message) }),
         Modal: Object.assign(props => props.open ? jsx("SDK.Modal", props) : null, { Content: "Modal.Content" }),
+        Markdown: ({ children }) => jsx("Text", { testID: "sdk-markdown", children }),
         FlatList: ({ data, renderItem, keyExtractor, ...props }) => jsx("SDK.FlatList", {
           ...props,
           children: (data ?? []).map((item, index) => renderItem?.({ item, index, separators: {} })),
