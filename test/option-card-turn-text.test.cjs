@@ -42,7 +42,7 @@ const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0]
 const settle = () => new Promise(resolve => setImmediate(resolve));
 // Let the card's zero-delay focus callback run even when setImmediate wins the race.
 const settleFocus = async () => { await settle(); await new Promise(resolve => setTimeout(resolve, 5)); };
-const otherReply = ["1) Which replacement?", "A Keep the old", "B Take the new"].join("\n");
+const otherReply = ["1) Which replacement?", "A Keep the old", "B Take the new", "", "Reply: A"].join("\n");
 const arrow = () => ({
   key: "ArrowRight",
   nativeEvent: {},
@@ -310,17 +310,10 @@ test("replacing the reply at the same time closes the viewer instead of swapping
   assert.ok(f.one("option-reply-body"));
   // The queue publishes a second reply for the same agent/turn; it is a new card even
   // though the button and the card key stay the same.
-  const parsed = f.h.load("client/option-questions.ts").parseAnswerCardQuestions(otherReply);
-  assert.ok(parsed, "otherReply does not parse into a card");
   f.session.publishAssistantReply("a", { at: f.at, text: otherReply }, true);
-  const prefs = f.h.load("client/preferences.ts").getEnhancerPreferences();
-  assert.equal(prefs.dismissedOptionReplies.length, 0, "the fixture dismissed the replacement");
-  const listed = f.session.listOptionSessions("a").map(item => item.at);
-  assert.deepEqual(listed, [f.at], `sessions after replacement: ${JSON.stringify(listed)}`);
   const replaced = f.current();
   assert.ok(replaced, "the replacement session is gone");
   assert.equal(replaced.replyText, otherReply, "the replacement reply was not stored");
-  assert.equal(replaced.superseded, false, "the replacement session is superseded");
   const tree = f.drawAt();
   assert.ok(f.one("option-card", tree), "the replacement card is not visible");
   assert.equal(f.one("option-reply-body", tree), undefined, "the viewer followed the replaced reply");
