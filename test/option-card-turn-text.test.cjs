@@ -12,7 +12,7 @@ const q1 = "1) Which plan?";
 const q1Options = "A Fast but changes the API\nB Slower but keeps the API";
 const q2 = "2) When should it land?";
 const q2Options = "A This week\nB Next month";
-const outro = "That is the whole trade-off.";
+const outro = "Reply with one letter per question.";
 const replyText = [intro, "", q1, q1Options, "", q2, q2Options, "", outro].join("\n");
 
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
@@ -51,11 +51,6 @@ function fixture(t, { platform = "web", locale = "en", width = 390 } = {}) {
 test("the card offers the turn's reply next to the context lines", t => {
   const f = fixture(t);
   const button = f.one("option-reply-open");
-  if (!button) console.error("DEBUG", JSON.stringify({
-    session: !!f.current(),
-    replyText: f.current()?.replyText?.slice(0, 20),
-    ids: f.h.nodes(f.draw(), node => typeof node.props?.testID === "string").map(node => node.props.testID),
-  }));
   assert.ok(button, "the reply button is missing");
   assert.equal(f.h.text(button), "Read this turn's reply");
   assert.equal(button.props.accessibilityRole, "button");
