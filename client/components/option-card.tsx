@@ -157,6 +157,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
+  // The card and the question the reader asked to dismiss; "Not options" asks once in place
+  // before a second press closes the card for good.
+  const [dismissConfirm, setDismissConfirm] = useState<{ key: string; index: number } | null>(null);
   // A queue card stays on screen while its agent runs. Hosts that can queue an answer
   // keep the card; older hosts show the waiting reason instead of dropping it.
   // Only the open popover can keep an earlier editable card after the latest reply changes.
@@ -745,6 +748,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const blockedLabel = blocked === "running" ? t("answerQueue.agentRunning")
     : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
   const disabled = readOnly || session.sending || session.sendState === "sending" || runningBlocked || !!blocked || holding || queued;
+  const dismissAvailable = !postSend && !readOnly && !session.sending && session.sendState !== "sending" && !holding && !queued;
+  // A pending confirmation belongs to one card and one question. Switching either, or a card
+  // that stops offering the button, must not leave "Yes, close" armed somewhere else.
+  const dismissConfirmOpen = dismissAvailable && dismissConfirm?.key === cardKey && dismissConfirm.index === index;
+  if (dismissConfirm !== null && !dismissConfirmOpen) setDismissConfirm(null);
   const questionCount = session.set.questions.length;
   const longStepper = questionCount > 3;
   const navigationDisabled = session.followupStatus === "ended" || (!readOnly && disabled);
@@ -838,6 +846,31 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       }
       else if (testId === "option-custom-input") customInput.current?.focus();
     }, 0);
+  };
+  // "Not options" asks in place: the first press only arms the confirmation on this card and
+  // question; Cancel or Escape puts the question back; only "Yes, close" retires the card.
+  // The row only exists while the card offers it, so focus it directly instead of going
+  // through the send guards, which also refuse focus while the agent is running.
+  const focusDismissControl = (testId: string) => {
+    if (Platform.OS !== "web") return;
+    setTimeout(() => {
+      const node = root.current?.querySelector<HTMLElement>(`[data-testid="${testId}"]`) ?? null;
+      node?.focus({ preventScroll: true });
+      revealPopoverRow(node);
+    }, 0);
+  };
+  const openDismissConfirm = () => {
+    if (getOptionSessionAt(agentId, at)?.at !== at) return;
+    setDismissConfirm({ key: cardKey, index });
+    focusDismissControl("option-dismiss-yes");
+  };
+  const cancelDismissConfirm = () => {
+    setDismissConfirm(null);
+    focusDismissControl("option-dismiss");
+  };
+  const closeDismissedCard = () => {
+    setDismissConfirm(null);
+    if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at);
   };
   const prepareQuestionSwitch = () => {
     if (Platform.OS !== "web") return;
@@ -1446,7 +1479,35 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }).catch(() => setResumeRetry(true)); }} style={{ minHeight: 44, justifyContent: "center" }}><Text style={{ ...label, fontSize: tokens.fs(14) }}>{t("answerCard.continueAnswering")}</Text></Pressable> : null}
           {resumeRetry ? <Text testID="option-resume-retry" accessibilityRole="alert">{t("answerCard.tryAgain")}</Text> : null}
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
-          {!postSend && !readOnly && !session.sending && session.sendState !== "sending" && !holding && !queued ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
+          {dismissAvailable ? (dismissConfirmOpen ? <View
+            testID="option-dismiss-confirm"
+            accessibilityLiveRegion="polite"
+            {...(Platform.OS === "web" ? { onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
+              if (event.key !== "Escape") return;
+              event.preventDefault();
+              event.stopPropagation();
+              cancelDismissConfirm();
+            } } : {})}
+            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginLeft: "auto", minHeight: 44 }}
+          >
+            <Text style={muted}>{t("answerCard.dismissConfirm")}</Text>
+            <Pressable {...focusProps("option-dismiss-yes")} testID="option-dismiss-yes" accessibilityRole="button"
+              {...(Platform.OS === "web" ? { onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                event.stopPropagation();
+                closeDismissedCard();
+              } } : {})}
+              onPress={closeDismissedCard}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 4 }, focusStyle("option-dismiss-yes")]}>
+              <Text style={{ ...muted, textDecorationLine: "underline" }}>{t("answerCard.dismissConfirmYes")}</Text>
+            </Pressable>
+            <Pressable {...focusProps("option-dismiss-cancel")} testID="option-dismiss-cancel" accessibilityRole="button"
+              onPress={cancelDismissConfirm}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 4 }, focusStyle("option-dismiss-cancel")]}>
+              <Text style={muted}>{t("answerCard.dismissCancel")}</Text>
+            </Pressable>
+          </View> : <Pressable testID="option-dismiss" accessibilityRole="button" onPress={openDismissConfirm} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable>) : null}
         </View>
         {newerQuestion}
         {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>

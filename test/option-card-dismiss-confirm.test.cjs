@@ -33,7 +33,7 @@ function fixture(t, options = {}) {
     control.props.onPress();
     return draw(at);
   };
-  const key = (tree, event) => byId(h, tree, "option-card").props.onKeyDown({
+  const key = (tree, id, event) => byId(h, tree, id).props.onKeyDown({
     nativeEvent: {}, preventDefault() {}, stopPropagation() {}, ...event,
   });
   return { h, s, draw, press, key };
@@ -102,7 +102,8 @@ test("switching questions drops the pending confirmation", t => {
 test("a pending confirmation does not follow the card to another reply", t => {
   const { h, draw, press } = fixture(t);
   draw();
-  press("option-dismiss");
+  const opened = press("option-dismiss");
+  assert.ok(byId(h, opened, "option-card"), "the first card stays open while it asks");
   const next = draw(11);
   assert.equal(byId(h, next, "option-dismiss-confirm"), undefined);
   assert.ok(byId(h, next, "option-dismiss"));
@@ -113,7 +114,7 @@ test("Escape cancels the confirmation", t => {
   draw();
   const open = press("option-dismiss");
   let prevented = false;
-  key(open, { key: "Escape", target: { closest: () => null, getAttribute: () => null }, preventDefault: () => { prevented = true; } });
+  key(open, "option-dismiss-confirm", { key: "Escape", preventDefault: () => { prevented = true; } });
   const tree = draw();
   assert.equal(prevented, true, "Escape is consumed while the confirmation is open");
   assert.equal(byId(h, tree, "option-dismiss-confirm"), undefined);
@@ -125,7 +126,7 @@ test("Enter and Space confirm only on the Yes button; letters never trigger it",
   const { h, s, draw, press, key } = fixture(t);
   draw();
   let open = press("option-dismiss");
-  key(open, { key: "Enter", target: { closest: () => null, getAttribute: () => null } });
+  key(open, "option-card", { key: "Enter", target: { closest: () => null, getAttribute: () => null } });
   let tree = draw();
   assert.ok(byId(h, tree, "option-dismiss-confirm"), "Enter outside the button does not confirm");
   assert.ok(s.getOptionSessionAt("a", 10));

@@ -151,6 +151,10 @@ test("Not options dismisses only the current frame and stays dismissed", t => {
   assert.equal(button.props.style.minHeight, 44);
   assert.equal(button.props.accessibilityRole, "button");
   button.props.onPress();
+  let tree = draw();
+  assert.ok(byId(h, tree, "option-card"), "the first press only asks");
+  assert.ok(byId(h, tree, "option-dismiss-confirm"));
+  byId(h, tree, "option-dismiss-yes").props.onPress();
   assert.equal(byId(h, draw(), "option-card"), undefined);
   s.publishAssistantReply("a", { at: 10, text: reply });
   assert.equal(byId(h, draw(), "option-card"), undefined);

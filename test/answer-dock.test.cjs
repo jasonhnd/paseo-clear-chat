@@ -514,6 +514,7 @@ test("dismissal and an answer typed in chat close the dock without touching the 
   const f = await fixture(t);
   f.byId(f.drawPopover(), "option-dock").props.onPress();
   f.byId(f.drawPanel(), "option-dismiss").props.onPress();
+  f.byId(f.drawPanel(), "option-dismiss-yes").props.onPress();
   assert.equal(f.tab, undefined);
   f.publish("a", f.at + 1);
   await settle();
