@@ -95,7 +95,10 @@ test("typed answers leave a read-only frame beside a new operable frame", t => {
   draw();
   s.publishUserMessage("a", 11, "1B 2A");
   let tree = draw();
-  assert.equal(byId(h, tree, "option-card").props.accessibilityState.disabled, true);
+  // A read-only card must not mark its whole subtree disabled: the reply viewer entry
+  // stays operable. Only the inert answer controls carry the disabled state.
+  assert.equal(byId(h, tree, "option-card").props.accessibilityState?.disabled, undefined);
+  assert.equal(byId(h, tree, "option-row-B").props.accessibilityState.disabled, true);
   assert.equal(byId(h, tree, "option-row-B").props.accessibilityState.selected, true);
   assert.match(h.text(byId(h, tree, "option-row-B")), /✓/);
   assert.equal(h.text(byId(h, tree, "option-question-0")), "Q1 ✓");

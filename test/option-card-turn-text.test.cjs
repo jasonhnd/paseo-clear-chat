@@ -149,7 +149,7 @@ test("closing the viewer keeps the choices, the current question and the draft",
   const f = fixture(t);
   f.press("option-row-A");
   f.press("option-question-1");
-  f.press("option-row-I");
+  f.press("option-row-C");
   let input = f.one("option-custom-input");
   assert.ok(input, "the written answer did not open");
   input.props.onChangeText("My own plan");
@@ -272,7 +272,7 @@ test("leaving the card closes the viewer", t => {
   // The next card is not there yet: the card unmounts, and its viewer must not return
   // when the earlier card is drawn again.
   const missing = f.drawAt(21);
-  assert.equal(f.one("option-card", missing), undefined, "a card appeared without a reply");
+  assert.equal(byId(f.h, missing, "option-card"), undefined, "a card appeared without a reply");
   const back = f.drawAt(20);
   assert.ok(f.one("option-card", back));
   assert.equal(f.one("option-reply-body", back), undefined, "the viewer reopened after the card changed");
