@@ -7,7 +7,7 @@ import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
 import { closeAnswerFollowup, composerQueueAgent, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, withdrawQueuedAnswer } from "../option-session";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReviewSegments, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
@@ -1368,25 +1368,39 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     </Pressable>
     {errorDetailsOpen ? <Text testID="option-send-error-reason" selectable style={muted}>{session.error}</Text> : null}
   </View> : null;
-  // What Send will carry, named with each option's own text: the answer index alone cannot
-  // tell a wrong pick from a right one. Same validated answers as the message, so a partial
-  // send names only the questions that leave; the still-open written answer is included
-  // because Send confirms it on the way out. Two lines by default, one press to see the rest.
+  // What each send action will carry, named with each option's own text: the answer index
+  // alone cannot tell a wrong pick from a right one. The whole-card line comes from the same
+  // formatter Send uses, so it exists only when the card is really sendable (a draft counts
+  // only if confirming it completes the card); the partial line comes from the partial
+  // message itself and never includes a draft. When the two actions would carry different
+  // answers, both are labelled separately. Two lines by default; expanding puts the list in
+  // a capped scroller so Send and the countdown controls always stay in view.
   const reviewDraft = draftReady && session.customDrafts[index] !== undefined
     ? { index, letter: customLetter, text: session.customDrafts[index]! } : undefined;
-  const reviewSegments = !readOnly && !postSend && !queued ? sendReviewSegments(agentId, at, reviewDraft) : [];
+  const review = !readOnly && !postSend && !queued
+    ? sendReview(agentId, at, reviewDraft)
+    : { send: [], partial: [], differs: false };
+  const reviewSegments = review.send.length ? review.send : review.partial;
+  const reviewPartialSegments = review.send.length && review.partial.length && review.differs ? review.partial : [];
   const reviewOpen = reviewExpanded === cardKey;
   const reviewText = reviewSegments.length ? t("answerCard.sendReview", { answers: reviewSegments.join(" · ") }) : null;
+  const reviewPartialText = reviewPartialSegments.length ? t("answerCard.sendReviewPartial", { answers: reviewPartialSegments.join(" · ") }) : null;
+  const reviewBody = <View style={{ gap: 2 }}>
+    {reviewText ? <Text testID="option-send-review-text" numberOfLines={reviewOpen ? undefined : 2} ellipsizeMode="tail" style={{ ...muted, lineHeight: tokens.fs(16) }}>{reviewText}</Text> : null}
+    {reviewPartialText ? <Text testID="option-send-review-partial" numberOfLines={reviewOpen ? undefined : 2} ellipsizeMode="tail" style={{ ...muted, lineHeight: tokens.fs(16) }}>{reviewPartialText}</Text> : null}
+  </View>;
   const reviewLine = reviewText ? <Pressable
     {...focusProps("option-send-review")}
     testID="option-send-review"
     accessibilityRole="button"
     accessibilityState={{ expanded: reviewOpen }}
-    accessibilityLabel={reviewText}
+    accessibilityLabel={[reviewText, reviewPartialText].filter(Boolean).join(" ")}
     accessibilityHint={t(reviewOpen ? "answerCard.sendReviewCollapse" : "answerCard.sendReviewExpand")}
     onPress={() => setReviewExpanded(open => open === cardKey ? null : cardKey)}
     style={[{ alignSelf: "stretch" }, focusStyle("option-send-review")]}>
-    <Text testID="option-send-review-text" numberOfLines={reviewOpen ? undefined : 2} ellipsizeMode="tail" style={{ ...muted, lineHeight: tokens.fs(16) }}>{reviewText}</Text>
+    {reviewOpen
+      ? <ScrollView testID="option-send-review-scroll" nestedScrollEnabled style={{ maxHeight: Math.round(tokens.fs(16) * 6) }}>{reviewBody}</ScrollView>
+      : reviewBody}
   </Pressable> : null;
   const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={shortPreview || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(shortPreview ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
