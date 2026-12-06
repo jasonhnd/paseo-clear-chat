@@ -214,6 +214,10 @@
       "expand": "展开完整消息",
       "collapse": "收起消息"
     },
+    "replyViewer": {
+      "open": "看这一轮原话",
+      "title": "这一轮它说的"
+    },
     "receiptSent": "已发送",
     "receiptPickedUp": "已接上 · {{time}}",
     "receiptQuiet": "10 分钟没有新活动",

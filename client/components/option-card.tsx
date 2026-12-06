@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Animated, Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type TextInput as NativeTextInput, type ViewStyle } from "react-native";
 import * as pluginClient from "@getpaseo/plugin/client";
 import { useAgent, useTranslation } from "@getpaseo/plugin/client";
-import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
+import { Markdown, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
@@ -51,6 +51,12 @@ function sameAgentActivity(
 
 const pendingSendFocusAgents = new Map<string, number>();
 const focusCardKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
+/** The reply a viewer was opened on. A replacement at the same turn is a new viewer. */
+type ReplyViewerState = { card: string; reply: OptionSession["set"]; batch: number };
+// A host modal can live in a portal while its key events still bubble through the
+// card's ancestors. Those ancestors ask this before applying queue or tab shortcuts.
+let openReplyViewers = 0;
+export function replyViewerIsOpen(): boolean { return openReplyViewers > 0; }
 
 // The host opens a composer pill in a popover capped at 440 px (host `PluginPopoverSurface`).
 // Its body pads 12 px a side and the scroll content adds 4 px top and bottom, so the card may
@@ -155,6 +161,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const runningBlocked = !queue && status === "running" && !queueing;
   useEffect(() => { if (!queue) noteComposerAnswerStatus(agentId, status); }, [agentId, status, !!queue]);
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
+  const [openReplyCard, setOpenReplyCard] = useState<ReplyViewerState | null>(null);
+  const replyViewer = useRef<ReplyViewerState | null>(null);
+  const replyBatch = useRef(0);
+  const replyFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
   const [reviewExpanded, setReviewExpanded] = useState<string | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
@@ -174,13 +184,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   }, [agentId, at, cardVisible, restoredQueue]);
   const conversationDecisions = useDecisionsForAgent(cardVisible ? agentId : null, at, agentActivity?.lastActivityAt ?? null);
   const showContext = context !== null && preferences.showAnswerContext !== false;
+  // The viewer follows the stored reply text alone. The Answer queue can show a card
+  // without a cached context block, and hiding the context lines must not hide the entry.
+  const replyAvailable = (session?.replyText ?? "").trim().length > 0;
   // The queue screen keeps its own footer and header; the conversation line belongs to the card.
   const showConversationDecisions = cardVisible && !queue && showContext && conversationDecisions !== null && conversationDecisions.length > 0;
   const cardKey = focusCardKey(agentId, at);
+  const replyIdentity = session?.set ?? null;
+  replyViewer.current = openReplyCard;
   const decisionsOpen = showConversationDecisions && openDecisionsCard === cardKey;
-  // Do not carry an open modal across cards or let it reopen after its toggle disappears.
+  const replyOpen = openReplyCard !== null && openReplyCard.card === cardKey && openReplyCard.reply === replyIdentity;
+  // Do not carry an open modal across cards, let it reopen after its toggle disappears,
+  // or keep it showing when the same turn publishes a different reply.
   if (openDecisionsCard !== null && !decisionsOpen) setOpenDecisionsCard(null);
+  if (openReplyCard !== null && (!cardVisible || !replyAvailable || !replyOpen)) {
+    if (replyFocusTimer.current !== null) { clearTimeout(replyFocusTimer.current); replyFocusTimer.current = null; }
+    setOpenReplyCard(null);
+  }
   if (openQuestionPicker !== null && (!cardVisible || openQuestionPicker !== cardKey)) setOpenQuestionPicker(null);
+  // Ancestors cannot see this state; the queue asks this before its own shortcuts.
+  useEffect(() => {
+    if (!replyOpen) return;
+    openReplyViewers += 1;
+    return () => { openReplyViewers -= 1; };
+  }, [replyOpen]);
   // The card feeds the shared receipt store while it is open; the composer pin keeps
   // feeding it after the send. The store owns the single timer, not this card.
   const showAnswerReceipt = preferences.showAnswerReceipt !== false;
@@ -214,8 +241,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   );
 
   const root = useRef<HTMLElement | null>(null);
+  const replyEntry = useRef<HTMLElement | null>(null);
+  const replyEntryReply = useRef<OptionSession["set"] | null>(null);
   const mountedFocusKey = useRef(focusCardKey(agentId, at));
   mountedFocusKey.current = focusCardKey(agentId, at);
+  replyEntryReply.current = replyIdentity;
   const customInput = useRef<NativeTextInput | null>(null);
   const pendingCustomFocus = useRef(false);
   const customKeyHandler = useRef<(event: KeyboardEvent) => void>(() => {});
@@ -814,6 +844,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     context.plan ? t("answerCard.context.plan", { text: context.plan }) : null,
   ].filter((part): part is string => part !== null) : [];
   const turnLine = turnParts.length > 0 ? t("answerCard.context.turn", { parts: turnParts.join(" · ") }) : null;
+  // The reply is always stored on the session; the entry exists only while it has text.
+  // A desktop dialog stays readable; a phone sheet uses the full width.
+  const replyMaxWidth = Platform.OS === "web" && width >= 720 ? 720 : undefined;
   // Reserve one hint row so the card does not jump when the hint appears or clears.
   // A hint that needs a second line grows once, on purpose.
   const hintHeight = tokens.fs(16);
@@ -824,6 +857,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const focusStyle = (id: string) => Platform.OS === "web" ? {
     outlineStyle: focused === id ? "solid" : "none", outlineWidth: 2, outlineOffset: -2, outlineColor: tokens.accent,
   } as ViewStyle : undefined;
+  // One entry, two places: after the context lines when they are drawn, otherwise in the
+  // card header so a queue card without a cached context block still offers it.
+  const replyButton = <Pressable
+    ref={(node: View | null) => {
+      replyEntry.current = node as unknown as HTMLElement | null;
+      if (node) replyEntryReply.current = replyIdentity;
+    }}
+    {...focusProps("option-reply-open")}
+    testID="option-reply-open"
+    accessibilityRole="button"
+    accessibilityState={{ expanded: replyOpen }}
+    accessibilityHint={t("answerCard.replyViewer.title")}
+    onPress={() => {
+      if (!replyIdentity) return;
+      // A new open batch retires the previous close's pending focus callback.
+      if (replyFocusTimer.current !== null) { clearTimeout(replyFocusTimer.current); replyFocusTimer.current = null; }
+      replyBatch.current += 1;
+      setOpenQuestionPicker(null);
+      setOpenReplyCard({ card: cardKey, reply: replyIdentity, batch: replyBatch.current });
+    }}
+    style={[focusStyle("option-reply-open"), { alignSelf: "flex-start", justifyContent: "center", ...(compact || Platform.OS !== "web" ? { minHeight: 44 } : {}) }]}
+  >
+    <Text style={{ ...contextLine, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.replyViewer.open")}</Text>
+  </Pressable>;
   const focus = (testId: string) => {
     setTimeout(() => {
       const current = getOptionSessionAt(agentId, at);
@@ -1035,7 +1092,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     }
   };
   const handleCustomKey = (event: KeyboardEvent) => {
-    if (decisionsOpen || pickerOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+    if (replyOpen || decisionsOpen || pickerOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
     const current = getOptionSessionAt(agentId, at);
     if (current?.at !== at || current.activeQuestion !== index || !current.customOpen[index] || current.readOnly || current.sending) return;
     event.preventDefault(); event.stopPropagation();
@@ -1045,7 +1102,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const keyboardProps = Platform.OS === "web" ? {
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
-      if (decisionsOpen || pickerOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+      if (replyOpen || decisionsOpen || pickerOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const target = event.target as HTMLElement;
       if (isInlineLink(target) || target.closest?.("[data-answer-card-block]")?.hasAttribute?.("data-answer-card-block")) return;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
@@ -1278,8 +1335,32 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     setOpenQuestionPicker(null);
     if (Platform.OS === "web") setTimeout(focusPicker, 0);
   };
+  // Closing the viewer returns the caret to the line that opened it, but only while that
+  // same reply is still on the card and its entry is still attached and visible.
+  const dismissReplyViewer = () => {
+    if (replyFocusTimer.current !== null) { clearTimeout(replyFocusTimer.current); replyFocusTimer.current = null; }
+    setOpenReplyCard(null);
+  };
+  const closeReply = (batch: number) => {
+    const closed = replyViewer.current;
+    // A late close from an older viewer must not close the one opened after it.
+    if (!closed || closed.batch !== batch) return;
+    dismissReplyViewer();
+    if (Platform.OS !== "web") return;
+    const closedKey = closed.card;
+    const closedReply = closed.reply;
+    replyFocusTimer.current = setTimeout(() => {
+      replyFocusTimer.current = null;
+      if (mountedFocusKey.current !== closedKey || replyEntryReply.current !== closedReply) return;
+      const node = replyEntry.current;
+      if (!node || node.isConnected === false || typeof node.focus !== "function") return;
+      if (node.hidden === true) return;
+      if (typeof node.getClientRects === "function" && node.getClientRects().length === 0) return;
+      node.focus({ preventScroll: true });
+    }, 0);
+  };
   const onNavigationKey = (inPicker: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
-    if (navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
+    if (replyOpen || navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
       || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
     const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
     if (!step) return;
@@ -1451,6 +1532,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             </Text>
           </Pressable>
           {compact || !turnLine ? null : <Text testID="option-context-turn" style={contextLine} numberOfLines={2} ellipsizeMode="tail">{turnLine}</Text>}
+          {replyAvailable ? replyButton : null}
           {showConversationDecisions ? <ConversationDecisions
             key={cardKey}
             decisions={conversationDecisions}
@@ -1462,6 +1544,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             focusStyle={focusStyle("option-decisions-toggle")}
           /> : null}
         </View> : null}
+        {!showContext && replyAvailable ? <View testID="option-reply-entry">{replyButton}</View> : null}
         {queue
           ? <AnswerCardPendingPermission kind={queue.pendingPermission ?? null} openAgent={openAgent} tokens={tokens} t={t} />
           : <LiveAnswerCardPendingPermission agentId={agentId} serverId={serverId} openAgent={openAgent} tokens={tokens} t={t} />}
@@ -1480,7 +1563,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               accessibilityState={{ expanded: pickerOpen, disabled: navigationDisabled }}
               accessibilityLabel={isAnswered(index) ? t("answerCard.questionPositionAnswered", { position: positionLabel(index) }) : positionLabel(index)}
               accessibilityHint={t("answerCard.jumpToQuestion")} disabled={navigationDisabled}
-              onPress={() => { if (!navigationDisabled) setOpenQuestionPicker(cardKey); }}
+              onPress={() => { if (!navigationDisabled) { dismissReplyViewer(); setOpenQuestionPicker(cardKey); } }}
               style={[{ ...stepStyle, flexDirection: "row", gap: 4, backgroundColor: fills.questionPicker }, focusStyle(pickerId)]}
             >
               <Text style={{ ...label, fontWeight: "700" }} testID="option-question-position">
@@ -1516,8 +1599,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             <Text style={{ ...muted, textDecorationLine: "underline" }}>{t("answerCard.introDismiss")}</Text>
           </Pressable>
         </View> : null}
-        {pickerOpen ? <Modal title={t("answerCard.jumpToQuestion")} open={pickerOpen} onOpenChange={open => { if (!open) closePicker(); }}>
+        {pickerOpen && !replyOpen ? <Modal title={t("answerCard.jumpToQuestion")} open={pickerOpen} onOpenChange={open => { if (!open) closePicker(); }}>
           <Modal.Content>{renderQuestionTabs(true)}</Modal.Content>
+        </Modal> : null}
+        {/* Mounted only while open: a long reply is not rendered on every card redraw. */}
+        {replyOpen && replyAvailable && !pickerOpen && openReplyCard !== null ? <Modal title={t("answerCard.replyViewer.title")} open={replyOpen} onOpenChange={open => { if (!open) closeReply(openReplyCard.batch); }}>
+          <Modal.Content>
+            <View testID="option-reply-body" style={{ width: "100%", alignSelf: "center", ...(replyMaxWidth ? { maxWidth: replyMaxWidth } : {}) }}>
+              <Markdown>{session.replyText}</Markdown>
+            </View>
+          </Modal.Content>
         </Modal> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
         {pinnedBody && !readOnly ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}
@@ -1562,7 +1653,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   });
   const noteDisabled = runningBlocked || session.sending || !postSend?.note.trim();
   return (
-    <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly && !followupAvailable && !queued }} style={{ marginTop: !queue && surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, ...(cappedPopover ? { maxHeight: compactSheet ? compactCardMaxHeight(height) : popoverCardMaxHeight(height), overflow: "hidden" } : {}), ...(queue || docked ? { flex: 1, minHeight: 0, overflow: "hidden" } : {}) }}>
+    <View {...keyboardProps} testID="option-card" style={{ marginTop: !queue && surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, ...(cappedPopover ? { maxHeight: compactSheet ? compactCardMaxHeight(height) : popoverCardMaxHeight(height), overflow: "hidden" } : {}), ...(queue || docked ? { flex: 1, minHeight: 0, overflow: "hidden" } : {}) }}>
       {onDock ? <Pressable testID="option-dock" accessibilityRole="button" onPress={onDock} style={{ alignSelf: "flex-end", justifyContent: "center", minHeight: 36, paddingHorizontal: 12 }}>
         <Text style={{ ...muted, color: tokens.accent }}>{t("answerCard.dockToSide")}</Text>
       </Pressable> : null}

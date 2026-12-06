@@ -214,6 +214,10 @@
       "expand": "メッセージ全体を表示",
       "collapse": "メッセージを折りたたむ"
     },
+    "replyViewer": {
+      "open": "このターンの返信を読む",
+      "title": "このターンの返信"
+    },
     "receiptSent": "送信済み",
     "receiptPickedUp": "受け取りました · {{time}}",
     "receiptQuiet": "10 分間新しい動きがありません",
