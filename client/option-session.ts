@@ -404,7 +404,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       ...(draft.pendingSendText !== undefined ? { sentText: draft.pendingSendText } : {}),
       ...(draft.pendingSendAt !== undefined ? { sentAt: draft.pendingSendAt } : {}),
       ...(draft.pendingSendMessageId ? { sentMessageId: draft.pendingSendMessageId } : {}),
-      sentReview: draft.pendingSendReview,
+      sentReview: restoredPhase === "sending" || restoredPhase === "queued" ? draft.pendingSendReview : undefined,
       ...(draft.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
       ...(snapshotChoices ? { sentChoices: snapshotChoices } : {}),
       ...(restoredPhase === "sending" || restoredPhase === "queued" ? { restoredSendCheck: true } : {}),
