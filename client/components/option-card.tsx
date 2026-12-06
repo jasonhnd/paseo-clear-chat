@@ -6,7 +6,7 @@ import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
-import { closeAnswerFollowup, composerQueueAgent, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, withdrawQueuedAnswer } from "../option-session";
+import { closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, withdrawQueuedAnswer } from "../option-session";
 import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
@@ -157,9 +157,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
-  // The card and the question the reader asked to dismiss; "Not options" asks once in place
-  // before a second press closes the card for good.
-  const [dismissConfirm, setDismissConfirm] = useState<{ key: string; index: number } | null>(null);
+  // The card, the question and the reply the reader asked to dismiss; "Not options" asks once
+  // in place before a second press closes the card for good. The question-set object and the
+  // newest-reply marker pin the confirmation to what was on screen when it opened: a replaced
+  // set or a newer reply must not inherit an armed "Yes, close".
+  const [dismissConfirm, setDismissConfirm] = useState<{ key: string; index: number; set: OptionSession["set"]; latestReply: number | null } | null>(null);
   // A queue card stays on screen while its agent runs. Hosts that can queue an answer
   // keep the card; older hosts show the waiting reason instead of dropping it.
   // Only the open popover can keep an earlier editable card after the latest reply changes.
@@ -675,6 +677,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     readOnlyTransition.current?.();
     clearScrollSpace();
   }, []);
+  // A pending confirmation is valid only for the card, question, question set and newest reply
+  // it was opened on. Clear it before the early return: a card that hides and comes back must
+  // not re-arm "Yes, close".
+  if (dismissConfirm !== null) {
+    const stale = !session || !cardVisible || session.at !== at
+      || dismissConfirm.key !== cardKey || dismissConfirm.index !== index
+      || dismissConfirm.set !== session.set || dismissConfirm.latestReply !== latestAssistantReplyAt(agentId);
+    if (stale) setDismissConfirm(null);
+  }
   if (!session || !cardVisible) return null;
 
   const question = session.set.questions[index]!;
@@ -749,9 +760,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
   const disabled = readOnly || session.sending || session.sendState === "sending" || runningBlocked || !!blocked || holding || queued;
   const dismissAvailable = !postSend && !readOnly && !session.sending && session.sendState !== "sending" && !holding && !queued;
-  // A pending confirmation belongs to one card and one question. Switching either, or a card
-  // that stops offering the button, must not leave "Yes, close" armed somewhere else.
-  const dismissConfirmOpen = dismissAvailable && dismissConfirm?.key === cardKey && dismissConfirm.index === index;
+  // A pending confirmation belongs to one card, one question and the reply that was newest
+  // when it opened. Switching any of them, or a card that stops offering the button, must not
+  // leave "Yes, close" armed somewhere else.
+  const dismissConfirmOpen = dismissAvailable && dismissConfirm?.key === cardKey && dismissConfirm.index === index
+    && dismissConfirm.set === session.set && dismissConfirm.latestReply === latestAssistantReplyAt(agentId);
   if (dismissConfirm !== null && !dismissConfirmOpen) setDismissConfirm(null);
   const questionCount = session.set.questions.length;
   const longStepper = questionCount > 3;
@@ -859,9 +872,18 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       revealPopoverRow(node);
     }, 0);
   };
+  const dismissConfirmStillValid = (pending: NonNullable<typeof dismissConfirm>) => {
+    const current = getOptionSessionAt(agentId, at);
+    return !!current && current.at === at && pending.key === cardKey
+      && current.activeQuestion === pending.index && current.set === pending.set
+      && pending.latestReply === latestAssistantReplyAt(agentId)
+      && !current.dismissed && !current.superseded && !current.readOnly && !current.postSend
+      && !current.sending && current.sendState !== "sending" && current.holdUntil === null && current.sendState !== "queued";
+  };
   const openDismissConfirm = () => {
-    if (getOptionSessionAt(agentId, at)?.at !== at) return;
-    setDismissConfirm({ key: cardKey, index });
+    const current = getOptionSessionAt(agentId, at);
+    if (!current || current.at !== at) return;
+    setDismissConfirm({ key: cardKey, index, set: current.set, latestReply: latestAssistantReplyAt(agentId) });
     focusDismissControl("option-dismiss-yes");
   };
   const cancelDismissConfirm = () => {
@@ -869,8 +891,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     focusDismissControl("option-dismiss");
   };
   const closeDismissedCard = () => {
+    const pending = dismissConfirm;
     setDismissConfirm(null);
-    if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at);
+    // Re-check against the live card right before closing: a reply or question set that
+    // replaced this one while the confirmation was open must not be dismissed by stale arming.
+    if (!pending || !dismissConfirmStillValid(pending)) return;
+    dismiss(agentId, at);
   };
   const prepareQuestionSwitch = () => {
     if (Platform.OS !== "web") return;
@@ -1081,11 +1107,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const keyboardProps = Platform.OS === "web" ? {
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
-      if (decisionsOpen || pickerOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+      // The question picker (and the decisions popover) own Escape while they are open.
+      if (decisionsOpen || pickerOpen) return;
+      // A pending dismissal owns Escape anywhere in the card, not only on the confirmation row.
+      if (dismissConfirmOpen && event.key === "Escape") {
+        event.preventDefault(); event.stopPropagation();
+        cancelDismissConfirm();
+        return;
+      }
+      if (disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const target = event.target as HTMLElement;
       if (isInlineLink(target) || target.closest?.("[data-answer-card-block]")?.hasAttribute?.("data-answer-card-block")) return;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
       if (event.key.length === 1 && (/^[a-h]$/i.test(event.key) || event.key.toUpperCase() === customLetter)) {
+        // While "Yes, close" is asking, letters must not answer, advance or open the Other field.
+        if (dismissConfirmOpen) return;
         // A held letter key repeats keydown; one physical press must tick once, not toggle back.
         if (event.repeat) return;
         if (target.isContentEditable || target.closest("input, textarea")) return;
@@ -1482,13 +1518,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {dismissAvailable ? (dismissConfirmOpen ? <View
             testID="option-dismiss-confirm"
             accessibilityLiveRegion="polite"
-            {...(Platform.OS === "web" ? { onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
-              if (event.key !== "Escape") return;
-              event.preventDefault();
-              event.stopPropagation();
-              cancelDismissConfirm();
-            } } : {})}
-            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginLeft: "auto", minHeight: 44 }}
+            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginLeft: "auto", minWidth: 0, maxWidth: "100%", flexShrink: 1, minHeight: 44 }}
           >
             <Text style={muted}>{t("answerCard.dismissConfirm")}</Text>
             <Pressable {...focusProps("option-dismiss-yes")} testID="option-dismiss-yes" accessibilityRole="button"

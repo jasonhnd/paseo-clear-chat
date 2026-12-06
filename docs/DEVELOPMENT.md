@@ -66,11 +66,13 @@ The narrow web sheet scrolls the question body and keeps Send, Send answered, an
 
 Saved replies still insert at the conversation composer's cursor. In the floating panel, the insert closes the panel and reveals the draft without sending it or changing the card's answers.
 
+**Not options** asks first: the first press replaces the footer button with **Yes, close** and **Cancel** in place. Escape or **Cancel** returns to the same card, question, choice and draft; only **Yes, close** dismisses it.
+
 Answered cards keep full opacity and show **Answered · read-only** without Send. Their choice rows expose the same letter and plain-text name as before sending, with the saved selection state and no row press handler. The muted text token keeps the host color if it reaches 4.5:1 on all composited answer-card surfaces, including the web-only read-only body layer, native and web rows, and each follow-up card fill, including the light ended card. Otherwise it uses the accent search to blend toward the host foreground or, if that cannot pass, toward black or white. Popover scroll fades use the measured backdrop when available and the host base surface otherwise.
 
 ## Newer questions in the composer panel
 
-The composer pill's label still tracks the newest available card. Opening the panel keeps that card in view. If a newer one becomes available, **A newer question is waiting · Show it** switches to the latest card without clearing the earlier draft. An ended card still uses its read-only presentation. A successful send or **Not options** closes the panel when another card is available, and reopening starts with the newest card. On a host that cannot queue messages, an editable card is still hidden while the agent runs; on a host that can, see “Queueing an answer during a running turn” below.
+The composer pill's label still tracks the newest available card. Opening the panel keeps that card in view. If a newer one becomes available, **A newer question is waiting · Show it** switches to the latest card without clearing the earlier draft. An ended card still uses its read-only presentation. A successful send closes the panel when another card is available, and reopening starts with the newest card; **Not options** asks once (see above) before it closes the panel. On a host that cannot queue messages, an editable card is still hidden while the agent runs; on a host that can, see “Queueing an answer during a running turn” below.
 
 ## Following up on a sent answer
 
