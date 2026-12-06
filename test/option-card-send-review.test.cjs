@@ -613,7 +613,7 @@ test("a read-only card has no review line", async t => {
   assert.equal(byId(h, tree, "option-send-review"), undefined);
 });
 
-test("a queued card hides the review while it waits", async t => {
+test("a queued card shows the frozen review while it waits", async t => {
   const { h, s, draw } = cardFixture(t);
   const queued = [];
   const handle = {
@@ -631,7 +631,12 @@ test("a queued card hides the review while it waits", async t => {
   assert.equal(s.getOptionSessionAt("a", 10).sendState, "queued", "precondition: the answer waits in the host queue");
   assert.equal(queued[0].text, "1A");
   const tree = draw();
-  assert.equal(byId(h, tree, "option-send-review"), undefined);
+  const line = byId(h, tree, "option-queued-review");
+  assert.ok(line, "the queued card keeps the answer line");
+  assert.equal(h.text(line), "Queued: Q1 A Server");
+  assert.equal(byId(h, tree, "option-note-add"), undefined);
+  assert.equal(byId(h, tree, "option-note-input"), undefined);
+  assert.equal(byId(h, tree, "option-send"), undefined);
 });
 
 test("every locale names the review line, its partial line, and the expand state", () => {
