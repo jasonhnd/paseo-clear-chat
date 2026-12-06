@@ -155,7 +155,7 @@
     "missing": "質問 {{question}} を選択して送信",
     "sendAnswered": "回答済みを送信（{{chosen}}/{{total}}）",
     "sendReview": "送信予定：{{answers}}",
-    "sendReviewQueued": "キュー済み：{{answers}}",
+    "sendReviewQueued": "送信予約済み：{{answers}}",
     "sendReviewPartial": "回答済みを送信：{{answers}}",
     "sendReviewExpand": "すべての回答を表示",
     "sendReviewCollapse": "回答を折りたたむ",
