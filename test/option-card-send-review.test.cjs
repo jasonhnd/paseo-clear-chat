@@ -247,7 +247,7 @@ test("a partial send with an unconfirmed draft names only what leaves", async t 
     "the unconfirmed draft is not part of what a partial send carries");
   assert.equal(byId(h, tree, "option-send-review-partial"), undefined, "there is only one sendable result");
   assert.doesNotMatch(h.text(byId(h, tree, "option-send-review")), /Kyoto|Q2/);
-  assert.equal(h.text(byId(h, tree, "option-partial-note")), "Not answered: Q2, Q3");
+  assert.equal(h.text(byId(h, tree, "option-partial-note")), "Not answered: Q2–Q4");
   byId(h, tree, "option-send-answered").props.onPress();
   await flush();
   assert.deepEqual(sent, ["1A"], "the message carries exactly the previewed answer");
