@@ -42,7 +42,7 @@ const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0]
 const settle = () => new Promise(resolve => setImmediate(resolve));
 // Let the card's zero-delay focus callback run even when setImmediate wins the race.
 const settleFocus = async () => { await settle(); await new Promise(resolve => setTimeout(resolve, 5)); };
-const otherReply = ["A second answer arrives.", "", "1) Which replacement?", "A Keep the old", "B Take the new"].join("\n");
+const otherReply = ["1) Which replacement?", "A Keep the old", "B Take the new"].join("\n");
 const arrow = () => ({
   key: "ArrowRight",
   nativeEvent: {},
@@ -317,10 +317,16 @@ test("replacing the reply at the same time closes the viewer instead of swapping
   assert.ok(f.h.text(f.one("option-card", tree)).includes("Which replacement?"), "the replacement card is not drawn");
 });
 
-test("another visible card does not inherit the open viewer", t => {
+test("another visible card does not inherit the open viewer", async t => {
   const f = fixture(t, { reply: replyText });
+  // Two cards on screen: the first has been answered (read only) and the second is the
+  // latest reply. Both stay mounted, so switching between them must not carry the viewer.
   f.session.publishAssistantReply("a", { at: 21, text: otherReply });
-  f.press("option-reply-open");
+  f.session.publishUserMessage("a", 22, "1A");
+  await settle();
+  const first = f.drawAt(20);
+  assert.ok(f.one("option-card", first), "the first card is not visible");
+  f.press("option-reply-open", first);
   assert.ok(f.one("option-reply-body"));
   const tree = f.drawAt(21);
   assert.ok(f.one("option-card", tree), "the second card is not visible");
