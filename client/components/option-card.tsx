@@ -920,8 +920,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       scrollTop: scroller.scrollTop,
     };
   };
-  // The switch and each row's reveal belong to this card only: the stored identity makes a
-  // new card, a replacement reply or another question start from the expanded default.
+  // Both live in this component, never in settings: the stored card identity makes a new
+  // card or a replacement reply start expanded, and a reveal also carries the question visit.
   const toggleTitlesOnly = () => {
     if (!session) return;
     captureScrollAnchor("option-titles-toggle");
