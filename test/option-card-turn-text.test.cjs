@@ -40,6 +40,8 @@ const fourQuestions = [
 
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const settle = () => new Promise(resolve => setImmediate(resolve));
+// Let the card's zero-delay focus callback run even when setImmediate wins the race.
+const settleFocus = async () => { await settle(); await new Promise(resolve => setTimeout(resolve, 5)); };
 const otherReply = ["A second answer arrives.", "", "1) Which replacement?", "A Keep the old", "B Take the new"].join("\n");
 const arrow = () => ({
   key: "ArrowRight",
@@ -185,7 +187,7 @@ test("closing the viewer keeps the choices, the current question and the draft",
   modal.props.onOpenChange(false);
   const tree = f.drawAt();
   assert.equal(f.one("option-reply-body", tree), undefined, "the viewer stays mounted after closing");
-  await settle();
+  await settleFocus();
   assert.equal(focusCalls, 1, "focus did not return to the entry");
   const after = f.current();
   assert.deepEqual(after.choices, before.choices);
@@ -340,12 +342,12 @@ test("closing does not focus an entry that is gone or hidden", async t => {
   f.press("option-reply-open");
   f.one("option-reply-open").props.ref({ isConnected: false, focus: () => { focusCalls += 1; } });
   close();
-  await settle();
+  await settleFocus();
   assert.equal(focusCalls, 0, "focus moved to a detached entry");
   f.press("option-reply-open");
   f.one("option-reply-open").props.ref({ isConnected: true, hidden: true, focus: () => { focusCalls += 1; } });
   close();
-  await settle();
+  await settleFocus();
   assert.equal(focusCalls, 0, "focus moved to a hidden entry");
 });
 
@@ -358,7 +360,7 @@ test("a reply replaced before the focus callback runs keeps the caret where it i
   modal.props.onOpenChange(false);
   f.session.publishAssistantReply("a", { at: f.at, text: otherReply }, true);
   f.drawAt();
-  await settle();
+  await settleFocus();
   assert.equal(focusCalls, 0, "the old close focused the entry of a different reply");
 });
 
@@ -371,7 +373,7 @@ test("reopening cancels the old close callback and a stale close cannot close th
   first.props.onOpenChange(false);
   f.press("option-reply-open");
   assert.ok(f.one("option-reply-body"), "the viewer did not reopen");
-  await settle();
+  await settleFocus();
   assert.equal(focusCalls, 0, "the old close callback focused while the viewer was open again");
   // A late close from the first modal must not close the viewer opened after it.
   first.props.onOpenChange(false);
@@ -380,7 +382,7 @@ test("reopening cancels the old close callback and a stale close cannot close th
   const second = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];
   second.props.onOpenChange(false);
   f.drawAt();
-  await settle();
+  await settleFocus();
   assert.equal(focusCalls, 1);
 });
 
