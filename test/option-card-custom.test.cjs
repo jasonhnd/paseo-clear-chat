@@ -37,23 +37,25 @@ test("the extra row follows every set of original letters, including gaps and H"
   }
 });
 
-test("confirmed custom tab labels use nine Unicode code points and preserve ordinary tabs", t => {
+test("confirmed custom answers mark their numbered tab without expanding it", t => {
   const reply = "1) First?\nA One\nB Two\n\n2) Second?\nA Yes\nB No\n\nReply: A";
   const { h, s, draw } = fixture(t, reply);
-  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 · First");
-  for (const [value, expected] of [["😀一二三四五六七八", "✓ 😀一二三四五六七八"], ["😀一二三四五六七八九", "✓ 😀一二三四五六七八…"], ["a\nb", "✓ a b"]]) {
+  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1");
+  for (const value of ["😀一二三四五六七八", "😀一二三四五六七八九", "a\nb"]) {
     s.setActiveQuestion("a", 0);
     s.openCustom("a", 0);
     s.setCustomDraft("a", 0, value);
     assert.equal(s.confirmCustom("a", 0), "confirmed");
     s.setActiveQuestion("a", 0);
-    assert.equal(h.text(byId(h, draw(), "option-question-0")), expected);
+    const tree = draw();
+    assert.equal(h.text(byId(h, tree, "option-question-0")), "Q1 ✓");
+    assert.equal(byId(h, tree, "option-custom-input").props.value, value);
     s.setActiveQuestion("a", 1);
-    assert.equal(h.text(byId(h, draw(), "option-question-0")), expected);
-    assert.equal(h.text(byId(h, draw(), "option-question-1")), "Q2 · Second");
+    assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 ✓");
+    assert.equal(h.text(byId(h, draw(), "option-question-1")), "Q2");
   }
   s.choose("a", 0, "B");
-  assert.equal(h.text(byId(h, draw(), "option-question-0")), "✓ Two");
+  assert.equal(h.text(byId(h, draw(), "option-question-0")), "Q1 ✓");
 });
 
 test("all three locales contain the approved labels", () => {
@@ -221,24 +223,44 @@ test("custom text growth animates to its cap and then stays inside the field", t
   const never = new Promise(() => {});
   const animation = name => ({ animate(frames, options) { calls.push({ name, frames, options }); return { finished: never, cancel() {} }; } });
   const scroller = { style: {}, scrollTop: 100, clientHeight: 500, scrollHeight: 1200, addEventListener() {}, removeEventListener() {} };
-  const inputNode = { style: {}, addEventListener() {}, removeEventListener() {}, getBoundingClientRect: () => ({ height: expanded ? 72 : 44 }), ...animation("input") };
-  const row = { style: {}, getBoundingClientRect: () => ({ height: expanded ? 148 : 120 }), ...animation("row") };
-  const card = { style: {}, closest: () => scroller, querySelector: selector => selector.includes("option-row-C") ? row : selector.includes("option-custom-input") ? inputNode : null, getBoundingClientRect: () => ({ height: expanded ? 578 : 550 }), ...animation("card") };
+  const inputNode = { style: {}, addEventListener() {}, removeEventListener() {}, getBoundingClientRect: () => ({ height: expanded ? 144 : 44 }), ...animation("input") };
+  const row = { style: {}, getBoundingClientRect: () => ({ height: expanded ? 220 : 120 }), ...animation("row") };
+  const card = { style: {}, closest: () => scroller, querySelector: selector => selector.includes("option-row-C") ? row : selector.includes("option-custom-input") ? inputNode : null, getBoundingClientRect: () => ({ height: expanded ? 650 : 550 }), ...animation("card") };
   let tree = draw(); byId(h, tree, "option-card").props.ref(card);
   let input = byId(h, tree, "option-custom-input"); input.props.ref(inputNode);
   assert.equal(input.props.numberOfLines, 1);
   assert.ok(input.props.style[0].minHeight >= 44);
-  input.props.onContentSizeChange({ nativeEvent: { contentSize: { height: 100 } } });
+  input.props.onContentSizeChange({ nativeEvent: { contentSize: { height: 200 } } });
   expanded = true; tree = draw(); input = byId(h, tree, "option-custom-input");
-  assert.equal(input.props.style[0].height, 72);
+  assert.equal(input.props.style[0].height, 144);
   assert.ok(calls.some(call => call.name === "input" && call.options.duration === 120));
   assert.ok(calls.some(call => call.name === "card" && call.options.duration === 180));
   calls = [];
-  input.props.onContentSizeChange({ nativeEvent: { contentSize: { height: 150 } } });
+  input.props.onContentSizeChange({ nativeEvent: { contentSize: { height: 250 } } });
   tree = draw();
-  assert.equal(byId(h, tree, "option-custom-input").props.style[0].height, 72);
+  assert.equal(byId(h, tree, "option-custom-input").props.style[0].height, 144);
   assert.equal(calls.length, 0, "growth past the cap does not move the card");
   byId(h, tree, "option-custom-input").props.ref(null);
+});
+
+test("the Other input fits six lines at a larger text size and still stops growing", t => {
+  const h = createToolHarness("web", { width: 390, height: 844, agents: { a: { status: "idle" } }, preferences: { textScale: 1.35 } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const Card = h.load("client/components/option-card.tsx").OptionCard;
+  s.publishAssistantReply("a", { at: 10, text: twoQuestions });
+  s.openCustom("a", 0);
+  const draw = () => h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface: "popover", compact: true } });
+  const input = () => byId(h, draw(), "option-custom-input");
+  const style = input().props.style[0];
+  const resize = height => input().props.onContentSizeChange({ nativeEvent: { contentSize: { height } } });
+  assert.equal(style.lineHeight, h.tokens.fs(20));
+  assert.equal((style.maxHeight - 2 * style.paddingVertical) / style.lineHeight, 6);
+  assert.equal(style.height, style.minHeight);
+  resize(150);
+  assert.equal(input().props.style[0].height, 150);
+  resize(1000);
+  assert.equal(input().props.style[0].height, style.maxHeight);
 });
 
 test("opening leaves enough animation time for the observed 150 ms frame window", t => {
@@ -287,7 +309,7 @@ for (const reduced of [false, true]) {
     input.props.onContentSizeChange({ nativeEvent: { contentSize: { height: 100 } } });
     h.flushEffects();
     tree = draw(); h.flushEffects();
-    assert.equal(byId(h, tree, "option-custom-input").props.style[0].height, 72);
+    assert.equal(byId(h, tree, "option-custom-input").props.style[0].height, 100);
     h.unmount();
     assert.equal(card.style.height, "auto", "restore the original height, not the opening lock");
     assert.equal(card.style.overflow, "visible");

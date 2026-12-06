@@ -1,3 +1,5 @@
+import type { Translate } from "./translation";
+
 /**
  * How long an answer card has waited for an answer, measured from the reply that
  * asked the questions. The reply timestamp is the only clock the card owns; a
@@ -20,6 +22,16 @@ export function waitAge(at: number, now = Date.now()): WaitAge | null {
   if (elapsed < 3_600_000) return { unit: "minutes", value: Math.floor(elapsed / 60_000) };
   if (elapsed < 86_400_000) return { unit: "hours", value: Math.floor(elapsed / 3_600_000) };
   return { unit: "days", value: Math.floor(elapsed / 86_400_000) };
+}
+
+/** The waiting lists share the same age calculation, with shorter labels in the queue. */
+export function formatWaitText(t: Translate, at: number, now: number, compact = false): string | null {
+  const age = waitAge(at, now);
+  if (!age) return null;
+  if (age.unit === "lessThanMinute") return t(compact ? "answerQueue.waitLessThanMinute" : "answerCard.waitedLessThanMinute");
+  if (age.unit === "minutes") return t(compact ? "answerQueue.waitMinutes" : "answerCard.waitedMinutes", { minutes: age.value });
+  if (age.unit === "hours") return t(compact ? "answerQueue.waitHours" : "answerCard.waitedHours", { hours: age.value });
+  return t(compact ? "answerQueue.waitDays" : "answerCard.waitedDays", { days: age.value });
 }
 
 /** True once the card has waited 30 minutes or longer. */

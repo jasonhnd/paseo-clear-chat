@@ -8,6 +8,7 @@ const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
 const rules = tsModules.load(join(repositoryRoot, "shared/unanswered-questions.ts"));
+const { pendingApprovalFrom } = tsModules.load(join(repositoryRoot, "shared/pending-approvals.ts"));
 const serverModule = tsModules.load(join(repositoryRoot, "server/unanswered-questions.ts"));
 const feedModule = tsModules.load(join(repositoryRoot, "client/my-messages-unanswered-feed.ts"));
 const badgesModule = tsModules.load(join(repositoryRoot, "client/unanswered-badges.ts"));
@@ -462,6 +463,65 @@ test("a read that fails is named as unchecked, never guessed as answered", async
   const answer = await handler({}, { paseo });
   assert.deepEqual(answer.rows, []);
   assert.deepEqual(answer.unchecked.map(row => row.agentId), ["agent-a", "agent-b"]);
+});
+
+test("a recheck bypasses the full answer cache and reads only eligible requested timelines", async () => {
+  const pages = new Map([
+    ["already-checked", tail([assistantRow(SINGLE, NOW - HOUR)])],
+    ["retry", tail([], { error: "timeline unavailable" })],
+  ]);
+  const paseo = fakePaseo([
+    conversation("already-checked"),
+    conversation("retry"),
+    conversation("old", { updatedAt: iso(NOW - 8 * DAY), lastUserMessageAt: iso(NOW - 8 * DAY) }),
+    conversation("running", { status: "running" }),
+    conversation("archived", { archivedAt: iso(NOW - DAY) }),
+  ], pages);
+  const handler = unansweredHandler({ now: () => NOW });
+  const full = await handler({}, { paseo });
+  assert.deepEqual(full.unchecked.map(row => row.agentId), ["retry"]);
+  pages.set("retry", tail([assistantRow(TWO, NOW - HOUR)]));
+  paseo.reads.length = 0;
+
+  const input = rules.historyUnansweredRpc.input.parse({
+    recheckAgentIds: ["retry", "retry", "old", "running", "archived", "missing"],
+  });
+  const rechecked = await handler(input, { paseo });
+  assert.deepEqual(paseo.reads.map(read => read.id), ["retry"]);
+  assert.deepEqual(rechecked.listedConversations, ["retry"]);
+  assert.deepEqual(rechecked.checkedConversations, ["retry"]);
+  assert.deepEqual(rechecked.rows.map(row => row.agentId), ["retry"]);
+  assert.deepEqual(rechecked.unchecked, []);
+  assert.equal(rechecked.permissions, undefined, "approvals are not part of the recheck");
+
+  assert.deepEqual((await handler({}, { paseo })).rows.map(row => row.agentId), ["already-checked", "retry"],
+    "a later full poll neither reuses the old unchecked list nor treats the subset as a full answer");
+});
+
+test("an empty recheck does not list the directory or touch any timeline", async () => {
+  const paseo = fakePaseo([conversation("agent-a")], new Map());
+  paseo.agents.list = async () => assert.fail("an empty recheck must not list");
+  const answer = await unansweredHandler({ now: () => NOW, cache: false })({ recheckAgentIds: [] }, { paseo });
+  assert.deepEqual(answer.rows, []);
+  assert.deepEqual(answer.unchecked, []);
+  assert.deepEqual(paseo.reads, []);
+});
+
+test("a recheck uses the recent scan's per-read cap and leaves a timed-out target unchecked", async () => {
+  const clock = createVirtualClock(NOW);
+  let release;
+  const paseo = fakePaseo([conversation("retry"), conversation("other")], new Map([
+    ["retry", () => new Promise(resolve => { release = resolve; })],
+  ]));
+  const handler = unansweredHandler({ now: clock.now, timers: clock, cache: false });
+  const pending = handler({ recheckAgentIds: ["retry"] }, { paseo });
+  await flush();
+  assert.deepEqual(paseo.reads.map(read => read.id), ["retry"]);
+  const answer = await clock.drive(pending);
+  assert.deepEqual(answer.unchecked, [{ agentId: "retry", title: "retry" }]);
+  assert.equal(answer.readMs, rules.UNANSWERED_READ_CAP_MS);
+  release(tail([]));
+  await flush();
 });
 
 test("a read past the deadline is cut off and named unchecked", async () => {
@@ -1113,6 +1173,43 @@ test("the page block reads the shared badge store and opens no second poll", asy
   session.stop();
 });
 
+test("the shared feed waits for its first answer and routes the recheck through the badge store", async t => {
+  const targets = [{ agentId: ROW.agentId, title: ROW.title }];
+  let resolveFirst;
+  const first = new Promise(resolve => { resolveFirst = resolve; });
+  const calls = [];
+  const stopStore = badgesModule.startUnansweredBadges({
+    request: async input => {
+      calls.push(input);
+      if (!input) return first;
+      return unansweredResult([ROW], { checkedConversations: [ROW.agentId] });
+    },
+    isEnabled: () => true,
+    subscribeEnabled: () => () => {},
+    timers: { set() { return 1; }, clear() {} },
+    isDocumentVisible: () => true,
+    subscribeVisibility: () => () => {},
+  });
+  t.after(stopStore);
+  const feed = feedModule.createMyMessagesUnansweredFeed(async () => {
+    assert.fail("the page must not open its fallback source");
+  });
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  t.after(session.stop);
+  assert.equal(published.at(-1).status, "reading");
+  resolveFirst(unansweredResult([], { unchecked: targets }));
+  await badgesModule.unansweredBadgesReady();
+  assert.equal(published.at(-1).status, "ready");
+  assert.deepEqual(published.at(-1).unchecked, targets);
+
+  await feed.recheckUnchecked([ROW.agentId]);
+  assert.deepEqual(calls, [undefined, { recheckAgentIds: [ROW.agentId] }]);
+  assert.deepEqual(published.at(-1).rows, [ROW]);
+  assert.deepEqual(published.at(-1).unchecked, []);
+  assert.equal(published.at(-1).stale, false);
+});
+
 // ---------------------------------------------------------------------------
 // The screen block.
 // ---------------------------------------------------------------------------
@@ -1180,11 +1277,11 @@ function staticFeed(snapshot) {
 function screenFixture(t, options = {}) {
   const {
     locale = "en", compact = false, unanswered = async () => unansweredResult([]),
-    preferences = {}, realTheme = false, navigation,
+    preferences = {}, realTheme = false, navigation, approvalAgents, clientHost,
   } = options;
   const registered = [];
   const paseo = {
-    agents: {
+    agents: approvalAgents ?? {
       ref: () => ({ timeline: { async refetch() { return { entries: [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null }; } } }),
     },
   };
@@ -1196,11 +1293,12 @@ function screenFixture(t, options = {}) {
       days: async () => daysResult(),
       day: async () => ({ rows: [], counted: [], directoryPartial: false, fromCache: 0 }),
       search: async () => ({ total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false }),
-      unanswered: async () => unanswered(),
+      unanswered: async input => unanswered(input),
     },
     preferences: { ...BASE_PREFERENCES, ...preferences },
     storeRedraw: true,
   };
+  if (clientHost) harnessOptions.mountClient = false;
   if (realTheme) {
     harnessOptions.themeTokens = true;
     harnessOptions.themeColors = DARK_THEME;
@@ -1221,10 +1319,20 @@ function screenFixture(t, options = {}) {
     clock.setMyMessagesTimers(null);
   });
   const screens = new Map();
-  const stop = h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen({
+  const registrationHost = {
     addScreen(screen) { screens.set(screen.id, screen); registered.push(screen); return () => {}; },
     addSidebarHeaderItem: () => () => {},
-  });
+  };
+  const stop = clientHost
+    ? h.load("index.client.tsx").default({
+      ...registrationHost,
+      i18n: h.translations.runtime,
+      paseo,
+      rpc: (_, input) => unanswered(input),
+      addSettingsScreen() {},
+      ...clientHost,
+    })
+    : h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen(registrationHost);
   t.after(stop);
   const screen = [...screens.values()][0];
   const draw = () => h.draw({
@@ -1278,7 +1386,7 @@ test("pressing a row opens its conversation with the host id", async t => {
   assert.deepEqual(opened, [{ agentId: "agent-0", serverId: "host" }]);
 });
 
-test("approval rows show safe tool names and wait times, and only open their conversation", async t => {
+test("untyped approval rows show generic labels and wait times, and only open their conversation", async t => {
   const opened = [];
   const approvals = [
     { agentId: "agent-0", title: "Conversation 0", workspaceId: "w1", toolName: "Shell", since: NOW - 18 * MINUTE,
@@ -1293,7 +1401,8 @@ test("approval rows show safe tool names and wait times, and only open their con
   assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-toggle")), /Waiting for you \(2\)/);
   assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1, "questions still have their own row");
   const [known, fallback] = fixture.all(tree, "my-messages-unanswered-approval");
-  assert.match(fixture.h.text(known), /Approval needed · Shell/);
+  assert.match(fixture.h.text(known), /Approval needed/);
+  assert.doesNotMatch(fixture.h.text(known), /Shell/);
   assert.match(fixture.h.text(known), /18 min/);
   assert.doesNotMatch(fixture.h.text(known), /private/);
   assert.match(fixture.h.text(fallback), /Wait time unavailable/);
@@ -1314,6 +1423,209 @@ test("an approval stays visible without a question or a navigation API and canno
   assert.equal(row.props.disabled, true);
   assert.equal(row.props.onPress, undefined);
 });
+
+const nativeScreenApprovalRequest = {
+  id: "permission", kind: "tool", title: "Review shell request", description: "Run the example\nSecond line",
+};
+const screenApprovalRequest = {
+  ...nativeScreenApprovalRequest,
+  actions: [
+    { id: "once", label: "Allow once", behavior: "allow" },
+    { id: "always", label: "Always allow", behavior: "allow" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ],
+};
+
+test("approval rows label the declared kind and only tools retain a tool name", async t => {
+  const opened = [];
+  const cases = [
+    ["tool", "Approval needed · Shell"],
+    ["plan", "Plan waiting for approval"],
+    ["question", "Question waiting for an answer"],
+    ["mode", "Mode change waiting"],
+    ["other", "Approval needed"],
+    [undefined, "Approval needed"],
+  ];
+  const permissions = cases.map(([kind], index) => pendingApprovalFrom({
+    id: `kind-${index}`, title: `Conversation ${index}`, provider: "claude", pendingPermissions: [{
+      ...screenApprovalRequest, kind, name: "Shell", timestamp: index === 5 ? undefined : NOW - 18 * MINUTE,
+    }],
+  }));
+  const fixture = screenFixture(t, {
+    approvalAgents: { ref: () => ({ refresh() {}, respondToPermission() { assert.fail("navigation must not respond"); } }) },
+    unanswered: async () => unansweredResult([], { permissions }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  const initial = await readyScreen(fixture);
+  fixture.one(initial, "my-messages-unanswered-more").props.onPress();
+  const rows = fixture.all(fixture.draw(), "my-messages-unanswered-approval");
+  assert.deepEqual(rows.map(row => row.props.accessibilityLabel), cases.map(([, label], index) =>
+    `Conversation ${index}, ${label}, ${index === 5 ? "Wait time unavailable" : "Waited 18 min"}`));
+  rows[2].props.onPress();
+  const details = fixture.one(fixture.draw(), "my-messages-approval-details");
+  const buttons = fixture.h.nodes(details, node => node.props.accessibilityRole === "button");
+  assert.deepEqual(buttons.map(button => fixture.h.text(button)), ["Open conversation"]);
+  buttons[0].props.onPress();
+  assert.deepEqual(opened, [{ agentId: "kind-2", serverId: "host" }]);
+});
+const screenApproval = { agentId: "agent-approval", title: "Awaiting review", workspaceId: "lead-workspace", toolName: "Shell",
+  since: NOW - 20 * MINUTE, request: screenApprovalRequest };
+
+test("expanded approval shows exactly three actions and confirms a dangerous denial before refreshing", async t => {
+  const calls = [], sent = [], opened = [];
+  const agents = { ref: id => ({
+    async refresh() {
+      return { agent: { id, provider: "claude", pendingPermissions: sent.length ? [] : [{ ...screenApprovalRequest, name: "Shell" }] } };
+    },
+    async respondToPermission(input) { sent.push(input); },
+  }) };
+  const fixture = screenFixture(t, {
+    approvalAgents: agents,
+    unanswered: async input => {
+      calls.push(input);
+      return unansweredResult([], { permissions: sent.length ? [] : [screenApproval] });
+    },
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  let tree = await readyScreen(fixture);
+  const row = fixture.one(tree, "my-messages-unanswered-approval");
+  assert.doesNotMatch(fixture.h.text(row), /Run the example/);
+  row.props.onPress();
+  tree = fixture.draw();
+  const details = fixture.one(tree, "my-messages-approval-details");
+  assert.match(fixture.h.text(details), /Run the example\s+Second line/);
+  assert.doesNotMatch(fixture.h.text(details), /Always allow/);
+  const controls = ["allow", "deny", "open"].map(action => fixture.one(details, `my-messages-approval-${action}`));
+  assert.deepEqual(controls.map(button => fixture.h.text(button)), ["Allow once", "Deny", "Open conversation"]);
+  controls[2].props.onPress();
+  assert.deepEqual(opened, [{ agentId: screenApproval.agentId, serverId: "host" }]);
+  controls[1].props.onPress();
+  assert.deepEqual(sent, []);
+  tree = fixture.draw();
+  const confirm = fixture.one(tree, "my-messages-approval-deny");
+  assert.equal(fixture.h.text(confirm), "Confirm deny");
+  confirm.props.onPress();
+  confirm.props.onPress();
+  await flush();
+  assert.deepEqual(sent, [{ requestId: "permission", response: { behavior: "deny", selectedActionId: "deny" } }]);
+  assert.deepEqual(calls.at(-1), { fresh: true, knownApprovalIds: [screenApproval.agentId] });
+  assert.equal(fixture.one(fixture.draw(), "my-messages-unanswered-approval"), undefined);
+});
+
+for (const [provider, response] of [
+  ["claude", { behavior: "allow", selectedActionId: "accept" }],
+  ["codex", { behavior: "deny", selectedActionId: "reject", message: "Denied by user" }],
+]) {
+  test(`a native ${provider} tool row offers both defaults and dispatches ${response.behavior} on the first tap`, async t => {
+    const sent = [];
+    const pending = provider === "claude"
+      ? { id: "permission", kind: "tool", name: "Bash", detail: { type: "shell", command: "echo sample" } }
+      : { id: "permission", kind: "tool", name: "CodexBash", title: "Run command: echo sample" };
+    const snapshot = { id: screenApproval.agentId, title: screenApproval.title, workspaceId: screenApproval.workspaceId,
+      provider, pendingPermissions: [pending] };
+    const nativeRow = pendingApprovalFrom(snapshot);
+    const fixture = screenFixture(t, {
+      approvalAgents: { ref: () => ({
+        refresh: async () => ({ agent: sent.length ? { ...snapshot, pendingPermissions: [] } : snapshot }),
+        respondToPermission: async input => { sent.push(input); },
+      }) },
+      unanswered: async () => unansweredResult([], { permissions: sent.length ? [] : [nativeRow] }),
+      navigation: { openAgent() {} },
+    });
+    const tree = await readyScreen(fixture);
+    fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+    const details = fixture.one(fixture.draw(), "my-messages-approval-details");
+    const controls = fixture.h.nodes(details, node => node.props.accessibilityRole === "button");
+    assert.deepEqual(controls.map(button => fixture.h.text(button)), ["Allow once", "Deny", "Open conversation"]);
+    const chosen = fixture.one(details, `my-messages-approval-${response.behavior}`);
+    chosen.props.onPress();
+    if (response.behavior === "allow") chosen.props.onPress();
+    await flush();
+    assert.deepEqual(sent, [{ requestId: "permission", response }]);
+  });
+}
+
+test("a failed approval displays one short error and leaves the conversation available", async t => {
+  const opened = [], sent = [];
+  const fixture = screenFixture(t, {
+    approvalAgents: { ref: id => ({
+      refresh: async () => ({ agent: { id, pendingPermissions: [screenApprovalRequest] } }),
+      respondToPermission: async input => { sent.push(input); throw new Error("private provider error"); },
+    }) },
+    unanswered: async () => unansweredResult([], { permissions: [screenApproval] }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  let tree = await readyScreen(fixture);
+  fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+  tree = fixture.draw();
+  fixture.one(tree, "my-messages-approval-allow").props.onPress();
+  await flush();
+  tree = fixture.draw();
+  assert.equal(sent.length, 1);
+  assert.equal(fixture.h.text(fixture.one(tree, "my-messages-approval-error")), "Could not complete the approval.");
+  assert.doesNotMatch(fixture.h.text(tree), /private provider error/);
+  fixture.one(tree, "my-messages-approval-open").props.onPress();
+  assert.equal(opened[0].agentId, screenApproval.agentId);
+});
+
+test("child approvals share their parent's heading, open the child, and hide responses while the lead runs", async t => {
+  const opened = [];
+  const parent = { agentId: "lead", title: "Lead conversation" };
+  const childQuestion = { ...screenRow(0), agentId: "child-question", parent };
+  const fixture = screenFixture(t, {
+    approvalAgents: { ref: () => ({ refresh: async () => assert.fail("no approval lookup"), respondToPermission: async () => assert.fail("no response") }) },
+    unanswered: async () => unansweredResult([childQuestion], { permissions: [{ ...screenApproval, parent, parentRunning: true }] }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  let tree = await readyScreen(fixture);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-parent").length, 1);
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-parent")), /Lead conversation/);
+  const row = fixture.one(tree, "my-messages-unanswered-approval");
+  assert.match(fixture.h.text(row), /Sub-agent · Awaiting review/);
+  assert.match(fixture.h.text(row), /The lead agent may handle this/);
+  row.props.onPress();
+  assert.deepEqual(opened, [{ agentId: screenApproval.agentId, serverId: "host" }]);
+  fixture.one(tree, "my-messages-approval-details-toggle").props.onPress();
+  tree = fixture.draw();
+  assert.ok(fixture.one(tree, "my-messages-approval-open"));
+  assert.equal(fixture.one(tree, "my-messages-approval-allow"), undefined);
+  assert.equal(fixture.one(tree, "my-messages-approval-deny"), undefined);
+});
+
+test("a native tool approval under a running lead hides both response controls", async t => {
+  const fixture = screenFixture(t, {
+    approvalAgents: { ref: () => assert.fail("no approval handle should be requested") },
+    unanswered: async () => unansweredResult([], { permissions: [{
+      ...screenApproval, request: nativeScreenApprovalRequest,
+      parent: { agentId: "lead", title: "Lead" }, parentRunning: true,
+    }] }),
+    navigation: { openAgent() {} },
+  });
+  const tree = await readyScreen(fixture);
+  fixture.one(tree, "my-messages-approval-details-toggle").props.onPress();
+  const details = fixture.one(fixture.draw(), "my-messages-approval-details");
+  const controls = fixture.h.nodes(details, node => node.props.accessibilityRole === "button");
+  assert.deepEqual(controls.map(button => fixture.h.text(button)), ["Open conversation"]);
+});
+
+for (const fallback of ["actionless plan", "actionless question", "actionless mode", "actionless other", "missing API"]) {
+  test(`expanded approval offers only Open conversation with ${fallback}`, async t => {
+    const fixture = screenFixture(t, {
+      approvalAgents: { ref: () => fallback === "missing API" ? {} : { refresh() {}, respondToPermission() {} } },
+      unanswered: async () => unansweredResult([], { permissions: [{
+        ...screenApproval, request: fallback === "missing API" ? nativeScreenApprovalRequest
+          : { ...nativeScreenApprovalRequest, kind: fallback.slice("actionless ".length) },
+      }] }),
+      navigation: { openAgent() {} },
+    });
+    let tree = await readyScreen(fixture);
+    fixture.one(tree, "my-messages-unanswered-approval").props.onPress();
+    tree = fixture.draw();
+    assert.ok(fixture.one(tree, "my-messages-approval-open"));
+    assert.equal(fixture.one(tree, "my-messages-approval-allow"), undefined);
+    assert.equal(fixture.one(tree, "my-messages-approval-deny"), undefined);
+  });
+}
 
 test("a child row nests under a waiting parent but opens only the child's conversation", async t => {
   const opened = [];
@@ -1428,6 +1740,184 @@ test("five rows show by default and the rest open with the more control", async 
   assert.ok(fixture.one(tree, "my-messages-unanswered-less"));
 });
 
+function waitingNames(fixture, tree) {
+  return fixture.h.nodes(tree, node => [
+    "my-messages-unanswered-row", "my-messages-unanswered-approval", "my-messages-unanswered-parent",
+  ].includes(node.props.testID)).map(node => fixture.h.text(node).split("\n")[0]);
+}
+
+function listedAgents(agents, onTimelineRead = () => {}) {
+  return {
+    list: async () => ({ entries: agents.map(agent => ({ agent })) }),
+    ref: agentId => ({
+      refresh: async () => null,
+      timeline: {
+        subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+        refetch: async () => {
+          onTimelineRead(agentId);
+          return { entries: [], hasOlder: false };
+        },
+      },
+    }),
+  };
+}
+
+async function readyWaitingScreen(fixture) {
+  await readyScreen(fixture);
+  await flush(); // The screen subscribes to focus only once waiting rows are visible.
+  return fixture.draw();
+}
+
+test("the focused composer's workspace moves its question and approval into the five-row preview", async t => {
+  const others = Array.from({ length: 5 }, (_, index) => ({
+    ...screenRow(index + 1), workspaceId: `other-${index}`,
+  })).reverse();
+  const current = { ...screenRow(0), workspaceId: "current" };
+  const approval = { agentId: "approval", workspaceId: "current", title: "Current approval", since: NOW - MINUTE, toolName: null };
+  const composer = {};
+  const fixture = screenFixture(t, {
+    // The active conversation need not itself be waiting, and the pill can be disabled.
+    clientHost: {
+      composers: selector => "focused" in selector || selector.agentId === "viewed" ? [composer] : [],
+      addComposerPill: () => assert.fail("the pill is switched off"),
+    },
+    approvalAgents: listedAgents([{ id: "viewed", workspaceId: "current" }]),
+    unanswered: async () => unansweredResult([...others, current], { permissions: [approval] }),
+    preferences: {
+      showAnswerCard: false,
+      textScale: 1.5,
+      questionNudgeSnoozes: [{ workspaceId: "current", day: dayKey() }],
+    },
+  });
+
+  let tree = await readyWaitingScreen(fixture);
+  assert.deepEqual(waitingNames(fixture, tree), [
+    "Conversation 0", "Current approval", "Conversation 5", "Conversation 4", "Conversation 3",
+  ]);
+  fixture.one(tree, "my-messages-unanswered-more").props.onPress();
+  fixture.one(fixture.draw(), "my-messages-unanswered-scope-toggle").props.onPress();
+  tree = fixture.draw();
+  assert.deepEqual(waitingNames(fixture, tree), [
+    "Conversation 0", "Current approval", "Conversation 5", "Conversation 4", "Conversation 3", "Conversation 2", "Conversation 1",
+  ]);
+  const note = fixture.one(tree, "my-messages-unanswered-order");
+  assert.match(fixture.h.text(note), /Current workspace first when known/);
+  assert.equal(note.props.style.fontSize, fixture.realTokens.fs(11));
+});
+
+test("losing the composer match leaves only today's snooze priority and wait order", async t => {
+  const rows = [
+    { ...screenRow(3), workspaceId: "snoozed" },
+    screenRow(2),
+    { ...screenRow(1), workspaceId: "listed" },
+    { ...screenRow(0), workspaceId: "snoozed" },
+  ];
+  const approval = { agentId: "approval", workspaceId: "snoozed", title: "Snoozed approval", since: NOW - 3.5 * HOUR, toolName: null };
+  const composer = {};
+  let focusedComposer = composer;
+  const fixture = screenFixture(t, {
+    clientHost: {
+      composers: selector => "focused" in selector ? [focusedComposer]
+        : selector.agentId === "agent-1" ? [composer] : [],
+      addComposerPill: () => ({ update() {}, remove() {} }),
+    },
+    approvalAgents: listedAgents([{ id: "agent-1", workspaceId: "listed" }]),
+    unanswered: async () => unansweredResult(rows, { permissions: [approval] }),
+    preferences: { questionNudgeSnoozes: [{ workspaceId: "snoozed", day: dayKey() }] },
+  });
+  let tree = await readyWaitingScreen(fixture);
+  assert.deepEqual(waitingNames(fixture, tree), [
+    "Conversation 1", "Conversation 2", "Conversation 3", "Snoozed approval", "Conversation 0",
+  ]);
+  // A new handle that does not match any listed agent must not retain the old promotion.
+  focusedComposer = {};
+  fixture.h.notifyPreferences();
+  await flush();
+  tree = fixture.draw();
+  assert.deepEqual(waitingNames(fixture, tree), [
+    "Conversation 2", "Conversation 1", "Conversation 3", "Snoozed approval", "Conversation 0",
+  ]);
+});
+
+test("a focused child does not promote its parent's different workspace", async t => {
+  const child = {
+    ...screenRow(0), title: "Child", workspaceId: "parent-workspace", conversationWorkspaceId: "child-workspace",
+    parent: { agentId: "parent", title: "Parent" },
+  };
+  const other = { ...screenRow(1), workspaceId: "other" };
+  const composer = {};
+  const timelineReads = [];
+  const agents = listedAgents([{ id: "parent", workspaceId: "parent-workspace" }], agentId => timelineReads.push(agentId));
+  const fixture = screenFixture(t, {
+    clientHost: {
+      composers: selector => "focused" in selector || selector.agentId === child.agentId ? [composer] : [],
+      addWorkspaceRowBadgeItem: () => () => {},
+      addComposerPill: () => ({ update() {}, remove() {} }),
+    },
+    approvalAgents: agents,
+    unanswered: async () => unansweredResult([other, child]),
+  });
+  const tree = await readyWaitingScreen(fixture);
+  assert.ok(timelineReads.includes(child.agentId), "the pill discovered the hidden child's own composer");
+  assert.deepEqual(waitingNames(fixture, tree), ["Conversation 1", "Parent", "Sub-agent · Child"]);
+});
+
+test("snoozing a workspace moves it behind the preview without changing either badge", async t => {
+  const rows = Array.from({ length: 6 }, (_, index) => ({
+    ...screenRow(index), workspaceId: `workspace-${index}`,
+  })).reverse();
+  const approval = { agentId: "agent-5", workspaceId: "workspace-5", title: "Oldest approval", since: NOW - 7 * HOUR, toolName: null };
+  const fixture = screenFixture(t, {
+    clientHost: { addWorkspaceRowBadgeItem: () => () => {} },
+    approvalAgents: listedAgents(rows.map(row => ({ id: row.agentId, workspaceId: row.workspaceId }))),
+    unanswered: async () => unansweredResult(rows, { permissions: [approval] }),
+  });
+  const badges = fixture.h.load("client/unanswered-badges.ts");
+  function Counts() {
+    return { type: "Counts", props: {
+      sidebar: badges.useUnansweredTotalCount(),
+      workspace: badges.useUnansweredWorkspaceCount("workspace-5"),
+    } };
+  }
+  const counts = () => {
+    const { sidebar, workspace } = fixture.h.draw({ type: Counts }).props;
+    return [sidebar, workspace];
+  };
+  let tree = await readyScreen(fixture);
+  assert.deepEqual(counts(), [6, 1], "a question and approval from the same conversation count once");
+  assert.deepEqual(waitingNames(fixture, tree).slice(0, 2), ["Oldest approval", "Conversation 5"]);
+
+  fixture.one(fixture.draw(), "my-messages-unanswered-snooze").props.onPress();
+  tree = fixture.draw();
+  assert.deepEqual(waitingNames(fixture, tree), [
+    "Conversation 4", "Conversation 3", "Conversation 2", "Conversation 1", "Conversation 0",
+  ]);
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-more")), /2 more/);
+  fixture.one(tree, "my-messages-unanswered-more").props.onPress();
+  tree = fixture.draw();
+  assert.deepEqual(waitingNames(fixture, tree).slice(-2), ["Oldest approval", "Conversation 5"]);
+  assert.equal(fixture.all(tree, "my-messages-unanswered-snooze").at(-1).props.disabled, true);
+  assert.deepEqual(counts(), [6, 1]);
+});
+
+test("the waiting list restores the wait order when today's snooze crosses local midnight", async t => {
+  const oldest = { ...screenRow(1), workspaceId: "snoozed" };
+  const newest = { ...screenRow(0), workspaceId: "other" };
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([oldest, newest]),
+    preferences: { questionNudgeSnoozes: [{ workspaceId: "snoozed", day: dayKey() }] },
+  });
+  let tree = await readyScreen(fixture);
+  assert.deepEqual(waitingNames(fixture, tree), ["Conversation 0", "Conversation 1"]);
+  const nextDay = new Date(NOW);
+  nextDay.setHours(24, 0, 0, 0);
+  fixture.setClock(nextDay.getTime());
+  fixture.timers.scheduled.at(-1).callback();
+  tree = fixture.draw();
+  assert.deepEqual(waitingNames(fixture, tree), ["Conversation 1", "Conversation 0"]);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-snooze").props.disabled, false);
+});
+
 test("the header folds the block without touching the calendar", async t => {
   const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
   let tree = await readyScreen(fixture);
@@ -1449,7 +1939,7 @@ test("typing in the search box hides the block", async t => {
   assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
 });
 
-test("no rows with unchecked conversations shows one sentence and nothing else", async t => {
+test("no rows with unchecked conversations shows the count, names and retry without a waiting header", async t => {
   const fixture = screenFixture(t, {
     unanswered: async () => unansweredResult([], {
       unchecked: [{ agentId: "agent-x", title: "Slow" }, { agentId: "agent-y", title: "Slower" }],
@@ -1464,6 +1954,11 @@ test("no rows with unchecked conversations shows one sentence and nothing else",
   assert.ok(fixture.h.text(notice).includes("2 conversations were not checked"));
   assert.equal(fixture.one(tree, "my-messages-unanswered-toggle"), undefined);
   assert.equal(fixture.one(tree, "my-messages-unanswered-row"), undefined);
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unchecked-names")), /Slow\b[\s\S]*Slower/);
+  assert.ok(fixture.one(tree, "my-messages-unchecked-recheck"));
+  assert.equal(fixture.one(tree, "my-messages-unchecked-more"), undefined);
+  assert.equal(fixture.one(tree, "my-messages-unchecked-conversation"), undefined, "no navigation means plain names");
+  assert.equal(fixture.one(tree, "my-messages-unanswered-scope"), undefined);
 });
 
 test("no rows with a partial directory shows the generic sentence", async t => {
@@ -1474,6 +1969,8 @@ test("no rows with a partial directory shows the generic sentence", async t => {
   const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
   assert.ok(notice);
   assert.ok(fixture.h.text(notice).includes("Some conversations were not checked"));
+  assert.equal(fixture.one(tree, "my-messages-unchecked-recheck"), undefined, "a directory gap does not supply IDs");
+  assert.equal(fixture.one(tree, "my-messages-unanswered-scope"), undefined);
 });
 
 test("a first read failure shows the failed sentence", async t => {
@@ -1484,12 +1981,17 @@ test("a first read failure shows the failed sentence", async t => {
   const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
   assert.ok(notice);
   assert.ok(fixture.h.text(notice).includes("could not be read"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-scope"), undefined);
 });
 
-test("no rows and everything checked hides the whole block", async t => {
+test("no rows and everything checked shows None and the scan scope after the read", async t => {
   const fixture = screenFixture(t, { unanswered: async () => unansweredResult([]) });
+  assert.equal(fixture.one(fixture.draw(), "my-messages-unanswered-scope"), undefined, "the first read has not answered");
   const tree = await readyScreen(fixture);
-  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+  const block = fixture.one(tree, "my-messages-unanswered");
+  assert.match(fixture.h.text(block), /^None\s*Only conversations active in the last 7 days are checked$/);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-scope-toggle"), undefined);
+  assert.equal(fixture.one(tree, "my-messages-unchecked-recheck"), undefined);
 });
 
 test("an unchecked conversation is named instead of pretending the list is complete", async t => {
@@ -1500,6 +2002,83 @@ test("an unchecked conversation is named instead of pretending the list is compl
   const notice = fixture.one(tree, "my-messages-unanswered-incomplete");
   assert.ok(notice);
   assert.ok(fixture.h.text(notice).includes("1 conversation was not checked"));
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unchecked-names")), /Not checked:[\s\S]*Slow/);
+});
+
+test("the three visible unchecked names open their own conversations and the suffix counts the rest", async t => {
+  const opened = [];
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([screenRow(0)], {
+      unchecked: ["Alpha", "Beta", "   ", "Delta", "Echo"].map((title, index) => ({ agentId: `retry-${index}`, title })),
+    }),
+    navigation: { openAgent: input => opened.push(input) },
+  });
+  const tree = await readyScreen(fixture);
+  const names = fixture.all(tree, "my-messages-unchecked-conversation");
+  assert.deepEqual(names.map(node => node.props.accessibilityLabel), ["Alpha", "Beta", "Untitled conversation"]);
+  const summary = fixture.h.text(fixture.one(tree, "my-messages-unchecked-names")).replace(/\n/g, "");
+  assert.equal(summary, "Not checked: Alpha, Beta, Untitled conversation (and 2 more)");
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-incomplete")), /5 conversations/);
+  names.forEach(node => node.props.onPress());
+  assert.deepEqual(opened, [0, 1, 2].map(index => ({ agentId: `retry-${index}`, serverId: "host" })));
+});
+
+test("rechecking from the page sends every unchecked ID and merges only confirmed targets", async t => {
+  const calls = [];
+  const unchecked = [1, 2, 3, 4, 5].map(index => ({ agentId: `agent-${index}`, title: `Retry ${index}` }));
+  let resolveRecheck;
+  const recheck = new Promise(resolve => { resolveRecheck = resolve; });
+  const fixture = screenFixture(t, {
+    unanswered: async input => {
+      calls.push(input);
+      if (!input.recheckAgentIds) return unansweredResult([screenRow(0), screenRow(2)], { unchecked });
+      return recheck;
+    },
+  });
+  let tree = await readyScreen(fixture);
+  const pollsBefore = fixture.timers.scheduled.length;
+  const button = fixture.one(tree, "my-messages-unchecked-recheck");
+  assert.equal(fixture.h.text(button), "Check these again");
+  const pending = button.props.onPress();
+  await flush();
+  assert.deepEqual(calls, [{}, { recheckAgentIds: unchecked.map(row => row.agentId) }]);
+  tree = fixture.draw();
+  assert.equal(fixture.one(tree, "my-messages-unchecked-recheck").props.disabled, true);
+
+  resolveRecheck(unansweredResult([screenRow(1)], {
+    checkedConversations: ["agent-1", "agent-2", "agent-4"],
+    listedConversations: ["agent-1", "agent-2", "agent-3", "agent-4"],
+    unchecked: [{ agentId: "agent-3", title: "Still slow" }],
+  }));
+  await pending;
+  tree = fixture.draw();
+  assert.deepEqual(fixture.all(tree, "my-messages-unanswered-row").map(row => row.props.accessibilityLabel.split(",")[0]),
+    ["Conversation 1", "Conversation 0"], "the new row joins the unaffected row and the checked-empty row leaves");
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unchecked-names")), /Still slow/);
+  assert.doesNotMatch(fixture.h.text(fixture.one(tree, "my-messages-unchecked-names")), /Retry [1-5]/);
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-incomplete")), /1 conversation/);
+  assert.equal(fixture.one(tree, "my-messages-unchecked-recheck").props.disabled, false);
+  assert.equal(calls.length, 2, "the retry does not launch a second full scan");
+  assert.equal(fixture.timers.scheduled.length, pollsBefore, "the retry leaves the normal polling cadence alone");
+});
+
+test("with waiting rows the scan scope is behind the question info toggle", async t => {
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([screenRow(0)]) });
+  let tree = await readyScreen(fixture);
+  const info = () => fixture.one(tree, "my-messages-unanswered-scope-toggle");
+  const note = () => fixture.one(tree, "my-messages-unanswered-scope");
+  assert.equal(fixture.h.text(info()), "?");
+  assert.equal(info().props.accessibilityLabel, "About the question scan");
+  assert.equal(info().props.accessibilityState.expanded, false);
+  assert.equal(note(), undefined);
+  info().props.onPress();
+  tree = fixture.draw();
+  assert.equal(info().props.accessibilityState.expanded, true);
+  assert.equal(fixture.h.text(note()), "Only conversations active in the last 7 days are checked");
+  assert.equal(fixture.all(tree, "my-messages-unanswered-row").length, 1);
+  info().props.onPress();
+  tree = fixture.draw();
+  assert.equal(note(), undefined);
 });
 
 test("a wait of thirty minutes or more uses the answer card's danger colour", async t => {
@@ -1543,7 +2122,7 @@ test("no rows with a stale refresh shows the stale sentence", async t => {
     },
   });
   let tree = await readyScreen(fixture);
-  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+  assert.ok(fixture.one(tree, "my-messages-unanswered-scope"));
   for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
   await flush();
   await flush();
@@ -1609,7 +2188,7 @@ test("a static empty snapshot marked stale draws the block", async t => {
   assert.equal(h.nodes(tree, node => node.props.testID === "my-messages-unanswered-toggle")[0], undefined);
 });
 
-test("a row that appears after the block was hidden shows its real age on the first frame", async t => {
+test("a row that appears after the list was empty shows its real age on the first frame", async t => {
   let result = unansweredResult([screenRow(0, FROZEN - 2 * HOUR)]);
   const fixture = screenFixture(t, { unanswered: async () => result });
   let tree = await readyScreen(fixture);
@@ -1619,7 +2198,8 @@ test("a row that appears after the block was hidden shows its real age on the fi
   for (const timer of fixture.timers.scheduled.filter(entry => entry.ms >= 59_000)) timer.callback();
   await flush();
   tree = fixture.draw();
-  assert.equal(fixture.one(tree, "my-messages-unanswered"), undefined);
+  assert.equal(fixture.one(tree, "my-messages-unanswered-row"), undefined);
+  assert.ok(fixture.one(tree, "my-messages-unanswered-scope"));
 
   fixture.setClock(FROZEN + 90 * MINUTE);
   result = unansweredResult([screenRow(1, FROZEN + 50 * MINUTE)]);
@@ -1690,7 +2270,7 @@ test("a countdown started after mount hides the row without a feed poll", async 
   assert.ok(session.optionSessionVersion() > beforeHold, "starting a hold notifies the subscribed block");
   // No feed publish and no draw() call: the store notification re-rendered the tree itself.
   assert.equal(fixture.h.drawCount(), drawsAfterMount, "the tree must change without another draw() call");
-  assert.equal(fixture.one(fixture.h.currentTree(), "my-messages-unanswered"), undefined,
+  assert.equal(fixture.one(fixture.h.currentTree(), "my-messages-unanswered-row"), undefined,
     "a card counting down is not waiting");
   assert.equal(session.cancelSendHold("agent-0", at), true);
   assert.equal(fixture.h.drawCount(), drawsAfterMount, "the undo also re-renders from the subscription");
@@ -1698,10 +2278,10 @@ test("a countdown started after mount hides the row without a feed poll", async 
     "an undone send is waiting again");
 });
 
-for (const [locale, title, hours] of [
-  ["en", "Unanswered question (1)", "2 h"],
-  ["zh-CN", "还没答的题（1）", "2 小时"],
-  ["ja", "未回答の質問（1）", "2 時間"],
+for (const [locale, title, hours, scope] of [
+  ["en", "Unanswered question (1)", "2 h", "Only conversations active in the last 7 days are checked"],
+  ["zh-CN", "还没答的题（1）", "2 小时", "只检查最近 7 天有活动的对话"],
+  ["ja", "未回答の質問（1）", "2 時間", "直近 7 日間に動きがあった会話のみ確認します"],
 ]) {
   test(`${locale}: the block's row copy is translated`, async t => {
     const resources = require(`../client/locales/${locale}.json`);
@@ -1714,13 +2294,15 @@ for (const [locale, title, hours] of [
     assert.ok(text.includes(title), title);
     assert.ok(text.includes(resources.myMessages.unanswered.questionsOne), resources.myMessages.unanswered.questionsOne);
     assert.ok(text.includes(hours), hours);
+    fixture.one(tree, "my-messages-unanswered-scope-toggle").props.onPress();
+    assert.equal(fixture.h.text(fixture.one(fixture.draw(), "my-messages-unanswered-scope")), scope);
   });
 }
 
-for (const [locale, expected] of [
-  ["en", "2 conversations were not checked"],
-  ["zh-CN", "还有 2 个对话没查完"],
-  ["ja", "2 件の会話を確認できていません"],
+for (const [locale, expected, prefix, recheck] of [
+  ["en", "2 conversations were not checked", "Not checked:", "Check these again"],
+  ["zh-CN", "还有 2 个对话没查完", "未检查：", "再查一次"],
+  ["ja", "2 件の会話を確認できていません", "未確認：", "未確認の会話を再チェック"],
 ]) {
   test(`${locale}: the zero-row incomplete sentence is translated`, async t => {
     const fixture = screenFixture(t, {
@@ -1734,10 +2316,31 @@ for (const [locale, expected] of [
     assert.ok(notice);
     assert.ok(fixture.h.text(notice).includes(expected), expected);
     assert.equal(fixture.one(tree, "my-messages-unanswered-toggle"), undefined);
+    assert.ok(fixture.h.text(fixture.one(tree, "my-messages-unchecked-names")).startsWith(prefix));
+    assert.equal(fixture.h.text(fixture.one(tree, "my-messages-unchecked-recheck")), recheck);
   });
 }
 
-test("without navigation a row copies the full first-question title", async t => {
+test("What I said unanswered rows show question titles as plain text", async t => {
+  const titles = [
+    "Which *cache* should the storefront keep?",
+    "Run `code` and read the [guide](https://example.com)?",
+    "Which plan?",
+  ];
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult(titles.map((firstQuestionTitle, index) => ({
+      ...screenRow(index), firstQuestionTitle,
+    }))),
+  });
+  const tree = await readyScreen(fixture);
+  const previews = fixture.all(tree, "my-messages-unanswered-row").map(row =>
+    fixture.h.nodes(row, node => node.type === "Text" && node.props.numberOfLines === 1).at(-1));
+  assert.deepEqual(previews.map(preview => preview.props.children), [
+    "Which cache should the storefront keep?", "Run code and read the guide?", "Which plan?",
+  ]);
+});
+
+test("without navigation a row copies the full plain first-question title", async t => {
   const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] } });
   const clock = h.load("client/my-messages-clock.ts");
   clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
@@ -1746,7 +2349,8 @@ test("without navigation a row copies the full first-question title", async t =>
     h.dispose();
     clock.setMyMessagesTimers(null);
   });
-  const long = "Which deployment plan should the first version use, and on which day?";
+  const long = "Which *deployment* plan should the first version use, and on which day?";
+  const plain = "Which deployment plan should the first version use, and on which day?";
   const copied = [];
   const Component = h.load("client/components/my-messages-unanswered.tsx").MyMessagesUnanswered;
   const props = {
@@ -1766,7 +2370,9 @@ test("without navigation a row copies the full first-question title", async t =>
   const tree = h.draw({ type: Component, props });
   const row = h.nodes(tree, node => node.props.testID === "my-messages-unanswered-row")[0];
   row.props.onPress();
-  assert.deepEqual(copied, [long], "the copy holds the whole title, not the shortened row preview");
+  assert.deepEqual(copied, [plain], "the copy holds the whole plain title, not the shortened row preview");
+  const preview = h.nodes(row, node => node.type === "Text" && node.props.numberOfLines === 1).at(-1);
+  assert.equal(preview.props.children, `${plain.slice(0, 60)}…`);
 });
 
 test("the narrow layout keeps the block at the top without changing the page mode", async t => {

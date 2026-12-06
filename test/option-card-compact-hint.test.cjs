@@ -2,9 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// The popover is a sheet on compact layouts, where there is no hardware keyboard to hint at.
-// On the wide popover the hint and its slot would take a row from the question body, so the
-// desktop card drops both; the sheet keeps the empty slot so Send does not move.
+// The pinned footer leaves the question body room on both web panel sizes.
 const questions = "1) First?\nA One\nB Two\n\n2) Second?\nA One\nB Two\n\nReply: A";
 
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
@@ -19,12 +17,12 @@ function pill(t, compact) {
   return { h, draw: () => h.draw({ type: Content, props }) };
 }
 
-test("the compact sheet hides the keyboard hint and keeps the slot", async t => {
+test("the compact sheet hides the keyboard hint and does not reserve a slot", async t => {
   const f = pill(t, true);
   const tree = f.draw();
   assert.equal(f.h.nodes(tree, node => node.props.testID === "option-card").length, 1, "the sheet still draws the card");
   assert.equal(byId(f.h, tree, "option-hint"), undefined, "a touch sheet shows no keyboard hint");
-  assert.equal(f.h.nodes(tree, node => node.props.testID === "option-hint-slot").length, 1, "the footer keeps the slot so the send control does not move");
+  assert.equal(byId(f.h, tree, "option-hint-slot"), undefined, "the pinned footer does not need an empty hint row");
 });
 
 test("the wide popover hides the keyboard hint to give the question body its height", async t => {

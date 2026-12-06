@@ -16,7 +16,7 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
  * option it offered, so the person can judge whether the contexts are the same.
  *
  * A chosen option whose own text differs from the earlier answer adds one line saying so.
- * Nothing is blocked or preselected.
+ * When offered, the separate reuse button selects the earlier choices without sending.
  */
 
 const PREVIEW_LIMIT = 120;
@@ -30,10 +30,11 @@ export interface LastDecisionHintProps {
   match: DecisionRecallMatch;
   /** The option text chosen on this card, if any; only used for the difference line. */
   chosenText?: string;
+  onReuse?: () => void;
   tokens: ExtendedThemeTokens;
 }
 
-export function LastDecisionHint({ match, chosenText, tokens }: LastDecisionHintProps) {
+export function LastDecisionHint({ match, chosenText, onReuse, tokens }: LastDecisionHintProps) {
   const { t, locale } = useTranslation(messages);
   const [open, setOpen] = React.useState(false);
   const title = match.title?.trim() || t("answerCard.lastTimeUntitled");
@@ -50,17 +51,29 @@ export function LastDecisionHint({ match, chosenText, tokens }: LastDecisionHint
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(12), lineHeight: tokens.fs(17) };
   return (
     <View testID="option-last-time-block" style={{ gap: 4 }}>
-      <Pressable
-        testID="option-last-time-toggle"
-        accessibilityRole="button"
-        accessibilityLabel={line}
-        accessibilityHint={open ? t("answerCard.lastTimeCollapse") : t("answerCard.lastTimeExpand")}
-        accessibilityState={{ expanded: open }}
-        onPress={() => setOpen(value => !value)}
-        style={{ minHeight: 44, justifyContent: "center" }}
-      >
-        <Text testID="option-last-time" selectable style={muted}>{line}</Text>
-      </Pressable>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8 }}>
+        <Pressable
+          testID="option-last-time-toggle"
+          accessibilityRole="button"
+          accessibilityLabel={line}
+          accessibilityHint={open ? t("answerCard.lastTimeCollapse") : t("answerCard.lastTimeExpand")}
+          accessibilityState={{ expanded: open }}
+          onPress={() => setOpen(value => !value)}
+          style={{ flexGrow: 1, flexShrink: 1, flexBasis: onReuse ? 150 : "100%", minHeight: 44, justifyContent: "center" }}
+        >
+          <Text testID="option-last-time" selectable style={muted}>{line}</Text>
+        </Pressable>
+        {onReuse ? (
+          <Pressable
+            testID="option-last-time-reuse"
+            accessibilityRole="button"
+            onPress={onReuse}
+            style={{ maxWidth: "100%", minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }}
+          >
+            <Text style={{ ...body, fontWeight: "600" }}>{t("answerCard.lastTimeReuse", { letter: letters })}</Text>
+          </Pressable>
+        ) : null}
+      </View>
       {different ? (
         <Text testID="option-last-time-different" style={{ ...muted, color: tokens.foreground, fontWeight: "600" }}>
           {t("answerCard.lastTimeDifferent")}

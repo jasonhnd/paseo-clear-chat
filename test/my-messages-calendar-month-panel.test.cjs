@@ -89,13 +89,15 @@ const screenProps = {
 function fixture(t, options = {}) {
   const {
     historyRpc, locale = "en", compact = false, directory = [], histories = new Map(),
-    directoryFails = false, paseo = null,
+    directoryFails = false, paseo = null, textScale = 1, width,
   } = options;
   const h = createToolHarness("web", {
     paseo: paseo ?? fakePaseo(directory, histories, { directoryFails }),
     ui: { SidebarRow: "Host.SidebarRow" },
     historyRpc,
     locale,
+    width,
+    preferences: { textScale },
   });
   const clock = h.load("client/my-messages-clock.ts");
   clock.setMyMessagesClock(() => FROZEN);
@@ -429,6 +431,47 @@ test("compact: the panel sits between the month and the message list", async t =
   // Both of the day's rows are in the list: a zero-row layout would pass a `<= 1` check too.
   assert.equal(all(view, "my-messages-screen-row").length, 2);
   assert.match(h.text(all(view, "my-messages-screen-row")[0]), /alpha today/);
+});
+
+test("the 390 px extra-large calendar keeps seven columns and wraps the monthly ranking", async t => {
+  const conversations = Array.from({ length: 5 }, (_, i) => monthCount(
+    `agent-${i}`, `A long conversation title for the monthly ranking ${i}`, 30 - i, 0,
+  ));
+  const history = historyFor(daysResult({ [dayKey(0)]: 140 }, { conversationMonths: conversations }), {});
+  const normal = fixture(t, { historyRpc: history, compact: true, width: 390 });
+  const large = fixture(t, { historyRpc: history, compact: true, width: 390, textScale: 1.3 });
+  normal.draw();
+  large.draw();
+  await flush();
+  const view = large.draw();
+  const standard = normal.draw();
+  assert.equal(large.h.dimensions.width, 390);
+  assert.equal(large.h.nodes(view, node => node.props.horizontal === true).length, 0);
+  assert.equal(normal.h.nodes(standard, node => node.props.horizontal === true).length, 1,
+    "the default compact ranking still uses its original strip");
+
+  const day = (fixture, tree) => fixture.h.nodes(tree, node => node.props.testID === "my-messages-calendar-cell"
+    && node.props.accessibilityState?.selected)[0];
+  const cell = day(large, view);
+  assert.equal(cell.props.style.minHeight, 44);
+  assert.equal(cell.props.style.minHeight, day(normal, standard).props.style.minHeight);
+  const selectedWrap = (fixture, tree) => fixture.all(tree, "my-messages-calendar-cell-wrap")
+    .find(node => fixture.h.nodes(node, child => child === day(fixture, tree)).length);
+  const width = selectedWrap(large, view).props.style.width;
+  assert.equal(width, selectedWrap(normal, standard).props.style.width);
+  assert.ok(Math.abs(parseFloat(width) * 7 - 100) < 0.001, "seven cells fit in the row");
+  for (const id of ["my-messages-calendar-day-number", "my-messages-calendar-day-count"]) {
+    const line = large.one(cell, id);
+    const label = large.h.nodes(line, node => node.type === "Text")[0];
+    assert.equal(label.props.style.fontSize, 14.5);
+    assert.equal(label.props.style.lineHeight, 18);
+    assert.equal(line.props.style.height, 18);
+  }
+  const path = pathTo(view, "my-messages-calendar-top-conversation");
+  assert.equal(path.at(-2).props.style.flexWrap, "wrap");
+  const ranked = large.all(view, "my-messages-calendar-top-conversation");
+  assert.equal(ranked.length, conversations.length);
+  assert.ok(ranked.every(node => node.props.style.maxWidth === "100%" && node.props.style.minHeight >= 44));
 });
 
 test("compact: the calendar, panel and day list share one uncapped page scroll", async t => {

@@ -120,6 +120,7 @@ test("sent answers can be viewed by question without changing the answers or mes
     byId(h, draw(), "option-card").props.onKeyDown({ key, target, nativeEvent: {}, preventDefault() {}, stopPropagation() {} });
   };
   press("option-row-B");
+  press("option-question-1");
   press("option-row-E");
   byId(h, draw(), "option-custom-input").props.onChangeText("line one\nline two");
   draw();
@@ -181,6 +182,8 @@ test("sending fades the editable card before collapsing to its read-only height"
   tree = draw();
   const fade = animations.find(a => a.name === "old" && a.options.duration === 120);
   assert.ok(fade, "editable content fades for 120 ms");
+  assert.equal(animations.some(a => a.name === "card" && a.frames.some(frame => frame.opacity !== undefined)), false,
+    "the answered card itself never fades during send");
   assert.equal(card.style.height, "500px", "height remains locked during the fade");
   assert.equal(animations.some(a => a.name === "card" && a.options.duration === 200), false);
   finishFade();

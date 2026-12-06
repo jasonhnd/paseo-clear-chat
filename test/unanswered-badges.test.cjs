@@ -78,6 +78,17 @@ test("a child's questions add one to the parent workspace and never to its own",
   assert.equal(badges.countableUnansweredRows([parent, child, child]).length, 2);
 });
 
+test("a child's approvals and questions share one count in the lead workspace", () => {
+  const parent = { agentId: "lead", title: "Lead" };
+  const question = { ...ROW("child"), parent, workspaceId: "lead-workspace" };
+  const permission = { agentId: "child", parent, workspaceId: "lead-workspace", title: "Child", toolName: "Shell", since: null };
+  const background = { ...permission, agentId: "background", parentRunning: true };
+  const counts = badges.countUnansweredQuestions([question], new Map([["child", "child-workspace"], ["background", "hidden"]]),
+    [permission, permission, background]);
+  assert.equal(counts.total, 2);
+  assert.deepEqual([...counts.byWorkspace], [["lead-workspace", 2]]);
+});
+
 test("starting one shared store asks the daemon once however many badges subscribe", async () => {
   let requests = 0;
   const { store } = createStore({
@@ -383,6 +394,113 @@ test("a partial answer never zeroes the previous count", async () => {
   assert.equal(after.total, 2, "the badge keeps the conversations it could not check");
   assert.equal(after.byWorkspace.get("w1"), 2);
   store.stop();
+});
+
+test("a scoped recheck updates shared counts without clearing approvals or the full directory warning", async t => {
+  const permissions = [{ agentId: "approval", workspaceId: "w1" }];
+  const calls = [];
+  const answers = [
+    ANSWER([ROW("keep"), ROW("cleared")], {
+      unchecked: [{ agentId: "cleared", title: "Cleared" }, { agentId: "new", title: "New" }, { agentId: "missing", title: "Missing" }],
+      permissions, directoryPartial: true,
+    }),
+    ANSWER([ROW("new", 5), ROW("unrelated")], {
+      checkedConversations: ["new", "cleared", "unrelated"],
+      listedConversations: ["new", "cleared", "unrelated"],
+      directoryPartial: true,
+    }),
+    new Error("recheck failed"),
+    ANSWER([], { listedConversations: [] }),
+  ];
+  let listings = 0;
+  const { store } = createStore({
+    request: async input => {
+      calls.push(input);
+      const answer = answers.shift();
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+    agents: { list: async () => {
+      listings += 1;
+      return { entries: ["keep", "new", "cleared"].map(id => ({ agent: { id, workspaceId: "w1" } })) };
+    } },
+  });
+  t.after(store.stop);
+  await store.start();
+  await store.recheckUnchecked(["cleared", "new", "missing", "keep"]);
+  const updated = store.getSnapshot();
+  assert.deepEqual(updated.rows.map(row => row.agentId), ["keep", "new"]);
+  assert.deepEqual(updated.unchecked.map(row => row.agentId), ["missing"], "omission from a partial retry cannot clear a target");
+  assert.deepEqual(updated.permissions, permissions);
+  assert.equal(updated.directoryPartial, true);
+  assert.equal(badges.countUnansweredQuestions(updated.rows, updated.workspaces, updated.permissions).byWorkspace.get("w1"), 3);
+
+  await store.recheckUnchecked(["missing", "keep"]);
+  assert.deepEqual(store.getSnapshot().rows, updated.rows);
+  assert.deepEqual(store.getSnapshot().unchecked, updated.unchecked);
+  assert.equal(store.getSnapshot().stale, true);
+  await store.recheckUnchecked(["missing"]);
+  assert.deepEqual(store.getSnapshot().unchecked, [], "a complete retry can rule out an omitted target");
+  assert.equal(store.getSnapshot().directoryPartial, true, "a good subset does not settle the full directory");
+  await store.recheckUnchecked(["keep", "missing"]);
+
+  assert.deepEqual(calls, [
+    undefined,
+    { recheckAgentIds: ["cleared", "new", "missing"] },
+    { recheckAgentIds: ["missing"] },
+    { recheckAgentIds: ["missing"] },
+  ]);
+  assert.equal(listings, 1, "the client does not remap the agent directory for a targeted recheck");
+});
+
+test("a recheck requested during a poll retries only the clicked IDs still unchecked after that poll", async t => {
+  const calls = [];
+  let finishPoll;
+  const poll = new Promise(resolve => { finishPoll = resolve; });
+  const { store } = createStore({
+    request: async input => {
+      calls.push(input);
+      if (calls.length === 1) return ANSWER([], {
+        unchecked: [{ agentId: "a", title: "A" }, { agentId: "b", title: "B" }],
+      });
+      if (calls.length === 2) return poll;
+      return ANSWER([ROW("b")], { listedConversations: ["b"] });
+    },
+  });
+  t.after(store.stop);
+  await store.start();
+  const pendingPoll = store.refresh();
+  const pendingRetry = store.recheckUnchecked(["a", "b"]);
+  finishPoll(ANSWER([], {
+    checkedConversations: ["a"],
+    unchecked: [{ agentId: "b", title: "B" }, { agentId: "c", title: "C" }],
+  }));
+  await Promise.all([pendingPoll, pendingRetry]);
+  assert.deepEqual(calls, [undefined, undefined, { recheckAgentIds: ["b"] }]);
+  assert.deepEqual(store.getSnapshot().unchecked.map(row => row.agentId), ["c"]);
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["b"]);
+});
+
+test("composer discovery does not mistake an in-flight recheck for a full scan", async t => {
+  const calls = [];
+  let finishRecheck;
+  const recheck = new Promise(resolve => { finishRecheck = resolve; });
+  const { store } = createStore({
+    request: async input => {
+      calls.push(input);
+      if (calls.length === 1) return ANSWER([], { unchecked: [{ agentId: "slow", title: "Slow" }] });
+      if (input?.recheckAgentIds) return recheck;
+      return ANSWER([ROW("child")]);
+    },
+  });
+  t.after(store.stop);
+  await store.start();
+  const pendingRetry = store.recheckUnchecked(["slow"]);
+  const discovery = store.discoverChildren();
+  finishRecheck(ANSWER([], { checkedConversations: ["slow"] }));
+  await Promise.all([pendingRetry, discovery]);
+  assert.deepEqual(calls, [undefined, { recheckAgentIds: ["slow"] }, { fresh: true }]);
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["child"]);
 });
 
 // ---------------------------------------------------------------------------

@@ -2,24 +2,33 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Animated, Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type TextInput as NativeTextInput, type ViewStyle } from "react-native";
 import * as pluginClient from "@getpaseo/plugin/client";
 import { useAgent, useTranslation } from "@getpaseo/plugin/client";
-import { TextInput } from "@getpaseo/plugin/client/ui";
+import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, missingQuestion, moveCursor, openCustom, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
-import type { GuardedOptionSender } from "../option-session";
+import { useAnswerQueueSupport } from "../host-answer-queue";
+import { closeAnswerFollowup, composerQueueAgent, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, withdrawQueuedAnswer } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, setActiveQuestion, setCustomDraft, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
-import { useEnhancerPreferences } from "../preferences";
+import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { useLastDecisions } from "../last-decision";
+import { mapRecalledLetters, normalizeRecallText } from "../../shared/decision-recall";
+import { pinnedOptionKey } from "../../shared/pinned-option";
 import { useDecisionsForAgent } from "../decisions-for-agent";
 import { ConversationDecisions } from "./conversation-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
-import { choiceLetters, questionNumber } from "../option-questions";
+import { answerCardText, choiceLetters, questionNumber } from "../option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
+import { optionCardSurfaces } from "./option-card-surfaces";
 import { optionShortName } from "../option-short-name";
+import { cardMarkdown, InlineCardMarkdown, plainCardMarkdown } from "./inline-card-markdown";
+import { AnswerCardPendingPermission, LiveAnswerCardPendingPermission, type PendingCardPermission } from "./answer-card-pending-permission";
+import { CardTextBlock } from "./card-text-block";
 import type { ExtendedThemeTokens } from "./theme-tokens";
+import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
 // The answer card only reads the draft and inserts text for saved replies.
 // Sending never goes through the composer.
@@ -53,6 +62,13 @@ export function popoverCardMaxHeight(windowHeight: number): number {
   return Math.min(408, Math.max(0, windowHeight - 16 - 32));
 }
 
+// The host sheet can grow to 80% of the window. Leave room for its handle, title,
+// content padding and bottom safe area, and keep the card bounded on tall windows.
+export function compactCardMaxHeight(windowHeight: number): number {
+  if (!Number.isFinite(windowHeight)) return 408;
+  return Math.min(600, Math.max(0, Math.floor(windowHeight * 0.8) - 112));
+}
+
 /**
  * Question labels for the compact unanswered line. A consecutive run of three or more
  * becomes one range (`Q2–Q6`); anything else stays a short list. More than two pieces
@@ -81,12 +97,12 @@ export function recommendedBadgeColor(tokens: ExtendedThemeTokens): string {
 }
 
 /**
- * Scroll a row into the popover's own question viewport. The host conversation
+ * Scroll a row into the card's own question viewport. The host conversation
  * scroller is never touched.
  */
-function scrollRowIntoView(node: HTMLElement | null): void {
+function scrollRowIntoView(node: HTMLElement | null, scrollerId = "option-question-scroll"): void {
   if (!node) return;
-  const scroller = node.closest?.('[data-testid="option-question-scroll"]') as HTMLElement | null;
+  const scroller = node.closest?.(`[data-testid="${scrollerId}"]`) as HTMLElement | null;
   if (!scroller || typeof scroller.getBoundingClientRect !== "function" || typeof node.getBoundingClientRect !== "function") return;
   const row = node.getBoundingClientRect();
   const view = scroller.getBoundingClientRect();
@@ -99,16 +115,29 @@ function scrollRowIntoView(node: HTMLElement | null): void {
   if (next !== scroller.scrollTop) scroller.scrollTop = Math.max(0, Math.min(next, max));
 }
 
-export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue }: {
+function isInlineLink(target: Element | undefined): boolean {
+  return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
+}
+
+export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, takeDockOpenFocus, onDock, onClose, newerQuestion, keptEditable = false, serverId, openAgent }: {
   agentId: string;
+  serverId?: string;
+  openAgent?(): void;
   at: number;
   tokens: ExtendedThemeTokens;
-  surface?: "timeline" | "popover";
+  surface?: "timeline" | "popover" | "dock" | "queue";
   compact?: boolean;
-  queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; isCurrent(): boolean };
+  takeDockOpenFocus?(): boolean;
+  onDock?(): void;
+  onClose?(): void;
+  newerQuestion?: React.ReactNode;
+  keptEditable?: boolean;
+  queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; queueing: boolean;
+    pendingPermission?: PendingCardPermission | null; isCurrent(): boolean; focusOptionsOnOpen?: boolean };
 }) {
-  const { t } = useTranslation(messages);
+  const { t, locale } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
+  const storageError = useEnhancerPreferencesError();
   const composers = useComposers ? useComposers({ agentId }) : [];
   const composer = composers[0];
   const latestComposer = useRef(composer);
@@ -118,33 +147,53 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
+  const postSend = session?.postSend;
+  const followupAvailable = useAnswerFollowupAvailable(agentId, queue ? -1 : at, status);
+  const followupEnded = !queue && (session?.sendState === "sent" || !!postSend) && !followupAvailable;
+  const queueSupported = useAnswerQueueSupport(!queue && status === "running" ? composerQueueAgent(agentId) : null, status === "running");
+  const queueing = queue ? queue.queueing : status === "running" && queueSupported;
+  const runningBlocked = !queue && status === "running" && !queueing;
+  useEffect(() => { if (!queue) noteComposerAnswerStatus(agentId, status); }, [agentId, status, !!queue]);
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
-  // A queue card stays on screen while its agent runs: the queue shows the reason and a
-  // retry instead of dropping the card. Every other surface hides the card in that state.
+  const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
+  const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
+  // A queue card stays on screen while its agent runs. Hosts that can queue an answer
+  // keep the card; older hosts show the waiting reason instead of dropping it.
+  // Only the open popover can keep an earlier editable card after the latest reply changes.
+  // A pending queued answer stays reachable so it can be withdrawn.
+  const isReachable = (current: OptionSession) => current.resumed || !!getOptionSession(agentId, at)
+    || (surface === "popover" && keptEditable && !current.readOnly && !current.dismissed
+      && !current.superseded && current.followupStatus !== "ended" && current.sendState !== "sent");
   const cardVisible = !!session && session.at === at && !session.dismissed && !session.superseded
-    && (session.resumed || !!getOptionSession(agentId, at))
-    && (!!queue || !answerCardHiddenWhileAgentRuns(session, status));
+    && isReachable(session)
+    && (!!queue || !!postSend || !answerCardHiddenWhileAgentRuns(session, status, queueSupported));
+  const restoredQueue = session?.sendState === "queued" && session.restoredSendCheck === true;
+  useEffect(() => {
+    if (cardVisible) recheckUnconfirmedQueuedAnswer(agentId, at);
+  }, [agentId, at, cardVisible, restoredQueue]);
   const conversationDecisions = useDecisionsForAgent(cardVisible ? agentId : null, at, agentActivity?.lastActivityAt ?? null);
   const showContext = context !== null && preferences.showAnswerContext !== false;
   // The queue screen keeps its own footer and header; the conversation line belongs to the card.
-  const showConversationDecisions = cardVisible && !queue && showContext && conversationDecisions.length > 0;
+  const showConversationDecisions = cardVisible && !queue && showContext && conversationDecisions !== null && conversationDecisions.length > 0;
   const cardKey = focusCardKey(agentId, at);
   const decisionsOpen = showConversationDecisions && openDecisionsCard === cardKey;
   // Do not carry an open modal across cards or let it reopen after its toggle disappears.
   if (openDecisionsCard !== null && !decisionsOpen) setOpenDecisionsCard(null);
+  if (openQuestionPicker !== null && (!cardVisible || openQuestionPicker !== cardKey)) setOpenQuestionPicker(null);
   // The card feeds the shared receipt store while it is open; the composer pin keeps
   // feeding it after the send. The store owns the single timer, not this card.
   const showAnswerReceipt = preferences.showAnswerReceipt !== false;
+  const receiptSession = postSend?.original ?? session;
   useEffect(() => {
     if (!showAnswerReceipt) return;
     observeAnswerReceipt({
       agentId, at,
-      sendState: session?.sendState ?? "idle",
-      sentAt: session?.sentAt,
+      sendState: receiptSession?.sendState ?? "idle",
+      sentAt: receiptSession?.sentAt,
       status,
       lastActivityAt: lastActivityTime(agentActivity?.lastActivityAt),
     });
-  }, [agentId, at, showAnswerReceipt, session?.sendState, session?.sentAt, status, agentActivity?.lastActivityAt]);
+  }, [agentId, at, showAnswerReceipt, receiptSession?.sendState, receiptSession?.sentAt, status, agentActivity?.lastActivityAt]);
   // The project identity is the agent's working directory from the host snapshot (`cwd`).
   // A conversation whose snapshot has none never asks for a previous decision.
   const project = useAgent(agentId, agent => agent.cwd) ?? null;
@@ -203,8 +252,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The popover panel colour behind the card, with the card's own 2% overlay baked in. The scroll
   // fade must end on this opaque colour: fading to a translucent overlay leaves a visible edge.
   const [popoverBackdrop, setPopoverBackdrop] = useState<string | null>(null);
-  const readOnlyNow = session?.readOnly === true;
-  const waitsForAnswer = !!session && !session.readOnly && session.answerAt === null && session.sendState !== "sending";
+  const readOnlyNow = session?.readOnly === true || followupEnded;
+  const waitsForAnswer = !!session && !postSend && !session.readOnly && session.answerAt === null && session.sendState !== "sending" && session.sendState !== "queued";
   // One slow tick keeps the waited time current while the card is unanswered. A held send
   // counts whole seconds; an answered card starts no timer at all.
   useEffect(() => {
@@ -213,24 +262,33 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     (timer as unknown as { unref?: () => void }).unref?.();
     return () => clearInterval(timer);
   }, [agentId, at, session?.holdUntil, waitsForAnswer]);
-  // Opening the panel puts keyboard focus on the recommended option of the question on screen.
+  const focusOptionsOnOpen = surface === "popover" ? !readOnlyNow : cardVisible && (
+    (surface === "queue" && queue?.focusOptionsOnOpen === true) || (surface === "dock" && !!takeDockOpenFocus)
+  );
+  // Wait for the new card's rows to commit before giving it the keyboard.
   useEffect(() => {
-    if (Platform.OS !== "web" || surface !== "popover" || readOnlyNow) return;
+    if (Platform.OS !== "web" || !focusOptionsOnOpen) return;
     const timer = setTimeout(() => {
+      const card = root.current;
+      if (!card) return;
+      if (surface === "dock" && (!takeDockOpenFocus?.() || isTextEditor(card.ownerDocument?.activeElement))) return;
+      if (surface === "queue" && !queue?.isCurrent()) return;
+      if (surface !== "popover" && !isVisibleFocusSurface(card)) return;
       const current = getOptionSessionAt(agentId, at);
-      if (!current || current.readOnly || current.sending || current.holdUntil !== null) return;
-      const question = current.set.questions[current.activeQuestion];
-      const recommended = question?.options.find(option => option.recommended);
-      if (!recommended) return;
-      const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${recommended.letter}"]`);
+      if (!current || current.readOnly || current.sending || current.sendState === "sending" || current.holdUntil !== null) return;
+      const options = current.set.questions[current.activeQuestion]?.options;
+      const option = options?.find(option => option.recommended) ?? options?.[0];
+      if (!option) return;
+      const node = card.querySelector<HTMLElement>(`[data-testid="option-row-${option.letter}"]`);
+      if (surface !== "popover" && (current.sendState === "queued" || node?.matches?.(':disabled, [aria-disabled="true"]'))) return;
       node?.focus({ preventScroll: true });
-      scrollRowIntoView(node ?? null);
+      scrollRowIntoView(node, surface === "queue" ? "answer-queue-card-scroll" : undefined);
     }, 0);
     return () => clearTimeout(timer);
-  }, [agentId, at, surface, readOnlyNow]);
-  const wantsPinnedSurface = Platform.OS === "web" && surface === "popover" && !compact && !readOnlyNow;
+  }, [agentId, at, surface, focusOptionsOnOpen, takeDockOpenFocus]);
+  const cappedPopover = Platform.OS === "web" && surface === "popover" && (!readOnlyNow || followupAvailable);
   useEffect(() => {
-    if (!wantsPinnedSurface) { setPopoverBackdrop(null); return; }
+    if (!cappedPopover) { setPopoverBackdrop(null); return; }
     const card = root.current as unknown as HTMLElement | null;
     if (!card?.parentElement || typeof globalThis.getComputedStyle !== "function") return;
     const parse = (value: string) => {
@@ -251,7 +309,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const alpha = own.a;
     const mix = (front: number, back: number) => Math.round(front * alpha + back * (1 - alpha));
     setPopoverBackdrop(`rgb(${mix(own.r, backdrop.r)}, ${mix(own.g, backdrop.g)}, ${mix(own.b, backdrop.b)})`);
-  }, [wantsPinnedSurface, surface, compact, tokens.isDark, tokens.surface1, session?.followupStatus]);
+  }, [cappedPopover, surface, compact, tokens.isDark, tokens.surface1, session?.followupStatus]);
   const clearScrollSpace = () => {
     const space = scrollSpace.current;
     if (!space) return;
@@ -516,7 +574,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     Object.assign(old.style, { position: "absolute", top: "-1px", left: "-1px", width: "100%", margin: "0", pointerEvents: "none", zIndex: "1" });
     card.appendChild(old);
     const out = old.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, easing: "linear", fill: "both" });
-    const grey = card.animate([{ opacity: 1 }, { opacity: 0.55 }], { duration: 120, easing: "linear", fill: "both" });
     let collapse: Animation | null = null;
     let frame: number | null = null;
     const tick = () => {
@@ -529,7 +586,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       if (collapse) compensate(card.getBoundingClientRect().height);
       activeTransition.current = null;
       if (frame !== null) globalThis.cancelAnimationFrame?.(frame);
-      out.cancel(); grey.cancel(); collapse?.cancel(); old.remove();
+      out.cancel(); collapse?.cancel(); old.remove();
       card.style.height = previous.height;
       card.style.overflow = previous.overflow;
       card.style.position = previous.position;
@@ -569,7 +626,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const tick = () => {
       if (Date.now() >= deadline) { stop(); return; }
       const rootNode = root.current as unknown as { querySelector?: (selector: string) => HTMLElement | null } | null;
-      const scoped = typeof rootNode?.querySelector === "function" ? rootNode.querySelector('[data-testid="option-question-0"]') : null;
+      const focusId = session.set.questions.length > 3 ? "option-question-picker" : "option-question-0";
+      const scoped = rootNode?.querySelector?.(`[data-testid="${focusId}"]`) ?? null;
       const tab = scoped && (scoped as { isConnected?: boolean }).isConnected !== false ? scoped : null;
       const doc = (globalThis as { document?: { activeElement?: HTMLElement | null; body?: HTMLElement | null } }).document;
       const active = doc?.activeElement ?? null;
@@ -622,16 +680,22 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const customConfirmed = session.customConfirmed[index];
   const currentInputState = inputState.agentId === agentId && inputState.at === at && inputState.index === index
     ? inputState : { agentId, at, index, height: 0, empty: false };
+  const customLineHeight = tokens.fs(20);
+  const customMinHeight = Math.max(44, tokens.fs(44));
+  const customPadding = Math.max(0, (customMinHeight - customLineHeight) / 2);
+  const customMaxHeight = 6 * customLineHeight + 2 * customPadding;
+  const customInputHeight = (value: number) => Math.max(customMinHeight, Math.min(customMaxHeight, value));
   const updateInputState = (change: Partial<Pick<typeof inputState, "height" | "empty">>) => {
     setInputState(state => ({ ...(state.agentId === agentId && state.at === at && state.index === index
       ? state : { agentId, at, index, height: 0, empty: false }), ...change }));
   };
-  const readOnly = session.readOnly;
-  // The desktop popover hands the card a 440 px box (the host caps `PluginPopoverSurface` and
-  // pads it by 12 px a side). The narrow sheet and the timeline keep their single-column layout;
-  // only the desktop popover gets an inner scroll and a pinned footer.
-  const pinnedPopover = Platform.OS === "web" && surface === "popover" && !compact && !readOnly;
-  const cardBackground = session.followupStatus === "waiting" ? (tokens.isDark ? tokens.surface0 : "#ffffff") : session.followupStatus === "ended" ? (tokens.isDark ? tokens.surface1 : "#f0f0f0") : tokens.surface1;
+  const readOnly = readOnlyNow;
+  // The popover, compact sheet and dock keep send controls outside their question scroll.
+  const docked = surface === "dock";
+  const compactSheet = cappedPopover && compact;
+  const pinnedBody = docked || cappedPopover;
+  const fills = optionCardSurfaces(tokens);
+  const cardBackground = fills.card[session.followupStatus ?? "normal"];
   const updatePopoverScrollCue = (offset: number, viewport: number, content: number) => {
     popoverScrollMetrics.current = { viewport, content, offset };
     const next = { top: offset > 1, bottom: viewport > 0 && content > 0 && offset + viewport < content - 1 };
@@ -640,20 +704,20 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // Keyboard and tab focus can land on a row outside the inner viewport. Scroll only the
   // question body, never the host conversation scroller.
   const revealPopoverRow = (node: HTMLElement | null) => {
-    if (!pinnedPopover || !node) return;
+    if (!pinnedBody || !node) return;
     scrollRowIntoView(node);
     const scroller = node.closest?.('[data-testid="option-question-scroll"]') as HTMLElement | null;
     if (scroller) updatePopoverScrollCue(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
   };
   const resetPopoverScroll = () => {
-    if (!pinnedPopover) return;
+    if (!pinnedBody) return;
     const scroller = root.current?.querySelector<HTMLElement>('[data-testid="option-question-scroll"]');
     if (!scroller) return;
     scroller.scrollTop = 0;
     popoverScrollMetrics.current.offset = 0;
     updatePopoverScrollCue(0, scroller.clientHeight, scroller.scrollHeight);
   };
-  const popoverScrollProps = pinnedPopover ? {
+  const popoverScrollProps = pinnedBody ? {
     onScroll: (event: { nativeEvent: { contentOffset: { y: number }; contentSize: { height: number }; layoutMeasurement: { height: number } } }) => {
       const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
       updatePopoverScrollCue(contentOffset.y, layoutMeasurement.height, contentSize.height);
@@ -668,7 +732,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   } : {};
   // The card background is a 2% overlay; fading to it leaves a visible edge. Fade to the opaque
   // panel colour behind the card instead, so the lower end disappears into the background.
-  const fadeBackdrop = popoverBackdrop ?? (tokens.isDark ? "#1a1a1e" : "#fafafa");
+  const fadeBackdrop = popoverBackdrop ?? tokens.surface0;
   const scrollFade = (edge: "top" | "bottom"): ViewStyle => ({
     position: "absolute", left: 0, right: 0, [edge]: 0, height: 24, pointerEvents: "none", zIndex: 2,
     backgroundImage: edge === "bottom"
@@ -676,11 +740,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       : `linear-gradient(to top, ${withAlpha(fadeBackdrop, 0)}, ${fadeBackdrop})`,
   } as unknown as ViewStyle);
   const holding = session.holdUntil !== null;
+  const queued = session.sendState === "queued";
   const blocked = queue?.blocked;
   const blockedLabel = blocked === "running" ? t("answerQueue.agentRunning")
     : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
-  const disabled = readOnly || session.sending || session.sendState === "sending" || status === "running" || !!blocked || holding;
-  const waited = !readOnly && session.answerAt === null && session.sendState !== "sending" ? waitAge(session.at, now) : null;
+  const disabled = readOnly || session.sending || session.sendState === "sending" || runningBlocked || !!blocked || holding || queued;
+  const questionCount = session.set.questions.length;
+  const longStepper = questionCount > 3;
+  const navigationDisabled = session.followupStatus === "ended" || (!readOnly && disabled);
+  const pickerOpen = longStepper && !navigationDisabled && openQuestionPicker === cardKey;
+  if (openQuestionPicker === cardKey && !pickerOpen) setOpenQuestionPicker(null);
+  const waited = !postSend && !readOnly && !queued && session.answerAt === null && session.sendState !== "sending" ? waitAge(session.at, now) : null;
   const waitedLabel = waited === null ? null
     : waited.unit === "lessThanMinute" ? t("answerCard.waitedLessThanMinute")
     : waited.unit === "minutes" ? t("answerCard.waitedMinutes", { minutes: waited.value })
@@ -690,9 +760,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const waitedColor = waitedLong ? tokens.danger : tokens.foregroundMuted;
   const holdSeconds = holding ? Math.min(SEND_HOLD_MS / 1000, Math.max(0, sendHoldRemaining(agentId, at, now) ?? 0)) : 0;
   const sendHoldEnabled = preferences.sendHold !== false;
+  const showIntro = !queue && !postSend && !readOnly && !queued && areEnhancerPreferencesReady() && preferences.cardIntroSeen === false
+    && conversationDecisions?.length === 0;
   const showChecking = session.sendState === "sending" && session.restoredSendCheck === true;
   const showUnconfirmed = session.sendUnconfirmed === true && !holding && !readOnly && !session.sending && session.sendState !== "sending";
-  const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !session.sending && session.sendState !== "sending";
+  const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !queued && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
   const answer = answerText(agentId, at);
   const answeredCount = answeredQuestionCount(agentId, at);
@@ -710,16 +782,27 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ? t("answerCard.partialNoteMany", { count: unansweredNumbers.length })
     : t("answerCard.partialNote", { questions: unansweredList });
   const partialNoteFullText = t("answerCard.partialNoteFull", { note: partialNoteText });
-  const partialCapable = !readOnly && !session.sending && session.sendState !== "sending" && status !== "running" && !blocked && answeredCount > 0 && missing !== null;
+  const partialCapable = !postSend && !readOnly && !queued && !session.sending && session.sendState !== "sending"
+    && !runningBlocked && !blocked && answeredCount > 0 && missing !== null;
   const partialAvailable = partialCapable && !holding;
   const firstCustomIndex = session.set.questions.findIndex((_, i) => session.customConfirmed[i] !== undefined);
   const firstCustomContent = firstCustomIndex >= 0 ? session.customConfirmed[firstCustomIndex] : undefined;
   const customPreviewLine = firstCustomContent === undefined ? null
     : `${number(firstCustomIndex)}${customLetterFor(agentId, firstCustomIndex, at) ?? customAnswerLetter(session.set.questions[firstCustomIndex]!)}：${firstCustomContent.replace(/\s+/g, " ").trim()}`;
   // Display only: the sent message still comes from `answerText`/`formatCustomAnswers`.
-  const previewAnswer = pinnedPopover && customPreviewLine ? `${answerIndex(agentId, at) ?? ""}\n${customPreviewLine}` : answer;
+  const shortPreview = pinnedBody && !compactSheet;
+  const previewAnswer = shortPreview && customPreviewLine ? `${answerIndex(agentId, at) ?? ""}\n${customPreviewLine}` : answer;
   const label = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(13) };
   const muted = { ...label, color: tokens.foregroundMuted, fontSize: tokens.fs(12) };
+  const readOnlyOptionHint = readOnly ? t("answerCard.readOnlyOptionHint") : undefined;
+  const readOnlyOptionProps = (name: string, selected: boolean, multi: boolean) => ({
+    accessible: true,
+    accessibilityRole: multi ? "checkbox" : "radio",
+    accessibilityLabel: name,
+    accessibilityHint: readOnlyOptionHint,
+    accessibilityState: { selected, checked: selected, disabled: true },
+    ...(Platform.OS === "web" ? { "aria-checked": selected, "aria-disabled": true } : {}),
+  } as const);
   // Two grey lines above the question: what the person asked, and what this turn did.
   // Only facts the page proves go in the second line; a compact sheet keeps the first only.
   const askedView = context ? previewAsked(context.asked) : null;
@@ -747,7 +830,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const focus = (testId: string) => {
     setTimeout(() => {
       const current = getOptionSessionAt(agentId, at);
-      if (current?.at !== at || current.readOnly || current.sending || status === "running") return;
+      if (current?.at !== at || (current.readOnly && !testId.startsWith("option-followup-") && testId !== "option-hold-undo") || current.sending || (blocked || runningBlocked)) return;
       if (Platform.OS === "web") {
         const node = root.current?.querySelector<HTMLElement>(`[data-testid="${testId}"]`) ?? null;
         node?.focus({ preventScroll: true });
@@ -810,7 +893,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     transition.current = null;
   };
   const switchQuestion = (nextIndex: number) => {
-    if (nextIndex === index) return;
+    if (navigationDisabled || nextIndex === index || !session.set.questions[nextIndex]) return;
     if (readOnly) {
       resetPopoverScroll();
       prepareQuestionSwitch();
@@ -818,7 +901,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       return;
     }
     const current = getOptionSessionAt(agentId, at);
-    if (!current || (!current.resumed && !getOptionSession(agentId, at)) || current.at !== at || current.readOnly || current.sending || current.activeQuestion === nextIndex) return;
+    if (!current || !isReachable(current) || current.at !== at || current.readOnly || current.sending || current.activeQuestion === nextIndex) return;
     resetPopoverScroll();
     prepareQuestionSwitch();
     setActiveQuestion(agentId, nextIndex, at);
@@ -849,21 +932,22 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     pendingSend.current = pending;
     observer?.observe(card);
   };
-  const select = (letter: string) => {
+  const select = (letter: string, advance: boolean) => {
     const before = getOptionSessionAt(agentId, at);
-    if (!before || before.at !== at || before.readOnly || before.sending || status === "running") return;
+    // A press belongs to the question that rendered the row, even if it has since advanced.
+    if (!before || before.at !== at || before.activeQuestion !== index || disabled) return;
     // Multiple: a letter ticks or unticks and the card stays where it is, no advance, no focus move.
     if (before.multi[index] === true) { choose(agentId, index, letter, at); return; }
     const wasAnswered = before.choices[index] !== undefined;
     const previewPending = !wasAnswered && Object.keys(before.customConfirmed).length > 0 && before.set.questions.every((_, i) => i === index || before.choices[i] !== undefined) && preparePreview();
-    if (!wasAnswered && !previewPending) prepareQuestionSwitch();
-    choose(agentId, index, letter, at);
+    if (advance && !wasAnswered && !previewPending) prepareQuestionSwitch();
+    choose(agentId, index, letter, at, advance);
     const after = getOptionSessionAt(agentId, at);
     cancelUnchangedSwitch(after?.activeQuestion ?? index);
     if (!after || wasAnswered) return;
     if (after.activeQuestion !== index) resetPopoverScroll();
     if (missingQuestion(agentId, at) === null) { if (!previewPending) focus("option-send"); }
-    else focus(`option-row-${after.set.questions[after.activeQuestion]!.options[after.cursor[after.activeQuestion] ?? 0]!.letter}`);
+    else if (advance) focus(`option-row-${after.set.questions[after.activeQuestion]!.options[after.cursor[after.activeQuestion] ?? 0]!.letter}`);
   };
   const preparePreview = () => {
     if (Platform.OS !== "web") return false;
@@ -881,7 +965,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const openAndFocusCustom = () => {
     const current = getOptionSessionAt(agentId, at);
-    if (!current || current.at !== at || current.activeQuestion !== index || current.readOnly || current.sending || status === "running") return;
+    if (!current || current.at !== at || current.activeQuestion !== index || disabled) return;
     if (!current.customOpen[index]) {
       prepareResize(true);
       pendingCustomFocus.current = true;
@@ -930,9 +1014,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const resizeCustomInput = (height: number) => {
     const current = getOptionSessionAt(agentId, at);
     if (current?.at !== at || current.activeQuestion !== index) return;
-    const min = Math.max(44, tokens.fs(44));
-    const capped = (value: number) => Math.max(min, Math.min(tokens.fs(72), value));
-    if (capped(height) === capped(currentInputState.height)) return;
+    if (customInputHeight(height) === customInputHeight(currentInputState.height)) return;
     prepareResize(false);
     updateInputState({ height });
   };
@@ -956,7 +1038,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     }
   };
   const handleCustomKey = (event: KeyboardEvent) => {
-    if (decisionsOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+    if (decisionsOpen || pickerOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
     const current = getOptionSessionAt(agentId, at);
     if (current?.at !== at || current.activeQuestion !== index || !current.customOpen[index] || current.readOnly || current.sending) return;
     event.preventDefault(); event.stopPropagation();
@@ -966,8 +1048,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const keyboardProps = Platform.OS === "web" ? {
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
-      if (decisionsOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+      if (decisionsOpen || pickerOpen || disabled || event.defaultPrevented || getOptionSessionAt(agentId, at)?.at !== at || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const target = event.target as HTMLElement;
+      if (isInlineLink(target) || target.closest?.("[data-answer-card-block]")?.hasAttribute?.("data-answer-card-block")) return;
       if (target.getAttribute?.("data-testid") === "option-custom-input" || target.closest?.('[data-testid="option-custom-input"]')?.getAttribute?.("data-testid") === "option-custom-input") return;
       if (event.key.length === 1 && (/^[a-h]$/i.test(event.key) || event.key.toUpperCase() === customLetter)) {
         // A held letter key repeats keydown; one physical press must tick once, not toggle back.
@@ -979,7 +1062,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           openAndFocusCustom();
         } else if (question.options.some(option => option.letter === letter)) {
           event.preventDefault(); event.stopPropagation();
-          select(letter);
+          select(letter, true);
         }
         return;
       }
@@ -995,11 +1078,43 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   } : {};
   const renderQuestion = (index: number, measure = false) => {
     const question = session.set.questions[index]!;
+    const display = answerCardText(question);
+    const markdownProps = { tokens, linkHint: t("answerCard.openLinkHint"), interactive: !measure };
+    const renderBlock = (kind: "code" | "table", text: string, key: number) => <CardTextBlock key={key} kind={kind} text={text}
+      tokens={tokens} interactive={!measure} label={t(kind === "code" ? "answerCard.codeBlock" : "answerCard.tableBlock")} />;
+    const stem = display?.question ?? [{ kind: "text", text: question.text }];
+    const hasHeading = stem[0]?.kind === "text";
     const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
     const customOpen = !!session.customOpen[index];
     const customConfirmed = session.customConfirmed[index];
     const multi = session.multi[index] === true;
     const chosenLetters = choiceLetters(session.choices[index] ?? "");
+    const previous = previousDecisions.get(index);
+    const recalled = previous ? mapRecalledLetters(previous, question.options) : null;
+    const sameChoice = customConfirmed === undefined && recalled !== null
+      && recalled.length === chosenLetters.length && recalled.every(letter => chosenLetters.includes(letter));
+    const reuse = !disabled && recalled && customConfirmed === undefined && !chosenLetters.length ? () => {
+      const current = getOptionSessionAt(agentId, at);
+      if (current?.set !== session.set || !isReachable(current) || (queue && !queue.isCurrent())) return;
+      reuseOptionAnswer(agentId, index, recalled, at);
+    } : undefined;
+    const pinnedText = preferences.pinnedOptionText;
+    const pinnedKey = pinnedOptionKey(pinnedText);
+    const pinnedMatches = pinnedKey ? question.options.filter(option => normalizeRecallText(option.text) === pinnedKey) : [];
+    const editablePinnedQuestion = () => {
+      const current = getOptionSessionAt(agentId, at);
+      if (disabled || mountedFocusKey.current !== cardKey || current?.set !== session.set || current.activeQuestion !== index
+        || !isReachable(current) || current.dismissed || current.superseded || current.readOnly || current.sending
+        || current.holdUntil !== null || (current.sendState !== "idle" && current.sendState !== "undone")
+        || (queue && !queue.isCurrent())) return null;
+      return current;
+    };
+    const pinAction = (id: string, text: string, onPress: () => void, accessibilityLabel?: string) => (
+      <Pressable key={id} {...focusProps(id)} testID={id} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+        onPress={onPress} style={[{ alignSelf: "flex-start", maxWidth: "100%", minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }, focusStyle(id)]}>
+        <Text style={{ ...muted, color: tokens.foreground, lineHeight: tokens.fs(17), fontWeight: "600" }}>{text}</Text>
+      </Pressable>
+    );
     const multiToggle = readOnly
       ? (multi ? <Text testID={measure ? undefined : "option-multi-flag"} style={muted}>{t("answerCard.multiple")}</Text> : null)
       : <Pressable {...focusProps("option-multi-toggle")} testID={measure ? undefined : "option-multi-toggle"} accessibilityRole="checkbox" accessibilityState={{ checked: multi, disabled }} accessibilityLabel={t("answerCard.multiple")} disabled={disabled} onPress={() => toggleMulti(agentId, index, at)} style={[{ minHeight: queue ? 44 : 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: multi ? tokens.accent : tokens.border, backgroundColor: multi ? tokens.accentBg : "transparent" }, focusStyle("option-multi-toggle")]}>
@@ -1008,63 +1123,259 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-            <Text selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1 }}>{question.text}</Text>
+            <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(hasHeading ? stem[0]!.text.trim() : "")} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
           </View>
-          {previousDecisions.get(index) ? (
+          {(hasHeading ? stem.slice(1) : stem).map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i)
+            : text.trim() ? <InlineCardMarkdown key={i} {...markdownProps} parts={cardMarkdown(text.trim())} selectable style={{ ...label, fontWeight: "700" }} /> : null)}
+          {previous ? (
             <LastDecisionHint
-              match={previousDecisions.get(index)!}
-              chosenText={session.choices[index] === undefined || session.customConfirmed[index] !== undefined
+              match={previous}
+              chosenText={!chosenLetters.length || customConfirmed !== undefined || sameChoice
                 ? undefined
                 : chosenLetters.map(letter => question.options.find(option => option.letter === letter)?.text).filter((text): text is string => !!text).join("; ")}
+              onReuse={reuse}
               tokens={tokens}
             />
           ) : null}
+          {pinnedMatches.length && pinnedText ? (
+            <View style={{ gap: 4 }}>
+              <Text testID={measure ? undefined : "option-pinned-hint"} selectable style={{ ...muted, lineHeight: tokens.fs(17) }}>
+                {t("answerCard.pinnedOptionHint", { text: pinnedText })}
+              </Text>
+              {!disabled ? <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 8 }}>
+                {pinnedMatches.filter(option => !chosenLetters.includes(option.letter)).map(({ letter }) => (
+                  pinAction(`option-pinned-select-${letter}`, t("answerCard.selectPinnedOption", { letter }), () => {
+                    const current = editablePinnedQuestion();
+                    if (!current || getEnhancerPreferences().pinnedOptionText !== pinnedText
+                      || choiceLetters(current.choices[index] ?? "").includes(letter)) return;
+                    choose(agentId, index, letter, at, false);
+                  })
+                ))}
+                {pinAction("option-unpin", t("answerCard.unpinOption"), () => {
+                  if (editablePinnedQuestion() && getEnhancerPreferences().pinnedOptionText === pinnedText) {
+                    void updateEnhancerPreferences({ pinnedOptionText: null });
+                  }
+                })}
+              </View> : null}
+            </View>
+          ) : null}
           {question.options.map(option => {
             const selected = chosenLetters.includes(option.letter);
-            const [first, ...rest] = option.text.split("\n");
-            const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: readOnly ? tokens.surface2 : selected ? tokens.accentBg : tokens.surface1 };
+            const [firstPart, ...following] = display?.options[option.letter] ?? [{ kind: "text", text: option.text }];
+            const [first, ...rest] = (firstPart?.text ?? option.text).split("\n");
+            const main = cardMarkdown(first!);
+            const details = [...(rest.length ? [{ kind: "text" as const, text: rest.join("\n") }] : []), ...following]
+              .map(part => ({ ...part, inline: part.kind === "text" ? cardMarkdown(part.text) : null }));
+            const plain = [plainCardMarkdown(main), ...details.map(({ inline, text }) => inline ? plainCardMarkdown(inline) : text)].join("\n");
+            const optionLabel = t("answerCard.optionLabel", { letter: option.letter, text: plain });
+            const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: fills.row[readOnly ? "readOnly" : selected ? "selected" : "editable"] };
             const contents = <>
               {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
               <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
-              <View style={{ flex: 1 }}><Text style={label}>{first}</Text>{rest.length ? <Text style={muted}>{rest.join("\n")}</Text> : null}</View>
+              <View style={{ flex: 1, minWidth: 0 }} {...(Platform.OS === "web" ? { dataSet: { optionText: true } } : {})}>
+                <InlineCardMarkdown {...markdownProps} parts={main} style={label} />
+                {details.map(({ inline }, i) => inline ? <InlineCardMarkdown key={i} {...markdownProps} parts={inline} style={muted} /> : null)}
+              </View>
               {option.recommended ? <Text style={{ ...muted, color: readOnly ? tokens.foregroundMuted : recommendedBadgeColor(tokens), overflow: "hidden", borderRadius: 10, backgroundColor: readOnly ? "transparent" : tokens.accentBg, paddingHorizontal: 8, paddingVertical: 3 }}>{t("answerCard.recommended")}</Text> : null}
               {selected && !multi ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
             </>;
             const state = multi ? { checked: selected, disabled } : { selected, disabled };
-            return readOnly
-              ? <View key={option.letter} testID={measure ? undefined : `option-row-${option.letter}`} accessibilityState={multi ? { checked: selected, disabled: true } : { selected, disabled: true }} style={rowStyle}>{contents}</View>
-              : <Pressable key={option.letter} {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={t("answerCard.optionLabel", { letter: option.letter, text: option.text })} disabled={disabled} onPress={() => select(option.letter)} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
+            const row = readOnly
+              ? <View testID={measure ? undefined : `option-row-${option.letter}`} {...readOnlyOptionProps(optionLabel, selected, multi)} style={rowStyle}>{contents}</View>
+              : <Pressable {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={optionLabel} disabled={disabled} onPress={event => {
+                if (Platform.OS === "web") {
+                  const target = event?.target as unknown as Element | undefined;
+                  if (isInlineLink(target)) return;
+                  const text = target?.closest?.('[data-option-text]');
+                  const selection = text && globalThis.getSelection?.();
+                  if (selection && !selection.isCollapsed && text.contains(selection.anchorNode)) return;
+                }
+                // Web Pressable reports keyboard activation as a key event or a zero-detail click.
+                // Choose here exactly once, regardless of how the host implements Enter.
+                const input = event?.nativeEvent as { key?: string; detail?: number; pointerType?: string } | undefined;
+                const keyboard = Platform.OS === "web" && !input?.pointerType && (!!input?.key || input?.detail === 0);
+                select(option.letter, keyboard);
+              }} style={[rowStyle, focusStyle(`option-row-${option.letter}`)]}>{contents}</Pressable>;
+            const pinKey = !disabled && selected && customConfirmed === undefined ? pinnedOptionKey(option.text) : null;
+            return <React.Fragment key={option.letter}>
+              {row}
+              {pinKey && pinKey !== pinnedKey ? pinAction(`option-pin-${option.letter}`, t("answerCard.pinOption"), () => {
+                const current = editablePinnedQuestion();
+                if (!current || current.customConfirmed[index] !== undefined
+                  || !choiceLetters(current.choices[index] ?? "").includes(option.letter)
+                  || pinnedOptionKey(getEnhancerPreferences().pinnedOptionText) === pinKey) return;
+                void updateEnhancerPreferences({ pinnedOptionText: option.text });
+              }, t("answerCard.pinOptionLabel", { letter: option.letter })) : null}
+              {details.map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i) : null)}
+            </React.Fragment>;
           })}
+          {question.extraLetters?.length ? (
+            <Text testID={measure ? undefined : "option-extra-letters"} style={muted}>
+              {t("answerCard.extraLetters", { letters: question.extraLetters.join(t("answerCard.questionListSeparator")) })}
+            </Text>
+          ) : null}
           {(() => {
             const rowId = `option-row-${customLetter}`;
             const customFocused = focused === rowId || focused === "option-custom-input";
-            const rowStyle = { minHeight: 44, flexDirection: "row" as const, alignItems: "flex-start" as const, gap: 10, paddingHorizontal: customFocused ? 9 : 10, paddingVertical: 0, borderRadius: 8, borderWidth: customFocused ? 2 : 1, borderColor: readOnly ? tokens.border : customFocused ? (tokens.isDark ? tokens.foreground : tokens.accent) : customOpen ? (tokens.isDark ? tokens.foreground : withAlpha(tokens.accent, 0.55)) : tokens.border, backgroundColor: readOnly ? tokens.surface2 : customOpen ? tokens.accentBg : tokens.surface1 };
+            const customSelected = customConfirmed !== undefined;
+            const customText = customConfirmed ?? t("answerCard.other");
+            const rowStyle = { minHeight: 44, flexDirection: "row" as const, alignItems: "flex-start" as const, gap: 10, paddingHorizontal: customFocused ? 9 : 10, paddingVertical: 0, borderRadius: 8, borderWidth: customFocused ? 2 : 1, borderColor: readOnly ? tokens.border : customFocused ? (tokens.isDark ? tokens.foreground : tokens.accent) : customOpen ? (tokens.isDark ? tokens.foreground : withAlpha(tokens.accent, 0.55)) : tokens.border, backgroundColor: fills.row[readOnly ? "readOnly" : customOpen ? "selected" : "editable"] };
             const contents = <>
               <Text style={{ ...label, color: !readOnly && customOpen ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: !readOnly && customOpen ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3, marginTop: customFocused ? 8 : 9 }}>{customLetter}</Text>
               <View style={{ flex: 1, minWidth: 0 }}>
-                {readOnly ? <Text selectable style={label}>{customConfirmed ?? t("answerCard.other")}</Text> : customOpen ? <>
-                  <TextInput ref={setCustomInput} {...(Platform.OS === "web" ? { onFocus: (event: { stopPropagation(): void }) => { event.stopPropagation(); setFocused("option-custom-input"); }, onBlur: (event: { stopPropagation(): void }) => { event.stopPropagation(); setFocused(current => current === "option-custom-input" ? null : current); } } : {})} testID="option-custom-input" accessibilityLabel={t("answerCard.other")} placeholder={t("answerCard.otherHint")} value={session.customDrafts[index] ?? ""} onChangeText={text => { if (getOptionSessionAt(agentId, at)?.at === at) { setCustomDraft(agentId, index, text, at); if (text.trim()) updateInputState({ empty: false }); } }} multiline numberOfLines={1} editable={!disabled} onContentSizeChange={event => resizeCustomInput(event.nativeEvent.contentSize.height)} style={[{ ...label, fontSize: width <= 390 ? Math.max(16, tokens.fs(16)) : label.fontSize, padding: 0, borderWidth: 0, lineHeight: tokens.fs(20), paddingVertical: Math.max(0, (Math.max(44, tokens.fs(44)) - tokens.fs(20)) / 2), minHeight: Math.max(44, tokens.fs(44)), maxHeight: Math.max(44, tokens.fs(72)), height: Math.max(44, tokens.fs(44), Math.min(tokens.fs(72), currentInputState.height)), marginVertical: customFocused ? -2 : -1, textAlignVertical: "top" }, Platform.OS === "web" ? { outlineStyle: "none" } as unknown as ViewStyle : undefined]} />
+                {readOnly ? <Text selectable style={label}>{customText}</Text> : customOpen ? <>
+                  <TextInput ref={setCustomInput} {...(Platform.OS === "web" ? { onFocus: (event: { stopPropagation(): void }) => { event.stopPropagation(); setFocused("option-custom-input"); }, onBlur: (event: { stopPropagation(): void }) => { event.stopPropagation(); setFocused(current => current === "option-custom-input" ? null : current); } } : {})} testID="option-custom-input" accessibilityLabel={t("answerCard.other")} placeholder={t("answerCard.otherHint")} value={session.customDrafts[index] ?? ""} onChangeText={text => { if (getOptionSessionAt(agentId, at)?.at === at) { setCustomDraft(agentId, index, text, at); if (text.trim()) updateInputState({ empty: false }); } }} multiline numberOfLines={1} editable={!disabled} onContentSizeChange={event => resizeCustomInput(event.nativeEvent.contentSize.height)} style={[{ ...label, fontSize: width <= 390 ? Math.max(16, tokens.fs(16)) : label.fontSize, padding: 0, borderWidth: 0, lineHeight: customLineHeight, paddingVertical: customPadding, minHeight: customMinHeight, maxHeight: customMaxHeight, height: customInputHeight(currentInputState.height), marginVertical: customFocused ? -2 : -1, textAlignVertical: "top" }, Platform.OS === "web" ? { outlineStyle: "none" } as unknown as ViewStyle : undefined]} />
                   {currentInputState.empty ? <Text testID="option-custom-empty" accessibilityLiveRegion="polite" style={{ ...muted, color: tokens.danger }}>{t("answerCard.otherEmpty")}</Text> : null}
                 </> : <><Text style={label}>{t("answerCard.other")}</Text><Text style={muted}>{t("answerCard.otherHint")}</Text></>}
               </View>
-              {readOnly && customConfirmed !== undefined ? <Text style={{ ...label, color: tokens.foregroundMuted, fontWeight: "700" }}>✓</Text> : null}
+              {readOnly && customSelected ? <Text style={{ ...label, color: tokens.foregroundMuted, fontWeight: "700" }}>✓</Text> : null}
             </>;
             return readOnly
-              ? <View testID={measure ? undefined : rowId} accessibilityState={{ selected: customOpen, disabled: true }} style={rowStyle}>{contents}</View>
+              ? <View testID={measure ? undefined : rowId} {...readOnlyOptionProps(t("answerCard.optionLabel", { letter: customLetter, text: customText }), customSelected, multi)} style={rowStyle}>{contents}</View>
               : <Pressable {...focusProps(rowId)} {...(Platform.OS === "web" ? { "aria-pressed": customOpen } : {})} testID={rowId} accessibilityRole="button" accessibilityState={{ selected: customOpen, disabled }} disabled={disabled} onPress={openAndFocusCustom} style={[rowStyle, Platform.OS === "web" ? { outlineStyle: "none" } as unknown as ViewStyle : undefined]}>{contents}</Pressable>;
           })()}
           {!readOnly && customOpen ? <Pressable {...focusProps("option-custom-confirm")} testID="option-custom-confirm" accessibilityRole="button" disabled={disabled} onPress={confirmCustomInput} style={[{ minHeight: 44, justifyContent: "center", alignItems: "center" }, focusStyle("option-custom-confirm")]}><Text style={label}>{t("answerCard.next")}</Text></Pressable> : null}
         </Animated.View>
     );
   };
-  // In the popover the saved replies move inside the question body, below the options; on the
-  // timeline and the sheet they keep their own row under the card body.
-  const savedRepliesRow = !queue && !readOnly && preferences.savedReplies.length > 0 ? <View testID="saved-replies-row" accessibilityLabel={t("answerStyle.savedRepliesLabel")} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: pinnedPopover ? 0 : 16, paddingBottom: 12, ...(pinnedPopover ? { paddingTop: 12 } : {}) }}>
-    {preferences.savedReplies.map((phrase, index) => <Pressable key={index} testID={`saved-reply-${index}`} accessibilityRole="button" accessibilityLabel={phrase} {...(Platform.OS === "web" ? { onMouseDown: (event: React.MouseEvent) => event.preventDefault() } : {})} onPress={() => { const target = latestComposer.current; if (!target) return; const prompt = target.prompt; const selection = target.selection; if (!selection) { const last = prompt.charAt(prompt.length - 1); target.insertText(last !== "" && !/\s/.test(last) ? ` ${phrase}` : phrase); return; } const start = Math.max(0, Math.min(selection.start, prompt.length)); const previous = start > 0 ? prompt.charAt(start - 1) : ""; target.insertText(previous !== "" && !/\s/.test(previous) ? ` ${phrase}` : phrase); }} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: tokens.border, borderRadius: 18 }}><Text style={label}>{phrase}</Text></Pressable>)}
+  const insertSavedReply = (phrase: string) => {
+    const target = latestComposer.current;
+    if (!target) return;
+    const { prompt, selection } = target;
+    const start = selection ? Math.max(0, Math.min(selection.start, prompt.length)) : prompt.length;
+    const previous = start > 0 ? prompt.charAt(start - 1) : "";
+    target.insertText(previous !== "" && !/\s/.test(previous) ? ` ${phrase}` : phrase);
+    onClose?.();
+  };
+  // Pinned cards keep saved replies in the scroll, below the options.
+  const savedRepliesRow = !queue && !postSend && !readOnly && preferences.savedReplies.length > 0 ? <View testID="saved-replies-row" accessibilityLabel={t("answerStyle.savedRepliesLabel")} style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: pinnedBody ? 0 : 16, paddingBottom: 12, ...(pinnedBody && !compactSheet ? { paddingTop: 12 } : {}) }}>
+    {preferences.savedReplies.map((phrase, index) => <Pressable key={index} testID={`saved-reply-${index}`} accessibilityRole="button"
+      accessibilityLabel={onClose ? t("answerStyle.savedReplyInsertAndClose", { phrase }) : phrase}
+      {...(Platform.OS === "web" ? { onMouseDown: (event: React.MouseEvent) => event.preventDefault() } : {})}
+      onPress={() => insertSavedReply(phrase)} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: tokens.border, borderRadius: 18 }}><Text style={label}>{phrase}</Text></Pressable>)}
   </View> : null;
-  const sendError = session.error ? <Text testID="option-send-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.error", { reason: session.error })}</Text> : null;
-  const cardBody = <View style={{ padding: pinnedPopover ? 12 : 16, gap: pinnedPopover ? 8 : 12, ...(pinnedPopover ? { flexShrink: 1, minHeight: 0 } : {}) }}>
+  const positionLabel = (i: number) => t("answerCard.questionPosition", { position: i + 1, total: questionCount });
+  const openNumbers = new Set(unansweredNumbers);
+  const isAnswered = (i: number) => !openNumbers.has(number(i));
+  const stepHeight = queue || compact || Platform.OS !== "web" ? 44 : 36;
+  const stepStyle: ViewStyle = { minHeight: stepHeight, minWidth: stepHeight, maxWidth: "100%", paddingHorizontal: 8, justifyContent: "center", alignItems: "center", borderRadius: 18 };
+  const nextUnanswered = !disabled && isAnswered(index) && missing !== null
+    ? Array.from({ length: questionCount - 1 }, (_, offset) => (index + 1 + offset) % questionCount).find(i => !isAnswered(i))
+    : undefined;
+  const nextQuestion = nextUnanswered === undefined ? null : <Pressable {...focusProps("option-next-question")}
+    testID="option-next-question" accessibilityRole="button" accessibilityLabel={t("answerCard.nextQuestion")} onPress={() => {
+      const current = getOptionSessionAt(agentId, at);
+      if (current?.activeQuestion !== index || current.sendState === "holding" || current.sendState === "sending" || (queue && !queue.isCurrent())) return;
+      switchQuestion(nextUnanswered);
+      const after = getOptionSessionAt(agentId, at);
+      if (after?.activeQuestion !== nextUnanswered) return;
+      const next = after.set.questions[nextUnanswered]!.options[after.cursor[nextUnanswered] ?? 0];
+      if (next) focus(`option-row-${next.letter}`);
+    }} style={[{ ...stepStyle, alignSelf: "flex-end" }, focusStyle("option-next-question")]}>
+    <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.nextUnansweredQuestion")}</Text>
+  </Pressable>;
+  const pickerId = "option-question-picker";
+  const focusPicker = () => root.current?.querySelector<HTMLElement>(`[data-testid="${pickerId}"]`)?.focus({ preventScroll: true });
+  const closePicker = () => {
+    setOpenQuestionPicker(null);
+    if (Platform.OS === "web") setTimeout(focusPicker, 0);
+  };
+  const onNavigationKey = (inPicker: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
+    if (navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
+      || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+    if (!step) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next = index + step;
+    if (next < 0 || next >= questionCount) return;
+    const id = longStepper && !inPicker ? pickerId : `option-question-${next}`;
+    event.currentTarget.querySelector<HTMLElement>(`[data-testid="${id}"]`)?.focus({ preventScroll: !inPicker });
+    switchQuestion(next);
+  };
+  const markedStep = (text: string, i: number, animate: boolean) => !isAnswered(i) ? text
+    : animate && Platform.OS === "web" && !readOnly && i === index && answer !== null && session.customConfirmed[i] !== undefined
+      ? <>{text} <Text testID="option-confirmed-check" style={{ display: "inline-block" } as unknown as ViewStyle}>✓</Text></>
+      : `${text} ✓`;
+  const renderQuestionTabs = (inPicker: boolean) => <View
+    testID={inPicker ? "option-question-jump-list" : "option-question-labels"}
+    accessibilityRole="tablist"
+    {...(Platform.OS === "web" ? { onKeyDown: onNavigationKey(inPicker) } : {})}
+    style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minWidth: 0, maxWidth: "100%", gap: 4 }}
+  >
+    {session.set.questions.map((q, i) => {
+      const id = `option-question-${i}`;
+      const selected = i === index;
+      const answered = isAnswered(i);
+      const tabStyle = { ...stepStyle, backgroundColor: selected ? tokens.accentBg : "transparent" };
+      const questionText = answerCardText(q)?.question.filter(part => part.kind !== "code").map(part => part.text).join("\n").trim() ?? q.text;
+      const plainQuestion = plainCardMarkdown(cardMarkdown(questionText));
+      const props = {
+        testID: id,
+        accessibilityRole: "tab" as const,
+        accessibilityState: { selected, disabled: navigationDisabled },
+        accessibilityLabel: answered ? t("answerCard.questionPositionAnswered", { position: positionLabel(i) }) : positionLabel(i),
+        accessibilityHint: optionShortName(plainQuestion === questionText ? q.title : plainQuestion, number(i)),
+      };
+      const text = <Text style={{ ...label, color: selected ? tokens.foreground : tokens.foregroundMuted, fontWeight: selected ? "700" : "400", textAlign: "center" }}>
+        {markedStep(`Q${number(i)}`, i, !inPicker)}
+      </Text>;
+      if (session.followupStatus === "ended") return <View key={i} {...props} style={tabStyle}>{text}</View>;
+      const jump = () => {
+        switchQuestion(i);
+        if (inPicker) closePicker();
+      };
+      return <Pressable key={i} {...props} {...focusProps(id)} disabled={navigationDisabled}
+        {...(Platform.OS === "web" ? { tabIndex: selected ? 0 : -1, ...(readOnly ? { focusable: true, onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
+          if (event.key === " ") { event.preventDefault(); jump(); }
+        } } : {}) } : {})}
+        onPress={jump} style={[tabStyle, focusStyle(id)]}>{text}</Pressable>;
+    })}
+  </View>;
+  const renderStepArrow = (step: -1 | 1) => {
+    const prev = step < 0;
+    const next = index + step;
+    const id = prev ? "option-question-prev" : "option-question-next";
+    const inactive = navigationDisabled || next < 0 || next >= questionCount;
+    return <Pressable testID={id} {...focusProps(id)} accessibilityRole="button"
+      accessibilityLabel={t(prev ? "answerCard.previousQuestion" : "answerCard.nextQuestion")}
+      accessibilityState={{ disabled: inactive }} disabled={inactive}
+      onPress={() => {
+        if (inactive) return;
+        // When this arrow becomes disabled, keep keyboard focus on the stepper.
+        if (Platform.OS === "web" && (next + step < 0 || next + step >= questionCount)) focusPicker();
+        switchQuestion(next);
+      }} style={[stepStyle, inactive ? { opacity: 0.5 } : undefined, focusStyle(id)]}>
+      <Text style={label}>{prev ? "‹" : "›"}</Text>
+    </Pressable>;
+  };
+  const errorKind = session.sendError?.kind;
+  const errorDetailsOpen = session.sendError !== undefined && openSendError === session.sendError;
+  const sendError = session.error ? <View>
+    <Text testID="option-send-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>
+      {errorKind === "connection" ? t("answerCard.sendErrorConnection")
+        : errorKind === "ended" ? t("answerCard.sendErrorEnded")
+        : errorKind === "unconfirmed" ? t("answerCard.sendUnconfirmed")
+        : t("answerCard.sendErrorOther")}
+    </Text>
+    <Pressable {...focusProps("option-send-error-details")} testID="option-send-error-details" accessibilityRole="button"
+      accessibilityState={{ expanded: errorDetailsOpen }}
+      onPress={() => setOpenSendError(errorDetailsOpen ? undefined : session.sendError)}
+      style={[{ alignSelf: "flex-start", justifyContent: "center", minHeight: stepHeight }, focusStyle("option-send-error-details")]}>
+      <Text style={{ ...muted, textDecorationLine: "underline" }}>{t("answerCard.sendErrorDetails")}</Text>
+    </Pressable>
+    {errorDetailsOpen ? <Text testID="option-send-error-reason" selectable style={muted}>{session.error}</Text> : null}
+  </View> : null;
+  const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={shortPreview || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(shortPreview ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
+  const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
+    <ScrollView testID="option-question-scroll" {...popoverScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }}>
+      {body}
+    </ScrollView>
+    {cappedPopover && popoverScrollCue.top ? <View testID="option-scroll-fade-top" pointerEvents="none" style={scrollFade("top")} /> : null}
+    {cappedPopover && popoverScrollCue.bottom ? <View testID="option-scroll-fade-bottom" pointerEvents="none" style={scrollFade("bottom")} /> : null}
+  </View>;
+  const cardBody = <View style={{ padding: pinnedBody ? 12 : 16, gap: pinnedBody ? 8 : 12, ...(pinnedBody && !compactSheet ? { flexShrink: 1, minHeight: 0 } : {}), ...(docked ? { flexGrow: 1 } : {}) }}>
         {showContext ? <View testID="option-context" style={{ gap: 2 }}>
           <Pressable
             {...focusProps("option-context-asked")}
@@ -1091,31 +1402,37 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             focusStyle={focusStyle("option-decisions-toggle")}
           /> : null}
         </View> : null}
+        {queue
+          ? <AnswerCardPendingPermission kind={queue.pendingPermission ?? null} openAgent={openAgent} tokens={tokens} t={t} />
+          : <LiveAnswerCardPendingPermission agentId={agentId} serverId={serverId} openAgent={openAgent} tokens={tokens} t={t} />}
         {session.followupStatus === "waiting" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusWaiting", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "ended" ? <Text testID="option-followup-heading" style={muted}>{t("answerCard.statusEnded", { chosen: answeredCount, total: session.set.questions.length })}</Text> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-saved-position" style={muted}>{t("answerCard.savedPosition", { question: number(session.activeQuestion) })}</Text> : null}
-        {session.followupStatus === "ended" ? <Text testID="option-ended-message" style={muted}>{t("answerCard.endedMessage")}</Text> : null}
-        {(() => {
-          const tabs = <>
-          {session.set.questions.map((q, i) => {
-            const chosenText = choiceLetters(session.choices[i] ?? "")
-              .map(letter => q.options.find(option => option.letter === letter)?.text)
-              .filter((text): text is string => !!text)
-              .join("; ")
-              .replace(/\s+/g, " ")
-              .trim();
-            const customText = session.customConfirmed[i];
-            const customPoints = customText === undefined ? [] : Array.from(customText);
-            const tabText = customText !== undefined
-              ? `✓ ${customPoints.slice(0, 9).join("").replace(/[\r\n]/g, " ")}${customPoints.length > 9 ? "…" : ""}`
-              : (readOnly || i !== index) && chosenText
-              ? `✓ ${chosenText.length > 18 ? `${chosenText.slice(0, 17).trimEnd()}…` : chosenText}`
-              : `Q${number(i)} · ${optionShortName(q.title, number(i))}`;
-            const tabStyle = { minHeight: queue ? 44 : 36, justifyContent: "center" as const, borderRadius: 18, paddingHorizontal: 12, backgroundColor: i === index ? tokens.surface2 : "transparent" };
-            const tabLabel = <Text style={{ ...label, color: i === index ? tokens.foreground : tokens.foregroundMuted, fontWeight: i === index ? "700" : "400" }}>{Platform.OS === "web" && !readOnly && i === index && answer !== null && customText !== undefined ? <><Text testID="option-confirmed-check" style={{ display: "inline-block" } as unknown as ViewStyle}>✓</Text>{tabText.slice(1)}</> : tabText}</Text>;
-            if (session.followupStatus === "ended") return <View key={i} testID={`option-question-${i}`} accessibilityState={{ selected: i === index, disabled: true }} style={tabStyle}>{tabLabel}</View>;
-            return <Pressable key={i} testID={`option-question-${i}`} accessibilityRole="tab" accessibilityState={{ selected: i === index }} disabled={!readOnly && disabled} {...(Platform.OS === "web" && readOnly ? { focusable: true, tabIndex: 0, onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => { if (event.key === " ") { event.preventDefault(); switchQuestion(i); } } } : {})} onPress={() => switchQuestion(i)} style={tabStyle}>{tabLabel}</Pressable>;
-          })}
+        {session.followupStatus === "ended" || followupEnded ? <Text testID="option-ended-message" style={muted}>{t("answerCard.endedMessage")}</Text> : null}
+        <View testID="option-tabs" style={{ flexDirection: "row", flexWrap: "wrap", flexShrink: 0, alignItems: "center", gap: 4 }}>
+          {longStepper ? <View
+            testID="option-question-stepper"
+            {...(Platform.OS === "web" ? { onKeyDown: onNavigationKey(false) } : {})}
+            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", maxWidth: "100%" }}
+          >
+            {renderStepArrow(-1)}
+            <Pressable {...focusProps(pickerId)} testID={pickerId} accessibilityRole="button"
+              accessibilityState={{ expanded: pickerOpen, disabled: navigationDisabled }}
+              accessibilityLabel={isAnswered(index) ? t("answerCard.questionPositionAnswered", { position: positionLabel(index) }) : positionLabel(index)}
+              accessibilityHint={t("answerCard.jumpToQuestion")} disabled={navigationDisabled}
+              onPress={() => { if (!navigationDisabled) setOpenQuestionPicker(cardKey); }}
+              style={[{ ...stepStyle, flexDirection: "row", gap: 4, backgroundColor: fills.questionPicker }, focusStyle(pickerId)]}
+            >
+              <Text style={{ ...label, fontWeight: "700" }} testID="option-question-position">
+                {markedStep(`${index + 1}/${questionCount}`, index, true)}
+              </Text>
+              <Text style={muted}>⌄</Text>
+            </Pressable>
+            {renderStepArrow(1)}
+          </View> : <>
+            {renderQuestionTabs(false)}
+            <Text testID="option-question-position" accessible accessibilityLabel={positionLabel(index)} style={muted}>{`${index + 1}/${questionCount}`}</Text>
+          </>}
           {session.followupStatus === "waiting" && !hasNewerAnswerCard(agentId, at) ? <Pressable testID="option-resume" accessibilityRole="button" onPress={() => { void resumeAnswerDraft(agentId, at).then(ok => {
             setResumeRetry(!ok);
             if (ok && Platform.OS === "web") setTimeout(() => {
@@ -1126,23 +1443,32 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               const first = active.set.questions[active.activeQuestion]?.options[0];
               if (first) card?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`)?.focus({ preventScroll: true });
             }, 0);
-          }).catch(() => setResumeRetry(true)); }} style={{ minHeight: 44, justifyContent: "center" }}><Text>{t("answerCard.continueAnswering")}</Text></Pressable> : null}
+          }).catch(() => setResumeRetry(true)); }} style={{ minHeight: 44, justifyContent: "center" }}><Text style={{ ...label, fontSize: tokens.fs(14) }}>{t("answerCard.continueAnswering")}</Text></Pressable> : null}
           {resumeRetry ? <Text testID="option-resume-retry" accessibilityRole="alert">{t("answerCard.tryAgain")}</Text> : null}
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
-          {!readOnly && !session.sending && session.sendState !== "sending" && !holding ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
-          </>;
-          // A long card can name twelve questions; wrapped tabs would eat the whole card, so
-          // the tab strip keeps one row and scrolls sideways on every surface.
-          return <ScrollView horizontal testID="option-tabs" showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0, maxHeight: queue ? 44 : 36 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{tabs}</ScrollView>;
-        })()}
+          {!postSend && !readOnly && !session.sending && session.sendState !== "sending" && !holding && !queued ? <Pressable testID="option-dismiss" accessibilityRole="button" onPress={() => { if (getOptionSessionAt(agentId, at)?.at === at) dismiss(agentId, at); }} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable> : null}
+        </View>
+        {newerQuestion}
+        {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Text testID="option-card-intro-text" style={{ ...muted, flex: 1 }}>{sendHoldEnabled ? t("answerCard.introWithUndo") : t("answerCard.intro")}</Text>
+          <Pressable {...focusProps("option-card-intro-dismiss")} testID="option-card-intro-dismiss" accessibilityRole="button"
+            onPress={markCardIntroSeen} style={[{ justifyContent: "center", minHeight: stepHeight, paddingHorizontal: 6 }, focusStyle("option-card-intro-dismiss")]}>
+            <Text style={{ ...muted, textDecorationLine: "underline" }}>{t("answerCard.introDismiss")}</Text>
+          </Pressable>
+        </View> : null}
+        {pickerOpen ? <Modal title={t("answerCard.jumpToQuestion")} open={pickerOpen} onOpenChange={open => { if (!open) closePicker(); }}>
+          <Modal.Content>{renderQuestionTabs(true)}</Modal.Content>
+        </Modal> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
-        {pinnedPopover ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}
+        {pinnedBody && !readOnly ? null : <Text testID="option-progress" style={muted}>{progressText}</Text>}
         {waitedLabel ? <Text testID="option-waited" style={{ ...muted, color: waitedColor }}>{waitedLabel}</Text> : null}
+        {storageError ? <Text testID="option-storage-warning" accessibilityLiveRegion="polite" style={contextLine}>{t("answerCard.choiceMayNotBeSaved")}</Text> : null}
+        {!readOnly && session.invalidDraft ? <Text testID="option-invalid-draft" accessibilityLiveRegion="polite" style={contextLine}>{t("answerCard.draftCouldNotBeRead")}</Text> : null}
         {showChecking ? <Text testID="option-send-checking" accessibilityRole="alert" style={{ ...muted, color: tokens.foregroundMuted }}>{t("answerCard.sendChecking")}</Text> : null}
         {showUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendUnconfirmed")}</Text> : null}
         {showInterrupted ? <Text testID="option-send-interrupted" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendInterrupted")}</Text> : null}
         {(() => {
-          const body = readOnly && Platform.OS === "web" ? <View style={{ backgroundColor: tokens.surface1 }} ref={(node: View | null) => {
+          const body = readOnly && Platform.OS === "web" ? <View style={{ backgroundColor: fills.readOnlyWebBody }} ref={(node: View | null) => {
             const frame = node as unknown as HTMLElement | null;
             if (!frame?.style) return;
             frame.style.display = "grid";
@@ -1150,26 +1476,80 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }}>
             {session.set.questions.map((_, i) => i === index ? renderQuestion(i) : <View key={i} testID="option-question-measure" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" {...({ "aria-hidden": true } as object)} style={{ visibility: "hidden", pointerEvents: "none" } as ViewStyle}>{renderQuestion(i, true)}</View>)}
           </View> : renderQuestion(index);
-          if (!pinnedPopover) return body;
-          // The host popover is one fixed box; without an inner scroll the action row at the end
-          // of a tall card sits below the fold. Only the question body scrolls here.
-          return <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
-            <ScrollView testID="option-question-scroll" {...popoverScrollProps} style={{ flexShrink: 1, minHeight: 0 }}>
-              {body}
-              {savedRepliesRow}
-            </ScrollView>
-            {popoverScrollCue.top ? <View testID="option-scroll-fade-top" pointerEvents="none" style={scrollFade("top")} /> : null}
-            {popoverScrollCue.bottom ? <View testID="option-scroll-fade-bottom" pointerEvents="none" style={scrollFade("bottom")} /> : null}
-          </View>;
+          if (!pinnedBody) return body;
+          if (compactSheet) return <>{body}{customOpen && customConfirmed === undefined
+            ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight }}>{t("answerCard.hintCustom")}</Text> : null}{savedRepliesRow}</>;
+          return scrollQuestionBody(<>{body}{savedRepliesRow}</>);
         })()}
-        {queue ? null : sendError}
+        {queue ? null : <>{nextQuestion}{sendError}</>}
+        {/* Keep the full preview in the narrow sheet without expanding its footer. */}
+        {compactSheet ? preview : null}
       </View>;
+  const holdRow = <View testID="option-send-hold" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+    <Text testID="option-hold-countdown" style={{ ...label, color: tokens.foregroundMuted }}>{t(queueing ? "answerCard.queueCountdown" : "answerCard.holdCountdown", { seconds: holdSeconds })}</Text>
+    <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if ((!queue || queue.isCurrent()) && cancelSendHold(agentId, at)) focus(postSend?.kind === "note" ? "option-followup-note-send" : partialCapable ? "option-send-answered" : "option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
+    <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" {...(queue ? { disabled: !!blocked, accessibilityState: { disabled: !!blocked } } : {})} onPress={() => { if (!queue || (!blocked && queue.isCurrent())) void sendHeldAnswer(agentId, at, queue?.send); }} style={[{ minHeight: 44, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent, ...(queue ? { flexShrink: 1 } : {}) }, focusStyle("option-hold-send")]}><Text numberOfLines={queue && !queueing ? 2 : undefined} style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{queueing ? t("answerCard.queueAction") : queue ? blockedLabel ?? t("answerQueue.sendNow", { title: queue.title }) : t("answerCard.holdSendNow")}</Text></Pressable>
+  </View>;
+  const followupButton = (id: string, title: string, onPress: () => void, disabled = false) =>
+    <Pressable testID={id} {...focusProps(id)} accessibilityRole="button" disabled={disabled}
+      accessibilityState={{ disabled }} onPress={onPress}
+      style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }, focusStyle(id)]}>
+      <Text style={{ ...label, color: disabled ? tokens.foregroundMuted : tokens.accent }}>{title}</Text>
+    </Pressable>;
+  const cancelFollowup = followupButton("option-followup-cancel", t("answerCard.followupCancel"), () => {
+    closeAnswerFollowup(agentId, at);
+    focus(postSend?.kind === "note" ? "option-followup-add-note" : "option-followup-change");
+  });
+  const noteDisabled = runningBlocked || session.sending || !postSend?.note.trim();
   return (
-    <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly }} style={{ marginTop: !queue && surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, opacity: readOnly && !session.followupStatus ? 0.55 : 1, ...(pinnedPopover ? { maxHeight: popoverCardMaxHeight(height), overflow: "hidden" } : {}), ...(queue ? { flex: 1, minHeight: 0, overflow: "hidden" } : {}) }}>
-      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled">{cardBody}</ScrollView> : cardBody}
-      {pinnedPopover ? null : savedRepliesRow}
-      {readOnly ? <View style={{ padding: 16, borderTopWidth: 1, borderColor: tokens.border }}>
+    <View {...keyboardProps} testID="option-card" accessibilityState={{ disabled: readOnly && !followupAvailable && !queued }} style={{ marginTop: !queue && surface === "timeline" ? 12 : 0, borderWidth: 1, borderColor: tokens.border, borderRadius: 12, backgroundColor: cardBackground, ...(cappedPopover ? { maxHeight: compactSheet ? compactCardMaxHeight(height) : popoverCardMaxHeight(height), overflow: "hidden" } : {}), ...(queue || docked ? { flex: 1, minHeight: 0, overflow: "hidden" } : {}) }}>
+      {onDock ? <Pressable testID="option-dock" accessibilityRole="button" onPress={onDock} style={{ alignSelf: "flex-end", justifyContent: "center", minHeight: 36, paddingHorizontal: 12 }}>
+        <Text style={{ ...muted, color: tokens.accent }}>{t("answerCard.dockToSide")}</Text>
+      </Pressable> : null}
+      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
+      {pinnedBody ? null : savedRepliesRow}
+      {postSend?.kind === "change" && followupAvailable && !queued && !holding && !session.sending
+        ? <View style={{ alignItems: "flex-start", paddingHorizontal: 12 }}>{cancelFollowup}</View> : null}
+      {queued ? <View style={{ padding: 12, gap: 4, borderTopWidth: 1, borderColor: tokens.border, flexShrink: 0 }}>
+        {session.hostQueue === "unconfirmed"
+          ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={muted}>{t("answerCard.queueUnconfirmed")}</Text>
+          : <Text testID="option-queue-status" accessibilityLiveRegion="polite" style={label}>
+            {t(session.hostQueue === "confirmed" ? "answerCard.queued" : "answerCard.queueChecking")}
+          </Text>}
+        {session.hostQueue === "confirmed" ? <Pressable testID="option-queue-withdraw" {...focusProps("option-queue-withdraw")}
+          accessibilityRole="button" accessibilityState={{ disabled: !!session.withdrawing }} disabled={!!session.withdrawing}
+          onPress={() => { void withdrawQueuedAnswer(agentId, at); }}
+          style={[{ alignSelf: "flex-start", minHeight: 44, paddingHorizontal: 12, justifyContent: "center", borderWidth: 1, borderColor: tokens.border, borderRadius: 8 }, focusStyle("option-queue-withdraw")]}>
+          <Text style={label}>{t("answerCard.queueWithdraw")}</Text>
+        </Pressable> : null}
+        {session.withdrawFailed ? <Text accessibilityRole="alert" style={muted}>{t("answerCard.queueWithdrawUnconfirmed")}</Text> : null}
+      </View> : readOnly ? <View style={{ padding: 16, gap: 4, borderTopWidth: 1, borderColor: tokens.border, flexShrink: 0 }}>
         <Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text>
+        {postSend && holding ? holdRow : followupAvailable && !postSend
+          ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {followupButton("option-followup-add-note", t("answerCard.followupAddNote"), () => { openAnswerFollowup(agentId, at, "note"); })}
+              {followupButton("option-followup-change", t("answerCard.followupChange"), () => {
+                if (openAnswerFollowup(agentId, at, "change") && surface !== "popover") {
+                  const first = question.options[0];
+                  if (first) focus(`option-row-${first.letter}`);
+                }
+              })}
+            </View>
+          : followupAvailable && postSend?.kind === "note" && !session.sending
+            ? <>
+                <TextInput testID="option-followup-note-input" accessibilityLabel={t("answerCard.followupAddNote")}
+                  autoFocus multiline={false} value={postSend.note} onChangeText={text => updateAnswerFollowupNote(agentId, at, text)}
+                  style={{ ...label, fontSize: width <= 390 ? Math.max(16, tokens.fs(16)) : label.fontSize,
+                    minHeight: Math.max(44, tokens.fs(32)), paddingHorizontal: 8, borderWidth: 1, borderColor: tokens.border, borderRadius: 8 }} />
+                {session.sendUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={muted}>{t("answerCard.sendUnconfirmed")}</Text> : null}
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  {followupButton("option-followup-note-send", t("answerCard.sendAction"), () => {
+                    if (!noteDisabled && startAnswerFollowupHold(agentId, at, locale)) focus("option-hold-undo");
+                  }, noteDisabled)}
+                  {cancelFollowup}
+                </View>
+              </>
+            : null}
       </View> : (() => {
         const sendButton = <Pressable {...focusProps("option-send")} testID="option-send" accessibilityRole="button" accessibilityState={{ disabled: sendDisabled }} disabled={sendDisabled} focusable={!sendDisabled} onPress={() => {
           const current = getOptionSessionAt(agentId, at);
@@ -1189,6 +1569,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               }
               return;
             }
+          }
+          if (postSend) {
+            if (startAnswerFollowupHold(agentId, at, locale)) focus("option-hold-undo");
+            return;
           }
           if (sendHoldEnabled) {
             // The countdown row replaces Send. The timer lives in the store, so closing the
@@ -1214,8 +1598,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             }
           };
           void sendAnswer(agentId, at, queue?.send).then(finishSend).catch(finishSend);
-        }} style={[{ minHeight: queue ? 50 : 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
-          <Text style={{ ...label, color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700", textAlign: queue ? "center" : undefined }} numberOfLines={queue ? 2 : undefined}>{queue
+        }} style={[{ minHeight: queue ? 50 : 44, maxWidth: "100%", flexShrink: 1, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
+          <Text style={{ ...label, maxWidth: "100%", color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700", textAlign: queue ? "center" : undefined }} numberOfLines={queue && !queueing ? 2 : undefined}>{queueing && (missing === null || (draftReady && unansweredNumbers.length === 1))
+            ? t("answerCard.queueAction")
+            : queue
             ? blockedLabel ?? (draftReady
               ? unansweredNumbers.some(question => question !== number(index))
                 ? t("answerQueue.confirmContinue", { question: number(index) })
@@ -1224,11 +1610,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               : t("answerQueue.send", { title: queue.title }))
             : customOpen && customConfirmed === undefined ? t("answerCard.sendAction") : missing === null ? t("answerCard.send", { answer: answerIndex(agentId, at) ?? "" }) : t("answerCard.missing", { question: number(missing) })}</Text>
         </Pressable>;
-        const holdRow = <View testID="option-send-hold" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-          <Text testID="option-hold-countdown" style={{ ...label, color: tokens.foregroundMuted }}>{t("answerCard.holdCountdown", { seconds: holdSeconds })}</Text>
-          <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if ((!queue || queue.isCurrent()) && cancelSendHold(agentId, at)) focus(partialCapable ? "option-send-answered" : "option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
-          <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" {...(queue ? { disabled: !!blocked, accessibilityState: { disabled: !!blocked } } : {})} onPress={() => { if (!queue || (!blocked && queue.isCurrent())) void sendHeldAnswer(agentId, at, queue?.send); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent, ...(queue ? { flexShrink: 1 } : {}) }, focusStyle("option-hold-send")]}><Text numberOfLines={queue ? 2 : undefined} style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{queue ? blockedLabel ?? t("answerQueue.sendNow", { title: queue.title }) : t("answerCard.holdSendNow")}</Text></Pressable>
-        </View>;
         // The secondary exit. It never replaces Send: the main Send still means "every
         // question is answered", this one means "only these are". It is a compact text
         // button, not a boxed control, so it fits beside Send without adding a row.
@@ -1242,7 +1623,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           if (!queue) pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
           void sendPartialAnswer(agentId, at, queue?.send).catch(() => {});
         }} style={[{ minHeight: queue ? 44 : 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
-          <Text numberOfLines={queue ? 2 : undefined} style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{queue ? t("answerQueue.sendAnswered", { title: queue.title, chosen: answeredCount, total: session.set.questions.length }) : t("answerCard.sendAnswered", { chosen: answeredCount, total: session.set.questions.length })}</Text>
+          <Text numberOfLines={queue && !queueing ? 2 : undefined} style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t(queueing ? "answerCard.queueAnswered" : queue ? "answerQueue.sendAnswered" : "answerCard.sendAnswered", { ...(queue ? { title: queue.title } : {}), chosen: answeredCount, total: session.set.questions.length })}</Text>
         </Pressable> : null;
         // The confirmation strip names the questions that stay unanswered in one line. The
         // visible text is only that short list; the full explanation stays on the label for
@@ -1256,8 +1637,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialNoteRow = (horizontal: number, top: number) => partialButton && partialNote
           ? <View testID="option-partial-note-row" style={{ paddingHorizontal: horizontal, ...(top ? { paddingTop: top } : {}) }}>{partialNote}</View>
           : null;
-        const preview = hasCustomAnswer && answer !== null ? <Text testID="option-send-preview" selectable numberOfLines={pinnedPopover || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(pinnedPopover ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
-        if (queue) return <View testID="answer-queue-footer" style={{ flexShrink: 0, gap: 4, padding: 12, borderTopWidth: 1, borderColor: tokens.border, backgroundColor: tokens.surface2 }}>
+        if (queue) return <View testID="answer-queue-footer" style={{ flexShrink: 0, gap: 4, padding: 12, borderTopWidth: 1, borderColor: tokens.border, backgroundColor: fills.raisedFooter }}>
+          {nextQuestion}
           {sendError}
           {session.sending ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.checking")}</Text> : null}
           {preview}
@@ -1278,11 +1659,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         // secondary button's own width: at a larger text scale that squeeze let the
         // button overlap Send. With no shrink, the row's wrap moves the whole block
         // to its own line instead.
-        const partialContent = partialButton ? <>{sendButton}<View testID="option-partial-block" style={{ flexGrow: 1, flexShrink: 0, flexBasis: "auto", minWidth: 0 }}>
+        const partialContent = partialButton ? <>{sendButton}<View testID="option-partial-block" style={{ flexGrow: 1, flexShrink: 0, flexBasis: "auto", minWidth: 0, maxWidth: "100%" }}>
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>{partialButton}</View>
         </View></> : null;
         const hintVisible = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined);
-        if (!pinnedPopover) return <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: tokens.surface2 }}>
+        if (!pinnedBody) return <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined, padding: 16, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: fills.raisedFooter }}>
           {preview}
           {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
             {hintVisible ? hint : null}
@@ -1294,8 +1675,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         // answer may take its own line above that row. This leaves the question body the height.
         // A partial answer replaces the progress line with a block holding the one-line note and
         // the secondary text button, still inside that same row.
-        return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent" }}>
-          {preview}
+        return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent", ...(compactSheet ? { flexShrink: 0 } : {}) }}>
+          {compactSheet ? null : preview}
           {partialNoteRow(12, 8)}
           {holding && partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{partialNote}</View> : null}
           <View testID="option-footer-row" style={{ flexDirection: partialButton ? "row-reverse" : "row", alignItems: "center", justifyContent: partialButton ? "flex-start" : undefined, gap: 12, flexWrap: partialButton ? "wrap" : undefined, padding: 12 }}>

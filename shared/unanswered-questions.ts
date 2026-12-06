@@ -1,8 +1,9 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { questionTitles } from "./decision-ledger";
-import { parseOptionQuestions } from "./option-questions";
+import { parseOptionQuestions, type OptionQuestion } from "./option-questions";
 import { pendingApprovalRowSchema } from "./pending-approvals";
+import type { QuestionOptionPreview } from "./question-notifications";
 import { isSystemEnvelope } from "./envelope";
 import { classifyUserMessage } from "./user-message-kind";
 
@@ -46,11 +47,10 @@ import { classifyUserMessage } from "./user-message-kind";
  *    conversations, not questions: one conversation is one, however many questions it
  *    carries. The wait label follows the answer card's own one-minute clock and its
  *    thirty-minute danger emphasis while the page stays open.
- *    The block is drawn when it has a row, an unchecked conversation, a partial directory,
- *    a failed read, or a stale refresh. With no rows and nothing unfinished it is absent.
- *    With no rows but something unfinished it is one sentence: the failed-read sentence,
- *    else the stale-refresh sentence, else the count of unchecked conversations when it is
- *    known, else the generic partial sentence.
+ *    With no rows, the block shows the scan scope after a complete read. Otherwise it
+ *    keeps the failed, stale, unchecked-count or partial notice in that order. It names
+ *    up to three unchecked conversations and can retry just the unchecked set. With rows,
+ *    the scan scope is available from an info toggle.
  * 6. Budget: one latest-page read per candidate and 1.5 seconds is a hard ceiling for the
  *    whole answer. The directory listing and every timeline read are raced against the
  *    deadline, and at most four reads run at once across the whole process: this RPC and the
@@ -133,6 +133,8 @@ export interface UnansweredReply {
   questionCount: number;
   /** The first question's title; may be empty when the card had no title line. */
   firstQuestionTitle: string;
+  /** Internal daemon projection, not part of the unanswered RPC. */
+  firstQuestionOptionPreviews?: readonly QuestionOptionPreview[];
 }
 
 /**
@@ -144,6 +146,7 @@ export interface UnansweredReply {
  */
 export function unansweredQuestionIn(
   entries: readonly UnansweredTimelineEntry[],
+  previewOptions?: (options: Readonly<OptionQuestion["options"]>) => readonly QuestionOptionPreview[],
 ): UnansweredReply | null {
   let replyIndex = -1;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -172,6 +175,7 @@ export function unansweredQuestionIn(
     at: reply.at,
     questionCount: set.questions.length,
     firstQuestionTitle: plainTitle(title),
+    ...(previewOptions ? { firstQuestionOptionPreviews: previewOptions(first.options) } : {}),
   };
 }
 
@@ -292,6 +296,8 @@ export const unansweredQuestionsInputSchema = z.object({
   queue: z.literal(true).optional(),
   /** On a retry, give previously unchecked conversations the first available read lanes. */
   queueUnchecked: z.array(z.string()).max(10_000).optional(),
+  /** Recheck only these conversations in the recent question scan, without scanning approvals. */
+  recheckAgentIds: z.array(z.string()).max(20_000).optional(),
 });
 
 export type UnansweredQuestionsInput = z.input<typeof unansweredQuestionsInputSchema>;
@@ -333,10 +339,9 @@ export const unansweredQuestionsResultSchema = z.object({
    */
   checkedConversations: z.array(z.string()).default([]),
   /**
-   * Every conversation in this answer's candidate window (not archived, not running,
-   * and inside the seven-day activity window unless this is the queue). A complete answer names the whole window, so a
-   * client row whose conversation is not named has left the directory. Absent on daemons
-   * that predate the field; such an answer must not delete anything.
+   * Every eligible conversation in this answer's scope (the whole candidate window, or
+   * only the requested IDs for a recheck). A complete listing can rule out an omitted
+   * conversation within that scope. An absent list cannot rule out any conversation.
    */
   listedConversations: z.array(z.string()).optional(),
   /** The directory stopped at its page or time limit, so the candidate list may be short. */

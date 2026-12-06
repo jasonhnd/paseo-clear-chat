@@ -1,19 +1,20 @@
 import { useCallback, useSyncExternalStore } from "react";
+import type { PluginButtonIcon } from "@getpaseo/plugin/client";
 import { currentAnswerCard, type AnswerCardSummary } from "./answer-feed";
-import { getOptionSession, getOptionSessionAt, latestAssistantReplyAt, latestSentAnswerAt, subscribeOptionSession } from "./option-session";
+import { canFollowUpOnAnswer, getOptionSession, getOptionSessionAt, latestAssistantReplyAt, latestSentAnswerAt, subscribeOptionSession } from "./option-session";
+import { canQueueAnswer } from "./host-answer-queue";
+import { composerQueueAgent } from "./option-session";
 import { answerReceiptFor, observeAnswerReceipt, subscribeAnswerReceipt, type AnswerReceipt } from "./answer-receipt";
 
 /**
  * The answer card as a composer pill.
  *
  * The pin sits above the input of the conversation in front of the user and opens the whole
- * card in the host's popover (a sheet on compact layouts). The card body only draws the
- * conversation's current reply, so a card from an older reply cannot be shown in the popover:
- * `currentPillCard` drops it and the pin stays away instead of opening onto nothing.
+ * card in the host's popover (a sheet on compact layouts). The pin offers the current reply
+ * or a draft that can still be continued. An already open popover tracks its own card.
  *
- * After the answer is sent the same pill becomes the receipt strip: the answer card no longer
- * opens, and the label says what happened to the answer. A newer answer card takes the pill
- * back. With the answer-receipt switch off, a sent card leaves no pill, as it always did.
+ * After the answer is sent the same pill opens the read-only card and its follow-up actions.
+ * A receipt can still supply its label. A newer answer card takes the pill back.
  *
  * The host matches a composer pill to a composer by agent id, so one registration can never
  * show a card from another conversation.
@@ -22,16 +23,15 @@ import { answerReceiptFor, observeAnswerReceipt, subscribeAnswerReceipt, type An
 export const ANSWER_PILL_ID = "clear-chat-answer-card";
 
 /**
- * The card body refuses to draw an editable card while the agent is replying
- * (`option-card.tsx`). The button must use this same gate: otherwise a continued
- * card stays pinned and opens onto the "still running" message.
- * A read-only card is still drawn, and an unknown status does not hide the button.
+ * Only older hosts hide an editable card while the agent runs. A pending answer
+ * remains accessible for withdrawal, even if queue support can no longer be checked.
  */
 export function answerCardHiddenWhileAgentRuns(
-  session: { readOnly?: boolean } | null | undefined,
+  session: { readOnly?: boolean; hostQueue?: AnswerCardSummary["hostQueue"] } | null | undefined,
   status: string | null | undefined,
+  queueSupported = false,
 ): boolean {
-  return status === "running" && session != null && session.readOnly !== true;
+  return status === "running" && !queueSupported && session != null && session.readOnly !== true && !session.hostQueue;
 }
 
 /** The newest card the card body can actually draw. `status` is the agent's running state. */
@@ -42,7 +42,7 @@ export function currentPillCard(agentId: string, status?: string | null): Answer
   // except a card the reader has explicitly continued. Neither may open onto nothing.
   const session = getOptionSessionAt(agentId, card.at);
   if (!getOptionSession(agentId, card.at) && session?.resumed !== true) return null;
-  if (answerCardHiddenWhileAgentRuns(session, status)) return null;
+  if (answerCardHiddenWhileAgentRuns(session, status, status === "running" && canQueueAnswer(composerQueueAgent(agentId)))) return null;
   return card;
 }
 
@@ -54,6 +54,11 @@ export function useCurrentPillCard(agentId: string): AnswerCardSummary | null {
 export interface AnswerPillFocus {
   workspaceId: string;
   agentId: string;
+}
+
+export interface FocusedWorkspaceStore {
+  getSnapshot(): string | null;
+  subscribe(listener: () => void): () => void;
 }
 
 export interface AnswerPillRegistration {
@@ -69,7 +74,7 @@ export interface AnswerPillButton {
     /** Plugin text: the host resolves a message in the app language, a string is used as is. */
     title: unknown;
     label: unknown;
-    icon: string;
+    icon: PluginButtonIcon;
     visible: boolean;
     behavior: { kind: "popover"; Content: unknown };
   };
@@ -79,7 +84,7 @@ export interface AnswerPillRegistrationPatch {
   visible?: boolean;
   title?: unknown;
   label?: unknown;
-  icon?: string;
+  icon?: PluginButtonIcon;
 }
 
 /** Everything the pin reads outside itself, so a test can drive it without a host. */
@@ -98,6 +103,8 @@ export interface AnswerPillDeps {
   waitBucket?(card: AnswerCardSummary): string | null;
   /** The popover body, handed to the host untouched. */
   content: unknown;
+  cardIcon?: PluginButtonIcon;
+  isDocked?(focus: AnswerPillFocus): boolean;
   /** Card store changes: an answer, a send, a new reply. */
   subscribe(listener: () => void): () => void;
   /**
@@ -105,6 +112,7 @@ export interface AnswerPillDeps {
    * reported one yet, and the button stays under the rules above.
    */
   agentStatus?(agentId: string): string | null | undefined;
+  queueSupported?(agentId: string): boolean;
   /** Host status plus last activity; the receipt uses both to decide a pickup. */
   agentActivity?(agentId: string): { status: string | null; lastActivityAt: number | null } | null;
   /** The answer-receipt switch. Omitted means on, as the settings default is. */
@@ -112,6 +120,7 @@ export interface AnswerPillDeps {
   /** Plugin text for the receipt strip; the host re-resolves it on a language switch. */
   receiptLabel?(receipt: AnswerReceipt): unknown;
   receiptTitle?(receipt: AnswerReceipt): unknown;
+  answeredLabel?(): unknown;
 }
 
 export interface AnswerPillController {
@@ -127,11 +136,11 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
   let stopFeed: (() => void) | null = null;
   let feedAgentId: string | null = null;
   // The counts the pin last published; plugin text has no stable identity to compare.
-  let lastCounts: { at: number; answered: number; total: number } | null = null;
+  let lastCard: AnswerCardSummary | null = null;
   // The waited-time bucket the label was built from; one minute may change it.
   let lastWait: string | null = null;
   // Card and receipt share one pill id; the mode decides the label and icon.
-  let mode: "card" | "receipt" | null = null;
+  let mode: "card" | "receipt" | "answered" | null = null;
   let lastReceipt: { at: number; value: AnswerReceipt } | null = null;
   let chain: Promise<void> = Promise.resolve();
 
@@ -144,7 +153,7 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     }
     registration = null;
     registeredFor = null;
-    lastCounts = null;
+    lastCard = null;
     lastWait = null;
     mode = null;
     lastReceipt = null;
@@ -181,15 +190,18 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     const status = deps.agentStatus?.(focus.agentId) ?? null;
     const activity = deps.agentActivity?.(focus.agentId) ?? { status, lastActivityAt: null };
     const availableCard = currentPillCard(focus.agentId);
-    const card = availableCard && !answerCardHiddenWhileAgentRuns(getOptionSessionAt(focus.agentId, availableCard.at), status)
+    const card = availableCard && !answerCardHiddenWhileAgentRuns(getOptionSessionAt(focus.agentId, availableCard.at), status,
+      status === "running" && (deps.queueSupported?.(focus.agentId) ?? false))
       ? availableCard : null;
     const receiptEnabled = deps.showAnswerReceipt?.() ?? true;
     // A card hidden only while the agent runs still owns the pill. An older card that
     // cannot open in the popover does not block the receipt for a newer confirmed send.
-    const sentAt = card ? card.at : availableCard || !receiptEnabled ? null : latestSentAnswerAt(focus.agentId);
+    const sentAt = card ? card.at : availableCard ? null : latestSentAnswerAt(focus.agentId);
+    const answered = !card && sentAt !== null && canFollowUpOnAnswer(focus.agentId, sentAt, status);
     let receipt: AnswerReceipt | null = null;
-    if (sentAt !== null) {
-      const session = getOptionSessionAt(focus.agentId, sentAt);
+    if (sentAt !== null && (card || receiptEnabled)) {
+      const current = getOptionSessionAt(focus.agentId, sentAt);
+      const session = current?.postSend?.original ?? current;
       if (session) {
         observeAnswerReceipt({
           agentId: focus.agentId,
@@ -207,11 +219,12 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
       const latestReply = latestAssistantReplyAt(focus.agentId);
       if (receipt?.phase === "sent" && latestReply !== null && sentAt !== null && latestReply > sentAt) receipt = null;
     }
-    const nextMode: "card" | "receipt" | null = card ? "card" : receipt ? "receipt" : null;
-    if (nextMode === null) {
+    const nextMode = card ? "card" : receipt ? "receipt" : answered ? "answered" : null;
+    if (nextMode === null || (card && deps.isDocked?.(focus))) {
       dropRegistration();
       return;
     }
+    const answeredLabel = () => deps.answeredLabel?.() ?? "Answered";
     if (!registration) {
       try {
         registration = deps.register({
@@ -219,9 +232,9 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
           workspaceId: focus.workspaceId,
           agentId: focus.agentId,
           button: {
-            title: card ? deps.title(card) : receiptTitle(receipt!),
-            label: card ? deps.label(card) : receiptLabel(receipt!),
-            icon: card ? "ListChecks" : "Check",
+            title: card ? deps.title(card) : receipt ? receiptTitle(receipt) : answeredLabel(),
+            label: card ? deps.label(card) : receipt ? receiptLabel(receipt) : answeredLabel(),
+            icon: card ? deps.cardIcon ?? "ListChecks" : "Check",
             visible: true,
             behavior: { kind: "popover", Content: deps.content },
           },
@@ -229,13 +242,13 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
         registeredFor = focus;
         mode = nextMode;
         if (card) {
-          lastCounts = { at: card.at, answered: card.answeredCount, total: card.questionCount };
+          lastCard = card;
           lastWait = deps.waitBucket?.(card) ?? null;
           lastReceipt = null;
         } else {
-          lastCounts = null;
+          lastCard = null;
           lastWait = null;
-          lastReceipt = { at: sentAt!, value: receipt! };
+          lastReceipt = receipt ? { at: sentAt!, value: receipt } : null;
         }
       } catch (error) {
         warn("could not register the card pin", error);
@@ -247,11 +260,11 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
     }
     if (card) {
       const wait = deps.waitBucket?.(card) ?? null;
-      if (mode !== "card" || !lastCounts || lastCounts.at !== card.at || lastCounts.answered !== card.answeredCount || lastCounts.total !== card.questionCount || lastWait !== wait) {
+      if (mode !== "card" || lastCard !== card || lastWait !== wait) {
         try {
           // Every update republishes the button row, so only a real change is pushed.
-          registration.update({ visible: true, icon: "ListChecks", label: deps.label(card), title: deps.title(card) });
-          lastCounts = { at: card.at, answered: card.answeredCount, total: card.questionCount };
+          registration.update({ visible: true, icon: deps.cardIcon ?? "ListChecks", label: deps.label(card), title: deps.title(card) });
+          lastCard = card;
           lastWait = wait;
           mode = "card";
           lastReceipt = null;
@@ -261,13 +274,13 @@ export function createAnswerPill(deps: AnswerPillDeps): AnswerPillController {
       }
       return;
     }
-    if (mode !== "receipt" || lastReceipt?.at !== sentAt || lastReceipt.value !== receipt) {
+    if (mode !== nextMode || (receipt && (lastReceipt?.at !== sentAt || lastReceipt.value !== receipt))) {
       try {
-        registration.update({ visible: true, icon: "Check", label: receiptLabel(receipt!), title: receiptTitle(receipt!) });
-        lastReceipt = { at: sentAt!, value: receipt! };
-        lastCounts = null;
+        registration.update({ visible: true, icon: "Check", label: receipt ? receiptLabel(receipt) : answeredLabel(), title: receipt ? receiptTitle(receipt) : answeredLabel() });
+        lastReceipt = receipt ? { at: sentAt!, value: receipt } : null;
+        lastCard = null;
         lastWait = null;
-        mode = "receipt";
+        mode = nextMode;
       } catch (error) {
         warn("could not update the receipt pin", error);
       }

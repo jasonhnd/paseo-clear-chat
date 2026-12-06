@@ -10,7 +10,7 @@ import {
   shiftWeekKey,
   weekDaysOf,
 } from "../../shared/decision-week";
-import { loadDecisionWeek, type DecisionWeekHistory, type DecisionWeekLoad } from "../my-messages-decision-week";
+import type { DecisionWeekLoad } from "../my-messages-decision-week";
 import { formatDayLabel, formatWeekRange } from "../my-messages-calendar-labels";
 import type { Translate } from "../translation";
 import { DecisionCard } from "./my-messages-decision-card";
@@ -19,15 +19,15 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 /**
  * One local week of decisions, Monday through Sunday.
  *
- * The panel reads the week's days through the same day method the calendar uses, groups
- * each day's decisions by conversation, and offers the whole week as Markdown or CSV.
+ * The panel groups the week loaded by the calendar by day and conversation, and offers
+ * the whole week as Markdown or CSV.
  * The week line, day headings and item words follow the interface language. A week with
  * nothing decided says so, and both copy controls are disabled: there is no empty document
  * to copy. The current week has no next week; a later week is never shown.
  */
 
 export interface DecisionWeekProps {
-  history: DecisionWeekHistory;
+  load: DecisionWeekLoad | null;
   /** The reader's local day, `YYYY-MM-DD`; the current week stops here. */
   today: string;
   /** The Monday of the week on screen. */
@@ -40,27 +40,14 @@ export interface DecisionWeekProps {
   untitled: string;
   /** The days the slow sweep still covers, so an empty day is not called settled. */
   backfill?: HistoryDecisionBackfill | null;
-  /** Bumped by the screen's Refresh control to read the week again. */
-  reloadToken?: number;
   onOpen?: (agentId: string) => void;
   onCopy(text: string): void;
 }
 
 export function MyMessagesDecisionWeek({
-  history, today, weekStart, onWeekChange, tokens, t, locale, compact, untitled,
-  backfill = null, reloadToken = 0, onOpen, onCopy,
+  load, today, weekStart, onWeekChange, tokens, t, locale, compact, untitled,
+  backfill = null, onOpen, onCopy,
 }: DecisionWeekProps) {
-  const [state, setState] = React.useState<{ weekStart: string; load: DecisionWeekLoad } | null>(null);
-  React.useEffect(() => {
-    let live = true;
-    setState(null);
-    void loadDecisionWeek(history, weekStart, today).then(load => {
-      if (live) setState({ weekStart, load });
-    });
-    return () => { live = false; };
-  }, [history, weekStart, today, reloadToken]);
-
-  const load = state !== null && state.weekStart === weekStart ? state.load : null;
   const groups = React.useMemo(
     () => (load !== null && !load.unavailable
       ? groupDecisionWeek(load.days, day => formatDayLabel(locale, day))

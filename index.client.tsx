@@ -1,18 +1,21 @@
 import { publishAnswerMetadata } from "./client/answer-state-events";
-import { messages } from "./client/messages";
+import { answerQueueKeywords, messages } from "./client/messages";
 import { initializeClientTranslations, translate as t } from "./client/translation";
 import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
+import type { PaseoAgentUpdate } from "@getpaseo/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 import { ClearChatSettingsPage } from "./client/settings-page";
-import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome } from "./client/option-session";
+import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome, composerQueueAgent, noteComposerAnswerStatus } from "./client/option-session";
+import { canQueueAnswer, checkAnswerQueueSupport, subscribeAnswerQueueSupport } from "./client/host-answer-queue";
 import { startAnswerFeed } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { registerUnansweredBadges } from "./client/components/unanswered-badges";
 import { activeUnansweredBadgeSnapshot, activeUnansweredBadgeStore, subscribeUnansweredBadgeStore } from "./client/unanswered-badges";
-import { createAnswerPill, type AnswerPillFocus } from "./client/answer-pill";
+import { createAnswerPill, type AnswerPillFocus, type FocusedWorkspaceStore } from "./client/answer-pill";
 import type { AnswerCardSummary } from "./client/answer-feed";
 import { waitAge, waitBucket } from "./client/answer-wait";
 import { AnswerPillContent } from "./client/components/answer-pill-content";
+import { registerAnswerDock } from "./client/components/answer-dock";
 import {
   initializeEnhancerPreferences,
   areEnhancerPreferencesReady,
@@ -34,6 +37,7 @@ import { decisionRecallRpc } from "./shared/decision-recall";
 import { setDecisionsForAgentReader } from "./client/decisions-for-agent";
 import { decisionsForAgentRpc } from "./shared/decisions-for-agent";
 import { ANSWER_QUEUE_SCREEN_ID } from "./shared/answer-queue";
+import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 
 /**
@@ -60,6 +64,13 @@ const warned = new Set<string>();
 
 /** The waited-time copy for the pin; null keeps the count-only label. */
 function pillWaitCopy(card: AnswerCardSummary): { label: unknown; title: unknown } | null {
+  if (card.hostQueue) {
+    const key = card.hostQueue === "confirmed" ? "answerCard.queued"
+      : card.hostQueue === "checking" ? "answerCard.queueChecking" : "answerCard.queueUnconfirmedShort";
+    const label = messages.message(key);
+    const title = card.hostQueue === "unconfirmed" ? messages.message("answerCard.queueUnconfirmed") : label;
+    return { label, title };
+  }
   const age = waitAge(card.at);
   if (!age) return null;
   const counts = { chosen: card.answeredCount, total: card.questionCount };
@@ -130,7 +141,7 @@ function registerClient(client: PluginClientContext) {
   }, {
     ready: () => !stopped && outcomeStream.ready(),
     register: (agentId, messageId) => registerAnswerSend(client, agentId, messageId),
-  });
+  }, agentId => client.paseo.agents.ref(agentId));
   // The "last time" hint asks the daemon once per card open. A host without the RPC reports it
   // as unavailable on the first call; the card then draws without the line.
   setLastDecisionReader(input => client.rpc(decisionRecallRpc, input));
@@ -172,27 +183,36 @@ function registerClient(client: PluginClientContext) {
   });
 
   client.addSettingsScreen({
-    id: "chat-presentation",
+    id: PRESENTATION_SETTINGS_SCREEN_ID,
     title: messages.message("settings.title"),
     icon: "Blocks",
     Component: ClearChatSettingsPage,
   });
 
   const stopUnansweredBadges = registerUnansweredBadges(client);
-  const stopAnswerPill = registerAnswerPill(client);
-  const stopMyMessagesScreen = registerMyMessagesScreen(client);
+  const answerPill = registerAnswerPill(client);
+  const stopMyMessagesScreen = registerMyMessagesScreen(client, answerPill.focusedWorkspace);
   const stopAnswerQueue = client.addScreen?.({
     id: ANSWER_QUEUE_SCREEN_ID,
     title: messages.message("answerQueue.title"),
     Component: props => <AnswerQueueScreen key={props.host.id} {...props} />,
   });
+  const stopAnswerQueueCommand = typeof client.addScreen === "function" && typeof client.addCommandCenterItem === "function"
+    ? client.addCommandCenterItem({
+      id: ANSWER_QUEUE_SCREEN_ID,
+      title: messages.message("answerQueue.title"),
+      icon: "ListChecks",
+      context: "global",
+      keywords: answerQueueKeywords,
+      onSelect: context => context.openScreen({ screenId: ANSWER_QUEUE_SCREEN_ID }),
+    }) : undefined;
 
   return async () => {
     stopped = true;
     outcomeStream.stop();
     stopNotificationLanguage();
     discardPendingNotificationLanguage();
-    stopAnswerPill();
+    answerPill.stop();
     stopUnansweredBadges();
     if (releaseSender()) {
       abortSendHolds();
@@ -202,7 +222,11 @@ function registerClient(client: PluginClientContext) {
     try {
       await stopMyMessagesScreen();
     } finally {
-      await stopAnswerQueue?.();
+      try {
+        await stopAnswerQueueCommand?.();
+      } finally {
+        await stopAnswerQueue?.();
+      }
     }
   };
 }
@@ -272,7 +296,7 @@ function watchNotificationLanguage(client: PluginClientContext): () => void {
  * never draws in another. Hosts without `addComposerPill` (and hosts whose composer surface is
  * not readable) keep every other screen: the pin is the only thing that goes away.
  */
-function registerAnswerPill(client: PluginClientContext): () => void {
+function registerAnswerPill(client: PluginClientContext): { stop(): void; focusedWorkspace?: FocusedWorkspaceStore } {
   // Both calls go through the client object. Today the host closes over its own install record
   // and never reads `this`, so this is only a cheap guard against a host that does.
   const host = client as unknown as {
@@ -281,10 +305,19 @@ function registerAnswerPill(client: PluginClientContext): () => void {
   };
   if (typeof host.addComposerPill !== "function" || typeof host.composers !== "function") {
     warnOnce("missing-api", "Clear Chat answer pin is unavailable: this host has no composer pill API");
-    return () => {};
   }
+  if (typeof host.composers !== "function") return { stop() {} };
   const composers = (selector: { focused: true } | { agentId: string }) => host.composers!(selector);
-  const addComposerPill = (input: unknown) => host.addComposerPill!(input);
+  const addComposerPill = typeof host.addComposerPill === "function"
+    ? (input: unknown) => host.addComposerPill!(input)
+    : null;
+  const focusListeners = new Set<() => void>();
+  let focusedWorkspaceId: string | null = null;
+  const publishFocusedWorkspace = (workspaceId: string | null) => {
+    if (stopped || !focusListeners.size || focusedWorkspaceId === workspaceId) return;
+    focusedWorkspaceId = workspaceId;
+    for (const listener of focusListeners) listener();
+  };
 
   /**
    * The card switch, in all three states the preferences can be in: still reading (wait, ask the
@@ -335,9 +368,9 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     agentStream = null;
     if (stream?.release) void stream.release().catch(() => {});
   }
-  const agentList = async (): Promise<{ id: string; workspaceId: string }[]> => {
+  const agentList = async (observeStatus: boolean): Promise<{ id: string; workspaceId: string }[]> => {
     const epoch = streamEpoch;
-    const opening = !agentStreamOpened;
+    const opening = observeStatus && !agentStreamOpened;
     try {
       const list = (client.paseo.agents as unknown as {
         list?: (options?: { subscribe: Record<string, never> }) => Promise<{
@@ -360,7 +393,7 @@ function registerAnswerPill(client: PluginClientContext): () => void {
       for (const entry of entries) {
         const agent = entry.agent;
         if (agent?.id && agent.workspaceId) found.push({ id: agent.id, workspaceId: agent.workspaceId });
-        if (agent?.id && typeof agent.status === "string") noteFromStream(agent.id, agent.status);
+        if (observeStatus && agent?.id && typeof agent.status === "string") noteFromStream(agent.id, agent.status);
       }
       return found;
     } catch (error) {
@@ -371,15 +404,17 @@ function registerAnswerPill(client: PluginClientContext): () => void {
 
   let cachedComposer: unknown = null;
   let cachedAgent: AnswerPillFocus | null = null;
+  let cachedPillEpoch = -1;
   // A host that lists no agents must not be asked on every tick.
   let listRetryAt = 0;
   // A missed discovery can retry, but not on every normal directory lookup.
   let discoveryComposer: unknown = null;
   let discoveryRetryAt = 0;
 
-  const rememberFocus = (composer: unknown, focus: AnswerPillFocus): AnswerPillFocus => {
+  const rememberFocus = (composer: unknown, focus: AnswerPillFocus, forPill: boolean): AnswerPillFocus => {
     cachedComposer = composer;
     cachedAgent = focus;
+    cachedPillEpoch = forPill ? streamEpoch : -1;
     listRetryAt = 0;
     discoveryComposer = null;
     return focus;
@@ -400,25 +435,17 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     return null;
   };
 
-  const resolveFocusedAgent = async (): Promise<AnswerPillFocus | null> => {
-    // The switch is read before anything else: a turned-off pin, or one whose stored value is
-    // still loading, must not spend an agent list.
-    if (!showAnswerCard()) {
-      releaseAgentStream();
-      cachedComposer = null;
-      cachedAgent = null;
-      discoveryComposer = null;
-      return null;
-    }
-    const composer = focusedComposer();
+  const resolveFocusedAgent = async (forPill: boolean): Promise<AnswerPillFocus | null> => {
+    let composer = focusedComposer();
     if (!composer) {
       cachedComposer = null;
       cachedAgent = null;
       discoveryComposer = null;
       return null;
     }
-    if (composer === cachedComposer && cachedAgent) return cachedAgent;
-    if (cachedAgent) {
+    // A screen-only match did not try to open the pill's status stream.
+    if (cachedAgent && (!forPill || cachedPillEpoch === streamEpoch)) {
+      if (composer === cachedComposer) return cachedAgent;
       try {
         if (composers({ agentId: cachedAgent.agentId })[0] === composer) {
           cachedComposer = composer;
@@ -427,35 +454,40 @@ function registerAnswerPill(client: PluginClientContext): () => void {
       } catch { /* Fall through to the agent list. */ }
     }
     if (Date.now() < listRetryAt) return null;
-    const agents = await agentList();
+    if (composer !== cachedComposer) publishFocusedWorkspace(null);
+    const agents = await agentList(forPill);
+    if (stopped) return null;
+    // The directory may arrive after focus changed. Match only the composer now in front.
+    composer = focusedComposer();
+    if (!composer) return null;
     for (const agent of agents) {
       try {
         if (composers({ agentId: agent.id })[0] === composer) {
-          return rememberFocus(composer, { workspaceId: agent.workspaceId, agentId: agent.id });
+          return rememberFocus(composer, { workspaceId: agent.workspaceId, agentId: agent.id }, forPill);
         }
       } catch { /* One unresolvable agent must not hide the others. */ }
     }
     const unanswered = matchUnansweredComposer(composer);
-    if (unanswered) return rememberFocus(composer, unanswered);
+    if (unanswered) return rememberFocus(composer, unanswered, forPill);
     // The unanswered store is normally already scanning because the counts are on or the
     // "What I said" list is mounted. With the counts off and no list open it is paused, so a
     // child in a hidden workspace has no row above. Ask the shared store now, then at most
     // once a minute for the same unmatched composer in case a question arrives later.
-    const store = activeUnansweredBadgeStore();
+    const store = forPill ? activeUnansweredBadgeStore() : null;
     if (store && (discoveryComposer !== composer || Date.now() >= discoveryRetryAt)) {
       discoveryComposer = composer;
       discoveryRetryAt = Date.now() + DISCOVERY_RETRY_MS;
       await store.discoverChildren();
       if (stopped || !showAnswerCard() || focusedComposer() !== composer) return null;
       const discovered = matchUnansweredComposer(composer);
-      if (discovered) return rememberFocus(composer, discovered);
+      if (discovered) return rememberFocus(composer, discovered, forPill);
     }
     // The composer belongs to an agent the list does not carry (background or archived): the
     // pin stays away and the list is not read again on every tick.
     listRetryAt = Date.now() + LIST_RETRY_MS;
-    if (agents.length) {
+    if (forPill && agents.length) {
       warnOnce("no-match", "Clear Chat answer pin cannot match the focused composer to a listed agent");
-    } else {
+    } else if (forPill) {
       warnOnce("empty-list", "Clear Chat answer pin found no agents on this host; retrying in the background");
     }
     cachedComposer = null;
@@ -463,26 +495,75 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     return null;
   };
 
-  const pill = createAnswerPill({
-    focusedAgent: resolveFocusedAgent,
+  const refreshFocusedAgent = async (): Promise<AnswerPillFocus | null> => {
+    const forPill = addComposerPill !== null && showAnswerCard();
+    if (!forPill) {
+      releaseAgentStream();
+      // A disabled pill does not read agents. An open waiting list can still use the
+      // same lookup without opening the pill's stream or asking for a discovery scan.
+      if (!focusListeners.size) {
+        cachedComposer = null;
+        cachedAgent = null;
+        discoveryComposer = null;
+        return null;
+      }
+    }
+    const focus = await resolveFocusedAgent(forPill);
+    publishFocusedWorkspace(focus?.workspaceId ?? null);
+    return forPill ? focus : null;
+  };
+
+  // Taking focus in the side tab can unset the focused composer. The dock and the pill
+  // keep the same tail feed alive without opening a duplicate subscription.
+  const feeds = new Map<string, { refs: number; stop(): void }>();
+  const retainFeed = (agentId: string) => {
+    let feed = feeds.get(agentId);
+    if (!feed) {
+      feed = { refs: 0, stop: startAnswerFeed({ serverId: "", agentId, client: client.paseo, history: "tail" }).stop };
+      feeds.set(agentId, feed);
+    }
+    feed.refs += 1;
+    const retained = feed;
+    return () => {
+      if (--retained.refs !== 0) return;
+      feeds.delete(agentId);
+      retained.stop();
+    };
+  };
+  const dock = addComposerPill ? registerAnswerDock(client, {
+    enabled: showAnswerCard,
+    isFocused: agentId => {
+      const focused = focusedComposer();
+      if (!focused) return false;
+      try { return composers({ agentId })[0] === focused; } catch { return false; }
+    },
+    retainFeed,
+  }) : null;
+  const pill = addComposerPill ? createAnswerPill({
+    focusedAgent: refreshFocusedAgent,
     register: addComposerPill,
     showAnswerCard,
     // The pin only needs the newest reply, so the feed reads the tail page first; `serverId`
     // only names the default client.
-    startFeed: agentId => startAnswerFeed({ serverId: "", agentId, client: client.paseo, history: "tail" }).stop,
+    startFeed: retainFeed,
     // Plugin messages, not resolved strings: the host re-resolves them on a language switch.
     // The button is at most 160 px wide with one line: a short label keeps the count and the
     // waited time visible, and the full name goes to the tooltip and screen readers.
     title: card => pillWaitCopy(card)?.title ?? messages.message("answerCard.pillTitle", { chosen: card.answeredCount, total: card.questionCount }),
     label: card => pillWaitCopy(card)?.label ?? messages.message("answerCard.pillLabel", { chosen: card.answeredCount, total: card.questionCount }),
-    waitBucket: card => waitBucket(card.at),
-    content: AnswerPillContent,
+    waitBucket: card => card.hostQueue ? null : waitBucket(card.at),
+    content: dock?.Content ?? AnswerPillContent,
+    cardIcon: dock?.Icon,
+    isDocked: dock?.isDocked,
     showAnswerReceipt,
     receiptLabel: receipt => pillReceiptCopy(receipt).label,
     receiptTitle: receipt => pillReceiptCopy(receipt).title,
+    answeredLabel: () => messages.message("answerCard.followupAnswered"),
     subscribe: listener => {
       const stopSessions = subscribeOptionSession(listener);
+      const stopQueueSupport = subscribeAnswerQueueSupport(listener);
       const stopPreferences = subscribeEnhancerPreferences(listener);
+      const stopDock = dock?.subscribe(listener);
       const stopUnanswered = subscribeUnansweredBadgeStore(() => {
         if (cachedAgent) return;
         const composer = focusedComposer();
@@ -491,11 +572,16 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         listRetryAt = 0;
         listener();
       });
-      return () => { stopSessions(); stopPreferences(); stopUnanswered(); };
+      return () => { stopSessions(); stopQueueSupport(); stopPreferences(); stopUnanswered(); stopDock?.(); };
     },
     agentStatus: watchAgentStatus,
+    queueSupported: agentId => {
+      const agent = composerQueueAgent(agentId);
+      void checkAnswerQueueSupport(agent);
+      return canQueueAnswer(agent);
+    },
     agentActivity: watchAgentActivity,
-  });
+  }) : null;
 
   // `useAgent` is React-only. The pin reads the same status from the agent handle, and
   // only after `list({ subscribe })` is open do those listeners see idle become running.
@@ -513,12 +599,19 @@ function registerAnswerPill(client: PluginClientContext): () => void {
   clearCachedStatus = () => { agentStatuses.clear(); agentActivities.clear(); };
   let watchedAgentId: string | null = null;
   let refreshGeneration = 0;
+  interface AgentStatusSnapshot {
+    readonly status?: string | null;
+    readonly lastActivityAt?: string | null;
+    readonly archivedAt?: string | null;
+  }
+  type AgentStatusUpdate = Extract<PaseoAgentUpdate, { kind: "remove" }>
+    | { kind: "upsert"; agent: AgentStatusSnapshot & { id: string } };
   interface AgentStatusHandle {
     readonly status?: string | null;
     readonly lastActivityAt?: string | null;
-    current?: () => { readonly status?: string | null; readonly lastActivityAt?: string | null } | null;
-    refresh?: () => Promise<{ agent?: { readonly status?: string | null; readonly lastActivityAt?: string | null } } | null>;
-    subscribe?: (handler: (update: { agent?: { readonly status?: string | null; readonly lastActivityAt?: string | null } }) => void) => () => void;
+    current?: () => AgentStatusSnapshot | null;
+    refresh?: () => Promise<{ agent?: AgentStatusSnapshot } | null>;
+    subscribe?: (handler: (update: AgentStatusUpdate) => void) => () => void;
   }
   function handleFor(agentId: string): AgentStatusHandle | null {
     if (agentHandles.has(agentId)) return agentHandles.get(agentId)!;
@@ -527,7 +620,9 @@ function registerAnswerPill(client: PluginClientContext): () => void {
     if (handle) agentHandles.set(agentId, handle);
     return handle;
   }
-  function rememberStatus(agentId: string, status: string, lastActivityAt?: string | null): void {
+  function rememberStatus(agentId: string, status: string, lastActivityAt?: string | null, archivedAt?: string | null): void {
+    // The SDK's plugin snapshot does not carry archive state. Use the bound handle and raw stream.
+    noteComposerAnswerStatus(agentId, status, archivedAt === undefined ? undefined : archivedAt !== null);
     let changed = false;
     if (agentStatuses.get(agentId) !== status) {
       agentStatuses.set(agentId, status);
@@ -537,22 +632,24 @@ function registerAnswerPill(client: PluginClientContext): () => void {
       agentActivities.set(agentId, lastActivityAt);
       changed = true;
     }
-    if (changed && agentId === watchedAgentId) void pill.refresh();
+    if (changed && agentId === watchedAgentId) void pill?.refresh();
   }
-  function noteFromStream(agentId: string, status: string, lastActivityAt?: string | null): void {
+  function noteFromStream(agentId: string, status: string, lastActivityAt?: string | null, archivedAt?: string | null): void {
     streamSeen.add(agentId);
-    rememberStatus(agentId, status, lastActivityAt);
+    rememberStatus(agentId, status, lastActivityAt, archivedAt);
   }
   function attachAgentEvents(): void {
     if (stopAgentEvents) return;
     const subscribe = (client.paseo.agents as unknown as {
-      subscribe?: (handler: (update: { kind?: string; agent?: { id?: string; status?: string; lastActivityAt?: string } }) => void) => () => void;
+      subscribe?: (handler: (update: AgentStatusUpdate) => void) => () => void;
     }).subscribe;
     if (!subscribe) return;
     try {
       const stop = subscribe(update => {
         if (update?.kind === "upsert" && update.agent?.id && typeof update.agent.status === "string") {
-          noteFromStream(update.agent.id, update.agent.status, update.agent.lastActivityAt);
+          noteFromStream(update.agent.id, update.agent.status, update.agent.lastActivityAt, update.agent.archivedAt);
+        } else if (update?.kind === "remove") {
+          noteFromStream(update.agentId, "closed");
         }
       });
       if (typeof stop === "function") stopAgentEvents = stop;
@@ -568,25 +665,26 @@ function registerAnswerPill(client: PluginClientContext): () => void {
         const stop = handle.subscribe?.(update => {
           // Keep this listener after the reader leaves, so a running update in the
           // background is already stored when they come back.
-          if (typeof update?.agent?.status === "string") noteFromStream(agentId, update.agent.status, update.agent.lastActivityAt);
+          if (update?.kind === "remove") noteFromStream(agentId, "closed");
+          else if (typeof update?.agent?.status === "string") noteFromStream(agentId, update.agent.status, update.agent.lastActivityAt, update.agent.archivedAt);
         });
         if (typeof stop === "function") agentListeners.set(agentId, stop);
       } catch { /* refresh below still answers when the stream has not. */ }
     }
     // The receipt needs the host's activity time as well as the status; a handle that is
     // already open answers both without a round trip.
-    let current: { readonly status?: string | null; readonly lastActivityAt?: string | null } | null = null;
+    let current: AgentStatusSnapshot | null = null;
     try { current = handle?.current?.() ?? null; } catch { current = null; }
-    if (typeof current?.status === "string") rememberStatus(agentId, current.status, current.lastActivityAt);
+    if (typeof current?.status === "string") rememberStatus(agentId, current.status, current.lastActivityAt, current.archivedAt);
     if (switched && !streamSeen.has(agentId)) {
       refreshGeneration += 1;
       const generation = refreshGeneration;
       if (handle?.refresh) {
         void handle.refresh().then(result => {
           if (watchedAgentId !== agentId || refreshGeneration !== generation || streamSeen.has(agentId)) return;
-          let snapshot: { readonly status?: string | null; readonly lastActivityAt?: string | null } | null = null;
+          let snapshot: AgentStatusSnapshot | null = null;
           try { snapshot = result?.agent ?? handle?.current?.() ?? null; } catch { snapshot = null; }
-          if (typeof snapshot?.status === "string") rememberStatus(agentId, snapshot.status, snapshot.lastActivityAt);
+          if (typeof snapshot?.status === "string") rememberStatus(agentId, snapshot.status, snapshot.lastActivityAt, snapshot.archivedAt);
         }).catch(() => {});
       }
     }
@@ -602,24 +700,56 @@ function registerAnswerPill(client: PluginClientContext): () => void {
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  let ticking = false;
   const tick = async () => {
-    await pill.refresh();
-    if (stopped) return;
-    timer = setTimeout(() => { void tick(); }, FOCUS_POLL_MS);
+    if (stopped || ticking) return;
+    ticking = true;
+    try {
+      await (pill?.refresh() ?? refreshFocusedAgent());
+    } finally {
+      ticking = false;
+    }
+    if (stopped || (!pill && !focusListeners.size)) return;
+    timer = setTimeout(() => {
+      timer = null;
+      void tick();
+    }, FOCUS_POLL_MS);
     // A pending timer must not keep a test process (or a quitting app) alive.
     (timer as unknown as { unref?: () => void }).unref?.();
   };
-  void tick();
+  if (pill) void tick();
 
-  return () => {
-    stopped = true;
-    if (timer) clearTimeout(timer);
-    timer = null;
-    for (const stop of agentListeners.values()) stop();
-    agentListeners.clear();
-    agentStatuses.clear();
-    watchedAgentId = null;
-    releaseAgentStream();
-    pill.stop();
+  return {
+    focusedWorkspace: {
+      getSnapshot: () => focusedWorkspaceId,
+      subscribe(listener) {
+        focusListeners.add(listener);
+        if (pill) void pill.refresh();
+        else if (timer === null) void tick();
+        return () => {
+          focusListeners.delete(listener);
+          if (focusListeners.size) return;
+          focusedWorkspaceId = null;
+          if (!pill && timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        };
+      },
+    },
+    stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      focusListeners.clear();
+      focusedWorkspaceId = null;
+      for (const stop of agentListeners.values()) stop();
+      agentListeners.clear();
+      agentStatuses.clear();
+      watchedAgentId = null;
+      releaseAgentStream();
+      pill?.stop();
+      dock?.stop();
+    },
   };
 }

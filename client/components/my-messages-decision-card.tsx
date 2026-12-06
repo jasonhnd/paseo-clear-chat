@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { decisionAnswerLabel, decisionLetterLabel, formatDecisionCopy } from "../../shared/decision-ledger";
 import type { HistoryDecision } from "../../shared/history-rpc";
 import type { Translate } from "../translation";
+import { plainCardText } from "./inline-card-markdown";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 
 /**
@@ -33,6 +34,29 @@ export interface DecisionCardProps {
 
 /** Longer than this (or any line break) means the option is shown cut, with a control. */
 const LONG_OPTION = 140;
+const PATH_DISPLAY_LIMIT = 36;
+
+function shortPath(path: string): string {
+  const characters = Array.from(path);
+  if (characters.length <= PATH_DISPLAY_LIMIT) return path;
+  // Keep the start and the filename ending, even before the whole line is ellipsized.
+  return `${characters.slice(0, 15).join("")}…${characters.slice(-(PATH_DISPLAY_LIMIT - 16)).join("")}`;
+}
+
+function outcomeLine(outcome: HistoryDecision["outcome"], t: Translate): { text: string; more?: string } | undefined {
+  if (!outcome) return undefined;
+  if (outcome.kind === "inProgress") return { text: t("myMessages.decisions.outcome.inProgress") };
+  if (outcome.kind === "failed") return { text: t("myMessages.decisions.outcome.failed") };
+  if (outcome.kind === "canceled") return { text: t("myMessages.decisions.outcome.canceled") };
+  if (outcome.filePaths === null) return { text: t("myMessages.decisions.outcome.incomplete") };
+  if (outcome.filePaths === undefined || outcome.files === undefined) return undefined;
+  if (outcome.files === 0) return { text: t("myMessages.decisions.outcome.noFiles") };
+  const count = outcome.files - outcome.filePaths.length;
+  return {
+    text: t("myMessages.decisions.outcome.changed", { files: outcome.filePaths.map(shortPath).join(", ") }),
+    ...(count > 0 ? { more: t("myMessages.decisions.outcome.more", { count }) } : {}),
+  };
+}
 
 export function DecisionCard({
   decision, day, time, tokens, t, compact, onOpen, onCopy, untitled,
@@ -41,10 +65,12 @@ export function DecisionCard({
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
   const title = decision.title?.trim() ? decision.title : untitled;
+  const questionTitle = plainCardText(decision.questionTitle ?? "").trim();
   const option = decision.optionText ?? "";
   const long = option.length > LONG_OPTION || option.includes("\n");
   const answer = decisionAnswerLabel(decision);
   const letters = decisionLetterLabel(decision);
+  const outcome = outcomeLine(decision.outcome, t);
   const copyText = formatDecisionCopy(decision, day, time, title, {
     chose: (letter, text) => t("myMessages.decisions.copyChoice", { letter, text }),
     unmatched: value => t("myMessages.decisions.copyUnmatched", { answer: value }),
@@ -73,7 +99,7 @@ export function DecisionCard({
             : t("myMessages.decisions.unmatched", { answer }))
           : t("myMessages.decisions.choice", { letter: letters, text: option })}${decision.note?.trim()
           ? `, ${t("myMessages.decisions.note", { note: decision.note.trim() })}`
-          : ""}`}
+          : ""}${outcome ? `, ${outcome.text}${outcome.more ? ` ${outcome.more}` : ""}` : ""}`}
         accessibilityHint={onOpen ? t("myMessages.screenOpenHint") : t("myMessages.copy")}
         onPress={() => { if (onOpen) onOpen(); }}
         style={{ gap: 3 }}
@@ -82,9 +108,9 @@ export function DecisionCard({
           <Text style={muted}>{time}</Text>
           <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{title}</Text>
         </View>
-        {decision.questionTitle?.trim() ? (
+        {questionTitle ? (
           <Text testID="my-messages-decision-question" style={{ ...body, fontSize: tokens.fs(13) }} numberOfLines={2}>
-            {decision.questionTitle.trim()}
+            {questionTitle}
           </Text>
         ) : null}
         {decision.unmatched ? (
@@ -100,6 +126,14 @@ export function DecisionCard({
         )}
         {decision.note?.trim() ? (
           <Text testID="my-messages-decision-note" style={muted}>{t("myMessages.decisions.note", { note: decision.note.trim() })}</Text>
+        ) : null}
+        {outcome ? (
+          <View testID="my-messages-decision-outcome" style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>
+            <Text style={{ ...muted, flexShrink: 1, lineHeight: tokens.fs(16) }} numberOfLines={1} ellipsizeMode="tail">
+              {outcome.text}
+            </Text>
+            {outcome.more ? <Text style={{ ...muted, flexShrink: 0, lineHeight: tokens.fs(16) }} numberOfLines={1}>{outcome.more}</Text> : null}
+          </View>
         ) : null}
       </Pressable>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>

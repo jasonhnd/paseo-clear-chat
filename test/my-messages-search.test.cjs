@@ -358,6 +358,38 @@ test("the search box is at the top, searches after the pause and shows the highl
   assert.deepEqual(opened, [{ agentId: "agent-a", serverId: "host" }], "a hit opens its conversation");
 });
 
+test("What I said search decision rows show question titles as plain text", async t => {
+  const titles = [
+    "Which *cache* should the storefront keep?",
+    "Run `code` and read the [guide](https://example.com)?",
+    "Which plan?",
+  ];
+  const results = manyHits(titles.length).map((hit, index) => ({
+    ...hit,
+    kind: "decision",
+    text: "1A",
+    matchedField: "optionText",
+    decision: {
+      at: hit.at, agentId: hit.agentId, title: hit.title,
+      question: 1, questionTitle: titles[index], letter: "A", optionText: hit.snippet,
+      note: null, source: "card", unmatched: false, text: "1A",
+    },
+  }));
+  const { h, draw, all, one, timers } = fixture(t, {
+    search: async () => readySnapshot({ total: results.length, results }),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  timers.runAll();
+  await flush();
+  const questions = all(draw(), "my-messages-search-open").map(row =>
+    h.nodes(row, node => node.type === "Text" && node.props.numberOfLines === 2)[0]);
+  assert.deepEqual(questions.map(question => question.props.children), [
+    "Which cache should the storefront keep?", "Run code and read the guide?", "Which plan?",
+  ]);
+});
+
 test("clearing the box and pressing Escape return the page to the calendar", async t => {
   const { draw, one, timers } = fixture(t, { search: async () => readySnapshot() });
   draw();

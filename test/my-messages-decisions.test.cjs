@@ -163,6 +163,25 @@ test("the toggle swaps the day's messages for its decisions and back", async t =
   assert.equal(h.text(offToggle), "Only decisions", "the check mark leaves with the switch");
 });
 
+test("What I said decision cards show question titles as plain text", async t => {
+  const titles = [
+    "Which *cache* should the storefront keep?",
+    "Run `code` and read the [guide](https://example.com)?",
+    "Which plan?",
+  ];
+  const { draw, all, one } = fixture(t, {
+    decisions: titles.map((questionTitle, index) => decision({ questionTitle, at: at(9, 7 - index) })),
+  });
+  draw();
+  await flush();
+  one(draw(), "my-messages-decisions-toggle").props.onPress();
+  const questions = all(draw(), "my-messages-decision-question");
+  assert.deepEqual(questions.map(question => question.props.children), [
+    "Which cache should the storefront keep?", "Run code and read the guide?", "Which plan?",
+  ]);
+  assert.deepEqual(questions.map(question => question.props.numberOfLines), [2, 2, 2]);
+});
+
 test("the copy control copies the dated line with the conversation and the choice", async t => {
   const { h, draw, all, one } = fixture(t);
   let tree = draw();
@@ -175,6 +194,16 @@ test("the copy control copies the dated line with the conversation and the choic
   assert.deepEqual(h.copies, ["2026-03-15 09:05 〈Plan talk〉 Which plan? chose A: Basic"]);
   assert.equal(h.toasts.at(-1), "Copied");
   assert.equal(all(tree, "my-messages-decision-copy").length, 1);
+});
+
+test("the day view shows the outcome below the decision", async t => {
+  const { h, draw, one } = fixture(t, { decisions: [decision({ outcome: { kind: "inProgress" } })] });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  const body = one(draw(), "my-messages-decision-body");
+  assert.match(h.text(body), /You chose A: Basic\nIn progress$/);
 });
 
 test("pressing the card opens the conversation", async t => {

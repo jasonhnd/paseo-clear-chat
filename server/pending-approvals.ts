@@ -1,43 +1,52 @@
 import { createHash } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { pendingApprovalsChanged } from "../shared/pending-approvals";
+import {
+  approvalAgentFrom, approvalParentId, approvalParentPlacement, excludedApprovalAgent,
+  pendingApprovalsChanged, type ApprovalSnapshot,
+} from "../shared/pending-approvals";
 import { questionNotificationLanguage } from "../shared/question-notifications";
 import { invalidatePendingApprovals } from "./unanswered-questions";
 
 const notificationCopy = {
-  en: { title: "Approval needed", body: "Open the conversation to review the request." },
-  "zh-CN": { title: "有请求待审批", body: "打开对话查看请求。" },
-  ja: { title: "承認待ちのリクエスト", body: "会話を開いてリクエストを確認できます。" },
+  en: { title: "Approval needed", body: "Open the conversation to review the request.", child: "A sub-agent is waiting for approval" },
+  "zh-CN": { title: "有请求待审批", body: "打开对话查看请求。", child: "有子助手正在等待审批" },
+  ja: { title: "承認待ちのリクエスト", body: "会話を開いてリクエストを確認できます。", child: "子エージェントが承認を待っています" },
 } as const;
 
-type BackgroundProbeAgent = { readonly id: string; readonly background?: boolean };
+type Paseo = Parameters<typeof invalidatePendingApprovals>[0];
+const digest = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
-/**
- * When the hook omits `background`, check the agent by ID. A background or missing
- * agent should not notify. A failed lookup is not proof that the agent is missing.
- */
-async function shouldSkipApprovalNotification(
-  paseo: Parameters<typeof invalidatePendingApprovals>[0],
-  agent: BackgroundProbeAgent,
-): Promise<boolean> {
-  if (agent.background === true) return true;
-  if (agent.background === false) return false;
+/** Permission hooks do not carry the archive or internal flags. Check the current snapshot. */
+async function readApprovalAgent(paseo: Paseo, id: string) {
   try {
-    const snapshot = await paseo.agents.ref(agent.id).refresh();
-    return snapshot === null || snapshot?.agent?.background === true;
+    const snapshot = await paseo.agents.ref(id).refresh();
+    if (snapshot === null) return null;
+    return snapshot?.agent ? approvalAgentFrom(snapshot.agent, id) : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 export function registerPendingApprovalHooks(
   server: PluginServerContext,
   readPreferences: () => Promise<{ showApprovalNotifications?: boolean; notificationLanguage?: string } | null>,
+  onArchive?: (agentId: string, paseo: Paseo) => void,
 ): () => void {
   let stopped = false;
   const subscribers = new Set<() => void>();
   const remove: (() => void)[] = [];
-  const pending = new Map<string, symbol>();
+  const pending = new Map<string, { agentId: string }>();
+  const childRequests = new Map<string, { workspaceId: string; agentId: string; ancestorIds: readonly string[] }>();
+  const workspaceBatches = new Map<string, { requests: Set<string>; announced: boolean }>();
+  const releaseChild = (key: string) => {
+    const tracked = childRequests.get(key);
+    if (!tracked) return;
+    childRequests.delete(key);
+    const batch = workspaceBatches.get(tracked.workspaceId);
+    if (!batch) return;
+    batch.requests.delete(key);
+    if (batch.requests.size === 0) workspaceBatches.delete(tracked.workspaceId);
+  };
   const notifyChange = (paseo: Parameters<typeof invalidatePendingApprovals>[0]) => {
     if (stopped) return;
     invalidatePendingApprovals(paseo);
@@ -55,25 +64,52 @@ export function registerPendingApprovalHooks(
   }
   try {
     remove.push(server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
-      if (stopped || agent.parentAgentId || agent.background) return;
+      if (stopped || excludedApprovalAgent(agent as ApprovalSnapshot)) return;
       notifyChange(paseo);
+      // The host already notifies for its native question card.
+      if (request?.kind === "question") return;
       // Only a new request can notify. No snapshot, request detail or response is persisted.
       const agentId = agent.id;
       const requestId = request?.id;
       if (!requestId || !server.notifications) return;
-      const pair = JSON.stringify([agentId, requestId]);
-      if (pending.has(pair)) return;
-      const attempt = Symbol();
+      const pair = digest(agentId, requestId);
+      if (pending.has(pair) || childRequests.has(pair)) return;
+      const attempt = { agentId };
       pending.set(pair, attempt);
       const cancelled = () => stopped || pending.get(pair) !== attempt;
       try {
         const preferences = await readPreferences();
         if (cancelled() || preferences?.showApprovalNotifications !== true) return;
-        if (await shouldSkipApprovalNotification(paseo, agent) || cancelled()) return;
-        const key = createHash("sha256").update(pair).digest("hex");
+        const snapshot = await readApprovalAgent(paseo, agentId);
+        if (cancelled() || snapshot === null || (snapshot && excludedApprovalAgent(snapshot))) return;
+        const copy = notificationCopy[questionNotificationLanguage(preferences.notificationLanguage)];
+        const parentId = snapshot?.parentAgentId || approvalParentId(agent);
+        if (parentId) {
+          const placement = await approvalParentPlacement(agentId, parentId, id => readApprovalAgent(paseo, id));
+          if (!placement || cancelled()) return;
+          const { workspaceId, ancestorIds } = placement;
+          const batch = workspaceBatches.get(workspaceId) ?? { requests: new Set<string>(), announced: false };
+          workspaceBatches.set(workspaceId, batch);
+          batch.requests.add(pair);
+          childRequests.set(pair, { workspaceId, agentId, ancestorIds });
+          if (batch.announced) return;
+          batch.announced = true;
+          try {
+            await server.notifications.send({
+              title: copy.child, body: copy.body,
+              key: `child-approval:${digest(workspaceId, pair)}`,
+              open: { type: "agent", agentId },
+            });
+          } catch {
+            batch.announced = false;
+            releaseChild(pair);
+          }
+          return;
+        }
+        if (agent.background || snapshot?.background) return;
         await server.notifications.send({
-          ...notificationCopy[questionNotificationLanguage(preferences.notificationLanguage)],
-          key: `approval:${key}`,
+          title: copy.title, body: copy.body,
+          key: `approval:${pair}`,
           open: { type: "agent", agentId },
         });
       } catch {
@@ -87,8 +123,23 @@ export function registerPendingApprovalHooks(
   }
   try {
     remove.push(server.addHook("agent.permission.after", async ({ agent, requestId }, { paseo }) => {
-      pending.delete(JSON.stringify([agent.id, requestId]));
-      if (!agent.parentAgentId && !agent.background) notifyChange(paseo);
+      const pair = digest(agent.id, requestId);
+      pending.delete(pair);
+      releaseChild(pair);
+      if (!excludedApprovalAgent(agent as ApprovalSnapshot)) notifyChange(paseo);
+    }));
+  } catch {
+    // Older hosts may not expose this hook.
+  }
+  try {
+    remove.push(server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
+      if (!agent?.id) return;
+      for (const [key, attempt] of pending) if (attempt.agentId === agent.id) pending.delete(key);
+      for (const [key, tracked] of childRequests) {
+        if (tracked.agentId === agent.id || tracked.ancestorIds.includes(agent.id)) releaseChild(key);
+      }
+      onArchive?.(agent.id, paseo);
+      notifyChange(paseo);
     }));
   } catch {
     // Older hosts may not expose this hook.
@@ -96,6 +147,8 @@ export function registerPendingApprovalHooks(
   return () => {
     stopped = true;
     pending.clear();
+    childRequests.clear();
+    workspaceBatches.clear();
     subscribers.clear();
     for (const cleanup of remove) {
       try { cleanup(); } catch { /* The host may have already removed the hook. */ }

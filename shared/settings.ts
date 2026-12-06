@@ -1,6 +1,9 @@
 import { defineSettings, settingsRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { answerMessageIdSchema, answerTurnOutcomeSchema } from "./answer-outcome";
+import { pinnedOptionKey } from "./pinned-option";
+
+export const PRESENTATION_SETTINGS_SCREEN_ID = "chat-presentation";
 
 export const customAccentSchema = z.string().trim()
   .regex(/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i, "Enter a HEX colour as #RGB or #RRGGBB.")
@@ -40,18 +43,23 @@ export const preferenceOverridesSchema = z.object({
   autoFillAnswer: z.boolean().optional(),
   showAnswerCard: z.boolean().optional(),
   sendHold: z.boolean().optional(),
+  cardIntroSeen: z.boolean().optional(),
   /** Show whether the agent picked the sent answer up; on unless stored off. */
   showAnswerReceipt: z.boolean().optional(),
   /** The "last time you answered this" line on an answer card; on unless stored off. */
   showLastDecision: z.boolean().optional(),
+  /** One full option sentence for this host, or null when unpinned. */
+  pinnedOptionText: z.string().refine(text => pinnedOptionKey(text) !== null).nullable().optional().catch(null),
   /** Let the agent call the read-only project-decisions tool; on unless stored off. */
   allowProjectDecisionLookup: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
   /** A separate opt-in for new host permission requests. */
   showApprovalNotifications: z.boolean().optional(),
+  approvalNotificationHintSeen: z.boolean().optional(),
   /** Sidebar unanswered counts; on unless stored off. */
   showUnansweredCounts: z.boolean().optional(),
+  foldAnswerCardAnswers: z.boolean().optional(),
   /** Two grey lines above the card; on unless stored off. */
   showAnswerContext: z.boolean().optional(),
   /** The interface language the notification text follows; written by a connected client. */
@@ -92,10 +100,12 @@ export const answerDraftSchema = z.object({
   resumed: z.literal(true).optional(),
   interruptedSend: z.literal(true).optional(),
   pendingSendText: z.string().optional(),
-  pendingSendPhase: z.enum(["holding", "sending"]).optional(),
+  pendingSendPhase: z.enum(["holding", "sending", "queued"]).optional(),
+  pendingSendQueued: z.literal(true).optional(),
   pendingSendAt: z.number().finite().optional(),
   pendingSendMessageId: answerMessageIdSchema.optional().catch(undefined),
   pendingSendChoices: z.record(z.string(), z.string()).optional(),
+  queueRetryMessageId: answerMessageIdSchema.optional().catch(undefined),
   ignoredAnswerTimes: z.array(z.number().finite()).optional(),
   sentAnswer: z.object({
     text: z.string(),
@@ -106,7 +116,13 @@ export const answerDraftSchema = z.object({
     outcome: answerTurnOutcomeSchema.optional().catch(undefined),
   }).optional(),
   sendUnconfirmed: z.literal(true).optional(),
-});
+}).transform(({ pendingSendPhase, ...draft }) => ({
+  ...draft,
+  // Accept the development build's enum on read without writing it back out.
+  ...(pendingSendPhase === "queued"
+    ? { pendingSendPhase: "sending" as const, pendingSendQueued: true as const }
+    : pendingSendPhase ? { pendingSendPhase } : {}),
+}));
 
 export type AnswerDraft = z.output<typeof answerDraftSchema>;
 

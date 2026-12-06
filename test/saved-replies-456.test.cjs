@@ -6,11 +6,13 @@ const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0]
 
 async function fixture(t, savedReplies, platform = 'ios', exposeSelection = true) {
   let prompt = '', cursor = 0, sent = 0, setCalls = 0, focusCalls = 0, selectionAvailable = exposeSelection;
+  let composerAvailable = true;
+  const calls = [];
   const composer = {
     get prompt() { return prompt; },
     get selection() { return selectionAvailable ? { start: cursor, end: cursor } : undefined; },
     setPrompt(text) { setCalls++; prompt = text; },
-    insertText(text) { prompt = prompt.slice(0, cursor) + text + prompt.slice(cursor); cursor += text.length; },
+    insertText(text) { calls.push(['insertText', text]); prompt = prompt.slice(0, cursor) + text + prompt.slice(cursor); cursor += text.length; },
     async focus() { focusCalls++; },
   };
   let values = { preferences: savedReplies === undefined ? {} : { savedReplies }, legacyMigrated: true };
@@ -18,7 +20,7 @@ async function fixture(t, savedReplies, platform = 'ios', exposeSelection = true
     if (contract.name.endsWith('.write')) values = structuredClone(input.values);
     return { status: contract.name.endsWith('.write') ? 'saved' : 'ready', revision: '0', values: structuredClone(values) };
   } };
-  const h = createToolHarness(platform, { agents: { a: { status: 'idle' } }, presentationHost, useComposers: () => [composer] });
+  const h = createToolHarness(platform, { width: 390, agents: { a: { status: 'idle' } }, presentationHost, useComposers: () => composerAvailable ? [composer] : [] });
   t.after(() => { h.unmount(); h.dispose(); });
   await new Promise(setImmediate);
   assert.equal(h.load('client/preferences.ts').areEnhancerPreferencesReady(), true);
@@ -27,9 +29,16 @@ async function fixture(t, savedReplies, platform = 'ios', exposeSelection = true
   session.setOptionSender(async () => { sent++; });
   session.publishAssistantReply('a', { at: 1, text: 'Pick?\nA Alpha\nB Beta\nC Gamma\n\nReply: A' });
   const draw = () => h.draw({ type: Card, props: { agentId: 'a', at: 1, tokens: h.tokens } });
+  const drawPanel = () => {
+    const Content = h.load('client/components/answer-pill-content.tsx').AnswerPillContent;
+    return h.draw({ type: Content, props: {
+      context: 'agent', agentId: 'a', workspaceId: 'w1', theme: { colors: {} },
+      layout: { compact: true, platform }, close: () => calls.push(['close', prompt]), host: { id: 'h', label: 'host' },
+    } });
+  };
   const get = id => byId(h, draw(), id);
   const press = id => { const node = get(id); assert.ok(node, `missing ${id}`); node.props.onPress(); };
-  return { h, session, draw, get, press, loseSelection() { selectionAvailable = false; }, setPrompt(text, at = text.length) { prompt = text; cursor = at; },
+  return { h, session, draw, drawPanel, get, press, calls, loseComposer() { composerAvailable = false; }, loseSelection() { selectionAvailable = false; }, setPrompt(text, at = text.length) { prompt = text; cursor = at; },
     get prompt() { return prompt; }, get sent() { return sent; }, get setCalls() { return setCalls; }, get focusCalls() { return focusCalls; } };
 }
 
@@ -153,4 +162,31 @@ test('mouse activation preserves composer focus on web', async t => {
   assert.equal(prevented, true);
   chip.props.onPress();
   assert.equal(f.sent, 0); assert.equal(f.focusCalls, 0);
+});
+
+for (const [index, phrase] of ['Go with the recommended', 'Leave it for now', 'Continue'].entries()) {
+  test(`the compact panel inserts "${phrase}" before closing, without sending or changing choices`, async t => {
+    const f = await fixture(t, undefined, 'web', index !== 1);
+    f.session.choose('a', 0, 'B');
+    f.setPrompt('My draft');
+    const choices = f.session.getOptionSessionAt('a', 1).choices;
+    const chip = byId(f.h, f.drawPanel(), `saved-reply-${index}`);
+    assert.equal(chip.props.accessibilityLabel, `${phrase} — insert in the message box and close the panel`);
+    chip.props.onPress();
+    assert.deepEqual(f.calls, [['insertText', ` ${phrase}`], ['close', `My draft ${phrase}`]]);
+    assert.equal(f.sent, 0);
+    assert.equal(f.setCalls, 0);
+    assert.equal(f.focusCalls, 0);
+    assert.deepEqual(f.session.getOptionSessionAt('a', 1).choices, choices);
+    assert.equal(f.session.getOptionSessionAt('a', 1).choices[0], 'B');
+    assert.equal(byId(f.h, f.drawPanel(), 'option-row-B').props.accessibilityState.selected, true);
+  });
+}
+
+test('a saved reply keeps the panel open if there is no composer to receive it', async t => {
+  const f = await fixture(t, undefined, 'web');
+  f.loseComposer();
+  byId(f.h, f.drawPanel(), 'saved-reply-0').props.onPress();
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.sent, 0);
 });

@@ -22,7 +22,7 @@ export function registerDecisionsForAgent(
   try {
     server.handle(decisionsForAgentRpc, async ({ agentId }): Promise<DecisionsForAgentResult> => {
       const ledger = await readDecisionLedger(archive);
-      if (ledger.cacheError) return { decisions: [] };
+      if (ledger.cacheError) throw new Error("Could not read conversation decisions");
       return {
         decisions: ledger.rows
           // Question zero is an unresolved bare letter. Keep numbered answers even without a card match.

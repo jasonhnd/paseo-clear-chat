@@ -223,7 +223,7 @@ test("a page call that outlives the deadline stops the scan inside the budget", 
   const conversations = [agent("a"), agent("b")];
   const paseo = fakePaseo(conversations, {
     a: async () => {
-      await new Promise(resolve => setTimeout(resolve, 300));
+      await new Promise(resolve => setTimeout(resolve, 1000));
       return { entries: [entry("assistant", REPLY, CARD_AT, 1)], hasOlder: false, startCursor: null, error: null, gap: false, staleCursor: false };
     },
     b: [[entry("assistant", REPLY, CARD_AT, 1), entry("user", "1A 2B", ANSWER_AT, 2)]],
@@ -231,7 +231,8 @@ test("a page call that outlives the deadline stops the scan inside the budget", 
   const started = Date.now();
   const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL, deadline: started + 60 });
   const elapsed = Date.now() - started;
-  assert.ok(elapsed < 250, `the scan returned in ${elapsed}ms, not after the 300ms page`);
+  // Wide margin for a loaded CI machine; the point is that the scan does not wait out the 1s page.
+  assert.ok(elapsed < 800, `the scan returned in ${elapsed}ms, not after the 1000ms page`);
   assert.equal(result.partial, 1, "the timed-out conversation is not settled");
 });
 

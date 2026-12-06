@@ -35,6 +35,19 @@ function fixture(t, { reader, context = true, compact = false, locale = "en", pr
   return { h, draw, agents, session };
 }
 
+async function filterFixture(t, decisions, options = {}) {
+  const calls = [];
+  const { h, draw } = fixture(t, { ...options, reader: async input => { calls.push(input); return { decisions }; } });
+  draw();
+  await tick();
+  const open = () => byId(h, draw(), "option-decisions-toggle").props.onPress();
+  const input = () => byId(h, draw(), "option-decisions-filter");
+  const rows = () => h.nodes(draw(), node => node.props.testID === "option-decisions-row");
+  const type = query => input().props.onChangeText(query);
+  open();
+  return { h, draw, calls, open, input, rows, type };
+}
+
 // Snapshot the rendered nodes and their styles, ignoring newly allocated event handlers.
 const structure = tree => JSON.stringify(tree, (_key, value) => typeof value === "function" ? undefined : value);
 
@@ -141,6 +154,87 @@ test("the decision list opens outside the question layout and blocks card shortc
   assert.equal(byId(h, after, "option-decisions-toggle").props.accessibilityState.expanded, false);
   pressA(h, after);
   assert.equal(session.answeredQuestionCount("a", at), 1, "the same shortcut normally selects an answer");
+});
+
+test("the filter narrows only the open list by a question or chosen option substring", async t => {
+  const { h, draw, calls, rows, type } = await filterFixture(t, [
+    row("1", "Friday", { questionText: "Which release date?" }),
+    row("2", "Preview first", { questionText: "How should the release be announced?" }),
+    row("3", "SQLite"),
+  ]);
+  const content = h.nodes(draw(), node => node.type === "Modal.Content")[0];
+  assert.deepEqual(content.props.children.map(child => child.props.testID), ["option-decisions-filter", "option-decisions-detail"]);
+  const summary = h.text(byId(h, draw(), "option-decisions-summary"));
+  assert.equal(rows().length, 3);
+
+  type("lease");
+  assert.deepEqual(rows().map(item => h.text(item.props.children[1])), ["Which release date?", "How should the release be announced?"]);
+  type("view fi");
+  assert.deepEqual(rows().map(item => h.text(item.props.children[2])), ["A — Preview first"]);
+  assert.equal(h.text(byId(h, draw(), "option-decisions-summary")), summary);
+
+  type("");
+  assert.equal(rows().length, 3);
+  assert.deepEqual(calls, [{ agentId: "a" }], "filtering does not request decisions again");
+});
+
+test("one character or a query reduced to one character leaves the full list", async t => {
+  const { h, draw, rows, type } = await filterFixture(t, [row("1", "Friday"), row("2", "SQLite")]);
+  for (const query of ["f", "  f  ", "😺", "ﬁ", "f !", "？！", "  "]) {
+    type(query);
+    assert.equal(rows().length, 2, query);
+    assert.equal(byId(h, draw(), "option-decisions-no-matches"), undefined, query);
+  }
+});
+
+test("the filter folds case and width and ignores whitespace and punctuation", async t => {
+  const { h, rows, type } = await filterFixture(t, [
+    row("1", "Wait", { questionText: "1) Deploy\nwhere?" }),
+    row("2", "Friday", { questionText: "Deploy when?" }),
+  ]);
+  type("  ２）　ＤＥＰＬＯＹ　 ＷＨＥＲ?  ");
+  assert.deepEqual(rows().map(item => h.text(item.props.children[2])), ["A — Wait"]);
+});
+
+test("each locale shows a scaled filter and a short no-match line", async t => {
+  const copy = {
+    en: ["Filter decisions", "No matching decisions"],
+    "zh-CN": ["筛选决定", "没有匹配的决定"],
+    ja: ["決めたことを絞り込む", "一致する決定はありません"],
+  };
+  for (const [locale, [label, noMatches]] of Object.entries(copy)) {
+    const { h, draw, input, rows, type } = await filterFixture(t, [
+      row("1", "Friday"), row("2", null, { questionText: null, letter: "B" }),
+    ], { locale, compact: true, preferences: { textScale: 1.3 } });
+    assert.equal(input().type, "SDK.TextInput");
+    assert.equal(input().props.accessibilityLabel, label);
+    assert.equal(input().props.placeholder, label);
+    assert.equal(input().props.style.fontSize, h.tokens.fs(14));
+    assert.equal(input().props.style.lineHeight, h.tokens.fs(20));
+    assert.equal(input().props.style.minHeight, 44);
+    assert.equal(byId(h, draw(), "option-decisions-no-matches"), undefined);
+
+    type("unavailable");
+    assert.equal(rows().length, 0, "missing text and its display fallback do not match");
+    const empty = byId(h, draw(), "option-decisions-no-matches");
+    assert.equal(h.text(empty), noMatches);
+    assert.equal(empty.props.style.fontSize, h.tokens.fs(12));
+  }
+});
+
+test("filtered rows are still non-pressable and reopening starts with the full list", async t => {
+  const { h, draw, open, input, rows, type } = await filterFixture(t, [row("1", "Friday"), row("2", "SQLite")]);
+  type("fri");
+  const filtered = rows();
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].type, "View");
+  assert.equal(h.nodes(filtered, node => node.type === "Pressable" || node.props.onPress || node.props.onClick
+    || ["button", "link"].includes(node.props.accessibilityRole)).length, 0);
+  h.nodes(draw(), node => node.type === "SDK.Modal")[0].props.onOpenChange(false);
+  assert.equal(input(), undefined);
+  open();
+  assert.equal(input().props.value, "");
+  assert.equal(rows().length, 2);
 });
 
 test("letter shortcuts resume when an open decision list disappears after a failed read", async t => {

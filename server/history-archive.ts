@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, link, mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { answerTurnOutcomeSchema } from "../shared/answer-outcome";
 import type { DecisionRecord } from "../shared/decision-ledger";
 import { zoneDayKey, type HistoryMessageRow } from "./history-reader";
 
@@ -570,7 +571,7 @@ export class HistoryArchive {
   }
 
   private async mergeDecisionsNow(records: readonly DecisionRecord[]): Promise<DecisionMerge> {
-    const incoming = records.filter(isDecisionRecord);
+    const incoming = records.filter(isDecisionRecord).map(readDecisionOutcome);
     if (incoming.length === 0) return { decisions: [], cacheError: false };
     const directory = historyArchiveDirectory(this.options.home);
     if (!(await this.ensureDirectory(directory))) {
@@ -661,7 +662,7 @@ export class HistoryArchive {
           }
           continue;
         }
-        if (!records.has(record.key)) records.set(record.key, record);
+        if (!records.has(record.key)) records.set(record.key, readDecisionOutcome(record));
       }
     }
     return { records, cacheError, failedFiles };
@@ -1063,8 +1064,29 @@ export function applyDecisions(
   const changed = new Set<string>();
   for (const record of incoming) {
     const previous = records.get(record.key);
-    if (previous && sameDecision(previous, record)) continue;
-    records.set(record.key, record);
+    let next = record;
+    // A later projection may omit IDs or terminal facts. Retain evidence for the same utterance.
+    if (previous && previous.at === record.at && previous.text === record.text) {
+      if (previous.cardSent && !record.cardSent) next = { ...next, cardSent: true };
+      const oldTurn = previous.turnId ?? previous.outcome?.turnId;
+      const newTurn = record.turnId ?? record.outcome?.turnId;
+      if (oldTurn && (!newTurn || oldTurn === newTurn)) {
+        if (!newTurn) next = { ...next, turnId: oldTurn };
+        const oldPaths = previous.outcome?.filePaths;
+        const newPaths = record.outcome?.filePaths;
+        // Keep positive evidence when a new projection is weaker, but let an explicitly
+        // incomplete scan correct a zero from an older, split projection.
+        const weakerFiles = record.outcome?.kind === "completed" && (
+          (newPaths === undefined && oldPaths !== undefined)
+          || (newPaths === null && Array.isArray(oldPaths) && oldPaths.length > 0)
+        );
+        if (previous.outcome && (!record.outcome || weakerFiles)) {
+          next = { ...next, outcome: previous.outcome };
+        }
+      }
+    }
+    if (previous && sameDecision(previous, next)) continue;
+    records.set(record.key, next);
     changed.add(utcMonthOf(record.at));
   }
   return { records, changed };
@@ -1075,6 +1097,9 @@ function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
     && left.at === right.at
     && (left.project ?? null) === (right.project ?? null)
     && left.messageId === right.messageId
+    && left.cardSent === right.cardSent
+    && left.turnId === right.turnId
+    && JSON.stringify(left.outcome ?? null) === JSON.stringify(right.outcome ?? null)
     && left.title === right.title
     && left.question === right.question
     && (left.ambiguousQuestions ?? null) === (right.ambiguousQuestions ?? null)
@@ -1192,6 +1217,7 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
     && typeof record.agentId === "string" && record.agentId.length > 0
     && isArchiveInstant(record.at)
     && nullableString(record.messageId)
+    && (record.cardSent === undefined || record.cardSent === true)
     && nullableString(record.title)
     && Number.isInteger(record.question) && (record.question as number) >= 0
     // Question zero means "no question could be chosen", which only an unmatched record may be.
@@ -1212,6 +1238,19 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
     && (record.source === "card" || record.source === "typed")
     && typeof record.unmatched === "boolean"
     && typeof record.text === "string";
+}
+
+/** Optional metadata that cannot be read must not discard the answer around it. */
+function readDecisionOutcome(record: DecisionRecord): DecisionRecord {
+  if (record.turnId === undefined && record.outcome === undefined) return record;
+  const { turnId, outcome, ...decision } = record;
+  const id = typeof turnId === "string" && turnId.length ? turnId : undefined;
+  const safe = answerTurnOutcomeSchema.safeParse(outcome).data;
+  return {
+    ...decision,
+    ...(id ? { turnId: id } : {}),
+    ...(safe && (!id || safe.turnId === id) ? { outcome: safe } : {}),
+  };
 }
 
 /**

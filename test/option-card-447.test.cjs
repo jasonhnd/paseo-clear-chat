@@ -15,9 +15,9 @@ function fixture(t, reply = '0) Zero question?\nA Alpha\nB Beta\nC Gamma\n\nRepl
 
 test('447 numbering: explicit zero displays the actual question without Q0', t => {
   const { h, draw } = fixture(t);
-  const tab = h.text(byId(h, draw(), 'option-question-0'));
-  assert.doesNotMatch(tab, /Q0\b/);
-  assert.match(tab, /Zero question/);
+  const tree = draw();
+  assert.equal(h.text(byId(h, tree, 'option-question-0')), 'Q1');
+  assert.match(h.text(byId(h, tree, 'option-question-content')), /Zero question/);
 });
 
 test('447 input: prompt is placeholder and empty field is one line before growth', t => {

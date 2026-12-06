@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { decisionOutcomeSchema } from "./answer-outcome";
 
 /**
  * Contracts for the read-only history reader.
@@ -126,6 +127,9 @@ export const historyDecisionSchema = z.object({
   optionText: z.string().nullable(),
   note: z.string().nullable(),
   source: z.enum(["card", "typed"]),
+  /** The ledger has a card-send ID, not just text shaped like a card answer. */
+  cardSent: z.literal(true).optional(),
+  outcome: decisionOutcomeSchema.optional().catch(undefined),
   unmatched: z.boolean(),
   /** The person's message, as it was sent. */
   text: z.string(),

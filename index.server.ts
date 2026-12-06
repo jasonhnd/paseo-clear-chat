@@ -12,7 +12,6 @@ import {
   projectDecisionLookupEnabled,
 } from "./server/project-decisions-tool";
 import {
-  invalidatePendingApprovals,
   invalidateUnansweredAnswerCache,
   invalidateUnansweredDirectory,
 } from "./server/unanswered-questions";
@@ -23,6 +22,7 @@ import { createQuestionNotifications, questionNotificationSettings } from "./ser
 import { questionNotificationStateFile } from "./server/question-notification-state";
 import { registerPendingApprovalHooks } from "./server/pending-approvals";
 import { createAnswerOutcomes } from "./server/answer-outcomes";
+import { createDecisionTurns } from "./server/decision-turns";
 import { answerOutcomes, answerSentRpc } from "./shared/answer-outcome";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 
@@ -55,13 +55,14 @@ function registerServer(server: PluginServerContext) {
   // same time. The history reader is additive: on a host without the RPC surface this
   // registers nothing and the rest of the plugin starts unchanged.
   const archive = new HistoryArchive();
+  const decisionTurns = createDecisionTurns();
   // One ledger copy serves the "last time" hint and the agent tool; both answer from the same
   // revision-checked cache, so a decision write costs one re-read rather than one per reader.
   const decisions = createDecisionLedger({ archive });
   // Foreground children can ask their own questions; the placement map is how the directory
   // tells a child from a helper without reading a page for every agent on every scan.
   const agentPlacements = new Map<string, UnansweredAgentPlacement>();
-  registerHistoryHandlers(server, { archive, ledger: decisions, unansweredAgents: agentPlacements });
+  registerHistoryHandlers(server, { archive, ledger: decisions, unansweredAgents: agentPlacements, decisionTurns });
   // The read-only project-decisions tool. The hook attaches it to interactive opens only and
   // returns no prompt text: nothing is added to a system prompt, and the ledger is read only
   // when the agent itself calls the tool.
@@ -110,6 +111,7 @@ function registerServer(server: PluginServerContext) {
   try {
     removeHooks.push(server.addHook("agent.turn.before", async (event, context) => {
       outcomes.startTurn(event);
+      decisionTurns.start(event);
       rememberPaseo(context.paseo);
       invalidateUnansweredAnswerCache(context.paseo);
     }));
@@ -118,6 +120,7 @@ function registerServer(server: PluginServerContext) {
   }
   try {
     removeHooks.push(server.addHook("agent.turn.after", async (event, context) => {
+      decisionTurns.end(event);
       rememberPaseo(context.paseo);
       const agent = event?.agent;
       noteAgentPlacement(agentPlacements, agent);
@@ -131,15 +134,6 @@ function registerServer(server: PluginServerContext) {
     // No lifecycle hooks on this host; the RPC path still remembers its own context.
   }
   try {
-    removeHooks.push(server.addHook("agent.archive.after", async (event, context) => {
-      if (event?.agent?.id) forgetArchivedAgentPlacement(agentPlacements, event.agent.id);
-      invalidateUnansweredDirectory(context.paseo);
-      invalidatePendingApprovals(context.paseo);
-    }));
-  } catch {
-    // No archive hook on this host; the next scan still omits the archived conversation.
-  }
-  try {
     removeHooks.push(server.addHook("agent.create.after", async (event, context) => {
       noteAgentPlacement(agentPlacements, event?.agent);
       rememberPaseo(context.paseo);
@@ -151,11 +145,14 @@ function registerServer(server: PluginServerContext) {
   const stopApprovalHooks = registerPendingApprovalHooks(server, async () => {
     const state = await settings.read();
     return state.status === "ready" ? state.values.preferences : null;
+  }, (agentId, paseo) => {
+    forgetArchivedAgentPlacement(agentPlacements, agentId);
+    invalidateUnansweredDirectory(paseo);
   });
   // Scheduling only: nothing is read while the plugin is still starting, and a failure inside
   // a run is logged by the scheduler rather than thrown into the host.
   const scheduler = startArchiveScheduler({
-    run: () => archiveRecent({ archive, paseo: currentPaseo() }).then(() => undefined),
+    run: () => archiveRecent({ archive, paseo: currentPaseo(), decisionTurns }).then(() => undefined),
   });
   notifications.start();
   // The host calls this when it stops the plugin: the pending timer must not survive it, the
@@ -163,6 +160,7 @@ function registerServer(server: PluginServerContext) {
   // plugin it belongs to.
   return () => {
     outcomes.stop();
+    decisionTurns.clear();
     scheduler.stop();
     notifications.stop();
     stopApprovalHooks();

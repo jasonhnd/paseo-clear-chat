@@ -38,6 +38,7 @@ export interface AnswerCardSummary {
   at: number;
   questionCount: number;
   answeredCount: number;
+  hostQueue?: OptionSession["hostQueue"];
 }
 
 export interface AnswerFeed {
@@ -64,19 +65,23 @@ export function currentAnswerCard(agentId: string): AnswerCardSummary | null {
   let best: OptionSession | null = null;
   for (const session of listOptionSessions(agentId)) {
     if (session.dismissed || session.superseded) continue;
+    if (session.postSend && session.sendState !== "queued") continue;
     // A card with a valid draft that an ordinary follow-up message pushed into the
     // waiting state is read-only until the reader continues it, but it must stay
     // reachable: the composer button is the only way back to the card. A card that a
     // newer answer card replaced is ended and stays off the button.
     if (session.readOnly && !(session.followupStatus === "waiting" && !hasNewerAnswerCard(agentId, session.at))) continue;
-    if (!best || session.at > best.at) best = session;
+    // Keep a queued answer reachable for withdrawal even if another reply arrives.
+    if (!best || (session.hostQueue && !best.hostQueue)
+      || (!!session.hostQueue === !!best.hostQueue && session.at > best.at)) best = session;
   }
-  const next = best ? { agentId, at: best.at, questionCount: best.set.questions.length, answeredCount: answeredCount(best) } : null;
+  const next = best ? { agentId, at: best.at, questionCount: best.set.questions.length, answeredCount: answeredCount(best),
+    ...(best.hostQueue ? { hostQueue: best.hostQueue } : {}) } : null;
   // `useCurrentAnswerCard` hands this straight to `useSyncExternalStore`, which re-reads it
   // after every commit and compares by identity: a fresh object each read re-renders until
   // React throws error #185. The same card keeps the same summary object.
   const cached = cardSnapshots.get(agentId) ?? null;
-  if (cached && next && cached.at === next.at && cached.questionCount === next.questionCount && cached.answeredCount === next.answeredCount) return cached;
+  if (cached && next && cached.at === next.at && cached.questionCount === next.questionCount && cached.answeredCount === next.answeredCount && cached.hostQueue === next.hostQueue) return cached;
   if (!cached && !next) return null;
   cardSnapshots.set(agentId, next);
   return next;

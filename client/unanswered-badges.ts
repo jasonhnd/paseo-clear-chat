@@ -93,6 +93,7 @@ export interface UnansweredBadgeAgentEntry {
   readonly workspaceId?: string;
   readonly status?: string;
   readonly background?: boolean;
+  readonly internal?: boolean;
   readonly parentAgentId?: string | null;
   readonly labels?: Readonly<Record<string, string>>;
   readonly archivedAt?: string | null;
@@ -122,6 +123,8 @@ export interface UnansweredBadgeAgentDirectory {
 }
 
 export interface UnansweredBadgeSnapshot {
+  /** A directory answer was received since the store started or resumed. */
+  readonly hasAnswer: boolean;
   /** The last good rows. Empty before the first answer and when the host has no method. */
   readonly rows: readonly UnansweredQuestionRow[];
   readonly permissions: readonly PendingApprovalRow[];
@@ -138,6 +141,7 @@ export interface UnansweredBadgeSnapshot {
 }
 
 const EMPTY_SNAPSHOT: UnansweredBadgeSnapshot = Object.freeze({
+  hasAnswer: false,
   rows: Object.freeze([]) as readonly UnansweredQuestionRow[],
   permissions: Object.freeze([]),
   unchecked: Object.freeze([]) as readonly UnansweredConversation[],
@@ -244,6 +248,41 @@ export function mergeUnansweredAnswer(
   };
 }
 
+/** A recheck has authority over its requested IDs only, even with a complete listing. */
+export function mergeUnansweredRecheck(
+  previous: Pick<UnansweredBadgeSnapshot, "rows" | "unchecked">,
+  result: UnansweredQuestionsResult,
+  agentIds: readonly string[],
+): Pick<UnansweredBadgeSnapshot, "rows" | "unchecked"> {
+  const rows = new Map(previous.rows.map(row => [row.agentId, row]));
+  const unchecked = new Map(previous.unchecked.map(row => [row.agentId, row]));
+  const incoming = new Map(result.rows.map(row => [row.agentId, row]));
+  const unread = new Map(result.unchecked.map(row => [row.agentId, row]));
+  const checked = new Set(result.checkedConversations);
+  const listed = !result.directoryPartial && result.listedConversations
+    ? new Set(result.listedConversations) : null;
+  for (const id of agentIds) {
+    const stillUnchecked = unread.get(id);
+    const row = incoming.get(id);
+    if (stillUnchecked) {
+      unchecked.set(id, stillUnchecked);
+    } else if (row || checked.has(id) || (listed && !listed.has(id))) {
+      unchecked.delete(id);
+      if (row) rows.set(id, row);
+      else rows.delete(id);
+    }
+  }
+  return { rows: sortUnansweredRows([...rows.values()]), unchecked: [...unchecked.values()] };
+}
+
+/** A poll may have resolved part of the clicked set while the recheck was waiting. */
+export function uncheckedRecheckIds(
+  unchecked: readonly UnansweredConversation[], requested: readonly string[],
+): string[] {
+  const ids = new Set(requested);
+  return unchecked.flatMap(row => ids.delete(row.agentId) ? [row.agentId] : []);
+}
+
 export interface UnansweredBadgeStoreOptions {
   /**
    * The `history.unanswered` call, already bound to the client's RPC. `fresh` asks the
@@ -274,7 +313,8 @@ export interface UnansweredBadgeStore {
   idle(): Promise<void>;
   /** One scan now, shared with a scan already running. */
   refresh(options?: { fresh?: boolean }): Promise<void>;
-  /** Discover children for a composer, joining any current scan without queuing a second. */
+  recheckUnchecked(agentIds: readonly string[]): Promise<void>;
+  /** Discover children for a composer, joining any current full scan. */
   discoverChildren(): Promise<void>;
   /**
    * Registers a surface that shows the unanswered list itself. While at least one is held,
@@ -336,6 +376,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   let timer: unknown = null;
   let turnEndTimer: unknown = null;
   let inFlight: Promise<void> | null = null;
+  let recheckInFlight = false;
   let queued = false;
   let queuedFresh = false;
   /** A turn ended while the page was hidden; the next visible moment scans once. */
@@ -353,6 +394,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   let scanActive = false;
   /** The freshness stamp of the last answer this store accepted. */
   let lastAnswerAt = 0;
+  let fullRefreshFailed = false;
 
   function emit(
     rows: readonly UnansweredQuestionRow[],
@@ -362,13 +404,14 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     stale: boolean,
     unsupported: boolean,
     permissions: readonly PendingApprovalRow[] = snapshot.permissions,
+    hasAnswer = snapshot.hasAnswer,
   ): void {
     if (rows === snapshot.rows && unchecked === snapshot.unchecked
       && permissions === snapshot.permissions
       && directoryPartial === snapshot.directoryPartial
       && workspaces === snapshot.workspaces
-      && stale === snapshot.stale && unsupported === snapshot.unsupported) return;
-    snapshot = Object.freeze({ rows, permissions, unchecked, directoryPartial, workspaces, stale, unsupported });
+      && stale === snapshot.stale && unsupported === snapshot.unsupported && hasAnswer === snapshot.hasAnswer) return;
+    snapshot = Object.freeze({ rows, permissions, unchecked, directoryPartial, workspaces, stale, unsupported, hasAnswer });
     for (const listener of [...listeners]) listener();
   }
 
@@ -383,7 +426,8 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
    */
   function resetForCatchUp(): void {
     scanActive = true;
-    emit([], [], false, snapshot.workspaces, false, snapshot.unsupported, []);
+    fullRefreshFailed = false;
+    emit([], [], false, snapshot.workspaces, false, snapshot.unsupported, [], false);
   }
 
   function scheduleFreshScan(): void {
@@ -417,15 +461,16 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       next.set(agent.id, agent.workspaceId);
       emit(snapshot.rows, snapshot.unchecked, snapshot.directoryPartial, next, snapshot.stale, snapshot.unsupported);
     }
-    // A helper's turn is not a conversation's turn: the unanswered list never includes it,
-    // so its end must not spend a whole scan. A foreground child can ask now, so its turn
-    // does count (`canTrackTurn`).
-    if (!canTrackTurn(agent)) return;
     const known = snapshot.permissions.find(row => row.agentId === agent.id);
     const approval = pendingApprovalFrom(agent);
     if (Boolean(known) !== Boolean(approval)
       || (known && approval && (known.toolName !== approval.toolName || known.since !== approval.since
-        || known.workspaceId !== approval.workspaceId))) scheduleFreshScan();
+        || (!known.parent && known.workspaceId !== approval.workspaceId)
+        || JSON.stringify(known.request) !== JSON.stringify(approval.request)))) scheduleFreshScan();
+    if (agent.status && statuses.get(agent.id) !== agent.status
+      && snapshot.permissions.some(row => row.parent?.agentId === agent.id)) scheduleFreshScan();
+    // Helper turns do not affect the question scan. Their permission changes are checked above.
+    if (!canTrackTurn(agent)) return;
     if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
   }
 
@@ -433,14 +478,14 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     // A foreground child can ask its own question now, so its turn end is a conversation's
     // turn end too. Helpers stay out. The parent label is not used to skip: the real payload
     // often carries only that label, never `background: false`.
-    return agent.background !== true;
+    return agent.background !== true && agent.internal !== true;
   }
 
   function attachAgentEvents(): void {
     if (stopAgentEvents !== null || stopped || !agents?.subscribe) return;
     try {
       const stop = agents.subscribe(update => {
-        if (update?.kind === "remove" && snapshot.permissions.some(row => row.agentId === update.agentId)) {
+        if (update?.kind === "remove" && snapshot.permissions.some(row => row.agentId === update.agentId || row.parent?.agentId === update.agentId)) {
           scheduleFreshScan();
         }
         if (update?.kind !== "upsert" || !update.agent) return;
@@ -494,6 +539,8 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     let directoryPartial = snapshot.directoryPartial;
     let stale = false;
     let unsupported = snapshot.unsupported;
+    let hasAnswer = snapshot.hasAnswer;
+    let refreshFailed = true;
     if (answer.status === "fulfilled") {
       const result = answer.value as UnansweredQuestionsResult | null | undefined;
       if (result && Array.isArray(result.rows)) {
@@ -506,6 +553,8 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
           return;
         }
         if (generatedAt !== null) lastAnswerAt = generatedAt;
+        refreshFailed = false;
+        hasAnswer = true;
         permissions = mergePendingApprovals(permissions, result.permissions,
           result.approvalCheckedConversations, result.directoryPartial);
         unsupported = result.unsupported === true;
@@ -529,7 +578,42 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       // A failed refresh keeps the last counts visible; the next scan retries.
       stale = true;
     }
-    emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported, permissions);
+    fullRefreshFailed = refreshFailed;
+    emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported, permissions, hasAnswer);
+  }
+
+  async function runRecheck(agentIds: readonly string[]): Promise<void> {
+    try {
+      const result = await request({ recheckAgentIds: [...agentIds] });
+      if (stopped) return;
+      if (result.unsupported) throw new Error("Question recheck is unavailable");
+      if (result.generatedAt !== undefined && result.generatedAt < lastAnswerAt) return;
+      const { rows, unchecked } = mergeUnansweredRecheck(snapshot, result, agentIds);
+      if (result.generatedAt !== undefined) lastAnswerAt = result.generatedAt;
+      emit(rows, unchecked, snapshot.directoryPartial, snapshot.workspaces,
+        fullRefreshFailed || snapshot.directoryPartial || unchecked.length > 0, snapshot.unsupported);
+    } catch {
+      if (stopped) return;
+      emit(snapshot.rows, snapshot.unchecked, snapshot.directoryPartial, snapshot.workspaces, true, snapshot.unsupported);
+    }
+  }
+
+  function trackScan(scan: Promise<void>, recheck = false): Promise<void> {
+    const run = scan.finally(() => {
+      if (inFlight === run) {
+        inFlight = null;
+        recheckInFlight = false;
+      }
+      if (queued) {
+        queued = false;
+        const nextFresh = queuedFresh;
+        queuedFresh = false;
+        if (!stopped && scanning()) void refresh(nextFresh ? { fresh: true } : undefined);
+      }
+    });
+    inFlight = run;
+    recheckInFlight = recheck;
+    return run;
   }
 
   function refresh(options?: { fresh?: boolean }): Promise<void> {
@@ -540,17 +624,14 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       if (fresh) queuedFresh = true;
       return inFlight;
     }
-    const run = runRefresh(fresh).finally(() => {
-      if (inFlight === run) inFlight = null;
-      if (queued) {
-        queued = false;
-        const nextFresh = queuedFresh;
-        queuedFresh = false;
-        if (!stopped && scanning()) void refresh(nextFresh ? { fresh: true } : undefined);
-      }
-    });
-    inFlight = run;
-    return run;
+    return trackScan(runRefresh(fresh));
+  }
+
+  async function recheckUnchecked(agentIds: readonly string[]): Promise<void> {
+    while (inFlight !== null) await inFlight;
+    if (!started || stopped || !scanning() || snapshot.unsupported) return;
+    const targets = uncheckedRecheckIds(snapshot.unchecked, agentIds);
+    if (targets.length > 0) await trackScan(runRecheck(targets), true);
   }
 
   function clearTimer(): void {
@@ -668,9 +749,11 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   }
 
   async function discoverChildren(): Promise<void> {
-    if (inFlight) return inFlight;
+    if (inFlight && !recheckInFlight) return inFlight;
     const release = retain();
     try {
+      // A recheck cannot find a child outside the clicked set.
+      while (inFlight && recheckInFlight) await inFlight;
       await (inFlight ?? refresh({ fresh: true }));
     } finally {
       release();
@@ -709,6 +792,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     start,
     idle,
     refresh,
+    recheckUnchecked,
     discoverChildren,
     retain,
     stop,

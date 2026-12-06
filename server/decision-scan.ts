@@ -1,8 +1,12 @@
 import type { PaseoApi } from "@getpaseo/client";
+import { hasCardSendId } from "../shared/history-card-answer";
+import { readAnswerFollowup } from "../shared/answer-followup";
 import {
   decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
 } from "../shared/decision-ledger";
 import { classifyUserMessage } from "../shared/user-message-kind";
+import { summarizeAnswerTurn } from "./answer-outcomes";
+import type { DecisionTurns } from "./decision-turns";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
@@ -28,6 +32,7 @@ export interface DecisionScanOptions {
   from: number;
   /** A directory the caller already read, so one page open walks it once. */
   conversations?: readonly HistoryConversation[];
+  decisionTurns?: DecisionTurns;
   /** Exclusive upper bound. */
   until: number;
   /** Timeline pages read per conversation; 12 pages covers a long day of chat. */
@@ -56,14 +61,27 @@ export interface DecisionScanResult {
 
 type Agents = PaseoApi["agents"];
 type Timeline = ReturnType<Agents["ref"]>["timeline"];
-type Cursor = NonNullable<Awaited<ReturnType<Timeline["refetch"]>>["startCursor"]>;
+type TimelinePage = Awaited<ReturnType<Timeline["refetch"]>>;
+type Cursor = NonNullable<TimelinePage["startCursor"]>;
+type Entry = TimelinePage["entries"][number];
+type TurnEvidence = Pick<DecisionRecord, "turnId" | "outcome">;
+type TerminalFact = ReturnType<ReturnType<DecisionTurns["terminalSnapshot"]>>;
 
-interface Turn {
+interface TurnGroup {
+  entries: Entry[];
+  page: number;
+  whole: boolean;
+  fact: TerminalFact;
+}
+
+interface Turn extends TurnEvidence {
   at: number;
   seq: number;
   kind: "user" | "assistant";
   text: string;
   messageId: string | null;
+  cardSent?: true;
+  followup?: NonNullable<ReturnType<typeof readAnswerFollowup>>;
 }
 
 function warn(message: string, error?: unknown): void {
@@ -118,24 +136,31 @@ async function withinDeadline<T>(work: Promise<T>, deadline: number | undefined)
 export async function readTurns(
   agents: Agents, agentId: string, from: number, maxPages: number,
   deadline?: number, startCursor?: Cursor | null,
+  outcomeContext?: { turns: DecisionTurns; cwd?: string | null },
 ): Promise<TurnRead | null> {
   const { timeline } = agents.ref(agentId);
   const turns: Turn[] = [];
+  const messages = outcomeContext && new Map<Entry, Turn>();
+  const groups = new Map<string, TurnGroup>();
+  let reachedTail = !startCursor;
   let cursor: Cursor | undefined = startCursor ?? undefined;
   let timedOut = false;
   let resumeCursor: Cursor | null = startCursor ?? null;
   let stale = false;
   let oldest = Number.POSITIVE_INFINITY;
+  let readFrom = from;
   let complete = false;
   for (let page = 0; page < maxPages; page += 1) {
     if (deadline !== undefined && Date.now() >= deadline) break;
     // The cursor this page is fetched with; resuming from it re-reads this page next time.
     const pageCursor = cursor;
+    const terminal = outcomeContext?.turns.terminalSnapshot();
+    const whole = outcomeContext ? { wholeTurns: true } : {};
     let pending;
     try {
       pending = timeline.refetch(cursor
-        ? { direction: "before", cursor, projection: "projected" }
-        : { direction: "tail", projection: "projected" });
+        ? { direction: "before", cursor, projection: "projected", ...whole }
+        : { direction: "tail", projection: "projected", ...whole });
     } catch {
       return null;
     }
@@ -153,14 +178,37 @@ export async function readTurns(
       stale = true;
       break;
     }
+    if (page === 0 && result.hasNewer) reachedTail = false;
     for (const entry of result.entries) {
+      const { turnId } = entry;
+      if (terminal && turnId) {
+        const group = groups.get(turnId);
+        if (group) {
+          group.entries.push(entry);
+          // A split contradicts the whole-turn request, so the host has not certified
+          // the joined projection. Keep the observed tools but do not claim a full list.
+          group.whole &&= group.page === page && Number.isFinite(entry.seqStart);
+        } else {
+          groups.set(turnId, {
+            entries: [entry], page, whole: reachedTail && Number.isFinite(entry.seqStart),
+            // This is the newest page for the turn. A terminal hook arriving while it
+            // was being fetched cannot certify that every tool we read was final.
+            fact: terminal(agentId, turnId),
+          });
+        }
+      }
       const at = Date.parse(entry.timestamp);
       if (!Number.isFinite(at)) continue;
       if (at < oldest) oldest = at;
       const { item } = entry;
       if (item.type !== "user_message" && item.type !== "assistant_message") continue;
       if (typeof item.text !== "string") continue;
-      turns.push({
+      const clientMessageId = item.type === "user_message" ? item.clientMessageId : undefined;
+      const followup = item.type === "user_message"
+        ? readAnswerFollowup(clientMessageId, item.text) ?? readAnswerFollowup(item.messageId, item.text)
+        : null;
+      if (followup?.kind === "change" && at >= from && followup.at <= at) readFrom = Math.min(readFrom, followup.at);
+      const message: Turn = {
         at,
         // A host that omits the sequence still gets a stable order: the timestamp decides,
         // and equal instants keep the order the timeline returned them in.
@@ -168,11 +216,14 @@ export async function readTurns(
         kind: item.type === "user_message" ? "user" : "assistant",
         text: item.text,
         messageId: item.messageId ?? null,
-      });
+        ...(followup ? { followup, messageId: item.messageId ?? clientMessageId ?? null } : {}),
+        ...(item.type === "user_message" && hasCardSendId(item.clientMessageId) ? { cardSent: true as const } : {}),
+      };
+      turns.push(message);
+      if (turnId) messages?.set(entry, message);
     }
-    // Stop once the read has crossed into the day before the window: the answer's reply is
-    // then in hand, and older pages cannot change a decision inside the window.
-    if (!result.hasOlder || oldest < from) {
+    // A tagged change can point beyond the usual window. Keep the same page and time budgets.
+    if (!result.hasOlder || oldest < readFrom) {
       complete = true;
       break;
     }
@@ -180,6 +231,19 @@ export async function readTurns(
     if (!next || (cursor && next.epoch === cursor.epoch && next.seq >= cursor.seq)) break;
     cursor = next;
     resumeCursor = pageCursor ?? null;
+  }
+  if (outcomeContext && messages) {
+    for (const [turnId, { entries, whole, fact }] of groups) {
+      if (!fact && !outcomeContext.turns.isActive(agentId, turnId)) continue;
+      entries.sort((a, b) => a.seqStart - b.seqStart);
+      const opener = entries[0];
+      // Only the first entry can open the turn. A later steered answer cannot borrow it.
+      if (opener?.item.type !== "user_message" || !Number.isFinite(opener.seqStart)) continue;
+      const message = messages.get(opener);
+      if (!message) continue;
+      message.turnId = turnId;
+      if (fact) message.outcome = summarizeAnswerTurn(entries, fact, outcomeContext.cwd, true, whole);
+    }
   }
   turns.sort((left, right) => left.at - right.at || left.seq - right.seq);
   return { turns, complete, resumeCursor: complete || stale ? null : resumeCursor, stale, timedOut };
@@ -199,13 +263,43 @@ export function decisionsOfConversation(
   // The barrier is that reply's own object, so a second message answering the same card still
   // reaches it, while an answer that paired with a different card stops the look-back there.
   const replies: Turn[] = [];
+  const changeTargets = new Set(turns.flatMap(turn => turn.followup?.kind === "change" ? [turn.followup.at] : []));
+  const targetReplies = new Map<number, string | null>();
   let barrier: Turn | null = null;
+  const record = (turn: Turn, messageText: string, replyTexts: string[]) => {
+    for (const row of decisionsFromExchange({
+      replyTexts,
+      messageText,
+      at: turn.at,
+      agentId: conversation.id,
+      project: conversation.cwd ?? null,
+      title: conversation.title ?? null,
+      messageId: turn.messageId,
+    })) {
+      decisions.push({ ...row, text: turn.followup ? turn.text : row.text,
+        ...(turn.cardSent ? { cardSent: true as const } : {}),
+        ...(turn.turnId ? { turnId: turn.turnId } : {}), ...(turn.outcome ? { outcome: turn.outcome } : {}),
+        key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
+    }
+  };
   for (const turn of turns) {
     if (turn.kind === "assistant") {
+      if (changeTargets.has(turn.at)) {
+        // A timestamp shared by different replies cannot safely identify the question.
+        const previous = targetReplies.get(turn.at);
+        targetReplies.set(turn.at, previous === undefined || previous === turn.text ? turn.text : null);
+      }
       replies.unshift(turn);
       if (replies.length > REPLY_LOOKBACK + 1) {
         replies.pop();
         if (barrier !== null && !replies.includes(barrier)) barrier = null;
+      }
+      continue;
+    }
+    if (turn.followup) {
+      if (turn.followup.kind === "change" && turn.at >= from && turn.at < until) {
+        const reply = targetReplies.get(turn.followup.at);
+        if (reply && parseOptionQuestions(reply)) record(turn, turn.followup.body, [reply]);
       }
       continue;
     }
@@ -224,17 +318,7 @@ export function decisionsOfConversation(
     }
     if (turn.at >= from && turn.at < until) {
       const reachable = cardIndex >= 0 ? candidates.slice(0, cardIndex + 1) : candidates;
-      for (const row of decisionsFromExchange({
-        replyTexts: reachable.map(candidate => candidate.text),
-        messageText: classified.text,
-        at: turn.at,
-        agentId: conversation.id,
-        project: conversation.cwd ?? null,
-        title: conversation.title ?? null,
-        messageId: turn.messageId,
-      })) {
-        decisions.push({ ...row, key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
-      }
+      record(turn, classified.text, reachable.map(candidate => candidate.text));
     }
     // Only an answer that found a card sets the barrier; one that found nothing names no card
     // and must not block the next message.
@@ -282,7 +366,8 @@ export async function collectDecisions(
     scanned += 1;
     let read: TurnRead | null;
     try {
-      read = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12, options.deadline);
+      read = await readTurns(agents, conversation.id, options.from, options.maxPages ?? 12, options.deadline, undefined,
+        options.decisionTurns && { turns: options.decisionTurns, cwd: conversation.cwd });
     } catch (error) {
       log(`could not read the timeline of ${conversation.id} for decisions`, error);
       read = null;

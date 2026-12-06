@@ -299,8 +299,11 @@ function createToolHarness(platform = "ios", options = {}) {
             ? options.agent ?? { cwd: "/workspace/demo", workspaceId: "demo-workspace" } : null);
           return agent ? selector(agent) : null;
         },
-        useWorkspace: (id, selector) => id && options.workspace !== null
-          ? selector(options.workspace ?? { id }) : null,
+        useWorkspace: (ref, selector) => {
+          const workspace = options.workspaces ? options.workspaces.get(ref.key)
+            : ref && options.workspace !== null ? options.workspace ?? { id: ref } : null;
+          return workspace ? selector(workspace) : null;
+        },
         usePaseo: () => paseo,
       };
       if (id === "@getpaseo/plugin/client/ui") return {
@@ -333,6 +336,8 @@ function createToolHarness(platform = "ios", options = {}) {
     addSettingsScreen(value) { settingsScreens.set(value.id, value); return noop; },
     addSidebarHeaderItem(value) { sidebarHeaderItems.set(value.id, value); return noop; },
     ...(options.addWorkspaceRowBadgeItem ? { addWorkspaceRowBadgeItem: options.addWorkspaceRowBadgeItem } : {}),
+    ...(options.addAgentPanel ? { addAgentPanel: options.addAgentPanel } : {}),
+    ...(options.workspaceLayout ? { workspaceLayout: options.workspaceLayout } : {}),
     // The app validates every composer pill on load: an id, a workspace, an agent and a button.
     ...(options.noComposerPill ? {} : {
       addComposerPill(value) {

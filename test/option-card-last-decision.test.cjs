@@ -36,6 +36,9 @@ function fixture(t, options = {}) {
   });
   t.after(() => { h.unmount(); h.dispose(); });
   const card = h.load("client/option-session.ts");
+  const sends = [];
+  card.setOptionSender(async (agentId, text) => { sends.push([agentId, text]); });
+  t.after(() => card.abortSendHolds());
   const last = h.load("client/last-decision.ts");
   last.resetLastDecisionCache();
   const calls = [];
@@ -47,10 +50,10 @@ function fixture(t, options = {}) {
   t.after(() => last.setLastDecisionReader(null));
   const Card = h.load("client/components/option-card.tsx").OptionCard;
   const draw = (at = 10) => {
-    card.publishAssistantReply("a", { at, text: reply });
+    card.publishAssistantReply("a", { at, text: options.reply ?? reply });
     return h.draw({ type: Card, props: { agentId: "a", at, tokens: h.tokens } }, `reply-${at}`);
   };
-  return { h, card, last, calls, draw };
+  return { h, card, last, calls, draw, sends };
 }
 
 test("a repeated question shows the earlier answer under the question", async t => {
@@ -63,6 +66,84 @@ test("a repeated question shows the earlier answer under the question", async t 
   assert.equal(h.text(line), "Last time (Nov 20, “Plan talk”): B — Pro");
   // It is a fact about the ledger, not a recommendation: no imperative wording.
   assert.doesNotMatch(h.text(line), /should|recommend|try/i);
+});
+
+test("reuse maps a moved letter, selects only on press, and keeps the five-second send hold", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const { h, card, draw, sends } = fixture(t, {
+    reply: "1) Which plan?\nA PRO.\nB Basic\n\nReply with 1A.",
+    preferences: { sendHold: true },
+  });
+  draw();
+  await tick();
+  let tree = draw();
+  const reuse = byId(h, tree, "option-last-time-reuse");
+  assert.equal(h.text(reuse), "Use last time's B", "the label names the historical letter");
+  assert.deepEqual(card.getOptionSessionAt("a", 10).choices, {});
+  assert.equal(byId(h, tree, "option-send").props.disabled, true);
+
+  reuse.props.onPress();
+  tree = draw();
+  assert.equal(byId(h, tree, "option-row-A").props.accessibilityState.selected, true);
+  assert.equal(byId(h, tree, "option-last-time-detail"), undefined, "reuse does not expand the hint");
+  assert.equal(byId(h, tree, "option-last-time-different"), undefined);
+  assert.equal(h.text(byId(h, tree, "option-send")), "Send 1A");
+  t.mock.timers.tick(5000);
+  assert.deepEqual(sends, [], "reuse alone never queues a send");
+  byId(h, tree, "option-send").props.onPress();
+  tree = draw();
+  assert.equal(h.text(byId(h, tree, "option-hold-countdown")), "Sending in 5s");
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined);
+  byId(h, tree, "option-hold-undo").props.onPress();
+  assert.equal(h.text(byId(h, draw(), "option-send")), "Send 1A");
+  t.mock.timers.tick(5000);
+  assert.deepEqual(sends, []);
+
+  byId(h, draw(), "option-send").props.onPress();
+  t.mock.timers.tick(4999);
+  assert.deepEqual(sends, []);
+  t.mock.timers.tick(1);
+  assert.equal(card.getOptionSessionAt("a", 10).sendState, "sending");
+  t.mock.timers.tick(100); // The ordinary sender already waits briefly for a duplicate timeline answer.
+  await tick();
+  assert.deepEqual(sends, [["a", "1A"]]);
+  tree = draw();
+  assert.ok(byId(h, tree, "option-last-time"));
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined, "the sent card is read-only");
+});
+
+test("reuse applies all moved letters at once without changing another question or copying notes", async t => {
+  const { h, card, draw, sends } = fixture(t, {
+    reply: "1) Which checks?\nA Tests\nB Lint\nC Build; Package\n\n2) Which day?\nA Monday\nB Tuesday\n\nReply with 1A 2B.",
+    matches: [match({
+      letter: "A", letters: ["A", "C"], questionText: "Which checks?", optionText: "Build; Package; Tests", note: "Earlier reason",
+      options: [{ letter: "A", text: "Build; Package" }, { letter: "B", text: "Lint" }, { letter: "C", text: "Tests" }],
+    })],
+  });
+  draw();
+  card.choose("a", 1, "B", 10);
+  await tick();
+  let tree = draw();
+  const reuse = byId(h, tree, "option-last-time-reuse");
+  assert.equal(h.text(reuse), "Use last time's A, C");
+  assert.equal(byId(h, tree, "option-multi-toggle").props.accessibilityState.checked, false);
+  reuse.props.onPress();
+  reuse.props.onPress();
+  tree = draw();
+  assert.equal(byId(h, tree, "option-multi-toggle").props.accessibilityState.checked, true);
+  assert.equal(byId(h, tree, "option-row-A").props.accessibilityState.checked, true);
+  assert.equal(byId(h, tree, "option-row-C").props.accessibilityState.checked, true);
+  assert.equal(byId(h, tree, "option-row-B").props.accessibilityState.checked, false);
+  assert.equal(byId(h, tree, "option-last-time-different"), undefined, "reordered option texts are still the same choices");
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined, "the reused set is already selected");
+  assert.equal(card.getOptionSessionAt("a", 10).activeQuestion, 0);
+  assert.equal(card.answerText("a", 10), "1A,C 2B");
+  assert.equal(h.text(byId(h, tree, "option-send")), "Send 1A,C 2B");
+  assert.deepEqual(sends, []);
+  byId(h, tree, "option-row-C").props.onPress();
+  tree = draw();
+  assert.ok(byId(h, tree, "option-last-time-different"));
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined);
 });
 
 test("opening the line shows the earlier question and every option", async t => {
@@ -87,12 +168,18 @@ test("choosing a different option adds the difference line, the same one does no
   draw();
   await tick();
   let tree = draw();
+  const staleReuse = byId(h, tree, "option-last-time-reuse").props.onPress;
   byId(h, tree, "option-row-A").props.onPress();
   tree = draw();
   assert.ok(byId(h, tree, "option-last-time-different"), "A differs from last time's B");
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined);
+  staleReuse();
+  assert.equal(h.text(byId(h, draw(), "option-send")), "Send 1A", "a stale button cannot replace an answer");
   byId(h, tree, "option-row-B").props.onPress();
   tree = draw();
   assert.equal(byId(h, tree, "option-last-time-different"), undefined, "B is the same answer as last time");
+  assert.ok(byId(h, tree, "option-last-time"), "the hint remains visible");
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined, "the matching answer is already selected");
 });
 
 test("the difference is judged by option text, not by letter", async t => {
@@ -106,8 +193,46 @@ test("the difference is judged by option text, not by letter", async t => {
   assert.ok(byId(h, tree, "option-last-time-different"));
 });
 
-test("no line when the project is unknown, the setting is off, or the ledger fails", async t => {
+test("a written answer hides reuse without changing the difference note", async t => {
+  const { h, card, draw } = fixture(t);
+  draw();
+  await tick();
+  card.openCustom("a", 0, 10);
+  card.setCustomDraft("a", 0, "A different plan", 10);
+  card.confirmCustom("a", 0, 10);
+  const tree = draw();
+  assert.ok(byId(h, tree, "option-last-time"));
+  assert.equal(byId(h, tree, "option-last-time-reuse"), undefined);
+  assert.equal(byId(h, tree, "option-last-time-different"), undefined);
+});
+
+test("the hint stays visible without reuse when a previous choice cannot be mapped", async t => {
+  for (const [name, options] of [
+    ["no recorded letter", { matches: [match({ letter: undefined })] }],
+    ["historical written answer", { matches: [match({ letter: "I", optionText: "A written plan" })] }],
+    ["chosen option removed", {
+      reply: "1) Which plan?\nA Basic\nB Team\nC Enterprise\n\nReply with 1A.",
+      matches: [match({ options: [...match().options, { letter: "C", text: "Team" }] })],
+    }],
+    ["one of several choices removed", {
+      reply: "1) Which plan?\nA Basic\nB Pro\nC Enterprise\n\nReply with 1A.",
+      matches: [match({ letter: "A", letters: ["A", "C"], optionText: "Basic; Team", options: [...match().options, { letter: "C", text: "Team" }] })],
+    }],
+    ["two current options with the same normalized text", { reply: "1) Which plan?\nA Basic\nB Pro\nC PRO.\n\nReply with 1A." }],
+  ]) {
+    const { h, draw } = fixture(t, options);
+    draw();
+    await tick();
+    const tree = draw();
+    assert.ok(byId(h, tree, "option-last-time"), name);
+    assert.equal(byId(h, tree, "option-last-time-reuse"), undefined, name);
+    assert.equal(byId(h, tree, "option-send").props.disabled, true, name);
+  }
+});
+
+test("no line or reuse when there is no match, the project is unknown, the setting is off, or the ledger fails", async t => {
   for (const [name, options, expectedCalls] of [
+    ["no match", { matches: [] }, 1],
     ["no cwd", { agents: { a: { status: "idle" } } }, 0],
     ["setting off", { showLastDecision: false }, 0],
     ["ledger fails", { readerFails: true }, 1],
@@ -117,6 +242,7 @@ test("no line when the project is unknown, the setting is off, or the ledger fai
     await tick();
     const tree = draw();
     assert.equal(byId(h, tree, "option-last-time"), undefined, name);
+    assert.equal(byId(h, tree, "option-last-time-reuse"), undefined, name);
     assert.ok(byId(h, tree, "option-card"), `${name}: the card still draws`);
     assert.equal(calls.length, expectedCalls, `${name}: the host is asked only when there is a project and the setting is on`);
   }
@@ -153,15 +279,16 @@ test("one card open asks the daemon once, with every question", async t => {
 
 test("the line follows the interface language in en, zh-CN and ja", async t => {
   const expected = {
-    en: "Last time (Nov 20, “Plan talk”): B — Pro",
-    "zh-CN": "上次（11月20日，「Plan talk」）：B — Pro",
-    ja: "前回（11月20日、「Plan talk」）：B — Pro",
+    en: ["Last time (Nov 20, “Plan talk”): B — Pro", "Use last time's B"],
+    "zh-CN": ["上次（11月20日，「Plan talk」）：B — Pro", "用上次的 B"],
+    ja: ["前回（11月20日、「Plan talk」）：B — Pro", "前回のBを使う"],
   };
-  for (const [locale, line] of Object.entries(expected)) {
+  for (const [locale, [line, button]] of Object.entries(expected)) {
     const { h, draw } = fixture(t, { locale });
     draw();
     await tick();
     const tree = draw();
     assert.equal(h.text(byId(h, tree, "option-last-time")), line, locale);
+    assert.equal(h.text(byId(h, tree, "option-last-time-reuse")), button, locale);
   }
 });

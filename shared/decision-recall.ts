@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import type { DecisionQuestion } from "./decision-ledger";
+import { decisionLetters, type DecisionQuestion } from "./decision-ledger";
 
 /**
  * "Last time you answered this" for the answer card.
@@ -212,6 +212,24 @@ export const decisionRecallRpc = defineRpc({
 export type DecisionRecallInput = z.output<typeof decisionRecallInputSchema>;
 export type DecisionRecallMatch = z.output<typeof decisionRecallMatchSchema>;
 export type DecisionRecallResult = z.output<typeof decisionRecallResultSchema>;
+
+/** Map every earlier selected option to one distinct current option, or offer no reuse. */
+export function mapRecalledLetters(match: DecisionRecallMatch, options: RecallQuestionView["options"]): string[] | null {
+  const previousTexts: string[] = [];
+  const mapped: string[] = [];
+  for (const letter of decisionLetters(match)) {
+    if (!letter) return null;
+    const text = match.options.find(option => option.letter === letter)?.text;
+    const key = normalizeRecallText(text);
+    if (!text || !key) return null;
+    const current = options.filter(option => normalizeRecallText(option.text) === key);
+    if (current.length !== 1 || mapped.includes(current[0]!.letter)) return null;
+    previousTexts.push(text);
+    mapped.push(current[0]!.letter);
+  }
+  // Check the ledger's displayed answer without splitting option text on its join separator.
+  return normalizeRecallText(previousTexts.join("; ")) === normalizeRecallText(match.optionText) ? mapped : null;
+}
 
 /** True when this choice's own text differs from the earlier answer's, by normalized text. */
 export function choiceDiffersFromLast(previousOptionText: string, chosenText: string): boolean {

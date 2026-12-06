@@ -94,17 +94,22 @@ export interface EnhancerPreferences {
   showAnswerCard: boolean;
   /** Keep a sent answer on the card for five seconds so it can be undone. */
   sendHold: boolean;
+  cardIntroSeen: boolean;
   /** Show whether the agent picked the sent answer up, and when nothing new happened. */
   showAnswerReceipt: boolean;
   /** Add "Last time (date, conversation): B — option" under a repeated question. */
   showLastDecision: boolean;
+  pinnedOptionText: string | null;
   /** Let the agent call one read-only tool that lists this project's earlier decisions. */
   allowProjectDecisionLookup: boolean;
   /** One Paseo notification when a reply asks lettered questions. */
   showQuestionNotifications: boolean;
   showApprovalNotifications: boolean;
+  approvalNotificationHintSeen: boolean;
   /** Counts of waiting questions on workspace rows and on the "What I said" row. */
   showUnansweredCounts: boolean;
+  /** Use compact rows for confirmed, plain card sends in What I said. */
+  foldAnswerCardAnswers: boolean;
   /** Two grey lines above the card: the last message sent and this turn's tool calls. */
   showAnswerContext: boolean;
   /** The language the notification text follows; written from the connected app's locale. */
@@ -153,12 +158,16 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   autoFillAnswer: true,
   showAnswerCard: true,
   sendHold: true,
+  cardIntroSeen: false,
   showAnswerReceipt: true,
   showLastDecision: true,
+  pinnedOptionText: null,
   allowProjectDecisionLookup: true,
   showQuestionNotifications: true,
   showApprovalNotifications: false,
+  approvalNotificationHintSeen: false,
   showUnansweredCounts: true,
+  foldAnswerCardAnswers: true,
   showAnswerContext: true,
   notificationLanguage: "en",
   questionNudgeAfter30Minutes: true,
@@ -211,7 +220,8 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     const valid: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showApprovalNotifications", "showUnansweredCounts", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (key === "pinnedOptionText") continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showApprovalNotifications", "approvalNotificationHintSeen", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }

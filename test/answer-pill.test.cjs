@@ -121,7 +121,7 @@ test("answering and sending replaces the pill with the receipt and keeps the con
   f.session.setOptionSender(null);
 });
 
-test("switching the receipt off leaves a sent card with no pill, as before", async t => {
+test("switching the receipt off keeps the answered card available in the pill", async t => {
   const f = pillHarness(t, { focus: { workspaceId: "w1", agentId: "a" }, showReceipt: () => false });
   f.session.setOptionSender(async () => {});
   f.session.publishAssistantReply("a", { at: 10, text: questions });
@@ -130,8 +130,8 @@ test("switching the receipt off leaves a sent card with no pill, as before", asy
   f.session.choose("a", 1, "B");
   await f.session.sendAnswer("a");
   await f.controller.refresh();
-  assert.equal(f.live().length, 0, "with the receipt switched off the sent card leaves no button");
-  assert.equal(f.registrations[0].removed, true);
+  assert.equal(f.live().length, 1);
+  assert.equal(f.label(f.live()[0]), "Answered");
   f.session.setOptionSender(null);
 });
 
@@ -234,7 +234,7 @@ test("the popover explains the wait while the reply is still running", async t =
   }
 });
 
-test("the pill body draws nothing once the card is sent", async t => {
+test("the pill body opens the read-only card after sending", async t => {
   const h = createToolHarness("web", { locale: "en" });
   const session = h.load("client/option-session.ts");
   const data = {};
@@ -247,7 +247,9 @@ test("the pill body draws nothing once the card is sent", async t => {
   session.choose("a", 1, "B");
   await session.sendAnswer("a");
   const tree = h.draw({ type: Content, props: { context: "agent", agentId: "a", workspaceId: "w1", theme: { colors: {} }, close: () => {} } });
-  assert.equal(h.nodes(tree, node => node.props.testID === "option-card").length, 0, "a sent card leaves an empty popover");
+  assert.equal(h.nodes(tree, node => node.props.testID === "option-followup-add-note").length, 1);
+  assert.equal(h.nodes(tree, node => node.props.testID === "option-followup-change").length, 1);
+  assert.equal(h.nodes(tree, node => node.props.testID === "option-send").length, 0);
 });
 
 test("the card status lines are translated with the settings wording in every language", async t => {

@@ -1,8 +1,9 @@
-import { isAbsolute, normalize, resolve } from "node:path";
+import { basename, isAbsolute, normalize, relative, resolve, sep, win32 } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookEvents, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
-  ANSWER_OUTCOME_HISTORY_LIMIT, answerAgentIdSchema, answerCardTime, answerMessageIdSchema, safeAnswerFailure,
+  ANSWER_OUTCOME_HISTORY_LIMIT, ANSWER_OUTCOME_PATH_LIMIT, answerAgentIdSchema, answerCardTime, answerMessageIdSchema,
+  answerOutcomePathSchema, safeAnswerFailure,
   type AnswerOutcomeEvent, type AnswerTurnOutcome,
 } from "../shared/answer-outcome";
 
@@ -35,36 +36,72 @@ function patchPaths(item: ToolItem): string[] | null {
   return paths;
 }
 
-function summarize(entries: TimelinePage["entries"], event: TurnEnded & { turnId: string }, at: number): AnswerTurnOutcome {
+function displayPath(path: string, cwd: string | null | undefined): string {
+  if (!isAbsolute(path)) {
+    if (win32.isAbsolute(path) || path.startsWith("..\\")) return win32.basename(path);
+    return path.startsWith(`..${sep}`) ? basename(path) : path;
+  }
+  const local = cwd && isAbsolute(cwd) ? relative(cwd, path) : "";
+  return local && !isAbsolute(local) && local !== ".." && !local.startsWith(`..${sep}`)
+    ? local : basename(path);
+}
+
+export function summarizeAnswerTurn(
+  entries: readonly TimelinePage["entries"][number][],
+  turn: Pick<AnswerTurnOutcome, "turnId" | "kind" | "at">,
+  cwd: string | null | undefined,
+  includeFilePaths = true,
+  wholeTurn = true,
+): AnswerTurnOutcome {
   const tools = new Map<string, ToolItem>();
   for (const { item } of entries) if (item.type === "tool_call") tools.set(item.callId, item);
   const files = new Set<string>();
-  const cwd = event.agent.cwd;
   const addPath = (path: string) => files.add(cwd && isAbsolute(cwd) ? resolve(cwd, path) : normalize(path));
-  let filesComplete = true;
+  let filesComplete = wholeTurn;
+  let pathsComplete = true;
   let commands = 0;
   let failed = 0;
   let failedCommands = 0;
   for (const item of tools.values()) {
     const { detail, status, name } = item;
+    // The receipt predates the `patch` alias. Recognize it for the ledger without changing counts on the pill.
+    const patch = name === "apply_patch" || name === "apply_diff" || (includeFilePaths && /^patch$/i.test(name));
+    const edit = detail?.type === "edit" || detail?.type === "write";
+    const namedEdit = /^(?:edit|write|edit_file|write_file|create_file)$/i.test(name);
     if (status === "failed") failed += 1;
     if (detail?.type === "shell") {
       commands += 1;
       if (status === "failed") failedCommands += 1;
     } else if (status === "completed") {
-      if (name === "apply_patch" || name === "apply_diff") {
+      if (patch) {
         const paths = patchPaths(item);
         if (paths) paths.forEach(addPath);
         else filesComplete = false;
-      } else if (detail?.type === "edit" || detail?.type === "write") {
+      } else if (edit) {
         const path = detail.filePath?.trim();
         if (path) addPath(path);
+        else pathsComplete = false;
+      } else if (namedEdit) {
+        pathsComplete = false;
       }
+    } else if (status === "running" && (patch || edit || namedEdit)) pathsComplete = false;
+  }
+  const filePaths: string[] = [];
+  if (includeFilePaths && turn.kind === "completed" && filesComplete && pathsComplete) {
+    for (const path of files) {
+      const label = displayPath(path, cwd);
+      if (!answerOutcomePathSchema.safeParse(label).success) continue;
+      filePaths.push(label);
+      if (filePaths.length === ANSWER_OUTCOME_PATH_LIMIT) break;
     }
   }
-  const { turnId, outcome } = event;
-  const error = outcome.kind === "failed" ? safeAnswerFailure(outcome.error) : undefined;
-  return { turnId, kind: outcome.kind, at, ...(filesComplete ? { files: files.size } : {}), commands, failed, failedCommands, ...(error ? { error } : {}) };
+  // A known total still accounts for rejected display names. If none can be shown,
+  // keep the incomplete marker unless there really were zero files.
+  const canShowPaths = filesComplete && pathsComplete && (filePaths.length > 0 || files.size === 0);
+  return {
+    ...turn, ...(filesComplete ? { files: files.size } : {}), commands, failed, failedCommands,
+    ...(includeFilePaths && turn.kind === "completed" ? { filePaths: canShowPaths ? filePaths : null } : {}),
+  };
 }
 
 type PendingSend = { agentId: string; sequence: number; expiresAt: number };
@@ -170,7 +207,10 @@ export function createAnswerOutcomes() {
         if (send.expiresAt <= Date.now()) { settlePending(key, send); return; }
         if (!Number.isFinite(openedAt) || Math.min(start.at, openedAt) + SEND_TIME_SKEW_MS < cardAt) return;
         settlePending(key, send);
-        const outcome = summarize(entries, { ...event, turnId }, at);
+        // The receipt keeps its existing count-only payload and error policy.
+        const counts = summarizeAnswerTurn(entries, { turnId, kind: event.outcome.kind, at }, event.agent.cwd, false);
+        const error = event.outcome.kind === "failed" ? safeAnswerFailure(event.outcome.error) : undefined;
+        const outcome = error ? { ...counts, error } : counts;
         const update: AnswerOutcomeEvent = { agentId, messageId, outcome };
         recent.set(key, update);
         if (recent.size > ANSWER_OUTCOME_HISTORY_LIMIT) recent.delete(recent.keys().next().value!);
