@@ -19,6 +19,7 @@ import { useDecisionsForAgent } from "../decisions-for-agent";
 import { ConversationDecisions } from "./conversation-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
 import { answerCardText, choiceLetters, questionNumber } from "../option-questions";
+import type { OptionQuestion, OptionQuestionDisplayPart, OptionQuestionDisplayText } from "../../shared/option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
@@ -123,6 +124,40 @@ function scrollRowIntoView(node: HTMLElement | null, scrollerId = "option-questi
 
 function isInlineLink(target: Element | undefined): boolean {
   return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
+}
+
+/**
+ * Keep the control that was just pressed at the same offset from the card scroll area's
+ * top after a collapse changes the height above it. `before` and `after` are offsets from
+ * that top edge. The result never leaves the scrollable range; a bound that is missing or
+ * not finite means no known limit, not "scroll to the top".
+ */
+export function keptScrollTop(scrollTop: number, before: number, after: number, maxScrollTop: number): number {
+  if (!Number.isFinite(scrollTop) || !Number.isFinite(before) || !Number.isFinite(after)) return scrollTop;
+  const limit = Number.isFinite(maxScrollTop) && maxScrollTop > 0 ? maxScrollTop : Number.POSITIVE_INFINITY;
+  return Math.max(0, Math.min(scrollTop + (after - before), limit));
+}
+
+/**
+ * An option's first line is its title; the rest of that first block and every following
+ * markdown block are its explanation. The row and the titles-only switch both read this,
+ * so "this option has an explanation" means the same thing in both places.
+ */
+export function splitOptionExplanation(
+  option: OptionQuestion["options"][number],
+  display: OptionQuestionDisplayText | undefined,
+): { title: string; explanation: OptionQuestionDisplayPart[] } {
+  const [firstPart, ...following] = display?.options[option.letter] ?? [{ kind: "text" as const, text: option.text }];
+  const [title, ...rest] = (firstPart?.text ?? option.text).split("\n");
+  return {
+    title: title ?? "",
+    explanation: [...(rest.length ? [{ kind: "text" as const, text: rest.join("\n") }] : []), ...following],
+  };
+}
+
+/** True when any option on this question has an explanation under its title line. */
+export function questionHasOptionDetails(question: OptionQuestion, display: OptionQuestionDisplayText | undefined): boolean {
+  return question.options.some(option => splitOptionExplanation(option, display).explanation.length > 0);
 }
 
 export function OptionCard({ agentId, at, tokens, surface = "timeline", compact = false, queue, takeDockOpenFocus, onDock, onClose, newerQuestion, keptEditable = false, serverId, openAgent }: {
@@ -386,6 +421,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const index = session?.readOnly && viewed?.agentId === agentId && viewed.at === at
     ? viewed.index : session?.activeQuestion ?? 0;
+  // Titles-only is a reading aid for the open card, never a setting. Both pieces of state
+  // carry the card identity and the parsed question set, so a new card or a replacement
+  // reply published for the same timestamp starts expanded again.
+  const [titlesOnly, setTitlesOnly] = useState<{ key: string; set: unknown; on: boolean } | null>(null);
+  const [openDetails, setOpenDetails] = useState<{ key: string; set: unknown; index: number; visit: number; letters: Record<string, boolean> } | null>(null);
+  // A reveal belongs to the visit that opened it: leaving the question, forward or back,
+  // hides it again instead of restoring an expansion nobody asked for on return.
+  const visitRef = useRef(0);
+  const visitIndex = useRef(index);
+  if (visitIndex.current !== index) { visitIndex.current = index; visitRef.current += 1; }
+  const titlesOnlyOn = !!session && titlesOnly?.key === cardKey && titlesOnly.set === session.set && titlesOnly.on;
+  const revealedDetails = session && openDetails?.key === cardKey && openDetails.set === session.set
+    && openDetails.index === index && openDetails.visit === visitRef.current ? openDetails.letters : null;
+  const detailsOpen = (letter: string) => titlesOnlyOn && revealedDetails?.[letter] === true;
+  const scrollAnchor = useRef<{ testID: string; scrollerTestID: string; top: number; scrollTop: number } | null>(null);
   useEffect(() => {
     setInputState({ agentId, at, index, height: 0, empty: false });
   }, [agentId, at, index]);
@@ -402,6 +452,20 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // A layout effect starts the transition before the newly selected question is painted.
   // The fallback also lets non-DOM renderers use the component without a layout hook.
   const useCommitEffect = React.useLayoutEffect ?? useEffect;
+  // A collapse or expansion moves the rows below it. Put the control the person just
+  // pressed back under their finger instead of letting the card jump to the top.
+  useCommitEffect(() => {
+    const anchor = scrollAnchor.current;
+    if (!anchor) return;
+    scrollAnchor.current = null;
+    const card = root.current;
+    const scroller = card?.querySelector<HTMLElement>(`[data-testid="${anchor.scrollerTestID}"]`);
+    const node = card?.querySelector<HTMLElement>(`[data-testid="${anchor.testID}"]`);
+    if (!scroller || !node) return;
+    const top = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    const max = (scroller.scrollHeight ?? 0) - (scroller.clientHeight ?? 0);
+    scroller.scrollTop = keptScrollTop(anchor.scrollTop, anchor.top, top, max);
+  }, [titlesOnly, openDetails]);
   useCommitEffect(() => {
     const pending = pendingPreview.current;
     if (!pending) return;
@@ -959,6 +1023,35 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     if (!pending || !dismissConfirmStillValid(pending)) return;
     dismiss(agentId, at);
   };
+  // Record where the pressed control sits inside the card's own scroll area, so the layout
+  // effect can put it back after the height above it changes.
+  const captureScrollAnchor = (testID: string) => {
+    if (Platform.OS !== "web") return;
+    const card = root.current;
+    const node = card?.querySelector<HTMLElement>(`[data-testid="${testID}"]`);
+    if (!node) return;
+    const scroller = (node.closest?.('[data-testid="option-question-scroll"]')
+      ?? node.closest?.('[data-testid="answer-queue-card-scroll"]')) as HTMLElement | null;
+    if (!scroller) return;
+    scrollAnchor.current = {
+      testID,
+      scrollerTestID: scroller.getAttribute?.("data-testid") ?? "option-question-scroll",
+      top: node.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+      scrollTop: scroller.scrollTop,
+    };
+  };
+  // Both live in this component, never in settings: the stored card identity makes a new
+  // card or a replacement reply start expanded, and a reveal also carries the question visit.
+  const toggleTitlesOnly = () => {
+    if (!session) return;
+    captureScrollAnchor("option-titles-toggle");
+    setTitlesOnly({ key: cardKey, set: session.set, on: !titlesOnlyOn });
+  };
+  const toggleOptionDetails = (letter: string) => {
+    if (!session) return;
+    captureScrollAnchor(`option-details-${letter}`);
+    setOpenDetails({ key: cardKey, set: session.set, index, visit: visitRef.current, letters: { ...(revealedDetails ?? {}), [letter]: !detailsOpen(letter) } });
+  };
   const prepareQuestionSwitch = () => {
     if (Platform.OS !== "web") return;
     const card = root.current;
@@ -1311,20 +1404,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           ) : null}
           {question.options.map(option => {
             const selected = chosenLetters.includes(option.letter);
-            const [firstPart, ...following] = display?.options[option.letter] ?? [{ kind: "text", text: option.text }];
-            const [first, ...rest] = (firstPart?.text ?? option.text).split("\n");
-            const main = cardMarkdown(first!);
-            const details = [...(rest.length ? [{ kind: "text" as const, text: rest.join("\n") }] : []), ...following]
-              .map(part => ({ ...part, inline: part.kind === "text" ? cardMarkdown(part.text) : null }));
+            const { title, explanation } = splitOptionExplanation(option, display);
+            const main = cardMarkdown(title);
+            const details = explanation.map(part => ({ ...part, inline: part.kind === "text" ? cardMarkdown(part.text) : null }));
             const plain = [plainCardMarkdown(main), ...details.map(({ inline, text }) => inline ? plainCardMarkdown(inline) : text)].join("\n");
             const optionLabel = t("answerCard.optionLabel", { letter: option.letter, text: plain });
+            // Titles-only hides the explanation text below the first line, never the letter,
+            // the tick, the Recommended badge or the checkbox. The accessible name and the
+            // copy text stay the full option (`plain` above).
+            const detailsShown = !titlesOnlyOn || detailsOpen(option.letter);
+            const canReveal = titlesOnlyOn && details.length > 0;
             const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: fills.row[readOnly ? "readOnly" : selected ? "selected" : "editable"] };
             const contents = <>
               {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
               <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
               <View style={{ flex: 1, minWidth: 0 }} {...(Platform.OS === "web" ? { dataSet: { optionText: true } } : {})}>
                 <InlineCardMarkdown {...markdownProps} parts={main} style={label} />
-                {details.map(({ inline }, i) => inline ? <InlineCardMarkdown key={i} {...markdownProps} parts={inline} style={muted} /> : null)}
+                {detailsShown ? details.map(({ inline }, i) => inline ? <InlineCardMarkdown key={i} {...markdownProps} parts={inline} style={muted} /> : null) : null}
               </View>
               {option.recommended ? <Text style={{ ...muted, color: readOnly ? tokens.foregroundMuted : recommendedBadgeColor(tokens), overflow: "hidden", borderRadius: 10, backgroundColor: readOnly ? "transparent" : tokens.accentBg, paddingHorizontal: 8, paddingVertical: 3 }}>{t("answerCard.recommended")}</Text> : null}
               {selected && !multi ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
@@ -1349,6 +1445,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             const pinKey = !disabled && selected && customConfirmed === undefined ? pinnedOptionKey(option.text) : null;
             return <React.Fragment key={option.letter}>
               {row}
+              {/* Sibling of the option row, never inside it: pressing the reveal must not
+                  select the option or send. It keeps a 44 px target and says which state it
+                  is in, so a collapse never reads as "this option has no explanation". */}
+              {canReveal ? <Pressable {...focusProps(`option-details-${option.letter}`)} testID={measure ? undefined : `option-details-${option.letter}`}
+                accessibilityRole="button" accessibilityState={{ expanded: detailsShown }}
+                accessibilityLabel={t(detailsShown ? "answerCard.hideDetailsLabel" : "answerCard.showDetailsLabel", { letter: option.letter })}
+                onPress={() => toggleOptionDetails(option.letter)}
+                style={[{ alignSelf: "flex-start", justifyContent: "center", minHeight: 44, paddingHorizontal: 8 }, focusStyle(`option-details-${option.letter}`)]}>
+                <Text style={{ ...muted, textDecorationLine: "underline" }}>{t(detailsShown ? "answerCard.hideDetails" : "answerCard.showDetails")}</Text>
+              </Pressable> : null}
               {pinKey && pinKey !== pinnedKey ? pinAction(`option-pin-${option.letter}`, t("answerCard.pinOption"), () => {
                 const current = editablePinnedQuestion();
                 if (!current || current.customConfirmed[index] !== undefined
@@ -1356,7 +1462,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                   || pinnedOptionKey(getEnhancerPreferences().pinnedOptionText) === pinKey) return;
                 void updateEnhancerPreferences({ pinnedOptionText: option.text });
               }, t("answerCard.pinOptionLabel", { letter: option.letter })) : null}
-              {details.map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i) : null)}
+              {detailsShown ? details.map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i) : null) : null}
             </React.Fragment>;
           })}
           {question.extraLetters?.length ? (
@@ -1671,6 +1777,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             {renderQuestionTabs(false)}
             <Text testID="option-question-position" accessible accessibilityLabel={positionLabel(index)} style={muted}>{`${index + 1}/${questionCount}`}</Text>
           </>}
+          {questionHasOptionDetails(question, answerCardText(question)) ? <Pressable {...focusProps("option-titles-toggle")} testID="option-titles-toggle"
+            accessibilityRole="checkbox" accessibilityState={{ checked: titlesOnlyOn }}
+            accessibilityLabel={t("answerCard.titlesOnly")} accessibilityHint={t("answerCard.titlesOnlyHint")}
+            onPress={toggleTitlesOnly}
+            style={[{ minHeight: stepHeight, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 8, borderRadius: 15, borderWidth: 1, borderColor: titlesOnlyOn ? tokens.accent : tokens.border, backgroundColor: titlesOnlyOn ? tokens.accentBg : "transparent" }, focusStyle("option-titles-toggle")]}>
+            <Text style={{ ...muted, color: titlesOnlyOn ? tokens.accent : tokens.foregroundMuted, fontWeight: titlesOnlyOn ? "700" : "400" }}>{titlesOnlyOn ? `✓ ${t("answerCard.titlesOnly")}` : t("answerCard.titlesOnly")}</Text>
+          </Pressable> : null}
           {session.followupStatus === "waiting" && !hasNewerAnswerCard(agentId, at) ? <Pressable testID="option-resume" accessibilityRole="button" onPress={() => { void resumeAnswerDraft(agentId, at).then(ok => {
             setResumeRetry(!ok);
             if (ok && Platform.OS === "web") setTimeout(() => {

@@ -138,6 +138,16 @@ An editable card offers **Pin this option** below a selected option with at leas
 
 Each question compares its option text with the pin using `normalizeRecallText`. The question title, project, and decision history do not enter this comparison. If more than one letter matches, the hint offers each unselected letter separately. Pressing one changes only that question's draft and never sends or queues an answer. The pin hint and the **Last time** hint stay separate and can both appear.
 
+## Titles only for long options
+
+An option's first line is its title; the rest of that first block and every following Markdown block are its explanation. When any option on the current question has an explanation, the tab row carries a **Titles only** switch. It starts off, so an ordinary card looks exactly as before.
+
+Turning it on keeps each option's title, letter, tick, Recommended badge and Multiple checkbox, and hides only the explanation. Every option that has one keeps a **Show details** / **Hide details** button directly below its row and outside the row's Pressable, so revealing text never chooses the option and never sends. One reveal opens one option. The accessible name (`optionLabel`) and the card's plain-text option text still carry the whole option while it is folded, so screen readers and copied labels lose nothing.
+
+The switch belongs to the open card: another question on the same card keeps it, while another reply, another timestamp or a replacement reply parsed for the same timestamp starts expanded again. A reveal belongs to one visit of one question, so leaving the question hides it. The switch is not a setting and is not shared between the dock, the panel and the Answer queue.
+
+In the compact sheet and the Answer queue the switch and the reveals scroll with the card body, and the body keeps the pressed control at the same offset instead of jumping to the top. In the popover and the dock the switch sits above the scrolling body, whose scroll position is left alone. Folding only removes height; Send stays outside the scrolling body in every container.
+
 ## Project decisions tool
 
 `agent.open.before` attaches one read-only agent tool, `clear_chat_project_decisions`, to interactive opens. When it attaches the tool, it returns the full request with only `tools` changed. Any existing `appendSystemPrompt` is passed through unchanged. History opens get no tool, and only the agent calling the tool reads the ledger for this feature.
