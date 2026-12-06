@@ -371,7 +371,7 @@ test("an expanded review keeps a written answer's line breaks, indentation and r
   s.choose("a", 0, "A");
   s.choose("a", 1, "B");
   s.choose("a", 2, "A");
-  byId(h, draw(), "option-question-3").props.onPress();
+  for (let step = 0; step < 3; step += 1) byId(h, draw(), "option-question-next").props.onPress();
   let tree = draw();
   byId(h, tree, "option-row-C").props.onPress();
   tree = draw();
@@ -535,7 +535,7 @@ test("a written answer typed after switching questions is reviewed only once it 
   const sent = [];
   s.setOptionSender(async (_agentId, text) => { sent.push(text); });
   s.choose("a", 0, "A");
-  byId(h, draw(), "option-question-1").props.onPress();
+  byId(h, draw(), "option-question-next").props.onPress();
   let tree = draw();
   byId(h, tree, "option-row-C").props.onPress();
   tree = draw();
@@ -579,7 +579,7 @@ test("a whole-card countdown that expires sends exactly the previewed message", 
   let tree = draw();
   assert.equal(h.text(byId(h, tree, "option-send-review-text")),
     "Sending: Q1 A Server · Q2 B Osaka · Q3 A Yes · Q4 B Evening");
-  await new Promise(resolve => setTimeout(resolve, 80));
+  await new Promise(resolve => setTimeout(resolve, 260));
   assert.deepEqual(sent, ["1A 2B 3A 4B"], "the expired countdown sends the text its review named");
   assert.equal(s.getOptionSessionAt("a", 10).readOnly, true);
 });
