@@ -310,6 +310,8 @@ test("replacing the reply at the same time closes the viewer instead of swapping
   assert.ok(f.one("option-reply-body"));
   // The queue publishes a second reply for the same agent/turn; it is a new card even
   // though the button and the card key stay the same.
+  const parsed = f.h.load("client/option-questions.ts").parseAnswerCardQuestions(otherReply);
+  assert.ok(parsed, "otherReply does not parse into a card");
   f.session.publishAssistantReply("a", { at: f.at, text: otherReply }, true);
   const prefs = f.h.load("client/preferences.ts").getEnhancerPreferences();
   assert.equal(prefs.dismissedOptionReplies.length, 0, "the fixture dismissed the replacement");
