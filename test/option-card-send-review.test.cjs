@@ -120,7 +120,7 @@ test("a written answer shows its body and an option note stays in parentheses", 
   s.setCustomDraft("a", 1, "Osaka or Kyoto");
   assert.equal(s.confirmCustom("a", 1), "confirmed");
   const line = byId(h, draw(), "option-send-review-text");
-  assert.equal(h.text(line), "Sending: Q1 B File (cheap) · Q2 C Osaka or Kyoto");
+  assert.equal(h.text(line), "Send answered: Q1 B File (cheap) · Q2 C Osaka or Kyoto");
 });
 
 test("a written answer still being typed is previewed as it will be sent", t => {
@@ -254,7 +254,7 @@ test("a partial send with an unconfirmed draft names only what leaves", async t 
   s.openCustom("a", 1);
   s.setCustomDraft("a", 1, "Kyoto side trip");
   let tree = draw();
-  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Sending: Q1 A Server",
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server",
     "the unconfirmed draft is not part of what a partial send carries");
   assert.equal(byId(h, tree, "option-send-review-partial"), undefined, "there is only one sendable result");
   assert.doesNotMatch(h.text(byId(h, tree, "option-send-review")), /Kyoto|Q2/);
@@ -273,11 +273,11 @@ test("the five-second partial countdown freezes the same answers as the preview"
   s.openCustom("a", 1);
   s.setCustomDraft("a", 1, "Kyoto side trip");
   let tree = draw();
-  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Sending: Q1 A Server");
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server");
   byId(h, tree, "option-send-answered").props.onPress();
   tree = draw();
   assert.ok(byId(h, tree, "option-send-hold"), "precondition: the partial countdown replaced the buttons");
-  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Sending: Q1 A Server",
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server",
     "the countdown keeps showing only what it froze");
   assert.doesNotMatch(h.text(byId(h, tree, "option-send-review")), /Kyoto|Q2/);
   assert.equal(s.getOptionSessionAt("a", 10).sentText, "1A");
@@ -294,14 +294,14 @@ test("the main Send with another question open only confirms the draft and sends
   s.openCustom("a", 1);
   s.setCustomDraft("a", 1, "Kyoto side trip");
   let tree = draw();
-  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Sending: Q1 A Server");
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server");
   byId(h, tree, "option-send").props.onPress();
   await flush();
   assert.deepEqual(sent, [], "Send only confirms the open question when another one is still blank");
   assert.equal(s.missingQuestion("a", 10), 2, "the card moved on to the next open question");
   tree = draw();
   assert.equal(h.text(byId(h, tree, "option-send-review-text")),
-    "Sending: Q1 A Server · Q2 C Kyoto side trip",
+    "Send answered: Q1 A Server · Q2 C Kyoto side trip",
     "the confirmed draft now belongs to the answers a later send carries");
   assert.doesNotMatch(h.text(byId(h, tree, "option-send-review")), /Q3/);
 });
@@ -343,7 +343,7 @@ test("a confirmed written answer is named in the review and leaves with the part
   assert.equal(s.confirmCustom("a", 1), "confirmed");
   const tree = draw();
   assert.equal(h.text(byId(h, tree, "option-send-review-text")),
-    "Sending: Q1 B File · Q2 C Osaka or Kyoto");
+    "Send answered: Q1 B File · Q2 C Osaka or Kyoto");
   byId(h, tree, "option-send-answered").props.onPress();
   await flush();
   assert.deepEqual(sent, ["1B 2C\n\n2C：\nOsaka or Kyoto"]);
@@ -357,7 +357,7 @@ test("a multi-select answer keeps its A,C run and every option text in the revie
   s.choose("a", 0, "C");
   assert.equal(s.getOptionSessionAt("a", 10).multi[0], true);
   const tree = draw();
-  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Sending: Q1 A,C Build, Tests");
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A,C Build, Tests");
   assert.doesNotMatch(h.text(byId(h, tree, "option-send-review")), /Q2/);
   byId(h, tree, "option-send-answered").props.onPress();
   await flush();
@@ -403,8 +403,8 @@ test("an expanded option note follows the message's own whitespace rule", t => {
   assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server (slow but sure)");
   byId(h, tree, "option-send-review").props.onPress();
   tree = draw();
-  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server (slow  but sure)",
-    "newlines become spaces and the ends are trimmed, but the body's repeated spaces stay");
+  assert.equal(h.text(byId(h, tree, "option-send-review-text")), "Send answered: Q1 A Server (slow  but  sure)",
+    "newlines become spaces and the ends are trimmed, but the typed spaces stay");
 });
 
 test("both send actions are labelled apart, take one line each, and the open note names the partial action", t => {
@@ -535,7 +535,6 @@ test("a written answer typed after switching questions is reviewed only once it 
   const sent = [];
   s.setOptionSender(async (_agentId, text) => { sent.push(text); });
   s.choose("a", 0, "A");
-  byId(h, draw(), "option-question-next").props.onPress();
   let tree = draw();
   byId(h, tree, "option-row-C").props.onPress();
   tree = draw();
