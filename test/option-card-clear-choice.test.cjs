@@ -156,7 +156,7 @@ for (const state of ["read-only", "sending", "countdown", "queued"]) {
     assert.ok(byId(h, tree, "option-clear-question"), "precondition: an editable card offers it");
     if (state === "read-only") s.publishUserMessage("a", 11, "1A");
     if (state === "sending") s.getOptionSessionAt("a", 10).sending = true;
-    if (state === "countdown") assert.equal(s.startSendHold("a", 10), true);
+    if (state === "countdown") assert.equal(s.startPartialSendHold("a", 10), true);
     if (state === "queued") s.getOptionSessionAt("a", 10).sendState = "queued";
     tree = draw();
     assert.equal(byId(h, tree, "option-clear-question"), undefined);
