@@ -135,10 +135,13 @@ test("the undo window keeps the earlier card until the send succeeds", async t =
   assert.match(f.view(), /Which region/);
 });
 
-test("Not options dismisses the kept card and the next open shows the newest card", t => {
+test("Not options asks once, then dismisses the kept card and the next open shows the newest card", t => {
   const f = fixture(t);
   f.publish(20, second);
   f.press("option-dismiss");
+  assert.ok(f.byId("option-dismiss-confirm"), "the kept card asks before closing");
+  assert.ok(f.session.getOptionSessionAt("a", 10));
+  f.press("option-dismiss-yes");
   assert.equal(f.session.getOptionSessionAt("a", 10), null);
   assert.equal(f.byId("option-card"), undefined, "the panel does not switch before closing");
   assert.equal(f.closes(), 1);
