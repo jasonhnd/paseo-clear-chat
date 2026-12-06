@@ -73,9 +73,10 @@ test("the viewer shows the whole reply, including paragraphs the card drops", t 
   assert.equal(f.h.text(body), replyText);
 });
 
-test("closing the viewer keeps the choices, the draft and the current question", t => {
+test("closing the viewer keeps the choices and the current question", t => {
   const f = fixture(t);
   f.press("option-row-A");
+  f.press("option-question-1");
   f.press("option-row-B");
   const before = f.current();
   assert.deepEqual(before.choices, { 0: "A", 1: "B" });
