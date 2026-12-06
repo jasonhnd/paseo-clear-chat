@@ -40,6 +40,14 @@ const fourQuestions = [
 
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const settle = () => new Promise(resolve => setImmediate(resolve));
+const otherReply = ["A second answer arrives.", "", "1) Which replacement?", "A Keep the old", "B Take the new"].join("\n");
+const arrow = () => ({
+  key: "ArrowRight",
+  nativeEvent: {},
+  currentTarget: { querySelector: () => null },
+  preventDefault() {},
+  stopPropagation() {},
+});
 
 // The nearest ancestor whose direct children include the node with this testID.
 function parentOf(tree, id) {
@@ -123,10 +131,15 @@ test("the card offers the turn's reply inside the context block", t => {
   assert.equal(f.h.text(button), "Read this turn's reply");
   assert.equal(button.props.accessibilityRole, "button");
   assert.equal(button.props.accessibilityState.expanded, false);
-  // The button must sit in the context block itself, after both grey lines.
-  assert.equal(parentOf(tree, "option-reply-open").props.testID, "option-context");
+  // The button must sit in the context block itself, after both grey lines, and only once.
+  const contextBlock = parentOf(tree, "option-reply-open");
+  assert.equal(contextBlock.props.testID, "option-context");
   assert.ok(f.one("option-context-asked", tree), "the asked line is missing");
   assert.ok(f.one("option-context-turn", tree), "the turn line is missing");
+  const ids = f.h.nodes(contextBlock, node => typeof node.props.testID === "string").map(node => node.props.testID);
+  assert.equal(ids.filter(id => id === "option-reply-open").length, 1, "the entry is drawn more than once");
+  assert.ok(ids.indexOf("option-context-asked") < ids.indexOf("option-context-turn"), "the asked line follows the turn line");
+  assert.ok(ids.indexOf("option-context-turn") < ids.indexOf("option-reply-open"), "the entry precedes the grey lines");
 });
 
 test("the viewer shows the whole reply, including paragraphs the card drops", t => {
@@ -140,6 +153,10 @@ test("the viewer shows the whole reply, including paragraphs the card drops", t 
   assert.equal(modal.props.title, "This turn's reply");
   const body = f.one("option-reply-body");
   assert.ok(body, "the viewer body is missing");
+  // The host Markdown node gets the original string, not a trimmed or re-joined copy.
+  const markdowns = f.h.nodes(body, node => node.props.testID === "sdk-markdown");
+  assert.equal(markdowns.length, 1, "the body does not hand the reply to one Markdown node");
+  assert.equal(markdowns[0].props.children, paddedReply, "the viewer hands a rewritten string to Markdown");
   // Every line stays byte-for-byte, including the leading and trailing blank lines,
   // the repeated question and the option text.
   assert.equal(f.h.text(body), paddedReply, "the viewer trims or rewrites the host text");
@@ -254,14 +271,20 @@ test("hiding the context lines does not hide the reply entry", t => {
 
 test("an empty or blank reply has no entry and closes an open viewer", t => {
   const f = fixture(t);
-  f.press("option-reply-open");
-  assert.ok(f.one("option-reply-body"));
   for (const text of ["", "   \n\t "]) {
+    // Each blank form gets its own open viewer, so one branch cannot hide the other.
+    f.press("option-reply-open");
+    assert.ok(f.one("option-reply-body"), `the viewer did not open before ${JSON.stringify(text)}`);
     f.current().replyText = text;
-    const tree = f.drawAt();
+    let tree = f.drawAt();
     assert.equal(f.one("option-reply-open", tree), undefined, `an entry survived ${JSON.stringify(text)}`);
     assert.equal(f.one("option-reply-body", tree), undefined, `the viewer stayed open for ${JSON.stringify(text)}`);
+    // Bringing the text back must not re-open the viewer that this blank reply closed.
     f.current().replyText = paddedReply;
+    tree = f.drawAt();
+    assert.ok(f.one("option-reply-open", tree), `the entry did not return after ${JSON.stringify(text)}`);
+    assert.equal(f.one("option-reply-body", tree), undefined, "the viewer reopened when the reply came back");
+    assert.equal(f.one("option-reply-open", tree).props.accessibilityState.expanded, false);
   }
 });
 
@@ -277,6 +300,186 @@ test("leaving the card closes the viewer", t => {
   assert.ok(f.one("option-card", back));
   assert.equal(f.one("option-reply-body", back), undefined, "the viewer reopened after the card changed");
   assert.equal(f.one("option-reply-open", back).props.accessibilityState.expanded, false);
+});
+
+test("replacing the reply at the same time closes the viewer instead of swapping its text", t => {
+  const f = fixture(t, { reply: replyText });
+  f.press("option-reply-open");
+  assert.ok(f.one("option-reply-body"));
+  // The queue publishes a second reply for the same agent/turn; it is a new card even
+  // though the button and the card key stay the same.
+  f.session.publishAssistantReply("a", { at: f.at, text: otherReply }, true);
+  const tree = f.drawAt();
+  assert.equal(f.one("option-reply-body", tree), undefined, "the viewer followed the replaced reply");
+  assert.equal(f.one("option-reply-open", tree).props.accessibilityState.expanded, false);
+  assert.ok(f.h.text(f.one("option-card", tree)).includes("Which replacement?"), "the replacement card is not drawn");
+});
+
+test("another visible card does not inherit the open viewer", t => {
+  const f = fixture(t, { reply: replyText });
+  f.session.publishAssistantReply("a", { at: 21, text: otherReply });
+  f.press("option-reply-open");
+  assert.ok(f.one("option-reply-body"));
+  const tree = f.drawAt(21);
+  assert.ok(f.one("option-card", tree), "the second card is not visible");
+  assert.ok(f.one("option-reply-open", tree), "the second card has no entry");
+  assert.equal(f.one("option-reply-body", tree), undefined, "the viewer stayed mounted on another card");
+  assert.equal(f.one("option-reply-open", tree).props.accessibilityState.expanded, false);
+  assert.equal(f.one("option-reply-body", f.drawAt(20)), undefined, "the viewer reopened on the first card");
+});
+
+test("closing does not focus an entry that is gone or hidden", async t => {
+  const f = fixture(t);
+  let focusCalls = 0;
+  const close = () => {
+    const modal = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];
+    assert.ok(modal, "the reply viewer did not open");
+    modal.props.onOpenChange(false);
+    f.drawAt();
+  };
+  f.press("option-reply-open");
+  f.one("option-reply-open").props.ref({ isConnected: false, focus: () => { focusCalls += 1; } });
+  close();
+  await settle();
+  assert.equal(focusCalls, 0, "focus moved to a detached entry");
+  f.press("option-reply-open");
+  f.one("option-reply-open").props.ref({ isConnected: true, hidden: true, focus: () => { focusCalls += 1; } });
+  close();
+  await settle();
+  assert.equal(focusCalls, 0, "focus moved to a hidden entry");
+});
+
+test("a reply replaced before the focus callback runs keeps the caret where it is", async t => {
+  const f = fixture(t);
+  f.press("option-reply-open");
+  let focusCalls = 0;
+  f.one("option-reply-open").props.ref({ isConnected: true, focus: () => { focusCalls += 1; } });
+  const modal = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];
+  modal.props.onOpenChange(false);
+  f.session.publishAssistantReply("a", { at: f.at, text: otherReply }, true);
+  f.drawAt();
+  await settle();
+  assert.equal(focusCalls, 0, "the old close focused the entry of a different reply");
+});
+
+test("reopening cancels the old close callback and a stale close cannot close the new viewer", async t => {
+  const f = fixture(t);
+  f.press("option-reply-open");
+  let focusCalls = 0;
+  f.one("option-reply-open").props.ref({ isConnected: true, focus: () => { focusCalls += 1; } });
+  const first = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];
+  first.props.onOpenChange(false);
+  f.press("option-reply-open");
+  assert.ok(f.one("option-reply-body"), "the viewer did not reopen");
+  await settle();
+  assert.equal(focusCalls, 0, "the old close callback focused while the viewer was open again");
+  // A late close from the first modal must not close the viewer opened after it.
+  first.props.onOpenChange(false);
+  assert.ok(f.one("option-reply-body", f.drawAt()), "the stale close closed the new viewer");
+  // The new modal's close does return focus, once.
+  const second = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];
+  second.props.onOpenChange(false);
+  f.drawAt();
+  await settle();
+  assert.equal(focusCalls, 1);
+});
+
+test("the question arrows stay still while the viewer is open", t => {
+  const f = fixture(t, { reply: fourQuestions });
+  f.one("option-question-stepper").props.onKeyDown(arrow());
+  assert.equal(f.current().activeQuestion, 1, "the fixture did not move to the second question");
+  f.drawAt();
+  f.press("option-reply-open");
+  let prevented = false;
+  f.one("option-question-stepper").props.onKeyDown({ ...arrow(), preventDefault() { prevented = true; } });
+  assert.equal(f.current().activeQuestion, 1, "the arrow moved the card behind the viewer");
+  assert.equal(prevented, false, "the tab handler consumed the arrow");
+  const modal = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];
+  modal.props.onOpenChange(false);
+  const tree = f.drawAt();
+  f.one("option-question-stepper", tree).props.onKeyDown(arrow());
+  assert.equal(f.current().activeQuestion, 2, "the arrow did not move after the viewer closed");
+});
+
+test("Enter in the written answer stays inert while the viewer is open", t => {
+  const f = fixture(t);
+  f.press("option-row-C");
+  const input = f.one("option-custom-input");
+  assert.ok(input, "the written answer did not open");
+  let keydown = null;
+  input.props.ref({ addEventListener: (name, fn) => { if (name === "keydown") keydown = fn; }, removeEventListener() {}, focus() {} });
+  f.press("option-reply-open");
+  const key = { key: "Enter", nativeEvent: {}, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, isComposing: false, defaultPrevented: false, preventDefault() {}, stopPropagation() {} };
+  keydown(key);
+  assert.equal(f.current().customConfirmed[0], undefined, "Enter confirmed the written answer behind the viewer");
+  const modal = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];
+  modal.props.onOpenChange(false);
+  let prevented = false;
+  keydown({ ...key, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, "Enter no longer reaches the written answer after closing");
+  assert.ok(f.one("option-custom-empty", f.drawAt()), "the empty written answer was not reported");
+});
+
+// The smallest real queue screen: one waiting row whose reply the QueueCard publishes,
+// so the card in the queue is the same OptionCard the viewer lives in.
+function queueFixture(t) {
+  const now = Date.UTC(2026, 0, 4, 12);
+  const askedAt = now - 60_000;
+  const userAt = askedAt - 60_000;
+  const row = { agentId: "qa", title: "Queued conversation", askedAt, questionCount: 2, firstQuestionTitle: "Which plan?" };
+  const page = {
+    agentId: "qa",
+    agent: { id: "qa", status: "idle", lastUserMessageAt: new Date(userAt).toISOString() },
+    entries: [
+      { timestamp: new Date(userAt).toISOString(), item: { type: "user_message", text: "Which plan?" } },
+      { timestamp: new Date(askedAt).toISOString(), item: { type: "assistant_message", text: replyText } },
+    ],
+  };
+  const agents = { ref: () => ({
+    id: "qa",
+    timeline: { refetch: async () => page },
+    subscribe: () => () => {},
+    send: async () => {},
+  }) };
+  const h = createToolHarness("web", {
+    locale: "en", width: 1280, height: 900,
+    agents: { qa: { status: "idle" } },
+    paseo: { agents },
+    historyRpc: { async unanswered() {
+      return { rows: [row], unchecked: [], checkedConversations: ["qa"], listedConversations: ["qa"], directoryPartial: false };
+    } },
+    preferences: { showAnswerCard: true },
+  });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const Screen = h.load("client/components/answer-queue-screen.tsx").AnswerQueueScreen;
+  const draw = () => h.draw({ type: Screen, props: {
+    theme: { colors: {} }, layout: { compact: false, platform: "web" }, host: { id: "host" }, params: {},
+  } });
+  const one = (id, tree) => h.nodes(tree ?? draw(), node => node.props.testID === id)[0];
+  const settleQueue = async () => { for (let i = 0; i < 5; i += 1) { draw(); await settle(); } return draw(); };
+  const key = (value) => {
+    let prevented = false;
+    one("answer-queue").props.onKeyDown({
+      key: value, nativeEvent: {}, target: { closest: () => null }, currentTarget: {},
+      preventDefault() { prevented = true; }, stopPropagation() {},
+    });
+    return prevented;
+  };
+  return { h, draw, one, settleQueue, key };
+}
+
+test("the queue's J/K/L shortcuts stay still while the viewer is open", async t => {
+  const q = queueFixture(t);
+  await q.settleQueue();
+  const entry = q.one("option-reply-open");
+  assert.ok(entry, "the queue card has no reply entry");
+  entry.props.onPress();
+  assert.ok(q.one("option-reply-body"), "the queue card cannot open the viewer");
+  assert.equal(q.key("j"), false, "the queue consumed J behind the viewer");
+  assert.ok(q.one("option-reply-body"), "J closed the viewer");
+  const modal = q.h.nodes(q.draw(), node => node.type === "SDK.Modal")[0];
+  modal.props.onOpenChange(false);
+  assert.equal(q.key("j"), true, "the queue no longer handles J after the viewer closed");
 });
 
 test("letter keys do not change the answer while the viewer is open", t => {
