@@ -57,7 +57,7 @@ function bubbleKey(tree, id, event = {}) {
   const origin = path[path.length - 1];
   const synthetic = {
     key: event.key, repeat: event.repeat ?? false, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
-    defaultPrevented: false, stopped: false, nativeEvent: event.nativeEvent ?? {},
+    defaultPrevented: event.defaultPrevented ?? false, stopped: false, nativeEvent: event.nativeEvent ?? {},
     target: { tagName: "BUTTON", isContentEditable: false, ...asNode(origin.props) },
     preventDefault() { synthetic.defaultPrevented = true; },
     stopPropagation() { synthetic.stopped = true; },
@@ -77,7 +77,11 @@ function fixture(t, options = {}) {
   const Card = h.load("client/components/option-card.tsx").OptionCard;
   const draw = (at = 10, path = "card") => {
     s.publishAssistantReply("a", { at, text: at === 11 ? other : reply });
-    return h.draw({ type: Card, props: { agentId: "a", at, tokens: h.tokens } }, path);
+    return h.draw({ type: Card, props: {
+      agentId: "a", at, tokens: h.tokens,
+      ...(options.surface ? { surface: options.surface } : {}),
+      ...(options.keptEditable ? { keptEditable: true } : {}),
+    } }, path);
   };
   const press = (id, at = 10) => {
     const control = byId(h, draw(at), id);
@@ -234,11 +238,12 @@ test("a replacement question set at the same reply drops the confirmation and re
   const staleYes = byId(h, open, "option-dismiss-yes");
   assert.ok(staleYes);
   s.publishAssistantReply("a", { at: 10, text: other }, true);
+  // The captured button must not close the replaced set even before the card is redrawn.
+  staleYes.props.onPress();
+  assert.ok(s.getOptionSessionAt("a", 10), "the stale confirmation cannot close the replaced card");
   const replaced = draw();
   assert.equal(byId(h, replaced, "option-dismiss-confirm"), undefined, "the old confirmation is gone");
   assert.ok(byId(h, replaced, "option-dismiss"), "the new question set asks again");
-  staleYes.props.onPress();
-  assert.ok(s.getOptionSessionAt("a", 10), "the stale confirmation cannot close the replaced card");
 });
 
 test("hiding the card clears the pending confirmation before it returns", t => {
@@ -252,4 +257,76 @@ test("hiding the card clears the pending confirmation before it returns", t => {
   const shown = draw();
   assert.equal(byId(h, shown, "option-dismiss-confirm"), undefined, "the old confirmation did not come back");
   assert.ok(byId(h, shown, "option-dismiss"));
+});
+
+test("holding Enter on Yes never confirms; a fresh press does", t => {
+  const { h, s, draw, press, key } = fixture(t);
+  draw();
+  const open = press("option-dismiss");
+  const held = key(open, "option-dismiss-yes", { key: "Enter", repeat: true });
+  assert.equal(held.defaultPrevented, true, "the repeat still suppresses the native click");
+  assert.ok(s.getOptionSessionAt("a", 10), "the repeated keydown must not close the card");
+  let tree = draw();
+  assert.ok(byId(h, tree, "option-dismiss-confirm"), "the confirmation is still asking");
+
+  key(tree, "option-dismiss-yes", { key: "Enter" });
+  tree = draw();
+  assert.equal(byId(h, tree, "option-card"), undefined, "a fresh Enter confirms");
+  assert.equal(s.getOptionSessionAt("a", 10), null);
+});
+
+test("a newer reply clears the confirmation on the kept card and refuses its stale Yes", t => {
+  const { h, s, draw, press } = fixture(t, { surface: "popover", keptEditable: true });
+  draw();
+  const open = press("option-dismiss");
+  const staleYes = byId(h, open, "option-dismiss-yes");
+  assert.ok(staleYes);
+  // A prose reply keeps this card on screen in the popover; its component props do not change.
+  s.publishAssistantReply("a", { at: 11, text: "All set." });
+  // The captured button must not close the card even before the redraw.
+  staleYes.props.onPress();
+  assert.ok(s.getOptionSessionAt("a", 10), "a stale Yes cannot close the card after a newer reply");
+  const redrawn = draw();
+  assert.ok(byId(h, redrawn, "option-card"), "the kept card stays open");
+  assert.equal(byId(h, redrawn, "option-dismiss-confirm"), undefined, "the confirmation is gone");
+  assert.ok(byId(h, redrawn, "option-dismiss"));
+});
+
+test("a newer reply redraws the kept card and clears the confirmation without a manual draw", t => {
+  const { h, s, draw, press } = fixture(t, { surface: "popover", keptEditable: true, storeRedraw: true, snapshotRedraw: true });
+  draw();
+  press("option-dismiss");
+  s.publishAssistantReply("a", { at: 11, text: "All set." });
+  const redrawn = h.currentTree();
+  assert.ok(byId(h, redrawn, "option-card"), "the card redrew itself");
+  assert.equal(byId(h, redrawn, "option-dismiss-confirm"), undefined, "the store update cleared the confirmation");
+  assert.ok(byId(h, redrawn, "option-dismiss"), "the button is back");
+  assert.ok(s.getOptionSessionAt("a", 10), "the card itself was not dismissed");
+});
+
+test("a handled Escape or an input-method Escape does not cancel the confirmation", t => {
+  const { h, draw, press, key } = fixture(t);
+  draw();
+  const open = press("option-dismiss");
+  key(open, "option-row-B", { key: "Escape", defaultPrevented: true });
+  let tree = draw();
+  assert.ok(byId(h, tree, "option-dismiss-confirm"), "an already handled Escape is left alone");
+  key(tree, "option-row-B", { key: "Escape", nativeEvent: { isComposing: true } });
+  tree = draw();
+  assert.ok(byId(h, tree, "option-dismiss-confirm"), "an Escape during composition is left alone");
+});
+
+test("closing the floating panel while it asks does not dismiss the card", t => {
+  const { h, s, draw, press } = fixture(t, { surface: "popover", keptEditable: true });
+  draw();
+  press("option-dismiss");
+  // The host's menu overlay handles Escape first and closes the whole panel.
+  h.unmount();
+  const session = s.getOptionSessionAt("a", 10);
+  assert.ok(session, "the card was not dismissed");
+  assert.equal(session.dismissed, false);
+  const reopened = draw();
+  assert.ok(byId(h, reopened, "option-card"), "the card comes back");
+  assert.equal(byId(h, reopened, "option-dismiss-confirm"), undefined, "the confirmation did not survive the closed panel");
+  assert.ok(byId(h, reopened, "option-dismiss"));
 });

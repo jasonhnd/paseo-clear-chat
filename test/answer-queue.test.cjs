@@ -1076,3 +1076,24 @@ test("skipping every remaining card shows a restart and retries them in skip ord
   await q.settle();
   assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
 });
+
+test("the queue card asks before closing: the first press and Cancel keep it, Yes advances", async t => {
+  const q = fixture(t, { compact: false });
+  await q.settle();
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title], "the longest wait comes first");
+  q.press("option-dismiss");
+  assert.ok(q.one("option-dismiss-confirm"), "the first press asks in place");
+  assert.ok(q.session.getOptionSessionAt("amber", FIRST), "the first press keeps the queue card");
+  assert.match(q.h.text(q.one("option-question-content")), /Which plan/);
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title], "the first press does not advance");
+  q.press("option-dismiss-cancel");
+  assert.equal(q.one("option-dismiss-confirm"), undefined);
+  assert.ok(q.session.getOptionSessionAt("amber", FIRST), "Cancel keeps the queue card");
+  assert.match(q.h.text(q.one("option-question-content")), /Which plan/);
+  q.press("option-dismiss");
+  q.press("option-dismiss-yes");
+  assert.equal(q.session.getOptionSessionAt("amber", FIRST), null, "only Yes closes the card");
+  await q.settle();
+  assert.deepEqual(q.rowTitles(), [blue.title], "the queue advances only after Yes");
+  assert.deepEqual(q.sends, []);
+});
