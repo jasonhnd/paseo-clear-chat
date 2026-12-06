@@ -322,6 +322,7 @@ test("another visible card does not inherit the open viewer", async t => {
   // Two cards on screen: the first has been answered (read only) and the second is the
   // latest reply. Both stay mounted, so switching between them must not carry the viewer.
   f.session.publishAssistantReply("a", { at: 21, text: otherReply });
+  f.session.publishUserMessage("a", 20.5, "1A");
   f.session.publishUserMessage("a", 22, "1A");
   await settle();
   const first = f.drawAt(20);
