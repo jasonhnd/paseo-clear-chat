@@ -155,6 +155,7 @@
     "missing": "Choose an answer for Q{{question}}",
     "sendAnswered": "Send answered ({{chosen}}/{{total}})",
     "sendReview": "Sending: {{answers}}",
+    "sendReviewQueued": "Queued: {{answers}}",
     "sendReviewPartial": "Send answered: {{answers}}",
     "sendReviewExpand": "Show all answers",
     "sendReviewCollapse": "Show fewer answers",

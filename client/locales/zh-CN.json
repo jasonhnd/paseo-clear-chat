@@ -155,6 +155,7 @@
     "missing": "选择第 {{question}} 题后发送",
     "sendAnswered": "先发已答的（{{chosen}}/{{total}}）",
     "sendReview": "将发送：{{answers}}",
+    "sendReviewQueued": "已排队：{{answers}}",
     "sendReviewPartial": "先发已答：{{answers}}",
     "sendReviewExpand": "展开全部答案",
     "sendReviewCollapse": "收起答案",

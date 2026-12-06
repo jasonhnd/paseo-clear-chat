@@ -1717,7 +1717,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // its own accessible name, and the collapse control stays outside it.
   const reviewDraft = draftReady && session.customDrafts[index] !== undefined
     ? { index, letter: customLetter, text: session.customDrafts[index]! } : undefined;
-  const review = !readOnly && !postSend && !queued
+  // A queued card keeps the line it showed before sending. `sendReview` returns the
+  // frozen review for a locked state, never a recomputation from the live card.
+  const review = !readOnly && !postSend
     ? sendReview(agentId, at, reviewDraft)
     : { send: [], partial: [], differs: false };
   const reviewDual = review.send.length > 0 && review.partial.length > 0 && review.differs;
@@ -1729,7 +1731,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // message carries it (line breaks, indentation and repeated spaces).
   const reviewValue = (segments: string[]) => reviewOpen ? segments.join(" · ") : segments.join(" · ").replace(/\s+/g, " ").trim();
   const reviewPrimaryText = reviewPrimarySegments.length
-    ? t(reviewPrimaryPartial ? "answerCard.sendReviewPartial" : "answerCard.sendReview", { answers: reviewValue(reviewPrimarySegments) })
+    ? t(queued ? "answerCard.sendReviewQueued"
+      : reviewPrimaryPartial ? "answerCard.sendReviewPartial" : "answerCard.sendReview", { answers: reviewValue(reviewPrimarySegments) })
     : null;
   const reviewSecondaryText = reviewSecondarySegments.length
     ? t("answerCard.sendReviewPartial", { answers: reviewValue(reviewSecondarySegments) })
@@ -1964,6 +1967,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           : <Text testID="option-queue-status" accessibilityLiveRegion="polite" style={label}>
             {t(session.hostQueue === "confirmed" ? "answerCard.queued" : "answerCard.queueChecking")}
           </Text>}
+        {reviewLine ? <View testID="option-queued-review">{reviewLine}</View> : null}
         {session.hostQueue === "confirmed" ? <Pressable testID="option-queue-withdraw" {...focusProps("option-queue-withdraw")}
           accessibilityRole="button" accessibilityState={{ disabled: !!session.withdrawing }} disabled={!!session.withdrawing}
           onPress={() => { void withdrawQueuedAnswer(agentId, at); }}
