@@ -1961,7 +1961,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               <Text style={label}>{t("answerCard.backToEditing")}</Text>
             </Pressable>
             <Pressable {...focusProps("option-send-again")} testID="option-send-again" accessibilityRole="button"
-              onPress={() => { if (resendStuckLiveSend(agentId, at, queue?.send)) focus("option-hold-undo"); }}
+              onPress={() => { if (resendStuckLiveSend(agentId, at, queue?.send, locale)) focus("option-hold-undo"); }}
               style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent }, focusStyle("option-send-again")]}>
               <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.sendAgain")}</Text>
             </Pressable>

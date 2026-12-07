@@ -7,7 +7,7 @@ const reply = "1) First?\nA One\nB Two\n\n2) Second?\nA One\nB Two\n\nReply: A";
 const otherReply = "1) Which env?\nA Staging\nB Production\n\nReply: A";
 const flush = () => new Promise(setImmediate);
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
-const entry = (time, text) => ({ timestamp: new Date(time).toISOString(), item: { type: "user_message", text } });
+const entry = (time, text, seq) => ({ timestamp: new Date(time).toISOString(), seqStart: seq, seqEnd: seq, item: { type: "user_message", text } });
 
 function fixture(t, { locale = "en", sender, page, sendHold = true } = {}) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
@@ -17,8 +17,22 @@ function fixture(t, { locale = "en", sender, page, sendHold = true } = {}) {
   const drafts = {};
   const calls = [];
   const refetches = [];
-  const state = { fail: false, entries: [], hasOlder: false, hasNewer: false, pages: null, deferred: null, pageError: undefined };
+  const state = { fail: false, entries: [], hasOlder: false, hasNewer: false, pages: null, deferred: null, pageError: undefined,
+    epoch: "e1", windowMax: 8 };
   if (page) state.entries = page;
+  // The feed records the newest host window before a card can be sent; the tests do the same.
+  if (typeof s.noteTimelineWindow === "function") s.noteTimelineWindow("a", state.epoch, state.windowMax);
+  const pageShape = value => ({
+    agentId: "a",
+    epoch: state.epoch,
+    window: { minSeq: 0, maxSeq: state.windowMax, nextSeq: state.windowMax + 1 },
+    ...value,
+    entries: (value.entries ?? []).map(row => ({
+      ...row,
+      seqStart: typeof row.seqStart === "number" ? row.seqStart : 1,
+      seqEnd: typeof row.seqEnd === "number" ? row.seqEnd : 1,
+    })),
+  });
   const handle = {
     id: "a",
     timeline: {
@@ -26,9 +40,9 @@ function fixture(t, { locale = "en", sender, page, sendHold = true } = {}) {
         refetches.push(options);
         if (state.deferred) return state.deferred.promise;
         if (state.fail) throw new Error("timeline unavailable");
-        if (state.pageError) return { agentId: "a", entries: [], error: state.pageError };
-        if (state.pages?.length) return state.pages.shift();
-        return { agentId: "a", entries: state.entries, hasOlder: state.hasOlder, hasNewer: state.hasNewer };
+        if (state.pageError) return pageShape({ entries: [], error: state.pageError });
+        if (state.pages?.length) return pageShape(state.pages.shift());
+        return pageShape({ entries: state.entries, hasOlder: state.hasOlder, hasNewer: state.hasNewer });
       },
     },
   };
@@ -279,8 +293,8 @@ test("a long conversation finds the answer on an older page", async t => {
   await f.startNeverSend();
   await f.tick(15_000);
   f.state.pages = [
-    { agentId: "a", entries: [entry(NOW + 2_000, "later human message")], hasOlder: true, hasNewer: false, startCursor: { epoch: "e", seq: 10 } },
-    { agentId: "a", entries: [entry(NOW + 1_000, "1A 2B")], hasOlder: true, hasNewer: true, startCursor: { epoch: "e", seq: 9 } },
+    { agentId: "a", entries: [entry(NOW + 2_000, "later human message", 10)], hasOlder: true, hasNewer: false, startCursor: { epoch: "e1", seq: 10 } },
+    { agentId: "a", entries: [entry(NOW + 1_000, "1A 2B", 9)], hasOlder: true, hasNewer: true, startCursor: { epoch: "e1", seq: 9 } },
   ];
   f.press("option-send-check");
   await flush();
@@ -296,8 +310,8 @@ test("a long conversation reaches a page that starts before the send and misses"
   await f.startNeverSend();
   await f.tick(15_000);
   f.state.pages = [
-    { agentId: "a", entries: [entry(NOW + 2_000, "later human message")], hasOlder: true, hasNewer: false, startCursor: { epoch: "e", seq: 10 } },
-    { agentId: "a", entries: [entry(NOW - 1_000, "an older row")], hasOlder: true, hasNewer: true, startCursor: { epoch: "e", seq: 9 } },
+    { agentId: "a", entries: [entry(NOW + 2_000, "later human message", 10)], hasOlder: true, hasNewer: false, startCursor: { epoch: "e1", seq: 10 } },
+    { agentId: "a", entries: [entry(NOW - 1_000, "an older row", 8)], hasOlder: true, hasNewer: true, startCursor: { epoch: "e1", seq: 8 } },
   ];
   f.press("option-send-check");
   await flush();
@@ -308,12 +322,14 @@ test("a long conversation reaches a page that starts before the send and misses"
 
 test("three long pages that never reach the send start are an incomplete check", async t => {
   const f = fixture(t);
+  f.state.windowMax = 7;
+  f.s.noteTimelineWindow("a", "e1", 7);
   await f.startNeverSend();
   await f.tick(15_000);
   f.state.pages = [
-    { agentId: "a", entries: [entry(NOW + 3_000, "row 3")], hasOlder: true, hasNewer: false, startCursor: { epoch: "e", seq: 10 } },
-    { agentId: "a", entries: [entry(NOW + 2_000, "row 2")], hasOlder: true, hasNewer: true, startCursor: { epoch: "e", seq: 9 } },
-    { agentId: "a", entries: [entry(NOW + 1_000, "row 1")], hasOlder: true, hasNewer: true, startCursor: { epoch: "e", seq: 8 } },
+    { agentId: "a", entries: [entry(NOW + 3_000, "row 3", 10)], hasOlder: true, hasNewer: false, startCursor: { epoch: "e1", seq: 10 } },
+    { agentId: "a", entries: [entry(NOW + 2_000, "row 2", 9)], hasOlder: true, hasNewer: true, startCursor: { epoch: "e1", seq: 9 } },
+    { agentId: "a", entries: [entry(NOW + 1_000, "row 1", 8)], hasOlder: true, hasNewer: true, startCursor: { epoch: "e1", seq: 8 } },
   ];
   f.press("option-send-check");
   await flush();
@@ -444,7 +460,7 @@ test("Check now finds the exact answer in one projected tail page", async t => {
   const f = fixture(t);
   await f.startNeverSend();
   await f.tick(15_000);
-  f.state.entries = [{ timestamp: new Date(NOW + 1_000).toISOString(), item: { type: "user_message", text: "1A 2B" } }];
+  f.state.entries = [{ timestamp: new Date(NOW + 1_000).toISOString(), seqStart: 9, seqEnd: 9, item: { type: "user_message", text: "1A 2B" } }];
   f.press("option-send-check");
   await flush();
   await flush();
@@ -531,7 +547,7 @@ test("a failed check keeps the card locked and never claims the message is missi
   assert.equal(f.h.text(f.find("option-send-check", tree)), "Check again");
 
   f.state.fail = false;
-  f.state.entries = [{ timestamp: new Date(NOW + 2_000).toISOString(), item: { type: "user_message", text: "1A 2B" } }];
+  f.state.entries = [{ timestamp: new Date(NOW + 2_000).toISOString(), seqStart: 9, seqEnd: 9, item: { type: "user_message", text: "1A 2B" } }];
   f.press("option-send-check");
   await flush();
   await flush();
@@ -552,7 +568,7 @@ test("a new assistant reply during a manual check leaves both cards independent"
   f.s.publishAssistantReply("a", { at: 20, text: otherReply });
   assert.equal(f.s.getOptionSessionAt("a", 20).sendState, "idle");
   assert.equal(f.s.getOptionSessionAt("a", 20).readOnly, false);
-  resolvePage({ agentId: "a", entries: [], hasOlder: false, hasNewer: false });
+  resolvePage({ agentId: "a", epoch: "e1", window: { minSeq: 0, maxSeq: 8, nextSeq: 9 }, entries: [], hasOlder: false, hasNewer: false });
   await flush();
   await flush();
   assert.equal(f.current().liveSendCheck, "missed", "the old card finishes its own check");
@@ -631,3 +647,205 @@ test("a follow-up send gets the same live check window", async t => {
   assert.equal(f.current().sendState, "sent");
   assert.equal(f.current().liveSendCheck, undefined);
 });
+
+test("a replayed older answer with a restamped time is never this send's confirmation", async t => {
+  const f = fixture(t);
+  await f.startNeverSend();
+  await f.tick(15_000);
+  const load = NOW + 60 * 60 * 1000;
+  f.state.entries = [
+    // Same text, older number; the host import restamped its time to "now".
+    entry(load, "1A 2B", 3),
+    entry(load, "a later reply", 4),
+  ];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  const after = f.current();
+  assert.equal(after.sendState, "sending", "an older same-text row cannot confirm this send");
+  assert.notEqual(after.answeredText, "1A 2B");
+  assert.equal(after.liveSendCheck, "missed", "the page reached the send and held no new echo");
+  assert.equal(f.calls.length, 1, "nothing is resent");
+});
+
+test("a host clock behind the client still settles on a newer number", async t => {
+  const f = fixture(t);
+  await f.startNeverSend();
+  await f.tick(15_000);
+  // The host clock is 60 s behind the client; the new echo is still after the baseline number.
+  f.state.entries = [entry(NOW - 60_000, "1A 2B", 9)];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  assert.equal(f.current().sendState, "sent", "a newer number wins over a behind clock");
+});
+
+test("a host clock ahead of the client does not promote an older answer", async t => {
+  const f = fixture(t);
+  await f.startNeverSend();
+  await f.tick(15_000);
+  // The host clock is 60 s ahead; the older answer is still at an older number.
+  f.state.entries = [entry(NOW + 60_000, "1A 2B", 3)];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  assert.equal(f.current().sendState, "sending", "an old number wins over an ahead clock");
+  assert.equal(f.current().liveSendCheck, "missed");
+});
+
+test("Check now stops at its card-level cap instead of staying in checking", async t => {
+  const f = fixture(t);
+  f.s.__setLiveCheckTimeoutForTests(500);
+  await f.startNeverSend();
+  await f.tick(15_000);
+  let resolvePage;
+  f.state.deferred = { promise: new Promise(resolve => { resolvePage = resolve; }) };
+  f.press("option-send-check");
+  await flush();
+  assert.equal(f.current().liveSendCheck, "checking");
+  await f.tick(500);
+  assert.equal(f.current().liveSendCheck, "failed", "the card stops waiting on the read");
+  assert.equal(f.current().sendState, "sending");
+  // A page that returns after the cap cannot change the failed conclusion.
+  resolvePage({ agentId: "a", epoch: "e1", window: { minSeq: 0, maxSeq: 8, nextSeq: 9 },
+    entries: [entry(NOW + 1_000, "1A 2B", 9)], hasOlder: false, hasNewer: false });
+  await flush();
+  await flush();
+  assert.equal(f.current().liveSendCheck, "failed");
+  assert.equal(f.current().sendState, "sending");
+});
+
+test("a changed epoch cannot be compared and fails the check", async t => {
+  const f = fixture(t);
+  await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.epoch = "e2";
+  f.state.entries = [entry(NOW + 1_000, "1A 2B", 9)];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  assert.equal(f.current().liveSendCheck, "failed");
+  assert.equal(f.current().sendState, "sending", "a rebuilt timeline never claims the send");
+});
+
+test("a send with no recorded number is failed rather than guessed", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const h = createToolHarness("web", { locale: "en", agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true, sendHold: true } });
+  const s = h.load("client/option-session.ts");
+  const drafts = {};
+  s.setAnswerDraftStore({ read: key => drafts[key], write: (key, value) => { drafts[key] = value; }, clear: key => { delete drafts[key]; } });
+  const handle = { id: "a", timeline: { refetch: async () => ({ agentId: "a", epoch: "e1", window: { minSeq: 0, maxSeq: 0, nextSeq: 1 }, entries: [], hasOlder: false, hasNewer: false }) } };
+  s.setOptionSender(() => new Promise(() => {}), false, () => handle);
+  s.publishAssistantReply("a", { at: 10, text: reply });
+  s.choose("a", 0, "A"); s.choose("a", 1, "B");
+  void s.sendAnswer("a", 10);
+  await flush();
+  t.mock.timers.tick(15_000);
+  await flush();
+  assert.equal(s.getOptionSessionAt("a", 10).sendBaselineSeq, undefined, "no feed read means no number");
+  await s.checkStuckLiveSend("a", 10);
+  await flush();
+  assert.equal(s.getOptionSessionAt("a", 10).liveSendCheck, "failed");
+  assert.equal(s.getOptionSessionAt("a", 10).sendState, "sending");
+  h.unmount(); h.dispose();
+});
+
+test("a partial send of the late-confirmed text warns before it sends again", async t => {
+  const f = fixture(t, { sendHold: false });
+  f.s.choose("a", 0, "A");
+  const pending = (() => {
+    let release;
+    const sender = (agentId, text) => {
+      f.calls.push([agentId, text]);
+      return new Promise(resolve => { release = resolve; });
+    };
+    f.s.setOptionSender(sender, false, () => f.handle);
+    return { release: () => release?.() };
+  })();
+  void f.s.sendPartialAnswer("a", 10);
+  await flush();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  f.press("option-send-back-to-edit");
+  f.s.choose("a", 0, "B");
+  pending.release();
+  await flush();
+  await flush();
+  assert.equal(f.current().lastConfirmedText, "1A", "the late result confirmed the partial text");
+  assert.equal(f.current().sendState, "idle");
+  f.s.choose("a", 0, "A");
+  assert.equal(f.s.startPartialSendHold("a", 10, 60_000), false, "the first press only warns");
+  assert.equal(f.current().duplicateSendWarningFor, "1A");
+  assert.equal(f.s.startPartialSendHold("a", 10, 60_000), true, "the second press starts the hold");
+  f.s.cancelSendHold("a", 10);
+});
+
+test("a late success stays confirmed after a reload", async t => {
+  const f = fixture(t);
+  const pending = await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  f.press("option-send-back-to-edit");
+  f.s.choose("a", 0, "B");
+  pending.release();
+  await flush();
+  await flush();
+  await f.tick(0);
+  await flush();
+  assert.equal(f.current().lateSendNotice, true);
+  assert.equal(f.current().sendUnconfirmed, false);
+
+  f.h.unmount(); f.h.dispose();
+  const h2 = createToolHarness("web", { locale: "en", agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true, sendHold: true } });
+  t.after(() => { h2.unmount(); h2.dispose(); });
+  const s2 = h2.load("client/option-session.ts");
+  s2.setAnswerDraftStore({ read: key => f.drafts[key], write: (key, value) => { f.drafts[key] = value; }, clear: key => { delete f.drafts[key]; } });
+  s2.publishAssistantReply("a", { at: 10, text: reply });
+  const after = s2.getOptionSessionAt("a", 10);
+  assert.equal(after.sendState, "idle");
+  assert.equal(after.lateSendNotice, true, "the confirmed notice survives the reload");
+  assert.notEqual(after.sendUnconfirmed, true, "the reload does not go back to may-not-have-sent");
+  assert.equal(after.lastConfirmedText, "1A 2B");
+});
+
+test("follow-up Send again starts the follow-up hold instead of doing nothing", async t => {
+  const f = fixture(t);
+  f.choose();
+  await f.s.sendAnswer("a", 10);
+  await flush();
+  assert.equal(f.current().sendState, "sent");
+  assert.equal(f.s.openAnswerFollowup("a", 10, "note"), true);
+  f.s.updateAnswerFollowupNote("a", 10, "one more thing");
+  assert.equal(f.s.startAnswerFollowupHold("a", 10, "en"), true);
+  let release;
+  f.s.setOptionSender((agentId, text) => {
+    f.calls.push([agentId, text]);
+    return new Promise(resolve => { release = resolve; });
+  }, false, () => f.handle);
+  void f.s.sendHeldAnswer("a", 10);
+  await flush();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  assert.equal(f.current().liveSendCheck, "missed");
+  assert.equal(f.s.resendStuckLiveSend("a", 10, undefined, "en"), true, "Send again is no longer a no-op");
+  assert.equal(f.current().sendState, "holding");
+  assert.ok(f.current().postSend, "the card keeps its sent record");
+  await f.tick(5_000);
+  await f.tick(200);
+  await flush();
+  await flush();
+  assert.equal(f.calls.length, 3, "the follow-up hold sends the retried follow-up once");
+  assert.match(f.calls[2][1], /one more thing/);
+  if (release) release();
+  await flush();
+});
+
