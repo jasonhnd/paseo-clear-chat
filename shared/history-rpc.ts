@@ -106,6 +106,19 @@ const historyDayCountedSchema = z.object({
   at: z.number().finite(),
 });
 
+/** The answer a change replaced: what the card held before the person changed it. */
+const decisionAnswerBeforeSchema = z.object({
+  letter: z.string().regex(/^[A-Z]$/),
+  letters: z.array(z.string().regex(/^[A-Z]$/)).min(2).max(26).optional(),
+  /** Milliseconds since the epoch of the replaced answer's message. */
+  at: z.number().finite(),
+});
+
+/** The change that replaced an answer: the answer now, plus the replacement's decision key. */
+const decisionAnswerAfterSchema = decisionAnswerBeforeSchema.extend({
+  key: z.string().min(1).max(64),
+});
+
 /**
  * One question the person answered on that day. `unmatched` means the answer could not be
  * paired with a question on the card, so the question title and option text are absent and
@@ -133,6 +146,14 @@ export const historyDecisionSchema = z.object({
   unmatched: z.boolean(),
   /** The person's message, as it was sent. */
   text: z.string(),
+  /** The ledger's identity for this record; a change points at an earlier record with it. */
+  key: z.string().min(1).max(64).optional(),
+  /** The key of the record this `Change answer` message replaced. */
+  supersedes: z.string().min(1).max(64).optional(),
+  /** The answer this change replaced, named for the week list. */
+  changedFrom: decisionAnswerBeforeSchema.optional(),
+  /** Set on the replaced answer; the day view names the change that replaced it. */
+  supersededBy: decisionAnswerAfterSchema.optional(),
 });
 
 export const historyDayResultSchema = z.object({

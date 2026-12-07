@@ -25,6 +25,8 @@ export interface DecisionCardProps {
   time: string;
   tokens: ExtendedThemeTokens;
   t: Translate;
+  /** The interface language, used for the weekday in a change line. */
+  locale: string;
   compact: boolean;
   /** Absent when the host has no navigation; the body then copies instead. */
   onOpen?: () => void;
@@ -35,6 +37,15 @@ export interface DecisionCardProps {
 /** Longer than this (or any line break) means the option is shown cut, with a control. */
 const LONG_OPTION = 140;
 const PATH_DISPLAY_LIMIT = 36;
+
+/** "Tue" / "周二" / "火" for the instant of an earlier or later answer. */
+function weekdayOf(locale: string, at: number): string {
+  try {
+    return new Intl.DateTimeFormat(locale, { weekday: "short" }).format(new Date(at));
+  } catch {
+    return new Intl.DateTimeFormat("en", { weekday: "short" }).format(new Date(at));
+  }
+}
 
 function shortPath(path: string): string {
   const characters = Array.from(path);
@@ -59,7 +70,7 @@ function outcomeLine(outcome: HistoryDecision["outcome"], t: Translate): { text:
 }
 
 export function DecisionCard({
-  decision, day, time, tokens, t, compact, onOpen, onCopy, untitled,
+  decision, day, time, tokens, t, locale, compact, onOpen, onCopy, untitled,
 }: DecisionCardProps) {
   const [expanded, setExpanded] = React.useState(false);
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
@@ -71,6 +82,21 @@ export function DecisionCard({
   const answer = decisionAnswerLabel(decision);
   const letters = decisionLetterLabel(decision);
   const outcome = outcomeLine(decision.outcome, t);
+  // A change names the answer it replaced; the replaced answer names the change. Both stay
+  // visible, so the week list can show only the last answer without erasing the first. The
+  // weekday is the change's own day, as the design writes it (`changed from B · Tue`).
+  const changedFrom = decision.changedFrom
+    ? t("myMessages.decisions.changedFrom", {
+      letter: decisionLetterLabel(decision.changedFrom),
+      day: weekdayOf(locale, decision.at),
+    })
+    : null;
+  const supersededBy = decision.supersededBy
+    ? t("myMessages.decisions.changedTo", {
+      letter: decisionLetterLabel(decision.supersededBy),
+      day: weekdayOf(locale, decision.supersededBy.at),
+    })
+    : null;
   const copyText = formatDecisionCopy(decision, day, time, title, {
     chose: (letter, text) => t("myMessages.decisions.copyChoice", { letter, text }),
     unmatched: value => t("myMessages.decisions.copyUnmatched", { answer: value }),
@@ -99,7 +125,7 @@ export function DecisionCard({
             : t("myMessages.decisions.unmatched", { answer }))
           : t("myMessages.decisions.choice", { letter: letters, text: option })}${decision.note?.trim()
           ? `, ${t("myMessages.decisions.note", { note: decision.note.trim() })}`
-          : ""}${outcome ? `, ${outcome.text}${outcome.more ? ` ${outcome.more}` : ""}` : ""}`}
+          : ""}${changedFrom ? `, ${changedFrom}` : ""}${supersededBy ? `, ${supersededBy}` : ""}${outcome ? `, ${outcome.text}${outcome.more ? ` ${outcome.more}` : ""}` : ""}`}
         accessibilityHint={onOpen ? t("myMessages.screenOpenHint") : t("myMessages.copy")}
         onPress={() => { if (onOpen) onOpen(); }}
         style={{ gap: 3 }}
@@ -126,6 +152,12 @@ export function DecisionCard({
         )}
         {decision.note?.trim() ? (
           <Text testID="my-messages-decision-note" style={muted}>{t("myMessages.decisions.note", { note: decision.note.trim() })}</Text>
+        ) : null}
+        {changedFrom ? (
+          <Text testID="my-messages-decision-changed-from" style={muted}>{changedFrom}</Text>
+        ) : null}
+        {supersededBy ? (
+          <Text testID="my-messages-decision-superseded" style={muted}>{supersededBy}</Text>
         ) : null}
         {outcome ? (
           <View testID="my-messages-decision-outcome" style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>

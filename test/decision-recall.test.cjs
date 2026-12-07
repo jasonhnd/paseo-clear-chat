@@ -1,4 +1,6 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
@@ -168,6 +170,30 @@ test("the daemon builds a per-project index and re-reads only after the ledger c
   archive.bump();
   await handle(input);
   assert.equal(archive.reads, 2, "a decision write invalidates the index");
+});
+
+test("a symlinked spelling of the repository finds the stored root's decisions", async t => {
+  const parent = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-recall-root-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const real = join(parent, "shop");
+  fs.mkdirSync(real);
+  const link = join(parent, "shop-link");
+  try {
+    fs.symlinkSync(real, link, "dir");
+  } catch {
+    t.skip("this platform cannot create a directory symlink");
+    return;
+  }
+  const canonical = fs.realpathSync(real);
+  const archive = fakeArchive([row({ project: "/work/shop-api", projectRoot: canonical })]);
+  const handle = serverRecall.createDecisionRecall({ archive, now: () => NOW });
+  const result = await handle({
+    project: link,
+    agentId: "talk-now",
+    at: NOW,
+    questions: [question("Which plan?", ["Basic", "Pro", "Team", "Enterprise"])],
+  });
+  assert.equal(result.matches.length, 1, "one directory under two spellings is one project");
 });
 
 test("a card with several questions is answered in one call and keyed by index", async () => {
@@ -373,5 +399,59 @@ test("the card copy of a related row keeps the earlier options for the expanded 
   });
   assert.equal(recall.relatedDecisionOf({ ...earlier, cardQuestion: null }), null);
   assert.equal(recall.relatedDecisionOf({ ...earlier, optionText: null }), null);
+});
+
+// --- One repository is one project: worktrees share its decisions ---
+
+const REPO = "/work/shop";
+const WORKTREE = "/work/shop-api";
+
+test("a decision made in a worktree is the repository's decision", () => {
+  const inCheckout = row({ agentId: "talk-checkout", at: NOW - 4 * DAY, project: REPO });
+  const inWorktree = row({
+    agentId: "talk-worktree", at: NOW - 2 * DAY, project: WORKTREE, projectRoot: REPO,
+  });
+  const inAnotherRepo = row({
+    agentId: "talk-other", at: NOW - DAY, project: "/work/other-api", projectRoot: "/work/other",
+  });
+  const found = recall.findPreviousDecision([inCheckout, inWorktree, inAnotherRepo], query({ project: REPO }), { now: NOW });
+  assert.equal(found, inWorktree, "the newest answer of either checkout wins, and another repository never ties");
+  // The worktree's own directory is not a project of its own any more.
+  assert.equal(recall.findPreviousDecision([inWorktree], query({ project: WORKTREE }), { now: NOW }), null);
+  // A trailing separator on either side is the same repository.
+  assert.equal(recall.findPreviousDecision([inCheckout], query({ project: `${REPO}/` }), { now: NOW }), inCheckout);
+});
+
+test("a record's stored root decides its project, never its old cwd", () => {
+  // Root wins: a record whose cwd is the repository root but whose root is another project.
+  const moved = row({ project: REPO, projectRoot: "/work/other" });
+  assert.equal(recall.findPreviousDecision([moved], query({ project: REPO }), { now: NOW }), null);
+  assert.equal(recall.findPreviousDecision([moved], query({ project: "/work/other" }), { now: NOW }), moved);
+});
+
+test("a record written before roots existed matches only its own directory", () => {
+  // Written in the main checkout: its cwd was the repository root, so it still matches.
+  const legacyCheckout = row({ at: NOW - DAY, project: REPO });
+  assert.ok(recall.findPreviousDecision([legacyCheckout], query({ project: REPO }), { now: NOW }));
+  // Written in a worktree before this feature: there is no truthful way to reach its root.
+  const legacyWorktree = row({ at: NOW - DAY, project: WORKTREE, projectRoot: null });
+  assert.equal(recall.findPreviousDecision([legacyWorktree], query({ project: REPO }), { now: NOW }), null);
+  assert.ok(recall.findPreviousDecision([legacyWorktree], query({ project: WORKTREE }), { now: NOW }),
+    "its own old cwd still answers that exact key, which no card sends for a worktree now");
+});
+
+test("a related decision from another worktree of the same repository is offered", () => {
+  const earlier = row({
+    agentId: "talk-api", at: NOW - DAY, project: WORKTREE, projectRoot: REPO,
+    cardQuestion: dbEarlier, letter: "B", optionText: "Postgres",
+  });
+  const found = recall.findRelatedProjectDecisions([earlier], related({ project: REPO }), { now: NOW });
+  assert.equal(found.total, 1);
+  assert.deepEqual(found.items, [earlier]);
+  // The worktree's own directory names no project of its own.
+  assert.deepEqual(recall.findRelatedProjectDecisions([earlier], related({ project: WORKTREE }), { now: NOW }), { items: [], total: 0 });
+  // Another repository's row never crosses over, even with the same root spelling on the left.
+  const other = { ...earlier, project: "/work/other-api", projectRoot: "/work/other" };
+  assert.equal(recall.findRelatedProjectDecisions([other], related({ project: REPO }), { now: NOW }).total, 0);
 });
 

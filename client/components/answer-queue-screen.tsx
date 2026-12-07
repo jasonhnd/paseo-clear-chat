@@ -3,7 +3,7 @@ import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type 
 import { useAgent, usePaseo, useRpc, useTranslation, useWorkspace, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import { answerMessageId } from "../../shared/answer-outcome";
-import { historyUnansweredRpc, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
+import { historyUnansweredRpc, unansweredAgentStop, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
 import { publishCardContexts } from "../answer-context";
 import { AnswerNotDispatchedError } from "../answer-send-error";
@@ -26,6 +26,36 @@ import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
 const rowKey = (row: UnansweredQuestionRow) => JSON.stringify([row.agentId, row.askedAt, row.replyText]);
 const touch = { minHeight: 44, minWidth: 44, paddingHorizontal: 10, justifyContent: "center" as const };
+/**
+ * Columns one character takes on the row's second line. Han, kana, hangul, full-width forms
+ * and emoji take about twice the width of a Latin letter, so a name is cut by what it shows,
+ * not by its code-point count.
+ */
+const WIDE_CHARACTER = /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|\p{Extended_Pictographic}/u;
+/** Longest lead name, in columns, on a child row; the first question keeps the rest. */
+const QUEUE_LEAD_MAX_COLUMNS = 24;
+
+/** A lead's name for one row: line breaks fold and a long name ends in an ellipsis. */
+function leadPreview(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const characters = [...flat];
+  let columns = 0;
+  for (let index = 0; index < characters.length; index += 1) {
+    columns += WIDE_CHARACTER.test(characters[index]!) ? 2 : 1;
+    if (columns > QUEUE_LEAD_MAX_COLUMNS) return `${characters.slice(0, index).join("")}…`;
+  }
+  return flat;
+}
+
+/**
+ * The lead's name for a child row, or null for a root row. A child whose lead has no
+ * readable title falls back to the same "Untitled conversation" the waiting list uses,
+ * so the row never shows an empty name or an agent id.
+ */
+function parentTitleOf(row: UnansweredQuestionRow, t: Translate): string | null {
+  if (!row.parent) return null;
+  return row.parent.title?.trim() || t("myMessages.screenUntitled");
+}
 
 type AdvanceReason = "sent" | "changed" | "dismissed" | "skipped";
 type QueueList = { rows: UnansweredQuestionRow[]; status: "loading" | "ready" | "partial" | "error" };
@@ -111,6 +141,20 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const unchecked = React.useRef<string[]>([]);
   const root = React.useRef<HTMLElement | null>(null);
   const reportReady = React.useCallback((row: UnansweredQuestionRow) => setVerifiedRow(row), []);
+  // The active card follows the host's status while it is open; the list row it belongs to
+  // carries that same status so the two never disagree. A status word only changes when the
+  // value changes, so this costs one redraw per real transition, not a tick.
+  const reportStatus = React.useCallback((row: UnansweredQuestionRow, status: string | null) => {
+    setList(previous => {
+      // Agent and reply time identify the card here; the reply text can differ between a
+      // scan row and the list copy a refresh produced, and a status word must still land.
+      const index = previous.rows.findIndex(item => item.agentId === row.agentId && item.askedAt === row.askedAt);
+      if (index < 0 || (previous.rows[index]!.status ?? null) === status) return previous;
+      const rows = previous.rows.slice();
+      rows[index] = { ...previous.rows[index]!, status };
+      return { ...previous, rows };
+    });
+  }, []);
   React.useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
 
   const refresh = React.useCallback(async () => {
@@ -329,7 +373,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       </Text> : null}
       {active ? <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
         openAgent={navigation?.openAgent ? () => navigation.openAgent({ agentId: active.agentId, serverId: host.id }) : undefined}
-        hostId={host.id} agents={agents} advance={advance} onReady={reportReady} skip={skip} skipDisabled={locked || landing}
+        hostId={host.id} agents={agents} advance={advance} onReady={reportReady} onStatus={reportStatus} skip={skip} skipDisabled={locked || landing}
         focusOptionsOnOpen={!selection?.keepListFocus}
         missingFromScan={list.status === "ready" && !list.rows.some(row => rowKey(row) === rowKey(active))} />
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
@@ -491,10 +535,21 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
   const id = row.workspaceId ?? "";
   const workspaceTitle = useWorkspaceTitle(hostId, id);
   const [hovered, setHovered] = React.useState(false);
-  const detail = [id && workspaceTitle?.trim(), plainCardText(row.firstQuestionTitle).trim()].filter(Boolean).join(" · ");
+  // A child names its lead first; a root row keeps the workspace line it always had.
+  const parent = parentTitleOf(row, t);
+  const detail = [
+    parent ? t("answerQueue.subAgentOf", { title: leadPreview(parent) })
+      : id && workspaceTitle?.trim(),
+    plainCardText(row.firstQuestionTitle).trim(),
+  ].filter(Boolean).join(" · ");
   const count = row.questionCount === 1 ? t("myMessages.unanswered.questionsOne")
     : t("myMessages.unanswered.questions", { count: row.questionCount });
-  const summary = [count, formatWaitText(t, row.askedAt, now, true)].filter(Boolean).join(" · ");
+  // A stopped agent still waits here; the row says so instead of looking like an ordinary
+  // wait. The scan's status is used because the list has no live subscription of its own.
+  const stop = unansweredAgentStop(row.status);
+  const stopWord = stop === "stopped" ? t("answerQueue.agentStopped")
+    : stop === "closed" ? t("answerQueue.agentClosed") : null;
+  const summary = [count, formatWaitText(t, row.askedAt, now, true), stopWord].filter(Boolean).join(" · ");
   const muted = { color: tokens.foregroundMuted, fontSize: tokens.fs(13), fontFamily: tokens.fontUi };
   return <Pressable testID="answer-queue-row" accessibilityRole="button" accessibilityState={{ selected, disabled }}
     accessibilityLabel={[title, summary, detail].filter(Boolean).join(", ")}
@@ -518,7 +573,7 @@ type CardLoad =
 
 type AgentBlock = "archived" | "running" | null;
 
-function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, advance, onReady, skip, skipDisabled, focusOptionsOnOpen, missingFromScan }: {
+function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, advance, onReady, onStatus, skip, skipDisabled, focusOptionsOnOpen, missingFromScan }: {
   row: UnansweredQuestionRow;
   title: string;
   tokens: ExtendedThemeTokens;
@@ -528,6 +583,7 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   agents: ReturnType<typeof usePaseo>["agents"];
   advance(row: UnansweredQuestionRow, reason: AdvanceReason, title: string): void;
   onReady(row: UnansweredQuestionRow): void;
+  onStatus(row: UnansweredQuestionRow, status: string | null): void;
   skip(): void;
   skipDisabled: boolean;
   focusOptionsOnOpen: boolean;
@@ -542,12 +598,23 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   const lifecycle = React.useMemo(() => ({
     mounted: false, retired: false, dispatching: false, blocked: null as AgentBlock, running: false, missingFromScan: false, revision: 0,
   }), [row]);
-  const [agentUpdate, setAgentUpdate] = React.useState<{ row: UnansweredQuestionRow; block: AgentBlock; pendingPermission: PendingCardPermission | null } | null>(null);
+  const [agentUpdate, setAgentUpdate] = React.useState<{ row: UnansweredQuestionRow; block: AgentBlock; status: string | null; pendingPermission: PendingCardPermission | null } | null>(null);
   const [restoredPermission, setRestoredPermission] = React.useState<{ row: UnansweredQuestionRow; kind: PendingCardPermission } | null>(null);
   const running = useAgent(agentId, agent => agent.status === "running");
+  // The live status decides the stopped warning; the scan's status is the fallback until a
+  // snapshot arrives, and a host without a status keeps today's card.
+  const agentStatus = useAgent(agentId, agent => agent.status ?? null);
   const ready = load.status === "ready" && load.row === row;
   const rawBlock = agentUpdate?.row === row ? agentUpdate.block
     : (running ?? (ready && load.reply.running)) ? "running" : null;
+  const liveStatus = agentUpdate?.row === row ? agentUpdate.status : agentStatus;
+  // Archive is the stronger state and keeps its own label; a stopped warning would only
+  // repeat it.
+  const stop = rawBlock === "archived" ? null : unansweredAgentStop(liveStatus ?? row.status ?? null);
+  React.useEffect(() => {
+    if (liveStatus === null || liveStatus === undefined || rawBlock === "archived") return;
+    onStatus(row, liveStatus);
+  }, [liveStatus, onStatus, row, rawBlock]);
   const pendingPermission = agentUpdate?.row === row ? agentUpdate.pendingPermission
     : ready ? pendingCardPermission(agentId, load.handle.current?.()) ?? (restoredPermission?.row === row ? restoredPermission.kind : null) : null;
   const previousBlock = React.useRef<AgentBlock>(null);
@@ -570,6 +637,8 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   const sent = ready && session?.replyText === load.reply.text && session.sendState === "sent";
   const queued = session?.sendState === "queued" && (row.replyText === undefined || session.replyText === row.replyText);
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
+  const muted = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
+  const parentTitle = parentTitleOf(row, t);
   const retire = React.useCallback((reason: AdvanceReason) => {
     if (lifecycle.retired) return;
     lifecycle.retired = true;
@@ -595,7 +664,7 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
           lifecycle.running = block === "running";
           lifecycle.revision++;
           lifecycle.blocked = lifecycle.running && canQueueAnswer(handle) ? null : block;
-          setAgentUpdate({ row, block, pendingPermission: pendingCardPermission(agentId, update.kind === "upsert" ? update.agent : null) });
+          setAgentUpdate({ row, block, status: update.kind === "upsert" ? update.agent.status ?? null : null, pendingPermission: pendingCardPermission(agentId, update.kind === "upsert" ? update.agent : null) });
         });
         const pending = getOptionSessionAt(agentId, askedAt);
         const restoring = pending?.sendState === "queued" && (row.replyText === undefined || pending.replyText === row.replyText);
@@ -708,11 +777,22 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   };
 
   return <View testID="answer-queue-active" style={{ flex: 1, minHeight: 0, gap: 8 }}>
+    {parentTitle ? <Text testID="answer-queue-parent" style={muted} numberOfLines={1}>
+      {t("answerQueue.subAgentOf", { title: parentTitle })}
+    </Text> : null}
     <Text accessibilityRole="header" style={{ ...body, fontWeight: "700" }} numberOfLines={2}>{title}</Text>
+    {stop !== null ? <View testID="answer-queue-agent-stopped" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+      <Text accessibilityRole="alert" style={{ ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted, flexShrink: 1 }}>
+        {t("answerQueue.stoppedBeforeAnswer")}
+      </Text>
+      {openAgent ? <Pressable testID="answer-queue-open-agent" accessibilityRole="button" onPress={openAgent} style={touch}>
+        <Text style={{ ...body, fontSize: tokens.fs(13), color: tokens.accent }}>{t("answerQueue.openConversation")}</Text>
+      </Pressable> : null}
+    </View> : null}
     {sent ? <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
       : ready ? <>
         <OptionCard agentId={agentId} openAgent={openAgent} at={askedAt} compact={compact} tokens={tokens} surface="queue"
-          queue={{ title, send, blocked, queueing, pendingPermission, isCurrent, focusOptionsOnOpen }} />
+          queue={{ title, send, blocked, queueing, pendingPermission, isCurrent, focusOptionsOnOpen, stopped: stop !== null }} />
         {!queued && checkFailed ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
           <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
           <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setCheckAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>

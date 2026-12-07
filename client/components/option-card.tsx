@@ -15,6 +15,7 @@ import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLangua
 import { previewAsked, useCardContext } from "../answer-context";
 import { turnDetailsSummary, turnFileCounts } from "../turn-details";
 import { useLastDecisions } from "../last-decision";
+import { useProjectRoot } from "../project-root";
 import { mapRecalledLetters, normalizeRecallText } from "../../shared/decision-recall";
 import { pinnedOptionKey } from "../../shared/pinned-option";
 import { useDecisionsForAgent } from "../decisions-for-agent";
@@ -128,6 +129,26 @@ function scrollRowIntoView(node: HTMLElement | null, scrollerId = "option-questi
   if (next !== scroller.scrollTop) scroller.scrollTop = Math.max(0, Math.min(next, max));
 }
 
+/** True when the row already sits inside the scroller's viewport, clear of the 24 px fade. */
+function rowFitsScrollViewport(node: HTMLElement | null, scroller: HTMLElement | null): boolean {
+  if (!node || !scroller) return false;
+  if (typeof node.getBoundingClientRect !== "function" || typeof scroller.getBoundingClientRect !== "function") return false;
+  const row = node.getBoundingClientRect();
+  const view = scroller.getBoundingClientRect();
+  const fadeInset = 24;
+  return row.top >= view.top + fadeInset && row.bottom <= view.bottom - fadeInset;
+}
+
+/** Put the first option's row at the top of the queue card's own scroll area. */
+function scrollRowToTop(node: HTMLElement | null, scrollerId: string): void {
+  if (!node) return;
+  const scroller = node.closest?.(`[data-testid="${scrollerId}"]`) as HTMLElement | null;
+  if (!scroller || typeof scroller.getBoundingClientRect !== "function" || typeof node.getBoundingClientRect !== "function") return;
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const next = scroller.scrollTop + node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
+  scroller.scrollTop = Math.max(0, Math.min(next, max));
+}
+
 function isInlineLink(target: Element | undefined): boolean {
   return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
 }
@@ -180,7 +201,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   newerQuestion?: React.ReactNode;
   keptEditable?: boolean;
   queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; queueing: boolean;
-    pendingPermission?: PendingCardPermission | null; isCurrent(): boolean; focusOptionsOnOpen?: boolean };
+    pendingPermission?: PendingCardPermission | null; isCurrent(): boolean; focusOptionsOnOpen?: boolean;
+    /** The host reported `error` or `closed` for this agent at the last read. */
+    stopped?: boolean };
 }) {
   const { t, locale } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
@@ -221,6 +244,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // `warn` offers "remove the extras" and "send anyway"; `confirm` is the second press
   // that actually sends the over-cap run. `kind` remembers which action was attempted.
   const [limitConfirm, setLimitConfirm] = useState<{ key: string; step: "warn" | "confirm"; kind: "send" | "partial" } | null>(null);
+  // A stopped agent asks once before an answer leaves from the queue card. The prompt is the
+  // only way through: pressing Send again does not dispatch, so the first press can never be
+  // mistaken for the confirmation.
+  const [stoppedConfirm, setStoppedConfirm] = useState<{ key: string; kind: "send" | "partial" } | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
   // The card, the question and the reply the reader asked to dismiss; "Not options" asks once
   // in place before a second press closes the card for good. The question-set object and the
@@ -241,9 +268,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => {
     if (cardVisible) recheckUnconfirmedQueuedAnswer(agentId, at);
   }, [agentId, at, cardVisible, restoredQueue]);
-  // The project identity is the agent's working directory from the host snapshot (`cwd`).
-  // A conversation whose snapshot has none never asks for a previous decision.
-  const project = useAgent(agentId, agent => agent.cwd) ?? null;
+  // The project identity is the conversation's repository root: every worktree of one git
+  // repository is one project, so a decision made in the checkout or on another branch is
+  // offered here too. A plain folder, or a host that cannot name the workspace, keeps the
+  // agent's `cwd`, which is what this line used to be. A conversation with neither never asks.
+  const project = useProjectRoot(agentId);
   // Both grey lines come from one read: this conversation's decisions, and (when the project
   // and the questions are known) what this project decided in other conversations.
   const conversationDecisions = useDecisionsForAgent(
@@ -388,15 +417,24 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const focusOptionsOnOpen = surface === "popover" ? !readOnlyNow : cardVisible && (
     (surface === "queue" && queue?.focusOptionsOnOpen === true) || (surface === "dock" && !!takeDockOpenFocus)
   );
-  // Wait for the new card's rows to commit before giving it the keyboard.
+  // Wait for the new card's rows to commit before giving it the keyboard. A queue card also
+  // resets its own scroll area to the top when it opens: the two context lines above the
+  // question stay in view, and nothing here scrolls the card down to an option.
   useEffect(() => {
-    if (Platform.OS !== "web" || !focusOptionsOnOpen) return;
+    if (Platform.OS !== "web") return;
+    if (surface === "queue" ? !cardVisible : !focusOptionsOnOpen) return;
     const timer = setTimeout(() => {
       const card = root.current;
       if (!card) return;
       if (surface === "dock" && (!takeDockOpenFocus?.() || isTextEditor(card.ownerDocument?.activeElement))) return;
       if (surface === "queue" && !queue?.isCurrent()) return;
       if (surface !== "popover" && !isVisibleFocusSurface(card)) return;
+      let queueScroller: HTMLElement | null = null;
+      if (surface === "queue") {
+        queueScroller = card.querySelector<HTMLElement>('[data-testid="answer-queue-card-scroll"]');
+        if (queueScroller && typeof queueScroller.scrollTop === "number") queueScroller.scrollTop = 0;
+        if (!focusOptionsOnOpen) return;
+      }
       const current = getOptionSessionAt(agentId, at);
       if (!current || current.readOnly || current.sending || current.sendState === "sending" || current.holdUntil !== null) return;
       const options = current.set.questions[current.activeQuestion]?.options;
@@ -404,11 +442,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       if (!option) return;
       const node = card.querySelector<HTMLElement>(`[data-testid="option-row-${option.letter}"]`);
       if (surface !== "popover" && (current.sendState === "queued" || node?.matches?.(':disabled, [aria-disabled="true"]'))) return;
+      if (surface === "queue") {
+        // Keep keyboard focus and the viewport together: an option below the fold leaves
+        // focus on the question itself, where the letter shortcuts still work. Focusing
+        // alone does not move the card's own scroll area, so reveal the stem it is now on.
+        // Only that area moves (preventScroll on focus), never the host page.
+        const stem = card.querySelector<HTMLElement>('[data-testid="option-question-stem"]');
+        if (queueScroller && !rowFitsScrollViewport(node, queueScroller) && stem) {
+          stem.focus?.({ preventScroll: true });
+          scrollRowIntoView(stem, "answer-queue-card-scroll");
+        } else node?.focus({ preventScroll: true });
+        return;
+      }
       node?.focus({ preventScroll: true });
-      scrollRowIntoView(node, surface === "queue" ? "answer-queue-card-scroll" : undefined);
+      scrollRowIntoView(node, undefined);
     }, 0);
     return () => clearTimeout(timer);
-  }, [agentId, at, surface, focusOptionsOnOpen, takeDockOpenFocus]);
+  }, [agentId, at, surface, focusOptionsOnOpen, cardVisible, takeDockOpenFocus]);
   const cappedPopover = Platform.OS === "web" && surface === "popover" && (!readOnlyNow || followupAvailable);
   // The popover, compact sheet and dock keep the card footer's main Send outside their
   // question scroll; the restatement editor's own Send scrolls with the question.
@@ -939,6 +989,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const blocked = queue?.blocked;
   const blockedLabel = blocked === "running" ? t("answerQueue.agentRunning")
     : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
+  // A stopped agent never disables Send: it changes the label and adds one confirmation, so a
+  // closed conversation the host can wake, or a temporary error, still accepts the answer.
+  const stopped = queue?.stopped === true;
   const disabled = readOnly || session.sending || session.sendState === "sending" || runningBlocked || !!blocked || holding || queued;
   const dismissAvailable = !postSend && !readOnly && !session.sending && session.sendState !== "sending" && !holding && !queued;
   // The restate action is gated by the very same judgement that disables Send: an agent that
@@ -970,6 +1023,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const dismissConfirmOpen = dismissConfirm !== null && !dismissConfirmStale(dismissConfirm, dismissAvailable);
   if (dismissConfirm !== null && !dismissConfirmOpen) setDismissConfirm(null);
+  // The confirmation belongs to one card and one status. A recovered agent, a new card or a
+  // replaced reply drops it, so a stale prompt can never send after the warning disappeared.
+  const stoppedStep = stoppedConfirm !== null && stoppedConfirm.key === cardKey && stopped ? stoppedConfirm : null;
+  if (stoppedConfirm !== null && stoppedStep === null) setStoppedConfirm(null);
   const questionCount = session.set.questions.length;
   const longStepper = questionCount > 3;
   const navigationDisabled = session.followupStatus === "ended" || (!readOnly && disabled);
@@ -1115,6 +1172,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const focusStyle = (id: string) => Platform.OS === "web" ? {
     outlineStyle: focused === id ? "solid" : "none", outlineWidth: 2, outlineOffset: -2, outlineColor: tokens.accent,
   } as ViewStyle : undefined;
+  // Focus events bubble (focusin), so the stem takes the ring only when it is the target;
+  // a Multiple or Clear control inside it must keep its own ring.
+  const stemFocusProps = (id: string) => Platform.OS === "web" ? {
+    tabIndex: -1 as const,
+    onFocus: (event: { target: unknown; currentTarget: unknown }) => {
+      if (event.target === event.currentTarget) setFocused(id);
+    },
+    onBlur: (event: { target: unknown; currentTarget: unknown }) => {
+      if (event.target === event.currentTarget) setFocused(current => current === id ? null : current);
+    },
+  } : {};
   // One entry, two places: after the context lines when they are drawn, otherwise in the
   // card header so a queue card without a cached context block still offers it.
   const replyButton = <Pressable
@@ -1553,7 +1621,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ) : null;
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
-          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+          <View testID={measure ? undefined : "option-question-stem"} {...stemFocusProps("option-question-stem")} style={[focusStyle("option-question-stem"), { flexDirection: "row", alignItems: "flex-start", gap: 8 }]}>
             <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(hasHeading ? stem[0]!.text.trim() : "")} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
             {clearControl}
@@ -2176,6 +2244,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </View> : <Pressable testID="option-dismiss" accessibilityRole="button" onPress={openDismissConfirm} style={{ minHeight: 44, justifyContent: "center" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable>}
           </View> : null}
         </View>
+        {queue && Platform.OS === "web" && !readOnlyNow ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+          onPress={() => {
+            const first = session.set.questions[session.activeQuestion]?.options[0];
+            if (!first) return;
+            const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
+            scrollRowToTop(node, "answer-queue-card-scroll");
+          }}
+          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }]}>
+          <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
+        </Pressable> : null}
         {pinnedBody ? null : rephraseEditor}
         {newerQuestion}
         {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -2452,6 +2530,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const sendPress = () => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || sendDisabled || (queue && !queue.isCurrent())) return;
+          // A stopped agent asks first. Every press on Send opens that one prompt; only its
+          // own button dispatches, so the answer can never leave on an unconfirmed press.
+          if (stopped) {
+            setStoppedConfirm({ key: cardKey, kind: "send" });
+            // The confirmation is drawn above Send. Move the keyboard there so Enter on the
+            // prompt's own button can answer it, instead of reopening the prompt from Send.
+            focus("option-stopped-confirm-send");
+            return;
+          }
           if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "send")) {
             setLimitConfirm({ key: cardKey, step: "warn", kind: "send" });
             return;
@@ -2467,6 +2554,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                 ? t("answerQueue.confirmContinue", { question: number(index) })
                 : t("answerQueue.confirm", { question: number(index), title: queue.title })
               : missing !== null ? t("answerQueue.missing", { question: number(missing), title: queue.title })
+              : stopped ? t("answerQueue.answerAnyway")
               : t("answerQueue.send", { title: queue.title }))
             : customOpen && customConfirmed === undefined ? t("answerCard.sendAction") : missing === null ? t("answerCard.send", { answer: answerIndex(agentId, at) ?? "" }) : t("answerCard.missing", { question: number(missing) })}</Text>
         </Pressable>;
@@ -2486,6 +2574,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialPress = () => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || (queue && !queue.isCurrent())) return;
+          if (stopped) {
+            setStoppedConfirm({ key: cardKey, kind: "partial" });
+            focus("option-stopped-confirm-send");
+            return;
+          }
           if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "partial")) {
             setLimitConfirm({ key: cardKey, step: "warn", kind: "partial" });
             return;
@@ -2495,6 +2588,37 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={partialPress} style={[{ minHeight: queue ? 44 : 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
           <Text numberOfLines={queue && !queueing ? 2 : undefined} style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t(queueing ? "answerCard.queueAnswered" : queue ? "answerQueue.sendAnswered" : "answerCard.sendAnswered", { ...(queue ? { title: queue.title } : {}), chosen: answeredCount, total: session.set.questions.length })}</Text>
         </Pressable> : null;
+        // The stopped-agent confirmation. It appears when Send or Send answered is pressed on
+        // a card whose agent reported `error` or `closed`, names the risk once, and sends only
+        // from its own button. Over the option cap the same press continues into that warning,
+        // so both gates keep their own second press.
+        const stoppedRow = stoppedStep ? <View testID="option-stopped-confirm" style={{ gap: 4 }}>
+          <Text testID="option-stopped-confirm-text" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>
+            {t("answerQueue.answerAnywayConfirm")}
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable testID="option-stopped-confirm-send" accessibilityRole="button" onPress={() => {
+              if (queue && !queue.isCurrent()) return;
+              const kind = stoppedStep.kind;
+              setStoppedConfirm(null);
+              const current = getOptionSessionAt(agentId, at);
+              if (!current || current.at !== at) return;
+              if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === kind)) {
+                setLimitConfirm({ key: cardKey, step: "warn", kind });
+                // The stopped row that held focus is gone; the cap warning replaces it.
+                focus("option-limit-send-anyway");
+                return;
+              }
+              if (kind === "partial") partialNow(); else sendNow();
+            }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.danger }, focusStyle("option-stopped-confirm-send")]}>
+              <Text style={{ ...label, color: tokens.danger, fontWeight: "700" }}>{t("answerQueue.sendAnyway")}</Text>
+            </Pressable>
+            <Pressable testID="option-stopped-cancel" accessibilityRole="button" onPress={() => setStoppedConfirm(null)}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-stopped-cancel")]}>
+              <Text style={label}>{t("answerCard.multiLimitCancel")}</Text>
+            </Pressable>
+          </View>
+        </View> : null;
         // The over-cap warning. It appears when Send is pressed, replaces neither Send nor
         // the partial exit, and asks once. `trim` keeps the first letters within the cap,
         // `anyway` asks for a second press, and that second press sends exactly what the
@@ -2555,6 +2679,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {reviewLine}
           {preview}
           {partialNote}
+          {stoppedRow}
           {limitRow}
           {holding ? holdRow : <>{sendButton}{partialButton}</>}
         </View>;

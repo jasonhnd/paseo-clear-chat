@@ -6,6 +6,7 @@ import type { DecisionTurns } from "./decision-turns";
 import type { HistoryArchive } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
 import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
+import { readWorkspaceRoots } from "./workspace-roots";
 
 /**
  * One background pass: yesterday's and today's messages, and the decisions those conversations
@@ -59,13 +60,17 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   const until = zoneDayBounds(today, timeZone).until;
 
   const { conversations, directoryPartial } = await listHistoryConversations(paseo);
+  // One workspace list serves both the recent pass and the sweep: every decision this pass
+  // writes records the repository root of its conversation's workspace, so a worktree and its
+  // checkout are one project. A host without the list writes each conversation's cwd instead.
+  const workspaceRoots = await readWorkspaceRoots(paseo, log);
   const active = conversations.filter(conversation => conversation.lastActiveAt >= from);
   // The slow sweep runs even when nothing was active in the last two days: the past it is
   // filling in does not depend on today.
   const batchSize = options.backfillBatchSize;
   if (active.length === 0) {
     const backfill = await runDecisionBackfill({
-      archive, paseo, conversations, now, batchSize, timeZone, log, recentComplete: !directoryPartial,
+      archive, paseo, conversations, workspaceRoots, now, batchSize, timeZone, log, recentComplete: !directoryPartial,
     });
     return { messages: 0, decisions: 0, skipped: "nothing-active", backfill };
   }
@@ -79,7 +84,7 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   ];
   if (rows.length > 0) await archive.mergeRecent(rows);
 
-  const scan = await collectDecisions(paseo, { from, until, conversations, log, decisionTurns: options.decisionTurns });
+  const scan = await collectDecisions(paseo, { from, until, conversations, workspaceRoots, log, decisionTurns: options.decisionTurns });
   // The day only counts as read when what it found is on disk: a shard that could not be
   // written leaves the day unread, and the sweep must re-read it later.
   const stored = scan.decisions.length > 0
@@ -88,7 +93,7 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   const recentComplete = !stored.cacheError && !scan.directoryError
     && scan.skipped === 0 && scan.partial === 0 && scan.deferred === 0 && !directoryPartial;
   const backfill = await runDecisionBackfill({
-    archive, paseo, conversations, now, batchSize: options.backfillBatchSize, timeZone, log, recentComplete,
+    archive, paseo, conversations, workspaceRoots, now, batchSize: options.backfillBatchSize, timeZone, log, recentComplete,
   });
   return { messages: rows.length, decisions: scan.decisions.length, skipped: null, backfill };
 }

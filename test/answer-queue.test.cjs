@@ -9,6 +9,8 @@ const SECOND = NOW - 120_000;
 const OLDER = FIRST - 120_000;
 const reply = "1) Which plan?\nA. Ship\nB. Wait\n\nRecommended: A";
 const two = "1) Which plan?\nA. Ship\nB. Wait\n\n2) Which day?\nA. Today\nB. Tomorrow\n\nReply with 1A 2B.";
+// A Multiple question with a cap: three ticks go past the limit and ask twice.
+const cappedMulti = "1) Which files? Select all that apply. Pick up to 2 files.\nA alpha.ts\nB beta.ts\nC gamma.ts\n\nReply: A";
 const row = (agentId, title, askedAt) => ({ agentId, title, askedAt, questionCount: 1, firstQuestionTitle: "Which plan?" });
 const amber = row("amber", "Amber conversation", FIRST);
 const blue = row("blue", "Blue conversation", SECOND);
@@ -48,6 +50,49 @@ for (const [label, entries, lastUserAt] of [
     await assert.rejects(readQueueReply(handle), { message: "The conversation is newer than its timeline" });
   });
 }
+
+test("readQueueReply reads the question through a host system-error row", async () => {
+  // The host appends a failed turn as an assistant row starting "[System Error]"; the
+  // question before it is still the reply the card sends against.
+  const handle = queueReadHandle("error", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", FIRST + 1000),
+  ]);
+  assert.deepEqual(await readQueueReply(handle), { at: FIRST, text: reply, running: false });
+});
+
+test("readQueueReply does not skip an ordinary new reply before a host system-error row", async () => {
+  const handle = queueReadHandle("idle", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "Done. Anything else?", FIRST + 1000),
+    entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", FIRST + 2000),
+  ]);
+  assert.equal(await readQueueReply(handle), null, "a normal new reply still ends the wait");
+});
+
+test("readQueueReply reads the question through a host command-error row", async () => {
+  const handle = queueReadHandle("idle", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "[Error] plugin command failed", FIRST + 1000),
+  ]);
+  assert.deepEqual(await readQueueReply(handle), { at: FIRST, text: reply, running: false });
+});
+
+test("readQueueReply treats a user row with a host error prefix as the person's reply", async () => {
+  const handle = queueReadHandle("idle", FIRST + 1000, [
+    assistant(FIRST),
+    user(FIRST + 1000, "[System Error] I got the same error"),
+  ]);
+  assert.equal(await readQueueReply(handle), null, "the person spoke, so the question no longer waits");
+});
+
+test("readQueueReply lets an assistant reply that writes [Error] without the host space end the wait", async () => {
+  const handle = queueReadHandle("idle", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "[Error]: the tool printed a failure", FIRST + 1000),
+  ]);
+  assert.equal(await readQueueReply(handle), null, "the model's own reply still ends the wait");
+});
 
 function fixture(t, options = {}) {
   const state = { rows: [blue, amber], unchecked: [], directoryPartial: false, failure: false, pages: new Map([
@@ -127,7 +172,7 @@ function queueFocusProbe(q, document = { visibilityState: "visible", activeEleme
   const focused = [];
   const attach = (tree, title, visibility = {}) => {
     const card = q.one("option-card", tree);
-    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send)$/.test(node.props.testID ?? "")).map(({ props }) => {
+    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send|stopped-confirm-send|limit-send-anyway)$/.test(node.props.testID ?? "")).map(({ props }) => {
       const id = props.testID;
       const element = {
         getAttribute: name => name === "data-testid" ? id : null,
@@ -411,6 +456,198 @@ test("an archive event on the bound handle rechecks and advances without sending
   await q.settle();
   assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
   assert.deepEqual(q.sends, []);
+});
+
+test("a failed turn's system-error row still opens the stopped row's question card", async t => {
+  // The server now keeps the row; this walks the card read with the same page shape the
+  // host writes, so the queue's row, warning and card are all exercised together.
+  const q = fixture(t, { compact: false, agents: { amber: { status: "error" } } });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  q.state.pages.set("amber", page("amber", [
+    assistant(FIRST),
+    entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", FIRST + 1000),
+  ], { agent: { id: "amber", status: "error", lastUserMessageAt: new Date(FIRST).toISOString() } }));
+  await q.settle();
+  assert.match(q.h.text(q.listRows()[0]), /Agent stopped/);
+  assert.ok(q.one("option-card"), "the waiting card is still open");
+  assert.match(q.h.text(q.one("option-question-stem")), /Which plan\?/);
+});
+
+test("a stopped agent is named on the row and the card, and Send asks once before sending", async t => {
+  const opened = [];
+  const q = fixture(t, { compact: false, agents: { amber: { status: "error" } }, navigation: { openAgent: target => opened.push(target) } });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  assert.match(q.h.text(q.listRows()[0]), /Agent stopped/);
+  const notice = q.one("answer-queue-agent-stopped");
+  assert.ok(notice, "the card names the stopped agent");
+  assert.match(q.h.text(notice), /This agent stopped before you answered\. The answer may not be delivered\./);
+  q.press("answer-queue-open-agent");
+  assert.deepEqual(opened, [{ agentId: "amber", serverId: "host" }]);
+
+  q.press("option-row-A");
+  const send = q.one("option-send");
+  assert.equal(send.props.disabled, false, "a stopped agent never disables the answer");
+  assert.equal(q.h.text(send), "Answer anyway");
+  q.press("option-send");
+  assert.deepEqual(q.sends, [], "the first press only asks");
+  assert.ok(q.one("option-stopped-confirm"), "the confirmation replaces nothing and appears in place");
+  assert.match(q.h.text(q.one("option-stopped-confirm-text")), /Send the answer anyway\?/);
+  q.press("option-stopped-confirm-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]], "the confirmed answer keeps the ordinary message");
+});
+
+test("a closed conversation is named as closed and keeps the same confirmation", async t => {
+  const q = fixture(t, { compact: false, agents: { amber: { status: "closed" } } });
+  q.state.rows = [{ ...amber, status: "closed" }, blue];
+  await q.settle();
+  assert.match(q.h.text(q.listRows()[0]), /Conversation closed/);
+  assert.match(q.h.text(q.one("answer-queue-agent-stopped")), /stopped before you answered/);
+  q.press("option-row-A");
+  assert.equal(q.h.text(q.one("option-send")), "Answer anyway");
+  q.press("option-send");
+  assert.deepEqual(q.sends, []);
+  assert.ok(q.one("option-stopped-confirm"));
+});
+
+for (const status of ["idle", "initializing"]) {
+  test(`a ${status} agent keeps the ordinary Send and sends on the first press`, async t => {
+    const q = fixture(t, { compact: false, agents: { amber: { status } } });
+    q.state.rows = [{ ...amber, status }, blue];
+    await q.settle();
+    assert.doesNotMatch(q.h.text(q.listRows()[0]), /Agent stopped|Conversation closed/);
+    assert.equal(q.one("answer-queue-agent-stopped"), undefined);
+    q.press("option-row-A");
+    assert.equal(q.h.text(q.one("option-send")), "Send to Amber conversation");
+    q.press("option-send");
+    await q.settle();
+    assert.deepEqual(q.sends, [["amber", "1A"]]);
+  });
+}
+
+test("a row without a status and no live snapshot keeps today's card", async t => {
+  const q = fixture(t, { compact: false });
+  await q.settle();
+  assert.doesNotMatch(q.h.text(q.listRows()[0]), /Agent stopped|Conversation closed/);
+  assert.equal(q.one("answer-queue-agent-stopped"), undefined);
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
+test("a recovered agent clears the warning and a pending confirmation", async t => {
+  const agents = { amber: { status: "error" } };
+  const q = fixture(t, { compact: false, agents });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send");
+  assert.ok(q.one("option-stopped-confirm"));
+  agents.amber.status = "idle";
+  q.updateAgent({ id: "amber", status: "idle" });
+  await q.settle();
+  assert.equal(q.one("option-stopped-confirm"), undefined);
+  assert.equal(q.one("answer-queue-agent-stopped"), undefined);
+  assert.doesNotMatch(q.h.text(q.listRows()[0]), /Agent stopped/);
+  assert.equal(q.h.text(q.one("option-send")), "Send to Amber conversation");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
+test("a live error appears on the open card and on its row", async t => {
+  const agents = { amber: { status: "idle" } };
+  const q = fixture(t, { compact: false, agents });
+  q.state.rows = [{ ...amber, status: "idle" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  assert.equal(q.one("answer-queue-agent-stopped"), undefined);
+  agents.amber.status = "error";
+  q.updateAgent({ id: "amber", status: "error" });
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-agent-stopped")), /stopped before you answered/);
+  assert.match(q.h.text(q.listRows()[0]), /Agent stopped/);
+  assert.equal(q.h.text(q.one("option-send")), "Answer anyway");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, []);
+  assert.ok(q.one("option-stopped-confirm"));
+});
+
+test("an archived conversation keeps the archived label even when its status is error", async t => {
+  const q = fixture(t, { agents: { amber: { status: "error" } } });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  const agent = { id: "amber", status: "error", archivedAt: new Date(NOW).toISOString() };
+  q.state.pages.set("amber", page("amber", [assistant(FIRST)], { agent }));
+  q.updateAgent(agent);
+  const send = q.one("option-send");
+  assert.equal(send.props.disabled, true);
+  assert.equal(q.h.text(send), "Conversation archived");
+  assert.notEqual(q.h.text(send), "Answer anyway");
+  assert.equal(q.one("answer-queue-agent-stopped"), undefined, "the archive label is not doubled");
+});
+
+test("a partial answer on a stopped agent asks once and sends the same partial text", async t => {
+  const q = fixture(t, { compact: false, agents: { amber: { status: "error" } }, reply: two });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send-answered");
+  assert.deepEqual(q.sends, []);
+  assert.ok(q.one("option-stopped-confirm"));
+  q.press("option-stopped-confirm-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
+test("an over-cap answer on a stopped agent clears both gates and keeps the same text", async t => {
+  const q = fixture(t, { compact: false, agents: { amber: { status: "error" } }, reply: cappedMulti });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-row-B");
+  q.press("option-row-C");
+  q.press("option-send");
+  assert.deepEqual(q.sends, [], "the stopped gate asks before the cap warning");
+  assert.ok(q.one("option-stopped-confirm"));
+  assert.equal(q.one("option-multi-limit-over"), undefined, "the cap warning waits behind the stopped gate");
+  q.press("option-stopped-confirm-send");
+  assert.deepEqual(q.sends, [], "the cap still needs its own answer");
+  assert.equal(q.one("option-stopped-confirm"), undefined);
+  assert.equal(q.h.text(q.one("option-multi-limit-over")), "The question asks for at most 2; 3 are selected.");
+  q.press("option-limit-send-anyway");
+  assert.equal(q.h.text(q.one("option-limit-confirm-text")), "Send more than the limit?");
+  q.press("option-limit-confirm");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A,B,C"]], "the confirmed text is exactly what the card held");
+});
+
+test("the stopped confirmation hands keyboard focus to its own Send anyway", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const q = fixture(t, { compact: false, platform: "web", agents: { amber: { status: "error" } }, reply: cappedMulti });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  const probe = queueFocusProbe(q);
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  q.press("option-row-A");
+  q.press("option-row-B");
+  q.press("option-row-C");
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  probe.focused.length = 0;
+  q.press("option-send");
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  assert.deepEqual(probe.focused.map(([, id]) => id), ["option-stopped-confirm-send"]);
+  probe.focused.length = 0;
+  q.press("option-stopped-confirm-send");
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  assert.deepEqual(probe.focused.map(([, id]) => id), ["option-limit-send-anyway"]);
 });
 
 test("a refreshed replacement at the same timestamp gets a fresh card, not the old selections", async t => {
@@ -979,6 +1216,93 @@ test("Answer queue rows show question titles as plain text", async t => {
   q.listRows().forEach((row, index) => assert.ok(row.props.accessibilityLabel.endsWith(expected[index])));
 });
 
+const childRow = (title, agentId = "lead") => ({ ...amber, parent: { agentId, title } });
+const detailOf = (q, row) => q.h.nodes(row, node => node.type === "Text").at(-1).props.children;
+
+test("a child's queue row names its lead before the first question and a root row keeps the workspace line", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const workspaces = new Map([[JSON.stringify(["host", "shop"]), { title: "shop" }]]);
+  const q = fixture(t, { compact: false, height: 800, workspaces });
+  q.state.rows = [
+    { ...childRow("API migration"), workspaceId: "shop" },
+    { ...blue, workspaceId: "shop" },
+  ];
+  await q.settle();
+  const [child, root] = q.listRows();
+  assert.equal(detailOf(q, child), "Sub-agent of API migration · Which plan?");
+  assert.equal(detailOf(q, root), "shop · Which plan?");
+  assert.equal(q.h.nodes(child, node => node.type === "Text").at(-1).props.numberOfLines, 1);
+  assert.ok(child.props.accessibilityLabel.endsWith("Sub-agent of API migration · Which plan?"));
+  assert.ok(root.props.accessibilityLabel.endsWith("shop · Which plan?"));
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title], "the wait order and row titles are unchanged");
+});
+
+test("the active card shows the lead above the child title and still sends to the child", async t => {
+  const q = fixture(t);
+  q.state.rows = [childRow("API migration"), blue];
+  await q.settle();
+  const line = q.one("answer-queue-parent");
+  assert.equal(q.h.text(line), "Sub-agent of API migration");
+  assert.equal(line.props.numberOfLines, 1);
+  const texts = q.h.nodes(q.one("answer-queue-active"), node => node.type === "Text");
+  assert.deepEqual(texts.slice(0, 2).map(node => node.props.children),
+    ["Sub-agent of API migration", amber.title], "the grey line sits above the card title");
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+  assert.doesNotMatch(q.h.text(q.one("option-send")), /API migration/);
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+  assert.equal(q.h.text(q.one("answer-queue-receipt")), "Sent to Amber conversation");
+});
+
+test("a root card draws no sub-agent line", async t => {
+  const q = fixture(t, { compact: false });
+  await q.settle();
+  assert.equal(q.one("answer-queue-parent"), undefined);
+  assert.doesNotMatch(q.h.text(q.one("answer-queue-active")), /Sub-agent of/);
+  assert.equal(detailOf(q, q.listRows()[0]), "Which plan?");
+});
+
+for (const [label, title] of [["no title", null], ["an empty title", ""], ["a blank title", "   "]]) {
+  test(`a child with ${label} on its lead falls back to Untitled conversation`, async t => {
+    const q = fixture(t, { compact: false });
+    q.state.rows = [childRow(title), blue];
+    await q.settle();
+    assert.equal(q.h.text(q.one("answer-queue-parent")), "Sub-agent of Untitled conversation");
+    assert.equal(detailOf(q, q.listRows()[0]), "Sub-agent of Untitled conversation · Which plan?");
+  });
+}
+
+for (const [label, title, shown] of [
+  ["a Latin name", "API migration for the shop rewrite and the legacy checkout", "API migration for the sh…"],
+  ["a Han name", "接口迁移和旧结算流程的缓存选择", "接口迁移和旧结算流程的缓…"],
+  ["a name that exactly fits", "API migration for the sh", "API migration for the sh"],
+]) {
+  test(`a long ${label} is cut on the row only when it must be, and the first question still shows`, async t => {
+    const q = fixture(t, { compact: false });
+    q.state.rows = [childRow(title), blue];
+    await q.settle();
+    const detail = detailOf(q, q.listRows()[0]);
+    assert.equal(detail, `Sub-agent of ${shown} · Which plan?`);
+    assert.equal(q.h.text(q.one("answer-queue-parent")), `Sub-agent of ${title}`,
+      "the full name still fits the card's own line");
+  });
+}
+
+// This harness models only the direct parent the server sends in `row.parent`
+// (`{ agentId, title }`); a grandparent chain cannot be built here, so the name
+// checks what it can: one parent name, not a chain.
+test("a child's row names only its nearest parent, never an ancestor chain", async t => {
+  const q = fixture(t, { compact: false });
+  q.state.rows = [childRow("Routes", "lead-2"), blue];
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-parent")), "Sub-agent of Routes");
+  const detail = detailOf(q, q.listRows()[0]);
+  assert.equal(detail, "Sub-agent of Routes · Which plan?");
+  assert.equal(detail.split("Sub-agent of").length - 1, 1);
+});
+
 test("the compact queue exposes Q3 directly and uses the jump dialog for longer cards", async t => {
   for (const count of [3, 5]) {
     const reply = Array.from({ length: count }, (_, i) => `${i + 1}) Plan ${i + 1}?\nA Ship\nB Wait`).join("\n\n") + "\n\nReply with one letter per question.";
@@ -1095,5 +1419,5 @@ test("the queue card asks before closing: the first press and Cancel keep it, Ye
   assert.equal(q.session.getOptionSessionAt("amber", FIRST), null, "only Yes closes the card");
   await q.settle();
   assert.deepEqual(q.rowTitles(), [blue.title], "the queue advances only after Yes");
-  assert.deepEqual(q.sends, []);
+  assert.deepEqual(q.sends, [], "closing a card never sends an answer");
 });

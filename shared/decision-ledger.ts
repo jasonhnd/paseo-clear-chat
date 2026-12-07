@@ -106,11 +106,18 @@ export interface DecisionRow {
   agentId: string;
   /**
    * The agent's working directory from the host snapshot (`PluginAgentSnapshot.cwd`). This is
-   * the project identity the "last time" hint matches on. Null when the caller had no
-   * snapshot; such a record never matches. Optional absence also marks records written
-   * before the field existed.
+   * the project identity the "last time" hint matched on before `projectRoot` existed. Null
+   * when the caller had no snapshot; such a record never matches. Optional absence also marks
+   * records written before the field existed.
    */
   project?: string | null;
+  /**
+   * The repository root of the conversation's workspace, when the host could resolve one
+   * (`server/workspace-roots.ts`). Every worktree of one git repository writes the same value,
+   * so their decisions are one project's. Absent on a non-git workspace and on every record
+   * written before this field existed; such a record matches only through its `project`.
+   */
+  projectRoot?: string | null;
   title: string | null;
   /** The host's message identity when the timeline carried one. */
   messageId: string | null;
@@ -138,9 +145,35 @@ export interface DecisionRow {
   text: string;
 }
 
+/** The answer a change replaced: what the card held before the person changed it. */
+export interface DecisionAnswerBefore {
+  letter: string;
+  /** Every letter of a multiple answer, first letter included. */
+  letters?: string[];
+  /** Milliseconds since the epoch of the replaced answer's message. */
+  at: number;
+}
+
+/** The change that replaced this answer: what the card holds now, and when it was changed. */
+export interface DecisionAnswerAfter extends DecisionAnswerBefore {
+  /** The key of the decision that replaced this one. */
+  key: string;
+}
+
 export interface DecisionRecord extends DecisionRow {
   /** Stable identity: conversation, message and question number. Never the text. */
   key: string;
+  /**
+   * The key of the decision this message changed (`Change answer`). Absent on ordinary
+   * answers and on records written before this field existed. A record that carries it is
+   * the later half of a change: readers that show only the last answer hide the record named
+   * here, inside the same week or the same project, and never rewrite either one.
+   */
+  supersedes?: string;
+  /** The answer `supersedes` named, kept for display (`changed from B · Tue`). */
+  changedFrom?: DecisionAnswerBefore;
+  /** Set on the answer a later change replaced; the day view names the change with it. */
+  supersededBy?: DecisionAnswerAfter;
   /** The timeline carried a card-send client ID separately from its own message ID. */
   cardSent?: true;
   /** A host turn whose opener is this message, when the lifecycle hooks observed it. */
@@ -160,6 +193,8 @@ export interface ExchangeInput {
   agentId: string;
   /** The agent's cwd from the host snapshot; the project identity for the recall hint. */
   project?: string | null;
+  /** The repository root of the agent's workspace; worktrees of one repository share it. */
+  projectRoot?: string | null;
   title: string | null;
   messageId: string | null;
 }
@@ -362,6 +397,7 @@ function unmatchedWithoutCard(parsed: ParsedAnswer, input: ExchangeInput): Decis
       at: input.at,
       agentId: input.agentId,
       project: input.project ?? null,
+      ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
       title: input.title,
       messageId: input.messageId,
       question: part.number,
@@ -632,6 +668,7 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
     at: input.at,
     agentId: input.agentId,
     project: input.project ?? null,
+    ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
     title: input.title,
     messageId: input.messageId,
     question: part.question,

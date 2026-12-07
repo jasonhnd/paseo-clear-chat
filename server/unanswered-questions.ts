@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { isSystemEnvelope } from "../shared/envelope";
+import { isHostAssistantNotice } from "../shared/envelope";
 import { approvalParentPlacement, pendingApprovalFrom, type PendingApprovalRow } from "../shared/pending-approvals";
 import { previewQuestionOptions, type QuestionOptionPreview } from "../shared/question-notifications";
 import {
@@ -362,12 +362,12 @@ function pageFingerprint(page: Page, replyText: string | null): Fingerprint {
   };
 }
 
-/** The last assistant text on the page, ignoring host system envelopes. */
+/** The last assistant text on the page, ignoring host envelopes and host error notices. */
 function lastAssistantText(page: Page): string | null {
   for (let index = page.entries.length - 1; index >= 0; index -= 1) {
     const item = page.entries[index]!.item;
     if (item.type !== "assistant_message" || typeof item.text !== "string") continue;
-    if (isSystemEnvelope(item.text)) continue;
+    if (isHostAssistantNotice(item.text)) continue;
     return item.text;
   }
   return null;
@@ -952,6 +952,9 @@ export async function scanUnansweredQuestions(
           lastUserMessageAt: conversation.lastUserMessageAt ?? null,
           workspaceId: conversation.workspaceId ?? null,
           ...children.get(conversation.id),
+          // `error` and `closed` let the queue warn before the reader answers; the scan
+          // still treats them as finished turns, so the row is unchanged otherwise.
+          status: conversation.status ?? null,
           ...(conversation.createdAt !== undefined ? { createdAt: conversation.createdAt } : {}),
         },
       });
@@ -1099,6 +1102,8 @@ export function registerUnansweredQuestions(
           // Rule 13: the unanswered list's "No more reminders today" needs the workspace id.
           workspaceId: row.workspaceId ?? null,
           ...(row.parent ? { parent: row.parent, conversationWorkspaceId: row.conversationWorkspaceId } : {}),
+          // A scan-time `error` or `closed` reaches the queue as a warning; never dropped.
+          status: row.status ?? null,
         })),
         unchecked: scan.unchecked,
         permissions: scan.approvals?.rows,
