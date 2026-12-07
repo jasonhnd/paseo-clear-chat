@@ -83,11 +83,12 @@ export function DecisionCard({
   const letters = decisionLetterLabel(decision);
   const outcome = outcomeLine(decision.outcome, t);
   // A change names the answer it replaced; the replaced answer names the change. Both stay
-  // visible, so the week list can show only the last answer without erasing the first.
+  // visible, so the week list can show only the last answer without erasing the first. The
+  // weekday is the change's own day, as the design writes it (`changed from B · Tue`).
   const changedFrom = decision.changedFrom
     ? t("myMessages.decisions.changedFrom", {
       letter: decisionLetterLabel(decision.changedFrom),
-      day: weekdayOf(locale, decision.changedFrom.at),
+      day: weekdayOf(locale, decision.at),
     })
     : null;
   const supersededBy = decision.supersededBy

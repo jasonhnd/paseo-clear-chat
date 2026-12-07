@@ -163,7 +163,7 @@ export interface DecisionRecord extends DecisionRow {
    * here, inside the same week or the same project, and never rewrite either one.
    */
   supersedes?: string;
-  /** The answer `supersedes` named, kept for display (`changed from B · Mon`). */
+  /** The answer `supersedes` named, kept for display (`changed from B · Tue`). */
   changedFrom?: DecisionAnswerBefore;
   /** Set on the answer a later change replaced; the day view names the change with it. */
   supersededBy?: DecisionAnswerAfter;

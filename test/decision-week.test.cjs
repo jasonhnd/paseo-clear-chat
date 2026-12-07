@@ -301,7 +301,7 @@ test("the week view draws one row for a change and names the answer it replaced"
   assert.equal(h.text(one(tree, "my-messages-week-count")), "Decisions this week: 1",
     "the change is one decision, not two");
   const body = h.text(one(tree, "my-messages-decision-week"));
-  assert.ok(body.includes("changed from B · Mon"), body);
+  assert.ok(body.includes("changed from B · Tue"), body);
   assert.ok(body.includes("You chose C: Enterprise"), body);
   assert.equal(body.includes("You chose B: Pro"), false, "the replaced Monday row is not drawn");
   one(tree, "my-messages-week-copy-csv").props.onPress();

@@ -15,6 +15,7 @@ const rpcModule = tsModules.load(join(repositoryRoot, "server/history-rpc.ts"));
 const week = tsModules.load(join(repositoryRoot, "shared/decision-week.ts"));
 const project = tsModules.load(join(repositoryRoot, "shared/project-decisions.ts"));
 const rpcContracts = tsModules.load(join(repositoryRoot, "shared/history-rpc.ts"));
+const followupModule = tsModules.load(join(repositoryRoot, "shared/answer-followup.ts"));
 
 const PLAN = [
   "**1）Which plan?**",
@@ -342,7 +343,7 @@ test("the agent tool returns the last answer and names the one it replaced", () 
   assert.equal(selection.matched, 1);
   const text = project.formatProjectDecisions(selection, {});
   assert.ok(text.includes("C: Enterprise"), text);
-  assert.ok(text.includes("changed from B on Mon"), text);
+  assert.ok(text.includes("changed from B on Tue"), text);
   assert.equal(text.includes("Pro"), false, "the replaced answer is not shown");
   assert.equal(text.includes("newest 1 of 2"), false, "the count is the merged number");
 });
@@ -384,6 +385,140 @@ test("the agent tool does not merge two ordinary answers or guess from a number"
   assert.equal(selection.matched, 2);
 });
 
+/** The shape the project lookup reads; every field a real ledger row carries is optional there. */
+function toolRow(overrides = {}) {
+  return {
+    at: ANSWER_AT, agentId: "agent-a", project: "/work/alpha", question: 1, key: "key-b",
+    letter: "B", optionText: "Pro",
+    cardQuestion: {
+      text: "Which plan?",
+      options: [{ letter: "A", text: "Basic" }, { letter: "B", text: "Pro" }, { letter: "C", text: "Enterprise" }],
+    },
+    unmatched: false,
+    ...overrides,
+  };
+}
+
+function changeToolRow(overrides = {}) {
+  return toolRow({
+    at: LATER_AT, key: "key-c", letter: "C", optionText: "Enterprise",
+    supersedes: "key-b", changedFrom: { letter: "B", at: ANSWER_AT },
+    ...overrides,
+  });
+}
+
+test("the project lookup never hides another question, another conversation or a later answer", () => {
+  const cases = [
+    {
+      name: "another question",
+      target: toolRow(),
+      change: changeToolRow({ question: 2 }),
+      now: Date.UTC(2026, 11, 2, 0, 0),
+    },
+    {
+      name: "another conversation",
+      target: toolRow({ agentId: "agent-x" }),
+      change: changeToolRow(),
+      now: Date.UTC(2026, 11, 2, 0, 0),
+    },
+    {
+      name: "a later answer",
+      target: toolRow({ at: LATER_AT + 60_000 }),
+      change: changeToolRow({ changedFrom: { letter: "B", at: LATER_AT + 60_000 } }),
+      now: Date.UTC(2026, 11, 3, 0, 0),
+    },
+  ];
+  for (const entry of cases) {
+    const selection = project.selectProjectDecisions([entry.target, entry.change], {
+      project: "/work/alpha", now: entry.now,
+    });
+    assert.equal(selection.items.length, 2,
+      `${entry.name}: a bad pointer must not remove a decision that can be shown`);
+  }
+});
+
+test("a week pointer never hides another question, another conversation or a later answer", () => {
+  const monday = new Date(2026, 10, 30, 10).getTime();
+  const tuesday = new Date(2026, 11, 1, 9).getTime();
+  const wednesday = new Date(2026, 11, 2, 9).getTime();
+  const cases = [
+    {
+      name: "another question",
+      target: decision({ at: monday, key: "key-b" }),
+      change: decision({
+        at: tuesday, key: "key-c", question: 2, letter: "C", optionText: "Enterprise",
+        supersedes: "key-b", changedFrom: { letter: "B", at: monday },
+      }),
+      days: [MONDAY, TUESDAY],
+    },
+    {
+      name: "another conversation",
+      target: decision({ at: monday, key: "key-b", agentId: "agent-x" }),
+      change: decision({
+        at: tuesday, key: "key-c", letter: "C", optionText: "Enterprise",
+        supersedes: "key-b", changedFrom: { letter: "B", at: monday },
+      }),
+      days: [MONDAY, TUESDAY],
+    },
+    {
+      name: "a later answer",
+      target: decision({ at: wednesday, key: "key-b" }),
+      change: decision({
+        at: tuesday, key: "key-c", letter: "C", optionText: "Enterprise",
+        supersedes: "key-b", changedFrom: { letter: "B", at: wednesday },
+      }),
+      days: [TUESDAY, "2026-12-02"],
+    },
+  ];
+  for (const entry of cases) {
+    const groups = week.groupDecisionWeek([
+      { day: entry.days[0], decisions: [entry.target] },
+      { day: entry.days[1], decisions: [entry.change] },
+    ], day => day);
+    assert.equal(groups.reduce((total, group) => total + group.decisions.length, 0), 2,
+      `${entry.name}: a bad pointer must not remove a row from the week`);
+  }
+});
+
+test("a change row keeps its own terminal facts and the replaced row keeps its own", () => {
+  const followup = followupModule.readAnswerFollowup(`clear-chat-change:${CARD_AT}:facts`, "Change to: 1C");
+  assert.deepEqual(followup, { kind: "change", at: CARD_AT, body: "1C" });
+  const originalOutcome = {
+    turnId: "turn-b", kind: "completed", at: ANSWER_AT,
+    files: 1, filePaths: ["notes/b.md"], commands: 0, failed: 0, failedCommands: 0,
+  };
+  const changeOutcome = {
+    turnId: "turn-c", kind: "completed", at: LATER_AT,
+    files: 2, filePaths: ["notes/c.md", "notes/c2.md"], commands: 1, failed: 0, failedCommands: 0,
+  };
+  const rows = scanModule.decisionsOfConversation(
+    { id: "a", title: "Plan talk", cwd: "/work/alpha" },
+    [
+      { at: CARD_AT, seq: 1, kind: "assistant", text: PLAN, messageId: "card-facts" },
+      {
+        at: ANSWER_AT, seq: 2, kind: "user", text: "1B", messageId: "answer-facts",
+        cardSent: true, turnId: "turn-b", outcome: originalOutcome,
+      },
+      {
+        at: LATER_AT, seq: 3, kind: "user", text: "Change to: 1C", messageId: "change-facts",
+        followup, cardSent: true, turnId: "turn-c", outcome: changeOutcome,
+      },
+    ],
+    FROM, UNTIL,
+  );
+  const original = rows.find(row => row.messageId === "answer-facts");
+  const changed = rows.find(row => row.messageId === "change-facts");
+  assert.ok(original);
+  assert.ok(changed);
+  assert.equal(changed.cardSent, true);
+  assert.equal(changed.turnId, "turn-c");
+  assert.deepEqual(changed.outcome, changeOutcome);
+  assert.equal(original.cardSent, true, "the replaced row keeps its own card evidence");
+  assert.equal(original.turnId, "turn-b", "the change does not overwrite the replaced row's turn");
+  assert.deepEqual(original.outcome, originalOutcome, "the change does not overwrite the replaced row's outcome");
+  assert.equal(original.supersededBy.key, changed.key);
+});
+
 function tempHome(t) {
   const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-supersede-"));
   assert.equal(resolve(home).startsWith(`${repositoryRoot}${sep}`), false);
@@ -396,14 +531,24 @@ test("the archive keeps the change markers through a weaker rescan", async t => 
   const archive = new archiveModule.HistoryArchive({ home });
   const originalKey = archiveModule.decisionKey("a", "answer-1", ANSWER_AT, 1);
   const changeKey = archiveModule.decisionKey("a", "change-1", LATER_AT, 1);
+  const originalOutcome = {
+    turnId: "turn-b", kind: "completed", at: ANSWER_AT,
+    files: 1, filePaths: ["notes/b.md"], commands: 0, failed: 0, failedCommands: 0,
+  };
+  const changeOutcome = {
+    turnId: "turn-c", kind: "completed", at: LATER_AT,
+    files: 2, filePaths: ["notes/c.md", "notes/c2.md"], commands: 1, failed: 0, failedCommands: 0,
+  };
   const original = {
     key: originalKey, at: ANSWER_AT, agentId: "a", project: "/work/alpha", title: "Plan talk",
     messageId: "answer-1", question: 1, questionTitle: "Which plan?", letter: "B",
     optionText: "Pro", note: null, source: "card", unmatched: false, text: "1B",
+    cardSent: true, turnId: "turn-b", outcome: originalOutcome,
   };
   const changed = {
     ...original, key: changeKey, at: LATER_AT, messageId: "change-1", letter: "C",
     optionText: "Enterprise", text: "Change to: 1C",
+    cardSent: true, turnId: "turn-c", outcome: changeOutcome,
     supersedes: originalKey, changedFrom: { letter: "B", at: ANSWER_AT },
   };
   await archive.mergeDecisions([original, changed]);
@@ -411,15 +556,24 @@ test("the archive keeps the change markers through a weaker rescan", async t => 
   const storedChange = byKey(stored.decisions, changeKey);
   assert.equal(storedChange.supersedes, originalKey);
   assert.deepEqual(storedChange.changedFrom, { letter: "B", at: ANSWER_AT });
+  assert.equal(storedChange.cardSent, true, "the change row's card evidence is written");
+  assert.equal(storedChange.turnId, "turn-c");
+  assert.deepEqual(storedChange.outcome, changeOutcome);
 
   // A scan that could not reach the earlier answer writes the change without its marker.
   const weaker = { ...changed };
   delete weaker.supersedes;
   delete weaker.changedFrom;
+  delete weaker.cardSent;
+  delete weaker.turnId;
+  delete weaker.outcome;
   await archive.mergeDecisions([weaker]);
   const again = byKey((await archive.readDecisions()).decisions, changeKey);
   assert.equal(again.supersedes, originalKey, "the marker is evidence, not a lossy projection");
   assert.deepEqual(again.changedFrom, { letter: "B", at: ANSWER_AT });
+  assert.equal(again.cardSent, true, "a weaker rescan does not drop the card evidence");
+  assert.equal(again.turnId, "turn-c", "a weaker rescan does not drop the turn");
+  assert.deepEqual(again.outcome, changeOutcome, "a weaker rescan does not drop the outcome");
 });
 
 function hermesRoot(t) {
@@ -521,6 +675,50 @@ test("the day answer keeps Monday's row and names Tuesday's change", async t => 
   assert.deepEqual(tuesday.decisions[0].changedFrom, { letter: "B", at: ANSWER_AT });
 });
 
+test("the day answer and the week keep the change row's outcome and card evidence", async t => {
+  const home = tempHome(t);
+  const hermes = hermesRoot(t);
+  const handlers = new Map();
+  const archive = new archiveModule.HistoryArchive({ home });
+  const originalKey = archiveModule.decisionKey("a", "answer-1", ANSWER_AT, 1);
+  const changeKey = archiveModule.decisionKey("a", "change-1", LATER_AT, 1);
+  const changeOutcome = {
+    turnId: "turn-c", kind: "completed", at: LATER_AT,
+    files: 2, filePaths: ["notes/c.md", "notes/c2.md"], commands: 1, failed: 0, failedCommands: 0,
+  };
+  const original = {
+    key: originalKey, at: ANSWER_AT, agentId: "a", project: "/work/alpha", title: "Plan talk",
+    messageId: "answer-1", question: 1, questionTitle: "Which plan?", letter: "B",
+    optionText: "Pro", note: null, source: "card", unmatched: false, text: "1B",
+    cardSent: true, turnId: "turn-b",
+    outcome: {
+      turnId: "turn-b", kind: "completed", at: ANSWER_AT,
+      files: 1, filePaths: ["notes/b.md"], commands: 0, failed: 0, failedCommands: 0,
+    },
+  };
+  const changed = {
+    ...original, key: changeKey, at: LATER_AT, messageId: "change-1", letter: "C",
+    optionText: "Enterprise", text: "Change to: 1C", turnId: "turn-c", outcome: changeOutcome,
+    supersedes: originalKey, changedFrom: { letter: "B", at: ANSWER_AT },
+  };
+  await archive.mergeDecisions([original, changed]);
+  const registered = rpcModule.registerHistoryHandlers(
+    { handle(contract, handler) { handlers.set(contract.name, handler); } },
+    { root: hermes, home, archive, now: () => Date.UTC(2026, 11, 1, 11, 0), log: () => {} },
+  );
+  assert.equal(registered, true);
+  const tuesday = await handlers.get("history.day")({ day: "2026-12-01", timeZone: "Asia/Tokyo" }, { paseo: historyPaseo() });
+  assert.equal(tuesday.decisions.length, 1);
+  assert.equal(tuesday.decisions[0].letter, "C");
+  assert.equal(tuesday.decisions[0].cardSent, true, "the day answer keeps the change row's card evidence");
+  assert.deepEqual(tuesday.decisions[0].outcome, changeOutcome);
+  assert.equal(rpcContracts.historyDecisionSchema.safeParse(tuesday.decisions[0]).success, true);
+  const groups = week.groupDecisionWeek([{ day: "2026-12-01", decisions: tuesday.decisions }], day => day);
+  assert.equal(groups[0].decisions.length, 1);
+  assert.equal(groups[0].decisions[0].cardSent, true, "the week keeps the change row's card evidence");
+  assert.deepEqual(groups[0].decisions[0].outcome, changeOutcome);
+});
+
 function renderCard(t, row, locale = "en") {
   const h = createToolHarness("web", { locale });
   t.after(() => { h.unmount(); h.dispose(); });
@@ -542,14 +740,14 @@ test("the day card names the change on the replaced answer and the replaced answ
   assert.equal(original.one("my-messages-decision-changed-from"), undefined);
 
   const changed = renderCard(t, tuesday);
-  assert.equal(changed.h.text(changed.one("my-messages-decision-changed-from")), "changed from B · Mon");
+  assert.equal(changed.h.text(changed.one("my-messages-decision-changed-from")), "changed from B · Tue");
   assert.equal(changed.one("my-messages-decision-superseded"), undefined);
 });
 
 test("the change line is translated in every locale", t => {
   const { tuesday } = changedWeekRows();
   const zh = renderCard(t, tuesday, "zh-CN");
-  assert.equal(zh.h.text(zh.one("my-messages-decision-changed-from")), "由 B 改来 · 周一");
+  assert.equal(zh.h.text(zh.one("my-messages-decision-changed-from")), "由 B 改来 · 周二");
   const ja = renderCard(t, tuesday, "ja");
-  assert.equal(ja.h.text(ja.one("my-messages-decision-changed-from")), "B から変更 · 月");
+  assert.equal(ja.h.text(ja.one("my-messages-decision-changed-from")), "B から変更 · 火");
 });

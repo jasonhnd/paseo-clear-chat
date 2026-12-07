@@ -31,7 +31,7 @@ import { formatClock } from "./local-day";
  *    a later record's `supersedes` (or, when the reader did not carry keys, the same
  *    conversation, question and instant its `changedFrom` names) is left out of the list, the
  *    count and both exports, and the surviving row keeps `changedFrom` for the `changed from B
- *    · Mon` line. Only an explicit pointer hides a row; a repeated question number from an
+ *    · Tue` line. Only an explicit pointer hides a row; a repeated question number from an
  *    older record, or a change whose earlier answer is not in this week, stays as it was. The
  *    day view keeps the earlier row and marks it with `supersededBy`, so history is not erased.
  */

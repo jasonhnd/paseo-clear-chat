@@ -23,9 +23,10 @@ import { normalizeRecallText } from "./decision-recall";
  *    Rows are newest first; `limit` (1-50, default 20) caps the count on top of the window.
  * 6. A `Change answer` replaces an earlier decision, not adds a second one: inside the window
  *    the record named by the later record's `supersedes` is left out, and its line ends with
- *    `changed from B on Mon`. Only an explicit pointer moves a row; a repeated question
- *    number, an old record without a pointer or a change whose earlier answer is missing
- *    stays as a row of its own. The change row keeps its own `outcome` and `turnId`.
+ *    `changed from B on Tue`. Only an explicit pointer moves a row, and only when the earlier
+ *    record's conversation and question agree with the change; a repeated question number, an
+ *    old record without a pointer or a change whose earlier answer is missing stays as a row
+ *    of its own. The change row keeps its own `outcome` and `turnId`.
  * 7. `query` filters by normalized text: NFKC, one leading answer-number prefix removed, lower
  *    case, punctuation and whitespace stripped (`normalizeRecallText`), then substring. It
  *    matches the question, any option the question offers, or the chosen option text.
@@ -114,7 +115,7 @@ export interface ProjectDecisionItem {
 export interface ProjectDecisionSelection {
   /** The newest matches after the window, the query and the limit. */
   items: ProjectDecisionItem[];
-  /** Every ledger row naming this project, showable or not. */
+  /** Rows naming this project that a later change did not replace, showable or not. */
   totalForProject: number;
   /** Rows naming this project that carry a question and an option text. */
   usableForProject: number;
@@ -180,6 +181,9 @@ function supersededRows(rows: readonly ProjectDecisionRow[], project: string): S
       if (candidate && decisionLetterLabel(candidate) === decisionLetterLabel(row.changedFrom)) target = candidate;
     }
     if (!target || target === row) continue;
+    // A key is globally unique in a healthy ledger, but a hand-edited or damaged record can
+    // name another conversation's key. Only the same conversation may be hidden.
+    if (target.agentId === undefined || row.agentId === undefined || target.agentId !== row.agentId) continue;
     if (row.question === undefined || target.question !== row.question) continue;
     // An answer can only be replaced by a later one.
     if (target.at >= row.at) continue;
@@ -261,7 +265,7 @@ function clip(value: string, max: number): string {
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
-/** The weekday an earlier answer was sent, on the daemon's clock: the tool's one language. */
+/** The weekday the change was made, on the daemon's clock: the tool's one language. */
 function weekdayOf(at: number): string {
   const index = new Date(at).getDay();
   return WEEKDAYS[index] ?? "";
@@ -269,7 +273,7 @@ function weekdayOf(at: number): string {
 
 function lineFor(item: ProjectDecisionItem): string {
   const changed = item.changedFrom
-    ? ` | changed from ${decisionLetterLabel(item.changedFrom)} on ${weekdayOf(item.changedFrom.at)}`
+    ? ` | changed from ${decisionLetterLabel(item.changedFrom)} on ${weekdayOf(item.at)}`
     : "";
   return `${localDateKey(item.at)} | ${clip(item.question, FIELD_CHARACTERS)} | ${decisionLetterLabel(item)}: ${clip(item.optionText, FIELD_CHARACTERS)}${changed}`;
 }
