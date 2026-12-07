@@ -366,7 +366,14 @@
       "collapse": "未回答の質問を閉じる",
       "expand": "未回答の質問を開く",
       "snooze": "今日は再通知しない",
-      "snoozed": "今日は再通知しない（設定済み）"
+      "snoozed": "今日は再通知しない（設定済み）",
+      "snoozeMenuLabel": "通知の選択肢",
+      "snoozeOne": "この1件だけ",
+      "snoozeOneHint": "この返信のリマインダーだけを止める",
+      "snoozeWorkspace": "ワークスペース全体",
+      "snoozeWorkspaceHint": "このワークスペースの回答待ちすべてのリマインダーを止める",
+      "snoozedOne": "この返信は今日は再通知しない",
+      "snoozedWorkspace": "このワークスペースは今日は再通知しない"
     },
     "handoff": {
       "copy": "今日の引き継ぎをコピー",
