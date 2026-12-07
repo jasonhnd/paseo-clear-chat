@@ -13,8 +13,11 @@ import { messages } from "../messages";
 import {
   cancelQueueSendHold, getOptionSession, getOptionSessionAt, hasObservedHumanResponse, noteComposerAnswerStatus,
   optionSessionVersion, publishAssistantReply, resumeQueuedAnswer, subscribeOptionSession, useOptionSession, type GuardedOptionSender,
+  answerDraftKey,
 } from "../option-session";
-import { useEnhancerPreferences } from "../preferences";
+import {
+  answerDraftQuestionCount, areEnhancerPreferencesReady, subscribeEnhancerPreferences, useEnhancerPreferences,
+} from "../preferences";
 import type { Translate } from "../translation";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { plainCardText } from "./inline-card-markdown";
@@ -137,6 +140,11 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const [expanded, setExpanded] = React.useState(!layout.compact || !!params.agentId);
   const [changedTitle, setChangedTitle] = React.useState<string | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
+  // How many questions of each row already hold a stored draft. Counted when a scan
+  // lands or the draft cache becomes readable, never while rendering: rendering only
+  // reads this table.
+  const [draftCounts, setDraftCounts] = React.useState<Record<string, number>>({});
+  const draftCacheReady = React.useSyncExternalStore(subscribeEnhancerPreferences, areEnhancerPreferencesReady, areEnhancerPreferencesReady);
   const scanToken = React.useRef<object | null>(null);
   const unchecked = React.useRef<string[]>([]);
   const root = React.useRef<HTMLElement | null>(null);
@@ -156,6 +164,19 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     });
   }, []);
   React.useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
+  // A scan replaces the rows, and a draft cache that was not ready may answer now: both
+  // re-read every visible row's mark once. Nothing here polls, and a failed read only
+  // leaves that row unmarked.
+  React.useEffect(() => {
+    const counts: Record<string, number> = {};
+    for (const row of list.rows) {
+      try {
+        const done = answerDraftQuestionCount(answerDraftKey(row.agentId, row.askedAt), row.questionCount, row.replyText);
+        if (done !== null) counts[rowKey(row)] = done;
+      } catch { /* an unreadable draft is no mark; the row itself stays usable */ }
+    }
+    setDraftCounts(counts);
+  }, [list.rows, draftCacheReady]);
 
   const refresh = React.useCallback(async () => {
     if (scanToken.current) return;
@@ -361,7 +382,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         {answeringNotification ? t("answerQueue.notification", { title: titleFor(active) }) : t("answerQueue.notificationAnswered")}
       </Text> : null}
       {expanded && rows.length > 0 ? <QueueRows rows={rows} activeKey={activeKey} disabled={locked || landing}
-        hostId={host.id} t={t} tokens={tokens} titleFor={titleFor} pick={pick} /> : null}
+        draftCounts={draftCounts} hostId={host.id} t={t} tokens={tokens} titleFor={titleFor} pick={pick} /> : null}
       {Platform.OS === "web" && active && verifiedRow === active && !locked ? <Text testID="answer-queue-keyboard-hint" style={muted}>
         {t("answerQueue.keyboardHint")}
       </Text> : null}
@@ -471,10 +492,11 @@ function WorkspaceEmpty({ hostId, workspaceId, t, tokens, onSeeAll }: {
   </View>;
 }
 
-function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pick }: {
+function QueueRows({ rows, activeKey, disabled, draftCounts, hostId, t, tokens, titleFor, pick }: {
   rows: UnansweredQuestionRow[];
   activeKey: string | null;
   disabled: boolean;
+  draftCounts: Record<string, number>;
   hostId: string;
   t: Translate;
   tokens: ExtendedThemeTokens;
@@ -511,7 +533,7 @@ function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pic
     {rows.map(row => {
       const key = rowKey(row);
       return <QueueRow key={key} row={row} title={titleFor(row)} hostId={hostId} selected={key === activeKey}
-        disabled={disabled} now={now} tokens={tokens} t={t} onPress={() => pick(row)}
+        draftCount={draftCounts[key]} disabled={disabled} now={now} tokens={tokens} t={t} onPress={() => pick(row)}
         onLayout={event => {
           positions.current.set(key, event.nativeEvent.layout);
           if (key === activeKey) revealActive();
@@ -520,12 +542,13 @@ function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pic
   </ScrollView>;
 }
 
-function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPress, onLayout }: {
+function QueueRow({ row, title, hostId, selected, disabled, draftCount, now, t, tokens, onPress, onLayout }: {
   row: UnansweredQuestionRow;
   title: string;
   hostId: string;
   selected: boolean;
   disabled: boolean;
+  draftCount: number | undefined;
   now: number;
   t: Translate;
   tokens: ExtendedThemeTokens;
@@ -549,7 +572,10 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
   const stop = unansweredAgentStop(row.status);
   const stopWord = stop === "stopped" ? t("answerQueue.agentStopped")
     : stop === "closed" ? t("answerQueue.agentClosed") : null;
-  const summary = [count, formatWaitText(t, row.askedAt, now, true), stopWord].filter(Boolean).join(" · ");
+  // A stored draft marks its row with how many questions already hold an answer; the
+  // sentence carries no letter, so the list never spells out what was chosen.
+  const draftMark = draftCount === undefined ? null : t("answerQueue.draftCount", { done: draftCount, total: row.questionCount });
+  const summary = [count, draftMark, formatWaitText(t, row.askedAt, now, true), stopWord].filter(Boolean).join(" · ");
   const muted = { color: tokens.foregroundMuted, fontSize: tokens.fs(13), fontFamily: tokens.fontUi };
   return <Pressable testID="answer-queue-row" accessibilityRole="button" accessibilityState={{ selected, disabled }}
     accessibilityLabel={[title, summary, detail].filter(Boolean).join(", ")}

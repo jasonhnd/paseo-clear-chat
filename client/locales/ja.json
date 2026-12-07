@@ -30,6 +30,7 @@
     "allSkipped": "{{count}} 件の質問をスキップしました",
     "oneSkipped": "1 件の質問をスキップしました",
     "restart": "もう一度確認",
+    "draftCount": "下書き · {{done}}/{{total}}",
     "notification": "通知から：{{title}} · 回答中",
     "notificationAnswered": "通知の質問はすでに回答済みです",
     "waitLessThanMinute": "1 分未満",
