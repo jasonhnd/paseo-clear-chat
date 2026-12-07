@@ -168,16 +168,19 @@ test("the preview shares the detail line's single line and follows it", async t 
   assert.equal(lines.length, 3, "the row keeps its two existing lines");
 });
 
-test("a narrow window keeps the title and the wait time on the row", async t => {
-  const q = fixture(t, baseRows(), basePages(), { width: 390 });
+// This renderer has no text layout or ellipsis: it can pin the row's structure and
+// single-line texts, not what a 390-wide window cuts first. The narrow-window order
+// (title and wait time stay, the preview is lost first) stays a real-page check.
+test("the row keeps its two-line structure with every text on one line", async t => {
+  const q = fixture(t, baseRows(), basePages());
   await q.settle();
   const row = q.rowById("b-valid");
   const lines = q.lines(row);
-  assert.equal(lines[0], "b-valid", "the title stays");
-  assert.match(lines[1], /^1 question · /, "the wait time stays");
+  assert.equal(lines[0], "b-valid", "the title keeps its own line");
+  assert.match(lines[1], /^1 question · /, "the wait time shares the title line");
   assert.equal(lines[2], "Which plan? · A Alpha · B Beta");
   const nodes = q.h.nodes(row, node => node.type === "Text");
-  assert.deepEqual(nodes.map(node => node.props.numberOfLines), [1, 1, 1]);
+  assert.deepEqual(nodes.map(node => node.props.numberOfLines), [1, 1, 1], "each text stays on one line");
   assert.equal(row.props.children.length, 2, "the row keeps the first line and the detail line");
 });
 
