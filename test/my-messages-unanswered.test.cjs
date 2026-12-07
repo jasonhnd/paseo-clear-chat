@@ -1702,7 +1702,7 @@ test("a parent below the preview limit is not repeated as a heading when the lis
   assert.equal(fixture.one(tree, "my-messages-unanswered-parent"), undefined);
 });
 
-test("a row with a workspace offers No more reminders today and stores the local day", async t => {
+test("a row with a workspace offers a menu whose second choice stores the whole workspace", async t => {
   const fixture = screenFixture(t, {
     unanswered: async () => unansweredResult([{ ...screenRow(0), workspaceId: "ws-1" }]),
   });
@@ -1710,13 +1710,62 @@ test("a row with a workspace offers No more reminders today and stores the local
   const snooze = fixture.one(tree, "my-messages-unanswered-snooze");
   assert.ok(snooze, "the workspace row can be snoozed");
   assert.ok(fixture.h.text(snooze).includes("No more reminders today"));
-  snooze.props.onPress();
+  snooze.props.onPress({ stopPropagation() {} });
+  tree = fixture.draw();
+  assert.ok(fixture.one(tree, "my-messages-unanswered-snooze-menu"), "the press opens the menu");
+  fixture.one(tree, "my-messages-unanswered-snooze-workspace").props.onPress({ stopPropagation() {} });
   await flush();
   tree = fixture.draw();
   const after = fixture.one(tree, "my-messages-unanswered-snooze");
-  assert.ok(fixture.h.text(after).includes("Reminders off for today"));
+  assert.ok(fixture.h.text(after).includes("No more reminders for this workspace today"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-snooze-menu"), undefined, "the menu closes");
   assert.deepEqual(fixture.h.preferences.questionNudgeSnoozes,
     [{ workspaceId: "ws-1", day: dayKey() }]);
+  assert.equal(fixture.h.preferences.questionNudgeReplySnoozes, undefined,
+    "the whole-workspace choice does not write a reply snooze");
+});
+
+test("the snooze menu puts Only this one first and stores exactly that reply", async t => {
+  const row = { ...screenRow(0), workspaceId: "ws-1" };
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([row]) });
+  let tree = await readyScreen(fixture);
+  fixture.one(tree, "my-messages-unanswered-snooze").props.onPress({ stopPropagation() {} });
+  tree = fixture.draw();
+  const menu = fixture.one(tree, "my-messages-unanswered-snooze-menu");
+  assert.ok(menu);
+  const text = fixture.h.text(menu);
+  assert.ok(text.includes("Only this one"));
+  assert.ok(text.includes("Whole workspace"));
+  assert.ok(text.indexOf("Only this one") < text.indexOf("Whole workspace"),
+    "Only this one is the first, default choice");
+  fixture.one(tree, "my-messages-unanswered-snooze-one").props.onPress({ stopPropagation() {} });
+  await flush();
+  tree = fixture.draw();
+  assert.deepEqual(fixture.h.preferences.questionNudgeReplySnoozes,
+    [{ agentId: row.agentId, askedAt: row.askedAt, day: dayKey() }]);
+  assert.equal(fixture.h.preferences.questionNudgeSnoozes, undefined,
+    "the reply choice does not mute the workspace");
+  assert.ok(fixture.h.text(fixture.one(tree, "my-messages-unanswered-snooze"))
+    .includes("No more reminders for this reply today"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-snooze-menu"), undefined, "the menu closes");
+});
+
+test("snoozing one reply leaves the other waiting row in the same workspace actionable", async t => {
+  const older = { ...screenRow(1), workspaceId: "ws-1" };
+  const newer = { ...screenRow(0), workspaceId: "ws-1" };
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([older, newer]) });
+  let tree = await readyScreen(fixture);
+  const buttons = fixture.all(tree, "my-messages-unanswered-snooze");
+  assert.equal(buttons.length, 2);
+  buttons[0].props.onPress({ stopPropagation() {} });
+  tree = fixture.draw();
+  fixture.one(tree, "my-messages-unanswered-snooze-one").props.onPress({ stopPropagation() {} });
+  await flush();
+  tree = fixture.draw();
+  const labels = fixture.all(tree, "my-messages-unanswered-snooze").map(node => fixture.h.text(node));
+  assert.match(labels[0], /No more reminders for this reply today/);
+  assert.match(labels[1], /No more reminders today/);
+  assert.doesNotMatch(labels[1], /this reply today/, "the other row is not marked as snoozed");
 });
 
 test("a row without a workspace has no snooze control", async t => {
@@ -1887,7 +1936,8 @@ test("snoozing a workspace moves it behind the preview without changing either b
   assert.deepEqual(counts(), [6, 1], "a question and approval from the same conversation count once");
   assert.deepEqual(waitingNames(fixture, tree).slice(0, 2), ["Oldest approval", "Conversation 5"]);
 
-  fixture.one(fixture.draw(), "my-messages-unanswered-snooze").props.onPress();
+  fixture.one(fixture.draw(), "my-messages-unanswered-snooze").props.onPress({ stopPropagation() {} });
+  fixture.one(fixture.draw(), "my-messages-unanswered-snooze-workspace").props.onPress({ stopPropagation() {} });
   tree = fixture.draw();
   assert.deepEqual(waitingNames(fixture, tree), [
     "Conversation 4", "Conversation 3", "Conversation 2", "Conversation 1", "Conversation 0",
@@ -1896,7 +1946,8 @@ test("snoozing a workspace moves it behind the preview without changing either b
   fixture.one(tree, "my-messages-unanswered-more").props.onPress();
   tree = fixture.draw();
   assert.deepEqual(waitingNames(fixture, tree).slice(-2), ["Oldest approval", "Conversation 5"]);
-  assert.equal(fixture.all(tree, "my-messages-unanswered-snooze").at(-1).props.disabled, true);
+  assert.match(fixture.h.text(fixture.all(tree, "my-messages-unanswered-snooze").at(-1)),
+    /No more reminders for this workspace today/);
   assert.deepEqual(counts(), [6, 1]);
 });
 
@@ -1915,7 +1966,8 @@ test("the waiting list restores the wait order when today's snooze crosses local
   fixture.timers.scheduled.at(-1).callback();
   tree = fixture.draw();
   assert.deepEqual(waitingNames(fixture, tree), ["Conversation 1", "Conversation 0"]);
-  assert.equal(fixture.one(tree, "my-messages-unanswered-snooze").props.disabled, false);
+  assert.match(fixture.h.text(fixture.one(tree, "my-messages-unanswered-snooze")),
+    /No more reminders today/, "the row is actionable again after local midnight");
 });
 
 test("the header folds the block without touching the calendar", async t => {

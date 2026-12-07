@@ -1283,6 +1283,7 @@ test("rule 8: a missing value is on, only false turns it off", () => {
       quietStart: null,
       quietEnd: null,
       snoozes: [],
+      replySnoozes: [],
     },
   );
   assert.equal(server.questionNotificationSettings({ showQuestionNotifications: false }).enabled, false);

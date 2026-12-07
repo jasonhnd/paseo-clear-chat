@@ -76,6 +76,12 @@ export const preferenceOverridesSchema = z.object({
     workspaceId: z.string().min(1),
     day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   })).max(100).optional(),
+  /** Replies muted for the rest of one local day, keyed by conversation and reply instant. */
+  questionNudgeReplySnoozes: z.array(z.object({
+    agentId: z.string().min(1),
+    askedAt: z.number().finite(),
+    day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  })).max(100).optional(),
   showJumpChips: z.boolean().optional(),
   keepItemLineBreaks: z.boolean().optional(),
   dismissedOptionReplies: z.array(z.object({ agentId: z.string(), at: z.number().finite() })).max(100).optional(),

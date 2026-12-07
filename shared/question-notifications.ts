@@ -244,12 +244,21 @@
  *     is not sent while the local clock is inside the window (a window that starts after it
  *     ends crosses midnight). The first notification is not affected. When the window ends,
  *     nothing is replayed: the next scan that finds a due reminder applies the normal batching.
- *     Snooze: the unanswered list offers "No more reminders today" per row. Tapping it stores
- *     `preferences.questionNudgeSnoozes` as `{ workspaceId, day }` for the local date; the
- *     daemon suppresses reminders in that workspace while the day matches, and the entry
- *     stops matching after local midnight. The first question notification is not affected:
- *     a new waiting question in a snoozed workspace is still announced, and only its
- *     reminder ladder is held. The button lives in the list because
+ *     Snooze: the unanswered list offers "No more reminders today" per row. Tapping it first
+ *     opens a two-choice menu. "Only this one" (the first, default choice) stores
+ *     `preferences.questionNudgeReplySnoozes` as `{ agentId, askedAt, day }`: the row's
+ *     conversation, the reply's page instant and the local date. The daemon holds reminders
+ *     for that reply while the day matches, so a newer reply in the same conversation (a new
+ *     `askedAt`) is reminded normally; a host rewrite of `askedAt` also stops the match, which
+ *     is accepted because the key follows the row. "Whole workspace" keeps the earlier
+ *     behavior: `preferences.questionNudgeSnoozes` as `{ workspaceId, day }` holds every
+ *     reminder in that workspace for the local day. The scan checks the reply list first and
+ *     then the workspace list; only a row in neither is reminded. Both lists are bounded at
+ *     100 entries, oldest first, and an entry stops matching after local midnight. A client
+ *     from before this change does not know the reply list: the settings schema drops the
+ *     unknown key, so it behaves as if no reply were snoozed instead of failing. The first
+ *     question notification is not affected by either list: a new waiting question is still
+ *     announced, and only its reminder ladder is held. The button lives in the list because
  *     `client.onNotificationOpen` receives only an event and navigation actions; it has no
  *     rendering surface for a button. The master switch (rule 8) off stops reminders too. A
  *     reminder send follows rule 9: `sent`/`deduplicated` count, any other answer is logged
@@ -373,6 +382,15 @@ export interface QuestionNudgeSnooze {
   day: string;
 }
 
+/** One reply's snooze for one local calendar day (rule 13). */
+export interface QuestionNudgeReplySnooze {
+  agentId: string;
+  /** The reply's page instant, the row's identity for this feature. */
+  askedAt: number;
+  /** `YYYY-MM-DD` on the daemon's local calendar. */
+  day: string;
+}
+
 /** The reminder settings a scan reads (rule 13). */
 export interface QuestionNudgeSettings {
   after30Minutes: boolean;
@@ -381,6 +399,7 @@ export interface QuestionNudgeSettings {
   quietStart: string | null;
   quietEnd: string | null;
   snoozes: readonly QuestionNudgeSnooze[];
+  replySnoozes: readonly QuestionNudgeReplySnooze[];
 }
 
 /** The state file's reminder clocks for one identity (rule 13). */
@@ -433,6 +452,20 @@ export function questionNudgeSnoozed(
 }
 
 /**
+ * Rule 13: this reply was snoozed for this local day. The key follows the row's `askedAt`,
+ * not the reply text, so a rewritten reply with a new instant is not held by the old entry.
+ */
+export function questionNudgeReplySnoozed(
+  row: { agentId: string; askedAt: number },
+  replySnoozes: readonly QuestionNudgeReplySnooze[] | undefined,
+  day: string,
+): boolean {
+  if (!row.agentId || !Number.isFinite(row.askedAt)) return false;
+  return (replySnoozes ?? []).some(entry => entry.agentId === row.agentId
+    && entry.askedAt === row.askedAt && entry.day === day);
+}
+
+/**
  * Rule 13: the highest reminder level that is due and not yet sent for one identity, or null.
  * The 2-hour level wins when both marks are already past, so a plugin that was stopped sends
  * one escalation rather than two.
@@ -465,8 +498,8 @@ export interface QuestionReminderCandidate {
 
 /**
  * Rule 13: the reminders one scan may batch, longest wait first.
- * Quiet hours, a workspace snooze and a dismissed card are filtered here; a row without a
- * first-send clock (an upgraded state file) is never returned.
+ * Quiet hours, a reply snooze, a workspace snooze and a dismissed card are filtered here; a
+ * row without a first-send clock (an upgraded state file) is never returned.
  */
 export function selectQuestionReminders(
   rows: readonly QuestionNotificationRow[],
@@ -485,6 +518,8 @@ export function selectQuestionReminders(
   const found: QuestionReminderCandidate[] = [];
   for (const row of rows) {
     if (questionNotificationDismissed(row, options.dismissed)) continue;
+    // Rule 13: the finer key first, then the workspace. Both must miss for a reminder.
+    if (questionNudgeReplySnoozed(row, options.settings.replySnoozes, options.day)) continue;
     if (questionNudgeSnoozed(row.workspaceId, options.settings.snoozes, options.day)) continue;
     const clock = options.clockFor(row);
     const level = questionReminderLevel(clock, options.settings, options.now);

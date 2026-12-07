@@ -358,7 +358,14 @@
       "collapse": "Collapse unanswered questions",
       "expand": "Expand unanswered questions",
       "snooze": "No more reminders today",
-      "snoozed": "Reminders off for today"
+      "snoozed": "Reminders off for today",
+      "snoozeMenuLabel": "Reminder options",
+      "snoozeOne": "Only this one",
+      "snoozeOneHint": "Stop reminders for this reply only",
+      "snoozeWorkspace": "Whole workspace",
+      "snoozeWorkspaceHint": "Stop reminders for every waiting conversation in this workspace",
+      "snoozedOne": "No more reminders for this reply today",
+      "snoozedWorkspace": "No more reminders for this workspace today"
     },
     "handoff": {
       "copy": "Copy today's handoff",

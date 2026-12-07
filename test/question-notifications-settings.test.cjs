@@ -43,6 +43,7 @@ test("the question notification switch is on by default", () => {
   assert.equal(DEFAULT_PREFERENCES.questionNudgeQuietStart, "");
   assert.equal(DEFAULT_PREFERENCES.questionNudgeQuietEnd, "");
   assert.deepEqual(DEFAULT_PREFERENCES.questionNudgeSnoozes, []);
+  assert.deepEqual(DEFAULT_PREFERENCES.questionNudgeReplySnoozes, []);
   h.dispose();
 });
 
@@ -325,6 +326,55 @@ test("a snooze stores one workspace and local day, replacing that workspace's ea
   h.dispose();
 });
 
+test("a reply snooze stores one reply and local day, keeping workspace entries", async () => {
+  const server = host();
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  await preferences.initializeEnhancerPreferences(server.rpc);
+  await preferences.snoozeQuestionNudges("ws-1", "2026-12-03");
+  await preferences.snoozeQuestionNudgeReply("agent-a", 1000, "2026-12-03");
+  assert.deepEqual(server.values.preferences.questionNudgeReplySnoozes,
+    [{ agentId: "agent-a", askedAt: 1000, day: "2026-12-03" }]);
+  assert.deepEqual(server.values.preferences.questionNudgeSnoozes,
+    [{ workspaceId: "ws-1", day: "2026-12-03" }], "the workspace entry is untouched");
+
+  await preferences.snoozeQuestionNudgeReply("agent-a", 1000, "2026-12-04");
+  assert.deepEqual(server.values.preferences.questionNudgeReplySnoozes,
+    [{ agentId: "agent-a", askedAt: 1000, day: "2026-12-04" }],
+    "a second snooze for the same reply replaces its day");
+  await preferences.snoozeQuestionNudgeReply("agent-a", 2000, "2026-12-04");
+  await preferences.snoozeQuestionNudgeReply("agent-b", 1000, "2026-12-04");
+  assert.deepEqual(server.values.preferences.questionNudgeReplySnoozes,
+    [
+      { agentId: "agent-a", askedAt: 1000, day: "2026-12-04" },
+      { agentId: "agent-a", askedAt: 2000, day: "2026-12-04" },
+      { agentId: "agent-b", askedAt: 1000, day: "2026-12-04" },
+    ],
+    "a new reply in the same conversation is a separate entry");
+
+  await preferences.snoozeQuestionNudgeReply("", 1000, "2026-12-04");
+  await preferences.snoozeQuestionNudgeReply("agent-c", Number.NaN, "2026-12-04");
+  assert.equal(server.values.preferences.questionNudgeReplySnoozes.length, 3,
+    "an empty agent id or a bad instant writes nothing");
+  h.dispose();
+});
+
+test("reply snoozes keep the newest 100 entries", async () => {
+  const server = host();
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  await preferences.initializeEnhancerPreferences(server.rpc);
+  for (let index = 0; index < 105; index += 1) {
+    await preferences.snoozeQuestionNudgeReply(`agent-${index}`, 1000 + index, "2026-12-03");
+  }
+  const stored = server.values.preferences.questionNudgeReplySnoozes;
+  assert.equal(stored.length, 100);
+  assert.deepEqual(stored[0], { agentId: "agent-5", askedAt: 1005, day: "2026-12-03" },
+    "the oldest entries are dropped");
+  assert.deepEqual(stored.at(-1), { agentId: "agent-104", askedAt: 1104, day: "2026-12-03" });
+  h.dispose();
+});
+
 test("all locales carry the question notification keys", () => {
   for (const locale of ["en", "zh-CN", "ja"]) {
     const resources = JSON.parse(readFileSync(`client/locales/${locale}.json`, "utf8"));
@@ -333,7 +383,7 @@ test("all locales carry the question notification keys", () => {
     for (const key of ["optionPreview", "remind30Label", "remind30Description", "remind2hLabel", "remind2hDescription", "quietLabel", "quietDescription", "quietStart", "quietEnd"]) {
       assert.equal(typeof resources.settings.questionNotifications[key], "string", `${locale}: ${key}`);
     }
-    for (const key of ["snooze", "snoozed"]) {
+    for (const key of ["snooze", "snoozed", "snoozeOne", "snoozeOneHint", "snoozeWorkspace", "snoozeWorkspaceHint", "snoozedOne", "snoozedWorkspace", "snoozeMenuLabel"]) {
       assert.equal(typeof resources.myMessages.unanswered[key], "string", `${locale}: ${key}`);
     }
   }
@@ -354,6 +404,7 @@ test("the settings schema accepts the new keys and still rejects an unknown lang
     questionNudgeQuietStart: "22:00",
     questionNudgeQuietEnd: "08:00",
     questionNudgeSnoozes: [{ workspaceId: "ws-1", day: "2026-12-03" }],
+    questionNudgeReplySnoozes: [{ agentId: "agent-a", askedAt: 1000, day: "2026-12-03" }],
   });
   assert.deepEqual(parsed, {
     showQuestionNotifications: false,
@@ -363,9 +414,14 @@ test("the settings schema accepts the new keys and still rejects an unknown lang
     questionNudgeQuietStart: "22:00",
     questionNudgeQuietEnd: "08:00",
     questionNudgeSnoozes: [{ workspaceId: "ws-1", day: "2026-12-03" }],
+    questionNudgeReplySnoozes: [{ agentId: "agent-a", askedAt: 1000, day: "2026-12-03" }],
   });
   assert.equal(settings.preferenceOverridesSchema.safeParse({ notificationLanguage: "de" }).success, false);
   assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeQuietStart: "22:000" }).success, false);
   assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeSnoozes: [{ workspaceId: "ws-1", day: "today" }] }).success, false);
+  assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeReplySnoozes: [{ agentId: "agent-a", askedAt: 1000 }] }).success, false);
+  assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeReplySnoozes: [{ agentId: "", askedAt: 1000, day: "2026-12-03" }] }).success, false);
+  assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeReplySnoozes: [{ agentId: "agent-a", askedAt: "1000", day: "2026-12-03" }] }).success, false);
+  assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeReplySnoozes: [{ agentId: "agent-a", askedAt: 1000, day: "today" }] }).success, false);
   h.dispose();
 });

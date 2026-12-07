@@ -358,7 +358,14 @@
       "collapse": "收起还没答的题",
       "expand": "展开还没答的题",
       "snooze": "今天不再提醒",
-      "snoozed": "今天已不再提醒"
+      "snoozed": "今天已不再提醒",
+      "snoozeMenuLabel": "提醒选项",
+      "snoozeOne": "只关这一条",
+      "snoozeOneHint": "只暂停这一条回复的提醒",
+      "snoozeWorkspace": "关整个工作区",
+      "snoozeWorkspaceHint": "暂停这个工作区里所有等待对话的提醒",
+      "snoozedOne": "这一条今天不再提醒",
+      "snoozedWorkspace": "整个工作区今天不再提醒"
     },
     "handoff": {
       "copy": "复制今日交接",

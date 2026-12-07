@@ -20,6 +20,7 @@ import {
   questionWasWaitingBefore,
   selectNewQuestionRows,
   selectQuestionReminders,
+  type QuestionNudgeReplySnooze,
   type QuestionNudgeSettings,
   type QuestionNudgeSnooze,
   type QuestionNotificationLanguage,
@@ -57,6 +58,7 @@ export interface QuestionNotificationSettings {
   quietStart: string | null;
   quietEnd: string | null;
   snoozes: readonly QuestionNudgeSnooze[];
+  replySnoozes: readonly QuestionNudgeReplySnooze[];
 }
 
 /** The stored snooze list, keeping only entries the daemon can use. */
@@ -73,6 +75,21 @@ function questionNudgeSnoozes(value: unknown): QuestionNudgeSnooze[] {
   return snoozes;
 }
 
+/** The stored reply snooze list, keeping only entries the daemon can use. */
+function questionNudgeReplySnoozes(value: unknown): QuestionNudgeReplySnooze[] {
+  if (!Array.isArray(value)) return [];
+  const snoozes: QuestionNudgeReplySnooze[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as { agentId?: unknown; askedAt?: unknown; day?: unknown };
+    if (typeof record.agentId !== "string" || record.agentId.length === 0) continue;
+    if (typeof record.askedAt !== "number" || !Number.isFinite(record.askedAt)) continue;
+    if (typeof record.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(record.day)) continue;
+    snoozes.push({ agentId: record.agentId, askedAt: record.askedAt, day: record.day });
+  }
+  return snoozes;
+}
+
 /** The subset of the host settings this feature reads. */
 export function questionNotificationSettings(preferences: {
   showQuestionNotifications?: unknown;
@@ -83,6 +100,7 @@ export function questionNotificationSettings(preferences: {
   questionNudgeQuietStart?: unknown;
   questionNudgeQuietEnd?: unknown;
   questionNudgeSnoozes?: unknown;
+  questionNudgeReplySnoozes?: unknown;
 } | null | undefined): QuestionNotificationSettings {
   return {
     enabled: questionNotificationsEnabled(preferences?.showQuestionNotifications),
@@ -96,6 +114,7 @@ export function questionNotificationSettings(preferences: {
     quietEnd: typeof preferences?.questionNudgeQuietEnd === "string"
       ? preferences.questionNudgeQuietEnd : null,
     snoozes: questionNudgeSnoozes(preferences?.questionNudgeSnoozes),
+    replySnoozes: questionNudgeReplySnoozes(preferences?.questionNudgeReplySnoozes),
   };
 }
 
@@ -107,6 +126,7 @@ function nudgeSettings(settings: QuestionNotificationSettings): QuestionNudgeSet
     quietStart: settings.quietStart ?? null,
     quietEnd: settings.quietEnd ?? null,
     snoozes: settings.snoozes ?? [],
+    replySnoozes: settings.replySnoozes ?? [],
   };
 }
 

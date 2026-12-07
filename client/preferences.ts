@@ -123,6 +123,8 @@ export interface EnhancerPreferences {
   questionNudgeQuietEnd: string;
   /** Workspaces muted for the rest of one local day. */
   questionNudgeSnoozes: NonNullable<PreferenceOverrides["questionNudgeSnoozes"]>;
+  /** Replies muted for the rest of one local day, keyed by conversation and reply instant. */
+  questionNudgeReplySnoozes: NonNullable<PreferenceOverrides["questionNudgeReplySnoozes"]>;
   showJumpChips: boolean;
   keepItemLineBreaks: boolean;
   dismissedOptionReplies: NonNullable<PreferenceOverrides["dismissedOptionReplies"]>;
@@ -175,6 +177,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   questionNudgeQuietStart: "",
   questionNudgeQuietEnd: "",
   questionNudgeSnoozes: [],
+  questionNudgeReplySnoozes: [],
   showJumpChips: false,
   keepItemLineBreaks: false,
   dismissedOptionReplies: [],
@@ -631,6 +634,37 @@ export function snoozeQuestionNudges(
     }));
     applySavedPreferences(values, version, reset);
   }).catch(() => { /* A failed write leaves the row unsnoozed; the next attempt can retry. */ });
+  return pending;
+}
+
+/**
+ * Rule 13: hold question reminders for one reply, keyed by the conversation and the reply's
+ * page instant, for the rest of the local day. A newer reply has a new instant and is not
+ * held. The first notification is never affected; only the reminder ladder is.
+ */
+export function snoozeQuestionNudgeReply(
+  agentId: string,
+  askedAt: number,
+  day: string = localDateKey(Date.now()),
+): Promise<void> {
+  if (!agentId || !Number.isFinite(askedAt)) return Promise.resolve();
+  const version = localVersion;
+  const reset = resetVersion;
+  pending = pending.then(async () => {
+    const values = await savePreferences((current) => ({
+      ...current,
+      preferences: {
+        ...current.preferences,
+        questionNudgeReplySnoozes: [
+          ...(current.preferences.questionNudgeReplySnoozes ?? [])
+            .filter(entry => entry.agentId !== agentId || entry.askedAt !== askedAt),
+          { agentId, askedAt, day },
+        ].slice(-100),
+      },
+      legacyMigrated: true,
+    }));
+    applySavedPreferences(values, version, reset);
+  }).catch(() => { /* A failed write leaves the reply unsnoozed; the next attempt can retry. */ });
   return pending;
 }
 
