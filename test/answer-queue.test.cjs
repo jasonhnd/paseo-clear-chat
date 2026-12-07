@@ -1053,7 +1053,10 @@ for (const [label, title, shown] of [
   });
 }
 
-test("a deeper child shows only its nearest lead, never an ancestor chain", async t => {
+// This harness models only the direct parent the server sends in `row.parent`
+// (`{ agentId, title }`); a grandparent chain cannot be built here, so the name
+// checks what it can: one parent name, not a chain.
+test("a child's row names only its nearest parent, never an ancestor chain", async t => {
   const q = fixture(t, { compact: false });
   q.state.rows = [childRow("Routes", "lead-2"), blue];
   await q.settle();
