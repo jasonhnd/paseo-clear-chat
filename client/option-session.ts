@@ -5,6 +5,11 @@ import { answerFollowupId, formatAnswerFollowup, type AnswerFollowupKind } from 
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { choiceLetters, formatPartialAnswers, parseAnswerCardQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
+import {
+  carryRephraseAnswers, formatRephraseMessage, rephraseLooksLikeAnswer, rephraseQuestionsFromSet,
+  REPHRASE_WINDOW_MS, type RephraseCardTrace, type RephraseDraftSnapshot, type RephraseLanguage,
+  type RephraseQuestionSnapshot,
+} from "../shared/rephrase";
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
 import type { ConfirmedOptionAnswer } from "./option-custom-answer";
 import { parseCustomAnswerHistory } from "./option-custom-history";
@@ -1137,6 +1142,10 @@ export interface OptionSession {
   invalidDraft?: boolean;
   resumed?: boolean;
   superseded?: boolean;
+  /** The reader sent a restatement request from this card; the local instant the host accepted it. */
+  rephrasePendingAt?: number;
+  /** This card answers a restatement request: the old wording and what moved over. */
+  rephrase?: RephraseCardTrace;
   sending: boolean;
   error: string | null;
   /** A new failure gets a new disclosure, even if the transport repeats the same error. */
@@ -1166,6 +1175,24 @@ let sender: { send: Sender; registerOutcome: OutcomeRegistration; agent?: (id: s
 const composerAgents = new Map<string, PaseoAgentHandle>();
 const composerStatuses = new Map<string, string>();
 const archivedConversations = new Set<string>();
+
+interface PendingRephrase {
+  /** The card the request was made from. */
+  cardAt: number;
+  /** Local instant the host accepted the request; the 10-minute window starts here. */
+  requestedAt: number;
+  questions: RephraseQuestionSnapshot[];
+  draft: RephraseDraftSnapshot;
+}
+const pendingRephrases = new Map<string, PendingRephrase>();
+/** One request per conversation may be in flight; a later card may still replace the pending one. */
+const rephraseInFlight = new Set<string>();
+let rephraseClock = () => Date.now();
+
+/** Test-only: a fixed clock for the request window and the one-shot carry. */
+export function __setRephraseClockForTests(clock: (() => number) | null): void {
+  rephraseClock = clock ?? (() => Date.now());
+}
 
 export function composerQueueAgent(agentId: string): PaseoAgentHandle | null {
   if (!sender?.agent) return null;
@@ -1690,6 +1717,46 @@ function reconcileAnswers(agentId: string): boolean {
   return changed;
 }
 
+/**
+ * Bring the old card's unfinished answers onto the card that answers a restatement request.
+ * Only an in-memory request can do this; a reload has none. The first later card that pairs
+ * at least one question consumes the request, and the reader's own edit on the new card wins.
+ */
+function applyRephraseCarry(agentId: string, session: OptionSession): OptionSession {
+  const pending = pendingRephrases.get(agentId);
+  if (!pending) return session;
+  if (session.at <= pending.cardAt) return session;
+  if (rephraseClock() - pending.requestedAt > REPHRASE_WINDOW_MS) {
+    pendingRephrases.delete(agentId);
+    return session;
+  }
+  const result = carryRephraseAnswers(pending.questions, pending.draft, session.set, index =>
+    session.choices[index] !== undefined
+    || session.customConfirmed[index] !== undefined
+    || (session.customDrafts[index] ?? "").trim().length > 0);
+  if (!result.matched) return session;
+  const choices = { ...session.choices };
+  for (const [index, value] of Object.entries(result.choices)) choices[Number(index)] = value;
+  const notes = { ...session.notes };
+  for (const [index, value] of Object.entries(result.notes)) if (value) notes[Number(index)] = value;
+  pendingRephrases.delete(agentId);
+  return {
+    ...session,
+    choices,
+    notes,
+    customDrafts: { ...session.customDrafts, ...result.customDrafts },
+    customOpen: { ...session.customOpen, ...result.customOpen },
+    multi: { ...session.multi, ...result.multi },
+    rephrase: {
+      requestedAt: pending.requestedAt,
+      oldQuestions: pending.questions,
+      carried: result.applied.map(({ number, letters }) => ({ number, letters })),
+      changed: result.changed.map(({ number, letters }) => ({ number, letters })),
+      uncarried: result.uncarried,
+    },
+  };
+}
+
 export function publishAssistantReply(agentId: string, reply: { at: number; text: string }, queue = false): void {
   if (!Number.isFinite(reply.at)) return;
   let times = replyTimes.get(agentId);
@@ -1747,6 +1814,18 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     });
   }
   let changed = !!set && restoreDraft(agentId, reply.at);
+  if (set) {
+    const current = getOptionSessionAt(agentId, reply.at);
+    if (current) {
+      const carried = applyRephraseCarry(agentId, current);
+      if (carried !== current) {
+        snapshots.get(agentId)!.set(reply.at, carried);
+        persistDraft(agentId, carried, true);
+        publishAnswerState(agentId, carried);
+        changed = true;
+      }
+    }
+  }
   if (retryPendingDraftReads(set ? agentId : undefined, set ? reply.at : undefined)) changed = true;
   if (reconcileAnswers(agentId)) changed = true;
   if (reply.at > latest || changed || alreadySeen) notify();
@@ -2952,6 +3031,85 @@ export async function sendPartialAnswer(agentId: string, at?: number, guardedSen
   } finally {
     queuedSends.delete(agentId);
   }
+}
+
+export type RephraseRequestResult =
+  | { ok: true; text: string }
+  | { ok: false; reason: "unavailable" | "answerShape" | "send" };
+
+/**
+ * The queue screen's own gate, handed to the request unchanged. `blocked` is the reason its
+ * send button is disabled; `isCurrent` is the check its guarded dispatch would run. A queue
+ * card cannot route an ordinary message through `queue.send` (that transport binds the message
+ * to the card's answer id and requires the card's answer send to be in flight), so the request
+ * consults the same gate itself and otherwise uses the ordinary sender.
+ */
+export interface RephraseQueueGate {
+  blocked: "running" | "archived" | null;
+  isCurrent(): boolean;
+}
+
+/**
+ * Ask the agent to restate the current question. The message is an ordinary chat message:
+ * the card is not put into a send state, and the existing ordinary-follow-up rule keeps the
+ * draft and makes the card read-only. Nothing is carried until a later card arrives.
+ */
+export async function sendRephraseRequest(
+  agentId: string,
+  at: number,
+  detail: string,
+  language: RephraseLanguage,
+  queueGate?: RephraseQueueGate,
+): Promise<RephraseRequestResult> {
+  const session = getOptionSessionAt(agentId, at);
+  if (!session || session.postSend || isCardLocked(session) || session.superseded
+    || hasNewerAnswerCard(agentId, at)
+    || session.rephrasePendingAt !== undefined || rephraseInFlight.has(agentId)) {
+    return { ok: false, reason: "unavailable" };
+  }
+  if (queueGate && (queueGate.blocked || !queueGate.isCurrent())) {
+    return { ok: false, reason: "unavailable" };
+  }
+  const number = questionNumber(session.set, session.activeQuestion);
+  const text = formatRephraseMessage(language, number, detail);
+  // The ledger must never see an answer shape in this message. The shared gate checks the
+  // composed text, its NFKC fold (full-width digits and letters), and the typed detail.
+  if (rephraseLooksLikeAnswer(cardQuestionRefs(session.set), text, detail)) {
+    return { ok: false, reason: "answerShape" };
+  }
+  const dispatch = sender;
+  if (!dispatch) return { ok: false, reason: "send" };
+  // The unfinished answers must survive the ordinary message that follows.
+  persistDraft(agentId, session, true);
+  rephraseInFlight.add(agentId);
+  try {
+    // The queue card may have been retired while this call was being prepared.
+    if (queueGate && (queueGate.blocked || !queueGate.isCurrent())) {
+      return { ok: false, reason: "unavailable" };
+    }
+    await dispatch.send(agentId, text);
+  } catch {
+    return { ok: false, reason: "send" };
+  } finally {
+    rephraseInFlight.delete(agentId);
+  }
+  const requestedAt = rephraseClock();
+  pendingRephrases.set(agentId, {
+    cardAt: session.at,
+    requestedAt,
+    questions: rephraseQuestionsFromSet(session.set),
+    draft: {
+      choices: { ...session.choices },
+      notes: { ...session.notes },
+      customDrafts: { ...session.customDrafts },
+      customConfirmed: { ...session.customConfirmed },
+      customOpen: { ...session.customOpen },
+      multi: { ...session.multi },
+    },
+  });
+  replaceSession(agentId, session.at, current => ({ ...current, rephrasePendingAt: requestedAt }));
+  notify();
+  return { ok: true, text };
 }
 
 export async function sendAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {

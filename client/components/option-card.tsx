@@ -6,12 +6,12 @@ import { Markdown, Modal, TextInput, copyText } from "@getpaseo/plugin/client/ui
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
-import { closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
+import { closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, sendRephraseRequest, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
 import { answerFollowupText } from "../option-session";
 import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, overLimitQuestions, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, trimToLimit, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
-import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
+import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLanguageFor, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { turnDetailsSummary, turnFileCounts } from "../turn-details";
 import { useLastDecisions } from "../last-decision";
@@ -334,6 +334,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [noteEditing, setNoteEditing] = useState<string | null>(null);
   const [contextOpen, setContextOpen] = useState(false);
   const [resumeRetry, setResumeRetry] = useState(false);
+  const [rephraseOpen, setRephraseOpen] = useState<string | null>(null);
+  const [rephraseText, setRephraseText] = useState("");
+  const [rephraseError, setRephraseError] = useState<"answerShape" | "send" | null>(null);
+  const [rephraseBusy, setRephraseBusy] = useState(false);
+  const [rephraseOldOpen, setRephraseOldOpen] = useState<string | null>(null);
   const [inputState, setInputState] = useState({ agentId, at, index: 0, height: 0, empty: false });
   const [now, setNow] = useState(() => Date.now());
   const fade = useRef(new Animated.Value(1)).current;
@@ -883,6 +888,33 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
   const disabled = readOnly || session.sending || session.sendState === "sending" || runningBlocked || !!blocked || holding || queued;
   const dismissAvailable = !postSend && !readOnly && !session.sending && session.sendState !== "sending" && !holding && !queued;
+  // The restate action is gated by the very same judgement that disables Send: an agent that
+  // is running without queue support, or an archived conversation, blocks both. On a queue
+  // card the gate travels to the request as well, so the decision is not re-invented here.
+  const rephraseAvailable = !disabled && !postSend && session.rephrasePendingAt === undefined && !rephraseBusy;
+  const rephraseEditorOpen = !disabled && !postSend && rephraseOpen === cardKey;
+  const submitRephrase = async () => {
+    if (rephraseBusy) return;
+    const current = getOptionSessionAt(agentId, at);
+    if (!current || current.at !== at || current.set !== session.set || current.readOnly || current.sending) {
+      setRephraseError("send");
+      return;
+    }
+    setRephraseBusy(true);
+    try {
+      const result = await sendRephraseRequest(agentId, at, rephraseText, notificationLanguageFor(locale),
+        queue ? { blocked: queue.blocked, isCurrent: queue.isCurrent } : undefined);
+      if (result.ok) {
+        setRephraseOpen(null);
+        setRephraseText("");
+        setRephraseError(null);
+        return;
+      }
+      setRephraseError(result.reason === "answerShape" ? "answerShape" : "send");
+    } finally {
+      setRephraseBusy(false);
+    }
+  };
   const dismissConfirmOpen = dismissConfirm !== null && !dismissConfirmStale(dismissConfirm, dismissAvailable);
   if (dismissConfirm !== null && !dismissConfirmOpen) setDismissConfirm(null);
   const questionCount = session.set.questions.length;
@@ -1086,6 +1118,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     // must not hand a newer card's identity to the confirmation.
     const current = getOptionSessionAt(agentId, at);
     if (!session || current?.at !== at || current.set !== session.set || latestAssistantReplyAt(agentId) !== latestReplyAt) return;
+    setRephraseOpen(null);
+    setRephraseError(null);
     setDismissConfirm({ key: cardKey, index, set: session.set, latestReply: latestReplyAt });
     focusDismissControl("option-dismiss-yes", { key: cardKey, index, set: session.set });
   };
@@ -1187,6 +1221,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const switchQuestion = (nextIndex: number) => {
     if (navigationDisabled || nextIndex === index || !session.set.questions[nextIndex]) return;
     setNoteEditing(null);
+    setRephraseOpen(null);
+    setRephraseText("");
+    setRephraseError(null);
     if (readOnly) {
       resetPopoverScroll();
       prepareQuestionSwitch();
@@ -1388,6 +1425,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const renderBlock = (kind: "code" | "table", text: string, key: number) => <CardTextBlock key={key} kind={kind} text={text}
       tokens={tokens} interactive={!measure} label={t(kind === "code" ? "answerCard.codeBlock" : "answerCard.tableBlock")} />;
     const stem = display?.question ?? [{ kind: "text", text: question.text }];
+    const rephraseChange = session.rephrase?.changed.find(change => change.number === number(index));
     const hasHeading = stem[0]?.kind === "text";
     const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
     const customOpen = !!session.customOpen[index];
@@ -1457,6 +1495,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </View>
           {(hasHeading ? stem.slice(1) : stem).map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i)
             : text.trim() ? <InlineCardMarkdown key={i} {...markdownProps} parts={cardMarkdown(text.trim())} selectable style={{ ...label, fontWeight: "700" }} /> : null)}
+          {rephraseChange ? <Text testID={measure ? undefined : "option-rephrase-changed"} style={{ ...muted, fontWeight: "600" }}>
+            {t("answerCard.rephraseChanged", { letters: rephraseChange.letters.join(" / ") })}
+          </Text> : null}
           {previous ? (
             <LastDecisionHint
               match={previous}
@@ -1889,6 +1930,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     {cappedPopover && popoverScrollCue.bottom ? <View testID="option-scroll-fade-bottom" pointerEvents="none" style={scrollFade("bottom")} /> : null}
   </View>;
   const cardBody = <View style={{ padding: pinnedBody ? 12 : 16, gap: pinnedBody ? 8 : 12, ...(pinnedBody && !compactSheet ? { flexShrink: 1, minHeight: 0 } : {}), ...(docked ? { flexGrow: 1 } : {}) }}>
+        {session.rephrase ? <Pressable {...focusProps("option-rephrase-banner")} testID="option-rephrase-banner" accessibilityRole="button"
+          accessibilityHint={t("answerCard.rephraseOldTitle")}
+          onPress={() => setRephraseOldOpen(cardKey)}
+          style={[focusStyle("option-rephrase-banner"), { alignSelf: "stretch", minHeight: 44, justifyContent: "center", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: tokens.accentBg }]}>
+          <Text style={{ ...muted, color: tokens.accent, fontWeight: "600" }}>
+            {session.rephrase.carried.length || session.rephrase.changed.length
+              ? t("answerCard.rephraseBanner")
+              : t("answerCard.rephraseBannerUncarried")}
+          </Text>
+        </Pressable> : null}
         {showContext ? <View testID="option-context" style={{ gap: 2 }}>
           <Pressable
             {...focusProps("option-context-asked")}
@@ -1985,10 +2036,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }).catch(() => setResumeRetry(true)); }} style={{ minHeight: 44, justifyContent: "center" }}><Text style={{ ...label, fontSize: tokens.fs(14) }}>{t("answerCard.continueAnswering")}</Text></Pressable> : null}
           {resumeRetry ? <Text testID="option-resume-retry" accessibilityRole="alert">{t("answerCard.tryAgain")}</Text> : null}
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
-          {dismissAvailable ? (dismissConfirmOpen ? <View
+          {dismissAvailable ? <View testID="option-secondary-actions" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12, marginLeft: "auto", minWidth: 0, maxWidth: "100%", flexShrink: 1 }}>
+            {rephraseAvailable ? <Pressable {...focusProps("option-rephrase")} testID="option-rephrase" accessibilityRole="button"
+              accessibilityLabel={t("answerCard.rephrase")}
+              onPress={() => { setOpenQuestionPicker(null); setOpenTurnDetails(null); setDismissConfirm(null); setRephraseText(""); setRephraseError(null); setRephraseOpen(cardKey); }}
+              style={[{ minHeight: 44, justifyContent: "center" }, focusStyle("option-rephrase")]}>
+              <Text style={muted}>{t("answerCard.rephrase")}</Text>
+            </Pressable> : null}
+            {dismissConfirmOpen ? <View
             testID="option-dismiss-confirm"
             accessibilityLiveRegion="polite"
-            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginLeft: "auto", minWidth: 0, maxWidth: "100%", flexShrink: 1, minHeight: 44 }}
+            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, minWidth: 0, maxWidth: "100%", flexShrink: 1, minHeight: 44 }}
           >
             <Text style={muted}>{t("answerCard.dismissConfirm")}</Text>
             <Pressable {...focusProps("option-dismiss-yes")} testID="option-dismiss-yes" accessibilityRole="button"
@@ -2012,8 +2070,33 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 4 }, focusStyle("option-dismiss-cancel")]}>
               <Text style={muted}>{t("answerCard.dismissCancel")}</Text>
             </Pressable>
-          </View> : <Pressable testID="option-dismiss" accessibilityRole="button" onPress={openDismissConfirm} style={{ minHeight: 44, justifyContent: "center", marginLeft: "auto" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable>) : null}
+          </View> : <Pressable testID="option-dismiss" accessibilityRole="button" onPress={openDismissConfirm} style={{ minHeight: 44, justifyContent: "center" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable>}
+          </View> : null}
         </View>
+        {rephraseEditorOpen ? <View testID="option-rephrase-editor" accessibilityLiveRegion="polite" style={{ gap: 6 }}>
+          <Text style={muted}>{t("answerCard.rephraseHint", { question: number(index) })}</Text>
+          <TextInput testID="option-rephrase-input" accessibilityLabel={t("answerCard.rephrasePlaceholder")}
+            autoFocus multiline={false} value={rephraseText}
+            onChangeText={text => { setRephraseText(text); if (rephraseError) setRephraseError(null); }}
+            placeholder={t("answerCard.rephrasePlaceholder")}
+            style={{ ...label, fontSize: width <= 390 ? Math.max(16, tokens.fs(16)) : label.fontSize,
+              minHeight: Math.max(44, tokens.fs(32)), paddingHorizontal: 8, borderWidth: 1, borderColor: tokens.border, borderRadius: 8 }} />
+          {rephraseError ? <Text testID="option-rephrase-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>
+            {t(rephraseError === "answerShape" ? "answerCard.rephraseShapeBlocked" : "answerCard.rephraseSendFailed")}
+          </Text> : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable {...focusProps("option-rephrase-send")} testID="option-rephrase-send" accessibilityRole="button"
+              disabled={rephraseBusy} accessibilityState={{ disabled: rephraseBusy }}
+              onPress={() => { void submitRephrase(); }}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accentBg }, focusStyle("option-rephrase-send")]}>
+              <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.rephraseSend")}</Text>
+            </Pressable>
+            <Pressable {...focusProps("option-rephrase-cancel")} testID="option-rephrase-cancel" accessibilityRole="button" onPress={() => { setRephraseOpen(null); setRephraseText(""); setRephraseError(null); }}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-rephrase-cancel")]}>
+              <Text style={label}>{t("answerCard.rephraseCancel")}</Text>
+            </Pressable>
+          </View>
+        </View> : null}
         {newerQuestion}
         {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text testID="option-card-intro-text" style={{ ...muted, flex: 1 }}>{sendHoldEnabled ? t("answerCard.introWithUndo") : t("answerCard.intro")}</Text>
@@ -2074,6 +2157,23 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                 </Text>
               </Pressable>
             </View>
+          </Modal.Content>
+        </Modal> : null}
+        {session.rephrase && rephraseOldOpen === cardKey ? <Modal title={t("answerCard.rephraseOldTitle")} open onOpenChange={open => { if (!open) setRephraseOldOpen(null); }}>
+          <Modal.Content>
+            <ScrollView testID="option-rephrase-old-list" nestedScrollEnabled style={{ maxHeight: Math.max(160, Math.round(height * 0.5)) }}>
+              <View style={{ gap: 8 }}>
+                {session.rephrase.carried.length ? <Text testID="option-rephrase-carried" style={muted}>{t("answerCard.rephraseCarried", { questions: session.rephrase.carried.map(entry => `Q${entry.number}`).join(", ") })}</Text> : null}
+                {session.rephrase.uncarried.length ? <Text testID="option-rephrase-uncarried" style={muted}>{t("answerCard.rephraseUncarried", { questions: session.rephrase.uncarried.map(number => `Q${number}`).join(", ") })}</Text> : null}
+                {session.rephrase.changed.map(entry => <Text key={`rephrase-changed-${entry.number}`} testID={`option-rephrase-changed-${entry.number}`} style={muted}>
+                  {`Q${entry.number} · ${t("answerCard.rephraseChanged", { letters: entry.letters.join(" / ") })}`}
+                </Text>)}
+                {session.rephrase.oldQuestions.map(oldQuestion => <View key={oldQuestion.number} style={{ gap: 2 }}>
+                  <Text style={{ ...label, fontWeight: "700" }}>{`Q${oldQuestion.number}. ${oldQuestion.stem}`}</Text>
+                  {oldQuestion.options.map(option => <Text key={option.letter} style={muted}>{`${option.letter} ${option.text}`}</Text>)}
+                </View>)}
+              </View>
+            </ScrollView>
           </Modal.Content>
         </Modal> : null}
         {session.followupStatus === "waiting" ? <Text testID="option-current-question" style={muted}>{t("answerCard.currentQuestion", { question: number(session.activeQuestion) })}</Text> : null}
