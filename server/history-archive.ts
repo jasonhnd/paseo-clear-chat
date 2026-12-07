@@ -1092,6 +1092,12 @@ export function applyDecisions(
   return { records, changed };
 }
 
+/**
+ * Field equality for merge de-duplication. `projectRoot` is deliberately not compared: a record
+ * written while the workspace list failed keeps no root, and a later successful scan of the same
+ * answer must not rewrite history. Older records are never upgraded, so their missing root is
+ * part of their identity, not a field to fix up.
+ */
 function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
   return left.agentId === right.agentId
     && left.at === right.at

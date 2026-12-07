@@ -12,7 +12,9 @@ import {
   PROJECT_DECISIONS_TOOL_NAME,
   PROJECT_DECISIONS_TOOL_TITLE,
 } from "../shared/project-decisions";
+import { projectRootOfWorkspace } from "../shared/project-root";
 import type { DecisionLedger } from "./decision-recall";
+import { canonicalProjectPath } from "./workspace-roots";
 
 /**
  * The agent-facing side of "what did this project already decide?".
@@ -54,6 +56,42 @@ export interface ProjectDecisionToolOptions {
 const READ_FAILED_TEXT =
   "Clear Chat could not read its decision ledger just now. Treat earlier decisions as unknown, not as absent.";
 
+/**
+ * The project this conversation belongs to: the repository root of its workspace when the host
+ * can name one, otherwise the agent's cwd. A worktree therefore reads the decisions of the
+ * checkout it belongs to, and a host without the workspace list behaves exactly as before.
+ */
+async function projectOfContext(context: {
+  agent?: { cwd?: unknown; workspaceId?: unknown } | null;
+  paseo?: { workspaces?: { list?: unknown } } | null;
+} | null | undefined): Promise<string> {
+  // The cwd is a project only when it is the agent's directory; it is resolved the same way the
+  // ledger resolves the project it was written with, and a trailing separator is not a place.
+  const cwd = await canonicalProjectPath(
+    typeof context?.agent?.cwd === "string" ? context.agent.cwd : null,
+  ) ?? "";
+  const workspaceId = typeof context?.agent?.workspaceId === "string" ? context.agent.workspaceId : "";
+  const workspaces = context?.paseo?.workspaces;
+  if (!workspaceId || !workspaces || typeof workspaces.list !== "function") return cwd;
+  try {
+    const result = await (workspaces.list as () => Promise<{ entries?: unknown[] }>)();
+    const entries = Array.isArray(result?.entries) ? result.entries : [];
+    for (const entry of entries as Array<Record<string, unknown>>) {
+      if (entry?.id !== workspaceId) continue;
+      const root = await canonicalProjectPath(projectRootOfWorkspace({
+        kind: typeof entry.workspaceKind === "string" ? entry.workspaceKind : null,
+        projectKind: typeof entry.projectKind === "string" ? entry.projectKind : null,
+        projectRootPath: typeof entry.projectRootPath === "string" ? entry.projectRootPath : null,
+        directory: typeof entry.workspaceDirectory === "string" ? entry.workspaceDirectory : null,
+      }));
+      return root ?? cwd;
+    }
+  } catch {
+    // A workspace list this host cannot answer leaves the agent on its cwd, never empty.
+  }
+  return cwd;
+}
+
 export function createProjectDecisionTool(options: ProjectDecisionToolOptions): AgentToolDefinition {
   const now = options.now ?? Date.now;
   const log = options.log ?? ((message: string, error?: unknown) => {
@@ -70,7 +108,7 @@ export function createProjectDecisionTool(options: ProjectDecisionToolOptions): 
     input: projectDecisionsInputSchema,
     async execute(input, context) {
       try {
-        const project = typeof context?.agent?.cwd === "string" ? context.agent.cwd : "";
+        const project = await projectOfContext(context);
         if (!project) {
           return {
             isError: true,

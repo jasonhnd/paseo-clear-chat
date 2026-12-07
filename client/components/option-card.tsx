@@ -15,6 +15,7 @@ import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLangua
 import { previewAsked, useCardContext } from "../answer-context";
 import { turnDetailsSummary, turnFileCounts } from "../turn-details";
 import { useLastDecisions } from "../last-decision";
+import { useProjectRoot } from "../project-root";
 import { mapRecalledLetters, normalizeRecallText } from "../../shared/decision-recall";
 import { pinnedOptionKey } from "../../shared/pinned-option";
 import { useDecisionsForAgent } from "../decisions-for-agent";
@@ -241,9 +242,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => {
     if (cardVisible) recheckUnconfirmedQueuedAnswer(agentId, at);
   }, [agentId, at, cardVisible, restoredQueue]);
-  // The project identity is the agent's working directory from the host snapshot (`cwd`).
-  // A conversation whose snapshot has none never asks for a previous decision.
-  const project = useAgent(agentId, agent => agent.cwd) ?? null;
+  // The project identity is the conversation's repository root: every worktree of one git
+  // repository is one project, so a decision made in the checkout or on another branch is
+  // offered here too. A plain folder, or a host that cannot name the workspace, keeps the
+  // agent's `cwd`, which is what this line used to be. A conversation with neither never asks.
+  const project = useProjectRoot(agentId);
   // Both grey lines come from one read: this conversation's decisions, and (when the project
   // and the questions are known) what this project decided in other conversations.
   const conversationDecisions = useDecisionsForAgent(

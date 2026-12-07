@@ -289,3 +289,26 @@ test("a failed ledger read still rejects and never reports an empty related line
   await assert.rejects(() => lookup({ agentId: "chat-a", project: "first-project", questions: [dbCard] }));
 });
 
+test("a related decision made in another worktree of the same repository is offered", async () => {
+  // The card asks with the repository root; the earlier answer was given in a worktree of it.
+  const lookup = relatedHandlers(archiveOf([
+    relatedRecord("worktree-db", { at: now - 1000, project: "/work/shop-api", projectRoot: "/work/shop" }),
+  ]));
+  const fromCheckout = await lookup({ agentId: "chat-a", project: "/work/shop", questions: [dbCard] });
+  assert.deepEqual(fromCheckout.related.map(row => row.agentId), ["chat-api"], "the worktree's answer reaches the checkout");
+  const fromWorktree = await lookup({ agentId: "chat-a", project: "/work/shop/", questions: [dbCard] });
+  assert.equal(fromWorktree.relatedTotal, 1, "and the other way round, with a trailing separator");
+  const otherRepo = await lookup({ agentId: "chat-a", project: "/work/other", questions: [dbCard] });
+  assert.equal(otherRepo.relatedTotal ?? 0, 0);
+});
+
+test("an older related record without a root is not borrowed by a worktree", async () => {
+  const lookup = relatedHandlers(archiveOf([
+    relatedRecord("legacy-worktree", { at: now - 1000, project: "/work/shop-api", projectRoot: null }),
+  ]));
+  const fromRoot = await lookup({ agentId: "chat-a", project: "/work/shop", questions: [dbCard] });
+  assert.equal(fromRoot.relatedTotal ?? 0, 0, "nothing names its repository");
+  const fromOldKey = await lookup({ agentId: "chat-a", project: "/work/shop-api", questions: [dbCard] });
+  assert.equal(fromOldKey.relatedTotal, 1, "its own old cwd still answers that exact key");
+});
+

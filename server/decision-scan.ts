@@ -10,6 +10,7 @@ import type { DecisionTurns } from "./decision-turns";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
+import { readWorkspaceRoots, workspaceProjectRoot, canonicalProjectPath, type WorkspaceRoots } from "./workspace-roots";
 
 /**
  * Reads the last day or two of conversations and records what the person decided.
@@ -32,6 +33,11 @@ export interface DecisionScanOptions {
   from: number;
   /** A directory the caller already read, so one page open walks it once. */
   conversations?: readonly HistoryConversation[];
+  /**
+   * `workspaceId -> repository root` for this scan. The caller that already listed the
+   * workspaces passes its map; otherwise the scan reads it once, before the conversations.
+   */
+  workspaceRoots?: WorkspaceRoots;
   decisionTurns?: DecisionTurns;
   /** Exclusive upper bound. */
   until: number;
@@ -253,7 +259,7 @@ export async function readTurns(
 export const REPLY_LOOKBACK = MAX_REPLY_LOOKBACK;
 
 export function decisionsOfConversation(
-  conversation: { id: string; title?: string | null; cwd?: string | null },
+  conversation: { id: string; title?: string | null; cwd?: string | null; projectRoot?: string | null },
   turns: readonly Turn[],
   from: number,
   until: number,
@@ -273,6 +279,7 @@ export function decisionsOfConversation(
       at: turn.at,
       agentId: conversation.id,
       project: conversation.cwd ?? null,
+      projectRoot: conversation.projectRoot ?? null,
       title: conversation.title ?? null,
       messageId: turn.messageId,
     })) {
@@ -353,6 +360,10 @@ export async function collectDecisions(
     }
   }
   const active = conversations.filter(conversation => conversation.lastActiveAt >= options.from);
+  // The repository root of each workspace, read once: a scan walks hundreds of conversations
+  // and the workspace list does not change between them. A host that cannot answer leaves an
+  // empty map, and every conversation keeps its cwd as its project, exactly as before.
+  const roots = options.workspaceRoots ?? await readWorkspaceRoots(paseo, log);
   const decisions: DecisionRecord[] = [];
   let skipped = 0;
   let partial = 0;
@@ -380,7 +391,17 @@ export async function collectDecisions(
     // answer, so the day it covers is reported as possibly incomplete instead of settled.
     if (!read.complete) partial += 1;
     try {
-      decisions.push(...decisionsOfConversation(conversation, read.turns, options.from, options.until));
+      const projectRoot = workspaceProjectRoot(roots, conversation);
+      // A git workspace keys its decisions by the root, so its cwd is only a legacy fallback
+      // and stays as it was. Without a root the cwd is the project itself, so it is resolved
+      // once; readers resolve the card's request the same way, and a new record then meets it.
+      const projectCwd = projectRoot
+        ? conversation.cwd
+        : await canonicalProjectPath(conversation.cwd) ?? conversation.cwd;
+      decisions.push(...decisionsOfConversation(
+        { ...conversation, cwd: projectCwd, projectRoot },
+        read.turns, options.from, options.until,
+      ));
     } catch (error) {
       log(`could not pair answers in ${conversation.id}`, error);
       skipped += 1;
