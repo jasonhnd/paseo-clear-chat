@@ -67,6 +67,8 @@
       "label": "回复里有字母选项题时通知我",
       "description": "有回复在等你答题时，Paseo 会发一条通知，点开就进入那个对话。只检查每个对话最新的一条回复。",
       "optionPreview": "通知可预览第一道题的几个选项。",
+      "withoutUserMessageLabel": "没写过话的对话也提醒",
+      "withoutUserMessageDescription": "插件看着出现的问题，就算你从没在这个对话里说过话也会通知。插件第一次启用时已经在等的题不会补发。",
       "remind30Label": "30 分钟后还没答就再提醒一次",
       "remind30Description": "回复还在等的时候多发一条通知。首条通知照常发送。",
       "remind2hLabel": "2 小时后再提醒一次",

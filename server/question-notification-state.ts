@@ -5,6 +5,8 @@ import { basename, dirname, join } from "node:path";
 import {
   QUESTION_NOTIFICATION_SEEN_LIMIT,
   questionNotificationKey,
+  type QuestionConversationObservation,
+  type QuestionWaitingFingerprint,
 } from "../shared/question-notifications";
 
 /**
@@ -20,16 +22,21 @@ import {
  *     "replies": [{ "agentId": "...", "replyFingerprint": "...",
  *                   "lastUserMessageAt": 1700000000000,
  *                   "notifiedAt": 1700000000000, "waitingSince": 1699999000000,
- *                   "remindedAt": 1700001800000, "reminded2At": 1700007200000 }] }
+ *                   "remindedAt": 1700001800000, "reminded2At": 1700007200000 }],
+ *     "waiting": [{ "agentId": "...", "replyFingerprint": "..." },
+ *                 { "agentId": "...", "replyFingerprint": null }] }
  *
  * `installedAt` is the instant of the first install (rule 3); a file without it is treated as
  * no file, exactly like a version 1 file. Newest last. The four reminder clocks (rule 13) are
  * optional and appear only after the first notification or a reminder; an entry written
  * before that feature has none and is never reminded. A present but malformed clock makes the
- * whole file untrusted, the same as any other field. It is written through a same-directory
- * temporary file, fsynced, renamed into place and the directory synced, the way the decision
- * ledger writes `decisions-*.json` (`server/history-archive.ts`). The file is private (0600);
- * the directory is created 0700.
+ * whole file untrusted, the same as any other field. `waiting` (rule 14) is optional so a file
+ * written before that feature still loads: it records, per conversation, the reply-text
+ * fingerprint last seen waiting, or `null` when the last successful scan found nothing waiting.
+ * A missing `waiting` array means no conversation has been observed yet. It is written through
+ * a same-directory temporary file, fsynced, renamed into place and the directory synced, the
+ * way the decision ledger writes `decisions-*.json` (`server/history-archive.ts`). The file is
+ * private (0600); the directory is created 0700.
  * A write failure is logged once and the in-memory set stays authoritative, so a read-only
  * data directory cannot stop notifications. A file that cannot be read, that is not JSON,
  * or whose shape or version is unknown is treated exactly like no file: the caller sees
@@ -79,6 +86,8 @@ interface StateEntry {
 
 interface ParsedState {
   entries: StateEntry[];
+  /** Rule 14: what the last successful scan saw in each conversation, newest scan last. */
+  waiting: { agentId: string; observation: QuestionConversationObservation }[];
   /** The plugin's install instant; a file without a valid one is not this format. */
   installedAt: number;
 }
@@ -116,13 +125,50 @@ function parseState(raw: string): ParsedState | null {
     return null;
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const value = parsed as { version?: unknown; replies?: unknown; installedAt?: unknown };
+  const value = parsed as {
+    version?: unknown; replies?: unknown; waiting?: unknown; installedAt?: unknown;
+  };
   if (value.version !== QUESTION_NOTIFICATION_STATE_VERSION) return null;
   if (typeof value.installedAt !== "number" || !Number.isFinite(value.installedAt)
     || value.installedAt <= 0) {
     return null;
   }
   if (!Array.isArray(value.replies)) return null;
+  const waiting: ParsedState["waiting"] = [];
+  if (value.waiting !== undefined) {
+    if (!Array.isArray(value.waiting)) return null;
+    for (const item of value.waiting) {
+      if (!item || typeof item !== "object") return null;
+      const entry = item as {
+        agentId?: unknown;
+        replyFingerprint?: unknown;
+        askedAt?: unknown;
+        lastUserMessageAt?: unknown;
+      };
+      if (typeof entry.agentId !== "string" || entry.agentId.length === 0) return null;
+      if (entry.replyFingerprint !== null
+        && (typeof entry.replyFingerprint !== "string" || entry.replyFingerprint.length === 0)) {
+        return null;
+      }
+      if (entry.askedAt !== undefined && entry.askedAt !== null
+        && (typeof entry.askedAt !== "number" || !Number.isFinite(entry.askedAt) || entry.askedAt <= 0)) {
+        return null;
+      }
+      if (entry.lastUserMessageAt !== undefined && entry.lastUserMessageAt !== null
+        && (typeof entry.lastUserMessageAt !== "number" || !Number.isFinite(entry.lastUserMessageAt)
+          || entry.lastUserMessageAt <= 0)) {
+        return null;
+      }
+      waiting.push({
+        agentId: entry.agentId,
+        observation: {
+          replyFingerprint: entry.replyFingerprint,
+          askedAt: typeof entry.askedAt === "number" ? entry.askedAt : null,
+          lastUserMessageAt: typeof entry.lastUserMessageAt === "number" ? entry.lastUserMessageAt : null,
+        },
+      });
+    }
+  }
   const entries: StateEntry[] = [];
   const seen = new Set<string>();
   for (const item of value.replies) {
@@ -168,7 +214,7 @@ function parseState(raw: string): ParsedState | null {
     seen.add(key);
     entries.push(stored);
   }
-  return { entries, installedAt: value.installedAt };
+  return { entries, waiting, installedAt: value.installedAt };
 }
 
 async function writePrivateFile(path: string, contents: string): Promise<void> {
@@ -237,6 +283,8 @@ export class QuestionNotificationState {
   private readonly timers: NonNullable<QuestionNotificationStateOptions["timers"]>;
   private readonly writeText: (path: string, contents: string) => Promise<void>;
   private readonly entries = new Map<string, StateEntry>();
+  /** Rule 14: agentId -> what the last successful scan saw in the conversation. */
+  private readonly waiting = new Map<string, QuestionConversationObservation>();
   private loaded = false;
   private hasFile = false;
   private installedAtValue: number | null = null;
@@ -277,6 +325,12 @@ export class QuestionNotificationState {
     for (const entry of entries.entries) {
       this.entries.set(questionNotificationKey(entry), entry);
     }
+    for (const entry of entries.waiting) {
+      // Newest last in the file; delete first so a duplicate becomes the newest entry.
+      this.waiting.delete(entry.agentId);
+      this.waiting.set(entry.agentId, entry.observation);
+    }
+    this.trimWaiting();
     this.installedAtValue = entries.installedAt;
     this.hasFile = true;
   }
@@ -308,6 +362,54 @@ export class QuestionNotificationState {
 
   has(key: string): boolean {
     return this.entries.has(key);
+  }
+
+  /**
+   * Rule 14: what the last successful scan of this conversation saw. `undefined` means the
+   * conversation has never been read; a `null` reply fingerprint means it was read with
+   * nothing waiting; a string is the reply-text fingerprint that was waiting.
+   */
+  observation(agentId: string): QuestionWaitingFingerprint {
+    if (!this.waiting.has(agentId)) return undefined;
+    return this.waiting.get(agentId)!;
+  }
+
+  /** Rule 14: how many conversations have a marker (bound by the same limit). */
+  get waitingSize(): number {
+    return this.waiting.size;
+  }
+
+  /**
+   * Rule 14: record one conversation's observation. The entry moves to the newest position
+   * even when its value did not change, so the cap drops the least recently scanned marker;
+   * the file is only marked dirty when a value actually changed.
+   */
+  observe(
+    agentId: string,
+    observation: {
+      replyFingerprint: string | null;
+      askedAt?: number | null;
+      lastUserMessageAt?: number | null;
+    },
+  ): void {
+    if (!agentId) return;
+    const value: QuestionConversationObservation = observation.replyFingerprint === null
+      ? { replyFingerprint: null, askedAt: null, lastUserMessageAt: null }
+      : {
+        replyFingerprint: observation.replyFingerprint,
+        askedAt: observation.askedAt ?? null,
+        lastUserMessageAt: observation.lastUserMessageAt ?? null,
+      };
+    const had = this.waiting.has(agentId);
+    const previous = this.waiting.get(agentId);
+    this.waiting.delete(agentId);
+    this.waiting.set(agentId, value);
+    this.trimWaiting();
+    const changed = !had || !previous
+      || previous.replyFingerprint !== value.replyFingerprint
+      || previous.askedAt !== value.askedAt
+      || previous.lastUserMessageAt !== value.lastUserMessageAt;
+    if (changed) this.markDirty();
   }
 
   /** Rule 13: the reminder clocks stored for one identity, or null when it is not recorded. */
@@ -476,6 +578,15 @@ export class QuestionNotificationState {
     }
   }
 
+  /** Rule 14: the oldest scan is dropped first; the map's insertion order is scan order. */
+  private trimWaiting(): void {
+    while (this.waiting.size > this.limit) {
+      const oldest = this.waiting.keys().next();
+      if (oldest.done) return;
+      this.waiting.delete(oldest.value);
+    }
+  }
+
   private markDirty(): void {
     this.dirty = true;
     this.generation += 1;
@@ -508,6 +619,13 @@ export class QuestionNotificationState {
       // without one, and a file without it is treated as no file.
       installedAt: this.installedAtValue,
       replies: [...this.entries.values()],
+      // Rule 14: newest scan last, so a reload keeps the same eviction order.
+      waiting: [...this.waiting].map(([agentId, observation]) => ({
+        agentId,
+        replyFingerprint: observation.replyFingerprint,
+        askedAt: observation.askedAt,
+        lastUserMessageAt: observation.lastUserMessageAt,
+      })),
     });
     // The file this instance reads is the file it writes: a custom name (a test, a
     // migration, a different data directory) must never split the two.

@@ -1077,6 +1077,29 @@ test("rule 6: the text follows the stored interface language and falls back to E
   assert.equal(rules.questionNotificationLanguage("de"), "en");
 });
 
+test("rule 14: a single conversation's title names its project first", () => {
+  const withProject = rules.formatQuestionNotification([{ ...ROW, projectName: "shop" }], "en");
+  assert.equal(withProject.title, "shop · Nightly build");
+  assert.equal(withProject.body, "2 questions · Which plan?", "the body is unchanged");
+  assert.equal(
+    rules.formatQuestionNotification([{ ...ROW, projectName: "  shop  " }], "en").title,
+    "shop · Nightly build",
+    "the project name is flattened",
+  );
+  assert.equal(
+    rules.formatQuestionNotification([{ ...ROW, title: null, projectName: "shop" }], "en").title,
+    "shop · a conversation",
+  );
+  assert.equal(
+    rules.formatQuestionNotification([
+      { ...ROW, projectName: "shop" },
+      { ...ROW, agentId: "agent-b", projectName: "blog" },
+    ], "en").title,
+    "2 conversations are waiting for an answer",
+    "several conversations keep the count; no single project name is chosen",
+  );
+});
+
 test("rule 6: the first three option previews keep their letters and original text in every language", () => {
   const row = {
     ...ROW,
@@ -1278,6 +1301,7 @@ test("rule 8: a missing value is on, only false turns it off", () => {
       enabled: true,
       language: "en",
       dismissed: [],
+      notifyWithoutUserMessage: true,
       remindAfter30Minutes: true,
       remindAfter2Hours: false,
       quietStart: null,
@@ -1285,6 +1309,15 @@ test("rule 8: a missing value is on, only false turns it off", () => {
       snoozes: [],
       replySnoozes: [],
     },
+  );
+  assert.equal(
+    server.questionNotificationSettings({ questionNotifyWithoutUserMessage: false }).notifyWithoutUserMessage,
+    false,
+    "only an explicit false turns the watched appearance off",
+  );
+  assert.equal(
+    server.questionNotificationSettings({ questionNotifyWithoutUserMessage: true }).notifyWithoutUserMessage,
+    true,
   );
   assert.equal(server.questionNotificationSettings({ showQuestionNotifications: false }).enabled, false);
   assert.equal(server.questionNotificationSettings({ showQuestionNotifications: true }).enabled, true);
