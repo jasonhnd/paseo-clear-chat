@@ -2,9 +2,10 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// Command text is tokenized by whitespace and ; & |, then each word is masked on its
-// own. These tables are the contract: every example from the second review is here,
-// plus the exact-list flags and names that must stay untouched.
+// The command mask is a tokenizer plus a left-to-right scanner. These tables pin the
+// second and third review examples: every JSON key (including nested ones), quoted form
+// bodies and URL queries, URL and -u credentials, the extended flag list, sh -c scripts,
+// and a whole $(...) value. The public fixture name is a placeholder, never a real one.
 
 function sanitize(text) {
   const h = createToolHarness("ios", {});
@@ -14,9 +15,9 @@ function sanitize(text) {
   return result;
 }
 
-test("secret values, headers and home paths are masked", () => {
+test("secret values, headers, JSON keys, URLs and scripts are masked", () => {
   const cases = [
-    // Home paths, including lower-case Windows "users".
+    // Home paths, including lower-case Windows "users" and a path inside a quoted word.
     ["cat /Users/someone/projects/app/file.ts", "cat ~/projects/app/file.ts"],
     ["cat /home/someone/app/file.ts", "cat ~/app/file.ts"],
     ["cat C:\\Users\\someone\\app\\src\\file.ts", "cat ~/app\\src\\file.ts"],
@@ -29,10 +30,21 @@ test("secret values, headers and home paths are masked", () => {
     ["token=abc run", "token=*** run"],
     ["export GITHUB_TOKEN=abc", "export GITHUB_TOKEN=***"],
     ["A=1 B=2 SECRET_KEY=abc C=3", "A=1 B=2 SECRET_KEY=*** C=3"],
-    ['TOKEN="abc123" npm test', "TOKEN=*** npm test"],
-    ["TOKEN='abc def' run", "TOKEN=*** run"],
+    ['TOKEN="abc123" npm test', 'TOKEN="***" npm test'],
+    ["TOKEN='abc def' run", "TOKEN='***' run"],
     ["PATH=/usr/bin;TOKEN=abc npm test", "PATH=/usr/bin;TOKEN=*** npm test"],
     ["A=1&&GITHUB_TOKEN=abc run", "A=1&&GITHUB_TOKEN=*** run"],
+    // A quoted form body is scanned like an unquoted one.
+    ["curl -d 'user=b&password=a' https://x", "curl -d 'user=b&password=***' https://x"],
+    // URL query parameters and URL userinfo.
+    ["curl \"https://x/cb?token=abc123\"", "curl \"https://x/cb?token=***\""],
+    ["curl 'https://x/?a=1&token=abc'", "curl 'https://x/?a=1&token=***'"],
+    ["curl https://x/?a=1&token=abc", "curl https://x/?a=1&token=***"],
+    ["curl 'https://api.example.com/v1?api_key=abc'", "curl 'https://api.example.com/v1?api_key=***'"],
+    ["curl https://user:pass@host/x", "curl https://user:***@host/x"],
+    ["curl -u user:pass123 https://x", "curl -u user:*** https://x"],
+    ["curl --user user:pass123 https://x", "curl --user user:*** https://x"],
+    ["curl --user=user:pass123 https://x", "curl --user=user:*** https://x"],
     // Exact secret flags, both forms and case-insensitive names.
     ["tool --token abc123 --verbose", "tool --token *** --verbose"],
     ["tool --TOKEN=abc123 --verbose", "tool --TOKEN=*** --verbose"],
@@ -46,36 +58,63 @@ test("secret values, headers and home paths are masked", () => {
     ["gpg --passphrase abc --decrypt f", "gpg --passphrase *** --decrypt f"],
     ["tool --client-secret=abc", "tool --client-secret=***"],
     ["tool --auth-token abc --verbose", "tool --auth-token *** --verbose"],
-    // Headers and JSON, with quotes around the whole argument and around the value.
+    // The extended flags mask a literal value but leave a path to the home-path rule.
+    ["tool --private-key abc", "tool --private-key ***"],
+    ["tool --key abc", "tool --key ***"],
+    ["tool --private-key /home/u/key", "tool --private-key ~/key"],
+    ["tool --key=/Users/someone/key", "tool --key=~/key"],
+    // Headers, JSON (every key, nested) and two headers in one quoted argument.
     ["curl -H \"X-Api-Key: abc123\" https://x", "curl -H \"X-Api-Key: ***\" https://x"],
     ["curl -d '{\"token\": \"abc123\"}'", "curl -d '{\"token\": \"***\"}'"],
     ["\"api_key\": \"abc123\"", "\"api_key\": \"***\""],
     ["Authorization: Bearer abc.def", "Authorization: Bearer ***"],
     ["curl -H 'Authorization: Basic xyz' https://x", "curl -H 'Authorization: Basic ***' https://x"],
     ["X-Authorization: abc", "X-Authorization: ***"],
+    ["X-Api-Key: {abc}", "X-Api-Key: ***}"],
+    ["curl -d '{\"user\": \"b\", \"password\": \"pw-1\"}' https://api",
+      "curl -d '{\"user\": \"b\", \"password\": \"***\"}' https://api"],
+    ["curl -d '{\"username\":\"u\",\"client_secret\":\"cs-2\"}' https://api",
+      "curl -d '{\"username\":\"u\",\"client_secret\":\"***\"}' https://api"],
+    ["curl -d '{\"data\":{\"token\":\"tk-3\"}}' https://api",
+      "curl -d '{\"data\":{\"token\":\"***\"}}' https://api"],
+    ["curl -d '{\"password\": \"pw-4\", \"user\": \"b\"}' https://api",
+      "curl -d '{\"password\": \"***\", \"user\": \"b\"}' https://api"],
+    ["curl -d '[{\"token\":\"abc\"}]'", "curl -d '[{\"token\":\"***\"}]'"],
+    ["curl -d '{\"a\":1,\"x-auth-token\":\"t\"}'", "curl -d '{\"a\":1,\"x-auth-token\":\"***\"}'"],
+    ["curl -H 'Content-Type: application/json' -H 'X-Token: t' x",
+      "curl -H 'Content-Type: application/json' -H 'X-Token: ***' x"],
+    ["curl -H 'X-Api-Key: k, Authorization: Bearer t' x",
+      "curl -H 'X-Api-Key: ***, Authorization: Bearer ***' x"],
+    // A quoted sh -c script is masked by the same rules.
+    ["sh -c \"export TOKEN=abc; run\"", "sh -c \"export TOKEN=***; run\""],
+    ["sh -c 'TOKEN=abc run'", "sh -c 'TOKEN=*** run'"],
+    ["bash -c \"curl -H 'X-Api-Key: k' x\"", "bash -c \"curl -H 'X-Api-Key: ***' x\""],
+    // A whole $(...) value becomes one ***, with no half of its parentheses left.
+    ["tool --token $(cat ~/.token)", "tool --token ***"],
+    ["TOKEN=$(cat file)", "TOKEN=***"],
+    ["tool --token=$(cat ~/.token)", "tool --token=***"],
   ];
   for (const [input, expected] of cases) {
     assert.equal(sanitize(input), expected, input);
   }
 });
 
-test("names and flags outside the exact lists are not masked", () => {
+test("names, flags and values outside the rules are not masked", () => {
   const cases = [
     // Whole-segment rule: PASSAGE/AUTHOR/TOKENISH are not secret names.
     ["PASSAGE=hello", "PASSAGE=hello"],
-    ["AUTHOR=jason", "AUTHOR=jason"],
+    ["AUTHOR=someone", "AUTHOR=someone"],
     ["TOKENISH=abc", "TOKENISH=abc"],
     // Exact flag list: these flags are not on it.
-    ["tool --author=jason", "tool --author=jason"],
-    ["tool --author jason", "tool --author jason"],
+    ["tool --author=someone", "tool --author=someone"],
+    ["tool --author someone", "tool --author someone"],
     ["tool --pass-through value", "tool --pass-through value"],
-    ["tool --private-key abc", "tool --private-key abc"],
     ["tool --signing-key abc", "tool --signing-key abc"],
-    ["tool --key abc", "tool --key abc"],
     ["tool --password-file=/home/u/pw", "tool --password-file=~/pw"],
     ["tool --api-key-id=abc", "tool --api-key-id=abc"],
     ["tool --tokenizer foo", "tool --tokenizer foo"],
     ["tool --verbose=true", "tool --verbose=true"],
+    ["tool --token --verbose", "tool --token --verbose"],
     // Ordinary commands are unchanged.
     ["npm test", "npm test"],
     ["git diff --stat", "git diff --stat"],
@@ -91,10 +130,21 @@ test("names and flags outside the exact lists are not masked", () => {
     ["/Volumes/someone/x.ts", "/Volumes/someone/x.ts"],
     // A quoted sentence that merely contains a flag is not a flag argument.
     ["git commit -m \"handle --token abc value\"", "git commit -m \"handle --token abc value\""],
-    // The previous review's non-secret credential shapes stay as typed.
-    ["curl -u user:pass123", "curl -u user:pass123"],
+    // These shapes stay as typed.
+    ["curl -u user https://x", "curl -u user https://x"],
     ["mysql -pSecret123", "mysql -pSecret123"],
     ["GH_PAT=github_pat_abc", "GH_PAT=github_pat_abc"],
+    ["app.token=abc run", "app.token=abc run"],
+    ["TOKEN+=abc run", "TOKEN+=abc run"],
+    ["{\"user\":\"b\",\"name\":\"n\"}", "{\"user\":\"b\",\"name\":\"n\"}"],
+    ["Authorization: Bearer", "Authorization: Bearer"],
+    ["X-Api-Key:", "X-Api-Key:"],
+    ["tool --private-key", "tool --private-key"],
+    ["curl -H 'Content-Type: application/json'", "curl -H 'Content-Type: application/json'"],
+    ["sh -c \"echo hello\"", "sh -c \"echo hello\""],
+    ["echo \"a  b\"   'c d'", "echo \"a  b\"   'c d'"],
+    ["  leading and trailing   ", "  leading and trailing   "],
+    ["a\t\tb ;; c||d", "a\t\tb ;; c||d"],
   ];
   for (const [input, expected] of cases) {
     assert.equal(sanitize(input), expected, input);
