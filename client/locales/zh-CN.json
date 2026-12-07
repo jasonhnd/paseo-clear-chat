@@ -38,6 +38,8 @@
     "waitDays": "{{days}} 天",
     "listError": "无法加载答题队列。",
     "listPartial": "部分对话未能检查。",
+    "newSinceOne": "打开之后新来了 1 条",
+    "newSince": "打开之后新来了 {{count}} 条",
     "send": "发送给 {{title}}",
     "sendNow": "立即发送给 {{title}}",
     "sendAnswered": "将 {{chosen}}/{{total}} 个答案发给 {{title}}",

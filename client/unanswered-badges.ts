@@ -333,12 +333,12 @@ function defaultEnabled(): boolean {
   return getEnhancerPreferences().showUnansweredCounts !== false;
 }
 
-function documentIsVisible(): boolean {
+export function documentIsVisible(): boolean {
   const document = (globalThis as { document?: { visibilityState?: string } }).document;
   return document === undefined || document.visibilityState !== "hidden";
 }
 
-function subscribeDocumentVisibility(listener: () => void): () => void {
+export function subscribeDocumentVisibility(listener: () => void): () => void {
   const document = (globalThis as {
     document?: {
       addEventListener?: (type: string, handler: () => void) => void;

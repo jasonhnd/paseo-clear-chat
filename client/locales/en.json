@@ -38,6 +38,8 @@
     "waitDays": "{{days}} d",
     "listError": "Couldn’t load the answer queue.",
     "listPartial": "Some conversations couldn’t be checked.",
+    "newSinceOne": "1 new since you opened",
+    "newSince": "{{count}} new since you opened",
     "send": "Send to {{title}}",
     "sendNow": "Send now to {{title}}",
     "sendAnswered": "Send {{chosen}}/{{total}} to {{title}}",

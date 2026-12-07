@@ -38,6 +38,8 @@
     "waitDays": "{{days}} 日",
     "listError": "回答キューを読み込めませんでした。",
     "listPartial": "一部の会話を確認できませんでした。",
+    "newSinceOne": "開いてから新しい質問が1件",
+    "newSince": "開いてから新しい質問が{{count}}件",
     "send": "{{title}} に送信",
     "sendNow": "{{title}} に今すぐ送信",
     "sendAnswered": "{{title}} に {{chosen}}/{{total}} 件を送信",

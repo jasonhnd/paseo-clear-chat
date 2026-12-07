@@ -231,8 +231,12 @@ test("the Answer queue draws known icons only, with no placeholder for a missing
   assert.equal(rows.length, 4);
   assert.deepEqual(rows.map(row => f.icons(row).map(icon => icon.props.provider)), [["claude"], [], [], []]);
   const line = rows[1].props.children[0];
-  assert.equal(line.props.children[0], null);
-  assert.equal(line.props.children[1].props.children, "missing");
+  // A row that is not new has no leading dot; after that come the provider icon (absent
+  // here) and the title.
+  const [dot, icon, title] = line.props.children;
+  assert.equal(dot, null, "a row that is not new carries no dot");
+  assert.equal(icon, null, "a provider without an icon draws no placeholder");
+  assert.equal(title.props.children, "missing");
 });
 
 test("a host without ProviderIcon renders plain titles and does not request the icon catalog", async t => {
