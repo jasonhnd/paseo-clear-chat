@@ -410,6 +410,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     return () => clearTimeout(timer);
   }, [agentId, at, surface, focusOptionsOnOpen, takeDockOpenFocus]);
   const cappedPopover = Platform.OS === "web" && surface === "popover" && (!readOnlyNow || followupAvailable);
+  // The popover, compact sheet and dock keep the card footer's main Send outside their
+  // question scroll; the restatement editor's own Send scrolls with the question.
+  const docked = surface === "dock";
+  const compactSheet = cappedPopover && compact;
+  const pinnedBody = docked || cappedPopover;
   useEffect(() => {
     if (!cappedPopover) { setPopoverBackdrop(null); return; }
     const card = root.current as unknown as HTMLElement | null;
@@ -500,6 +505,39 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // A layout effect starts the transition before the newly selected question is painted.
   // The fallback also lets non-DOM renderers use the component without a layout hook.
   const useCommitEffect = React.useLayoutEffect ?? useEffect;
+  // A pinned card scrolls its question body between a fixed header and footer, so content
+  // appended to the end of the question can land below the visible area. Reveal the
+  // next-question line once, when answering the current question brings it into being, and
+  // the send-error notice once per new failure. Focus is never moved: a failed send still
+  // returns focus to the footer's Send.
+  const revealPinnedTail = (testID: string) => {
+    if (!pinnedBody) return;
+    const card = root.current as unknown as { querySelector?: (selector: string) => HTMLElement | null } | null;
+    scrollRowIntoView(card?.querySelector?.(`[data-testid="${testID}"]`) ?? null);
+  };
+  const nextOpenNumbers = !!session && cardVisible ? unansweredQuestionNumbers(agentId, at) : [];
+  const nextQuestionOffered = !!session && cardVisible && !readOnlyNow && nextOpenNumbers.length > 0
+    && !nextOpenNumbers.includes(questionNumber(session.set, index));
+  const offeredNext = useRef<{ agentId: string; at: number; index: number; offered: boolean; visible: boolean } | null>(null);
+  useCommitEffect(() => {
+    const previous = offeredNext.current;
+    offeredNext.current = { agentId, at, index, offered: nextQuestionOffered, visible: cardVisible };
+    if (!nextQuestionOffered) return;
+    if (!previous || !previous.visible || previous.agentId !== agentId || previous.at !== at
+      || previous.index !== index || previous.offered) return;
+    revealPinnedTail("option-next-question");
+  }, [agentId, at, index, nextQuestionOffered, cardVisible]);
+  // The failure token is a new object for every failed attempt, even when the transport
+  // reports the same reason again; reading it once per token keeps a redraw from pulling
+  // the view back down after someone scrolled away.
+  const shownSendError = useRef<OptionSession["sendError"]>(session?.sendError);
+  useCommitEffect(() => {
+    const next = session?.sendError;
+    const previous = shownSendError.current;
+    shownSendError.current = next;
+    if (!next || next === previous) return;
+    revealPinnedTail("option-send-error");
+  }, [session?.sendError]);
   // A collapse or expansion moves the rows below it. Put the control the person just
   // pressed back under their finger instead of letting the card jump to the top.
   useCommitEffect(() => {
@@ -851,11 +889,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       ? state : { agentId, at, index, height: 0, empty: false }), ...change }));
   };
   const readOnly = readOnlyNow;
-  // The popover, compact sheet and dock keep the card footer's main Send outside their
-  // question scroll; the restatement editor's own Send scrolls with the question.
-  const docked = surface === "dock";
-  const compactSheet = cappedPopover && compact;
-  const pinnedBody = docked || cappedPopover;
   const fills = optionCardSurfaces(tokens);
   const cardBackground = fills.card[session.followupStatus ?? "normal"];
   const updatePopoverScrollCue = (offset: number, viewport: number, content: number) => {
