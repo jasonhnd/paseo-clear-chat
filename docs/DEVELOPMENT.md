@@ -54,6 +54,8 @@ Mouse and touch choices stay on the current question. **Next question** moves to
 
 Send failures keep the draft. The main message distinguishes a connection failure before sending, a closed conversation, and other failures. When a send may have reached the host but confirmation was lost, the card uses the existing unconfirmed wording. The raw reason is shown only in collapsed-by-default **Details**. Agent receipt failures are unchanged.
 
+A live send that does not return is checked after fifteen seconds, counted from the host call rather than from the Send press. The card stays locked and offers **Check now** and **Open conversation**. Check now reads one projected tail page from the same agent handle and looks for the exact frozen message; a match settles the card as sent. A complete page without it says the host has not confirmed the message and offers **Back to editing** or **Send again**, beside the warning that a second copy may arrive; nothing is resent automatically. A failed, gapped or stale read keeps the card locked and says the check could not be completed. A late host success still settles the card, or, after Back to editing, stays an ordinary chat message when the answer changed.
+
 The intro below the header follows the Undo setting and does not appear in the Answer queue or in a conversation with recorded decisions. **Got it** and the first completed card send save `preferences.cardIntroSeen` in host settings.
 
 ## Taking an answer back

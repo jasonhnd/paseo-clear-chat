@@ -237,19 +237,25 @@ rows.push(["11. a new assistant reply during holding leaves both cards independe
   assert.equal(shape(f.s, 20).readOnly, false);
 }]);
 
-rows.push(["12. a live send that never resolves stays sending", async t => {
+rows.push(["12. a live send that never resolves shows the check row but stays locked", async t => {
   const f = fixture(t);
+  f.s.__setRestoredSendTimeoutForTests(50);
   let release;
   f.s.setOptionSender(() => new Promise(resolve => { release = resolve; }));
   f.s.publishAssistantReply("a", { at: 10, text: reply });
   f.s.choose("a", 0, "A");
   f.s.choose("a", 1, "B");
   void f.s.sendAnswer("a", 10);
-  await sleep(50);
+  await sleep(20);
   assert.equal(shape(f.s).sendState, "sending");
-  await sleep(250);
-  assert.equal(shape(f.s).sendState, "sending", "the 15 s window is only for a restored send");
+  await sleep(60);
+  const waiting = f.s.getOptionSessionAt("a", 10);
+  assert.equal(waiting.sendState, "sending", "the card stays locked while it can still settle");
+  assert.equal(waiting.sending, true);
+  assert.equal(waiting.liveSendCheck, "timedOut");
   release();
+  await sleep(20);
+  assert.equal(shape(f.s).sendState, "sent", "a late host success still settles it");
 }]);
 
 rows.push(["13. cancel always enters undone, never idle", async t => {

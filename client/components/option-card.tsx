@@ -6,7 +6,7 @@ import { Markdown, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "../messages";
 import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
-import { closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
+import { checkStuckLiveSend, closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, releaseStuckLiveSend, resendStuckLiveSend, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
 import { answerFollowupText } from "../option-session";
 import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
@@ -881,7 +881,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const sendHoldEnabled = preferences.sendHold !== false;
   const showIntro = !queue && !postSend && !readOnly && !queued && areEnhancerPreferencesReady() && preferences.cardIntroSeen === false
     && conversationDecisions?.length === 0;
-  const showChecking = session.sendState === "sending" && session.restoredSendCheck === true;
+  const liveSendCheck = session.sendState === "sending" && session.sending ? session.liveSendCheck : undefined;
+  const stuckText = liveSendCheck === "failed" ? t("answerCard.sendCheckFailed")
+    : liveSendCheck === "timedOut" ? t("answerCard.sendStuckChecking") : null;
+  const stuckAction = liveSendCheck === "failed" ? t("answerCard.sendCheckAgain") : t("answerCard.sendCheckNow");
+  const showChecking = (session.sendState === "sending" && session.restoredSendCheck === true) || liveSendCheck === "checking";
+  const openConversation = openAgent ?? onClose;
   const showUnconfirmed = session.sendUnconfirmed === true && !holding && !readOnly && !session.sending && session.sendState !== "sending";
   const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !queued && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
@@ -1921,6 +1926,39 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {showChecking ? <Text testID="option-send-checking" accessibilityRole="alert" style={{ ...muted, color: tokens.foregroundMuted }}>{t("answerCard.sendChecking")}</Text> : null}
         {showUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendUnconfirmed")}</Text> : null}
         {showInterrupted ? <Text testID="option-send-interrupted" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendInterrupted")}</Text> : null}
+        {liveSendCheck === "timedOut" || liveSendCheck === "failed" ? <View testID="option-send-stuck" style={{ gap: 4 }}>
+          <Text testID="option-send-stuck-text" accessibilityRole="alert" style={{ ...muted, color: liveSendCheck === "failed" ? tokens.danger : tokens.foregroundMuted }}>
+            {stuckText}
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable {...focusProps("option-send-check")} testID="option-send-check" accessibilityRole="button"
+              onPress={() => { void checkStuckLiveSend(agentId, at); }}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-send-check")]}>
+              <Text style={label}>{stuckAction}</Text>
+            </Pressable>
+            {openConversation ? <Pressable {...focusProps("option-send-open-conversation")} testID="option-send-open-conversation" accessibilityRole="button"
+              onPress={openConversation}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-send-open-conversation")]}>
+              <Text style={label}>{t("answerCard.openConversation")}</Text>
+            </Pressable> : null}
+          </View>
+        </View> : null}
+        {liveSendCheck === "missed" ? <View testID="option-send-not-confirmed" style={{ gap: 4 }}>
+          <Text testID="option-send-not-confirmed-text" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.liveSendNotConfirmed")}</Text>
+          <Text testID="option-send-duplicate-warning" style={muted}>{t("answerCard.sendAgainWarning")}</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable {...focusProps("option-send-back-to-edit")} testID="option-send-back-to-edit" accessibilityRole="button"
+              onPress={() => { if (releaseStuckLiveSend(agentId, at)) focus("option-send"); }}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-send-back-to-edit")]}>
+              <Text style={label}>{t("answerCard.backToEditing")}</Text>
+            </Pressable>
+            <Pressable {...focusProps("option-send-again")} testID="option-send-again" accessibilityRole="button"
+              onPress={() => { if (resendStuckLiveSend(agentId, at, queue?.send)) focus("option-hold-undo"); }}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent }, focusStyle("option-send-again")]}>
+              <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.sendAgain")}</Text>
+            </Pressable>
+          </View>
+        </View> : null}
         {(() => {
           const body = readOnly && Platform.OS === "web" ? <View style={{ backgroundColor: fills.readOnlyWebBody }} ref={(node: View | null) => {
             const frame = node as unknown as HTMLElement | null;
