@@ -822,6 +822,7 @@ export function MyMessagesCalendarScreen({
               time={formatClock(decision.at)}
               tokens={tokens}
               t={t}
+              locale={locale}
               compact={layout.compact}
               untitled={t("myMessages.screenUntitled")}
               onOpen={openAgent

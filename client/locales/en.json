@@ -478,6 +478,8 @@
       "unmatched": "Answered {{answer}} (question not matched)",
       "ambiguous": "Answered {{answer}} ({{count}} questions, cannot tell which one)",
       "note": "Added: {{note}}",
+      "changedFrom": "changed from {{letter}} · {{day}}",
+      "changedTo": "Changed to {{letter}} on {{day}}",
       "expand": "Show more",
       "collapse": "Show less",
       "backfill": "Still recording the decisions from these days…",
