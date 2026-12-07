@@ -180,7 +180,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   newerQuestion?: React.ReactNode;
   keptEditable?: boolean;
   queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; queueing: boolean;
-    pendingPermission?: PendingCardPermission | null; isCurrent(): boolean; focusOptionsOnOpen?: boolean };
+    pendingPermission?: PendingCardPermission | null; isCurrent(): boolean; focusOptionsOnOpen?: boolean;
+    /** The host reported `error` or `closed` for this agent at the last read. */
+    stopped?: boolean };
 }) {
   const { t, locale } = useTranslation(messages);
   const preferences = useEnhancerPreferences();
@@ -221,6 +223,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // `warn` offers "remove the extras" and "send anyway"; `confirm` is the second press
   // that actually sends the over-cap run. `kind` remembers which action was attempted.
   const [limitConfirm, setLimitConfirm] = useState<{ key: string; step: "warn" | "confirm"; kind: "send" | "partial" } | null>(null);
+  // A stopped agent asks once before an answer leaves from the queue card. The prompt is the
+  // only way through: pressing Send again does not dispatch, so the first press can never be
+  // mistaken for the confirmation.
+  const [stoppedConfirm, setStoppedConfirm] = useState<{ key: string; kind: "send" | "partial" } | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
   // The card, the question and the reply the reader asked to dismiss; "Not options" asks once
   // in place before a second press closes the card for good. The question-set object and the
@@ -939,6 +945,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const blocked = queue?.blocked;
   const blockedLabel = blocked === "running" ? t("answerQueue.agentRunning")
     : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
+  // A stopped agent never disables Send: it changes the label and adds one confirmation, so a
+  // closed conversation the host can wake, or a temporary error, still accepts the answer.
+  const stopped = queue?.stopped === true;
   const disabled = readOnly || session.sending || session.sendState === "sending" || runningBlocked || !!blocked || holding || queued;
   const dismissAvailable = !postSend && !readOnly && !session.sending && session.sendState !== "sending" && !holding && !queued;
   // The restate action is gated by the very same judgement that disables Send: an agent that
@@ -970,6 +979,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const dismissConfirmOpen = dismissConfirm !== null && !dismissConfirmStale(dismissConfirm, dismissAvailable);
   if (dismissConfirm !== null && !dismissConfirmOpen) setDismissConfirm(null);
+  // The confirmation belongs to one card and one status. A recovered agent, a new card or a
+  // replaced reply drops it, so a stale prompt can never send after the warning disappeared.
+  const stoppedStep = stoppedConfirm !== null && stoppedConfirm.key === cardKey && stopped ? stoppedConfirm : null;
+  if (stoppedConfirm !== null && stoppedStep === null) setStoppedConfirm(null);
   const questionCount = session.set.questions.length;
   const longStepper = questionCount > 3;
   const navigationDisabled = session.followupStatus === "ended" || (!readOnly && disabled);
@@ -2396,6 +2409,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const sendPress = () => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || sendDisabled || (queue && !queue.isCurrent())) return;
+          // A stopped agent asks first. Every press on Send opens that one prompt; only its
+          // own button dispatches, so the answer can never leave on an unconfirmed press.
+          if (stopped) {
+            setStoppedConfirm({ key: cardKey, kind: "send" });
+            return;
+          }
           if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "send")) {
             setLimitConfirm({ key: cardKey, step: "warn", kind: "send" });
             return;
@@ -2411,6 +2430,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                 ? t("answerQueue.confirmContinue", { question: number(index) })
                 : t("answerQueue.confirm", { question: number(index), title: queue.title })
               : missing !== null ? t("answerQueue.missing", { question: number(missing), title: queue.title })
+              : stopped ? t("answerQueue.answerAnyway")
               : t("answerQueue.send", { title: queue.title }))
             : customOpen && customConfirmed === undefined ? t("answerCard.sendAction") : missing === null ? t("answerCard.send", { answer: answerIndex(agentId, at) ?? "" }) : t("answerCard.missing", { question: number(missing) })}</Text>
         </Pressable>;
@@ -2430,6 +2450,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialPress = () => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || (queue && !queue.isCurrent())) return;
+          if (stopped) {
+            setStoppedConfirm({ key: cardKey, kind: "partial" });
+            return;
+          }
           if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "partial")) {
             setLimitConfirm({ key: cardKey, step: "warn", kind: "partial" });
             return;
@@ -2439,6 +2463,35 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={partialPress} style={[{ minHeight: queue ? 44 : 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
           <Text numberOfLines={queue && !queueing ? 2 : undefined} style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t(queueing ? "answerCard.queueAnswered" : queue ? "answerQueue.sendAnswered" : "answerCard.sendAnswered", { ...(queue ? { title: queue.title } : {}), chosen: answeredCount, total: session.set.questions.length })}</Text>
         </Pressable> : null;
+        // The stopped-agent confirmation. It appears when Send or Send answered is pressed on
+        // a card whose agent reported `error` or `closed`, names the risk once, and sends only
+        // from its own button. Over the option cap the same press continues into that warning,
+        // so both gates keep their own second press.
+        const stoppedRow = stoppedStep ? <View testID="option-stopped-confirm" style={{ gap: 4 }}>
+          <Text testID="option-stopped-confirm-text" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>
+            {t("answerQueue.answerAnywayConfirm")}
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable testID="option-stopped-confirm-send" accessibilityRole="button" onPress={() => {
+              if (queue && !queue.isCurrent()) return;
+              const kind = stoppedStep.kind;
+              setStoppedConfirm(null);
+              const current = getOptionSessionAt(agentId, at);
+              if (!current || current.at !== at) return;
+              if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === kind)) {
+                setLimitConfirm({ key: cardKey, step: "warn", kind });
+                return;
+              }
+              if (kind === "partial") partialNow(); else sendNow();
+            }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.danger }, focusStyle("option-stopped-confirm-send")]}>
+              <Text style={{ ...label, color: tokens.danger, fontWeight: "700" }}>{t("answerQueue.sendAnyway")}</Text>
+            </Pressable>
+            <Pressable testID="option-stopped-cancel" accessibilityRole="button" onPress={() => setStoppedConfirm(null)}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-stopped-cancel")]}>
+              <Text style={label}>{t("answerCard.multiLimitCancel")}</Text>
+            </Pressable>
+          </View>
+        </View> : null;
         // The over-cap warning. It appears when Send is pressed, replaces neither Send nor
         // the partial exit, and asks once. `trim` keeps the first letters within the cap,
         // `anyway` asks for a second press, and that second press sends exactly what the
@@ -2499,6 +2552,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {reviewLine}
           {preview}
           {partialNote}
+          {stoppedRow}
           {limitRow}
           {holding ? holdRow : <>{sendButton}{partialButton}</>}
         </View>;

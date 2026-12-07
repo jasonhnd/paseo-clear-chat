@@ -2,6 +2,13 @@
   "answerQueue": {
     "agentRunning": "正在等待代理…",
     "agentArchived": "对话已归档",
+    "agentStopped": "代理已停止",
+    "agentClosed": "对话已关闭",
+    "stoppedBeforeAnswer": "这个代理在你回答前已经停止，答案可能无法送达。",
+    "openConversation": "打开对话",
+    "answerAnyway": "仍然回答",
+    "sendAnyway": "仍然发送",
+    "answerAnywayConfirm": "这个代理在你回答前已经停止。仍然发送这个答案？",
     "confirmContinue": "确认第 {{question}} 题并继续",
     "title": "答题队列",
     "keywords": { "answer": "答题", "question": "问题", "queue": "队列" },

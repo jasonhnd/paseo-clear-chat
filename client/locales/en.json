@@ -2,6 +2,13 @@
   "answerQueue": {
     "agentRunning": "Waiting for the agent…",
     "agentArchived": "Conversation archived",
+    "agentStopped": "Agent stopped",
+    "agentClosed": "Conversation closed",
+    "stoppedBeforeAnswer": "This agent stopped before you answered. The answer may not be delivered.",
+    "openConversation": "Open conversation",
+    "answerAnyway": "Answer anyway",
+    "sendAnyway": "Send anyway",
+    "answerAnywayConfirm": "This agent stopped before you answered. Send the answer anyway?",
     "confirmContinue": "Confirm Q{{question}} and continue",
     "title": "Answer queue",
     "keywords": { "answer": "answer", "question": "question", "queue": "queue" },

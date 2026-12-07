@@ -413,6 +413,137 @@ test("an archive event on the bound handle rechecks and advances without sending
   assert.deepEqual(q.sends, []);
 });
 
+test("a stopped agent is named on the row and the card, and Send asks once before sending", async t => {
+  const opened = [];
+  const q = fixture(t, { compact: false, agents: { amber: { status: "error" } }, navigation: { openAgent: target => opened.push(target) } });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  assert.match(q.h.text(q.listRows()[0]), /Agent stopped/);
+  const notice = q.one("answer-queue-agent-stopped");
+  assert.ok(notice, "the card names the stopped agent");
+  assert.match(q.h.text(notice), /This agent stopped before you answered\. The answer may not be delivered\./);
+  q.press("answer-queue-open-agent");
+  assert.deepEqual(opened, [{ agentId: "amber", serverId: "host" }]);
+
+  q.press("option-row-A");
+  const send = q.one("option-send");
+  assert.equal(send.props.disabled, false, "a stopped agent never disables the answer");
+  assert.equal(q.h.text(send), "Answer anyway");
+  q.press("option-send");
+  assert.deepEqual(q.sends, [], "the first press only asks");
+  assert.ok(q.one("option-stopped-confirm"), "the confirmation replaces nothing and appears in place");
+  assert.match(q.h.text(q.one("option-stopped-confirm-text")), /Send the answer anyway\?/);
+  q.press("option-stopped-confirm-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]], "the confirmed answer keeps the ordinary message");
+});
+
+test("a closed conversation is named as closed and keeps the same confirmation", async t => {
+  const q = fixture(t, { compact: false, agents: { amber: { status: "closed" } } });
+  q.state.rows = [{ ...amber, status: "closed" }, blue];
+  await q.settle();
+  assert.match(q.h.text(q.listRows()[0]), /Conversation closed/);
+  assert.match(q.h.text(q.one("answer-queue-agent-stopped")), /stopped before you answered/);
+  q.press("option-row-A");
+  assert.equal(q.h.text(q.one("option-send")), "Answer anyway");
+  q.press("option-send");
+  assert.deepEqual(q.sends, []);
+  assert.ok(q.one("option-stopped-confirm"));
+});
+
+for (const status of ["idle", "initializing"]) {
+  test(`a ${status} agent keeps the ordinary Send and sends on the first press`, async t => {
+    const q = fixture(t, { compact: false, agents: { amber: { status } } });
+    q.state.rows = [{ ...amber, status }, blue];
+    await q.settle();
+    assert.doesNotMatch(q.h.text(q.listRows()[0]), /Agent stopped|Conversation closed/);
+    assert.equal(q.one("answer-queue-agent-stopped"), undefined);
+    q.press("option-row-A");
+    assert.equal(q.h.text(q.one("option-send")), "Send to Amber conversation");
+    q.press("option-send");
+    await q.settle();
+    assert.deepEqual(q.sends, [["amber", "1A"]]);
+  });
+}
+
+test("a row without a status and no live snapshot keeps today's card", async t => {
+  const q = fixture(t, { compact: false });
+  await q.settle();
+  assert.doesNotMatch(q.h.text(q.listRows()[0]), /Agent stopped|Conversation closed/);
+  assert.equal(q.one("answer-queue-agent-stopped"), undefined);
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
+test("a recovered agent clears the warning and a pending confirmation", async t => {
+  const agents = { amber: { status: "error" } };
+  const q = fixture(t, { compact: false, agents });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send");
+  assert.ok(q.one("option-stopped-confirm"));
+  agents.amber.status = "idle";
+  q.updateAgent({ id: "amber", status: "idle" });
+  await q.settle();
+  assert.equal(q.one("option-stopped-confirm"), undefined);
+  assert.equal(q.one("answer-queue-agent-stopped"), undefined);
+  assert.doesNotMatch(q.h.text(q.listRows()[0]), /Agent stopped/);
+  assert.equal(q.h.text(q.one("option-send")), "Send to Amber conversation");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
+test("a live error appears on the open card and on its row", async t => {
+  const agents = { amber: { status: "idle" } };
+  const q = fixture(t, { compact: false, agents });
+  q.state.rows = [{ ...amber, status: "idle" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  assert.equal(q.one("answer-queue-agent-stopped"), undefined);
+  agents.amber.status = "error";
+  q.updateAgent({ id: "amber", status: "error" });
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-agent-stopped")), /stopped before you answered/);
+  assert.match(q.h.text(q.listRows()[0]), /Agent stopped/);
+  assert.equal(q.h.text(q.one("option-send")), "Answer anyway");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, []);
+  assert.ok(q.one("option-stopped-confirm"));
+});
+
+test("an archived conversation keeps the archived label even when its status is error", async t => {
+  const q = fixture(t, { agents: { amber: { status: "error" } } });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  const agent = { id: "amber", status: "error", archivedAt: new Date(NOW).toISOString() };
+  q.state.pages.set("amber", page("amber", [assistant(FIRST)], { agent }));
+  q.updateAgent(agent);
+  const send = q.one("option-send");
+  assert.equal(send.props.disabled, true);
+  assert.equal(q.h.text(send), "Conversation archived");
+  assert.notEqual(q.h.text(send), "Answer anyway");
+  assert.equal(q.one("answer-queue-agent-stopped"), undefined, "the archive label is not doubled");
+});
+
+test("a partial answer on a stopped agent asks once and sends the same partial text", async t => {
+  const q = fixture(t, { compact: false, agents: { amber: { status: "error" } }, reply: two });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send-answered");
+  assert.deepEqual(q.sends, []);
+  assert.ok(q.one("option-stopped-confirm"));
+  q.press("option-stopped-confirm-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
 test("a refreshed replacement at the same timestamp gets a fresh card, not the old selections", async t => {
   const q = fixture(t, { hold: true });
   q.state.rows = [blue, { ...amber, replyText: reply }];

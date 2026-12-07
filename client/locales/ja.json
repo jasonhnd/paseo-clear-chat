@@ -2,6 +2,13 @@
   "answerQueue": {
     "agentRunning": "エージェントの応答を待っています…",
     "agentArchived": "会話はアーカイブ済みです",
+    "agentStopped": "エージェントは停止しています",
+    "agentClosed": "会話は閉じられています",
+    "stoppedBeforeAnswer": "このエージェントは回答前に停止しました。回答が届かない可能性があります。",
+    "openConversation": "会話を開く",
+    "answerAnyway": "それでも回答",
+    "sendAnyway": "それでも送信",
+    "answerAnywayConfirm": "このエージェントは回答前に停止しました。それでもこの回答を送信しますか？",
     "confirmContinue": "Q{{question}} を確定して続ける",
     "title": "回答キュー",
     "keywords": { "answer": "回答", "question": "質問", "queue": "キュー" },
