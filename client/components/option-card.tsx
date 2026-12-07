@@ -8,7 +8,7 @@ import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
 import { checkStuckLiveSend, closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, releaseStuckLiveSend, resendStuckLiveSend, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
 import { answerFollowupText } from "../option-session";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, partialAnswerText, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
@@ -891,7 +891,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !queued && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
   const answer = answerText(agentId, at);
-  const duplicateSendWarning = session.duplicateSendWarningFor !== undefined && session.duplicateSendWarningFor === answer;
+  // A partial send has no whole-card `answer`; its own button text is what the warning
+  // must match, so the same line and locale key serve both sends.
+  const partialSendText = missing !== null ? partialAnswerText(agentId, at) : null;
+  const duplicateSendWarning = session.duplicateSendWarningFor !== undefined
+    && (session.duplicateSendWarningFor === answer
+      || (partialSendText !== null && session.duplicateSendWarningFor === partialSendText));
   // A countdown, an in-flight send and a sent card show the snapshot they hold, never a
   // live draft note. Without a frozen text the preview is absent instead of falling back
   // to the editable notes.

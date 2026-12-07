@@ -78,17 +78,22 @@ import {
  *     succeeds while idle and the answer is unchanged -> `settleSent`. If the answer
  *     changed -> keep the draft, set `lateSendNotice`, clear `sendUnconfirmed` /
  *     `interruptedSend`, and persist that outcome so a reload keeps the confirmed
- *     notice instead of falling back to `sendUnconfirmed`. If a new hold started after
+ *     notice instead of falling back to `sendUnconfirmed` (a follow-up card has no draft
+ *     of its own, so its notice stays in memory). If a new hold started after
  *     the release:
  *       a. frozen hold text equals the old text -> take and clear the hold timer, then
  *          `settleSent` with `lateSendNotice`; the countdown does not send again.
  *       b. frozen hold text differs -> keep the hold running, set `lateSendNotice`, and
  *          let the new hold send its own answer; the old text never overwrites the draft.
- *     The old text is remembered as `lastConfirmedText` and persisted with the notice.
+ *     The old text is remembered as `lastConfirmedText` and persisted with the notice; a
+ *     later successful send clears both, a failed send keeps them.
  *     Sending that exact text again first shows `duplicateSendWarningFor` and sends
  *     nothing; the next Send press sends the duplicate. This applies to whole-card and
- *     partial sends alike. A late success for an attempt whose token is not the card's
- *     current attempt is ignored.
+ *     partial sends alike; the card draws the same warning line for either, comparing it
+ *     with the text that press would send. A late success for an attempt whose token is
+ *     not the card's current attempt is ignored. If an ordinary chat message takes a
+ *     released card over as its answer, that adoption clears `sendUnconfirmed` and
+ *     `interruptedSend`.
  * 16. reload while live `timedOut` / `checking` / `missed` / `failed`: the persisted draft
  *     is still an in-flight `sending` one, so the new client restores `sending` with
  *     `restoredSendCheck`, the persisted number, and a fresh 15 s window; at that deadline
@@ -117,10 +122,11 @@ import {
  * 22. follow-up `Send again` after a `missed` check starts the follow-up hold, not the
  *     whole-card hold: the card keeps its sent record, the countdown sends the follow-up
  *     text once, and a second press while it runs does nothing.
- * 23. restored `sending` with a persisted number: only a row after that number in the
- *     same epoch confirms it, so a replayed older answer cannot. A draft written before
- *     numbers existed keeps the old time-and-text rule. If no host result arrives and no
- *     row matches, the card unlocks as `idle` + `sendUnconfirmed`.
+ * 23. restored `sending`: only a row after the persisted number in the same epoch confirms
+ *     it, so a replayed older answer cannot. A draft written before numbers existed is
+ *     never confirmed from the timeline: it waits out its window and unlocks as `idle` +
+ *     `sendUnconfirmed` (or takes over a typed message), never as `sent`. If no host
+ *     result arrives and no row matches, the card also unlocks as `idle` + `sendUnconfirmed`.
  *
  * Persistence: unfinished choices/custom text and the confirmed `sentAnswer` record
  * share one draft entry, but `preferences.ts` caps them separately (40 live drafts,
@@ -1008,7 +1014,7 @@ function draftReplyIdentity(session: OptionSession): { replyText?: string } {
 
 function canonicalDraft(draft: AnswerDraftV1): string {
   function sort<T>(obj: Record<string, T>) { return Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b))); }
-  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), notes: sort(draft.notes ?? {}), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendSeq: draft.pendingSendSeq, pendingSendEpoch: draft.pendingSendEpoch, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendNotes: draft.pendingSendNotes ? sort(draft.pendingSendNotes) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices), notes: draft.sentAnswer.notes ? sort(draft.sentAnswer.notes) : null } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
+  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), notes: sort(draft.notes ?? {}), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendSeq: draft.pendingSendSeq, pendingSendEpoch: draft.pendingSendEpoch, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendNotes: draft.pendingSendNotes ? sort(draft.pendingSendNotes) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices), notes: draft.sentAnswer.notes ? sort(draft.sentAnswer.notes) : null } : null, sendUnconfirmed: draft.sendUnconfirmed === true, lateSendNotice: draft.lateSendNotice === true, lastConfirmedText: draft.lastConfirmedText });
 }
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
@@ -1579,6 +1585,15 @@ function reconcileAnswers(agentId: string): boolean {
   const userMessages = [...(messages.get(agentId) ?? [])].sort(([a], [b]) => a - b);
   let changed = false;
   let confirmedSend = false;
+  // A chat message that becomes this card's answer ends any "may not have sent" notice:
+  // the card now shows the message the reader actually sent. Persist the cleared flags so
+  // a reload cannot bring the notice back from an old draft.
+  const adopt = (next: OptionSession): OptionSession => {
+    if (!next.sendUnconfirmed && !next.interruptedSend) return next;
+    const cleared: OptionSession = { ...next, interruptedSend: false, sendUnconfirmed: false };
+    persistDraft(agentId, cleared, true);
+    return cleared;
+  };
   for (const [at, entry] of sessions) {
     let session = entry;
     if (session.postSend) {
@@ -1628,10 +1643,11 @@ function reconcileAnswers(agentId: string): boolean {
       continue;
     }
     if (session.sendState === "sending") {
-      // A restored send waits for the timeline to say whether its snapshot landed. With a
-      // number only a row after it counts; a draft written before numbers existed keeps
-      // the old time rule.
-      const match = session.sentText === undefined || session.queueRetryMessageId
+      // A restored send waits for the timeline to say whether its snapshot landed. Only a
+      // numbered send may be confirmed from the timeline; a draft written before numbers
+      // existed is never settled this way (rule 23).
+      const numbered = session.sendBaselineSeq !== undefined && !!session.sendBaselineEpoch;
+      const match = session.sentText === undefined || session.queueRetryMessageId || !numbered
         ? undefined : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
       if (match && session.sentText !== undefined) {
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match.time, match.time));
@@ -1643,11 +1659,11 @@ function reconcileAnswers(agentId: string): boolean {
     let preferTyped = false;
     if (session.interruptedSend && session.sentText !== undefined) {
       // Old drafts and a reloaded countdown carry the snapshot that never left the client.
-      // With a number only a row after it counts; a legacy snapshot keeps the time rule.
-      const legacy = userMessages.find(([time, text]) => time > at && text === session.sentText);
+      // Only a numbered snapshot may settle from the timeline; a legacy snapshot without a
+      // number never becomes `sent` and waits for the window (rule 23).
       const match = session.sendBaselineSeq !== undefined && session.sendBaselineEpoch
         ? findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch })
-        : legacy ? { time: legacy[0], text: legacy[1] } : null;
+        : null;
       if (match) {
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match.time, match.time));
         confirmedSend = true;
@@ -1736,7 +1752,7 @@ function reconcileAnswers(agentId: string): boolean {
           // A host without draft persistence keeps the legacy blank presentation.
           const keepLocal = status === "waiting" || unsavedDrafts.has(key) || draftTimers.has(key) || (status === "unsafe" && savedDraftCards.has(key));
           const base = draft ? mergeFollowupDraft(session, draft, key) : session;
-          sessions.set(at, { ...base, ...(keepLocal ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null });
+          sessions.set(at, adopt({ ...base, ...(keepLocal ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null }));
           if (unsavedDrafts.has(key) && canRetry && !draftTimers.has(key)) persistDraft(agentId, session, true, true);
           changed = true;
           continue;
@@ -1745,7 +1761,7 @@ function reconcileAnswers(agentId: string): boolean {
         // The message could not be classified. This is intentionally not `draftUnread`:
         // the draft may be perfectly readable, so re-reading it must never lift the card
         // out of the read-only presentation. It stays until the conversation changes.
-        sessions.set(at, { ...session, readOnly: true, followupStatus: "unsafe", answeredText: answer[1], answerAt: answer[0] });
+        sessions.set(at, adopt({ ...session, readOnly: true, followupStatus: "unsafe", answeredText: answer[1], answerAt: answer[0] }));
         changed = true;
         continue;
       }
@@ -1776,7 +1792,7 @@ function reconcileAnswers(agentId: string): boolean {
       // was not marked Multiple: the card rebuilds with those options ticked and the switch on.
       const answerMulti: Record<number, boolean> = {};
       for (const [index, value] of Object.entries(restoredChoices)) if (value.includes(",")) answerMulti[Number(index)] = true;
-      sessions.set(at, {
+      sessions.set(at, adopt({
         ...session,
         choices: sent ? session.choices : restoredChoices,
         multi: { ...session.multi, ...answerMulti },
@@ -1785,7 +1801,7 @@ function reconcileAnswers(agentId: string): boolean {
         customDrafts: sent ? session.customDrafts : restored ? { ...customConfirmed } : session.answerAt === null && session.answeredText === null ? session.customDrafts : {},
         customOpen: sent ? session.customOpen : customOpen,
         readOnly: true, superseded: false, followupStatus: undefined, answeredText: answer[1], answerAt: answer[0], error: null,
-      });
+      }));
       changed = true;
     } else if (!answer && session.answerAt !== null) {
       sessions.set(at, { ...session, choices: {}, notes: {}, customConfirmed: {}, customDrafts: {}, customOpen: {}, readOnly: false, answeredText: null, answerAt: null });
@@ -2896,7 +2912,8 @@ function scheduleRestoredSendCheck(agentId: string, at: number): void {
     sendCheckTimers.delete(key);
     const session = getOptionSessionAt(agentId, at);
     if (!session || session.sendState !== "sending" || session.sending) return;
-    const match = session.sentText === undefined || session.queueRetryMessageId ? null
+    const numbered = session.sendBaselineSeq !== undefined && !!session.sendBaselineEpoch;
+    const match = session.sentText === undefined || session.queueRetryMessageId || !numbered ? null
       : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
     if (match && session.sentText !== undefined) {
       settleSent(agentId, at, session.sentText, session.sentAt ?? match.time, match.time);
@@ -2986,9 +3003,11 @@ function checkPageReachesBaseline(
 const LIVE_CHECK_TIMEOUT_MS = 5_000;
 let liveCheckTimeoutMs = LIVE_CHECK_TIMEOUT_MS;
 
-/** Test-only: shorten the card-level cap on one Check now read. */
-export function __setLiveCheckTimeoutForTests(ms: number): void {
+/** Test-only: shorten the card-level cap on one Check now read; returns the previous value. */
+export function __setLiveCheckTimeoutForTests(ms: number): number {
+  const previous = liveCheckTimeoutMs;
   liveCheckTimeoutMs = Math.max(1, ms);
+  return previous;
 }
 
 /**

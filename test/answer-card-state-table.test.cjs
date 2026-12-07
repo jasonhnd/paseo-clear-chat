@@ -456,4 +456,27 @@ rows.push(["23. a restored send ignores an older same-text row after a replay", 
   assert.equal(shape(second.s).answeredText, null);
 }]);
 
+rows.push(["23b. a draft without a number never settles as sent on reload", async t => {
+  const drafts = {};
+  const key = "a\u000010";
+  drafts[key] = {
+    schema: 1, replyText: reply, choices: { 0: "A", 1: "B" }, customDrafts: {}, customOpen: {}, activeQuestion: 0,
+    interruptedSend: true, pendingSendText: "1A 2B", pendingSendPhase: "sending", pendingSendAt: Date.now() - 1_000,
+    pendingSendChoices: { 0: "A", 1: "B" },
+  };
+  const second = reloadFixture(t, drafts, 50).f;
+  const restored = second.s.getOptionSessionAt("a", 10);
+  assert.equal(restored.sendState, "sending");
+  assert.equal(restored.sendBaselineSeq, undefined, "an old draft carries no number");
+  second.s.publishUserMessage("a", Date.now() + 1_000, "1A 2B");
+  await sleep(20);
+  assert.equal(shape(second.s).sendState, "sending", "the time-and-text match is not this send's echo");
+  assert.equal(shape(second.s).answeredText, null);
+  await sleep(70);
+  const after = shape(second.s);
+  assert.notEqual(after.sendState, "sent", "a legacy draft is never confirmed as sent");
+  assert.equal(after.answeredText, "1A 2B", "the message in the chat is taken as the reader's answer");
+  assert.equal(after.unconfirmed, false, "the typed message settles the notice");
+}]);
+
 for (const [name, run] of rows) test(`state table: ${name}`, run);

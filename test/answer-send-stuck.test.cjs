@@ -695,7 +695,8 @@ test("a host clock ahead of the client does not promote an older answer", async 
 
 test("Check now stops at its card-level cap instead of staying in checking", async t => {
   const f = fixture(t);
-  f.s.__setLiveCheckTimeoutForTests(500);
+  const previousCap = f.s.__setLiveCheckTimeoutForTests(500);
+  t.after(() => { f.s.__setLiveCheckTimeoutForTests(previousCap); });
   await f.startNeverSend();
   await f.tick(15_000);
   let resolvePage;
@@ -777,10 +778,44 @@ test("a partial send of the late-confirmed text warns before it sends again", as
   assert.equal(f.current().lastConfirmedText, "1A", "the late result confirmed the partial text");
   assert.equal(f.current().sendState, "idle");
   f.s.choose("a", 0, "A");
-  assert.equal(f.s.startPartialSendHold("a", 10, 60_000), false, "the first press only warns");
+  const beforePress = f.calls.length;
+  const quiet = f.draw();
+  assert.equal(f.find("option-send-duplicate-again", quiet), undefined, "no warning before the press");
+  f.press("option-send-answered");
+  await flush();
   assert.equal(f.current().duplicateSendWarningFor, "1A");
+  assert.equal(f.current().sendState, "idle", "the first press only warns");
+  assert.equal(f.calls.length, beforePress, "the first press sends nothing");
+  const warned = f.draw();
+  const warningLine = f.find("option-send-duplicate-again", warned);
+  assert.ok(warningLine, "the partial duplicate warning is drawn on the card");
+  assert.equal(f.h.text(warningLine), "This exact answer was just sent. Press Send again to send another copy.");
   assert.equal(f.s.startPartialSendHold("a", 10, 60_000), true, "the second press starts the hold");
   f.s.cancelSendHold("a", 10);
+});
+
+test("an echo that takes over a released card clears its unconfirmed notice", async t => {
+  const f = fixture(t);
+  await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  assert.equal(f.current().liveSendCheck, "missed");
+  assert.equal(f.s.releaseStuckLiveSend("a", 10), true);
+  assert.equal(f.current().sendUnconfirmed, true);
+  f.s.choose("a", 0, "B");
+  f.s.publishUserMessage("a", NOW + 1_000, "1A 2B");
+  await flush();
+  const adopted = f.current();
+  assert.equal(adopted.readOnly, true, "the chat message becomes the card's answer");
+  assert.equal(adopted.answeredText, "1A 2B");
+  assert.equal(adopted.sendUnconfirmed, false, "the takeover clears may-not-have-sent");
+  assert.equal(adopted.interruptedSend, false);
+  await f.tick(0);
+  await flush();
+  assert.equal(f.drafts[f.s.answerDraftKey("a", 10)], undefined, "the cleared flags do not come back on reload");
 });
 
 test("a late success stays confirmed after a reload", async t => {
