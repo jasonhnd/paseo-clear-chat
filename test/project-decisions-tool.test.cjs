@@ -832,3 +832,15 @@ test("a ledger row written in a worktree belongs to its repository's selection",
   ], { project: WORKTREE_PROJECT, now: NOW });
   assert.equal(byOldKey.totalForProject, 0);
 });
+
+test("a change recorded in a worktree replaces the answer it names in the checkout", () => {
+  const checkoutAnswer = row({ at: NOW - 2 * DAY, project: PROJECT, projectRoot: PROJECT, key: "key-b", letter: "A", optionText: "Fly.io" });
+  const worktreeChange = row({
+    at: NOW - DAY, project: WORKTREE_PROJECT, projectRoot: PROJECT, key: "key-c", letter: "B", optionText: "Render",
+    supersedes: "key-b", changedFrom: { letter: "A", at: NOW - 2 * DAY },
+  });
+  const selection = shared.selectProjectDecisions([checkoutAnswer, worktreeChange], { project: PROJECT, now: NOW });
+  assert.deepEqual(selection.items.map(item => item.letter), ["B"],
+    "one repository is one project, so the change hides the checkout's answer");
+  assert.equal(selection.matched, 1);
+});
