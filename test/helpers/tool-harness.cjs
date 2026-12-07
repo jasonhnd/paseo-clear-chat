@@ -46,7 +46,7 @@ function createToolHarness(platform = "ios", options = {}) {
   let externalDraws = 0;
   const pendingEffects = [];
   const flushEffects = () => { while (pendingEffects.length) pendingEffects.shift()(); };
-  const jsx = (type, props) => ({ type, props: props ?? {} });
+  const jsx = (type, props, key) => ({ type, props: { ...(props ?? {}), ...(key !== undefined ? { key } : {}) } });
   const passthrough = props => props.children ?? null;
   const noop = () => {};
   const cleanup = () => noop;

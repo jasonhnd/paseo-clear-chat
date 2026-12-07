@@ -20,6 +20,7 @@ import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { OptionCard, cardOverlayIsOpen } from "./option-card";
+import { QueueConversation, QUEUE_CONVERSATION_MIN_WIDTH, queueConversationAvailable } from "./queue-conversation";
 import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
@@ -137,6 +138,12 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const [expanded, setExpanded] = React.useState(!layout.compact || !!params.agentId);
   const [changedTitle, setChangedTitle] = React.useState<string | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
+  // The conversation pane starts open on a wide window; the card carries the button elsewhere.
+  const [conversationOpen, setConversationOpen] = React.useState(true);
+  const [conversationSheet, setConversationSheet] = React.useState(false);
+  const { width } = useWindowDimensions();
+  const chatAvailable = queueConversationAvailable();
+  const wideConversation = chatAvailable && width >= QUEUE_CONVERSATION_MIN_WIDTH;
   const scanToken = React.useRef<object | null>(null);
   const unchecked = React.useRef<string[]>([]);
   const root = React.useRef<HTMLElement | null>(null);
@@ -318,6 +325,9 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       if (cardOverlayIsOpen() || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const source = event.target as HTMLElement;
       if (isTextEditor(source) || source.closest?.("[data-answer-card-block]")) return;
+      // The conversation pane keeps its own scroll and selection keys; the queue must not
+      // take a key that started inside it.
+      if (source.closest?.('[data-testid="answer-queue-conversation"], [data-testid="answer-queue-conversation-sheet"]')) return;
       const listRow = source.closest?.('[data-testid="answer-queue-row"]');
       const key = event.key.toLowerCase();
       if (key === "l") {
@@ -346,14 +356,22 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
   const muted = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
   const content = <View {...keyboard} testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
-    <View style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
+    <View style={{ flex: 1, minHeight: 0, width: "100%", flexDirection: wideConversation && conversationOpen ? "row" : "column",
+      justifyContent: "center", gap: wideConversation && conversationOpen ? 12 : 0, padding: wideConversation && conversationOpen ? 12 : 0 }}>
+    <View testID="answer-queue-column" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
         <Pressable testID="answer-queue-list-toggle" accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={touch}>
           <Text style={body}>{t(expanded ? "answerQueue.hideList" : "answerQueue.showList", { count: rows.length })}</Text>
         </Pressable>
-        <Pressable testID="answer-queue-refresh" accessibilityRole="button" disabled={refreshing} onPress={() => { void refresh(); }} style={touch}>
-          <Text style={muted}>{t("myMessages.screenRefresh")}</Text>
-        </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          {wideConversation ? <Pressable testID="answer-queue-conversation-toggle" accessibilityRole="button"
+            accessibilityState={{ expanded: conversationOpen }} onPress={() => setConversationOpen(value => !value)} style={touch}>
+            <Text style={muted}>{t(conversationOpen ? "answerQueue.hideConversation" : "answerQueue.conversation")}</Text>
+          </Pressable> : null}
+          <Pressable testID="answer-queue-refresh" accessibilityRole="button" disabled={refreshing} onPress={() => { void refresh(); }} style={touch}>
+            <Text style={muted}>{t("myMessages.screenRefresh")}</Text>
+          </Pressable>
+        </View>
       </View>
       {showWorkspaceChips ? <WorkspaceChips groups={chipGroups} total={rowsAll.length} selected={workspaceFilter}
         hostId={host.id} t={t} tokens={tokens} onSelect={chooseWorkspace} /> : null}
@@ -371,11 +389,17 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       {changedTitle !== null ? <Text testID="answer-queue-changed" accessibilityLiveRegion="polite" style={muted}>
         {t("answerQueue.changed", { title: changedTitle })}
       </Text> : null}
-      {active ? <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
+      {active ? <>
+        {chatAvailable && !wideConversation ? <Pressable testID="answer-queue-conversation-open" accessibilityRole="button"
+          onPress={() => setConversationSheet(true)} style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
+          <Text style={{ ...body, color: tokens.accent }}>{t("answerQueue.conversation")}</Text>
+        </Pressable> : null}
+        <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
         openAgent={navigation?.openAgent ? () => navigation.openAgent({ agentId: active.agentId, serverId: host.id }) : undefined}
         hostId={host.id} agents={agents} advance={advance} onReady={reportReady} onStatus={reportStatus} skip={skip} skipDisabled={locked || landing}
         focusOptionsOnOpen={!selection?.keepListFocus}
         missingFromScan={list.status === "ready" && !list.rows.some(row => rowKey(row) === rowKey(active))} />
+      </>
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
         : !next && skipped.length ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
           <Text testID="answer-queue-skipped" accessibilityLiveRegion="polite" style={body}>
@@ -392,6 +416,14 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
             {t("answerQueue.empty")}
           </Text> : null}
     </View>
+    {wideConversation && conversationOpen && active && activeKey !== null ? <QueueConversation hostId={host.id} agentId={active.agentId}
+      conversationKey={activeKey} tokens={tokens} onHide={() => setConversationOpen(false)} /> : null}
+    </View>
+    {chatAvailable && conversationSheet && active && activeKey !== null ? <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0,
+      backgroundColor: tokens.surface0, padding: layout.compact ? 8 : 20, zIndex: 20 }}>
+      <QueueConversation testID="answer-queue-conversation-sheet" hostId={host.id} agentId={active.agentId}
+        conversationKey={activeKey} tokens={tokens} onHide={() => setConversationSheet(false)} />
+    </View> : null}
   </View>;
   return <ConversationProviderCatalog hostId={host.id}>{content}</ConversationProviderCatalog>;
 }
