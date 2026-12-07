@@ -19,6 +19,7 @@ Reply with a letter for each.`;
 
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const inside = (h, root, id) => h.nodes(root, node => node.props.testID === id)[0];
+const count = (h, tree, id) => h.nodes(tree, node => node.props.testID === id).length;
 const press = (h, tree, id) => {
   const node = byId(h, tree, id);
   assert.ok(node, `missing ${id}`);
@@ -45,6 +46,8 @@ test("a capped popover card keeps the restatement editor inside the question's s
   press(h, tree, "option-rephrase");
   tree = draw("popover");
   assert.ok(byId(h, tree, "option-rephrase-editor"), "precondition: the editor opens");
+  assert.equal(count(h, tree, "option-rephrase-editor"), 1, "the editor renders exactly once");
+  assert.equal(count(h, tree, "option-rephrase-send"), 1, "the editor's Send renders exactly once");
 
   const scroll = byId(h, tree, "option-question-scroll");
   assert.ok(scroll, "precondition: the popover card scrolls the question body");
@@ -61,6 +64,8 @@ test("a 390 px sheet keeps the same editor placement", t => {
   tree = draw("popover");
   const scroll = byId(h, tree, "option-question-scroll");
   assert.ok(scroll, "precondition: the narrow sheet scrolls the question body");
+  assert.equal(count(h, tree, "option-rephrase-editor"), 1, "the editor renders exactly once");
+  assert.equal(count(h, tree, "option-rephrase-send"), 1, "the editor's Send renders exactly once");
   assert.ok(inside(h, scroll, "option-rephrase-editor"));
   assert.ok(inside(h, scroll, "option-rephrase-send"));
 });
@@ -72,5 +77,20 @@ test("a timeline card keeps the editor in the card body, where it already sat", 
   tree = draw("timeline");
   assert.ok(byId(h, tree, "option-rephrase-editor"), "the editor still opens on the timeline card");
   assert.ok(byId(h, tree, "option-rephrase-send"));
+  assert.equal(count(h, tree, "option-rephrase-editor"), 1, "the editor renders exactly once");
+  assert.equal(count(h, tree, "option-rephrase-send"), 1, "the editor's Send renders exactly once");
   assert.equal(byId(h, tree, "option-question-scroll"), undefined, "the timeline card keeps no inner scroll area");
+});
+
+test("a docked card keeps the editor inside the question's scroll area", t => {
+  const { h, draw } = fixture(t);
+  let tree = draw("dock");
+  press(h, tree, "option-rephrase");
+  tree = draw("dock");
+  assert.equal(count(h, tree, "option-rephrase-editor"), 1, "the editor renders exactly once");
+  assert.equal(count(h, tree, "option-rephrase-send"), 1, "the editor's Send renders exactly once");
+  const scroll = byId(h, tree, "option-question-scroll");
+  assert.ok(scroll, "precondition: the docked card scrolls the question body");
+  assert.ok(inside(h, scroll, "option-rephrase-editor"), "the docked card is pinned, so the editor scrolls with the question");
+  assert.ok(inside(h, scroll, "option-rephrase-send"), "the editor's Send must be reachable inside the scroll area");
 });

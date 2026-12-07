@@ -851,7 +851,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       ? state : { agentId, at, index, height: 0, empty: false }), ...change }));
   };
   const readOnly = readOnlyNow;
-  // The popover, compact sheet and dock keep send controls outside their question scroll.
+  // The popover, compact sheet and dock keep the card footer's main Send outside their
+  // question scroll; the restatement editor's own Send scrolls with the question.
   const docked = surface === "dock";
   const compactSheet = cappedPopover && compact;
   const pinnedBody = docked || cappedPopover;
@@ -2228,12 +2229,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }}>
             {session.set.questions.map((_, i) => i === index ? renderQuestion(i) : <View key={i} testID="option-question-measure" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" {...({ "aria-hidden": true } as object)} style={{ visibility: "hidden", pointerEvents: "none" } as ViewStyle}>{renderQuestion(i, true)}</View>)}
           </View> : renderQuestion(index);
-          if (!pinnedBody) return body;
+          // The next-question and send-error lines belong to the question. On a pinned card
+          // they must scroll with it, or a short card paints them over the fixed footer.
+          const tail = queue ? null : <>{nextQuestion}{sendError}</>;
+          if (!pinnedBody) return <>{body}{tail}</>;
           if (compactSheet) return <>{body}{rephraseEditor}{customOpen && customConfirmed === undefined
-            ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight }}>{t("answerCard.hintCustom")}</Text> : null}{savedRepliesRow}</>;
-          return scrollQuestionBody(<>{body}{rephraseEditor}{savedRepliesRow}</>);
+            ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight }}>{t("answerCard.hintCustom")}</Text> : null}{savedRepliesRow}{tail}</>;
+          return scrollQuestionBody(<>{body}{rephraseEditor}{savedRepliesRow}{tail}</>);
         })()}
-        {queue ? null : <>{nextQuestion}{sendError}</>}
         {/* Keep the full preview in the narrow sheet without expanding its footer. */}
         {compactSheet ? preview : null}
       </View>;
