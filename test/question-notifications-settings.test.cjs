@@ -393,6 +393,34 @@ test("reply snoozes keep the newest 100 entries", async () => {
   h.dispose();
 });
 
+test("an over-long reply snooze list is truncated on read, not rejected", async () => {
+  const entries = Array.from({ length: 105 }, (_, index) => ({
+    agentId: `agent-${index}`,
+    replyFingerprint: `f${index}`,
+    lastUserMessageAt: 1000 + index,
+    day: "2026-12-03",
+  }));
+  const server = host({ preferences: { questionNudgeReplySnoozes: entries } });
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  const preferences = h.load("client/preferences.ts");
+  await preferences.initializeEnhancerPreferences(server.rpc);
+  assert.equal(preferences.getEnhancerPreferencesError(), null,
+    "an over-long list must not make the whole settings document unreadable");
+  const loaded = preferences.getEnhancerPreferences().questionNudgeReplySnoozes;
+  assert.equal(loaded.length, 100);
+  assert.deepEqual(loaded[0], entries[5], "the oldest entries are dropped");
+  assert.deepEqual(loaded.at(-1), entries[104]);
+
+  // The daemon read path parses the same document with the same schema.
+  const definition = h.load("shared/settings.ts").presentationSettings;
+  const parsed = definition.schema.parse(server.values);
+  const notification = h.load("server/question-notifications.ts")
+    .questionNotificationSettings(parsed.preferences);
+  assert.equal(notification.replySnoozes.length, 100);
+  assert.deepEqual(notification.replySnoozes[0], entries[5]);
+  h.dispose();
+});
+
 test("a legacy reply snooze entry loads and is replaced by the stable identity", async () => {
   const day = "2026-12-03";
   const legacy = { agentId: "agent-a", askedAt: 500, day };

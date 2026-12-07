@@ -108,8 +108,9 @@ function questionNudgeReplySnoozes(value: unknown): QuestionNudgeReplySnoozeEntr
       snoozes.push({ agentId: record.agentId, askedAt: record.askedAt, day: record.day });
     }
   }
-  // The settings schema caps the list too; this keeps a hand-edited document from making
-  // the scan hold more entries than the UI can write.
+  // The settings schema truncates this list on read; the slice keeps the same bound for a
+  // caller that hands the sanitizer raw preferences (the test helper, or a host that did not
+  // go through the schema).
   return snoozes.slice(-100);
 }
 

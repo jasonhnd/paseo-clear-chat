@@ -519,6 +519,20 @@ test("nudge: a reply snooze survives an ACP replay that restamps every row", asy
   // message is untouched by a replay, so the stable identity still matches.
   pages.set("agent-a", tail([assistantRow(SINGLE, START + 35 * MINUTE)]));
   unanswered.clearUnansweredCache();
+  // Prove the fixture really rewrote the page time: the scan row's askedAt moved while the
+  // reply-text hash stayed the same.
+  const replayedPage = await unanswered.scanUnansweredQuestions({
+    paseo: fakePaseo(entries, pages),
+    now: () => START + 40 * MINUTE,
+    budgetMs: 4_000,
+    cache: false,
+    freshDirectory: true,
+  });
+  assert.equal(replayedPage.rows[0]?.askedAt, START + 35 * MINUTE,
+    "the replayed page must carry the load instant as askedAt");
+  assert.equal(replayedPage.rows[0]?.replyFingerprint, stored.replyFingerprint,
+    "the reply text itself did not change");
+
   when.set(START + 40 * MINUTE);
   await instance.runOnce({ freshDirectory: true });
   assert.equal(sent.length, 1, "the 30-minute reminder stays held after the replay");
