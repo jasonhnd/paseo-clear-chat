@@ -1926,6 +1926,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {showChecking ? <Text testID="option-send-checking" accessibilityRole="alert" style={{ ...muted, color: tokens.foregroundMuted }}>{t("answerCard.sendChecking")}</Text> : null}
         {showUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendUnconfirmed")}</Text> : null}
         {showInterrupted ? <Text testID="option-send-interrupted" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendInterrupted")}</Text> : null}
+        {session.lateSendNotice ? <Text testID="option-send-late-delivered" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.lateSendDelivered")}</Text> : null}
         {liveSendCheck === "timedOut" || liveSendCheck === "failed" ? <View testID="option-send-stuck" style={{ gap: 4 }}>
           <Text testID="option-send-stuck-text" accessibilityRole="alert" style={{ ...muted, color: liveSendCheck === "failed" ? tokens.danger : tokens.foregroundMuted }}>
             {stuckText}

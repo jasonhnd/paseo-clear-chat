@@ -16,7 +16,7 @@ function fixture(t, { locale = "en", sender, page, sendHold = true } = {}) {
   const drafts = {};
   const calls = [];
   const refetches = [];
-  const state = { fail: false, entries: [], deferred: null, pageError: undefined };
+  const state = { fail: false, entries: [], hasOlder: false, hasNewer: false, deferred: null, pageError: undefined };
   if (page) state.entries = page;
   const handle = {
     id: "a",
@@ -26,7 +26,7 @@ function fixture(t, { locale = "en", sender, page, sendHold = true } = {}) {
         if (state.deferred) return state.deferred.promise;
         if (state.fail) throw new Error("timeline unavailable");
         if (state.pageError) return { agentId: "a", entries: [], error: state.pageError };
-        return { agentId: "a", entries: state.entries, hasOlder: false };
+        return { agentId: "a", entries: state.entries, hasOlder: state.hasOlder, hasNewer: state.hasNewer };
       },
     },
   };
@@ -145,6 +145,130 @@ test("a late success leaves a changed draft alone after Back to editing", async 
   assert.equal(after.sendState, "idle", "the old message does not overwrite the new draft");
   assert.equal(after.readOnly, false);
   assert.equal(after.answeredText, null);
+  assert.deepEqual(after.choices, { 0: "B", 1: "B" });
+  assert.equal(after.lateSendNotice, true, "the old message is marked delivered instead");
+});
+
+test("an incomplete tail page is reported as a failed check, not a miss", async t => {
+  const f = fixture(t);
+  await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.state.hasOlder = true;
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  const after = f.current();
+  assert.equal(after.sendState, "sending");
+  assert.equal(after.liveSendCheck, "failed");
+  assert.notEqual(after.sendUnconfirmed, true);
+  assert.equal(f.find("option-send-again"), undefined, "an incomplete read does not offer Send again");
+  assert.equal(f.h.text(f.find("option-send-stuck-text")), "Couldn't check whether this message was sent.");
+});
+
+test("a complete empty page is a miss even with no entries", async t => {
+  const f = fixture(t);
+  await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  assert.equal(f.current().liveSendCheck, "missed");
+});
+
+test("with Undo off, Send again releases only its own gate and actually sends", async t => {
+  const f = fixture(t, { sendHold: false });
+  await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  assert.equal(f.current().liveSendCheck, "missed");
+  f.s.setOptionSender(async (agentId, text) => { f.calls.push([agentId, text]); }, false, () => f.handle);
+  assert.equal(f.s.resendStuckLiveSend("a", 10), true);
+  await flush();
+  await flush();
+  assert.equal(f.calls.length, 2, "the second attempt reaches the sender");
+  assert.deepEqual(f.calls[1], ["a", "1A 2B"]);
+  assert.equal(f.current().sendState, "sent");
+});
+
+test("with Undo off, the ordinary Send after Back to editing also sends", async t => {
+  const f = fixture(t, { sendHold: false });
+  await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  f.press("option-send-back-to-edit");
+  f.s.setOptionSender(async (agentId, text) => { f.calls.push([agentId, text]); }, false, () => f.handle);
+  f.press("option-send");
+  await flush();
+  await flush();
+  assert.equal(f.calls.length, 2, "the ordinary Send is not swallowed by the old gate");
+  assert.equal(f.current().sendState, "sent");
+});
+
+test("a late success during a new hold with the same answer stops the hold", async t => {
+  const f = fixture(t);
+  const pending = await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  f.s.setOptionSender(async (agentId, text) => { f.calls.push([agentId, text]); }, false, () => f.handle);
+  f.press("option-send-again");
+  assert.equal(f.current().sendState, "holding");
+  pending.release();
+  await flush();
+  await flush();
+  const after = f.current();
+  assert.equal(after.sendState, "sent");
+  assert.equal(after.holdUntil, null);
+  assert.equal(after.lateSendNotice, true);
+  assert.equal(f.s.cancelSendHold("a", 10), false, "the hold timer was taken, so Undo has nothing to cancel");
+  await f.tick(5_000);
+  await f.tick(200);
+  await flush();
+  assert.equal(f.calls.length, 1, "the stopped hold never sends a second copy");
+  assert.ok(f.find("option-send-late-delivered"), "the card says the earlier message went out");
+});
+
+test("a late success during a new hold with a changed answer leaves the hold running", async t => {
+  const f = fixture(t);
+  const pending = await f.startNeverSend();
+  await f.tick(15_000);
+  f.state.entries = [];
+  f.press("option-send-check");
+  await flush();
+  await flush();
+  f.press("option-send-back-to-edit");
+  f.s.choose("a", 0, "B");
+  f.s.setOptionSender(async (agentId, text) => { f.calls.push([agentId, text]); }, false, () => f.handle);
+  f.press("option-send");
+  assert.equal(f.current().sendState, "holding");
+  pending.release();
+  await flush();
+  await flush();
+  let after = f.current();
+  assert.equal(after.sendState, "holding", "the new hold is not settled by the old attempt");
+  assert.notEqual(after.holdUntil, null);
+  assert.equal(after.answeredText, null);
+  assert.deepEqual(after.choices, { 0: "B", 1: "B" });
+  assert.equal(after.lateSendNotice, true);
+  await f.tick(5_000);
+  await f.tick(200);
+  await flush();
+  await flush();
+  after = f.current();
+  assert.equal(f.calls.length, 2, "only the new hold sends");
+  assert.deepEqual(f.calls[1], ["a", "1B 2B"]);
+  assert.equal(after.sendState, "sent");
+  assert.equal(after.answeredText, "1B 2B");
   assert.deepEqual(after.choices, { 0: "B", 1: "B" });
 });
 
@@ -303,7 +427,7 @@ test("a new assistant reply during a manual check leaves both cards independent"
   f.s.publishAssistantReply("a", { at: 20, text: otherReply });
   assert.equal(f.s.getOptionSessionAt("a", 20).sendState, "idle");
   assert.equal(f.s.getOptionSessionAt("a", 20).readOnly, false);
-  resolvePage({ agentId: "a", entries: [], hasOlder: false });
+  resolvePage({ agentId: "a", entries: [], hasOlder: false, hasNewer: false });
   await flush();
   await flush();
   assert.equal(f.current().liveSendCheck, "missed", "the old card finishes its own check");

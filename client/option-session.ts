@@ -56,17 +56,37 @@ import {
  * 13. live Check now reads one projected tail page (`direction: "tail"`,
  *     `projection: "projected"`, `wholeTurns: true`) from the agent handle and searches
  *     that page's user messages plus the already observed timeline for the exact snapshot.
- *     Found -> `sent`; a complete page without it -> still locked with Back to editing /
- *     Send again and the duplicate warning; a missing, failed, gapped or stale read says
- *     the check could not be completed and never claims the message is missing.
- * 14. `sending` + a late host success -> `settleSent`, including after Back to editing
- *     while the answer is unchanged; a released card whose answer changed keeps the old
- *     message as an ordinary chat message instead of overwriting the new draft.
- * 15. a live `send()` that never returns keeps `sending` until the reader checks or
+ *     A page is complete only when `hasOlder === false` and `hasNewer === false`. Found
+ *     anywhere -> `sent`. No match on a complete page -> still locked with Back to editing
+ *     / Send again and the duplicate warning. A missing, failed, gapped, stale or
+ *     incomplete read (including `hasOlder === true`, or an empty page that is not
+ *     complete) says the check could not be completed and never claims the message is
+ *     missing; it offers Check again, not Send again.
+ * 14. released after Back to editing: `releasedSendToken` keeps the identity of the old
+ *     attempt; a newer `sendToken` makes its late result irrelevant. If the old attempt
+ *     succeeds while idle and the answer is unchanged -> `settleSent`. If the answer
+ *     changed -> keep the draft and mark the old message delivered (`lateSendNotice`).
+ *     If a new hold started after the release:
+ *       a. frozen hold text equals the old text -> take and clear the hold timer, then
+ *          `settleSent` with `lateSendNotice`; the countdown does not send again.
+ *       b. frozen hold text differs -> keep the hold running, mark `lateSendNotice`, and
+ *          let the new hold send its own answer; the old text never overwrites the draft.
+ *     A late success for an attempt whose token is not the card's current attempt is
+ *     ignored.
+ * 15. reload while live `timedOut` / `checking` / `missed`: the persisted draft is still
+ *     an in-flight `sending` one, so the new client restores `sending` with
+ *     `restoredSendCheck` and a fresh 15 s window; at that deadline it becomes `idle` +
+ *     `sendUnconfirmed` with the choices kept. A released card restores `idle` +
+ *     `sendUnconfirmed` and stays editable. A `checking` read is not persisted; it is
+ *     restarted as the restored check.
+ * 16. a host rejection after the 15 s window (including while `missed`) still runs
+ *     `setSendError`: the card becomes `idle` with the error and keeps its choices; the
+ *     check row and `missed` choice disappear. It is not a successful late result.
+ * 17. a live `send()` that never returns keeps `sending` until the reader checks or
  *     reloads; nothing is ever resent automatically.
- * 16. `cancelSendHold` always enters `undone`, never `idle`; `idle` is the initial
+ * 18. `cancelSendHold` always enters `undone`, never `idle`; `idle` is the initial
  *     state, a send failure, a restored countdown, or the post-timeout state.
- * 17. `queued` ignores human chat messages. An exact host delivery advances it to
+ * 19. `queued` ignores human chat messages. An exact host delivery advances it to
  *     `sent`, a confirmed withdrawal restores `undone`, and inconclusive reads keep it locked.
  *     A recovery check unlocks an unconfirmed send only when the queue and complete history lack its ID.
  *
@@ -1127,9 +1147,11 @@ export interface OptionSession {
    */
   liveSendCheck?: "timedOut" | "checking" | "failed" | "missed";
   /** The reader chose Back to editing after a missed live check. */
-  liveSendReleased?: true;
+  releasedSendToken?: number;
+  /** A late host result proved an earlier (possibly abandoned) send was delivered. */
+  lateSendNotice?: true;
   /** Monotonic identity of the send attempt that owns this card; a later attempt wins. */
-  sendAttempt?: number;
+  sendToken?: number;
   followupStatus?: "waiting" | "ended" | "unsafe";
   /** The `unsafe` state came from an unreadable draft store, not from a parsing failure. */
   draftUnread?: boolean;
@@ -2173,8 +2195,11 @@ export const __setSendCheckTimeoutForTests = __setRestoredSendTimeoutForTests;
 const SEND_DUPLICATE_GRACE_MS = 100;
 
 const sendChains = new Map<string, Promise<void>>();
+/** The attempt that owns the current per-agent chain, so an old release cannot drop a new one. */
+const sendChainTokens = new Map<string, number>();
 let sendAttemptSeq = 0;
-const queuedSends = new Set<string>();
+/** One agent-level send gate per attempt; value is the attempt token. */
+const sendGates = new Map<string, number>();
 const sendGraceWaits = new Map<string, { timer: ReturnType<typeof setTimeout>; finish(proceed: boolean): void }>();
 /** Both the live send window and the restored-send check use this one timer per card. */
 const sendCheckTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -2187,13 +2212,18 @@ function clearSendCheckTimer(agentId: string, at: number): void {
   sendCheckTimers.delete(key);
 }
 
-function queueSend(agentId: string, task: () => Promise<void>): Promise<void> {
+function queueSend(agentId: string, task: () => Promise<void>, token?: number): Promise<void> {
   const previous = sendChains.get(agentId);
   // An idle conversation starts its send in the same turn, so the old-card tests and
   // the UI see `sending` and the sender call immediately; a busy one waits its turn.
   const run = previous ? previous.catch(() => {}).then(task) : task();
   sendChains.set(agentId, run);
-  void run.finally(() => { if (sendChains.get(agentId) === run) sendChains.delete(agentId); });
+  if (token !== undefined) sendChainTokens.set(agentId, token);
+  void run.finally(() => {
+    if (sendChains.get(agentId) !== run) return;
+    sendChains.delete(agentId);
+    if (token !== undefined && sendChainTokens.get(agentId) === token) sendChainTokens.delete(agentId);
+  });
   return run;
 }
 
@@ -2239,8 +2269,8 @@ export function abortSendHolds(): void {
       }
       if (session.holdUntil === null && !(session.sendState === "sending" && session.sending)) continue;
       const next: OptionSession = session.sendState === "sending"
-        ? { ...session, sending: false, sendState: "sending", restoredSendCheck: true, liveSendCheck: undefined, liveSendReleased: undefined, interruptedSend: false, sendUnconfirmed: false }
-        : { ...session, holdUntil: null, sending: false, sendState: "idle", liveSendCheck: undefined, liveSendReleased: undefined, interruptedSend: true, sendUnconfirmed: false, sentReview: undefined };
+        ? { ...session, sending: false, sendState: "sending", restoredSendCheck: true, liveSendCheck: undefined, releasedSendToken: undefined, lateSendNotice: undefined, interruptedSend: false, sendUnconfirmed: false }
+        : { ...session, holdUntil: null, sending: false, sendState: "idle", liveSendCheck: undefined, releasedSendToken: undefined, lateSendNotice: undefined, interruptedSend: true, sendUnconfirmed: false, sentReview: undefined };
       sessions.set(at, next);
       if (next.sendState === "sending" && next.restoredSendCheck) scheduleRestoredSendCheck(agentId, at);
       notify();
@@ -2272,7 +2302,7 @@ export function hasObservedHumanResponse(agentId: string, at: number): boolean {
   return false;
 }
 
-function sentSession(agentId: string, session: OptionSession, text: string, sentAt: number, answerAt: number | null = null): OptionSession {
+function sentSession(agentId: string, session: OptionSession, text: string, sentAt: number, answerAt: number | null = null, lateNotice = false): OptionSession {
   // The sent view keeps its own frozen notes; the session's ordinary `notes` stay the
   // editable draft and are never replaced by this read-only view.
   const sentNotes = session.sentNotes ?? notesFromFrozenText(session.set, text);
@@ -2291,7 +2321,8 @@ function sentSession(agentId: string, session: OptionSession, text: string, sent
     sentReview: undefined,
     restoredSendCheck: false,
     liveSendCheck: undefined,
-    liveSendReleased: undefined,
+    releasedSendToken: undefined,
+    lateSendNotice: lateNotice ? true : undefined,
     guardedSend: undefined,
     hostQueue: undefined,
     withdrawing: undefined,
@@ -2314,7 +2345,7 @@ export function markCardIntroSeen(): void {
 }
 
 /** The card's own send is confirmed: the snapshot is frozen as the recorded answer. */
-function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null): void {
+function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null, lateNotice = false): void {
   const current = getOptionSessionAt(agentId, at);
   clearSendCheckTimer(agentId, at);
   if (!current) return;
@@ -2322,7 +2353,7 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
     replaceSession(agentId, at, () => current.postSend!.original);
     return;
   }
-  const settled = sentSession(agentId, current, text, sentAt, answerAt);
+  const settled = sentSession(agentId, current, text, sentAt, answerAt, lateNotice);
   snapshots.get(agentId)!.set(at, settled);
   clearedDraftChoices.delete(answerDraftKey(agentId, at));
   editedMultiSwitches.delete(answerDraftKey(agentId, at));
@@ -2356,7 +2387,8 @@ function setSendError(agentId: string, at: number, error: unknown): void {
     sentReview: undefined,
     restoredSendCheck: false,
     liveSendCheck: undefined,
-    liveSendReleased: undefined,
+    releasedSendToken: undefined,
+    lateSendNotice: undefined,
     guardedSend: undefined,
     hostQueue: undefined,
     withdrawing: undefined,
@@ -2567,7 +2599,7 @@ export async function withdrawQueuedAnswer(agentId: string, at: number): Promise
 }
 
 /** Move a card into `sending` and persist the snapshot before the host call can race a reload. */
-function markSending(agentId: string, at: number, text: string, guardedSend?: GuardedOptionSender, review?: { kind: "send" | "partial"; segments: string[] }): void {
+function markSending(agentId: string, at: number, text: string, guardedSend?: GuardedOptionSender, review?: { kind: "send" | "partial"; segments: string[] }, token?: number): void {
   const now = Date.now();
   clearSendCheckTimer(agentId, at);
   replaceSession(agentId, at, current => ({
@@ -2584,8 +2616,9 @@ function markSending(agentId: string, at: number, text: string, guardedSend?: Gu
     sentReview: review,
     restoredSendCheck: false,
     liveSendCheck: undefined,
-    liveSendReleased: undefined,
-    sendAttempt: ++sendAttemptSeq,
+    releasedSendToken: undefined,
+    lateSendNotice: undefined,
+    sendToken: token ?? ++sendAttemptSeq,
     ...(guardedSend || current.queueRetryMessageId || composerQueueAgent(agentId) ? { guardedSend: true } : {}),
     interruptedSend: true,
     sendUnconfirmed: false,
@@ -2611,7 +2644,7 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
   if (!checkFollowup()) return;
   replaceSession(agentId, at, current => ({ ...current, sending: true, sendState: "sending", sentText: text, error: null }));
   const dispatch = sender;
-  const attempt = getOptionSessionAt(agentId, at)?.sendAttempt;
+  const attempt = getOptionSessionAt(agentId, at)?.sendToken;
   const retryMessageId = getOptionSessionAt(agentId, at)?.queueRetryMessageId;
   if (!guardedSend && !dispatch) { setSendError(agentId, at, "Sender unavailable"); return; }
   let liveSentAt = Date.now();
@@ -2672,22 +2705,41 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
       if (messageId) await send(agentId, text, messageId);
       else await send(agentId, text);
     }
-    if (getOptionSessionAt(agentId, at)?.sendAttempt !== attempt) {
+    if (getOptionSessionAt(agentId, at)?.sendToken !== attempt) {
       // A newer attempt (Send again after a stuck check) owns the card now. Its own
-      // check timer must be left alone.
+      // check timer and hold must be left alone.
       return;
     }
     if (getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup?.attempt) return;
     const settledFrom = getOptionSessionAt(agentId, at);
-    // Back to editing keeps the old draft. A late success may still settle it, but only
-    // while the answer is unchanged; otherwise it stays an ordinary chat message.
-    if (settledFrom?.liveSendReleased && (settledFrom.sendState !== "idle" || sessionAnswerText(settledFrom) !== text)) {
+    if (!settledFrom) return;
+    if (settledFrom.releasedSendToken === attempt) {
+      // This result belongs to the attempt the reader released. The release may have
+      // been followed by edits or a new hold; settle only this old attempt.
+      if (settledFrom.sendState === "holding") {
+        if (settledFrom.sentText === text) {
+          takeSendHold(agentId, at);
+          settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt, null, true);
+        } else {
+          replaceSession(agentId, at, session => ({ ...session, lateSendNotice: true }));
+        }
+        return;
+      }
+      if (settledFrom.sendState === "idle") {
+        if (sessionAnswerText(settledFrom) === text) {
+          settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt);
+        } else {
+          replaceSession(agentId, at, session => ({ ...session, lateSendNotice: true }));
+        }
+        return;
+      }
+      replaceSession(agentId, at, session => ({ ...session, lateSendNotice: true }));
       return;
     }
     const sentAt = settledFrom?.sentAt ?? liveSentAt;
     settleSent(agentId, at, text, sentAt);
   } catch (error) {
-    if (getOptionSessionAt(agentId, at)?.sendAttempt !== attempt) return;
+    if (getOptionSessionAt(agentId, at)?.sendToken !== attempt) return;
     if (getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup?.attempt) return;
     setSendError(agentId, at, error);
   }
@@ -2804,6 +2856,11 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
     return;
   }
   if (after.sendState !== "sending" || !after.sending) return;
+  // A bounded tail page that still has older or newer rows cannot prove absence.
+  if (page.hasOlder !== false || page.hasNewer !== false) {
+    markLiveCheckFailed(agentId, at);
+    return;
+  }
   snapshots.get(agentId)?.set(at, { ...after, liveSendCheck: "missed" });
   notify();
 }
@@ -2816,17 +2873,22 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
 export function releaseStuckLiveSend(agentId: string, at: number): boolean {
   const session = getOptionSessionAt(agentId, at);
   if (!session || session.sendState !== "sending" || session.liveSendCheck !== "missed") return false;
+  const token = session.sendToken;
   clearSendCheckTimer(agentId, at);
-  // The stuck host call must not block the next send behind it forever. Dropping the
-  // per-agent chain pointer lets the normal Send / Send again path start immediately;
-  // the old promise keeps running and settles through its attempt identity if it can.
-  sendChains.delete(agentId);
+  // Release only this attempt's placeholders. A newer attempt has a different token and
+  // must keep its gate and chain; the old promise keeps running and cannot settle it.
+  if (token !== undefined && sendGates.get(agentId) === token) sendGates.delete(agentId);
+  if (token !== undefined && sendChainTokens.get(agentId) === token) {
+    sendChains.delete(agentId);
+    sendChainTokens.delete(agentId);
+  }
   const next: OptionSession = {
     ...session,
     sending: false,
     sendState: "idle",
     liveSendCheck: undefined,
-    liveSendReleased: true,
+    releasedSendToken: token,
+    lateSendNotice: undefined,
     restoredSendCheck: false,
     interruptedSend: true,
     sendUnconfirmed: true,
@@ -2957,7 +3019,7 @@ function beginSendHold(agentId: string, session: OptionSession, text: string, de
     sentReview: review,
     restoredSendCheck: false,
     liveSendCheck: undefined,
-    liveSendReleased: undefined,
+    lateSendNotice: undefined,
     ignoredAnswerTimes: undefined,
     interruptedSend: true,
     sendUnconfirmed: false,
@@ -2988,7 +3050,8 @@ async function expireSendHold(agentId: string, at: number, deadline: number): Pr
     settleSent(agentId, at, entry.text, duplicate.time, duplicate.time);
     return;
   }
-  await queueSend(agentId, () => runSend(agentId, at, entry.text));
+  const token = getOptionSessionAt(agentId, at)?.sendToken;
+  await queueSend(agentId, () => runSend(agentId, at, entry.text), token);
 }
 
 /** Take the card back before the countdown ends. Choices and custom text stay as they were. */
@@ -3046,10 +3109,11 @@ export async function sendHeldAnswer(agentId: string, at?: number, guardedSend?:
 }
 
 function dispatchHeldSend(agentId: string, at: number, text: string, guarded?: GuardedOptionSender, followup?: OptionSession["postSend"]): Promise<void> {
+  const token = getOptionSessionAt(agentId, at)?.sendToken;
   return queueSend(agentId, async () => {
     if (followup && getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup.attempt) return;
     await runSend(agentId, at, text, guarded);
-  });
+  }, token);
 }
 
 /** Whole seconds left in the undo window, or null when nothing is held. */
@@ -3062,28 +3126,30 @@ export function sendHoldRemaining(agentId: string, at: number, now = Date.now())
 /** Send only the answered questions at once, for a reader who turned the undo window off. */
 export async function sendPartialAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
-  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || queuedSends.has(agentId)) return;
+  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || sendGates.has(agentId)) return;
   if (missingQuestion(agentId, snapshot.at) === null) return;
   const text = partialAnswerText(agentId, snapshot.at);
   if (text === null) return;
-  queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text, guardedSend, { kind: "partial", segments: sendReview(agentId, snapshot.at).partial });
+  const token = ++sendAttemptSeq;
+  sendGates.set(agentId, token);
+  markSending(agentId, snapshot.at, text, guardedSend, { kind: "partial", segments: sendReview(agentId, snapshot.at).partial }, token);
   try {
-    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend));
+    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend), token);
   } finally {
-    queuedSends.delete(agentId);
+    if (sendGates.get(agentId) === token) sendGates.delete(agentId);
   }
 }
 
 export async function sendAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
   const text = snapshot ? sessionAnswerText(snapshot) : null;
-  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || text === null || queuedSends.has(agentId)) return;
-  queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text, guardedSend, { kind: "send", segments: sendReview(agentId, snapshot.at).send });
+  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || text === null || sendGates.has(agentId)) return;
+  const token = ++sendAttemptSeq;
+  sendGates.set(agentId, token);
+  markSending(agentId, snapshot.at, text, guardedSend, { kind: "send", segments: sendReview(agentId, snapshot.at).send }, token);
   try {
-    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend));
+    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend), token);
   } finally {
-    queuedSends.delete(agentId);
+    if (sendGates.get(agentId) === token) sendGates.delete(agentId);
   }
 }
