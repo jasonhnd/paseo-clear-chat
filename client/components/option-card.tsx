@@ -8,7 +8,7 @@ import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
 import { closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
 import { answerFollowupText } from "../option-session";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, overLimitQuestions, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, trimToLimit, useOptionSession, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
@@ -215,6 +215,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const turnFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
   const [reviewExpanded, setReviewExpanded] = useState<string | null>(null);
+  // The send warning for a card that holds more letters than the question's own cap.
+  // `warn` offers "remove the extras" and "send anyway"; `confirm` is the second press
+  // that actually sends the over-cap run. `kind` remembers which action was attempted.
+  const [limitConfirm, setLimitConfirm] = useState<{ key: string; step: "warn" | "confirm"; kind: "send" | "partial" } | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
   // The card, the question and the reply the reader asked to dismiss; "Not options" asks once
   // in place before a second press closes the card for good. The question-set object and the
@@ -913,6 +917,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const hasCustomAnswer = Object.keys(session.customConfirmed).length > 0;
   const draftReady = customOpen && customConfirmed === undefined && !!session.customDrafts[index]?.trim();
   const sendDisabled = disabled || (answer === null && !draftReady);
+  // A card can hold more letters than its question allows when a tick went past the cap (it
+  // is never swallowed) or when something filled it without going through `choose` (a
+  // last-decision reuse, a hand-edited old draft). Send then asks once instead of quietly
+  // mailing an answer the agent will reject.
+  const overLimit = !readOnly && !postSend ? overLimitQuestions(agentId, at) : [];
+  const limitStep = limitConfirm !== null && limitConfirm.key === cardKey ? limitConfirm : null;
   const number = (i: number) => questionNumber(session.set, i);
   // The compact line names only the open questions. More than two pieces (after
   // consecutive ranges are folded) become a count so the one-line footer never clips.
@@ -1384,6 +1394,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const customConfirmed = session.customConfirmed[index];
     const multi = session.multi[index] === true;
     const chosenLetters = choiceLetters(session.choices[index] ?? "");
+    // A cap applies only while Multiple is on. At the cap the remaining rows are drawn
+    // muted with a hint that names the cap, but they stay pressable: the extra letter has
+    // to be able to enter the answer, or a cap the parser misread would trap the reader.
+    const choiceCap = question.maxChoices;
+    const capFull = multi && choiceCap !== undefined && chosenLetters.length >= choiceCap;
+    const capHint = choiceCap !== undefined ? t("answerCard.multiLimitHint", { count: choiceCap }) : undefined;
     const previous = previousDecisions.get(index);
     const recalled = previous ? mapRecalledLetters(previous, question.options) : null;
     const sameChoice = customConfirmed === undefined && recalled !== null
@@ -1485,21 +1501,26 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             // copy text stay the full option (`plain` above).
             const detailsShown = !titlesOnlyOn || detailsOpen(option.letter);
             const canReveal = titlesOnlyOn && details.length > 0;
-            const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: fills.row[readOnly ? "readOnly" : selected ? "selected" : "editable"] };
+            // At the cap an unselected row is only marked as one over the limit: it keeps
+            // the muted fill and gains a hint, but it is not disabled, because the reader
+            // must be able to tick past a cap that turns out to be a misread.
+            const rowDisabled = disabled;
+            const dim = readOnly || (capFull && !selected);
+            const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: dim ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: fills.row[dim ? "readOnly" : selected ? "selected" : "editable"] };
             const contents = <>
-              {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
-              <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: readOnly ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
+              {multi ? <Text testID={measure ? undefined : `option-check-${option.letter}`} accessibilityElementsHidden importantForAccessibility="no" style={{ ...label, color: dim ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700" }}>{selected ? "☑" : "☐"}</Text> : null}
+              <Text style={{ ...label, color: dim ? tokens.foregroundMuted : selected ? tokens.accent : tokens.foregroundMuted, fontWeight: "700", overflow: "hidden", borderWidth: 1, borderColor: dim ? tokens.border : selected ? tokens.accent : tokens.border, borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3 }}>{option.letter}</Text>
               <View style={{ flex: 1, minWidth: 0 }} {...(Platform.OS === "web" ? { dataSet: { optionText: true } } : {})}>
                 <InlineCardMarkdown {...markdownProps} parts={main} style={label} />
                 {detailsShown ? details.map(({ inline }, i) => inline ? <InlineCardMarkdown key={i} {...markdownProps} parts={inline} style={muted} /> : null) : null}
               </View>
-              {option.recommended ? <Text style={{ ...muted, color: readOnly ? tokens.foregroundMuted : recommendedBadgeColor(tokens), overflow: "hidden", borderRadius: 10, backgroundColor: readOnly ? "transparent" : tokens.accentBg, paddingHorizontal: 8, paddingVertical: 3 }}>{t("answerCard.recommended")}</Text> : null}
-              {selected && !multi ? <Text style={{ ...label, color: readOnly ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
+              {option.recommended ? <Text style={{ ...muted, color: dim ? tokens.foregroundMuted : recommendedBadgeColor(tokens), overflow: "hidden", borderRadius: 10, backgroundColor: dim ? "transparent" : tokens.accentBg, paddingHorizontal: 8, paddingVertical: 3 }}>{t("answerCard.recommended")}</Text> : null}
+              {selected && !multi ? <Text style={{ ...label, color: dim ? tokens.foregroundMuted : tokens.accent, fontWeight: "700" }}>✓</Text> : null}
             </>;
-            const state = multi ? { checked: selected, disabled } : { selected, disabled };
+            const state = multi ? { checked: selected, disabled: rowDisabled } : { selected, disabled: rowDisabled };
             const row = readOnly
               ? <View testID={measure ? undefined : `option-row-${option.letter}`} {...readOnlyOptionProps(optionLabel, selected, multi)} style={rowStyle}>{contents}</View>
-              : <Pressable {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={optionLabel} disabled={disabled} onPress={event => {
+              : <Pressable {...focusProps(`option-row-${option.letter}`)} testID={`option-row-${option.letter}`} accessibilityRole={multi ? "checkbox" : "button"} accessibilityState={state} accessibilityLabel={optionLabel} accessibilityHint={capFull && !selected ? capHint : undefined} disabled={rowDisabled} onPress={event => {
                 if (Platform.OS === "web") {
                   const target = event?.target as unknown as Element | undefined;
                   if (isInlineLink(target)) return;
@@ -1536,6 +1557,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               {detailsShown ? details.map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i) : null) : null}
             </React.Fragment>;
           })}
+          {!readOnly && multi && choiceCap !== undefined ? (
+            <Text testID={measure ? undefined : "option-multi-limit"} accessibilityLiveRegion="polite" style={muted}>
+              {t("answerCard.multiLimit", { count: choiceCap })}
+            </Text>
+          ) : null}
+          {!readOnly && choiceCap !== undefined && session.limitNotices?.[index] === "trimmed" ? (
+            <Text testID={measure ? undefined : "option-multi-limit-trimmed"} accessibilityLiveRegion="polite" style={muted}>
+              {t("answerCard.multiLimitTrimmed", { count: choiceCap })}
+            </Text>
+          ) : null}
           {question.extraLetters?.length ? (
             <Text testID={measure ? undefined : "option-extra-letters"} style={muted}>
               {t("answerCard.extraLetters", { letters: question.extraLetters.join(t("answerCard.questionListSeparator")) })}
@@ -2138,7 +2169,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               </>
             : null}
       </View> : (() => {
-        const sendButton = <Pressable {...focusProps("option-send")} testID="option-send" accessibilityRole="button" accessibilityState={{ disabled: sendDisabled }} disabled={sendDisabled} focusable={!sendDisabled} onPress={() => {
+        // The body Send runs once the over-cap gate (if any) has been answered. It repeats
+        // the ordinary availability check so the confirmation row cannot send into a card
+        // that became read-only, sending or unreachable while the warning was open.
+        const sendNow = () => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || sendDisabled || (queue && !queue.isCurrent())) return;
           if (draftReady) {
@@ -2185,7 +2219,19 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             }
           };
           void sendAnswer(agentId, at, queue?.send).then(finishSend).catch(finishSend);
-        }} style={[{ minHeight: queue ? 50 : 44, maxWidth: "100%", flexShrink: 1, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
+        };
+        // Over the cap, the first press only opens the warning; the confirmation row calls
+        // `sendNow` directly, so the same press cannot both warn and send.
+        const sendPress = () => {
+          const current = getOptionSessionAt(agentId, at);
+          if (!current || current.at !== at || sendDisabled || (queue && !queue.isCurrent())) return;
+          if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "send")) {
+            setLimitConfirm({ key: cardKey, step: "warn", kind: "send" });
+            return;
+          }
+          sendNow();
+        };
+        const sendButton = <Pressable {...focusProps("option-send")} testID="option-send" accessibilityRole="button" accessibilityState={{ disabled: sendDisabled }} disabled={sendDisabled} focusable={!sendDisabled} onPress={sendPress} style={[{ minHeight: queue ? 50 : 44, maxWidth: "100%", flexShrink: 1, justifyContent: "center", alignItems: "center", paddingHorizontal: 16, borderRadius: 8, borderWidth: 1, borderStyle: "solid", borderColor: sendDisabled ? tokens.foregroundMuted : tokens.accent, backgroundColor: sendDisabled ? "transparent" : tokens.accent }, focusStyle(sendDisabled ? "" : "option-send")]}>
           <Text style={{ ...label, maxWidth: "100%", color: sendDisabled ? tokens.foregroundMuted : tokens.accentForeground, fontWeight: "700", textAlign: queue ? "center" : undefined }} numberOfLines={queue && !queueing ? 2 : undefined}>{queueing && (missing === null || (draftReady && unansweredNumbers.length === 1))
             ? t("answerCard.queueAction")
             : queue
@@ -2200,18 +2246,69 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         // The secondary exit. It never replaces Send: the main Send still means "every
         // question is answered", this one means "only these are". It is a compact text
         // button, not a boxed control, so it fits beside Send without adding a row.
-        const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={() => {
-          const current = getOptionSessionAt(agentId, at);
-          if (!current || current.at !== at || (queue && !queue.isCurrent())) return;
+        const partialNow = () => {
           if (sendHoldEnabled) {
             if (startPartialSendHold(agentId, at, SEND_HOLD_MS, queue?.send)) focus("option-hold-undo");
             return;
           }
           if (!queue) pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
           void sendPartialAnswer(agentId, at, queue?.send).catch(() => {});
-        }} style={[{ minHeight: queue ? 44 : 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
+        };
+        // A partial answer can carry the same over-cap question, so it goes through the same
+        // warning and remembers which action the confirmation belongs to.
+        const partialPress = () => {
+          const current = getOptionSessionAt(agentId, at);
+          if (!current || current.at !== at || (queue && !queue.isCurrent())) return;
+          if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "partial")) {
+            setLimitConfirm({ key: cardKey, step: "warn", kind: "partial" });
+            return;
+          }
+          partialNow();
+        };
+        const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={partialPress} style={[{ minHeight: queue ? 44 : 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
           <Text numberOfLines={queue && !queueing ? 2 : undefined} style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t(queueing ? "answerCard.queueAnswered" : queue ? "answerQueue.sendAnswered" : "answerCard.sendAnswered", { ...(queue ? { title: queue.title } : {}), chosen: answeredCount, total: session.set.questions.length })}</Text>
         </Pressable> : null;
+        // The over-cap warning. It appears when Send is pressed, replaces neither Send nor
+        // the partial exit, and asks once. `trim` keeps the first letters within the cap,
+        // `anyway` asks for a second press, and that second press sends exactly what the
+        // card holds. With no warning open the row is absent, so the card can be edited
+        // freely before the reader commits.
+        const limitRow = overLimit.length && limitStep ? (() => {
+          const first = overLimit[0]!;
+          const confirming = limitStep?.step === "confirm";
+          const action = limitStep?.kind ?? "send";
+          return <View testID="option-multi-limit-warning" style={{ gap: 4 }}>
+            {confirming
+              ? <Text testID="option-limit-confirm-text" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.multiLimitConfirm")}</Text>
+              : <Text testID="option-multi-limit-over" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>
+                {t("answerCard.multiLimitOver", { count: first.limit, chosen: first.letters.length })}
+              </Text>}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {confirming ? <>
+                <Pressable testID="option-limit-confirm" accessibilityRole="button" onPress={() => {
+                  setLimitConfirm(null);
+                  if (action === "partial") partialNow(); else sendNow();
+                }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.danger }, focusStyle("option-limit-confirm")]}>
+                  <Text style={{ ...label, color: tokens.danger, fontWeight: "700" }}>{t("answerCard.multiLimitConfirmAction")}</Text>
+                </Pressable>
+                <Pressable testID="option-limit-cancel" accessibilityRole="button" onPress={() => setLimitConfirm(null)} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-limit-cancel")]}>
+                  <Text style={label}>{t("answerCard.multiLimitCancel")}</Text>
+                </Pressable>
+              </> : <>
+                <Pressable testID="option-limit-trim" accessibilityRole="button" onPress={() => {
+                  trimToLimit(agentId, at);
+                  setLimitConfirm(null);
+                  focus("option-send");
+                }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent }, focusStyle("option-limit-trim")]}>
+                  <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.multiLimitTrimAction", { count: first.limit })}</Text>
+                </Pressable>
+                <Pressable testID="option-limit-send-anyway" accessibilityRole="button" onPress={() => setLimitConfirm({ key: cardKey, step: "confirm", kind: action })} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-limit-send-anyway")]}>
+                  <Text style={label}>{t("answerCard.multiLimitSendAnyway", { chosen: first.letters.length })}</Text>
+                </Pressable>
+              </>}
+            </View>
+          </View>;
+        })() : null;
         // The confirmation strip names the questions that stay unanswered in one line. The
         // visible text is only that short list; the full explanation stays on the label for
         // screen readers. It stays visible during the countdown too, so the reader can
@@ -2231,6 +2328,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {reviewLine}
           {preview}
           {partialNote}
+          {limitRow}
           {holding ? holdRow : <>{sendButton}{partialButton}</>}
         </View>;
         const hint = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined) ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight, minHeight: hintHeight, fontFamily: customOpen && customConfirmed === undefined ? tokens.fontUi : tokens.fontMono, flexShrink: 1 }}>{customOpen && customConfirmed === undefined
@@ -2253,6 +2351,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const hintVisible = (Platform.OS === "web" && !compact) || (customOpen && customConfirmed === undefined);
         if (!pinnedBody) return <View style={{ padding: 16, gap: 8, borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: fills.raisedFooter }}>
           {reviewLine}
+          {limitRow}
           <View style={{ flexDirection: hasCustomAnswer || holding ? "column" : partialButton ? "row-reverse" : "row", alignItems: hasCustomAnswer || holding ? "stretch" : "center", justifyContent: partialButton ? "flex-start" : "space-between", gap: 8, flexWrap: partialButton ? "wrap" : undefined }}>
             {preview}
             {holding ? <>{partialNote ? <View style={{ minHeight: hintHeight, justifyContent: "center" }}>{partialNote}</View> : null}{holdRow}</> : partialButton ? <View style={{ flexDirection: "column", gap: 8, flex: 1 }}>
@@ -2268,6 +2367,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         // the secondary text button, still inside that same row.
         return <View testID="option-footer" style={{ borderTopWidth: 1, borderColor: tokens.border, borderBottomLeftRadius: 11, borderBottomRightRadius: 11, backgroundColor: "transparent", ...(compactSheet ? { flexShrink: 0 } : {}) }}>
           {reviewLine ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{reviewLine}</View> : null}
+          {limitRow ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{limitRow}</View> : null}
           {compactSheet ? null : preview}
           {partialNoteRow(12, 8)}
           {holding && partialNote ? <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>{partialNote}</View> : null}
