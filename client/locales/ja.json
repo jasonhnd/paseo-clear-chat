@@ -146,6 +146,7 @@
     "waitedDays": "{{days}} 日経過",
     "next": "次へ",
     "notOptions": "選択肢ではない",
+    "optionsBelow": "選択肢は下にあります",
     "rephrase": "この質問をもう一度説明してもらう…",
     "rephrasePlaceholder": "どこが分かりにくいですか（任意）",
     "rephraseSend": "言い換えを依頼",
