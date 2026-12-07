@@ -124,9 +124,13 @@ import {
  *     text once, and a second press while it runs does nothing.
  * 23. restored `sending`: only a row after the persisted number in the same epoch confirms
  *     it, so a replayed older answer cannot. A draft written before numbers existed is
- *     never confirmed from the timeline: it waits out its window and unlocks as `idle` +
- *     `sendUnconfirmed` (or takes over a typed message), never as `sent`. If no host
- *     result arrives and no row matches, the card also unlocks as `idle` + `sendUnconfirmed`.
+ *     never confirmed once its window has run: it waits out the window and unlocks as
+ *     `idle` + `sendUnconfirmed` (or takes over a typed message), never as `sent`. If no
+ *     host result arrives and no row matches, the card also unlocks as `idle` +
+ *     `sendUnconfirmed`. The rule stops at the window: a snapshot that never reached the
+ *     host - a draft whose `sending` phase carries no send time - comes back as a stopped
+ *     countdown and may still settle as `sent` from a same-text row while it has not
+ *     reported `sendUnconfirmed` and the card still holds exactly its selection.
  *
  * Persistence: unfinished choices/custom text and the confirmed `sentAnswer` record
  * share one draft entry, but `preferences.ts` caps them separately (40 live drafts,
@@ -508,8 +512,11 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   if (draft.ignoredAnswerTimes?.length) touched = true;
   if (draft.lateSendNotice && session.lateSendNotice !== true) touched = true;
   if (draft.lastConfirmedText !== undefined && session.lastConfirmedText !== draft.lastConfirmedText) touched = true;
+  // A phase-`sending` draft always records when the host call was issued; without that
+  // time it never left the countdown, so it comes back as a stopped snapshot.
   const restoredPhase = draft.pendingSendQueued && draft.pendingSendMessageId && draft.pendingSendText !== undefined
-    ? "queued" : draft.sendUnconfirmed ? "idle" : draft.pendingSendPhase === "sending" ? "sending" : "idle";
+    ? "queued" : draft.sendUnconfirmed ? "idle"
+      : draft.pendingSendPhase === "sending" && draft.pendingSendAt !== undefined ? "sending" : "idle";
   if (!touched) return null;
   // The editable notes always come from the host draft (plus this client's unsaved edits);
   // the frozen notes are a separate record used by the locked and sent views. Neither
@@ -1659,11 +1666,17 @@ function reconcileAnswers(agentId: string): boolean {
     let preferTyped = false;
     if (session.interruptedSend && session.sentText !== undefined) {
       // Old drafts and a reloaded countdown carry the snapshot that never left the client.
-      // Only a numbered snapshot may settle from the timeline; a legacy snapshot without a
-      // number never becomes `sent` and waits for the window (rule 23).
-      const match = session.sendBaselineSeq !== undefined && session.sendBaselineEpoch
+      // A numbered snapshot must be a row after its baseline. An old one keeps the
+      // time-and-text rule only while the card has not already reported `sendUnconfirmed`
+      // and still holds exactly that selection, which is how the reader's manual repeat of
+      // the frozen answer still lands; after a send window it never becomes `sent`.
+      const numbered = session.sendBaselineSeq !== undefined && !!session.sendBaselineEpoch;
+      const legacy = !numbered && !session.sendUnconfirmed && snapshotSelectionHeld(session)
+        ? userMessages.find(([time, text]) => time > at && text === session.sentText)
+        : undefined;
+      const match = numbered
         ? findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch })
-        : null;
+        : legacy ? { time: legacy[0], text: legacy[1] } : null;
       if (match) {
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match.time, match.time));
         confirmedSend = true;
@@ -2397,6 +2410,15 @@ function replaceSession(agentId: string, at: number, change: (session: OptionSes
   if (!session) return;
   snapshots.get(agentId)?.set(at, change(session));
   notify();
+}
+
+/**
+ * A frozen snapshot still names what the card holds. When the reader has since changed a
+ * question it names, a same-text row is a different answer, not this snapshot landing.
+ */
+function snapshotSelectionHeld(session: OptionSession): boolean {
+  if (!session.sentChoices) return false;
+  return Object.entries(session.sentChoices).every(([index, letter]) => session.choices[Number(index)] === letter);
 }
 
 function findAnswerMessage(agentId: string, at: number, text: string, baseline?: { seq?: number; epoch?: string }): { time: number; text: string } | null {
