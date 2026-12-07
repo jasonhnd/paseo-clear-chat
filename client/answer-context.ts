@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
+import { countDiffLines, displayTurnPath, truncateCommandLine } from "./turn-details";
 
 /**
  * What led to an answer card, read from the same timeline page as the reply.
@@ -14,6 +15,11 @@ import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-
  *    the turn contains, how many distinct files their details name (`edit` or `write` with
  *    a non-empty `filePath`; nothing else counts), and the first non-empty line of a
  *    `plan` detail. A turn with no tool calls has no second line.
+ *
+ * The same scan feeds the read-only "This turn" panel: up to 12 changed files with
+ * `+n −m` only when an edit's `unifiedDiff` proves both counts, the distinct `read` file
+ * count, up to 8 shell commands (first line only, with the host's exit code), and the plan
+ * line. A diff body and a command output are never kept.
  *
  * A turn starts at a human user message. Entries before the first human user message in the
  * page belong to a turn whose start the page does not carry (the pill reads only the tail
@@ -30,6 +36,22 @@ import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-
  * does not keep text in memory.
  */
 
+export interface TurnFileDetail {
+  /** Relative path, or the tail of an absolute path (never a local user name). */
+  path: string;
+  /** Lines the unified diff proves were added, or null when no diff was available. */
+  added: number | null;
+  /** Lines the unified diff proves were deleted, or null when no diff was available. */
+  deleted: number | null;
+}
+
+export interface TurnCommandDetail {
+  /** First line of the command, cut to 120 code points; never an output. */
+  command: string;
+  /** Exit code the host reported, or null when it reported none. */
+  exitCode: number | null;
+}
+
 export interface CardTurnContext {
   /** The last message the person sent before this reply, as typed (unwrapped). */
   asked: string;
@@ -39,6 +61,16 @@ export interface CardTurnContext {
   files: number | null;
   /** First non-empty line of a plan detail in this turn, or null. */
   plan: string | null;
+  /** Up to 12 changed files, in the order they first appeared. */
+  fileDetails: TurnFileDetail[];
+  /** Changed files beyond the 12 kept above. */
+  moreFiles: number;
+  /** Distinct files a `read` detail named; kept out of the changed-file list. */
+  readFiles: number;
+  /** Up to 8 shell commands, first line only, with the host's exit code. */
+  commands: TurnCommandDetail[];
+  /** Shell commands beyond the 8 kept above. */
+  moreCommands: number;
 }
 
 /** One row the scan needs; the feed maps timeline entries onto this shape. */
@@ -46,12 +78,23 @@ export interface ContextEntry {
   at: number;
   type: string;
   text?: string;
-  detail?: { type?: string; filePath?: string; text?: string } | null;
+  detail?: {
+    type?: string;
+    filePath?: string;
+    text?: string;
+    command?: string;
+    exitCode?: number | null;
+    unifiedDiff?: string;
+  } | null;
 }
 
 export const ASKED_PREVIEW_CHARS = 120;
 /** Longest asked text kept for the expandable line, in code points. */
 export const ASKED_MAX_CHARS = 4_000;
+/** Changed-file rows one context keeps; the rest become a count. */
+export const TURN_FILE_LIMIT = 12;
+/** Command rows one context keeps; the rest become a count. */
+export const TURN_COMMAND_LIMIT = 8;
 const CONTEXTS_PER_AGENT = 50;
 /** Entries kept across every conversation; the oldest are dropped first. */
 export const CONTEXT_TOTAL_LIMIT = 500;
@@ -83,12 +126,38 @@ export function storeAsked(text: string, maxChars: number = ASKED_MAX_CHARS): st
   return points.length <= maxChars ? text : points.slice(0, maxChars).join("");
 }
 
-function contextFor(turn: { asked: string; toolCalls: number; files: Set<string>; plan: string | null }): CardTurnContext {
+interface TurnFileDraft {
+  path: string;
+  added: number | null;
+  deleted: number | null;
+}
+
+interface TurnDraft {
+  asked: string;
+  toolCalls: number;
+  plan: string | null;
+  files: Map<string, TurnFileDraft>;
+  readFiles: Set<string>;
+  commands: TurnCommandDetail[];
+  commandCount: number;
+}
+
+function contextFor(turn: TurnDraft): CardTurnContext {
+  const files = [...turn.files.values()];
   return {
     asked: turn.asked,
     toolCalls: turn.toolCalls,
-    files: turn.files.size > 0 ? turn.files.size : null,
+    files: files.length > 0 ? files.length : null,
     plan: turn.plan,
+    fileDetails: files.slice(0, TURN_FILE_LIMIT).map(file => ({
+      path: displayTurnPath(file.path),
+      added: file.added,
+      deleted: file.deleted,
+    })),
+    moreFiles: Math.max(0, files.length - TURN_FILE_LIMIT),
+    readFiles: turn.readFiles.size,
+    commands: turn.commands.map(command => ({ ...command })),
+    moreCommands: Math.max(0, turn.commandCount - turn.commands.length),
   };
 }
 
@@ -100,22 +169,45 @@ function contextFor(turn: { asked: string; toolCalls: number; files: Set<string>
 export function buildCardContexts(entries: readonly ContextEntry[]): Map<number, CardTurnContext> {
   const contexts = new Map<number, CardTurnContext>();
   const ordered = [...entries].sort((a, b) => a.at - b.at);
-  let turn: { asked: string; toolCalls: number; files: Set<string>; plan: string | null } | null = null;
+  let turn: TurnDraft | null = null;
   for (const entry of ordered) {
     if (entry.type === "user_message") {
       const text = entry.text ?? "";
       if (isEmptyMessageText(text)) continue;
       const message = classifyUserMessage(text);
       if (message.kind !== "human" || isEmptyMessageText(message.text)) continue;
-      turn = { asked: storeAsked(message.text), toolCalls: 0, files: new Set(), plan: null };
+      turn = { asked: storeAsked(message.text), toolCalls: 0, plan: null, files: new Map(), readFiles: new Set(), commands: [], commandCount: 0 };
       continue;
     }
     if (!turn) continue;
     if (entry.type === "tool_call") {
       turn.toolCalls += 1;
       const detail = entry.detail;
-      if ((detail?.type === "edit" || detail?.type === "write") && detail.filePath?.trim()) {
-        turn.files.add(detail.filePath.trim());
+      const filePath = detail?.filePath?.trim();
+      if ((detail?.type === "edit" || detail?.type === "write") && filePath) {
+        let file = turn.files.get(filePath);
+        if (!file) {
+          file = { path: filePath, added: null, deleted: null };
+          turn.files.set(filePath, file);
+        }
+        // A write has no diff, and the host may cut an edit's diff; both stay unknown.
+        if (detail.type === "edit") {
+          const counts = countDiffLines(detail.unifiedDiff);
+          if (counts) {
+            file.added = (file.added ?? 0) + counts.added;
+            file.deleted = (file.deleted ?? 0) + counts.deleted;
+          }
+        }
+      } else if (detail?.type === "read" && filePath) {
+        turn.readFiles.add(filePath);
+      } else if (detail?.type === "shell") {
+        turn.commandCount += 1;
+        if (turn.commands.length < TURN_COMMAND_LIMIT) {
+          const command = truncateCommandLine(detail.command ?? "");
+          if (command !== null) {
+            turn.commands.push({ command, exitCode: typeof detail.exitCode === "number" ? detail.exitCode : null });
+          }
+        }
       } else if (detail?.type === "plan" && detail.text) {
         const line = firstLine(detail.text);
         if (line && !turn.plan) turn.plan = line;
@@ -130,8 +222,20 @@ export function buildCardContexts(entries: readonly ContextEntry[]): Map<number,
 const contexts = new Map<string, Map<number, CardTurnContext>>();
 const listeners = new Set<() => void>();
 
+function sameFiles(left: readonly TurnFileDetail[], right: readonly TurnFileDetail[]): boolean {
+  return left.length === right.length && left.every((file, index) =>
+    file.path === right[index]!.path && file.added === right[index]!.added && file.deleted === right[index]!.deleted);
+}
+
+function sameCommands(left: readonly TurnCommandDetail[], right: readonly TurnCommandDetail[]): boolean {
+  return left.length === right.length && left.every((command, index) =>
+    command.command === right[index]!.command && command.exitCode === right[index]!.exitCode);
+}
+
 function sameContext(a: CardTurnContext, b: CardTurnContext): boolean {
-  return a.asked === b.asked && a.toolCalls === b.toolCalls && a.files === b.files && a.plan === b.plan;
+  return a.asked === b.asked && a.toolCalls === b.toolCalls && a.files === b.files && a.plan === b.plan
+    && a.moreFiles === b.moreFiles && a.readFiles === b.readFiles && a.moreCommands === b.moreCommands
+    && sameFiles(a.fileDetails, b.fileDetails) && sameCommands(a.commands, b.commands);
 }
 
 /**

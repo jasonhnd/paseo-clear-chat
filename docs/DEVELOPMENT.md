@@ -206,6 +206,7 @@ clear-chat/
   client/answer-receipt.ts  # post-send receipt rules and its one shared timer
   client/answer-feed.ts
   client/answer-context.ts   # asked + turn lines above the card
+  client/turn-details.ts     # diff counts, path tails and the turn panel's copy lines
   client/locales/            # en, zh-CN, ja
   scripts/install.cjs        # npm ci --include=dev --ignore-scripts, then resolve @getpaseo/plugin and zod
 ```
@@ -237,7 +238,9 @@ The first alert and both reminder levels show up to three lettered choices from 
 - **Asked line.** The last human user row before the reply, classified by `shared/user-message-kind.ts`: envelopes, bracketed automation, `CONTEXT:` headers and the other machine prefixes are skipped, and so is a blank row. Runs of whitespace collapse to one space and the line is cut at 120 code points with an ellipsis. Pressing the line expands the message exactly as typed; pressing again collapses it.
 - **Turn line.** Only facts the page proves: the number of `tool_call` rows after that user message, the number of distinct files whose `edit` or `write` detail names a non-empty `filePath`, and the first non-empty line of a `plan` detail. A turn with no tool call has no second line. A turn with tool calls but no recognizable file edit shows no file count. Nothing calls a model or says what a tool achieved.
 - **Where a turn starts.** A human user message starts a turn and resets its counters. A machine message neither starts a turn nor resets one. A reply whose turn has no human user message in the page records nothing, and the card shows no context block instead of a count that cannot be checked.
-- **Compact layouts.** The composer sheet (`client/components/answer-pill-content.tsx`, `layout.compact`) draws the asked line only, so the question and its options keep their room. The turn line belongs to the wide popover and the inline card.
+- **Compact layouts.** The composer sheet (`client/components/answer-pill-content.tsx`, `layout.compact`) keeps a shorter clickable turn line (`3 files · 5 commands`) instead of the whole sentence. It opens the same panel as the wide line.
+
+The turn line is a button. It opens a read-only **This turn** panel; it does not change an answer, a draft or a question, and it never sends. The panel lists up to 12 changed files in first-seen order (relative path or safe tail, with `+n −m` only when the edit's `unifiedDiff` proves both counts; `write` never invents them and a diff the host cut shows no counts), up to 8 commands (first line only, cut to 120 characters, with the host's exit code; a failed command uses the warning colour; no output is shown or kept), the distinct `read` file count on its own line, and the plan's first line. **Copy summary** copies exactly those lines and no diff body or command output. The scan keeps at most 12 file rows and 8 command rows per context and reports the rest as counts; the existing 50-per-conversation and 500-total context caps are unchanged. An absolute path has its home prefix (`/Users/<name>/`, `/home/<name>/`) removed, so a local user name never reaches the card or its copy.
 
 Known limits: the counts describe one timeline page, so a turn longer than the page is not summarized; a sub-agent's inner actions are not separate `tool_call` rows and are not counted; a tool call whose detail names no file counts as a call but never as a file; the turn line is capped at two lines; an expanded asked message can be as tall as the message itself; and a page that starts mid-turn leaves the card without context rather than guessing.
 

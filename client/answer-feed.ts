@@ -93,8 +93,9 @@ export function useCurrentAnswerCard(agentId: string): AnswerCardSummary | null 
 }
 
 /**
- * Maps one timeline row onto the scan shape. Only a `tool_call` detail carries a file path
- * or a plan; every other row contributes its type and text.
+ * Maps one timeline row onto the scan shape. Only a `tool_call` detail carries a file path,
+ * a plan, a command, an exit code or a diff; every other row contributes its type and text.
+ * A command output is deliberately not copied: the card never shows or keeps one.
  */
 function contextEntry(entry: TimelineEntry): ContextEntry {
   const at = Date.parse(entry.timestamp);
@@ -103,7 +104,9 @@ function contextEntry(entry: TimelineEntry): ContextEntry {
     return { at, type: item.type, text: item.text };
   }
   if (item.type === "tool_call") {
-    const detail = item.detail as { type?: string; filePath?: unknown; text?: unknown } | null | undefined;
+    const detail = item.detail as {
+      type?: string; filePath?: unknown; text?: unknown; command?: unknown; exitCode?: unknown; unifiedDiff?: unknown;
+    } | null | undefined;
     return {
       at,
       type: "tool_call",
@@ -111,6 +114,9 @@ function contextEntry(entry: TimelineEntry): ContextEntry {
         type: detail?.type,
         filePath: typeof detail?.filePath === "string" ? detail.filePath : undefined,
         text: typeof detail?.text === "string" ? detail.text : undefined,
+        command: typeof detail?.command === "string" ? detail.command : undefined,
+        exitCode: typeof detail?.exitCode === "number" ? detail.exitCode : undefined,
+        unifiedDiff: typeof detail?.unifiedDiff === "string" ? detail.unifiedDiff : undefined,
       },
     };
   }
