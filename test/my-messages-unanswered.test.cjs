@@ -123,12 +123,15 @@ for (const [name, entries, expected] of REPLY_CASES) {
 }
 
 // ---------------------------------------------------------------------------
-// Rule table: a failed turn's host row. The host appends the failure as an assistant
-// message whose whole text starts "[System Error]" and carries no error field, so the
-// prefix is the only marker the reader gets. It is the host speaking, not the model.
+// Rule table: host error rows. The host appends a failed turn as an assistant message
+// whose whole text starts "[System Error]", and a failed out-of-band command as one
+// starting "[Error]"; neither carries an error field, so the prefix is the only marker
+// the reader gets. On an assistant row it is the host speaking, not the model. On a
+// user row the same text is the person - pasting an error back - and must stay human.
 // ---------------------------------------------------------------------------
 
 const HOST_ERROR = "[System Error] ACP agent exited unexpectedly (1)";
+const HOST_COMMAND_ERROR = "[Error] plugin command failed";
 
 function hostRow(type, text, at = NOW - HOUR) {
   return { timestamp: new Date(at).toISOString(), item: { type, text } };
@@ -146,6 +149,18 @@ const HOST_ERROR_CASES = [
     hostRow("assistant_message", HOST_ERROR, NOW - 30 * MINUTE),
     { timestamp: new Date(NOW - 10 * MINUTE).toISOString(), item: { type: "tool_call", callId: "call-1", name: "shell", status: "completed", error: null, detail: { type: "unknown", input: {}, output: {} } } },
   ], { count: 2 }],
+  ["a host command-error row last does not hide the question", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", HOST_COMMAND_ERROR, NOW - MINUTE),
+  ], { count: 2, at: NOW - HOUR }],
+  ["a user row that opens with the long host prefix is the person speaking", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("user_message", HOST_ERROR, NOW - MINUTE),
+  ], null],
+  ["a user row that opens with the short host prefix is the person speaking", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("user_message", HOST_COMMAND_ERROR, NOW - MINUTE),
+  ], null],
   ["an ordinary new reply after a host system-error row still ends the wait", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", HOST_ERROR, NOW - 30 * MINUTE),
@@ -398,6 +413,23 @@ test("a failed turn's host system-error row keeps the question and its stopped w
   assert.equal(answer.rows[0].askedAt, NOW - HOUR, "the wait starts at the question, not the host row");
   assert.equal(answer.rows[0].replyText, TWO, "the exact reply is the question, not the host row");
   assert.equal(answer.rows[0].status, "error", "the scan-time error still reaches the queue's warning");
+});
+
+test("a failed out-of-band command's host error row keeps the question waiting", async () => {
+  // 0.19.x also appends `[Error] <message>` as an assistant row when an out-of-band command
+  // fails; like the failed-turn row it is host text, not the model's reply.
+  const pages = new Map([
+    ["agent-command", tail([
+      assistantRow(TWO, NOW - HOUR),
+      assistantRow("[Error] plugin command failed", NOW - MINUTE),
+    ])],
+  ]);
+  const paseo = fakePaseo([conversation("agent-command", { status: "idle" })], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({ queue: true }, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-command"]);
+  assert.equal(answer.rows[0].askedAt, NOW - HOUR, "the wait starts at the question, not the host row");
+  assert.equal(answer.rows[0].replyText, TWO, "the exact reply is the question, not the host row");
 });
 
 test("running, archived, stale and untracked child conversations are never read or listed", async () => {

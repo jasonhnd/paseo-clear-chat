@@ -1,7 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
-import { isSystemEnvelope } from "../shared/envelope";
+import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
 import { buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
 import {
   hasNewerAnswerCard,
@@ -103,7 +103,7 @@ function publishEntries(agentId: string, entries: readonly TimelineEntry[], stre
       if (!isSystemEnvelope(item.text)) publishUserMessage(agentId, at, item.text);
     } else if (item.type === "assistant_message") {
       if (streamingTurnId && entry.turnId === streamingTurnId) continue;
-      if (isSystemEnvelope(item.text)) continue;
+      if (isHostAssistantNotice(item.text)) continue;
       publishAssistantReply(agentId, { at, text: item.text });
     }
   }

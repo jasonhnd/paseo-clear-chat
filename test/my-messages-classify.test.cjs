@@ -69,6 +69,34 @@ test("a bracketed line a person typed stays the person's message", () => {
   h.dispose();
 });
 
+test("a user message that starts with a host error prefix is still the person's", () => {
+  // The host puts these prefixes on its own assistant rows; the same text on a user row is
+  // the person, for example pasting a host error back to ask about it.
+  const { h, kind } = load();
+  for (const text of [
+    "[System Error] ACP agent exited unexpectedly (1)",
+    "[Error] plugin command failed",
+    "  [System Error] indented, still the person",
+  ]) {
+    assert.deepEqual(kind.classifyUserMessage(text), { kind: "human", text }, JSON.stringify(text));
+  }
+  h.dispose();
+});
+
+test("host error prefixes belong to the assistant side, not the envelope table", () => {
+  const { h } = load();
+  const envelope = h.load("shared/envelope.ts");
+  for (const text of ["[System Error] ACP agent exited unexpectedly (1)", "[Error] plugin command failed"]) {
+    assert.equal(envelope.isSystemEnvelope(text), false, `not a user-side envelope: ${JSON.stringify(text)}`);
+    assert.equal(envelope.isHostAssistantNotice(text), true, `host text on an assistant row: ${JSON.stringify(text)}`);
+  }
+  assert.equal(envelope.isSystemEnvelope("<system-notice>restarted</system-notice>"), true);
+  assert.equal(envelope.isHostAssistantNotice("<system-notice>restarted</system-notice>"), true,
+    "assistant rows still skip the automation envelopes");
+  assert.equal(envelope.isHostAssistantNotice("Done. Anything else?"), false);
+  h.dispose();
+});
+
 test("a message copies exactly as it was sent, spaces and line endings included", () => {
   const { h, kind } = load();
   const sent = "  first\r\nsecond  ";

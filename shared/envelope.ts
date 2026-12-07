@@ -11,19 +11,36 @@ const ENVELOPE_TAGS = new Set([
   "system-notice", "system-reminder", "irc", "system-interrupt", "paseo-system", "agent-response",
 ]);
 const PROCESS_LINE = /^Supervised process ([\w.-]+) ((?:exited|started|stopped|restarted|failed|is ready)\b.*)$/;
-/**
- * A failed turn is appended to the timeline by the host as an assistant row whose whole text
- * is `[System Error] <message>`; the row carries no error field, so the prefix is the only
- * marker the reader gets. It is the host speaking, not the model, so it is skipped wherever
- * the last real reply is read.
- */
-const SYSTEM_ERROR_PREFIX = "[System Error]";
 
 export function isSystemEnvelope(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.startsWith(SYSTEM_ERROR_PREFIX)) return true;
   const process = trimmed.match(PROCESS_LINE);
   if (process && !trimmed.includes("\n")) return true;
   const tag = trimmed.match(/^<([\w-]+)(?:\s[^>]*)?>/)?.[1]?.toLowerCase();
   return tag ? ENVELOPE_TAGS.has(tag) : false;
+}
+
+/**
+ * The host's own error text on an assistant row. A failed turn is appended as
+ * `[System Error] <message>`, and a failed out-of-band command (such as `/goal pause`) as
+ * `[Error] <message>`; neither row carries an error field, so the leading text is the only
+ * marker. The list is exactly these two prefixes: when the host changes its wording, this
+ * list must change with it.
+ *
+ * This check belongs to the assistant side only. The same text on a user row is the person
+ * speaking — pasting a host error back is an ordinary message — so the user side keeps
+ * treating it as human, and `isSystemEnvelope` above does not list these prefixes.
+ */
+const HOST_ERROR_PREFIXES = ["[System Error]", "[Error]"];
+
+/**
+ * True for an assistant row the host wrote rather than the model: one of the automation
+ * envelopes above or one of the host's error notices. Only assistant reading surfaces call
+ * this; user rows go through `classifyUserMessage`, where these prefixes stay the person's
+ * own words.
+ */
+export function isHostAssistantNotice(text: string): boolean {
+  if (isSystemEnvelope(text)) return true;
+  const trimmed = text.trim();
+  return HOST_ERROR_PREFIXES.some(prefix => trimmed.startsWith(prefix));
 }

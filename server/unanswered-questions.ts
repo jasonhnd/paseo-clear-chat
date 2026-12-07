@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { isSystemEnvelope } from "../shared/envelope";
+import { isHostAssistantNotice } from "../shared/envelope";
 import { approvalParentPlacement, pendingApprovalFrom, type PendingApprovalRow } from "../shared/pending-approvals";
 import { previewQuestionOptions, type QuestionOptionPreview } from "../shared/question-notifications";
 import {
@@ -362,12 +362,12 @@ function pageFingerprint(page: Page, replyText: string | null): Fingerprint {
   };
 }
 
-/** The last assistant text on the page, ignoring host system envelopes. */
+/** The last assistant text on the page, ignoring host envelopes and host error notices. */
 function lastAssistantText(page: Page): string | null {
   for (let index = page.entries.length - 1; index >= 0; index -= 1) {
     const item = page.entries[index]!.item;
     if (item.type !== "assistant_message" || typeof item.text !== "string") continue;
-    if (isSystemEnvelope(item.text)) continue;
+    if (isHostAssistantNotice(item.text)) continue;
     return item.text;
   }
   return null;

@@ -4,7 +4,7 @@ import { questionTitles } from "./decision-ledger";
 import { parseOptionQuestions, type OptionQuestion } from "./option-questions";
 import { pendingApprovalRowSchema } from "./pending-approvals";
 import type { QuestionOptionPreview } from "./question-notifications";
-import { isSystemEnvelope } from "./envelope";
+import { isHostAssistantNotice } from "./envelope";
 import { classifyUserMessage } from "./user-message-kind";
 
 /**
@@ -21,8 +21,8 @@ import { classifyUserMessage } from "./user-message-kind";
  *    the host reports it.
  * 2. A conversation has an unanswered question set when all of these hold:
  *    - its latest agent reply (the last assistant row on the latest timeline page; host
- *      envelopes and the host's own `[System Error] …` row are not the model's words, so
- *      they are skipped) is recognized by the shared option-card reader
+ *      envelopes and the host's own `[System Error] …` / `[Error] …` rows are not the
+ *      model's words, so they are skipped) is recognized by the shared option-card reader
  *      (`parseOptionQuestions`), and
  *    - that reply's turn has ended: the directory says the agent is not `running`. `error`,
  *      `closed`, `idle` and `initializing` all count as not running, and
@@ -117,7 +117,7 @@ export function unansweredTimelineEntry(entry: {
   const parsed = Date.parse(entry.timestamp);
   const at = Number.isFinite(parsed) ? parsed : 0;
   const { type, text } = entry.item;
-  if (type === "assistant_message" && typeof text === "string" && !isSystemEnvelope(text)) {
+  if (type === "assistant_message" && typeof text === "string" && !isHostAssistantNotice(text)) {
     return { kind: "assistant", at, text };
   }
   if (type === "user_message" && typeof text === "string") {
@@ -142,12 +142,13 @@ export interface UnansweredReply {
  * The unanswered question set at the end of one latest-page read, or null.
  *
  * The last assistant row that is the model's own reply is the only reply considered. A host
- * system-error row (a failed turn appended as `[System Error] …`) is not the model's words:
- * it is skipped and the previous assistant reply still decides. Any ordinary assistant reply
- * after a question is not skipped — a new reply ends the wait, whether or not it asks
- * anything. A human user row after the reply means the person has spoken since, so the set
- * is answered (or at least no longer waiting). Only the shared option-card reader decides
- * whether the reply carries lettered questions.
+ * notice row (a failed turn's `[System Error] …` or a failed out-of-band command's
+ * `[Error] …`) is not the model's words: it is skipped and the previous assistant reply
+ * still decides. Any ordinary assistant reply after a question is not skipped — a new reply
+ * ends the wait, whether or not it asks anything. A human user row after the reply means the
+ * person has spoken since, so the set is answered (or at least no longer waiting); a user row
+ * that opens with one of those host prefixes is still the person. Only the shared option-card
+ * reader decides whether the reply carries lettered questions.
  */
 export function unansweredQuestionIn(
   entries: readonly UnansweredTimelineEntry[],
@@ -158,7 +159,7 @@ export function unansweredQuestionIn(
     const entry = entries[index]!;
     // A caller may hand over a row that still carries host text; the mapper above already
     // drops these, and this check keeps the rule true for direct callers too.
-    if (entry.kind === "assistant" && typeof entry.text === "string" && !isSystemEnvelope(entry.text)) {
+    if (entry.kind === "assistant" && typeof entry.text === "string" && !isHostAssistantNotice(entry.text)) {
       replyIndex = index;
       break;
     }

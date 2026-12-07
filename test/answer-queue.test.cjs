@@ -70,6 +70,22 @@ test("readQueueReply does not skip an ordinary new reply before a host system-er
   assert.equal(await readQueueReply(handle), null, "a normal new reply still ends the wait");
 });
 
+test("readQueueReply reads the question through a host command-error row", async () => {
+  const handle = queueReadHandle("idle", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "[Error] plugin command failed", FIRST + 1000),
+  ]);
+  assert.deepEqual(await readQueueReply(handle), { at: FIRST, text: reply, running: false });
+});
+
+test("readQueueReply treats a user row with a host error prefix as the person's reply", async () => {
+  const handle = queueReadHandle("idle", FIRST + 1000, [
+    assistant(FIRST),
+    user(FIRST + 1000, "[System Error] I got the same error"),
+  ]);
+  assert.equal(await readQueueReply(handle), null, "the person spoke, so the question no longer waits");
+});
+
 function fixture(t, options = {}) {
   const state = { rows: [blue, amber], unchecked: [], directoryPartial: false, failure: false, pages: new Map([
     ["amber", page("amber", [assistant(FIRST, options.reply)])],
