@@ -728,3 +728,71 @@ test("the lookup switch shows the confirmed value while a write is pending", asy
     h.dispose();
   }
 });
+
+// --- One repository is one project: the tool reads the repository root ---
+
+const WORKTREE_PROJECT = "/work/alpha-wt";
+
+function workspacePaseo(entries, fail = false) {
+  return {
+    calls: 0,
+    workspaces: {
+      async list() {
+        this.calls = (this.calls ?? 0) + 1;
+        if (fail) throw new Error("workspace list unavailable");
+        return { entries };
+      },
+    },
+  };
+}
+
+function contextFor(agent, paseo) {
+  return {
+    agent: { id: "talk-now", workspaceId: "ws-1", parentAgentId: null, provider: "claude", title: null, background: false, metadata: {}, ...agent },
+    paseo,
+    signal: new AbortController().signal,
+  };
+}
+
+test("the tool asks the ledger for the repository root, so a worktree reads the checkout's decisions", async () => {
+  const rows = [row({ project: PROJECT, projectRoot: PROJECT })];
+  const ledger = { seen: [], async projectRows(project) { this.seen.push(project); return { rows, cacheError: false }; } };
+  const tool = server.createProjectDecisionTool({ ledger, now: () => NOW, log: () => {} });
+  const paseo = workspacePaseo([{
+    id: "ws-1", workspaceKind: "worktree", projectKind: "git",
+    projectRootPath: PROJECT, workspaceDirectory: WORKTREE_PROJECT,
+  }]);
+  const result = await tool.execute({}, contextFor({ cwd: WORKTREE_PROJECT }, paseo));
+  assert.deepEqual(ledger.seen, [PROJECT], "the repository root is the project, not the worktree's directory");
+  assert.match(result.text, /Fly\.io/, "the checkout's decision is shown");
+  assert.equal(paseo.workspaces.calls, 1);
+});
+
+test("the tool falls back to the cwd when the host cannot name a root", async () => {
+  // A failed list, a non-git workspace and a missing entry all keep yesterday's behaviour.
+  for (const paseo of [
+    workspacePaseo([], true),
+    workspacePaseo([{ id: "ws-1", workspaceKind: "directory", projectKind: "directory", projectRootPath: WORKTREE_PROJECT, workspaceDirectory: WORKTREE_PROJECT }]),
+    workspacePaseo([{ id: "ws-other", workspaceKind: "worktree", projectKind: "git", projectRootPath: PROJECT, workspaceDirectory: PROJECT }]),
+    {},
+  ]) {
+    const ledger = { seen: [], async projectRows(project) { this.seen.push(project); return { rows: [], cacheError: false }; } };
+    const tool = server.createProjectDecisionTool({ ledger, now: () => NOW, log: () => {} });
+    await tool.execute({}, contextFor({ cwd: WORKTREE_PROJECT }, paseo));
+    assert.deepEqual(ledger.seen, [WORKTREE_PROJECT]);
+  }
+});
+
+test("a ledger row written in a worktree belongs to its repository's selection", () => {
+  const selection = shared.selectProjectDecisions([
+    row({ project: WORKTREE_PROJECT, projectRoot: PROJECT }),
+    row({ at: NOW - 2 * DAY, project: "/work/beta", projectRoot: "/work/beta" }),
+  ], { project: PROJECT, now: NOW });
+  assert.equal(selection.items.length, 1);
+  assert.equal(selection.totalForProject, 1);
+  // The worktree's own directory names no project now.
+  const byOldKey = shared.selectProjectDecisions([
+    row({ project: WORKTREE_PROJECT, projectRoot: PROJECT }),
+  ], { project: WORKTREE_PROJECT, now: NOW });
+  assert.equal(byOldKey.totalForProject, 0);
+});

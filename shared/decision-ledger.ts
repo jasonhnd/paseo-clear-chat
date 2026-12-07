@@ -106,11 +106,18 @@ export interface DecisionRow {
   agentId: string;
   /**
    * The agent's working directory from the host snapshot (`PluginAgentSnapshot.cwd`). This is
-   * the project identity the "last time" hint matches on. Null when the caller had no
-   * snapshot; such a record never matches. Optional absence also marks records written
-   * before the field existed.
+   * the project identity the "last time" hint matched on before `projectRoot` existed. Null
+   * when the caller had no snapshot; such a record never matches. Optional absence also marks
+   * records written before the field existed.
    */
   project?: string | null;
+  /**
+   * The repository root of the conversation's workspace, when the host could resolve one
+   * (`server/workspace-roots.ts`). Every worktree of one git repository writes the same value,
+   * so their decisions are one project's. Absent on a non-git workspace and on every record
+   * written before this field existed; such a record matches only through its `project`.
+   */
+  projectRoot?: string | null;
   title: string | null;
   /** The host's message identity when the timeline carried one. */
   messageId: string | null;
@@ -160,6 +167,8 @@ export interface ExchangeInput {
   agentId: string;
   /** The agent's cwd from the host snapshot; the project identity for the recall hint. */
   project?: string | null;
+  /** The repository root of the agent's workspace; worktrees of one repository share it. */
+  projectRoot?: string | null;
   title: string | null;
   messageId: string | null;
 }
@@ -362,6 +371,7 @@ function unmatchedWithoutCard(parsed: ParsedAnswer, input: ExchangeInput): Decis
       at: input.at,
       agentId: input.agentId,
       project: input.project ?? null,
+      ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
       title: input.title,
       messageId: input.messageId,
       question: part.number,
@@ -632,6 +642,7 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
     at: input.at,
     agentId: input.agentId,
     project: input.project ?? null,
+    ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
     title: input.title,
     messageId: input.messageId,
     question: part.question,

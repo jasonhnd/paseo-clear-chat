@@ -4,6 +4,7 @@ import { previousDayKey } from "../shared/local-day";
 import { decisionsOfConversation, readTurns } from "./decision-scan";
 import type { BackfillProgress, HistoryArchive } from "./history-archive";
 import { zoneDayBounds, zoneDayKey, type HistoryConversation } from "./history-reader";
+import { readWorkspaceRoots, workspaceProjectRoot } from "./workspace-roots";
 
 /**
  * The slow catch-up sweep behind the decision ledger.
@@ -84,6 +85,8 @@ export interface BackfillOptions {
   recentComplete?: boolean;
   /** The directory as this run read it; the sweep never lists it again. */
   conversations: readonly HistoryConversation[];
+  /** `workspaceId -> repository root`; read once here when the caller has no map. */
+  workspaceRoots?: ReadonlyMap<string, string>;
   now: number;
   windowDays?: number;
   batchSize?: number;
@@ -203,6 +206,9 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
   const pendingList = pendingConversations(options.conversations, covered, window.from);
   const rotated = rotateAfter(pendingList, previous?.rotation ?? null);
   const batch = rotated.slice(0, Math.max(1, batchSize));
+  // One workspace list for the whole batch: every conversation of one repository writes the
+  // same root, and a host without the list leaves each conversation on its cwd.
+  const roots = options.workspaceRoots ?? await readWorkspaceRoots(paseo, log);
   const decisions: DecisionRecord[] = [];
   let scanned = 0;
   for (const conversation of batch) {
@@ -231,7 +237,10 @@ export async function runDecisionBackfill(options: BackfillOptions): Promise<Bac
     if (!read || read.stale) continue;
     let found: DecisionRecord[];
     try {
-      found = decisionsOfConversation(conversation, read.turns, window.from, window.until);
+      found = decisionsOfConversation(
+        { ...conversation, projectRoot: workspaceProjectRoot(roots, conversation) },
+        read.turns, window.from, window.until,
+      );
     } catch (error) {
       log(`could not pair answers in ${conversation.id} for the backfill`, error);
       continue;

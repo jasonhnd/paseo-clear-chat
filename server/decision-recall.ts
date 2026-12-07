@@ -7,6 +7,7 @@ import {
   type DecisionRecallMatch,
   type DecisionRecallResult,
 } from "../shared/decision-recall";
+import { decisionProjectKey } from "../shared/project-root";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { readDecisionLedger, type DecisionLedgerArchive } from "./decision-ledger-reader";
 
@@ -47,16 +48,22 @@ export interface DecisionLedger {
   projectRows(project: string): Promise<{ rows: DecisionRecord[]; cacheError: boolean }>;
 }
 
-/** Every row naming a project, newest first. Readers decide what they can show. */
+/**
+ * Every row naming a project, newest first. Readers decide what they can show.
+ *
+ * Rows are grouped by `decisionProjectKey`: a row written with a repository root is filed under
+ * that root, and an older row without one is filed under its own cwd. The two share a bucket
+ * only when the cwd is exactly the root (a main checkout), which is the documented fallback.
+ */
 export function buildProjectIndex(
   rows: readonly DecisionRecord[],
 ): Map<string, DecisionRecord[]> {
   const byProject = new Map<string, DecisionRecord[]>();
   const named = rows
-    .filter(row => !!row.project)
+    .filter(row => !!decisionProjectKey(row))
     .sort((left, right) => right.at - left.at);
   for (const row of named) {
-    const project = row.project!;
+    const project = decisionProjectKey(row)!;
     const list = byProject.get(project);
     if (list) list.push(row);
     else byProject.set(project, [row]);

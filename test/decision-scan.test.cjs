@@ -300,3 +300,91 @@ test("the scan looks back for the card and stops at another answer", async () =>
     entry("user", "a", ANSWER_AT, 2),
   ])), []);
 });
+
+// --- One repository is one project: the scan records the workspace's repository root ---
+
+function timelineOf(at = ANSWER_AT) {
+  return {
+    a: [[
+      entry("assistant", REPLY, at - 30_000, 1, "card-1"),
+      entry("user", "1A 2B", at, 2, "answer-1"),
+    ]],
+  };
+}
+
+function withWorkspaces(paseo, entries) {
+  let calls = 0;
+  paseo.workspaces = {
+    get calls() { return calls; },
+    async list() { calls += 1; return { entries }; },
+  };
+  return paseo;
+}
+
+test("a decision records the repository root of its workspace beside the cwd", async () => {
+  const paseo = withWorkspaces(
+    fakePaseo([agent("a", { cwd: "/work/shop-api", workspaceId: "ws-wt" })], timelineOf()),
+    [{ id: "ws-wt", workspaceKind: "worktree", projectKind: "git", projectRootPath: "/work/shop", workspaceDirectory: "/work/shop-api" }],
+  );
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.equal(result.decisions.length, 2);
+  for (const decision of result.decisions) {
+    assert.equal(decision.project, "/work/shop-api", "the cwd is still recorded as it was");
+    assert.equal(decision.projectRoot, "/work/shop", "and the root the worktree shares");
+  }
+});
+
+test("one workspace list serves the whole scan", async () => {
+  const paseo = withWorkspaces(
+    fakePaseo([
+      agent("a", { cwd: "/work/shop", workspaceId: "ws-main" }),
+      agent("b", { cwd: "/work/shop-api", workspaceId: "ws-wt" }),
+    ], {
+      a: [[entry("assistant", REPLY, CARD_AT, 1, "card-a"), entry("user", "1A 2B", ANSWER_AT, 2, "answer-a")]],
+      b: [[entry("assistant", REPLY, CARD_AT, 1, "card-b"), entry("user", "1A 2B", ANSWER_AT, 2, "answer-b")]],
+    }),
+    [
+      { id: "ws-main", workspaceKind: "checkout", projectKind: "git", projectRootPath: "/work/shop", workspaceDirectory: "/work/shop" },
+      { id: "ws-wt", workspaceKind: "worktree", projectKind: "git", projectRootPath: "/work/shop", workspaceDirectory: "/work/shop-api" },
+    ],
+  );
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.equal(paseo.workspaces.calls, 1, "one list call for both conversations");
+  assert.deepEqual([...new Set(result.decisions.map(decision => decision.projectRoot))], ["/work/shop"]);
+  assert.deepEqual([...new Set(result.decisions.map(decision => decision.project))].sort(), ["/work/shop", "/work/shop-api"]);
+});
+
+test("a host without a workspace list, a non-git workspace and a failed list keep the cwd alone", async () => {
+  const cases = [
+    fakePaseo([agent("a", { cwd: "/work/notes", workspaceId: "ws-1" })], timelineOf()),
+    withWorkspaces(fakePaseo([agent("a", { cwd: "/work/notes", workspaceId: "ws-1" })], timelineOf()),
+      [{ id: "ws-1", workspaceKind: "directory", projectKind: "non_git", projectRootPath: "/work/notes", workspaceDirectory: "/work/notes" }]),
+    (() => {
+      const paseo = fakePaseo([agent("a", { cwd: "/work/notes", workspaceId: "ws-1" })], timelineOf());
+      paseo.workspaces = { async list() { throw new Error("no workspace API"); } };
+      return paseo;
+    })(),
+  ];
+  for (const paseo of cases) {
+    const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL, log: () => {} });
+    assert.equal(result.decisions.length, 2);
+    for (const decision of result.decisions) {
+      assert.equal(decision.project, "/work/notes");
+      assert.equal("projectRoot" in decision, false, "no empty or guessed root is written");
+    }
+  }
+});
+
+test("a scanned decision is found by a card asking for the repository root", async () => {
+  const paseo = withWorkspaces(
+    fakePaseo([agent("a", { cwd: "/work/shop-api", workspaceId: "ws-wt" })], timelineOf()),
+    [{ id: "ws-wt", workspaceKind: "worktree", projectKind: "git", projectRootPath: "/work/shop", workspaceDirectory: "/work/shop-api" }],
+  );
+  const scan = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  const recall = tsModules.load(join(repositoryRoot, "shared/decision-recall.ts"));
+  const question = { text: "Which plan?", options: [{ letter: "A", text: "Basic" }, { letter: "B", text: "Pro" }] };
+  const query = project => ({ project, agentId: "other-talk", at: ANSWER_AT + 1000, question });
+  assert.equal(recall.findPreviousDecision(scan.decisions, query("/work/shop"), { now: ANSWER_AT + 1000 }).letter, "A");
+  // The worktree's own directory is not a project of its own any more.
+  assert.equal(recall.findPreviousDecision(scan.decisions, query("/work/shop-api"), { now: ANSWER_AT + 1000 }), null);
+});

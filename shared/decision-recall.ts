@@ -1,6 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { decisionLetters, type DecisionQuestion } from "./decision-ledger";
+import { belongsToProject } from "./project-root";
 
 /**
  * "Last time you answered this" for the answer card.
@@ -10,9 +11,12 @@ import { decisionLetters, type DecisionQuestion } from "./decision-ledger";
  * contract the card uses to ask the daemon once per card open.
  *
  * Matching rules (v1, no model, no fuzzy score):
- * 1. Project. The project is the agent's `cwd` in the host snapshot (`PluginAgentSnapshot.cwd`),
- *    compared as an exact string. A git worktree has its own directory and is its own project.
- *    A record whose project differs, or that has none, never matches.
+ * 1. Project. The project is the agent's repository root: the workspace's `projectRootPath` for
+ *    a git workspace, and the agent's `cwd` when the host gives no root (a plain folder, or an
+ *    unreadable workspace). One repository is one project, so the main checkout and every
+ *    worktree of it share decisions — including decisions made on another branch. A record
+ *    whose project differs, or that has none, never matches; an older record without a stored
+ *    root matches only when its own `project` is exactly the root. See `shared/project-root.ts`.
  * 2. Question text. Both texts are normalized the same way: Unicode NFKC (full-width digits,
  *    letters and punctuation become half-width), one leading answer-number prefix is removed
  *    (`1)`, `2.`, `A1：`, `#3 `, a bullet in front allowed), Latin letters are lower-cased,
@@ -37,9 +41,9 @@ import { decisionLetters, type DecisionQuestion } from "./decision-ledger";
  *   match. The ledger fills in going forward (recent days on each page open, older days in the
  *   slow backfill), so a fresh install starts offering hints only as answers are recorded.
  * - Matching is by text only. Two genuinely different questions that normalize to the same
- *   words and share half their options (for example two projects that happen to use the same
- *   directory) are treated as one; the project check is the main guard and worktrees are
- *   separate projects by design.
+ *   words and share half their options are treated as one; the project check is the main guard.
+ *   Every worktree of one repository is one project, so a decision made on another branch is
+ *   offered here too. That is the accepted trade: a worktree and its checkout are one project.
  * - A title that differs only by wording (`Deploy where?` vs `Where to deploy?`) does not match.
  *   That is intentional: this hint states a fact about an earlier answer, and a wrong pairing
  *   is worse than no line.
@@ -64,11 +68,14 @@ export interface RecallDecisionRow {
   optionText: string | null;
   note: string | null;
   project?: string | null;
+  /** The repository root; worktrees of one git repository share it. */
+  projectRoot?: string | null;
   unmatched?: boolean;
   cardQuestion?: DecisionQuestion | null;
 }
 
 export interface RecallQuery {
+  /** The project root (see `shared/project-root.ts`), or the agent's cwd when it has none. */
   project: string;
   /** The conversation the card belongs to. */
   agentId: string;
@@ -145,7 +152,7 @@ export function findPreviousDecision(
   const oldest = window.now - span;
   let best: RecallDecisionRow | null = null;
   for (const row of rows) {
-    if (row.project !== query.project) continue;
+    if (!belongsToProject(row, query.project)) continue;
     if (row.unmatched === true) continue;
     if (!row.cardQuestion || !row.optionText) continue;
     if (!Number.isFinite(row.at) || row.at > window.now || row.at < oldest) continue;
@@ -168,10 +175,13 @@ export function findPreviousDecision(
  *
  * Matching rules (v1, text only, no model, no fuzzy score). A miss is better than a wrong
  * match, so every rule below is a guard:
- * 1. Project. The agent's `cwd` from the host snapshot, compared as an exact string, the same
- *    rule as "Last time". The comparison is repeated here, on the daemon, so a caller cannot
- *    leak another project's decisions by passing an over-broad set of rows. A row whose
- *    project differs, or that has none, never matches.
+ * 1. Project. The agent's project root — the workspace's `projectRootPath` for a git workspace,
+ *    and the agent's `cwd` when the host gives no root — the same rule as "Last time". Every
+ *    worktree of one repository is one project, so a related decision made on another branch is
+ *    offered here too. The comparison is repeated here, on the daemon, so a caller cannot leak
+ *    another project's decisions by passing an over-broad set of rows. A row whose project
+ *    differs, or that has none, never matches; an older row without a stored root matches only
+ *    when its own `project` is exactly the root.
  * 2. Another conversation. `row.agentId` must differ from the card's `agentId`: a decision in
  *    this conversation belongs to "Decided here", not here.
  * 3. Different question. A row whose normalized question text equals one of the card's
@@ -218,6 +228,7 @@ export function findPreviousDecision(
 
 /** A decision related to the card's questions: another conversation, same project. */
 export interface RelatedQuery {
+  /** The project root (see `shared/project-root.ts`), or the agent's cwd when it has none. */
   project: string;
   /** The card's conversation; its own decisions are "Decided here". */
   agentId: string;
@@ -365,7 +376,7 @@ export function findRelatedProjectDecisions(
   const cardTexts = new Set(query.questions.map(question => normalizeRecallText(question.text)));
   const candidates: RecallDecisionRow[] = [];
   for (const row of rows) {
-    if (row.project !== query.project) continue;
+    if (!belongsToProject(row, query.project)) continue;
     if (!row.agentId || row.agentId === query.agentId) continue;
     if (row.unmatched === true) continue;
     if (!row.cardQuestion || !row.optionText) continue;
@@ -454,7 +465,7 @@ export const relatedDecisionSchema = z.object({
  * is generous: real cards top out well below it, and an oversized one simply gets no hint.
  */
 export const decisionRecallInputSchema = z.object({
-  /** The agent's cwd from the host snapshot. */
+  /** The project root from the host snapshot (`shared/project-root.ts`). */
   project: z.string().min(1).max(4096),
   agentId: z.string().min(1).max(256),
   /** The reply instant the card belongs to. */

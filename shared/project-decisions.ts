@@ -2,6 +2,7 @@ import { z } from "zod";
 import { decisionLetterLabel } from "./decision-ledger";
 import { localDateKey } from "./local-day";
 import { normalizeRecallText } from "./decision-recall";
+import { belongsToProject } from "./project-root";
 
 /**
  * The read-only "what did this project already decide?" tool for agents.
@@ -14,8 +15,10 @@ import { normalizeRecallText } from "./decision-recall";
  *    Nothing is appended to a system prompt.
  * 2. No project files. The tool reads the plugin's own decision ledger under the Paseo home and
  *    never writes anywhere. Its description never asks an agent to create a project file.
- * 3. Project identity is the agent's `cwd`, compared as an exact string, the same rule the
- *    "last time" hint uses (`shared/decision-recall.ts`). A git worktree is its own project.
+ * 3. Project identity is the agent's repository root (see `shared/project-root.ts`), or its
+ *    `cwd` when the host gives no root, the same rule the "last time" hint uses. Every worktree
+ *    of one git repository is one project, so a decision made on another branch is shown too;
+ *    a plain folder keeps using its own directory.
  * 4. Only showable decisions count: a row must carry this project, a question and an option
  *    text, and must not be `unmatched`. A row whose letter matched no option has nothing
  *    truthful to show.
@@ -76,6 +79,8 @@ export const projectDecisionsInputSchema = z.object({
 export interface ProjectDecisionRow {
   at: number;
   project?: string | null;
+  /** The repository root, when the record was written with one. */
+  projectRoot?: string | null;
   letter: string;
   letters?: string[];
   optionText: string | null;
@@ -153,8 +158,9 @@ export function selectProjectDecisions(
   const matched: ProjectDecisionItem[] = [];
   for (const row of rows) {
     // The ledger already indexes by project; checking again keeps a caller from leaking one
-    // project's answer into another when it passes an over-broad reader.
-    if (row.project !== options.project) continue;
+    // project's answer into another when it passes an over-broad reader. A root record and an
+    // older cwd record answer to the same project only when the cwd is exactly that root.
+    if (!belongsToProject(row, options.project)) continue;
     totalForProject += 1;
     if (row.unmatched === true) continue;
     const question = row.cardQuestion?.text?.trim() ?? "";
