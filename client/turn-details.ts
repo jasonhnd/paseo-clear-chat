@@ -101,7 +101,7 @@ const SECRET_FLAGS = new Set([
   "auth-token", "access-token", "client-secret",
 ]);
 const COMMAND_SEPARATOR = /^[\s;&|]+$/u;
-const HOME_PATH = /(^|[="'])((?:[A-Za-z]:[\\/]users[\\/]|\/(?:users|home)\/)[^\\/\s;&|]+[\\/]?)/gi;
+const HOME_PATH = /(^|[\s="'])((?:[A-Za-z]:[\\/]users[\\/]|\/(?:users|home)\/)[^\\/\s;&|]+[\\/]?)/gi;
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_-]*)=([\s\S]*)$/u;
 const FLAG_EQUALS = /^--([A-Za-z0-9_-]+)=([\s\S]*)$/u;
 const FLAG_WORD = /^--([A-Za-z0-9_-]+)$/u;

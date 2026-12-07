@@ -23,6 +23,7 @@ test("secret values, headers and home paths are masked", () => {
     ["cat C:/Users/someone/app/file.ts", "cat ~/app/file.ts"],
     ["cat c:\\users\\someone\\app\\file.ts", "cat ~/app\\file.ts"],
     ["cat c:\\Users\\someone\\app\\file.ts", "cat ~/app\\file.ts"],
+    ['echo "file /Users/someone/x"', 'echo "file ~/x"'],
     // Assignments: chained, quoted, lower case, export and several in one line.
     ["OPENAI_API_KEY=sk-abc cat file", "OPENAI_API_KEY=*** cat file"],
     ["token=abc run", "token=*** run"],
