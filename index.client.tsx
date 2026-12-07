@@ -1,6 +1,7 @@
 import { publishAnswerMetadata } from "./client/answer-state-events";
 import { answerQueueKeywords, messages } from "./client/messages";
 import { initializeClientTranslations, translate as t } from "./client/translation";
+import * as PluginClient from "@getpaseo/plugin/client";
 import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import type { PaseoAgentUpdate } from "@getpaseo/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
@@ -36,7 +37,7 @@ import { setLastDecisionReader } from "./client/last-decision";
 import { decisionRecallRpc } from "./shared/decision-recall";
 import { setDecisionsForAgentReader } from "./client/decisions-for-agent";
 import { decisionsForAgentRpc } from "./shared/decisions-for-agent";
-import { ANSWER_QUEUE_SCREEN_ID } from "./shared/answer-queue";
+import { ANSWER_QUEUE_SCREEN_ID, ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, OPEN_ANSWER_QUEUE_ACTION, OPEN_ANSWER_QUEUE_COMBO, PREVIOUS_CARD_ACTION } from "./shared/answer-queue";
 import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 
@@ -206,6 +207,29 @@ function registerClient(client: PluginClientContext) {
       keywords: answerQueueKeywords,
       onSelect: context => context.openScreen({ screenId: ANSWER_QUEUE_SCREEN_ID }),
     }) : undefined;
+  // The shortcut host (0.20.0) adds actions and key bindings. Every call is guarded: a host
+  // without them must keep loading, and the command center row above stays the only entry.
+  const shortcutHost = typeof client.addAction === "function" && typeof client.addKeybinding === "function";
+  const cardKeysHost = shortcutHost && typeof PluginClient.useActionScope === "function"
+    && typeof PluginClient.useActionHandler === "function";
+  const stopAnswerQueueActions: Array<() => unknown> = shortcutHost ? [
+    client.addAction({
+      id: OPEN_ANSWER_QUEUE_ACTION,
+      title: messages.message("answerQueue.actionOpen"),
+      icon: "ListChecks",
+      context: "global",
+      run: context => context.openScreen({ screenId: ANSWER_QUEUE_SCREEN_ID }),
+    }),
+    client.addKeybinding({ action: OPEN_ANSWER_QUEUE_ACTION, combo: OPEN_ANSWER_QUEUE_COMBO }),
+  ] : [];
+  if (cardKeysHost) {
+    stopAnswerQueueActions.push(
+      client.addAction({ id: NEXT_CARD_ACTION, title: messages.message("answerQueue.actionNext"), icon: "ArrowDown", context: "global" }),
+      client.addKeybinding({ action: NEXT_CARD_ACTION, combo: "J", when: { scope: ANSWER_QUEUE_SCOPE } }),
+      client.addAction({ id: PREVIOUS_CARD_ACTION, title: messages.message("answerQueue.actionPrevious"), icon: "ArrowUp", context: "global" }),
+      client.addKeybinding({ action: PREVIOUS_CARD_ACTION, combo: "K", when: { scope: ANSWER_QUEUE_SCOPE } }),
+    );
+  }
 
   return async () => {
     stopped = true;
@@ -223,9 +247,13 @@ function registerClient(client: PluginClientContext) {
       await stopMyMessagesScreen();
     } finally {
       try {
-        await stopAnswerQueueCommand?.();
+        for (const stopAction of stopAnswerQueueActions) stopAction();
       } finally {
-        await stopAnswerQueue?.();
+        try {
+          await stopAnswerQueueCommand?.();
+        } finally {
+          await stopAnswerQueue?.();
+        }
       }
     }
   };

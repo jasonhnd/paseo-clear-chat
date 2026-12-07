@@ -1,9 +1,11 @@
 import React from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type LayoutChangeEvent } from "react-native";
 import { useAgent, usePaseo, useRpc, useTranslation, useWorkspace, type PluginScreenProps } from "@getpaseo/plugin/client";
+import * as PluginClient from "@getpaseo/plugin/client";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import { answerMessageId } from "../../shared/answer-outcome";
 import { historyUnansweredRpc, unansweredAgentStop, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
+import { ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, PREVIOUS_CARD_ACTION } from "../../shared/answer-queue";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
 import { publishCardContexts } from "../answer-context";
 import { AnswerNotDispatchedError } from "../answer-send-error";
@@ -316,6 +318,32 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     advance(active, "skipped", titleFor(active));
     return true;
   };
+  // Card keys live in one place: the queue's own actions move the selection, and the DOM
+  // listener only keeps them as a fallback on a host that cannot register actions.
+  const cardKeysHost = typeof PluginClient.useActionScope === "function" && typeof PluginClient.useActionHandler === "function";
+  const queueActionScope = cardKeysHost ? PluginClient.useActionScope(ANSWER_QUEUE_SCOPE) : null;
+  const step = React.useCallback((offset: 1 | -1, fromList: { nodes: HTMLElement[]; index: number; keepFocus: boolean } | null): number | null => {
+    const index = fromList ? fromList.index : rows.findIndex(row => rowKey(row) === activeKey);
+    const destination = index === -1 ? (offset > 0 ? 0 : rows.length - 1)
+      : Math.max(0, Math.min(rows.length - 1, index + offset));
+    return pick(rows[destination]!, fromList?.keepFocus ?? false) ? destination : null;
+  }, [activeKey, rows, pick]);
+  const shortcutFocusIsElsewhere = React.useCallback((): boolean => {
+    const activeElement = root.current?.ownerDocument?.activeElement as HTMLElement | null | undefined;
+    if (!activeElement) return false;
+    if (isTextEditor(activeElement)) return true;
+    return !!activeElement.closest?.('[data-testid="answer-queue-conversation"], [data-testid="answer-queue-conversation-sheet"]');
+  }, []);
+  if (cardKeysHost) {
+    PluginClient.useActionHandler(NEXT_CARD_ACTION, () => {
+      if (shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
+      step(1, null);
+    }, { scope: queueActionScope });
+    PluginClient.useActionHandler(PREVIOUS_CARD_ACTION, () => {
+      if (shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
+      step(-1, null);
+    }, { scope: queueActionScope });
+  }
   const keyboard = Platform.OS === "web" ? {
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     tabIndex: -1 as const,
@@ -334,15 +362,15 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         if (event.repeat || !skip()) return;
         if (!listRow) root.current?.focus({ preventScroll: true });
       } else {
-        const offset = key === "j" || (listRow && key === "arrowdown") ? 1
-          : key === "k" || (listRow && key === "arrowup") ? -1 : 0;
+        const arrow = listRow && key === "arrowdown" ? 1 : listRow && key === "arrowup" ? -1 : 0;
+        // A host with the action hooks runs J and K as keybindings; the DOM path below must
+        // not handle them too, or one press would move two cards.
+        const offset = arrow || (!cardKeysHost && key === "j" ? 1 : !cardKeysHost && key === "k" ? -1 : 0);
         if (!offset || landing || navigationLocked(active) || !rows.length) return;
         const nodes = listRow ? Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-testid="answer-queue-row"]')) : [];
-        const index = listRow ? nodes.indexOf(listRow as HTMLElement) : rows.findIndex(row => rowKey(row) === activeKey);
-        const destination = index === -1 ? (offset > 0 ? 0 : rows.length - 1)
-          : Math.max(0, Math.min(rows.length - 1, index + offset));
         const listArrow = !!listRow && (key === "arrowdown" || key === "arrowup");
-        if (pick(rows[destination]!, listArrow)) {
+        const destination = step(offset as 1 | -1, listRow ? { nodes, index: nodes.indexOf(listRow as HTMLElement), keepFocus: listArrow } : null);
+        if (destination !== null) {
           if (listArrow) nodes[destination]?.focus({ preventScroll: true });
           // Keep shortcuts available while the next card is being verified.
           else if (!listRow) root.current?.focus({ preventScroll: true });
