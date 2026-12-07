@@ -265,3 +265,42 @@ test("the panel title, the button and the copy speak each language", t => {
     assert.equal(f.h.text(f.one("option-turn-copy", tree)), copy);
   }
 });
+
+test("closing the panel returns focus to the turn line on web", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = cardFixture(t, { platform: "web" });
+  const tree = f.drawAt();
+  const entry = f.one("option-context-turn", tree);
+  const focused = [];
+  entry.props.ref({
+    isConnected: true,
+    hidden: false,
+    getClientRects: () => [{}],
+    focus: options => focused.push(options),
+  });
+  const opened = f.press("option-context-turn", tree);
+  assert.deepEqual(focused, [], "focus moved before the panel closed");
+  const modal = f.h.nodes(opened, node => node.type === "SDK.Modal")[0];
+  assert.ok(modal, "the panel did not open");
+  modal.props.onOpenChange(false);
+  assert.deepEqual(focused, [], "focus moved before the close callback ran");
+  t.mock.timers.tick(0);
+  assert.deepEqual(focused, [{ preventScroll: true }], "the turn line did not get focus back");
+});
+
+test("closing the panel does not focus a turn line that left the card", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = cardFixture(t, { platform: "web" });
+  const tree = f.drawAt();
+  const focused = [];
+  f.one("option-context-turn", tree).props.ref({
+    isConnected: false,
+    hidden: false,
+    getClientRects: () => [{}],
+    focus: options => focused.push(options),
+  });
+  const opened = f.press("option-context-turn", tree);
+  f.h.nodes(opened, node => node.type === "SDK.Modal")[0].props.onOpenChange(false);
+  t.mock.timers.tick(0);
+  assert.deepEqual(focused, [], "focus moved to a detached turn line");
+});

@@ -5,6 +5,7 @@ import type { PaseoAgentHandle } from "@getpaseo/client";
 import { answerMessageId } from "../../shared/answer-outcome";
 import { historyUnansweredRpc, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
+import { publishCardContexts } from "../answer-context";
 import { AnswerNotDispatchedError } from "../answer-send-error";
 import { formatWaitText } from "../answer-wait";
 import { canQueueAnswer, checkAnswerQueueSupport, useAnswerQueueSupport } from "../host-answer-queue";
@@ -615,6 +616,11 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
           return;
         }
         publishAssistantReply(agentId, reply, true);
+        // The queue read proves the same turn as the feed; publish its context before the
+        // card is shown. A context failure must not turn a readable card into an error.
+        try {
+          if (reply.context) publishCardContexts(agentId, new Map([[reply.at, reply.context]]));
+        } catch { /* The card still shows without the context line. */ }
         const card = getOptionSession(agentId, askedAt);
         if (!card) { retire("changed"); return; }
         if (!card.queueReply || card.replyText !== reply.text) throw new Error("Could not bind the question");

@@ -211,6 +211,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const replyViewer = useRef<ReplyViewerState | null>(null);
   const replyBatch = useRef(0);
   const replyFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const turnEntry = useRef<HTMLElement | null>(null);
+  const turnFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openQuestionPicker, setOpenQuestionPicker] = useState<string | null>(null);
   const [reviewExpanded, setReviewExpanded] = useState<string | null>(null);
   const [openSendError, setOpenSendError] = useState<OptionSession["sendError"]>();
@@ -260,6 +262,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   if (openTurnDetails !== null && !turnOpen) {
     setOpenTurnDetails(null);
     if (turnCopyFailed) setTurnCopyFailed(false);
+    if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
   }
   // Ancestors cannot see this state; the queue asks this before its own shortcuts.
   // Kept above the card's early return so the hook order never depends on visibility.
@@ -776,6 +779,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     pendingSendFocusAgents.delete(mountedFocusKey.current);
     pendingSend.current?.stop();
     pendingSend.current = null;
+    if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
     if (pendingResize.current) {
       pendingResize.current.card.style.height = pendingResize.current.previousHeight;
       pendingResize.current.card.style.overflow = pendingResize.current.previousOverflow;
@@ -1671,6 +1675,24 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       node.focus({ preventScroll: true });
     }, 0);
   };
+  // Closing the turn panel returns the caret to the "This turn" line that opened it. The
+  // node must still belong to this card and still be on screen when the timer runs.
+  const closeTurnDetails = () => {
+    const closedKey = cardKey;
+    if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
+    setOpenTurnDetails(null);
+    setTurnCopyFailed(false);
+    if (Platform.OS !== "web") return;
+    turnFocusTimer.current = setTimeout(() => {
+      turnFocusTimer.current = null;
+      if (mountedFocusKey.current !== closedKey) return;
+      const node = turnEntry.current;
+      if (!node || node.isConnected === false || typeof node.focus !== "function") return;
+      if (node.hidden === true) return;
+      if (typeof node.getClientRects === "function" && node.getClientRects().length === 0) return;
+      node.focus({ preventScroll: true });
+    }, 0);
+  };
   const onNavigationKey = (inPicker: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
     if (replyOpen || turnOpen || navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
       || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -1851,6 +1873,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             </Text>
           </Pressable>
           {!turnLine ? null : <Pressable
+            ref={(node: View | null) => { turnEntry.current = node as unknown as HTMLElement | null; }}
             {...focusProps("option-context-turn")}
             testID="option-context-turn"
             accessibilityRole="button"
@@ -1858,6 +1881,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             accessibilityHint={t("answerCard.turnDetails.open")}
             onPress={() => {
               dismissReplyViewer();
+              if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
               setOpenQuestionPicker(null);
               setTurnCopyFailed(false);
               setOpenTurnDetails(cardKey);
@@ -1979,7 +2003,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </Modal.Content>
         </Modal> : null}
         {/* Read-only: no answer control, no diff body and no command output. */}
-        {turnOpen && context !== null ? <Modal title={t("answerCard.turnDetails.title")} open={turnOpen} onOpenChange={open => { if (!open) { setOpenTurnDetails(null); setTurnCopyFailed(false); } }}>
+        {turnOpen && context !== null ? <Modal title={t("answerCard.turnDetails.title")} open={turnOpen} onOpenChange={open => { if (!open) closeTurnDetails(); }}>
           <Modal.Content>
             <View testID="option-turn-details" style={{ gap: 8, width: "100%", alignSelf: "center", ...(replyMaxWidth ? { maxWidth: replyMaxWidth } : {}) }}>
               <ScrollView testID="option-turn-scroll" nestedScrollEnabled style={{ maxHeight: Math.max(160, Math.round(height * 0.5)) }}>
