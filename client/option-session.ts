@@ -5,9 +5,15 @@ import { answerFollowupId, formatAnswerFollowup, type AnswerFollowupKind } from 
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { choiceLetters, formatPartialAnswers, parseAnswerCardQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
+import {
+  carryRephraseAnswers, formatRephraseMessage, rephraseLooksLikeAnswer, rephraseQuestionsFromSet,
+  REPHRASE_WINDOW_MS, type RephraseCardTrace, type RephraseDraftSnapshot, type RephraseLanguage,
+  type RephraseQuestionSnapshot,
+} from "../shared/rephrase";
 import { customAnswerLetter, formatCustomAnswers } from "./option-custom-answer";
 import type { ConfirmedOptionAnswer } from "./option-custom-answer";
 import { parseCustomAnswerHistory } from "./option-custom-history";
+import { isSystemEnvelope } from "../shared/envelope";
 import { DraftCacheUnavailable, getEnhancerPreferences, onEnhancerPreferencesReady, patchStoredAnswerOutcome, saveDismissedOptionReply, updateEnhancerPreferences } from "./preferences";
 import { AnswerNotDispatchedError, describeSendError } from "./answer-send-error";
 import {
@@ -48,19 +54,95 @@ import {
  *     the timeline; it can mis-record a pre-answer message. See known limitations.
  * 11. a new assistant reply (new card) during `holding`/`sending`/`sent` -> the old
  *     card keeps its state; the new card is independent.
- * 12. a live `send()` that never resolves -> stays `sending` (no 15 s timeout). The
- *     15 s confirmation window applies only to a send restored after a reload.
- * 13. `cancelSendHold` always enters `undone`, never `idle`; `idle` is the initial
+ * 12. live `sending`: the non-queued host send starts a 15 s check window when the host
+ *     call is issued (not at the Send press, so a send waiting behind an earlier one is
+ *     not warned early). A queue dispatch has its own watch and does not start this timer.
+ *     When it expires the card stays locked and offers Check now / Open conversation.
+ * 13. send identity: when the host call is issued, both whole-card and partial sends
+ *     record the newest timeline number the client has read (`sendBaselineEpoch` +
+ *     `sendBaselineSeq`, from the page window) and persist it with the pending send.
+ *     The number is the host's own sequence, not a clock: a reload keeps it. A send
+ *     without a number can still succeed through the host result, but it is never
+ *     confirmed from the timeline and Check now is `failed`.
+ * 14. live Check now reads the projected tail page (`direction: "tail"`, `projection:
+ *     "projected"`, `wholeTurns: true`) and walks back at most three pages. A match is
+ *     a `user_message` row whose epoch equals the recorded one, whose `seqStart` is
+ *     greater than `sendBaselineSeq`, and whose text is exactly the snapshot. Rows at or
+ *     before the baseline are never evidence, even when a replay restamped their time;
+ *     they are not published into the feed. A page reaches the send when it holds a row
+ *     at or before the baseline, or when `hasOlder === false`; a check that reaches the
+ *     send with no match is `missed` and offers Back to editing / Send again with the
+ *     duplicate warning. An epoch change, a missing number, an incomplete/failed read,
+ *     a page with no row number, a tail page with `hasNewer`, or three pages that never
+ *     reach the baseline is `failed` and offers Check again / Open conversation / Back
+ *     to editing; it never offers Send again and never claims the message is missing.
+ *     The whole read has a card-level cap (5 s): when it passes the card is `failed`,
+ *     not left in `checking`, and a late page cannot change it.
+ * 15. released after Back to editing: `releasedSendToken` keeps the identity of the old
+ *     attempt; a newer `sendToken` makes its late result irrelevant. If the old attempt
+ *     succeeds while idle and the answer is unchanged -> `settleSent`. If the answer
+ *     changed -> keep the draft, set `lateSendNotice`, clear `sendUnconfirmed` /
+ *     `interruptedSend`, and persist that outcome so a reload keeps the confirmed
+ *     notice instead of falling back to `sendUnconfirmed` (a follow-up card has no draft
+ *     of its own, so its notice stays in memory). If a new hold started after
+ *     the release:
+ *       a. frozen hold text equals the old text -> take and clear the hold timer, then
+ *          `settleSent` with `lateSendNotice`; the countdown does not send again.
+ *       b. frozen hold text differs -> keep the hold running, set `lateSendNotice`, and
+ *          let the new hold send its own answer; the old text never overwrites the draft.
+ *     The old text is remembered as `lastConfirmedText` and persisted with the notice; a
+ *     later successful send clears both, a failed send keeps them.
+ *     Sending that exact text again first shows `duplicateSendWarningFor` and sends
+ *     nothing; the next Send press sends the duplicate. This applies to whole-card and
+ *     partial sends alike; the card draws the same warning line for either, comparing it
+ *     with the text that press would send. A late success for an attempt whose token is
+ *     not the card's current attempt is ignored. If an ordinary chat message takes a
+ *     released card over as its answer, that adoption clears `sendUnconfirmed` and
+ *     `interruptedSend`.
+ * 16. reload while live `timedOut` / `checking` / `missed` / `failed`: the persisted draft
+ *     is still an in-flight `sending` one, so the new client restores `sending` with
+ *     `restoredSendCheck`, the persisted number, and a fresh 15 s window; at that deadline
+ *     it becomes `idle` + `sendUnconfirmed` with the choices kept unless a row after the
+ *     number matches. A released card restores `idle` + `sendUnconfirmed` and stays
+ *     editable; a persisted late notice restores `idle` + `lateSendNotice` without
+ *     `sendUnconfirmed`. `releasedSendToken` is not persisted.
+ * 17. a host rejection after the 15 s window (including while `checking`/`missed`/`failed`)
+ *     still runs `setSendError`: the card becomes `idle` with the error and keeps its
+ *     choices; the check row and `missed` choice disappear. After a release
+ *     (`sending: false`) the old attempt's rejection is ignored for card state: the card
+ *     stays `idle` + `sendUnconfirmed` because the reader already owns it; it is not a
+ *     confirmed send.
+ * 18. two releases on the same card: the second release overwrites `releasedSendToken`.
+ *     The first attempt's late success then matches neither the current token nor the
+ *     released one, so it is ignored and cannot clear the second release's unconfirmed
+ *     state; a third Send still works. Only the most recently released attempt may set
+ *     `lateSendNotice`.
+ * 19. a live `send()` that never returns keeps `sending` until the reader checks or
+ *     reloads; nothing is ever resent automatically.
+ * 20. `cancelSendHold` always enters `undone`, never `idle`; `idle` is the initial
  *     state, a send failure, a restored countdown, or the post-timeout state.
- * 14. `queued` ignores human chat messages. An exact host delivery advances it to
+ * 21. `queued` ignores human chat messages. An exact host delivery advances it to
  *     `sent`, a confirmed withdrawal restores `undone`, and inconclusive reads keep it locked.
  *     A recovery check unlocks an unconfirmed send only when the queue and complete history lack its ID.
+ * 22. follow-up `Send again` after a `missed` check starts the follow-up hold, not the
+ *     whole-card hold: the card keeps its sent record, the countdown sends the follow-up
+ *     text once, and a second press while it runs does nothing.
+ * 23. restored `sending`: only a row after the persisted number in the same epoch confirms
+ *     it, so a replayed older answer cannot. A draft written before numbers existed is
+ *     never confirmed once its window has run: it waits out the window and unlocks as
+ *     `idle` + `sendUnconfirmed` (or takes over a typed message), never as `sent`. If no
+ *     host result arrives and no row matches, the card also unlocks as `idle` +
+ *     `sendUnconfirmed`. The rule stops at the window: a snapshot that never reached the
+ *     host - a draft whose `sending` phase carries no send time - comes back as a stopped
+ *     countdown and may still settle as `sent` from a same-text row while it has not
+ *     reported `sendUnconfirmed` and the card still holds exactly its selection.
  *
  * Persistence: unfinished choices/custom text and the confirmed `sentAnswer` record
  * share one draft entry, but `preferences.ts` caps them separately (40 live drafts,
- * 200 sent records). A pending send stores its captured text and choices together
- * (`pendingSendText`/`pendingSendChoices`); an immediate Send captures both at the
- * press. A sent record wins over the timeline on reload.
+ * 200 sent records). A pending send stores its captured text, choices and the timeline
+ * number together (`pendingSendText`/`pendingSendChoices`/`pendingSendSeq`); an immediate
+ * Send captures both at the press. A late notice stores `lateSendNotice` and
+ * `lastConfirmedText`. A sent record wins over the timeline on reload.
  */
 export interface SentAnswerRecord {
   text: string;
@@ -94,6 +176,9 @@ export interface AnswerDraftV1 {
   pendingSendQueued?: true;
   /** Local time the countdown or send started, used to find the card's own message. */
   pendingSendAt?: number;
+  /** The host's newest timeline number when the send left; rows after it are the echo. */
+  pendingSendSeq?: number;
+  pendingSendEpoch?: string;
   pendingSendMessageId?: string;
   /** Choices captured with the pending text; kept apart from later edits. */
   pendingSendChoices?: Record<string, string>;
@@ -109,6 +194,10 @@ export interface AnswerDraftV1 {
   sentAnswer?: SentAnswerRecord;
   /** A restored send waited out its confirmation window without finding the answer. */
   sendUnconfirmed?: true;
+  /** A late host result confirmed an earlier attempt; persists so a reload keeps it. */
+  lateSendNotice?: true;
+  /** The exact text of that late-confirmed attempt, for the repeat warning after reload. */
+  lastConfirmedText?: string;
   /** Questions the reader switched to Multiple; absent in drafts from before it existed. */
   multi?: Record<string, boolean>;
 }
@@ -196,6 +285,8 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     : value.pendingSendPhase === "holding" || value.pendingSendPhase === "sending" ? value.pendingSendPhase : undefined;
   const pendingSendQueued = value.pendingSendPhase === "queued" || (pendingSendPhase === "sending" && value.pendingSendQueued === true);
   const pendingSendAt = typeof value.pendingSendAt === "number" && Number.isFinite(value.pendingSendAt) ? value.pendingSendAt : undefined;
+  const pendingSendSeq = typeof value.pendingSendSeq === "number" && Number.isFinite(value.pendingSendSeq) ? value.pendingSendSeq : undefined;
+  const pendingSendEpoch = typeof value.pendingSendEpoch === "string" && value.pendingSendEpoch ? value.pendingSendEpoch : undefined;
   const pendingSendMessageId = answerMessageIdSchema.safeParse(value.pendingSendMessageId).data;
   const pendingSendChoices = value.pendingSendChoices === undefined ? undefined : stringRecord(value.pendingSendChoices);
   const pendingSendNotes = value.pendingSendNotes === undefined ? undefined : stringRecord(value.pendingSendNotes);
@@ -226,6 +317,8 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     }
   }
   const sendUnconfirmed = value.sendUnconfirmed === true ? true as const : undefined;
+  const lateSendNotice = value.lateSendNotice === true ? true as const : undefined;
+  const lastConfirmedText = typeof value.lastConfirmedText === "string" && value.lastConfirmedText ? value.lastConfirmedText : undefined;
   const multi = multiRecordFromDraft(value.multi);
   if (!multi) return null;
   return {
@@ -239,6 +332,8 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     ...(pendingSendPhase ? { pendingSendPhase } : {}),
     ...(pendingSendQueued ? { pendingSendQueued: true as const } : {}),
     ...(pendingSendAt !== undefined ? { pendingSendAt } : {}),
+    ...(pendingSendSeq !== undefined ? { pendingSendSeq } : {}),
+    ...(pendingSendSeq !== undefined && pendingSendEpoch ? { pendingSendEpoch } : {}),
     ...(pendingSendMessageId ? { pendingSendMessageId } : {}),
     ...(pendingSendChoices ? { pendingSendChoices } : {}),
     ...(pendingSendNotes && Object.keys(pendingSendNotes).length ? { pendingSendNotes } : {}),
@@ -247,6 +342,8 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     ...(ignoredAnswerTimes?.length ? { ignoredAnswerTimes } : {}),
     ...(sentAnswer ? { sentAnswer } : {}),
     ...(sendUnconfirmed ? { sendUnconfirmed } : {}),
+    ...(lateSendNotice ? { lateSendNotice } : {}),
+    ...(lateSendNotice && lastConfirmedText ? { lastConfirmedText } : {}),
   };
 }
 
@@ -268,6 +365,7 @@ function mergeDraftQuestions(session: OptionSession, draft: AnswerDraftV1 | null
   const choices = { ...session.choices };
   const multi = { ...session.multi };
   const customConfirmed = { ...session.customConfirmed };
+  const trimmed = new Set<number>();
   let touched = false;
   session.set.questions.forEach((question, index) => {
     const local = choices[index];
@@ -291,11 +389,20 @@ function mergeDraftQuestions(session: OptionSession, draft: AnswerDraftV1 | null
       customConfirmed[index] = draftText;
     } else {
       if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) return;
-      choices[index] = mode === true ? letters.join(",") : letters[0]!;
+      // A cap the question states wins over a stored run that predates it. The cut is
+      // reported through `trimmed`, so the card can say it kept the first N instead of
+      // quietly dropping letters.
+      const limit = question.maxChoices;
+      if (mode === true && limit !== undefined && letters.length > limit) {
+        choices[index] = letters.slice(0, limit).join(",");
+        trimmed.add(index);
+      } else {
+        choices[index] = mode === true ? letters.join(",") : letters[0]!;
+      }
     }
     touched = true;
   });
-  return { choices, multi, customConfirmed, touched };
+  return { choices, multi, customConfirmed, touched, trimmed };
 }
 
 /** Notes a draft brings to questions the reader has not edited in this client. */
@@ -387,7 +494,9 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       resumed: false,
     };
   }
-  let { choices, multi, customConfirmed, touched } = mergeDraftQuestions(session, draft, skipChoices, skipMulti);
+  let { choices, multi, customConfirmed, touched, trimmed } = mergeDraftQuestions(session, draft, skipChoices, skipMulti);
+  const limitNotices = { ...session.limitNotices };
+  for (const index of trimmed) limitNotices[index] = "trimmed";
   const draftNotes = notesFromDraft(session, draft, skipNotes);
   if (draftNotes.touched) touched = true;
   // A sending snapshot froze its notes with its letters and text. Keep those beside the
@@ -418,8 +527,13 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   if (draft.pendingSendText !== undefined && session.sentText !== draft.pendingSendText) touched = true;
   if (draft.queueRetryMessageId && session.queueRetryMessageId !== draft.queueRetryMessageId) touched = true;
   if (draft.ignoredAnswerTimes?.length) touched = true;
+  if (draft.lateSendNotice && session.lateSendNotice !== true) touched = true;
+  if (draft.lastConfirmedText !== undefined && session.lastConfirmedText !== draft.lastConfirmedText) touched = true;
+  // A phase-`sending` draft always records when the host call was issued; without that
+  // time it never left the countdown, so it comes back as a stopped snapshot.
   const restoredPhase = draft.pendingSendQueued && draft.pendingSendMessageId && draft.pendingSendText !== undefined
-    ? "queued" : draft.sendUnconfirmed ? "idle" : draft.pendingSendPhase === "sending" ? "sending" : "idle";
+    ? "queued" : draft.sendUnconfirmed ? "idle"
+      : draft.pendingSendPhase === "sending" && draft.pendingSendAt !== undefined ? "sending" : "idle";
   if (!touched) return null;
   // The editable notes always come from the host draft (plus this client's unsaved edits);
   // the frozen notes are a separate record used by the locked and sent views. Neither
@@ -447,6 +561,11 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   return {
     ...session, choices, multi, notes: restoredNotes, customConfirmed, customDrafts, customOpen, activeQuestion: active,
     ...legacyDraft,
+    ...(Object.keys(limitNotices).length ? { limitNotices } : {}),
+    ...(draft.lateSendNotice ? {
+      lateSendNotice: true as const,
+      ...(draft.lastConfirmedText !== undefined ? { lastConfirmedText: draft.lastConfirmedText } : {}),
+    } : {}),
     ...(draft.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: draft.ignoredAnswerTimes } : {}),
     ...(draft.queueRetryMessageId ? { queueRetryMessageId: draft.queueRetryMessageId, sendUnconfirmed: draft.sendUnconfirmed === true } : {}),
     ...(interruptedSend ? {
@@ -454,6 +573,8 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       sendState: restoredPhase,
       ...(draft.pendingSendText !== undefined ? { sentText: draft.pendingSendText } : {}),
       ...(draft.pendingSendAt !== undefined ? { sentAt: draft.pendingSendAt } : {}),
+      ...(draft.pendingSendSeq !== undefined && draft.pendingSendEpoch
+        ? { sendBaselineSeq: draft.pendingSendSeq, sendBaselineEpoch: draft.pendingSendEpoch } : {}),
       ...(draft.pendingSendMessageId ? { sentMessageId: draft.pendingSendMessageId } : {}),
       sentReview: restoredPhase === "sending" || restoredPhase === "queued" ? draft.pendingSendReview : undefined,
       ...(draft.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
@@ -553,12 +674,25 @@ function clearQuestion(
   const choices = { ...snapshot.choices };
   const customConfirmed = { ...snapshot.customConfirmed };
   const notes = { ...snapshot.notes };
+  const limitNotices = { ...snapshot.limitNotices };
   delete choices[questionIndex];
   delete customConfirmed[questionIndex];
   delete notes[questionIndex];
+  delete limitNotices[questionIndex];
   markQuestionEdited(agentId, snapshot.at, questionIndex);
   markNoteEdited(agentId, snapshot.at, questionIndex);
-  return { ...snapshot, ...change, choices, customConfirmed, notes };
+  return { ...snapshot, ...change, choices, customConfirmed, notes, ...(snapshot.limitNotices ? { limitNotices } : {}) };
+}
+
+/**
+ * Drop one question's "kept the first N" note. Every path that changes that question's
+ * answer calls this, so the note cannot outlive the cut it describes.
+ */
+function withoutLimitNotice(snapshot: OptionSession, questionIndex: number): OptionSession["limitNotices"] {
+  if (!snapshot.limitNotices?.[questionIndex]) return snapshot.limitNotices;
+  const limitNotices = { ...snapshot.limitNotices };
+  delete limitNotices[questionIndex];
+  return Object.keys(limitNotices).length ? limitNotices : undefined;
 }
 
 /** The reader has moved this card since it was published, so a late draft must not take their place. */
@@ -754,6 +888,8 @@ function buildDraft(session: OptionSession): AnswerDraftV1 {
     ...(session.sendState === "queued" || (session.sendState === "sending" && session.queueRetryMessageId)
       ? { pendingSendQueued: true as const } : {}),
     ...(session.interruptedSend && session.sentAt !== undefined ? { pendingSendAt: session.sentAt } : {}),
+    ...(session.interruptedSend && session.sendBaselineSeq !== undefined && session.sendBaselineEpoch
+      ? { pendingSendSeq: session.sendBaselineSeq, pendingSendEpoch: session.sendBaselineEpoch } : {}),
     ...(session.interruptedSend && session.sentMessageId ? { pendingSendMessageId: session.sentMessageId } : {}),
     ...(session.interruptedSend && session.sentChoices
       ? { pendingSendChoices: Object.fromEntries(Object.entries(session.sentChoices).filter((entry): entry is [string, string] => typeof entry[1] === "string")) }
@@ -766,6 +902,8 @@ function buildDraft(session: OptionSession): AnswerDraftV1 {
     ...(session.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: session.ignoredAnswerTimes } : {}),
     ...(sentAnswer ? { sentAnswer } : {}),
     ...(session.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
+    ...(session.lateSendNotice ? { lateSendNotice: true as const } : {}),
+    ...(session.lateSendNotice && session.lastConfirmedText !== undefined ? { lastConfirmedText: session.lastConfirmedText } : {}),
   };
 }
 
@@ -914,7 +1052,7 @@ function draftReplyIdentity(session: OptionSession): { replyText?: string } {
 
 function canonicalDraft(draft: AnswerDraftV1): string {
   function sort<T>(obj: Record<string, T>) { return Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b))); }
-  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), notes: sort(draft.notes ?? {}), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendNotes: draft.pendingSendNotes ? sort(draft.pendingSendNotes) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices), notes: draft.sentAnswer.notes ? sort(draft.sentAnswer.notes) : null } : null, sendUnconfirmed: draft.sendUnconfirmed === true });
+  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), notes: sort(draft.notes ?? {}), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendSeq: draft.pendingSendSeq, pendingSendEpoch: draft.pendingSendEpoch, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendNotes: draft.pendingSendNotes ? sort(draft.pendingSendNotes) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices), notes: draft.sentAnswer.notes ? sort(draft.sentAnswer.notes) : null } : null, sendUnconfirmed: draft.sendUnconfirmed === true, lateSendNotice: draft.lateSendNotice === true, lastConfirmedText: draft.lastConfirmedText });
 }
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
@@ -1032,6 +1170,10 @@ async function runResumeAnswerDraft(agentId: string, at: number): Promise<boolea
  *   idle --Send (hold on)--> holding --deadline / Send now--> sending --ok--> sent
  *   holding --Undo--> undone --Send--> holding
  *   sending --host error--> idle (choices kept, error shown)
+ *   sending --15 s live window--> sending + Check now / Open conversation
+ *                                   --Check now, tail page has it--> sent
+ *                                   --complete page, no match--> still locked: Back to editing / Send again
+ *                                   --read failed--> still locked: Check again
  *   sending --reload--> sending (checking, Send disabled) --answer found--> sent
  *                                                          --15 s--> idle + "may not have sent"
  *   holding --reload--> idle + interruption notice; a different typed answer in the chat wins
@@ -1056,6 +1198,8 @@ export interface OptionSession {
   choices: Record<number, string | undefined>;
   /** Questions the reader switched to multiple answers; absent means single. */
   multi: Record<number, boolean>;
+  /** A restored answer was longer than the question's own cap and was cut to it. */
+  limitNotices?: Record<number, "trimmed">;
   notes: Record<number, string | undefined>;
   customDrafts: Record<number, string>;
   customConfirmed: Record<number, string>;
@@ -1083,6 +1227,12 @@ export interface OptionSession {
   sentReview?: { kind: "send" | "partial"; segments: string[] };
   /** Local time the card's countdown or send started. */
   sentAt?: number;
+  /**
+   * The host's newest timeline number when this send's host call was issued. Only rows
+   * after it (`seqStart > sendBaselineSeq`, same epoch) can be this send's echo.
+   */
+  sendBaselineSeq?: number;
+  sendBaselineEpoch?: string;
   /** Host echo identity and the terminal outcome of the matching turn. */
   sentMessageId?: string;
   /** The ID of an unconfirmed queue send, retained across retry, Undo, and reload. */
@@ -1102,6 +1252,22 @@ export interface OptionSession {
   interruptedSend: boolean;
   /** A restored send timed out without finding its snapshot; the card may not have left. */
   sendUnconfirmed?: boolean;
+  /**
+   * A live send check: the 15 s window elapsed (`timedOut`), a manual check is running
+   * (`checking`), it could not read the timeline (`failed`), or a complete page had no
+   * match (`missed`). Only the live path sets this; the restored path keeps its own flag.
+   */
+  liveSendCheck?: "timedOut" | "checking" | "failed" | "missed";
+  /** The reader chose Back to editing after a missed live check. */
+  releasedSendToken?: number;
+  /** A late host result proved an earlier (possibly abandoned) send was delivered. */
+  lateSendNotice?: true;
+  /** The exact answer text of that late-confirmed send, for the repeat warning. */
+  lastConfirmedText?: string;
+  /** The text for which one more Send press is armed against a confirmed duplicate. */
+  duplicateSendWarningFor?: string;
+  /** Monotonic identity of the send attempt that owns this card; a later attempt wins. */
+  sendToken?: number;
   followupStatus?: "waiting" | "ended" | "unsafe";
   /** The `unsafe` state came from an unreadable draft store, not from a parsing failure. */
   draftUnread?: boolean;
@@ -1109,6 +1275,10 @@ export interface OptionSession {
   invalidDraft?: boolean;
   resumed?: boolean;
   superseded?: boolean;
+  /** The reader sent a restatement request from this card; the local instant the host accepted it. */
+  rephrasePendingAt?: number;
+  /** This card answers a restatement request: the old wording and what moved over. */
+  rephrase?: RephraseCardTrace;
   sending: boolean;
   error: string | null;
   /** A new failure gets a new disclosure, even if the transport repeats the same error. */
@@ -1130,6 +1300,10 @@ type OutcomeRegistration = boolean | {
 };
 const replies = new Map<string, number>();
 const messages = new Map<string, Map<number, string>>();
+/** The host row number each published user message carried, when the page supplied one. */
+const messageMeta = new Map<string, Map<number, { seq: number; epoch: string }>>();
+/** The newest timeline window the feed has read for an agent, captured at send start. */
+const timelineWindows = new Map<string, { epoch: string; seq: number }>();
 const replyTimes = new Map<string, Set<number>>();
 const answerCardTimes = new Map<string, Set<number>>();
 const snapshots = new Map<string, Map<number, OptionSession>>();
@@ -1138,6 +1312,24 @@ let sender: { send: Sender; registerOutcome: OutcomeRegistration; agent?: (id: s
 const composerAgents = new Map<string, PaseoAgentHandle>();
 const composerStatuses = new Map<string, string>();
 const archivedConversations = new Set<string>();
+
+interface PendingRephrase {
+  /** The card the request was made from. */
+  cardAt: number;
+  /** Local instant the host accepted the request; the 10-minute window starts here. */
+  requestedAt: number;
+  questions: RephraseQuestionSnapshot[];
+  draft: RephraseDraftSnapshot;
+}
+const pendingRephrases = new Map<string, PendingRephrase>();
+/** One request per conversation may be in flight; a later card may still replace the pending one. */
+const rephraseInFlight = new Set<string>();
+let rephraseClock = () => Date.now();
+
+/** Test-only: a fixed clock for the request window and the one-shot carry. */
+export function __setRephraseClockForTests(clock: (() => number) | null): void {
+  rephraseClock = clock ?? (() => Date.now());
+}
 
 export function composerQueueAgent(agentId: string): PaseoAgentHandle | null {
   if (!sender?.agent) return null;
@@ -1455,6 +1647,15 @@ function reconcileAnswers(agentId: string): boolean {
   const userMessages = [...(messages.get(agentId) ?? [])].sort(([a], [b]) => a - b);
   let changed = false;
   let confirmedSend = false;
+  // A chat message that becomes this card's answer ends any "may not have sent" notice:
+  // the card now shows the message the reader actually sent. Persist the cleared flags so
+  // a reload cannot bring the notice back from an old draft.
+  const adopt = (next: OptionSession): OptionSession => {
+    if (!next.sendUnconfirmed && !next.interruptedSend) return next;
+    const cleared: OptionSession = { ...next, interruptedSend: false, sendUnconfirmed: false };
+    persistDraft(agentId, cleared, true);
+    return cleared;
+  };
   for (const [at, entry] of sessions) {
     let session = entry;
     if (session.postSend) {
@@ -1478,16 +1679,20 @@ function reconcileAnswers(agentId: string): boolean {
     if (session.sendState === "sending" && session.sending) {
       // The host echo of the card's own answer may arrive before send() resolves. It is
       // the same text, so confirm the card; any other message waits for the send result.
-      const echo = session.sentText === undefined ? undefined : userMessages.find(([time, text]) => time > at && text === session.sentText);
+      // A numbered send only accepts a row after its baseline (rule 13).
+      const echo = session.sentText === undefined ? undefined
+        : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
       if (!session.guardedSend && echo && session.sentText !== undefined) {
-        sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? echo[0], echo[0]));
+        clearSendCheckTimer(agentId, at);
+        sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? echo.time, echo.time));
         confirmedSend = true;
         changed = true;
       }
       continue;
     }
     const nextReply = times.find(time => time > at) ?? Infinity;
-    const candidates = userMessages.filter(([time]) => time > at && time < nextReply && !session.ignoredAnswerTimes?.includes(time));
+    const candidates = userMessages.filter(([time]) => time > at && time < nextReply && !session.ignoredAnswerTimes?.includes(time)
+      && messageIsAfterSendBaseline(agentId, time, session));
     if (session.sendState === "sent") {
       // The snapshot is frozen. A later message may attach the real timeline time,
       // but it can never replace the answer the card recorded.
@@ -1500,11 +1705,14 @@ function reconcileAnswers(agentId: string): boolean {
       continue;
     }
     if (session.sendState === "sending") {
-      // A restored send waits for the timeline to say whether its snapshot landed.
-      const match = session.sentText === undefined || session.queueRetryMessageId
-        ? undefined : userMessages.find(([time, text]) => time > at && text === session.sentText);
+      // A restored send waits for the timeline to say whether its snapshot landed. Only a
+      // numbered send may be confirmed from the timeline; a draft written before numbers
+      // existed is never settled this way (rule 23).
+      const numbered = session.sendBaselineSeq !== undefined && !!session.sendBaselineEpoch;
+      const match = session.sentText === undefined || session.queueRetryMessageId || !numbered
+        ? undefined : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
       if (match && session.sentText !== undefined) {
-        sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match[0], match[0]));
+        sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match.time, match.time));
         confirmedSend = true;
         changed = true;
       }
@@ -1513,9 +1721,19 @@ function reconcileAnswers(agentId: string): boolean {
     let preferTyped = false;
     if (session.interruptedSend && session.sentText !== undefined) {
       // Old drafts and a reloaded countdown carry the snapshot that never left the client.
-      const match = !session.queueRetryMessageId && userMessages.find(([time, text]) => time > at && text === session.sentText);
+      // A numbered snapshot must be a row after its baseline. An old one keeps the
+      // time-and-text rule only while the card has not already reported `sendUnconfirmed`
+      // and still holds exactly that selection, which is how the reader's manual repeat of
+      // the frozen answer still lands; after a send window it never becomes `sent`.
+      const numbered = session.sendBaselineSeq !== undefined && !!session.sendBaselineEpoch;
+      const legacy = !numbered && !session.sendUnconfirmed && snapshotSelectionHeld(session)
+        ? userMessages.find(([time, text]) => time > at && text === session.sentText)
+        : undefined;
+      const match = numbered
+        ? findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch })
+        : legacy ? { time: legacy[0], text: legacy[1] } : null;
       if (match) {
-        sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match[0], match[0]));
+        sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match.time, match.time));
         confirmedSend = true;
         changed = true;
         continue;
@@ -1602,7 +1820,7 @@ function reconcileAnswers(agentId: string): boolean {
           // A host without draft persistence keeps the legacy blank presentation.
           const keepLocal = status === "waiting" || unsavedDrafts.has(key) || draftTimers.has(key) || (status === "unsafe" && savedDraftCards.has(key));
           const base = draft ? mergeFollowupDraft(session, draft, key) : session;
-          sessions.set(at, { ...base, ...(keepLocal ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null });
+          sessions.set(at, adopt({ ...base, ...(keepLocal ? {} : { choices: {}, customConfirmed: {}, customOpen: {} }), readOnly: true, superseded: false, followupStatus: status, draftUnread: status === "unsafe", answeredText: answer[1], answerAt: answer[0], error: null }));
           if (unsavedDrafts.has(key) && canRetry && !draftTimers.has(key)) persistDraft(agentId, session, true, true);
           changed = true;
           continue;
@@ -1611,7 +1829,7 @@ function reconcileAnswers(agentId: string): boolean {
         // The message could not be classified. This is intentionally not `draftUnread`:
         // the draft may be perfectly readable, so re-reading it must never lift the card
         // out of the read-only presentation. It stays until the conversation changes.
-        sessions.set(at, { ...session, readOnly: true, followupStatus: "unsafe", answeredText: answer[1], answerAt: answer[0] });
+        sessions.set(at, adopt({ ...session, readOnly: true, followupStatus: "unsafe", answeredText: answer[1], answerAt: answer[0] }));
         changed = true;
         continue;
       }
@@ -1642,7 +1860,7 @@ function reconcileAnswers(agentId: string): boolean {
       // was not marked Multiple: the card rebuilds with those options ticked and the switch on.
       const answerMulti: Record<number, boolean> = {};
       for (const [index, value] of Object.entries(restoredChoices)) if (value.includes(",")) answerMulti[Number(index)] = true;
-      sessions.set(at, {
+      sessions.set(at, adopt({
         ...session,
         choices: sent ? session.choices : restoredChoices,
         multi: { ...session.multi, ...answerMulti },
@@ -1651,7 +1869,7 @@ function reconcileAnswers(agentId: string): boolean {
         customDrafts: sent ? session.customDrafts : restored ? { ...customConfirmed } : session.answerAt === null && session.answeredText === null ? session.customDrafts : {},
         customOpen: sent ? session.customOpen : customOpen,
         readOnly: true, superseded: false, followupStatus: undefined, answeredText: answer[1], answerAt: answer[0], error: null,
-      });
+      }));
       changed = true;
     } else if (!answer && session.answerAt !== null) {
       sessions.set(at, { ...session, choices: {}, notes: {}, customConfirmed: {}, customDrafts: {}, customOpen: {}, readOnly: false, answeredText: null, answerAt: null });
@@ -1660,6 +1878,61 @@ function reconcileAnswers(agentId: string): boolean {
   }
   if (confirmedSend) markCardIntroSeen();
   return changed;
+}
+
+/**
+ * Bring the old card's unfinished answers onto the card that answers a restatement request.
+ * Only an in-memory request can do this; a reload has none. The first later card that pairs
+ * at least one question consumes the request, and the reader's own edit on the new card wins.
+ */
+function applyRephraseCarry(agentId: string, session: OptionSession): OptionSession {
+  const pending = pendingRephrases.get(agentId);
+  if (!pending) return session;
+  if (session.at <= pending.cardAt) return session;
+  if (rephraseClock() - pending.requestedAt > REPHRASE_WINDOW_MS) {
+    pendingRephrases.delete(agentId);
+    return session;
+  }
+  const result = carryRephraseAnswers(pending.questions, pending.draft, session.set, index =>
+    session.choices[index] !== undefined
+    || session.customConfirmed[index] !== undefined
+    || (session.customDrafts[index] ?? "").trim().length > 0);
+  if (!result.matched) return session;
+  const choices = { ...session.choices };
+  for (const [index, value] of Object.entries(result.choices)) choices[Number(index)] = value;
+  const notes = { ...session.notes };
+  for (const [index, value] of Object.entries(result.notes)) if (value) notes[Number(index)] = value;
+  const multi = { ...session.multi, ...result.multi };
+  const limitNotices = { ...session.limitNotices };
+  // A cap the new card states wins over the run the old card carried, exactly as it does
+  // when a stored draft is restored: keep the first letters and say which ones. Leaving
+  // three ticks beside "At most 2 per answer" would tell the reader nothing until Send.
+  for (const entry of result.applied) {
+    const limit = session.set.questions[entry.newIndex]?.maxChoices;
+    if (limit === undefined || multi[entry.newIndex] !== true) continue;
+    const letters = choiceLetters(choices[entry.newIndex] ?? "");
+    if (letters.length <= limit) continue;
+    choices[entry.newIndex] = letters.slice(0, limit).join(",");
+    entry.letters = letters.slice(0, limit);
+    limitNotices[entry.newIndex] = "trimmed";
+  }
+  pendingRephrases.delete(agentId);
+  return {
+    ...session,
+    choices,
+    notes,
+    customDrafts: { ...session.customDrafts, ...result.customDrafts },
+    customOpen: { ...session.customOpen, ...result.customOpen },
+    multi,
+    ...(Object.keys(limitNotices).length ? { limitNotices } : {}),
+    rephrase: {
+      requestedAt: pending.requestedAt,
+      oldQuestions: pending.questions,
+      carried: result.applied.map(({ number, letters }) => ({ number, letters })),
+      changed: result.changed.map(({ number, letters }) => ({ number, letters })),
+      uncarried: result.uncarried,
+    },
+  };
 }
 
 export function publishAssistantReply(agentId: string, reply: { at: number; text: string }, queue = false): void {
@@ -1682,9 +1955,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     const key = answerDraftKey(agentId, reply.at);
     takeSendHold(agentId, reply.at);
     sendGraceWaits.get(key)?.finish(false);
-    const timer = restoredSendTimers.get(key);
-    if (timer) clearTimeout(timer);
-    restoredSendTimers.delete(key);
+    clearSendCheckTimer(agentId, reply.at);
     draftTimers.get(key)?.cancel();
     draftTimers.delete(key);
     clearedDraftChoices.delete(key);
@@ -1719,20 +1990,47 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     });
   }
   let changed = !!set && restoreDraft(agentId, reply.at);
+  if (set) {
+    const current = getOptionSessionAt(agentId, reply.at);
+    if (current) {
+      const carried = applyRephraseCarry(agentId, current);
+      if (carried !== current) {
+        snapshots.get(agentId)!.set(reply.at, carried);
+        persistDraft(agentId, carried, true);
+        publishAnswerState(agentId, carried);
+        changed = true;
+      }
+    }
+  }
   if (retryPendingDraftReads(set ? agentId : undefined, set ? reply.at : undefined)) changed = true;
   if (reconcileAnswers(agentId)) changed = true;
   if (reply.at > latest || changed || alreadySeen) notify();
 }
 
-export function publishUserMessage(agentId: string, at: number, text = ""): void {
+export function publishUserMessage(agentId: string, at: number, text = "", meta?: { seq?: number; epoch?: string }): void {
   if (!Number.isFinite(at)) return;
   let userMessages = messages.get(agentId);
   if (!userMessages) messages.set(agentId, userMessages = new Map());
+  if (meta && typeof meta.seq === "number" && Number.isFinite(meta.seq) && typeof meta.epoch === "string" && meta.epoch) {
+    let metas = messageMeta.get(agentId);
+    if (!metas) messageMeta.set(agentId, metas = new Map());
+    metas.set(at, { seq: meta.seq, epoch: meta.epoch });
+  }
   if (userMessages.get(at) === text) return;
   userMessages.set(at, text);
   const recovered = retryPendingDraftReads();
   const reconciled = reconcileAnswers(agentId);
   if (recovered || reconciled) notify();
+}
+
+/**
+ * Record the newest host timeline window this client has read. A send captures it just
+ * before the host call, so only rows numbered after it can be that send's echo. The
+ * epoch guards a rebuilt timeline, whose numbers are not comparable.
+ */
+export function noteTimelineWindow(agentId: string, epoch: string | undefined, maxSeq: number | undefined): void {
+  if (typeof epoch !== "string" || !epoch || typeof maxSeq !== "number" || !Number.isFinite(maxSeq)) return;
+  timelineWindows.set(agentId, { epoch, seq: maxSeq });
 }
 
 function update(agentId: string, change: (snapshot: OptionSession) => OptionSession, at?: number): void {
@@ -1753,6 +2051,9 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
     if (snapshot.multi[questionIndex] === true) {
       // Multiple: a letter ticks or unticks its option and the card stays on this question.
       const chosen = choiceLetters(snapshot.customConfirmed[questionIndex] !== undefined ? "" : snapshot.choices[questionIndex] ?? "");
+      // A cap never swallows a tick. Once the run is full the row is drawn muted with a
+      // hint, but the letter still enters; Send then asks once before mailing more than the
+      // question allows, which is the way out of a cap the parser misread.
       const next = chosen.includes(letter) ? chosen.filter(candidate => candidate !== letter) : [...chosen, letter].sort();
       if (!next.length) {
         // The last letter was unticked. A late draft must not paint it back.
@@ -1762,7 +2063,7 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
       const customConfirmed = { ...snapshot.customConfirmed };
       delete customConfirmed[questionIndex];
       markQuestionEdited(agentId, snapshot.at, questionIndex);
-      return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false } };
+      return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, limitNotices: withoutLimitNotice(snapshot, questionIndex) };
     }
     if (snapshot.choices[questionIndex] === letter) return snapshot;
     markQuestionEdited(agentId, snapshot.at, questionIndex);
@@ -1775,7 +2076,7 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
       : -1;
     const customConfirmed = { ...snapshot.customConfirmed };
     delete customConfirmed[questionIndex];
-    return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: next < 0 ? snapshot.activeQuestion : next };
+    return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: next < 0 ? snapshot.activeQuestion : next, limitNotices: withoutLimitNotice(snapshot, questionIndex) };
   }, at);
 }
 
@@ -1793,6 +2094,7 @@ export function reuseOptionAnswer(agentId: string, questionIndex: number, letter
       choices: { ...snapshot.choices, [questionIndex]: [...letters].sort().join(",") },
       multi: letters.length > 1 ? { ...snapshot.multi, [questionIndex]: true } : snapshot.multi,
       customOpen: { ...snapshot.customOpen, [questionIndex]: false },
+      limitNotices: withoutLimitNotice(snapshot, questionIndex),
     };
   }, at);
 }
@@ -1811,15 +2113,69 @@ export function toggleMulti(agentId: string, questionIndex: number, at?: number)
     // come back on after a reload, and a plain question turned on must stay on.
     multi[questionIndex] = !on;
     const choices = { ...snapshot.choices };
+    const limitNotices = { ...snapshot.limitNotices };
     if (on) {
+      // Turning Multiple off keeps one letter. The trim note described a run that is gone,
+      // so it goes with it.
       const chosen = choiceLetters(choices[questionIndex] ?? "");
       if (chosen.length > 1) choices[questionIndex] = chosen[0]!;
+      delete limitNotices[questionIndex];
+    } else {
+      // Turning Multiple on re-applies the question's cap to whatever is already chosen.
+      const chosen = choiceLetters(choices[questionIndex] ?? "");
+      const limit = question.maxChoices;
+      if (limit !== undefined && chosen.length > limit) {
+        choices[questionIndex] = chosen.slice(0, limit).join(",");
+        limitNotices[questionIndex] = "trimmed";
+      }
     }
     // The switch is an edit of its own. A draft saved before the reader turned Multiple
     // off must not restore the run and turn it on, but the same draft's single answer (or
     // the one saved before they turned it on) still belongs to this question.
     markMultiEdited(agentId, snapshot.at, questionIndex);
-    return { ...snapshot, multi, choices };
+    return { ...snapshot, multi, choices, ...(Object.keys(limitNotices).length ? { limitNotices } : {}) };
+  }, at);
+}
+
+/**
+ * Questions whose chosen run is longer than the cap the question's wording states.
+ * Only a Multiple question can be over its cap; a single answer is one letter by
+ * construction, and a read-only card reports what was actually sent.
+ */
+export function overLimitQuestions(agentId: string, at?: number): { index: number; limit: number; letters: string[] }[] {
+  const session = sessionForOperation(agentId, at);
+  if (!session || session.readOnly) return [];
+  return session.set.questions.flatMap((question, index) => {
+    const limit = question.maxChoices;
+    if (limit === undefined || session.multi[index] !== true) return [];
+    const letters = choiceLetters(session.choices[index] ?? "");
+    return letters.length > limit ? [{ index, limit, letters }] : [];
+  });
+}
+
+/**
+ * Cut every over-cap question back to its first letters, in option order. This is the
+ * "remove the extras" path behind the send warning; it records the same notice the draft
+ * restore uses, so the card says what it kept instead of dropping letters silently.
+ */
+export function trimToLimit(agentId: string, at?: number): void {
+  update(agentId, snapshot => {
+    if (isCardLocked(snapshot)) return snapshot;
+    let choices = snapshot.choices;
+    let changed = false;
+    const limitNotices = { ...snapshot.limitNotices };
+    snapshot.set.questions.forEach((question, index) => {
+      const limit = question.maxChoices;
+      if (limit === undefined || snapshot.multi[index] !== true) return;
+      const letters = choiceLetters(snapshot.choices[index] ?? "");
+      if (letters.length <= limit) return;
+      if (!changed) { choices = { ...snapshot.choices }; changed = true; }
+      choices[index] = letters.slice(0, limit).join(",");
+      limitNotices[index] = "trimmed";
+      markQuestionEdited(agentId, snapshot.at, index);
+    });
+    if (!changed) return snapshot;
+    return { ...snapshot, choices, limitNotices };
   }, at);
 }
 
@@ -1864,7 +2220,7 @@ export function confirmCustom(agentId: string, questionIndex: number, at?: numbe
     const count = snapshot.set.questions.length;
     const next = Array.from({ length: count }, (_, offset) => (questionIndex + 1 + offset) % count)
       .find(i => choices[i] === undefined) ?? -1;
-    return { ...snapshot, invalidDraft: false, choices, customConfirmed: { ...snapshot.customConfirmed, [questionIndex]: draft }, customOpen: { ...snapshot.customOpen, [questionIndex]: true }, activeQuestion: wasAnswered || next < 0 ? snapshot.activeQuestion : next };
+    return { ...snapshot, invalidDraft: false, choices, customConfirmed: { ...snapshot.customConfirmed, [questionIndex]: draft }, customOpen: { ...snapshot.customOpen, [questionIndex]: true }, activeQuestion: wasAnswered || next < 0 ? snapshot.activeQuestion : next, limitNotices: withoutLimitNotice(snapshot, questionIndex) };
   }, at);
   return result;
 }
@@ -2133,29 +2489,48 @@ interface SendHold {
 const sendHolds = new Map<string, SendHold>();
 const sendHoldKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
 
-/** How long a restored in-flight send may wait for its timeline message before warning. */
+/** How long a live or restored in-flight send may wait for its timeline message. */
 const SEND_CONFIRM_TIMEOUT_MS = 15_000;
-let restoreConfirmTimeoutMs = SEND_CONFIRM_TIMEOUT_MS;
+let sendConfirmTimeoutMs = SEND_CONFIRM_TIMEOUT_MS;
 
 /** Test-only: shorten the confirmation window without waiting fifteen seconds. */
 export function __setRestoredSendTimeoutForTests(ms: number): void {
-  restoreConfirmTimeoutMs = Math.max(0, ms);
+  sendConfirmTimeoutMs = Math.max(0, ms);
 }
+export const __setSendCheckTimeoutForTests = __setRestoredSendTimeoutForTests;
 /** A short window after the deadline so a same answer typed at the last instant is not doubled. */
 const SEND_DUPLICATE_GRACE_MS = 100;
 
 const sendChains = new Map<string, Promise<void>>();
-const queuedSends = new Set<string>();
+/** The attempt that owns the current per-agent chain, so an old release cannot drop a new one. */
+const sendChainTokens = new Map<string, number>();
+let sendAttemptSeq = 0;
+/** One agent-level send gate per attempt; value is the attempt token. */
+const sendGates = new Map<string, number>();
 const sendGraceWaits = new Map<string, { timer: ReturnType<typeof setTimeout>; finish(proceed: boolean): void }>();
-const restoredSendTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** Both the live send window and the restored-send check use this one timer per card. */
+const sendCheckTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-function queueSend(agentId: string, task: () => Promise<void>): Promise<void> {
+function clearSendCheckTimer(agentId: string, at: number): void {
+  const key = sendHoldKey(agentId, at);
+  const timer = sendCheckTimers.get(key);
+  if (!timer) return;
+  clearTimeout(timer);
+  sendCheckTimers.delete(key);
+}
+
+function queueSend(agentId: string, task: () => Promise<void>, token?: number): Promise<void> {
   const previous = sendChains.get(agentId);
   // An idle conversation starts its send in the same turn, so the old-card tests and
   // the UI see `sending` and the sender call immediately; a busy one waits its turn.
   const run = previous ? previous.catch(() => {}).then(task) : task();
   sendChains.set(agentId, run);
-  void run.finally(() => { if (sendChains.get(agentId) === run) sendChains.delete(agentId); });
+  if (token !== undefined) sendChainTokens.set(agentId, token);
+  void run.finally(() => {
+    if (sendChains.get(agentId) !== run) return;
+    sendChains.delete(agentId);
+    if (token !== undefined && sendChainTokens.get(agentId) === token) sendChainTokens.delete(agentId);
+  });
   return run;
 }
 
@@ -2190,8 +2565,8 @@ export function abortSendHolds(): void {
   sendHolds.clear();
   for (const entry of sendGraceWaits.values()) entry.finish(false);
   sendGraceWaits.clear();
-  for (const timer of restoredSendTimers.values()) clearTimeout(timer);
-  restoredSendTimers.clear();
+  for (const timer of sendCheckTimers.values()) clearTimeout(timer);
+  sendCheckTimers.clear();
   for (const [agentId, sessions] of snapshots) {
     for (const [at, session] of sessions) {
       if (session.postSend) {
@@ -2201,8 +2576,8 @@ export function abortSendHolds(): void {
       }
       if (session.holdUntil === null && !(session.sendState === "sending" && session.sending)) continue;
       const next: OptionSession = session.sendState === "sending"
-        ? { ...session, sending: false, sendState: "sending", restoredSendCheck: true, interruptedSend: false, sendUnconfirmed: false }
-        : { ...session, holdUntil: null, sending: false, sendState: "idle", interruptedSend: true, sendUnconfirmed: false, sentReview: undefined };
+        ? { ...session, sending: false, sendState: "sending", restoredSendCheck: true, liveSendCheck: undefined, releasedSendToken: undefined, lateSendNotice: undefined, interruptedSend: false, sendUnconfirmed: false }
+        : { ...session, holdUntil: null, sending: false, sendState: "idle", liveSendCheck: undefined, releasedSendToken: undefined, lateSendNotice: undefined, interruptedSend: true, sendUnconfirmed: false, sentReview: undefined };
       sessions.set(at, next);
       if (next.sendState === "sending" && next.restoredSendCheck) scheduleRestoredSendCheck(agentId, at);
       notify();
@@ -2217,11 +2592,41 @@ function replaceSession(agentId: string, at: number, change: (session: OptionSes
   notify();
 }
 
-function findAnswerMessage(agentId: string, at: number, text: string): { time: number; text: string } | null {
+/**
+ * A frozen snapshot still names what the card holds. When the reader has since changed a
+ * question it names, a same-text row is a different answer, not this snapshot landing.
+ */
+function snapshotSelectionHeld(session: OptionSession): boolean {
+  if (!session.sentChoices) return false;
+  return Object.entries(session.sentChoices).every(([index, letter]) => session.choices[Number(index)] === letter);
+}
+
+function findAnswerMessage(agentId: string, at: number, text: string, baseline?: { seq?: number; epoch?: string }): { time: number; text: string } | null {
+  const strict = baseline !== undefined && typeof baseline.seq === "number" && Number.isFinite(baseline.seq) && !!baseline.epoch;
+  const metas = messageMeta.get(agentId);
   const found = [...(messages.get(agentId) ?? [])]
-    .filter(([time, value]) => time > at && value === text)
+    .filter(([time, value]) => {
+      if (time <= at || value !== text) return false;
+      if (!strict) return true;
+      const meta = metas?.get(time);
+      // A row the feed did not number predates the sequence (or the host has none): keep
+      // the old time rule for it. A numbered row must be newer than the send baseline.
+      if (!meta) return true;
+      return meta.epoch === baseline!.epoch && Number.isFinite(meta.seq) && meta.seq > baseline!.seq!;
+    })
     .sort(([a], [b]) => a - b)[0];
   return found ? { time: found[0], text: found[1] } : null;
+}
+
+/**
+ * A replayed row keeps its old number even when its time was restamped. A card that
+ * recorded a send baseline may not adopt a row numbered at or before it.
+ */
+function messageIsAfterSendBaseline(agentId: string, time: number, session: OptionSession): boolean {
+  if (session.sendBaselineSeq === undefined || !session.sendBaselineEpoch) return true;
+  const meta = messageMeta.get(agentId)?.get(time);
+  if (!meta) return true; // a synthetic or pre-number row keeps the old rule
+  return meta.epoch === session.sendBaselineEpoch && Number.isFinite(meta.seq) && meta.seq > session.sendBaselineSeq;
 }
 
 /** A live feed may have seen a response while the queue's latest-page request was in flight. */
@@ -2234,7 +2639,7 @@ export function hasObservedHumanResponse(agentId: string, at: number): boolean {
   return false;
 }
 
-function sentSession(agentId: string, session: OptionSession, text: string, sentAt: number, answerAt: number | null = null): OptionSession {
+function sentSession(agentId: string, session: OptionSession, text: string, sentAt: number, answerAt: number | null = null, lateNotice = false): OptionSession {
   // The sent view keeps its own frozen notes; the session's ordinary `notes` stay the
   // editable draft and are never replaced by this read-only view.
   const sentNotes = session.sentNotes ?? notesFromFrozenText(session.set, text);
@@ -2250,8 +2655,15 @@ function sentSession(agentId: string, session: OptionSession, text: string, sent
     queueRetryMessageId: undefined,
     sentText: text,
     sentAt,
+    sendBaselineSeq: undefined,
+    sendBaselineEpoch: undefined,
     sentReview: undefined,
     restoredSendCheck: false,
+    liveSendCheck: undefined,
+    releasedSendToken: undefined,
+    lateSendNotice: lateNotice ? true : undefined,
+    lastConfirmedText: lateNotice ? text : undefined,
+    duplicateSendWarningFor: undefined,
     guardedSend: undefined,
     hostQueue: undefined,
     withdrawing: undefined,
@@ -2274,17 +2686,15 @@ export function markCardIntroSeen(): void {
 }
 
 /** The card's own send is confirmed: the snapshot is frozen as the recorded answer. */
-function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null): void {
+function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null, lateNotice = false): void {
   const current = getOptionSessionAt(agentId, at);
-  const key = sendHoldKey(agentId, at);
-  const timer = restoredSendTimers.get(key);
-  if (timer) { clearTimeout(timer); restoredSendTimers.delete(key); }
+  clearSendCheckTimer(agentId, at);
   if (!current) return;
   if (current.postSend) {
     replaceSession(agentId, at, () => current.postSend!.original);
     return;
   }
-  const settled = sentSession(agentId, current, text, sentAt, answerAt);
+  const settled = sentSession(agentId, current, text, sentAt, answerAt, lateNotice);
   snapshots.get(agentId)!.set(at, settled);
   clearedDraftChoices.delete(answerDraftKey(agentId, at));
   editedMultiSwitches.delete(answerDraftKey(agentId, at));
@@ -2302,6 +2712,7 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
 
 function setSendError(agentId: string, at: number, error: unknown): void {
   const session = getOptionSessionAt(agentId, at);
+  clearSendCheckTimer(agentId, at);
   // An echo can already have confirmed the send, or teardown may be checking it.
   if (!session?.sending) return;
   const { reason, kind } = describeSendError(error);
@@ -2311,11 +2722,16 @@ function setSendError(agentId: string, at: number, error: unknown): void {
     sendState: "idle",
     sentText: undefined,
     sentAt: undefined,
+    sendBaselineSeq: undefined,
+    sendBaselineEpoch: undefined,
     sentMessageId: undefined,
     sentOutcome: undefined,
     sentChoices: undefined, sentNotes: undefined,
     sentReview: undefined,
     restoredSendCheck: false,
+    liveSendCheck: undefined,
+    releasedSendToken: undefined,
+    lateSendNotice: undefined,
     guardedSend: undefined,
     hostQueue: undefined,
     withdrawing: undefined,
@@ -2515,7 +2931,7 @@ export async function withdrawQueuedAnswer(agentId: string, at: number): Promise
   const ignored = [...(messages.get(agentId)?.keys() ?? [])].filter(time => time > at);
   const next: OptionSession = {
     ...current, sendState: "undone", hostQueue: undefined, withdrawing: undefined, withdrawFailed: undefined,
-    sentText: undefined, sentAt: undefined, sentMessageId: undefined, sentChoices: undefined, sentNotes: undefined, guardedSend: undefined,
+    sentText: undefined, sentAt: undefined, sendBaselineSeq: undefined, sendBaselineEpoch: undefined, sentMessageId: undefined, sentChoices: undefined, sentNotes: undefined, guardedSend: undefined,
     sentReview: undefined,
     interruptedSend: false, sendUnconfirmed: false, ignoredAnswerTimes: ignored, queueRetryMessageId: undefined,
     ...(current.postSend ? { postSend: { ...current.postSend, attempt: undefined } } : {}),
@@ -2525,9 +2941,20 @@ export async function withdrawQueuedAnswer(agentId: string, at: number): Promise
   notify();
 }
 
+/** Capture the newest host number the client has read; the send's echo must come after it. */
+function captureSendBaseline(agentId: string, at: number): boolean {
+  const known = timelineWindows.get(agentId);
+  const session = getOptionSessionAt(agentId, at);
+  if (!session || !session.sending || !known) return false;
+  if (session.sendBaselineSeq === known.seq && session.sendBaselineEpoch === known.epoch) return false;
+  snapshots.get(agentId)?.set(at, { ...session, sendBaselineSeq: known.seq, sendBaselineEpoch: known.epoch });
+  return true;
+}
+
 /** Move a card into `sending` and persist the snapshot before the host call can race a reload. */
-function markSending(agentId: string, at: number, text: string, guardedSend?: GuardedOptionSender, review?: { kind: "send" | "partial"; segments: string[] }): void {
+function markSending(agentId: string, at: number, text: string, guardedSend?: GuardedOptionSender, review?: { kind: "send" | "partial"; segments: string[] }, token?: number): void {
   const now = Date.now();
+  clearSendCheckTimer(agentId, at);
   replaceSession(agentId, at, current => ({
     ...current,
     holdUntil: null,
@@ -2535,17 +2962,25 @@ function markSending(agentId: string, at: number, text: string, guardedSend?: Gu
     sendState: "sending",
     sentText: text,
     sentAt: now,
+    sendBaselineSeq: undefined,
+    sendBaselineEpoch: undefined,
     sentMessageId: current.queueRetryMessageId,
     sentOutcome: undefined,
     sentChoices: validatedChoices(current),
     sentNotes: frozenNotes(current),
     sentReview: review,
     restoredSendCheck: false,
+    liveSendCheck: undefined,
+    releasedSendToken: undefined,
+    lateSendNotice: undefined,
+    duplicateSendWarningFor: undefined,
+    sendToken: token ?? ++sendAttemptSeq,
     ...(guardedSend || current.queueRetryMessageId || composerQueueAgent(agentId) ? { guardedSend: true } : {}),
     interruptedSend: true,
     sendUnconfirmed: false,
     error: null,
   }));
+  captureSendBaseline(agentId, at);
   const current = getOptionSessionAt(agentId, at);
   if (current) persistDraft(agentId, current, true);
 }
@@ -2566,8 +3001,10 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
   if (!checkFollowup()) return;
   replaceSession(agentId, at, current => ({ ...current, sending: true, sendState: "sending", sentText: text, error: null }));
   const dispatch = sender;
+  const attempt = getOptionSessionAt(agentId, at)?.sendToken;
   const retryMessageId = getOptionSessionAt(agentId, at)?.queueRetryMessageId;
   if (!guardedSend && !dispatch) { setSendError(agentId, at, "Sender unavailable"); return; }
+  let liveSentAt = Date.now();
   try {
     if (guardedSend) {
       let queued = false;
@@ -2617,13 +3054,53 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
         return;
       }
       if (agent && !retryMessageId) replaceSession(agentId, at, current => ({ ...current, guardedSend: undefined }));
+      liveSentAt = getOptionSessionAt(agentId, at)?.sentAt ?? Date.now();
+      // The live window starts when the host call is issued, not at the Send press,
+      // so a send waiting behind an earlier one is not warned early. Queue dispatches
+      // above return to their own watch and never reach this line.
+      if (captureSendBaseline(agentId, at)) {
+        const card = getOptionSessionAt(agentId, at);
+        if (card) persistDraft(agentId, card, true);
+      }
+      scheduleLiveSendCheck(agentId, at);
       if (messageId) await send(agentId, text, messageId);
       else await send(agentId, text);
     }
+    if (getOptionSessionAt(agentId, at)?.sendToken !== attempt) {
+      // A newer attempt (Send again after a stuck check) owns the card now. Its own
+      // check timer and hold must be left alone.
+      return;
+    }
     if (getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup?.attempt) return;
-    const sentAt = getOptionSessionAt(agentId, at)?.sentAt ?? Date.now();
+    const settledFrom = getOptionSessionAt(agentId, at);
+    if (!settledFrom) return;
+    if (settledFrom.releasedSendToken === attempt) {
+      // This result belongs to the attempt the reader released. The release may have
+      // been followed by edits or a new hold; settle only this old attempt.
+      if (settledFrom.sendState === "holding") {
+        if (settledFrom.sentText === text) {
+          takeSendHold(agentId, at);
+          settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt, null, true);
+        } else {
+          markLateDelivered(agentId, at, text);
+        }
+        return;
+      }
+      if (settledFrom.sendState === "idle") {
+        if (sessionAnswerText(settledFrom) === text) {
+          settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt);
+        } else {
+          markLateDelivered(agentId, at, text);
+        }
+        return;
+      }
+      markLateDelivered(agentId, at, text);
+      return;
+    }
+    const sentAt = settledFrom?.sentAt ?? liveSentAt;
     settleSent(agentId, at, text, sentAt);
   } catch (error) {
+    if (getOptionSessionAt(agentId, at)?.sendToken !== attempt) return;
     if (getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup?.attempt) return;
     setSendError(agentId, at, error);
   }
@@ -2631,13 +3108,15 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
 
 function scheduleRestoredSendCheck(agentId: string, at: number): void {
   const key = sendHoldKey(agentId, at);
-  const existing = restoredSendTimers.get(key);
+  const existing = sendCheckTimers.get(key);
   if (existing) clearTimeout(existing);
   const timer = setTimeout(() => {
-    restoredSendTimers.delete(key);
+    sendCheckTimers.delete(key);
     const session = getOptionSessionAt(agentId, at);
     if (!session || session.sendState !== "sending" || session.sending) return;
-    const match = session.sentText === undefined || session.queueRetryMessageId ? null : findAnswerMessage(agentId, at, session.sentText);
+    const numbered = session.sendBaselineSeq !== undefined && !!session.sendBaselineEpoch;
+    const match = session.sentText === undefined || session.queueRetryMessageId || !numbered ? null
+      : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
     if (match && session.sentText !== undefined) {
       settleSent(agentId, at, session.sentText, session.sentAt ?? match.time, match.time);
       return;
@@ -2650,9 +3129,296 @@ function scheduleRestoredSendCheck(agentId: string, at: number): void {
     const current = getOptionSessionAt(agentId, at);
     if (current) persistDraft(agentId, current, true);
     notify();
-  }, restoreConfirmTimeoutMs);
+  }, sendConfirmTimeoutMs);
   (timer as unknown as { unref?: () => void }).unref?.();
-  restoredSendTimers.set(key, timer);
+  sendCheckTimers.set(key, timer);
+}
+
+/**
+ * The 15 s window for a live, non-queued send. It starts when the host call is issued.
+ * At the deadline the card stays locked (`sending`) and offers Check now / Open
+ * conversation; nothing is sent again. A result that arrives first clears the timer.
+ */
+function scheduleLiveSendCheck(agentId: string, at: number): void {
+  const key = sendHoldKey(agentId, at);
+  const existing = sendCheckTimers.get(key);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    sendCheckTimers.delete(key);
+    const session = getOptionSessionAt(agentId, at);
+    if (!session || session.sendState !== "sending" || !session.sending) return;
+    // A queue retry already has its own watch; a manual check owns the card after this.
+    if (session.queueRetryMessageId || session.liveSendCheck) return;
+    snapshots.get(agentId)?.set(at, { ...session, liveSendCheck: "timedOut" });
+    notify();
+  }, sendConfirmTimeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  sendCheckTimers.set(key, timer);
+}
+
+function markLiveCheckFailed(agentId: string, at: number): void {
+  const session = getOptionSessionAt(agentId, at);
+  if (!session || session.sendState !== "sending" || !session.sending) return;
+  snapshots.get(agentId)?.set(at, { ...session, liveSendCheck: "failed" });
+  notify();
+}
+
+/**
+ * A late success confirmed the old attempt while the current card is editable or
+ * holding a different answer. The confirmed notice and the unconfirmed warning are
+ * mutually exclusive: the old message is known to be delivered.
+ */
+function markLateDelivered(agentId: string, at: number, text: string): void {
+  replaceSession(agentId, at, session => ({
+    ...session,
+    lateSendNotice: true,
+    lastConfirmedText: text,
+    sendUnconfirmed: false,
+    interruptedSend: false,
+    duplicateSendWarningFor: undefined,
+  }));
+  // The confirmed notice and the cleared unconfirmed flag must survive a reload; without
+  // this write the card falls back to "may not have sent" and invites a second copy.
+  const current = getOptionSessionAt(agentId, at);
+  if (current) persistDraft(agentId, current, true);
+}
+
+/** The host row number of a projected page entry, or undefined when the page carries none. */
+function entryRowNumber(entry: { seqStart?: number; seqEnd?: number }): number | undefined {
+  if (typeof entry.seqStart === "number" && Number.isFinite(entry.seqStart)) return entry.seqStart;
+  if (typeof entry.seqEnd === "number" && Number.isFinite(entry.seqEnd)) return entry.seqEnd;
+  return undefined;
+}
+
+/** True when this page, or the absence of older rows, reaches the send's baseline number. */
+function checkPageReachesBaseline(
+  page: { entries?: readonly { seqStart?: number; seqEnd?: number }[]; hasOlder?: boolean },
+  baselineSeq: number,
+): boolean {
+  if (page.hasOlder === false) return true;
+  return (page.entries ?? []).some(entry => {
+    const seq = entryRowNumber(entry);
+    return seq !== undefined && seq <= baselineSeq;
+  });
+}
+
+const LIVE_CHECK_TIMEOUT_MS = 5_000;
+let liveCheckTimeoutMs = LIVE_CHECK_TIMEOUT_MS;
+
+/** Test-only: shorten the card-level cap on one Check now read; returns the previous value. */
+export function __setLiveCheckTimeoutForTests(ms: number): number {
+  const previous = liveCheckTimeoutMs;
+  liveCheckTimeoutMs = Math.max(1, ms);
+  return previous;
+}
+
+/**
+ * Check now for a live send that passed its window. It reads the projected tail page and
+ * walks back at most three pages. Only a `user_message` row with the recorded epoch, a
+ * number after the send baseline, and the exact snapshot text is the send's echo; a
+ * replayed older answer keeps its old number and cannot match. A page reaches the send
+ * when it holds a row at or before the baseline, or when `hasOlder === false`. A covered
+ * check without a match is `missed`; a missing number, epoch change, incomplete read, or
+ * an unreached baseline is `failed`. The whole read is capped so the card never sits in
+ * `checking`.
+ */
+export async function checkStuckLiveSend(agentId: string, at: number): Promise<void> {
+  const session = getOptionSessionAt(agentId, at);
+  if (!session || session.sendState !== "sending" || !session.sending) return;
+  if (session.liveSendCheck !== "timedOut" && session.liveSendCheck !== "failed") return;
+  const text = session.sentText;
+  const baselineSeq = session.sendBaselineSeq;
+  const baselineEpoch = session.sendBaselineEpoch;
+  if (text === undefined || typeof baselineSeq !== "number" || !Number.isFinite(baselineSeq) || !baselineEpoch) {
+    markLiveCheckFailed(agentId, at);
+    return;
+  }
+  replaceSession(agentId, at, current => ({ ...current, liveSendCheck: "checking" }));
+  let finished = false;
+  const stop = () => {
+    if (finished) return false;
+    finished = true;
+    clearTimeout(timer);
+    return true;
+  };
+  const timer = setTimeout(() => {
+    if (finished) return;
+    const current = getOptionSessionAt(agentId, at);
+    if (!current || current.liveSendCheck !== "checking") return;
+    finished = true;
+    markLiveCheckFailed(agentId, at);
+  }, liveCheckTimeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  try {
+    const local = findAnswerMessage(agentId, at, text, { seq: baselineSeq, epoch: baselineEpoch });
+    if (local) {
+      stop();
+      settleSent(agentId, at, text, session.sentAt ?? local.time, local.time);
+      return;
+    }
+    let handle: PaseoAgentHandle | undefined;
+    try { handle = sender?.agent?.(agentId); } catch { handle = undefined; }
+    if (!handle || handle.id !== agentId || typeof handle.timeline?.refetch !== "function") {
+      stop();
+      markLiveCheckFailed(agentId, at);
+      return;
+    }
+    let request: PaseoAgentTimelineRefetchOptions = { direction: "tail", projection: "projected", wholeTurns: true };
+    let previousCursor: { epoch: string; seq: number } | undefined;
+    for (let pageNumber = 0; pageNumber < 3; pageNumber++) {
+      let page;
+      try {
+        page = await handle.timeline.refetch(request);
+      } catch {
+        if (stop()) markLiveCheckFailed(agentId, at);
+        return;
+      }
+      if (finished) return;
+      const current = getOptionSessionAt(agentId, at);
+      if (!current || current.sendState !== "sending" || current.liveSendCheck !== "checking") return;
+      if (!page || page.agentId !== agentId || page.error || page.gap || page.staleCursor) {
+        stop();
+        markLiveCheckFailed(agentId, at);
+        return;
+      }
+      if (typeof page.epoch !== "string" || !page.epoch || page.epoch !== baselineEpoch) {
+        stop();
+        markLiveCheckFailed(agentId, at);
+        return;
+      }
+      if (pageNumber === 0 && page.hasNewer === true) {
+        // The first page is not the newest one; "nothing after the baseline" is unproven.
+        stop();
+        markLiveCheckFailed(agentId, at);
+        return;
+      }
+      const entries = page.entries ?? [];
+      let matched: { time: number } | null = null;
+      for (const entry of entries) {
+        if (entry.item.type !== "user_message") continue;
+        const rowNumber = entryRowNumber(entry);
+        if (rowNumber === undefined) {
+          // A page without host numbers cannot prove which row is newer than the send.
+          stop();
+          markLiveCheckFailed(agentId, at);
+          return;
+        }
+        if (rowNumber <= baselineSeq) continue;
+        if (isSystemEnvelope(entry.item.text)) continue;
+        if (entry.item.text === text) {
+          const parsed = Date.parse(entry.timestamp);
+          matched = { time: Number.isFinite(parsed) ? parsed : current.sentAt ?? at };
+          break;
+        }
+        const parsed = Date.parse(entry.timestamp);
+        if (Number.isFinite(parsed)) publishUserMessage(agentId, parsed, entry.item.text, { seq: rowNumber, epoch: page.epoch });
+      }
+      if (matched) {
+        stop();
+        settleSent(agentId, at, text, current.sentAt ?? matched.time, matched.time);
+        return;
+      }
+      const after = getOptionSessionAt(agentId, at);
+      if (!after) { stop(); return; }
+      if (after.sendState !== "sending" || !after.sending) { stop(); return; }
+      if (checkPageReachesBaseline(page, baselineSeq)) {
+        stop();
+        snapshots.get(agentId)?.set(at, { ...after, liveSendCheck: "missed" });
+        notify();
+        return;
+      }
+      if (page.hasOlder !== true) { stop(); markLiveCheckFailed(agentId, at); return; }
+      const cursor = page.startCursor;
+      if (!cursor || !Number.isFinite(cursor.seq) || cursor.epoch !== baselineEpoch) { stop(); markLiveCheckFailed(agentId, at); return; }
+      if (previousCursor && (cursor.epoch !== previousCursor.epoch || cursor.seq >= previousCursor.seq)) {
+        stop();
+        markLiveCheckFailed(agentId, at);
+        return;
+      }
+      previousCursor = cursor;
+      request = { direction: "before", projection: "projected", wholeTurns: true, cursor };
+    }
+    stop();
+    markLiveCheckFailed(agentId, at);
+  } finally {
+    stop();
+  }
+}
+
+/**
+ * Back to editing after a missed live check. The card unlocks but keeps every choice;
+ * the possible send is marked unconfirmed and the late host result may still settle it
+ * while the answer is unchanged.
+ */
+export function releaseStuckLiveSend(agentId: string, at: number): boolean {
+  const session = getOptionSessionAt(agentId, at);
+  if (!session || session.sendState !== "sending") return false;
+  if (session.liveSendCheck !== "missed" && session.liveSendCheck !== "failed") return false;
+  const token = session.sendToken;
+  clearSendCheckTimer(agentId, at);
+  // Release only this attempt's placeholders. A newer attempt has a different token and
+  // must keep its gate and chain; the old promise keeps running and cannot settle it.
+  if (token !== undefined && sendGates.get(agentId) === token) sendGates.delete(agentId);
+  if (token !== undefined && sendChainTokens.get(agentId) === token) {
+    sendChains.delete(agentId);
+    sendChainTokens.delete(agentId);
+  }
+  const next: OptionSession = {
+    ...session,
+    sending: false,
+    sendState: "idle",
+    liveSendCheck: undefined,
+    releasedSendToken: token,
+    lateSendNotice: undefined,
+    duplicateSendWarningFor: undefined,
+    restoredSendCheck: false,
+    interruptedSend: true,
+    sendUnconfirmed: true,
+    sentText: undefined,
+    sentAt: undefined,
+    sendBaselineSeq: undefined,
+    sendBaselineEpoch: undefined,
+    sentMessageId: undefined,
+    sentOutcome: undefined,
+    sentChoices: undefined,
+    sentNotes: undefined,
+    sentReview: undefined,
+    guardedSend: undefined,
+  };
+  snapshots.get(agentId)!.set(at, next);
+  persistDraft(agentId, next, true);
+  notify();
+  return true;
+}
+
+/**
+ * Send again after a missed live check. Manual only: it never runs on a timer. It uses
+ * the normal undo window (or the immediate path when that setting is off), and the
+ * caller shows the duplicate warning before this is pressed.
+ */
+export function resendStuckLiveSend(agentId: string, at: number, guardedSend?: GuardedOptionSender, locale = "en"): boolean {
+  const session = getOptionSessionAt(agentId, at);
+  if (!session || session.sendState !== "sending" || session.liveSendCheck !== "missed") return false;
+  // A follow-up card keeps its sent record; Send again repeats the follow-up message, not
+  // the original card answer, through the follow-up hold (the whole-card hold refuses it).
+  const followup = session.postSend !== undefined;
+  if (!releaseStuckLiveSend(agentId, at)) return false;
+  if (followup) return startAnswerFollowupHold(agentId, at, locale);
+  if (getEnhancerPreferences().sendHold !== false) return startSendHold(agentId, at, SEND_HOLD_MS, guardedSend);
+  void sendAnswer(agentId, at, guardedSend);
+  return true;
+}
+
+/** One extra press is required before sending the exact text a late result confirmed. */
+function guardDuplicateSend(agentId: string, session: OptionSession, text: string): boolean {
+  if (session.lastConfirmedText !== text) return false;
+  if (session.duplicateSendWarningFor === text) {
+    replaceSession(agentId, session.at, current => ({ ...current, duplicateSendWarningFor: undefined }));
+    return false;
+  }
+  replaceSession(agentId, session.at, current => ({ ...current, duplicateSendWarningFor: text }));
+  notify();
+  return true;
 }
 
 /**
@@ -2667,6 +3433,7 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
   if (!session || session.postSend || isCardLocked(session)) return false;
   const text = sessionAnswerText(session);
   if (text === null) return false;
+  if (guardDuplicateSend(agentId, session, text)) return false;
   return beginSendHold(agentId, session, text, delayMs, guardedSend, { kind: "send", segments: sendReview(agentId, session.at).send });
 }
 
@@ -2728,12 +3495,14 @@ export function startPartialSendHold(agentId: string, at?: number, delayMs = SEN
   if (missingQuestion(agentId, session.at) === null) return false;
   const text = partialAnswerText(agentId, session.at);
   if (text === null) return false;
+  if (guardDuplicateSend(agentId, session, text)) return false;
   return beginSendHold(agentId, session, text, delayMs, guardedSend, { kind: "partial", segments: sendReview(agentId, session.at).partial });
 }
 
 function beginSendHold(agentId: string, session: OptionSession, text: string, delayMs: number, guardedSend: GuardedOptionSender | undefined, review: { kind: "send" | "partial"; segments: string[] }): boolean {
   const key = sendHoldKey(agentId, session.at);
   if (sendHolds.has(key)) return false;
+  clearSendCheckTimer(agentId, session.at);
   const delay = Math.max(0, delayMs);
   const deadline = Date.now() + delay;
   const timer = setTimeout(() => { void expireSendHold(agentId, session.at, deadline); }, delay);
@@ -2751,6 +3520,9 @@ function beginSendHold(agentId: string, session: OptionSession, text: string, de
     sentNotes: frozenNotes(session),
     sentReview: review,
     restoredSendCheck: false,
+    liveSendCheck: undefined,
+    lateSendNotice: undefined,
+    duplicateSendWarningFor: undefined,
     ignoredAnswerTimes: undefined,
     interruptedSend: true,
     sendUnconfirmed: false,
@@ -2781,7 +3553,8 @@ async function expireSendHold(agentId: string, at: number, deadline: number): Pr
     settleSent(agentId, at, entry.text, duplicate.time, duplicate.time);
     return;
   }
-  await queueSend(agentId, () => runSend(agentId, at, entry.text));
+  const token = getOptionSessionAt(agentId, at)?.sendToken;
+  await queueSend(agentId, () => runSend(agentId, at, entry.text), token);
 }
 
 /** Take the card back before the countdown ends. Choices and custom text stay as they were. */
@@ -2802,6 +3575,8 @@ function clearSendHold(agentId: string, at: number | undefined, ignoreObserved: 
     sendState: "undone",
     sentText: undefined,
     sentAt: undefined,
+    sendBaselineSeq: undefined,
+    sendBaselineEpoch: undefined,
     sentMessageId: undefined,
     sentChoices: undefined, sentNotes: undefined,
     sentReview: undefined,
@@ -2839,10 +3614,11 @@ export async function sendHeldAnswer(agentId: string, at?: number, guardedSend?:
 }
 
 function dispatchHeldSend(agentId: string, at: number, text: string, guarded?: GuardedOptionSender, followup?: OptionSession["postSend"]): Promise<void> {
+  const token = getOptionSessionAt(agentId, at)?.sendToken;
   return queueSend(agentId, async () => {
     if (followup && getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup.attempt) return;
     await runSend(agentId, at, text, guarded);
-  });
+  }, token);
 }
 
 /** Whole seconds left in the undo window, or null when nothing is held. */
@@ -2855,28 +3631,111 @@ export function sendHoldRemaining(agentId: string, at: number, now = Date.now())
 /** Send only the answered questions at once, for a reader who turned the undo window off. */
 export async function sendPartialAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
-  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || queuedSends.has(agentId)) return;
+  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || sendGates.has(agentId)) return;
   if (missingQuestion(agentId, snapshot.at) === null) return;
   const text = partialAnswerText(agentId, snapshot.at);
   if (text === null) return;
-  queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text, guardedSend, { kind: "partial", segments: sendReview(agentId, snapshot.at).partial });
+  if (guardDuplicateSend(agentId, snapshot, text)) return;
+  const token = ++sendAttemptSeq;
+  sendGates.set(agentId, token);
+  markSending(agentId, snapshot.at, text, guardedSend, { kind: "partial", segments: sendReview(agentId, snapshot.at).partial }, token);
   try {
-    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend));
+    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend), token);
   } finally {
-    queuedSends.delete(agentId);
+    if (sendGates.get(agentId) === token) sendGates.delete(agentId);
   }
+}
+
+export type RephraseRequestResult =
+  | { ok: true; text: string }
+  | { ok: false; reason: "unavailable" | "answerShape" | "send" };
+
+/**
+ * The queue screen's own gate, handed to the request unchanged. `blocked` is the reason its
+ * send button is disabled; `isCurrent` is the check its guarded dispatch would run. A queue
+ * card cannot route an ordinary message through `queue.send` (that transport binds the message
+ * to the card's answer id and requires the card's answer send to be in flight), so the request
+ * consults the same gate itself and otherwise uses the ordinary sender.
+ */
+export interface RephraseQueueGate {
+  blocked: "running" | "archived" | null;
+  isCurrent(): boolean;
+}
+
+/**
+ * Ask the agent to restate the current question. The message is an ordinary chat message:
+ * the card is not put into a send state, and the existing ordinary-follow-up rule keeps the
+ * draft and makes the card read-only. Nothing is carried until a later card arrives.
+ */
+export async function sendRephraseRequest(
+  agentId: string,
+  at: number,
+  detail: string,
+  language: RephraseLanguage,
+  queueGate?: RephraseQueueGate,
+): Promise<RephraseRequestResult> {
+  const session = getOptionSessionAt(agentId, at);
+  if (!session || session.postSend || isCardLocked(session) || session.superseded
+    || hasNewerAnswerCard(agentId, at)
+    || session.rephrasePendingAt !== undefined || rephraseInFlight.has(agentId)) {
+    return { ok: false, reason: "unavailable" };
+  }
+  if (queueGate && (queueGate.blocked || !queueGate.isCurrent())) {
+    return { ok: false, reason: "unavailable" };
+  }
+  const number = questionNumber(session.set, session.activeQuestion);
+  const text = formatRephraseMessage(language, number, detail);
+  // The ledger must never see an answer shape in this message. The shared gate checks the
+  // composed text, its NFKC fold (full-width digits and letters), and the typed detail.
+  if (rephraseLooksLikeAnswer(cardQuestionRefs(session.set), text, detail)) {
+    return { ok: false, reason: "answerShape" };
+  }
+  const dispatch = sender;
+  if (!dispatch) return { ok: false, reason: "send" };
+  // The unfinished answers must survive the ordinary message that follows.
+  persistDraft(agentId, session, true);
+  rephraseInFlight.add(agentId);
+  try {
+    // The queue card may have been retired while this call was being prepared.
+    if (queueGate && (queueGate.blocked || !queueGate.isCurrent())) {
+      return { ok: false, reason: "unavailable" };
+    }
+    await dispatch.send(agentId, text);
+  } catch {
+    return { ok: false, reason: "send" };
+  } finally {
+    rephraseInFlight.delete(agentId);
+  }
+  const requestedAt = rephraseClock();
+  pendingRephrases.set(agentId, {
+    cardAt: session.at,
+    requestedAt,
+    questions: rephraseQuestionsFromSet(session.set),
+    draft: {
+      choices: { ...session.choices },
+      notes: { ...session.notes },
+      customDrafts: { ...session.customDrafts },
+      customConfirmed: { ...session.customConfirmed },
+      customOpen: { ...session.customOpen },
+      multi: { ...session.multi },
+    },
+  });
+  replaceSession(agentId, session.at, current => ({ ...current, rephrasePendingAt: requestedAt }));
+  notify();
+  return { ok: true, text };
 }
 
 export async function sendAnswer(agentId: string, at?: number, guardedSend?: GuardedOptionSender): Promise<void> {
   const snapshot = sessionForOperation(agentId, at);
   const text = snapshot ? sessionAnswerText(snapshot) : null;
-  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || text === null || queuedSends.has(agentId)) return;
-  queuedSends.add(agentId);
-  markSending(agentId, snapshot.at, text, guardedSend, { kind: "send", segments: sendReview(agentId, snapshot.at).send });
+  if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || text === null || sendGates.has(agentId)) return;
+  if (guardDuplicateSend(agentId, snapshot, text)) return;
+  const token = ++sendAttemptSeq;
+  sendGates.set(agentId, token);
+  markSending(agentId, snapshot.at, text, guardedSend, { kind: "send", segments: sendReview(agentId, snapshot.at).send }, token);
   try {
-    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend));
+    await queueSend(agentId, () => runSend(agentId, snapshot.at, text, guardedSend), token);
   } finally {
-    queuedSends.delete(agentId);
+    if (sendGates.get(agentId) === token) sendGates.delete(agentId);
   }
 }

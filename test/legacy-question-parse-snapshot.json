@@ -1,0 +1,328 @@
+{
+  "selectAll": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "Which checks should run before the release?",
+        "text": "Which checks should run before the release? Select all that apply.",
+        "options": [
+          {
+            "letter": "A",
+            "text": "Build",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "Lint",
+            "recommended": false
+          },
+          {
+            "letter": "C",
+            "text": "Tests",
+            "recommended": false
+          }
+        ],
+        "multi": true
+      },
+      {
+        "number": 2,
+        "title": "Ship now?",
+        "text": "Ship now?",
+        "options": [
+          {
+            "letter": "A",
+            "text": "Yes",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "No",
+            "recommended": false
+          }
+        ],
+        "multi": false
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "chooseAll": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "Choose all of the files to keep.",
+        "text": "Choose all of the files to keep.",
+        "options": [
+          {
+            "letter": "A",
+            "text": "One",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "Two",
+            "recommended": false
+          },
+          {
+            "letter": "C",
+            "text": "Three",
+            "recommended": false
+          }
+        ],
+        "multi": true
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "multiWording": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "Which targets?",
+        "text": "Which targets? Select multiple options.",
+        "options": [
+          {
+            "letter": "A",
+            "text": "iOS",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "Android",
+            "recommended": false
+          },
+          {
+            "letter": "C",
+            "text": "Web",
+            "recommended": false
+          }
+        ],
+        "multi": true
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "zhMulti": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "今晚做哪些检查？",
+        "text": "今晚做哪些检查？可多选。",
+        "options": [
+          {
+            "letter": "A",
+            "text": "构建",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "静态检查",
+            "recommended": false
+          },
+          {
+            "letter": "C",
+            "text": "测试",
+            "recommended": false
+          }
+        ],
+        "multi": true
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "jaMulti": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "どの検査を実行しますか？",
+        "text": "どの検査を実行しますか？複数選択してください。",
+        "options": [
+          {
+            "letter": "A",
+            "text": "ビルド",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "静的解析",
+            "recommended": false
+          },
+          {
+            "letter": "C",
+            "text": "テスト",
+            "recommended": false
+          }
+        ],
+        "multi": true
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "allThatApplyTail": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "Files?",
+        "text": "Files?",
+        "options": [
+          {
+            "letter": "A",
+            "text": "One",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "Two",
+            "recommended": false
+          },
+          {
+            "letter": "C",
+            "text": "Three",
+            "recommended": false
+          }
+        ],
+        "multi": true
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "plainSingle": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "Which storage?",
+        "text": "Which storage?",
+        "options": [
+          {
+            "letter": "A",
+            "text": "Server",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "File",
+            "recommended": false
+          },
+          {
+            "letter": "C",
+            "text": "Memory",
+            "recommended": false
+          }
+        ],
+        "multi": false
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "plainThree": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "Which storage?",
+        "text": "Which storage?",
+        "options": [
+          {
+            "letter": "A",
+            "text": "Server",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "File",
+            "recommended": false
+          }
+        ],
+        "multi": false
+      },
+      {
+        "number": 2,
+        "title": "Which region?",
+        "text": "Which region?",
+        "options": [
+          {
+            "letter": "A",
+            "text": "Tokyo",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "Osaka",
+            "recommended": false
+          }
+        ],
+        "multi": false
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "noLimitWithNumbers": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "Which two files should we refactor?",
+        "text": "Which two files should we refactor?",
+        "options": [
+          {
+            "letter": "A",
+            "text": "alpha.ts",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "beta.ts",
+            "recommended": false
+          },
+          {
+            "letter": "C",
+            "text": "gamma.ts",
+            "recommended": false
+          },
+          {
+            "letter": "D",
+            "text": "delta.ts",
+            "recommended": false
+          }
+        ],
+        "multi": false
+      }
+    ],
+    "hint": true,
+    "recommendedFound": false
+  },
+  "recommendation": {
+    "questions": [
+      {
+        "number": 1,
+        "title": "Which plan?",
+        "text": "Which plan?",
+        "options": [
+          {
+            "letter": "A",
+            "text": "Free",
+            "recommended": false
+          },
+          {
+            "letter": "B",
+            "text": "Pro",
+            "recommended": true
+          },
+          {
+            "letter": "C",
+            "text": "Team",
+            "recommended": false
+          }
+        ],
+        "multi": false
+      }
+    ],
+    "hint": true,
+    "recommendedFound": true
+  }
+}

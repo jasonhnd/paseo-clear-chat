@@ -1,7 +1,7 @@
 {
   "id": "clear-chat",
   "name": "Clear Chat",
-  "description": "v0.19.3.3 · Answer an agent's lettered questions with a card or one at a time in the Answer queue, count approvals and a sub-agent's questions as waiting in the sidebar, show what this conversation already decided, keep a receipt that adds what the turn after your answer did, send only the questions you have answered, tick several answers to one question, show what led to the question, list the week's decisions as Markdown or CSV, show how you answered the same question last time, remind you while a question is still waiting, and let an agent look up what this project already decided.",
+  "description": "v0.19.3.4 · Answer an agent's lettered questions with a card or one at a time in the Answer queue, count approvals and a sub-agent's questions as waiting in the sidebar, show what this conversation already decided, keep a receipt that adds what the turn after your answer did, send only the questions you have answered, tick several answers to one question, show what led to the question, list the week's decisions as Markdown or CSV, show how you answered the same question last time, remind you while a question is still waiting, and let an agent look up what this project already decided.",
   "requirements": {
     "paseo": ">=0.18.0"
   },

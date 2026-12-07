@@ -3,6 +3,8 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
 // One row per line in the state table at the top of client/option-session.ts.
+// Rule 19 (a live send that never returns) is exercised by row 12, and the queue
+// transitions of rule 21 live in answer-queue.test.cjs.
 const reply = "1) First?\nA One\nB Two\n\n2) Second?\nA One\nB Two\n\nReply: A";
 const otherReply = "1) Which env?\nA Staging\nB Production\n\nReply: A";
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -237,22 +239,28 @@ rows.push(["11. a new assistant reply during holding leaves both cards independe
   assert.equal(shape(f.s, 20).readOnly, false);
 }]);
 
-rows.push(["12. a live send that never resolves stays sending", async t => {
+rows.push(["12. a live send that never resolves shows the check row but stays locked", async t => {
   const f = fixture(t);
+  f.s.__setRestoredSendTimeoutForTests(50);
   let release;
   f.s.setOptionSender(() => new Promise(resolve => { release = resolve; }));
   f.s.publishAssistantReply("a", { at: 10, text: reply });
   f.s.choose("a", 0, "A");
   f.s.choose("a", 1, "B");
   void f.s.sendAnswer("a", 10);
-  await sleep(50);
+  await sleep(20);
   assert.equal(shape(f.s).sendState, "sending");
-  await sleep(250);
-  assert.equal(shape(f.s).sendState, "sending", "the 15 s window is only for a restored send");
+  await sleep(60);
+  const waiting = f.s.getOptionSessionAt("a", 10);
+  assert.equal(waiting.sendState, "sending", "the card stays locked while it can still settle");
+  assert.equal(waiting.sending, true);
+  assert.equal(waiting.liveSendCheck, "timedOut");
   release();
+  await sleep(20);
+  assert.equal(shape(f.s).sendState, "sent", "a late host success still settles it");
 }]);
 
-rows.push(["13. cancel always enters undone, never idle", async t => {
+rows.push(["20. cancel always enters undone, never idle", async t => {
   const f = fixture(t);
   f.s.publishAssistantReply("a", { at: 10, text: reply });
   f.s.choose("a", 0, "A");
@@ -262,6 +270,213 @@ rows.push(["13. cancel always enters undone, never idle", async t => {
   assert.equal(shape(f.s).sendState, "undone");
   assert.equal(f.s.cancelSendHold("a", 10), false);
   assert.equal(shape(f.s).sendState, "undone");
+}]);
+
+const emptyPage = () => ({ agentId: "a", epoch: "e1", window: { minSeq: 0, maxSeq: 8, nextSeq: 9 }, entries: [], hasOlder: false, hasNewer: false });
+
+rows.push(["13. a send records and persists the newest host number", async t => {
+  const drafts = {};
+  const f = fixture(t, drafts);
+  f.s.publishAssistantReply("a", { at: 10, text: reply });
+  f.s.choose("a", 0, "A"); f.s.choose("a", 1, "B");
+  f.s.noteTimelineWindow("a", "e1", 42);
+  f.s.setOptionSender(() => new Promise(() => {}), false, () => ({ id: "a", timeline: { refetch: async () => emptyPage() } }));
+  void f.s.sendAnswer("a", 10);
+  await sleep(30);
+  const card = f.s.getOptionSessionAt("a", 10);
+  assert.equal(card.sendBaselineSeq, 42);
+  assert.equal(card.sendBaselineEpoch, "e1");
+  assert.equal(drafts[f.s.answerDraftKey("a", 10)].pendingSendSeq, 42, "the number is in the draft");
+  assert.equal(drafts[f.s.answerDraftKey("a", 10)].pendingSendEpoch, "e1");
+}]);
+
+rows.push(["14. Check now ignores an older same-text row even when its time was restamped", async t => {
+  const f = fixture(t);
+  f.s.publishAssistantReply("a", { at: 10, text: reply });
+  f.s.choose("a", 0, "A"); f.s.choose("a", 1, "B");
+  const stamped = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const handle = { id: "a", timeline: { refetch: async () => ({ ...emptyPage(), entries: [
+    { timestamp: stamped, seqStart: 3, seqEnd: 3, item: { type: "user_message", text: "1A 2B" } },
+  ] }) } };
+  f.s.noteTimelineWindow("a", "e1", 8);
+  f.s.setOptionSender(() => new Promise(() => {}), false, () => handle);
+  f.s.__setRestoredSendTimeoutForTests(50);
+  void f.s.sendAnswer("a", 10);
+  await sleep(60);
+  await f.s.checkStuckLiveSend("a", 10);
+  await sleep(20);
+  const card = f.s.getOptionSessionAt("a", 10);
+  assert.equal(card.sendState, "sending", "the old row is not this send's echo");
+  assert.equal(card.liveSendCheck, "missed");
+  assert.equal(card.answeredText, null);
+}]);
+
+rows.push(["15. a late success persists its confirmed notice", async t => {
+  const drafts = {};
+  const f = fixture(t, drafts);
+  f.s.publishAssistantReply("a", { at: 10, text: reply });
+  f.s.choose("a", 0, "A"); f.s.choose("a", 1, "B");
+  let release;
+  f.s.noteTimelineWindow("a", "e1", 8);
+  f.s.setOptionSender(() => new Promise(resolve => { release = resolve; }), false, () => ({ id: "a", timeline: { refetch: async () => emptyPage() } }));
+  f.s.__setRestoredSendTimeoutForTests(50);
+  void f.s.sendAnswer("a", 10);
+  await sleep(60);
+  await f.s.checkStuckLiveSend("a", 10);
+  await sleep(20);
+  assert.equal(f.s.releaseStuckLiveSend("a", 10), true);
+  f.s.choose("a", 0, "B");
+  release();
+  await sleep(30);
+  const card = f.s.getOptionSessionAt("a", 10);
+  assert.equal(card.lateSendNotice, true);
+  assert.equal(card.sendUnconfirmed, false);
+  assert.equal(drafts[f.s.answerDraftKey("a", 10)].lateSendNotice, true, "the notice survives a reload");
+  assert.equal(drafts[f.s.answerDraftKey("a", 10)].sendUnconfirmed, undefined);
+  assert.equal(drafts[f.s.answerDraftKey("a", 10)].lastConfirmedText, "1A 2B");
+}]);
+
+rows.push(["16. a reload keeps the send's number with the restored send", async t => {
+  const drafts = {};
+  const first = fixture(t, drafts);
+  first.s.publishAssistantReply("a", { at: 10, text: reply });
+  first.s.choose("a", 0, "A"); first.s.choose("a", 1, "B");
+  first.s.noteTimelineWindow("a", "e1", 42);
+  first.s.setOptionSender(() => new Promise(() => {}), false, () => ({ id: "a", timeline: { refetch: async () => emptyPage() } }));
+  void first.s.sendAnswer("a", 10);
+  await sleep(30);
+  first.h.dispose(); first.h.unmount();
+
+  const second = reloadFixture(t, drafts).f;
+  const card = second.s.getOptionSessionAt("a", 10);
+  assert.equal(card.sendState, "sending");
+  assert.equal(card.restoredSendCheck, true);
+  assert.equal(card.sendBaselineSeq, 42);
+  assert.equal(card.sendBaselineEpoch, "e1");
+}]);
+
+rows.push(["17. a host rejection after the window clears the check row", async t => {
+  const f = fixture(t);
+  f.s.publishAssistantReply("a", { at: 10, text: reply });
+  f.s.choose("a", 0, "A"); f.s.choose("a", 1, "B");
+  let reject;
+  f.s.noteTimelineWindow("a", "e1", 8);
+  f.s.setOptionSender(() => new Promise((_, rejectFn) => { reject = rejectFn; }), false, () => ({ id: "a", timeline: { refetch: async () => emptyPage() } }));
+  f.s.__setRestoredSendTimeoutForTests(50);
+  void f.s.sendAnswer("a", 10);
+  await sleep(60);
+  await f.s.checkStuckLiveSend("a", 10);
+  await sleep(20);
+  assert.equal(f.s.getOptionSessionAt("a", 10).liveSendCheck, "missed");
+  reject(new Error("host refused"));
+  await sleep(30);
+  const card = f.s.getOptionSessionAt("a", 10);
+  assert.equal(card.sendState, "idle");
+  assert.equal(card.error, "host refused");
+  assert.equal(card.liveSendCheck, undefined);
+  assert.deepEqual(card.choices, { 0: "A", 1: "B" });
+}]);
+
+rows.push(["18. a late result for a twice-released attempt is ignored", async t => {
+  const f = fixture(t);
+  f.s.publishAssistantReply("a", { at: 10, text: reply });
+  f.s.choose("a", 0, "A"); f.s.choose("a", 1, "B");
+  let releases = [];
+  f.s.noteTimelineWindow("a", "e1", 8);
+  f.s.setOptionSender(() => new Promise(resolve => { releases.push(resolve); }), false, () => ({ id: "a", timeline: { refetch: async () => emptyPage() } }));
+  f.s.__setRestoredSendTimeoutForTests(50);
+  void f.s.sendAnswer("a", 10);
+  await sleep(60);
+  await f.s.checkStuckLiveSend("a", 10);
+  await sleep(20);
+  assert.equal(f.s.releaseStuckLiveSend("a", 10), true);
+  f.s.noteTimelineWindow("a", "e1", 9);
+  void f.s.sendAnswer("a", 10);
+  await sleep(60);
+  await f.s.checkStuckLiveSend("a", 10);
+  await sleep(20);
+  assert.equal(f.s.releaseStuckLiveSend("a", 10), true);
+  releases[0]();
+  await sleep(30);
+  const card = f.s.getOptionSessionAt("a", 10);
+  assert.equal(card.sendState, "idle");
+  assert.equal(card.sendUnconfirmed, true, "the first attempt cannot clear the second release");
+  assert.notEqual(card.lateSendNotice, true);
+}]);
+
+rows.push(["22. follow-up Send again starts the follow-up hold", async t => {
+  const f = fixture(t);
+  f.s.noteTimelineWindow("a", "e1", 8);
+  f.s.publishAssistantReply("a", { at: 10, text: reply });
+  f.s.choose("a", 0, "A"); f.s.choose("a", 1, "B");
+  f.s.setOptionSender(async () => {}, false, () => ({ id: "a", timeline: { refetch: async () => emptyPage() } }));
+  await f.s.sendAnswer("a", 10);
+  await sleep(20);
+  assert.equal(shape(f.s).sendState, "sent");
+  assert.equal(f.s.openAnswerFollowup("a", 10, "note"), true);
+  f.s.updateAnswerFollowupNote("a", 10, "one more thing");
+  assert.equal(f.s.startAnswerFollowupHold("a", 10, "en"), true);
+  let release;
+  f.s.setOptionSender(() => new Promise(resolve => { release = resolve; }), false, () => ({ id: "a", timeline: { refetch: async () => emptyPage() } }));
+  f.s.__setRestoredSendTimeoutForTests(50);
+  void f.s.sendHeldAnswer("a", 10);
+  await sleep(60);
+  assert.equal(f.s.getOptionSessionAt("a", 10).sendBaselineSeq, 8, "the follow-up holds the number");
+  assert.equal(f.s.getOptionSessionAt("a", 10).liveSendCheck, "timedOut");
+  await f.s.checkStuckLiveSend("a", 10);
+  await sleep(20);
+  assert.equal(f.s.getOptionSessionAt("a", 10).liveSendCheck, "missed");
+  assert.equal(f.s.resendStuckLiveSend("a", 10, undefined, "en"), true);
+  assert.equal(shape(f.s).sendState, "holding");
+  assert.ok(f.s.getOptionSessionAt("a", 10).postSend);
+  release?.();
+}]);
+
+rows.push(["23. a restored send ignores an older same-text row after a replay", async t => {
+  const drafts = {};
+  const first = fixture(t, drafts);
+  first.s.publishAssistantReply("a", { at: 10, text: reply });
+  first.s.choose("a", 0, "A"); first.s.choose("a", 1, "B");
+  first.s.noteTimelineWindow("a", "e1", 42);
+  first.s.setOptionSender(() => new Promise(() => {}), false, () => ({ id: "a", timeline: { refetch: async () => emptyPage() } }));
+  void first.s.sendAnswer("a", 10);
+  await sleep(30);
+  first.h.dispose(); first.h.unmount();
+
+  const second = reloadFixture(t, drafts, 50).f;
+  const restored = second.s.getOptionSessionAt("a", 10);
+  assert.equal(restored.sendBaselineSeq, 42);
+  const restamped = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  second.s.publishUserMessage("a", Date.parse(restamped), "1A 2B", { seq: 3, epoch: "e1" });
+  await sleep(20);
+  assert.equal(shape(second.s).sendState, "sending", "the older numbered row is not the echo");
+  await sleep(60);
+  assert.equal(shape(second.s).sendState, "idle");
+  assert.equal(shape(second.s).unconfirmed, true, "no row after the number, so the send stays unconfirmed");
+  assert.equal(shape(second.s).answeredText, null);
+}]);
+
+rows.push(["23b. a draft without a number never settles as sent on reload", async t => {
+  const drafts = {};
+  const key = "a\u000010";
+  drafts[key] = {
+    schema: 1, replyText: reply, choices: { 0: "A", 1: "B" }, customDrafts: {}, customOpen: {}, activeQuestion: 0,
+    interruptedSend: true, pendingSendText: "1A 2B", pendingSendPhase: "sending", pendingSendAt: Date.now() - 1_000,
+    pendingSendChoices: { 0: "A", 1: "B" },
+  };
+  const second = reloadFixture(t, drafts, 50).f;
+  const restored = second.s.getOptionSessionAt("a", 10);
+  assert.equal(restored.sendState, "sending");
+  assert.equal(restored.sendBaselineSeq, undefined, "an old draft carries no number");
+  second.s.publishUserMessage("a", Date.now() + 1_000, "1A 2B");
+  await sleep(20);
+  assert.equal(shape(second.s).sendState, "sending", "the time-and-text match is not this send's echo");
+  assert.equal(shape(second.s).answeredText, null);
+  await sleep(70);
+  const after = shape(second.s);
+  assert.notEqual(after.sendState, "sent", "a legacy draft is never confirmed as sent");
+  assert.equal(after.answeredText, "1A 2B", "the message in the chat is taken as the reader's answer");
+  assert.equal(after.unconfirmed, false, "the typed message settles the notice");
 }]);
 
 for (const [name, run] of rows) test(`state table: ${name}`, run);

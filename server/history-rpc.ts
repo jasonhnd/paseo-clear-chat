@@ -239,7 +239,7 @@ export function registerHistoryHandlers(
     now: options.now,
     log,
   });
-  registerDecisionsForAgent(server, archive);
+  registerDecisionsForAgent(server, archive, { now: options.now });
   return true;
 }
 

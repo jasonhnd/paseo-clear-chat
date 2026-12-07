@@ -221,18 +221,20 @@ test("S9: a reload while sending counts the answer as sent when the timeline has
   s1.setOptionSender(async () => { await sleep(300); });
   s1.publishAssistantReply("a", { at: 10, text: reply });
   s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
+  s1.noteTimelineWindow("a", "e1", 8);
   assert.equal(s1.startSendHold("a", 10, 20), true);
   await sleep(60);
   const stored = drafts[s1.answerDraftKey("a", 10)];
   assert.equal(stored.pendingSendPhase, "sending");
   assert.equal(stored.pendingSendText, "1A 2B");
+  assert.equal(stored.pendingSendSeq, 8, "the send records its number");
   first.unmount(); first.dispose();
 
   const second = reloadFixture(t, drafts);
   const restored = second.s.getOptionSessionAt("a", 10);
   assert.equal(restored.sendState, "sending", "a restored send waits for the timeline");
   assert.equal(restored.interruptedSend, true);
-  second.s.publishUserMessage("a", 12, "1A 2B");
+  second.s.publishUserMessage("a", 12, "1A 2B", { seq: 9, epoch: "e1" });
   await sleep(500);
   const after = second.s.getOptionSessionAt("a", 10);
   assert.equal(after.sendState, "sent");
@@ -251,6 +253,7 @@ test("S9: a reload while sending waits for the timeline instead of warning early
   s1.setOptionSender(async () => { await sleep(300); });
   s1.publishAssistantReply("a", { at: 10, text: reply });
   s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
+  s1.noteTimelineWindow("a", "e1", 8);
   assert.equal(s1.startSendHold("a", 10, 20), true);
   await sleep(60);
   first.unmount(); first.dispose();
@@ -273,7 +276,7 @@ test("S9: a reload while sending waits for the timeline instead of warning early
 
   await sleep(600);
   assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending", "the check is still waiting, not warning");
-  second.s.publishUserMessage("a", 12, "1A 2B");
+  second.s.publishUserMessage("a", 12, "1A 2B", { seq: 9, epoch: "e1" });
   await sleep(30);
   const after = second.s.getOptionSessionAt("a", 10);
   assert.equal(after.sendState, "sent");
