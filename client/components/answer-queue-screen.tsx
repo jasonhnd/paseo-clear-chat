@@ -67,6 +67,20 @@ function useWorkspaceTitle(hostId: string, id: string): string | null {
   return useWorkspace({ kind: "workspace", hostId, id, key: JSON.stringify([hostId, id]) }, workspace => workspace.title) ?? null;
 }
 
+/** Title and directory in one subscription; the directory tail tells same-name workspaces apart. */
+function useWorkspaceIdentity(hostId: string, id: string): { title: string | null; directory: string | null } {
+  const value = useWorkspace({ kind: "workspace", hostId, id, key: JSON.stringify([hostId, id]) },
+    workspace => [workspace.title ?? "", workspace.directory ?? ""].join("\u0000")) ?? "";
+  if (!value) return { title: null, directory: null };
+  const [title, directory] = value.split("\u0000");
+  return { title: title || null, directory: directory || null };
+}
+
+function directoryTail(path: string | null): string {
+  const parts = (path ?? "").split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? "";
+}
+
 
 function navigationLocked(row: UnansweredQuestionRow | null): boolean {
   if (!row) return false;
@@ -346,10 +360,16 @@ function WorkspaceChips({ groups, total, selected, hostId, t, tokens, onSelect }
   tokens: ExtendedThemeTokens;
   onSelect(filter: WorkspaceFilter): void;
 }) {
-  const chip = (key: string, label: string, value: WorkspaceFilter, isSelected: boolean) =>
-    <Pressable key={key} testID={key} accessibilityRole="button" accessibilityState={{ selected: isSelected }}
+  const [names, setNames] = React.useState<Record<string, string>>({});
+  const reportName = React.useCallback((id: string, name: string) => {
+    setNames(previous => previous[id] === name ? previous : { ...previous, [id]: name });
+  }, []);
+  const seen = new Map<string, number>();
+  for (const name of Object.values(names)) seen.set(name, (seen.get(name) ?? 0) + 1);
+  const chip = (key: string, testID: string, label: string, value: WorkspaceFilter, isSelected: boolean) =>
+    <Pressable key={key} testID={testID} accessibilityRole="button" accessibilityState={{ selected: isSelected }}
       onPress={() => onSelect(value)} style={{
-        minHeight: 36, paddingHorizontal: 12, justifyContent: "center", borderRadius: 18, flexShrink: 0,
+        minHeight: 44, paddingHorizontal: 12, justifyContent: "center", borderRadius: 22, flexShrink: 0,
         backgroundColor: isSelected ? tokens.accentBg : tokens.surface1,
       }}>
       <Text numberOfLines={1} style={{ color: isSelected ? tokens.accent : tokens.foreground,
@@ -358,23 +378,32 @@ function WorkspaceChips({ groups, total, selected, hostId, t, tokens, onSelect }
   return <ScrollView horizontal testID="answer-queue-workspace-chips" accessibilityLabel={t("answerQueue.filterWorkspaces")}
     showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0 }}
     contentContainerStyle={{ flexDirection: "row", gap: 6 }}>
-    {chip("answer-queue-filter-all", t("answerQueue.filterAll", { count: total }), null, selected === null)}
-    {groups.map(group => <WorkspaceChip key={group.id || "other"} group={group} selected={selected === group.id}
+    {chip("all", "answer-queue-filter-all", t("answerQueue.filterAll", { count: total }), null, selected === null)}
+    {groups.map(group => <WorkspaceChip key={group.id ? `workspace:${group.id}` : "other"} group={group} selected={selected === group.id}
+      duplicate={(seen.get(names[group.id] ?? "") ?? 0) > 1} onName={reportName}
       hostId={hostId} t={t} tokens={tokens} chip={chip} />)}
   </ScrollView>;
 }
 
-function WorkspaceChip({ group, selected, hostId, t, tokens, chip }: {
+function WorkspaceChip({ group, selected, duplicate, onName, hostId, t, tokens, chip }: {
   group: WorkspaceGroup;
   selected: boolean;
+  duplicate: boolean;
+  onName(id: string, name: string): void;
   hostId: string;
   t: Translate;
   tokens: ExtendedThemeTokens;
-  chip(key: string, label: string, value: WorkspaceFilter, isSelected: boolean): React.ReactElement;
+  chip(key: string, testID: string, label: string, value: WorkspaceFilter, isSelected: boolean): React.ReactElement;
 }) {
-  const title = useWorkspaceTitle(hostId, group.id);
-  const name = group.id ? title?.trim() || t("answerQueue.untitledWorkspace") : t("answerQueue.filterOther");
-  return chip(`answer-queue-filter-${group.id || "other"}`, t("answerQueue.filterChip", { name, count: group.rows.length }), group.id, selected);
+  const identity = useWorkspaceIdentity(hostId, group.id);
+  const base = group.id ? identity.title?.trim() || t("answerQueue.untitledWorkspace") : t("answerQueue.filterOther");
+  // Report the base name, not the suffixed label: a suffix must not change what counts as a duplicate.
+  React.useEffect(() => { onName(group.id, base); }, [group.id, base, onName]);
+  const suffix = duplicate ? directoryTail(identity.directory) || (group.id ? group.id.slice(-6) : "") : "";
+  const name = suffix ? t("answerQueue.filterSameName", { name: base, suffix }) : base;
+  const testID = group.id ? `answer-queue-filter-workspace-${group.id}` : "answer-queue-filter-other";
+  return chip(group.id ? `workspace:${group.id}` : "other", testID,
+    t("answerQueue.filterChip", { name, count: group.rows.length }), group.id, selected);
 }
 
 function WorkspaceEmpty({ hostId, workspaceId, t, tokens, onSeeAll }: {

@@ -9,6 +9,7 @@
     "hideList": "回答待ち（{{count}}）▴",
     "filterAll": "すべて {{count}}",
     "filterChip": "{{name}} {{count}}",
+    "filterSameName": "{{name}} · {{suffix}}",
     "filterOther": "その他",
     "filterWorkspaces": "ワークスペースで絞り込む",
     "untitledWorkspace": "名称未設定のワークスペース",

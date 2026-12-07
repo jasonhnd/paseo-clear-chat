@@ -57,7 +57,7 @@ function fixture(t, options = {}) {
   const h = createToolHarness(platform, {
     locale: "en",
     width: options.width ?? 325,
-    workspaces,
+    workspaces: options.workspaces ?? workspaces,
     paseo: { agents },
     historyRpc: {
       async unanswered() {
@@ -127,8 +127,21 @@ test("workspace chips appear only when the queue spans more than one workspace",
   await multi.settle();
   assert.ok(multi.one("answer-queue-workspace-chips"));
   assert.equal(multi.text("answer-queue-filter-all"), "All 3");
-  assert.equal(multi.text("answer-queue-filter-wks-a"), "Alpha 2");
-  assert.equal(multi.text("answer-queue-filter-wks-b"), "Beta 1");
+  assert.equal(multi.text("answer-queue-filter-workspace-wks-a"), "Alpha 2");
+  assert.equal(multi.text("answer-queue-filter-workspace-wks-b"), "Beta 1");
+  assert.equal(multi.one("answer-queue-filter-all").props.style.minHeight, 44, "chips reach the screen's 44 touch height");
+  assert.equal(multi.one("answer-queue-filter-workspace-wks-a").props.style.minHeight, 44);
+});
+
+test("same-name workspaces are told apart by their directory tail", async t => {
+  const sameNames = new Map([
+    [JSON.stringify(["host", WS_A]), { title: "Alpha", directory: "/work/one/alpha" }],
+    [JSON.stringify(["host", WS_B]), { title: "Alpha", directory: "/work/two/beta" }],
+  ]);
+  const q = fixture(t, { workspaces: sameNames, rows: [row("a1", A1, WS_A), row("b1", B1, WS_B)] });
+  await q.settle();
+  assert.equal(q.text("answer-queue-filter-workspace-wks-a"), "Alpha · alpha 1");
+  assert.equal(q.text("answer-queue-filter-workspace-wks-b"), "Alpha · beta 1");
 });
 
 test("a chip limits the list, the next card and the counts to its workspace", async t => {
@@ -138,14 +151,14 @@ test("a chip limits the list, the next card and the counts to its workspace", as
   assert.equal(q.text("answer-queue-filter-all"), "All 4");
   assert.match(q.h.text(q.one("option-send")), /a1 conversation/);
 
-  q.press("answer-queue-filter-wks-a");
+  q.press("answer-queue-filter-workspace-wks-a");
   await q.settle();
   assert.deepEqual(q.rowTitles(), ["a1 conversation", "a2 conversation"]);
-  assert.equal(q.text("answer-queue-filter-wks-a"), "Alpha 2");
+  assert.equal(q.text("answer-queue-filter-workspace-wks-a"), "Alpha 2");
   assert.equal(q.text("answer-queue-filter-all"), "All 4");
   assert.match(q.h.text(q.one("option-send")), /a1 conversation/, "the current card belongs to the filter and stays");
 
-  q.press("answer-queue-filter-wks-b");
+  q.press("answer-queue-filter-workspace-wks-b");
   await q.settle();
   assert.deepEqual(q.rowTitles(), ["b1 conversation"]);
   assert.match(q.h.text(q.one("option-send")), /b1 conversation/, "another workspace selects its next card");
@@ -160,7 +173,7 @@ test("sending a card lowers its workspace count and advances inside the workspac
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
   const q = fixture(t, { rows: [row("a1", A1, WS_A), row("a2", A2, WS_A), row("b1", B1, WS_B)] });
   await q.settle();
-  q.press("answer-queue-filter-wks-a");
+  q.press("answer-queue-filter-workspace-wks-a");
   await q.settle();
   q.press("option-row-A");
   q.press("option-send");
@@ -168,14 +181,14 @@ test("sending a card lowers its workspace count and advances inside the workspac
   t.mock.timers.tick(1_500);
   await q.settle();
   assert.deepEqual(q.sends, [["a1", "1A"]]);
-  assert.equal(q.text("answer-queue-filter-wks-a"), "Alpha 1");
+  assert.equal(q.text("answer-queue-filter-workspace-wks-a"), "Alpha 1");
   assert.match(q.h.text(q.one("option-send")), /a2 conversation/);
   q.press("option-row-A");
   q.press("option-send");
   await q.settle();
   t.mock.timers.tick(1_500);
   await q.settle();
-  assert.equal(q.text("answer-queue-filter-wks-a"), "Alpha 0");
+  assert.equal(q.text("answer-queue-filter-workspace-wks-a"), "Alpha 0");
   assert.equal(q.text("answer-queue-workspace-empty"), "Alpha has nothing waiting.");
   q.press("answer-queue-see-all");
   await q.settle();
@@ -191,7 +204,7 @@ test("rows without a workspace group under Other and child rows use the parent w
   ] });
   await q.settle();
   assert.equal(q.text("answer-queue-filter-all"), "All 3");
-  assert.equal(q.text("answer-queue-filter-wks-a"), "Alpha 1", "a child row groups by its parent workspace");
+  assert.equal(q.text("answer-queue-filter-workspace-wks-a"), "Alpha 1", "a child row groups by its parent workspace");
   assert.equal(q.text("answer-queue-filter-other"), "Other 2");
   assert.equal(q.text("answer-queue-workspace-chips").includes("Beta"), false, "a child's own workspace never splits the parent project");
   q.press("answer-queue-filter-other");
@@ -202,7 +215,7 @@ test("rows without a workspace group under Other and child rows use the parent w
 test("J and K stay inside the filtered workspace", async t => {
   const q = fixture(t, { platform: "web", compact: false, rows: [row("a1", A1, WS_A), row("b1", B1, WS_B), row("a2", A2, WS_A)] });
   await q.settle();
-  q.press("answer-queue-filter-wks-a");
+  q.press("answer-queue-filter-workspace-wks-a");
   await q.settle();
   assert.equal(q.key("j"), true);
   await q.settle();
@@ -222,7 +235,7 @@ test("restart after a filter only revisits that workspace's skipped rows", async
   await q.settle();
   q.press("answer-queue-skip");
   await q.settle();
-  q.press("answer-queue-filter-wks-a");
+  q.press("answer-queue-filter-workspace-wks-a");
   await q.settle();
   assert.deepEqual(q.rowTitles(), ["a2 conversation", "a1 conversation"]);
   q.press("answer-queue-skip");
@@ -244,7 +257,7 @@ test("a card counting down is not hidden when the filter changes", async t => {
   q.press("option-send");
   await q.settle();
   assert.ok(q.one("option-hold-send"), "the send is counting down");
-  q.press("answer-queue-filter-wks-b");
+  q.press("answer-queue-filter-workspace-wks-b");
   await q.settle();
   assert.deepEqual(q.rowTitles(), ["b1 conversation"]);
   assert.ok(q.one("option-card"), "the counting-down card stays on screen");
@@ -260,19 +273,19 @@ test("a card counting down is not hidden when the filter changes", async t => {
 test("dismissing a card lowers its workspace chip count", async t => {
   const q = fixture(t, { rows: [row("a1", A1, WS_A), row("b1", B1, WS_B), row("b2", B2, WS_B)] });
   await q.settle();
-  assert.equal(q.text("answer-queue-filter-wks-b"), "Beta 2");
+  assert.equal(q.text("answer-queue-filter-workspace-wks-b"), "Beta 2");
   q.pick(1);
   await q.settle();
   q.press("option-dismiss");
   q.press("option-dismiss-yes");
   await q.settle();
-  assert.equal(q.text("answer-queue-filter-wks-b"), "Beta 1");
+  assert.equal(q.text("answer-queue-filter-workspace-wks-b"), "Beta 1");
 });
 
 test("the workspace filter is not remembered after the queue is reopened", async t => {
   const q = fixture(t, { rows: [row("a1", A1, WS_A), row("b1", B1, WS_B)] });
   await q.settle();
-  q.press("answer-queue-filter-wks-a");
+  q.press("answer-queue-filter-workspace-wks-a");
   await q.settle();
   assert.deepEqual(q.rowTitles(), ["a1 conversation"]);
   q.h.unmount();

@@ -9,6 +9,7 @@
     "hideList": "Waiting ({{count}}) ▴",
     "filterAll": "All {{count}}",
     "filterChip": "{{name}} {{count}}",
+    "filterSameName": "{{name}} · {{suffix}}",
     "filterOther": "Other",
     "filterWorkspaces": "Filter by workspace",
     "untitledWorkspace": "Untitled workspace",
