@@ -17,6 +17,7 @@ import {
 import { useEnhancerPreferences } from "../preferences";
 import type { Translate } from "../translation";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
+import { cachedOptionPreviewText, retainOptionPreviewKeys } from "../../shared/option-preview";
 import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { OptionCard, cardOverlayIsOpen } from "./option-card";
@@ -486,6 +487,19 @@ function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pic
   const listRef = React.useRef<ScrollView | null>(null);
   const viewport = React.useRef({ height: 0, offset: 0 });
   const positions = React.useRef(new Map<string, { y: number; height: number }>());
+  // Parse each reply once per row key and keep the result; the draw below only reads this
+  // map. A list refresh keeps the rows still present and drops the keys that left.
+  const optionPreviews = React.useMemo(() => {
+    const found = new Map<string, string | null>();
+    const keys: string[] = [];
+    for (const row of rows) {
+      const key = rowKey(row);
+      keys.push(key);
+      found.set(key, cachedOptionPreviewText(key, row.replyText));
+    }
+    retainOptionPreviewKeys(keys);
+    return found;
+  }, [rows]);
   React.useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 60_000);
     return () => clearInterval(timer);
@@ -511,6 +525,7 @@ function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pic
     {rows.map(row => {
       const key = rowKey(row);
       return <QueueRow key={key} row={row} title={titleFor(row)} hostId={hostId} selected={key === activeKey}
+        optionPreview={optionPreviews.get(key) ?? null}
         disabled={disabled} now={now} tokens={tokens} t={t} onPress={() => pick(row)}
         onLayout={event => {
           positions.current.set(key, event.nativeEvent.layout);
@@ -520,11 +535,12 @@ function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pic
   </ScrollView>;
 }
 
-function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPress, onLayout }: {
+function QueueRow({ row, title, hostId, selected, optionPreview, disabled, now, t, tokens, onPress, onLayout }: {
   row: UnansweredQuestionRow;
   title: string;
   hostId: string;
   selected: boolean;
+  optionPreview: string | null;
   disabled: boolean;
   now: number;
   t: Translate;
@@ -542,6 +558,9 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
       : id && workspaceTitle?.trim(),
     plainCardText(row.firstQuestionTitle).trim(),
   ].filter(Boolean).join(" · ");
+  // The preview rides at the end of the same line, so a narrow window cuts it first and
+  // keeps the title and the wait time above.
+  const detailLine = [detail, optionPreview].filter(Boolean).join(" · ");
   const count = row.questionCount === 1 ? t("myMessages.unanswered.questionsOne")
     : t("myMessages.unanswered.questions", { count: row.questionCount });
   // A stopped agent still waits here; the row says so instead of looking like an ordinary
@@ -552,7 +571,7 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
   const summary = [count, formatWaitText(t, row.askedAt, now, true), stopWord].filter(Boolean).join(" · ");
   const muted = { color: tokens.foregroundMuted, fontSize: tokens.fs(13), fontFamily: tokens.fontUi };
   return <Pressable testID="answer-queue-row" accessibilityRole="button" accessibilityState={{ selected, disabled }}
-    accessibilityLabel={[title, summary, detail].filter(Boolean).join(", ")}
+    accessibilityLabel={[title, summary, detailLine].filter(Boolean).join(", ")}
     disabled={disabled} onPress={onPress} onLayout={onLayout}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     style={({ pressed }) => ({ ...touch, paddingVertical: 4, borderRadius: 8,
@@ -563,7 +582,7 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
         fontWeight: selected ? "700" : "400" }} numberOfLines={1}>{title}</Text>
       <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{summary}</Text>
     </View>
-    {detail ? <Text style={muted} numberOfLines={1}>{detail}</Text> : null}
+    {detailLine ? <Text testID="answer-queue-row-detail" style={muted} numberOfLines={1}>{detailLine}</Text> : null}
   </Pressable>;
 }
 
