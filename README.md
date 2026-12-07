@@ -13,13 +13,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.3.2"><img alt="Version 0.19.3.2" src="https://img.shields.io/badge/version-0.19.3.2-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.3.3"><img alt="Version 0.19.3.3" src="https://img.shields.io/badge/version-0.19.3.3-blue"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="https://paseo.sh"><img alt="Paseo 0.18.0 or later, new checks tested on Paseo 0.19.3" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20new%20checks%20tested%200.19.3-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.2
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.3
 ```
 
 <p align="center">Needs Paseo 0.18.0 or later. Clear Chat adds the answer card and the review screens; it does not redraw the conversation.</p>
@@ -33,7 +33,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.2
 ## Install
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.2
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.3
 ```
 
 1. In Paseo, open **Settings → Plugins → Clear Chat**. The first card is **Answer card**, and the answer card is on by default.
@@ -43,7 +43,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.2
 To update later, with settings and data kept:
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.3.2 --yes
+paseo plugin update clear-chat --ref v0.19.3.3 --yes
 ```
 
 Older Paseo versions, a rollback and upgrading from Beautiful Chat are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#install).
@@ -99,6 +99,12 @@ The questions above the options are numbered steps: up to three show **Q1 Q2 Q3*
 When the reply has text, **Read this turn's reply** sits beside the grey context lines, or in the card header when those lines are not shown. It opens a read-only window with the whole reply as it was written — the paragraphs before and after the questions included — and a close control; the card, its answers and its draft stay behind it. A newer reply, or a card that goes away, closes the window, and the window never selects an option or sends anything.
 
 <img width="800" alt="The read-only “This turn's reply” window with the whole reply, both questions and a single Close control." src="docs/images/readme/r1314-turn-reply.png">
+
+### Files and commands behind this turn
+
+The grey **This turn: 5 tool calls · 3 files edited** line above the question is a button. It opens a read-only panel: **Files** lists the files the turn changed, with `+3 −1` when the diff has countable hunks and the path alone when it did not, and a line counting the files it read; **Commands** lists each command by its first line and its exit code, so a failure reads `exit 7` in the warning colour. Command output is never shown. Before a command reaches the panel or **Copy summary**, a key's value becomes `***` and a home directory becomes `~/`. In the web client, closing the panel puts the keyboard back on that line, so a letter answers without another click. On a narrow window the line shortens to **3 files · 2 commands** and opens the same panel. A card opened in the Answer queue carries this line too, under **Your last message: …**.
+
+<img width="800" alt="The read-only “This turn” panel: three files, two with +3 −1 and +2 −1 and one with its path only, then two commands with exit 0 and exit 7 in red, and a Copy summary button." src="docs/images/readme/0.19.3.3-turn-details.png">
 
 ### A click stays on this question
 
@@ -194,6 +200,12 @@ A notification whose conversation is in its undo hold or is already sending stil
 
 <img width="800" alt="The Answer queue: each waiting row shows the conversation, question count, wait, workspace and the first question in plain words, above the selected card." src="docs/images/readme/r78-answer-queue.png">
 
+### One workspace at a time in the Answer queue
+
+When more than one workspace has a waiting card, a row of buttons above the queue reads **All 5**, **Alpha 2**, **Beta 2**, **Detail 1**. The numbers count conversations, not questions: a conversation with three questions counts once. Choosing one narrows the list to that workspace; a card you send or dismiss there takes its row out and the numbers drop at once, while **Skip for now** leaves them alone. A card that is counting down or already sending is not hidden when you switch, and leaving the queue and opening it again starts on **All**. A notification that names a conversation in another workspace brings the queue back to **All** so that card is shown. Two workspaces with the same name are told apart by the last part of their folder.
+
+<img width="800" alt="The Answer queue with the buttons All 5, Alpha 2, Beta 2 and Detail 1 above five waiting rows." src="docs/images/readme/0.19.3.3-queue-workspaces.png">
+
 ### Let the agent check past decisions
 
 With **Let the AI look up what this project already decided** on (the default), an agent gets one read-only tool that answers from Clear Chat's own decision ledger for this project, within the last 90 days by default. It returns letters and option text, never your notes or raw messages, and writes nothing to your project folders.
@@ -245,9 +257,15 @@ Under **Only decisions**, press **This week** for the decisions of the local Mon
 
 ### Question notifications and reminders
 
-When a reply is waiting, Paseo can send one notification that names the conversation and shows up to three options from its first question, as in **2 questions · Which rollout? · A Full · B 10% · C 1%**. If it is still waiting 30 minutes later, one reminder follows, with an optional second at two hours; both carry the same option preview. **Quiet hours** hold reminders at night, and **No more reminders today** on a waiting row stops them for that workspace.
+When a reply is waiting, Paseo can send one notification that names the conversation and shows up to three options from its first question, as in **2 questions · Which rollout? · A Full · B 10% · C 1%**. If it is still waiting 30 minutes later, one reminder follows, with an optional second at two hours; both carry the same option preview. **Quiet hours** hold reminders at night, and **No more reminders today** on a waiting row stops them for that reply or for its whole workspace.
 
 <img width="800" alt="The notification and reminder settings" src="docs/images/readme/settings.png">
+
+### Turn off reminders for one reply
+
+**No more reminders today** on a waiting row asks first: it opens **Only this one**, the first and default choice, and **Whole workspace**, which behaves as earlier releases did. **Only this one** stops the reminders for that reply until local midnight; the last choice you make wins, so choosing **Whole workspace** and then **Only this one** narrows the mute to that row, and the row returns to its wait order. The row then reads **No more reminders for this reply today** or **No more reminders for this workspace today**. The reply is recognised by its conversation, its own text, and the last user message it answered, so a Paseo restart keeps the mute and a newer reply in the same conversation is reminded normally. The first notification for a new question is unchanged, in timing and in wording.
+
+<img width="800" alt="A waiting row opened into the reminder menu: Only this one with its hint highlighted above Whole workspace." src="docs/images/readme/0.19.3.3-reminder-one.png">
 
 ### Answer while the agent is still working
 
@@ -401,8 +419,14 @@ Everything is in **Settings → Plugins → Clear Chat**. The first switch is **
 - **The decision filter needs two characters.** It matches this conversation's question and option text only, does not search the rest of **What I said**, and does not jump to a message.
 - **The waiting order needs to know the current conversation.** When the page cannot tell which conversation is in front, only silenced workspaces move to the end; they stay in the list and in the counts. On Paseo 0.19.2 only the silenced-workspace half was checked; the current-workspace-first half could not be, because the web client cannot identify the current conversation.
 - **The approval hint appears once, and only while notifications are off.** A host question row never carries it, so a list with only questions waiting shows no line; the sentence opens settings only when the host exposes that.
+- **Command masking follows rules, not the shell.** A value is masked when its name is a known secret name such as `KEY`, `TOKEN` or `PASSWORD`, a known flag such as `--token` or `-u`, a `Name: value` header, or a URL parameter with one of those names. A form outside those rules can still reach the panel and **Copy summary**, for example `--proxy-user`, a password written after `-p`, credentials in a URL that has no user name, or a second level of escaped quoting inside `sh -c`. A command shows its first line only, cut at 120 characters, and a file whose diff the host cut shows its path without `+n −m`.
+- **The turn panel describes one page of the timeline.** A turn longer than the page the card read starts where the page starts, so its list can be incomplete, and a file changed without a diff is listed by path only. The panel lists at most 12 files and 8 commands, with a count for the rest.
+- **The two context lines can start above the card in a full Answer queue.** Opening a card in a long queue scrolls to the first option, and **Your last message** and **This turn** sit just above that point; the lines are there and open normally once you scroll up.
+- **Only this one follows the reply's own text.** A reply the host rewrites in place counts as a new reply, so the reminder can come back. Two clients in different time zones can disagree about when the day ends, and a client on an older release that saves any setting drops the single-reply mutes it cannot read.
+- **The workspace buttons count conversations.** A conversation with several questions counts once, and two workspaces with the same name and the same last folder segment still read the same.
 - **What earlier releases' checks covered.** They ran in the web interface of an isolated Paseo 0.19.1 daemon, in English, with a synthetic agent that used no model and no network, at 1440×900. They covered a diff fence and a four-row table on the card, including a block that scrolls sideways and the `+` and `-` colours; **Add a note** and **Change answer** after the undo window, each as a second message with the first one unchanged; the answered card at full opacity, with its read-only options named and marked as selected for a screen reader; the save warning after a failed settings write, with **Send** still usable; a pinned sentence appearing on another conversation's card, **Select** selecting without sending, and a short option not pinnable; the queue opening on the first option, **J** moving to the next card with focus on its options, and the dock not taking focus from the message box; **Question waiting for an answer** with only **Open conversation** and no second plugin notification for a question; the **Decided here** filter matching a question and an option text, **No matching decisions** and a one-character filter; and a silenced workspace moving to the end while its row and the counts stayed. Not checked on that page: **This conversation is also waiting for you** on the card, because a pending question keeps the turn running and the card hidden; the workspace-you-are-looking-at order, because **What I said** cannot see the current conversation in the web client; **This draft could not be read back. Please choose again.**, which was checked only by a component test; the approval hint after the change that keeps it off question rows, where a reading showed it under the first tool approval and no line at all when only a question was waiting; the desktop app; a phone; Paseo 0.18.x; and a real agent provider. Five checks passed on Paseo 0.19.2: sending from the card, sending Other text, queueing from both the card and the Answer queue screen during a running turn, inserting a saved reply and closing the panel, and seeing Send at 390×844. On Paseo 0.19.2 the same web interface was used again: eight of the ten changes passed; the approval-kind check covered tool and question requests only, and plan and mode requests were not produced; the waiting-order change passed for silenced workspaces only, while the current-workspace-first half was not checked because the web client cannot identify the current conversation; the save-warning / unreadable-draft change was not verified on the real page because it needs a failed settings write or a malformed draft and the run did not create either without changing the plugin or the host; and the queue fix passed. On Paseo 0.19.3 the same web interface was used again: the plugin loaded and ran with no error, the five items re-checked on Paseo 0.19.2 passed again, and eight of the ten changes added later passed; the approval-kind check covered tool requests only, because a question request could not be produced on that host, and plan and mode requests were not produced; the waiting-order change passed for silenced workspaces only, while the current-workspace-first half was not checked because the web client cannot identify the current conversation; the save-warning / unreadable-draft change was not verified on the real page for the same reason as before; and the queue fix passed. A finished sub-agent left an **Agent finished** entry in the parent conversation rather than a message from the user, and, in this web-timeline check, **What I said** did not list it as one. Not checked on Paseo 0.19.3: queueing while such a notice is in the conversation, a sub-agent's approval under its parent, whether **What I said** keeps it out when it reads a Hermes conversation's own history, the desktop app and a phone.
-- **What the 0.19.3.2 checks covered.** The six changes were checked in the same kind of web interface, in English, with a synthetic agent that used no model and no network: on isolated Paseo 0.19.3 the send line before and during the hold, a note typed and kept across a reload, a change of answer that carried it, a queued send that delivered it, unanswering a question, **Titles only** at 1440×900 and 390×844, the reply window and the dismissal confirmation; on Paseo 0.19.2 the send line, the reply window and the dismissal confirmation. Not checked for 0.19.3.2: the host reading the queue and not finding the entry, a slow queue read after a reload that can briefly show **The last send may not have gone through.**, two devices on one card, a reply replaced at the same turn while the reply window is open, the desktop app, a phone, Paseo 0.18.x and a real agent provider.
+- **What the previous release's checks covered.** The six changes were checked in the same kind of web interface, in English, with a synthetic agent that used no model and no network: on isolated Paseo 0.19.3 the send line before and during the hold, a note typed and kept across a reload, a change of answer that carried it, a queued send that delivered it, unanswering a question, **Titles only** at 1440×900 and 390×844, the reply window and the dismissal confirmation; on Paseo 0.19.2 the send line, the reply window and the dismissal confirmation. Not checked for that release: the host reading the queue and not finding the entry, a slow queue read after a reload that can briefly show **The last send may not have gone through.**, two devices on one card, a reply replaced at the same turn while the reply window is open, the desktop app, a phone, Paseo 0.18.x and a real agent provider.
+- **What the 0.19.3.3 checks covered.** The three changes were checked in the web interface of an isolated Paseo 0.19.3 daemon, in English, with a synthetic agent that used no model and no network: the turn panel at 1440×900 and 390×844, with a file that carried no diff, a failed command, and a key's value and a home path that were masked; the reminder menu, both choices, the narrowing and a daemon restart; and the queue buttons at 1440×900 and 390×844, including a send inside a filter, a countdown while switching, a reopening, and a chip row that scrolls sideways on a narrow window. Not checked: a notification from another workspace (covered by a component test, not the real page); a real `write` tool call, which that host cannot produce, so a file without a diff was used for the same path-only row; whether the 30-minute and 2-hour reminders actually arrive; the desktop app; a phone; Paseo 0.18.x; a real agent provider; and two clients in different time zones. The turn panel, the reminder menu and the queue buttons were checked in the first pass. The queue card's two context lines and the focus return were added later and checked on the final build; the first pass was not repeated on that build.
 
 More known limitations, including what this version's checks did not cover, are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#known-limitations).
 
