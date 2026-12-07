@@ -1,4 +1,4 @@
-import { choiceLetters, escapeCustomContent, formatOptionAnswer, questionNumber, type OptionChoice, type OptionQuestion, type OptionQuestionSet } from './option-questions';
+import { choiceLetters, escapeCustomContent, formatOptionAnswer, noteSuffix, questionNumber, type OptionChoice, type OptionQuestion, type OptionQuestionSet } from './option-questions';
 
 export type ConfirmedOptionAnswer =
   | ({ kind: 'option' } & OptionChoice)
@@ -21,9 +21,9 @@ export function formatCustomAnswers(
   legacyIdentifiers = false,
 ): FormattedCustomAnswers | null {
   const tokens: string[] = [];
+  const written: string[] = [];
   const blocks: string[] = [];
   const ordinary: Record<number, OptionChoice> = {};
-  let hasOrdinaryNote = false;
 
   for (let index = 0; index < set.questions.length; index++) {
     const question = set.questions[index]!;
@@ -35,22 +35,22 @@ export function formatCustomAnswers(
     if (answer.kind === 'option') {
       if (!letters.length || letters.some(letter => !question.options.some(option => option.letter === letter))) return null;
       ordinary[index] = { letter: letters.join(','), ...(answer.note ? { note: answer.note } : {}) };
-      if (answer.note?.trim()) hasOrdinaryNote = true;
+      // A written body for another question does not take the note away from this one:
+      // the header carries it, exactly as a partial send already writes `1B (note) 2C`.
+      tokens.push(token);
+      written.push(`${token}${noteSuffix(answer.note)}`);
     } else if (answer.kind === 'custom') {
       if (answer.letter !== customAnswerLetter(question) || typeof answer.content !== 'string' || !answer.content.trim()) return null;
       blocks.push(`${token}：\n${escapeCustomContent(answer.content)}`);
+      tokens.push(token);
+      written.push(token);
     } else {
       return null;
     }
-    tokens.push(token);
   }
 
   const answerIndex = tokens.join(' ');
-  if (blocks.length) {
-    // The custom-message layout has no representation for ordinary notes.
-    if (hasOrdinaryNote) return null;
-    return { index: answerIndex, message: `${answerIndex}\n\n${blocks.join('\n\n')}` };
-  }
+  if (blocks.length) return { index: answerIndex, message: `${written.join(' ')}\n\n${blocks.join('\n\n')}` };
   const message = formatOptionAnswer(set, ordinary, legacyIdentifiers);
   return message === null ? null : { index: answerIndex, message };
 }

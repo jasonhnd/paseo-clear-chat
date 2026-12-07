@@ -98,7 +98,22 @@ function createToolHarness(platform = "ios", options = {}) {
       // test cannot tell a subscribed component from one that never subscribed. Only suites
       // that opt in get this; other suites redraw explicitly and rely on that cadence. The
       // opt-in is per suite, not per store: every external store in that suite redraws.
-      if (frame) react.useEffect(() => subscribe(options.storeRedraw ? () => redrawFromStore() : noop), [subscribe]);
+      // `snapshotRedraw` narrows that to React's own rule: a store notification re-renders
+      // only when this hook's snapshot actually changed, so a suite can tell a component
+      // that subscribed to a new value from one that merely re-renders on any notification.
+      if (frame) {
+        if (options.snapshotRedraw) {
+          const seen = frame.values[next(() => ({ value: getSnapshot() }))];
+          react.useEffect(() => subscribe(() => {
+            const value = getSnapshot();
+            if (Object.is(value, seen.value)) return;
+            seen.value = value;
+            redrawFromStore();
+          }), [subscribe]);
+        } else {
+          react.useEffect(() => subscribe(options.storeRedraw ? () => redrawFromStore() : noop), [subscribe]);
+        }
+      }
       const rendered = getSnapshot();
       // React re-reads the snapshot after every commit and compares by identity: a new object
       // each call re-renders forever (React error #185). Fail here instead of hiding it.
@@ -315,6 +330,7 @@ function createToolHarness(platform = "ios", options = {}) {
         copyText: async text => { copies.push(text); await options.copyText?.(text); },
         useToast: () => ({ show: message => toasts.push(message), error: message => toasts.push(message) }),
         Modal: Object.assign(props => props.open ? jsx("SDK.Modal", props) : null, { Content: "Modal.Content" }),
+        Markdown: ({ children }) => jsx("Text", { testID: "sdk-markdown", children }),
         FlatList: ({ data, renderItem, keyExtractor, ...props }) => jsx("SDK.FlatList", {
           ...props,
           children: (data ?? []).map((item, index) => renderItem?.({ item, index, separators: {} })),

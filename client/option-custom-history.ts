@@ -1,5 +1,6 @@
+import { readAnswerHeader } from '../shared/answer-text';
 import { customAnswerLetter, formatCustomAnswers, type ConfirmedOptionAnswer } from './option-custom-answer';
-import { choiceLetters, formatPartialAnswers, questionNumber, unescapeCustomContent, unescapeNote, type OptionQuestionSet } from './option-questions';
+import { choiceLetters, formatPartialAnswers, questionNumber, unescapeCustomContent, type OptionQuestionSet } from './option-questions';
 
 /**
  * Decode a formatter message into question-indexed ConfirmedOptionAnswer values.
@@ -15,37 +16,40 @@ export function parseCustomAnswerHistory(
     ?? parsePartialHistory(set, message, false) ?? parsePartialHistory(set, message, true);
 }
 
+/** The identifiers each question's token must carry, or null when they cannot be told apart. */
+function messageIdentifiers(set: OptionQuestionSet, legacyIdentifiers: boolean): string[] | null {
+  const identifiers = set.questions.map((question, index) =>
+    String(legacyIdentifiers ? question.number ?? '' : questionNumber(set, index)));
+  for (const identifier of identifiers) if (!/^(?:[0-9]+|[A-Z][0-9]+)?$/.test(identifier)) return null;
+  return new Set(identifiers).size === identifiers.length ? identifiers : null;
+}
+
 function parseHistory(set: OptionQuestionSet, message: string, legacyIdentifiers: boolean): Record<number, ConfirmedOptionAnswer> | null {
   const separator = message.indexOf('\n\n');
   if (separator < 0) return null;
-  const tokens = message.slice(0, separator).split(' ');
-  if (tokens.length !== set.questions.length) return null;
+  const tokens = readAnswerHeader(message.slice(0, separator));
+  if (!tokens || tokens.length !== set.questions.length) return null;
+  const identifiers = messageIdentifiers(set, legacyIdentifiers);
+  if (!identifiers) return null;
 
   const answers: Record<number, ConfirmedOptionAnswer> = {};
-  const identifiers = new Set<string>();
-  const possibleTokens = new Set<string>();
   const custom: { index: number; token: string; letter: string }[] = [];
   for (let index = 0; index < set.questions.length; index++) {
     const question = set.questions[index]!;
-    const identifier = String(legacyIdentifiers ? question.number ?? '' : questionNumber(set, index));
-    if (!/^(?:[0-9]+|[A-Z][0-9]+)?$/.test(identifier) || identifiers.has(identifier)) return null;
-    identifiers.add(identifier);
+    const identifier = identifiers[index]!;
     const letters = question.options.map(option => option.letter);
     if (!letters.length || letters.some((letter, i) => !/^[A-H]$/.test(letter) || (i > 0 && letter <= letters[i - 1]!))) return null;
     const synthetic = customAnswerLetter(question);
-    for (const letter of [...letters, synthetic]) {
-      const candidate = identifier + letter;
-      if (possibleTokens.has(candidate)) return null;
-      possibleTokens.add(candidate);
-    }
     const token = tokens[index]!;
-    const letter = token.slice(identifier.length);
-    if (token !== identifier + letter) return null;
-    const chosen = choiceLetters(letter);
-    if (chosen.length && chosen.join(',') === letter && chosen.every(candidate => letters.includes(candidate))) {
-      answers[index] = { kind: 'option', letter: chosen.join(',') };
-    } else if (letter === synthetic) custom.push({ index, token, letter });
-    else return null;
+    if (token.identifier !== identifier) return null;
+    const chosen = token.letters;
+    if (new Set(chosen).size !== chosen.length) return null;
+    const label = `${identifier}${chosen.join(',')}`;
+    if (chosen.every(candidate => letters.includes(candidate))) {
+      answers[index] = { kind: 'option', letter: chosen.join(','), ...(token.note ? { note: token.note } : {}) };
+    } else if (chosen.length === 1 && chosen[0] === synthetic && token.note === null) {
+      custom.push({ index, token: label, letter: synthetic });
+    } else return null;
   }
   if (!custom.length) return null;
 
@@ -71,53 +75,50 @@ function parseHistory(set: OptionQuestionSet, message: string, legacyIdentifiers
   return formatCustomAnswers(set, answers, legacyIdentifiers)?.message === message ? answers : null;
 }
 
-interface PartialTokenAnswer {
-  index: number;
-  letters: string[];
-  note: string | null;
-}
-
-/** Split a partial header on spaces outside a note's parentheses. */
-function splitPartialHeader(value: string): string[] | null {
-  const tokens: string[] = [];
-  let current = '';
-  let depth = 0;
-  for (let i = 0; i < value.length; i += 1) {
-    const char = value[i]!;
-    if (char === '\\' && i + 1 < value.length) {
-      current += char + value[i + 1]!;
-      i += 1;
+/**
+ * A partial send may carry a written answer: only some questions appear in the header,
+ * and their blocks follow. The full-layout decoder above requires one token per question,
+ * so this fallback decodes the subset by question number and accepts it only when
+ * `formatPartialAnswers` reproduces the message exactly.
+ */
+function parsePartialHistory(set: OptionQuestionSet, message: string, legacyIdentifiers: boolean): Record<number, ConfirmedOptionAnswer> | null {
+  const separator = message.indexOf('\n\n');
+  if (separator < 0) return null;
+  const tokens = readAnswerHeader(message.slice(0, separator));
+  if (!tokens || tokens.length > set.questions.length) return null;
+  const identifiers = messageIdentifiers(set, legacyIdentifiers);
+  if (!identifiers) return null;
+  const blocks = partialBlocks(message.slice(separator + 2));
+  if (!blocks) return null;
+  const answers: Record<number, ConfirmedOptionAnswer> = {};
+  const customKeys = new Set<string>();
+  for (const token of tokens) {
+    const index = identifiers.indexOf(token.identifier);
+    const question = index >= 0 ? set.questions[index]! : undefined;
+    if (!question || answers[index]) return null;
+    const letters = token.letters;
+    if (new Set(letters).size !== letters.length) return null;
+    const number = questionNumber(set, index);
+    if (letters.length === 1 && letters[0] === customAnswerLetter(question)) {
+      if (token.note !== null) return null;
+      const key = `${number}${letters[0]}`;
+      const content = blocks.get(key);
+      if (content === undefined) return null;
+      answers[index] = { kind: 'custom', letter: letters[0]!, content };
+      customKeys.add(key);
       continue;
     }
-    if (char === '(' || char === '（') depth += 1;
-    else if (char === ')' || char === '）') {
-      depth -= 1;
-      if (depth < 0) return null;
-    } else if ((char === ' ' || char === '\t') && depth === 0 && value[i + 1] !== '(' && value[i + 1] !== '（') {
-      if (current) tokens.push(current);
-      current = '';
-      continue;
-    }
-    current += char;
+    if (!letters.every(letter => question.options.some(option => option.letter === letter))) return null;
+    answers[index] = {
+      kind: 'option',
+      letter: letters.join(','),
+      ...(token.note !== null && token.note !== '' ? { note: token.note } : {}),
+    };
   }
-  if (depth !== 0) return null;
-  if (current) tokens.push(current);
-  return tokens.length ? tokens : null;
-}
-
-/** One `1A`, `2B,C` or `1B (note)` header token, with its question index. */
-function partialTokenAnswer(set: OptionQuestionSet, token: string, legacyIdentifiers: boolean): PartialTokenAnswer | null {
-  const identifiers = set.questions.map((question, index) => String(legacyIdentifiers ? question.number ?? '' : questionNumber(set, index)));
-  if (new Set(identifiers).size !== identifiers.length) return null;
-  const found: PartialTokenAnswer[] = [];
-  for (let index = 0; index < identifiers.length; index += 1) {
-    const identifier = identifiers[index]!;
-    if (!/^(?:[0-9]+|[A-Z][0-9]+)$/.test(identifier) || !token.startsWith(identifier)) continue;
-    const match = /^([A-IＡ-Ｉ](?:,[A-HＡ-Ｈ])*)(?: \(([\s\S]*)\))?$/.exec(token.slice(identifier.length));
-    if (!match) continue;
-    found.push({ index, letters: match[1]!.split(','), note: match[2] === undefined ? null : unescapeNote(match[2]) });
-  }
-  return found.length === 1 ? found[0]! : null;
+  for (const key of blocks.keys()) if (!customKeys.has(key)) return null;
+  // A header that already names every question belongs to the strict parser above.
+  if (Object.keys(answers).length === set.questions.length) return null;
+  return formatPartialAnswers(set, answers) === message ? answers : null;
 }
 
 /** One block body keyed by its marker, using the same labels the full parser rejects. */
@@ -137,47 +138,4 @@ function partialBlocks(body: string): Map<string, string> | null {
     blocks.set(token, content);
   }
   return blocks;
-}
-
-/**
- * A partial send may carry a written answer: only some questions appear in the header,
- * and their blocks follow. The full-layout decoder above requires one token per question,
- * so this fallback decodes the subset by question number and accepts it only when
- * `formatPartialAnswers` reproduces the message exactly.
- */
-function parsePartialHistory(set: OptionQuestionSet, message: string, legacyIdentifiers: boolean): Record<number, ConfirmedOptionAnswer> | null {
-  const separator = message.indexOf('\n\n');
-  if (separator < 0) return null;
-  const tokens = splitPartialHeader(message.slice(0, separator));
-  if (!tokens || tokens.length > set.questions.length) return null;
-  const blocks = partialBlocks(message.slice(separator + 2));
-  if (!blocks) return null;
-  const answers: Record<number, ConfirmedOptionAnswer> = {};
-  const customKeys = new Set<string>();
-  for (const token of tokens) {
-    const parsed = partialTokenAnswer(set, token, legacyIdentifiers);
-    if (!parsed || answers[parsed.index]) return null;
-    const question = set.questions[parsed.index]!;
-    const letters = parsed.letters;
-    if (new Set(letters).size !== letters.length) return null;
-    if (letters.length === 1 && letters[0] === customAnswerLetter(question)) {
-      if (parsed.note !== null) return null;
-      const key = `${questionNumber(set, parsed.index)}${letters[0]}`;
-      const content = blocks.get(key);
-      if (content === undefined) return null;
-      answers[parsed.index] = { kind: 'custom', letter: letters[0]!, content };
-      customKeys.add(key);
-      continue;
-    }
-    if (!letters.every(letter => question.options.some(option => option.letter === letter))) return null;
-    answers[parsed.index] = {
-      kind: 'option',
-      letter: letters.join(','),
-      ...(parsed.note !== null && parsed.note !== '' ? { note: parsed.note } : {}),
-    };
-  }
-  for (const key of blocks.keys()) if (!customKeys.has(key)) return null;
-  // A header that already names every question belongs to the strict parser above.
-  if (Object.keys(answers).length === set.questions.length) return null;
-  return formatPartialAnswers(set, answers) === message ? answers : null;
 }

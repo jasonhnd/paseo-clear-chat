@@ -135,6 +135,23 @@ test("answers without a multi-letter run keep main's ledger and card result", t 
       assert.ok(head.history, row.text);
       return;
     }
+    // A parenthetical note is now part of the token, so the card restores the letter and
+    // the note where main left the card blank. The ledger rows are unchanged. `eight` keeps
+    // main's blank card because `2B` names no question there.
+    const noteRow = row.card === "plain" ? {
+      "1A (keep (old) plan)": { choices: { 0: "A" }, notes: { 0: "keep (old) plan" } },
+      "1A (C:\\temp\\) 2B": { choices: { 0: "A", 1: "B" }, notes: { 0: "C:\\temp\\" } },
+      "1A (see C:\\temp) 2B": { choices: { 0: "A", 1: "B" }, notes: { 0: "see C:\\temp" } },
+    }[row.text] : undefined;
+    if (noteRow) {
+      assert.deepEqual(head.ledger, row.ledger, row.text);
+      assert.deepEqual(head.choices, noteRow.choices, row.text);
+      assert.deepEqual(head.notes, noteRow.notes, row.text);
+      assert.deepEqual(head.custom, {}, row.text);
+      assert.equal(head.readOnly, true, row.text);
+      assert.equal(head.history, null, row.text);
+      return;
+    }
     assert.deepEqual(head.choices, row.choices, row.text);
     assert.deepEqual(head.notes, row.notes, row.text);
     assert.deepEqual(head.custom, row.custom, row.text);

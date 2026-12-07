@@ -93,6 +93,8 @@ export const answerDraftSchema = z.object({
   choices: z.record(z.string(), z.string()).default({}),
   customDrafts: z.record(z.string(), z.string()).default({}),
   customOpen: z.record(z.string(), z.boolean()).default({}),
+  /** One note per question index; absent in drafts written before notes existed. */
+  notes: z.record(z.string(), z.string()).optional(),
   /** Per-question Multiple overrides, explicit `true` and `false`; absent entries use the question's wording. */
   multi: z.record(z.string(), z.boolean()).optional(),
   activeQuestion: z.number().int().min(0).default(0),
@@ -105,12 +107,21 @@ export const answerDraftSchema = z.object({
   pendingSendAt: z.number().finite().optional(),
   pendingSendMessageId: answerMessageIdSchema.optional().catch(undefined),
   pendingSendChoices: z.record(z.string(), z.string()).optional(),
+  /** Notes frozen with `pendingSendText`; the host draft's own notes are not used. */
+  pendingSendNotes: z.record(z.string(), z.string()).optional(),
+  /** The review segments frozen with `pendingSendText`; absent in older drafts, which hide the review. */
+  pendingSendReview: z.object({
+    kind: z.enum(["send", "partial"]),
+    segments: z.array(z.string()).max(200),
+  }).optional(),
   queueRetryMessageId: answerMessageIdSchema.optional().catch(undefined),
   ignoredAnswerTimes: z.array(z.number().finite()).optional(),
   sentAnswer: z.object({
     text: z.string(),
     sentAt: z.number().finite(),
     choices: z.record(z.string(), z.string()).default({}),
+    /** Notes frozen with the sent choices; absent in records from before they were kept. */
+    notes: z.record(z.string(), z.string()).optional(),
     answerAt: z.number().finite().optional(),
     messageId: answerMessageIdSchema.optional().catch(undefined),
     outcome: answerTurnOutcomeSchema.optional().catch(undefined),

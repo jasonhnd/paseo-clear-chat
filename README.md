@@ -13,13 +13,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.3.1"><img alt="Version 0.19.3.1" src="https://img.shields.io/badge/version-0.19.3.1-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.19.3.2"><img alt="Version 0.19.3.2" src="https://img.shields.io/badge/version-0.19.3.2-blue"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 or later, five checks re-tested on Paseo 0.19.3" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%205%20checks%20retested%200.19.3-5b5bd6"></a>
+  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 or later, new checks tested on Paseo 0.19.3" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20new%20checks%20tested%200.19.3-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.2
 ```
 
 <p align="center">Needs Paseo 0.18.0 or later. Clear Chat adds the answer card and the review screens; it does not redraw the conversation.</p>
@@ -33,7 +33,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.1
 ## Install
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.2
 ```
 
 1. In Paseo, open **Settings → Plugins → Clear Chat**. The first card is **Answer card**, and the answer card is on by default.
@@ -43,7 +43,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.19.3.1
 To update later, with settings and data kept:
 
 ```bash
-paseo plugin update clear-chat --ref v0.19.3.1 --yes
+paseo plugin update clear-chat --ref v0.19.3.2 --yes
 ```
 
 Older Paseo versions, a rollback and upgrading from Beautiful Chat are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#install).
@@ -72,9 +72,15 @@ On Paseo 0.12, install Clear Chat 0.12.0.1 instead; the command and the rollback
 
 ### Answer card
 
-When a reply asks numbered questions with lettered options, a button appears above the message box. Press it, pick an option or choose **Other** to write your own, then **Send**. Your answer arrives as a message such as `1B 2A`, and whatever you were typing stays in the box. **Not options** dismisses a reply that only looked like a question.
+When a reply asks numbered questions with lettered options, a button appears above the message box. Press it, pick an option or choose **Other** to write your own, then **Send**. Your answer arrives as a message such as `1B 2A`, and whatever you were typing stays in the box. **Not options** asks once, then dismisses a reply that only looked like a question.
 
 <img width="800" alt="The answer card with lettered options and a send button" src="docs/images/readme/answer-card.png">
+
+### Not options asks once
+
+**Not options** now asks before it dismisses a reply. The first press turns the button into an inline **Not an options card?** with **Yes, close** and **Cancel**; the rest of the card stays where it is and the keyboard focus moves to **Yes, close**. **Cancel**, or Esc in the docked card, brings **Not options** back with your answers and draft untouched, and only **Yes, close** dismisses the reply for good. While the question is showing, a letter key does not answer or move on, and a newer reply or a different set of questions clears it.
+
+<img width="800" alt="The inline “Not an options card?” confirmation with “Yes, close” and “Cancel”, the rest of the card still open." src="docs/images/readme/r1314-not-options.png">
 
 ### Bold, code and links on the card
 
@@ -87,6 +93,12 @@ When a reply asks numbered questions with lettered options, a button appears abo
 The questions above the options are numbered steps: up to three show **Q1 Q2 Q3**, with the current one highlighted and answered ones ticked; four or more show **‹ 2/5 ›**, where the arrows move one question and pressing the position opens a list to jump from. Labels wrap instead of scrolling sideways, and changing the question never answers it.
 
 <img width="390" alt="The answer card on a narrow screen: a ‹ 1/5 ⌄ › control above the first question, with the options below it." src="docs/images/f-16-stepper.png">
+
+### Read this turn's reply
+
+When the reply has text, **Read this turn's reply** sits beside the grey context lines, or in the card header when those lines are not shown. It opens a read-only window with the whole reply as it was written — the paragraphs before and after the questions included — and a close control; the card, its answers and its draft stay behind it. A newer reply, or a card that goes away, closes the window, and the window never selects an option or sends anything.
+
+<img width="800" alt="The read-only “This turn's reply” window with the whole reply, both questions and a single Close control." src="docs/images/readme/r1314-turn-reply.png">
 
 ### A click stays on this question
 
@@ -107,6 +119,32 @@ Until you dismiss it, the card shows one quiet line under the header: **Pick an 
 If a reply asks three questions and you want to answer two for now, the card adds a line of its own above the buttons naming the questions that stay open: `Not answered: Q3`, or `Not answered: Q2, Q3` with more of them open. In the button row, a text button sits beside the main button: **Send answered (2/3)**. It sends just the answers you have, as one normal message such as `1A 3A`, and holds them for five seconds with **Undo** while **Hold sends for 5 seconds so you can undo** is on (the default); with that switch off, it sends at once.
 
 <img width="800" alt="An answer card for three questions with two answered: the note “Not answered: Q3” above the button row and the text button “Send answered (2/3)”." src="docs/images/readme/send-answered.png">
+
+### See what a send will carry
+
+Once at least one question has an answer, a line above the buttons names every answer the available action would send, with its question number and option text: **Sending: Q1 B Stable · Q2 A Monday**. A press expands the full list in a small scrolling area; **Send** stays outside that scroll. A partly answered card shows what **Send answered** would carry, and when the two actions would send different answers each gets its own line. The five-second countdown keeps the same line and the answers it froze. A queued send shows that frozen line under **Queued** as `Queued: Q1 B Stable · Q2 A Monday`, with **Withdraw** below it; a reload keeps it word for word once the host's queue read confirms the entry again, and the card has no note field, **Send** or **Add a note**. **Withdraw** removes the line and returns the card to editable without sending those answers; if the answer stays queued, the turn ending sends exactly those answers. Until the host confirms the queue, the line keeps its ordinary label (`Sending:`, or `Send answered:` for a partial send), and while the host checks it the status area reads **Checking queue…**. On a real page the card is already **Queued** the first time it appears after a reload, with the line as it was when queued. A restored queue card starts out unconfirmed, so a slow queue read can briefly show **The last send may not have gone through.** above the `Sending:` label; that slow case was not produced on a real page. The only part of that state not checked on a real page is the host reading the queue and not finding the entry, which shows the same warning.
+
+<img width="800" alt="The answer card with both questions answered: the line above the Send button reads “Sending: Q1 B Stable · Q2 A Monday”, and the button reads “Send 1B 2A”." src="docs/images/readme/r1314-send-preview.png">
+
+### Put a note on one question
+
+When the current question has a letter answer and no **Other** text, **Add a note** opens one line of up to 200 characters; the card then shows the note with **Edit** and **Clear**. The note goes inside the same message — `1B (back up first)` — not into a second one, and it appears in the send line and the countdown. It belongs to that question, stays in the draft when you switch questions or reload, and is removed when you take that question's answer back. An **Other** answer has no separate note.
+
+<img width="800" alt="Question 1 answered with “B Stable” and a note reading “wait for the docs”, with Edit and Clear beside it." src="docs/images/readme/r1314-question-note.png">
+
+<img width="560" alt="The queued answer card: “Queued” above “Queued: Q1 B Stable (wait for the docs) · Q2 A Monday”, with “Withdraw” below." src="docs/images/readme/r1314-queued-note.png">
+
+### Take back one question's answer
+
+A question that already has a letter or a confirmed **Other** answer offers **Unanswer this question**, or **Clear this question** when several answers are allowed. One press clears only that question — its letter, confirmed **Other** answer and note — and leaves the other questions, **Multiple** and the card open. Progress, **Send answered** and the unanswered line update at once, so a partial send carries only the questions that still have an answer. Nothing is sent and no confirmation appears; the button is hidden while the card is read-only, sending, counting down or queued.
+
+<img width="800" alt="A three-question card with every answer ticked, “Unanswer this question” beside question 2, and “Sending: Q1 A Beta · Q2 B Tuesday · Q3 A Me” above “Send 1A 2B 3A”." src="docs/images/readme/r1314-clear-question.png">
+
+### Show long options as titles first
+
+When an option carries an explanation, the question header offers **Titles only**. With it on, every option keeps its letter, tick, recommendation badge or checkbox and its first line; the explanation is hidden and **Show details** under that option opens it and becomes **Hide details**. The control sits outside the option row, so pressing it never selects the option or sends. It is a reading aid for the open card, not a setting: a new card or a replaced reply starts expanded, and changing the question hides the explanations you opened on the previous one. A screen reader still hears the full option.
+
+<img width="800" alt="A long-option card with “Titles only” on: five rows show only their titles, each with a “Show details” link." src="docs/images/readme/r1314-titles-only.png">
 
 ### A question that takes several answers
 
@@ -345,6 +383,13 @@ Everything is in **Settings → Plugins → Clear Chat**. The first switch is **
 - **The handoff is two snapshots.** Today's decisions and the waiting list may have been read at different times, and copying refreshes neither.
 - **Focus, the pinned footer and the newer-question prompt belong to the web panel.** A saved reply needs a composer to insert into.
 - **A saved reply with two Paseo windows open was not checked on Paseo 0.19.2.** On Paseo 0.19.2, with two Paseo windows open in the same browser, whether the text inserted by a saved reply stays in the message box was not verified.
+- **Two devices on one card.** If the same card is open on two devices, a save on the other device replaces this device's copy of the host draft. That can remove an in-flight or already-sent record here, or overwrite **Other** text typed here with the older text there; the message already in the chat does not change. A note change alone counts as a save, so it can happen without changing a letter.
+- **Notes do not merge between devices.** Each device saves the notes it read plus the questions it edited; a note typed on one device after the other read the draft can be lost when that other device saves.
+- **A note is one line of plain words.** Up to 200 characters. Half-width `(` and `)` become full-width `（` and `）` when the note leaves the card, and a bracket that still has no pair becomes the small form `﹙` or `﹚`; the input keeps what you typed. Notes are offered only for letter answers, not for **Other**.
+- **Titles only is a reading aid.** It resets on a new card or a replaced reply, and moving to another question hides the explanations you opened there. Folding an explanation shorter than the reveal button does not always make the card shorter. Code inside a hidden explanation has to be shown again before it can be selected.
+- **A cleared answer can come back if you reload at once.** The card saves the draft shortly after a change; clearing a question and reloading before that write lands can restore the old answer. A reload after the draft is stored keeps the question unanswered.
+- **Esc in the floating panel closes the host panel first.** The inline **Cancel** always cancels the confirmation; Esc cancels it in the docked card. This is Paseo's own panel behaviour.
+- **The reply window was not checked against a replaced reply at the same turn.** On Paseo 0.19.2, replacing the reply text at the same turn while the window was open could not be produced. A new reply (a new turn) closes the window as described.
 
 - **Code and tables on the card are plain blocks.** Only a closed fence is drawn, and only between the question and its options or under an option; an unclosed fence still does not make a card, and letters inside a fence are still not options. Headings, lists and images are not drawn, the block is not syntax-highlighted beyond the `+` and `-` lines, and a table is monospaced text with its pipes rather than columns. A very long line scrolls inside the block.
 - **A follow-up is a second message.** It appears only on the latest answer of a conversation that is still open; an ended card, an archived or closed conversation, or a newer question removes it. It never edits the message already in the chat, and a note is sent only when it has text.
@@ -356,7 +401,8 @@ Everything is in **Settings → Plugins → Clear Chat**. The first switch is **
 - **The decision filter needs two characters.** It matches this conversation's question and option text only, does not search the rest of **What I said**, and does not jump to a message.
 - **The waiting order needs to know the current conversation.** When the page cannot tell which conversation is in front, only silenced workspaces move to the end; they stay in the list and in the counts. On Paseo 0.19.2 only the silenced-workspace half was checked; the current-workspace-first half could not be, because the web client cannot identify the current conversation.
 - **The approval hint appears once, and only while notifications are off.** A host question row never carries it, so a list with only questions waiting shows no line; the sentence opens settings only when the host exposes that.
-- **What this release's checks covered.** They ran in the web interface of an isolated Paseo 0.19.1 daemon, in English, with a synthetic agent that used no model and no network, at 1440×900. They covered a diff fence and a four-row table on the card, including a block that scrolls sideways and the `+` and `-` colours; **Add a note** and **Change answer** after the undo window, each as a second message with the first one unchanged; the answered card at full opacity, with its read-only options named and marked as selected for a screen reader; the save warning after a failed settings write, with **Send** still usable; a pinned sentence appearing on another conversation's card, **Select** selecting without sending, and a short option not pinnable; the queue opening on the first option, **J** moving to the next card with focus on its options, and the dock not taking focus from the message box; **Question waiting for an answer** with only **Open conversation** and no second plugin notification for a question; the **Decided here** filter matching a question and an option text, **No matching decisions** and a one-character filter; and a silenced workspace moving to the end while its row and the counts stayed. Not checked on that page: **This conversation is also waiting for you** on the card, because a pending question keeps the turn running and the card hidden; the workspace-you-are-looking-at order, because **What I said** cannot see the current conversation in the web client; **This draft could not be read back. Please choose again.**, which was checked only by a component test; the approval hint after the change that keeps it off question rows, where a reading showed it under the first tool approval and no line at all when only a question was waiting; the desktop app; a phone; Paseo 0.18.x; and a real agent provider. Five checks passed on Paseo 0.19.2: sending from the card, sending Other text, queueing from both the card and the Answer queue screen during a running turn, inserting a saved reply and closing the panel, and seeing Send at 390×844. On Paseo 0.19.2 the same web interface was used again: eight of the ten changes passed; the approval-kind check covered tool and question requests only, and plan and mode requests were not produced; the waiting-order change passed for silenced workspaces only, while the current-workspace-first half was not checked because the web client cannot identify the current conversation; the save-warning / unreadable-draft change was not verified on the real page because it needs a failed settings write or a malformed draft and the run did not create either without changing the plugin or the host; and the queue fix passed. On Paseo 0.19.3 the same web interface was used again: the plugin loaded and ran with no error, the five items re-checked on Paseo 0.19.2 passed again, and eight of the ten changes added later passed; the approval-kind check covered tool requests only, because a question request could not be produced on that host, and plan and mode requests were not produced; the waiting-order change passed for silenced workspaces only, while the current-workspace-first half was not checked because the web client cannot identify the current conversation; the save-warning / unreadable-draft change was not verified on the real page for the same reason as before; and the queue fix passed. A finished sub-agent left an **Agent finished** entry in the parent conversation rather than a message from the user, and, in this web-timeline check, **What I said** did not list it as one. Not checked on Paseo 0.19.3: queueing while such a notice is in the conversation, a sub-agent's approval under its parent, whether **What I said** keeps it out when it reads a Hermes conversation's own history, the desktop app and a phone.
+- **What earlier releases' checks covered.** They ran in the web interface of an isolated Paseo 0.19.1 daemon, in English, with a synthetic agent that used no model and no network, at 1440×900. They covered a diff fence and a four-row table on the card, including a block that scrolls sideways and the `+` and `-` colours; **Add a note** and **Change answer** after the undo window, each as a second message with the first one unchanged; the answered card at full opacity, with its read-only options named and marked as selected for a screen reader; the save warning after a failed settings write, with **Send** still usable; a pinned sentence appearing on another conversation's card, **Select** selecting without sending, and a short option not pinnable; the queue opening on the first option, **J** moving to the next card with focus on its options, and the dock not taking focus from the message box; **Question waiting for an answer** with only **Open conversation** and no second plugin notification for a question; the **Decided here** filter matching a question and an option text, **No matching decisions** and a one-character filter; and a silenced workspace moving to the end while its row and the counts stayed. Not checked on that page: **This conversation is also waiting for you** on the card, because a pending question keeps the turn running and the card hidden; the workspace-you-are-looking-at order, because **What I said** cannot see the current conversation in the web client; **This draft could not be read back. Please choose again.**, which was checked only by a component test; the approval hint after the change that keeps it off question rows, where a reading showed it under the first tool approval and no line at all when only a question was waiting; the desktop app; a phone; Paseo 0.18.x; and a real agent provider. Five checks passed on Paseo 0.19.2: sending from the card, sending Other text, queueing from both the card and the Answer queue screen during a running turn, inserting a saved reply and closing the panel, and seeing Send at 390×844. On Paseo 0.19.2 the same web interface was used again: eight of the ten changes passed; the approval-kind check covered tool and question requests only, and plan and mode requests were not produced; the waiting-order change passed for silenced workspaces only, while the current-workspace-first half was not checked because the web client cannot identify the current conversation; the save-warning / unreadable-draft change was not verified on the real page because it needs a failed settings write or a malformed draft and the run did not create either without changing the plugin or the host; and the queue fix passed. On Paseo 0.19.3 the same web interface was used again: the plugin loaded and ran with no error, the five items re-checked on Paseo 0.19.2 passed again, and eight of the ten changes added later passed; the approval-kind check covered tool requests only, because a question request could not be produced on that host, and plan and mode requests were not produced; the waiting-order change passed for silenced workspaces only, while the current-workspace-first half was not checked because the web client cannot identify the current conversation; the save-warning / unreadable-draft change was not verified on the real page for the same reason as before; and the queue fix passed. A finished sub-agent left an **Agent finished** entry in the parent conversation rather than a message from the user, and, in this web-timeline check, **What I said** did not list it as one. Not checked on Paseo 0.19.3: queueing while such a notice is in the conversation, a sub-agent's approval under its parent, whether **What I said** keeps it out when it reads a Hermes conversation's own history, the desktop app and a phone.
+- **What the 0.19.3.2 checks covered.** The six changes were checked in the same kind of web interface, in English, with a synthetic agent that used no model and no network: on isolated Paseo 0.19.3 the send line before and during the hold, a note typed and kept across a reload, a change of answer that carried it, a queued send that delivered it, unanswering a question, **Titles only** at 1440×900 and 390×844, the reply window and the dismissal confirmation; on Paseo 0.19.2 the send line, the reply window and the dismissal confirmation. Not checked for 0.19.3.2: the host reading the queue and not finding the entry, a slow queue read after a reload that can briefly show **The last send may not have gone through.**, two devices on one card, a reply replaced at the same turn while the reply window is open, the desktop app, a phone, Paseo 0.18.x and a real agent provider.
 
 More known limitations, including what this version's checks did not cover, are in the [guide](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.md#known-limitations).
 

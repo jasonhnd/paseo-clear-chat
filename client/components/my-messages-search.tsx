@@ -235,6 +235,7 @@ function SearchResultRow({
   const decision = hit.kind === "decision" ? hit.decision : undefined;
   const questionTitle = hit.matchedField === "questionTitle" ? "" : plainCardText(decision?.questionTitle ?? "").trim();
   const option = decision && !decision.unmatched ? decision.optionText ?? "" : "";
+  const decisionNote = decision && !decision.unmatched ? decision.note?.replace(/\s+/g, " ").trim() ?? "" : "";
   const answerTag = hit.cardAnswer ? t("myMessages.search.cardAnswerTag") : null;
   return (
     <MyMessagesRowSurface
@@ -292,7 +293,7 @@ function SearchResultRow({
         <Pressable
           testID="my-messages-search-open"
           accessibilityRole="button"
-          accessibilityLabel={[title, dateLabel, hit.snippet, answerTag].filter(Boolean).join(", ")}
+          accessibilityLabel={[title, dateLabel, hit.snippet, answerTag, decisionNote ? t("myMessages.decisions.note", { note: decisionNote }) : null].filter(Boolean).join(", ")}
           accessibilityHint={t("myMessages.screenOpenHint")}
           onPress={() => onOpen(hit)}
           style={{ flex: 1, minWidth: 0, gap: 3, alignSelf: "center" }}
@@ -311,6 +312,11 @@ function SearchResultRow({
           {decision && option && hit.matchedField !== "optionText" ? (
             <Text style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>
               {t("myMessages.decisions.choice", { letter: decisionLetterLabel(decision), text: option })}
+            </Text>
+          ) : null}
+          {decisionNote ? (
+            <Text testID="my-messages-search-note" style={{ ...muted, fontSize: tokens.fs(13) }} numberOfLines={2}>
+              {t("myMessages.decisions.note", { note: decisionNote })}
             </Text>
           ) : null}
         </Pressable>

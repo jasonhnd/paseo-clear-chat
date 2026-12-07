@@ -437,7 +437,7 @@ function offeredLetters(question: OptionQuestion, value: string): string[] | nul
 }
 
 /** ` (note)` with line breaks collapsed; empty when there is no note. */
-function noteSuffix(note?: string): string {
+export function noteSuffix(note?: string): string {
   const value = note?.replace(/\r\n|\r|\n/g, ' ').trim();
   return value ? ` (${escapeNote(value)})` : '';
 }
