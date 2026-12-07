@@ -146,6 +146,34 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const { width } = useWindowDimensions();
   const chatAvailable = queueConversationAvailable();
   const wideConversation = chatAvailable && width >= QUEUE_CONVERSATION_MIN_WIDTH;
+  // The sheet is a modal over the queue: while it is up the covered card must not answer keys.
+  // Focus goes into the sheet on mount and returns to the button that opened it on close.
+  const sheetRoot = React.useRef<HTMLElement | null>(null);
+  const sheetFocusPending = React.useRef(false);
+  const openButton = React.useRef<HTMLElement | null>(null);
+  const sheetWasOpen = React.useRef(false);
+  const attachSheet = React.useCallback((node: View | null) => {
+    sheetRoot.current = node as unknown as HTMLElement | null;
+    if (!node || !sheetFocusPending.current) return;
+    sheetFocusPending.current = false;
+    sheetRoot.current?.focus?.({ preventScroll: true });
+  }, []);
+  const attachOpenButton = React.useCallback((node: View | null) => {
+    openButton.current = node as unknown as HTMLElement | null;
+  }, []);
+  React.useEffect(() => {
+    if (conversationSheet) {
+      sheetWasOpen.current = true;
+      return;
+    }
+    if (!sheetWasOpen.current) return;
+    sheetWasOpen.current = false;
+    openButton.current?.focus?.({ preventScroll: true });
+  }, [conversationSheet]);
+  // A wider window swaps the sheet for the docked pane instead of drawing both.
+  React.useEffect(() => {
+    if (wideConversation && conversationSheet) setConversationSheet(false);
+  }, [wideConversation, conversationSheet]);
   const scanToken = React.useRef<object | null>(null);
   const unchecked = React.useRef<string[]>([]);
   const root = React.useRef<HTMLElement | null>(null);
@@ -336,11 +364,11 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   }, []);
   if (cardKeysHost) {
     PluginClient.useActionHandler(NEXT_CARD_ACTION, () => {
-      if (shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
+      if (conversationSheet || shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
       step(1, null);
     }, { scope: queueActionScope });
     PluginClient.useActionHandler(PREVIOUS_CARD_ACTION, () => {
-      if (shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
+      if (conversationSheet || shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
       step(-1, null);
     }, { scope: queueActionScope });
   }
@@ -348,6 +376,8 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     tabIndex: -1 as const,
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
+      // The sheet is a modal over the queue: no queue key may act on the card it covers.
+      if (conversationSheet) return;
       // The card's reply viewer can sit in a host portal; do not rely on the portal
       // stopping its keys before they reach the queue.
       if (cardOverlayIsOpen() || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -385,6 +415,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const muted = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
   const content = <View {...keyboard} testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
     <View style={{ flex: 1, minHeight: 0, width: "100%", flexDirection: wideConversation && conversationOpen ? "row" : "column",
+      alignItems: wideConversation && conversationOpen ? "stretch" : "center",
       justifyContent: "center", gap: wideConversation && conversationOpen ? 12 : 0, padding: wideConversation && conversationOpen ? 12 : 0 }}>
     <View testID="answer-queue-column" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
@@ -418,8 +449,8 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         {t("answerQueue.changed", { title: changedTitle })}
       </Text> : null}
       {active ? <>
-        {chatAvailable && !wideConversation ? <Pressable testID="answer-queue-conversation-open" accessibilityRole="button"
-          onPress={() => setConversationSheet(true)} style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
+        {chatAvailable && !wideConversation ? <Pressable ref={attachOpenButton} testID="answer-queue-conversation-open" accessibilityRole="button"
+          onPress={() => { sheetFocusPending.current = true; setConversationSheet(true); }} style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
           <Text style={{ ...body, color: tokens.accent }}>{t("answerQueue.conversation")}</Text>
         </Pressable> : null}
         <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
@@ -447,9 +478,10 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     {wideConversation && conversationOpen && active && activeKey !== null ? <QueueConversation hostId={host.id} agentId={active.agentId}
       conversationKey={activeKey} tokens={tokens} onHide={() => setConversationOpen(false)} /> : null}
     </View>
-    {chatAvailable && conversationSheet && active && activeKey !== null ? <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0,
+    {chatAvailable && conversationSheet && !wideConversation && active && activeKey !== null ? <View ref={attachSheet} tabIndex={-1}
+      accessibilityViewIsModal testID="answer-queue-conversation-sheet" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0,
       backgroundColor: tokens.surface0, padding: layout.compact ? 8 : 20, zIndex: 20 }}>
-      <QueueConversation testID="answer-queue-conversation-sheet" hostId={host.id} agentId={active.agentId}
+      <QueueConversation testID="answer-queue-conversation-pane" hostId={host.id} agentId={active.agentId}
         conversationKey={activeKey} tokens={tokens} onHide={() => setConversationSheet(false)} />
     </View> : null}
   </View>;

@@ -17,10 +17,13 @@ type HostAgentChatProps = {
   testID?: string;
 };
 
-/** The host exports AgentChat from 0.20.0 on; older hosts leave the export undefined. */
+/**
+ * The host contract is the export's presence, not the export's type: a host may wrap the
+ * component (memo/forwardRef) and still support it, and an older host leaves it undefined.
+ */
 export function hostAgentChat(): React.ComponentType<HostAgentChatProps> | null {
-  const exported = (HostUi as { AgentChat?: unknown }).AgentChat;
-  return typeof exported === "function" ? exported as React.ComponentType<HostAgentChatProps> : null;
+  const exported = (HostUi as { AgentChat?: React.ComponentType<HostAgentChatProps> }).AgentChat;
+  return exported ?? null;
 }
 
 /** True when this host can draw a conversation at all; the queue hides every entry point otherwise. */
@@ -46,8 +49,7 @@ export function QueueConversation({ hostId, agentId, conversationKey, tokens, on
   const AgentChat = hostAgentChat();
   if (!AgentChat) return null;
   const muted = { color: tokens.foregroundMuted, fontSize: tokens.fs(13), fontFamily: tokens.fontUi };
-  return <View testID={testID} style={{ flex: 1, minHeight: 0, minWidth: 0, gap: 8,
-    borderLeftWidth: onHide ? 0 : 1, borderLeftColor: tokens.surface2, paddingLeft: onHide ? 0 : 12 }}>
+  return <View testID={testID} style={{ flex: 1, minHeight: 0, minWidth: 0, gap: 8 }}>
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
       <Text style={muted} numberOfLines={1}>{t("answerQueue.conversation")}</Text>
       {onHide ? <Pressable testID="answer-queue-conversation-hide" accessibilityRole="button" onPress={onHide} style={touch}>
