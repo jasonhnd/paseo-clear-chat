@@ -26,6 +26,36 @@ import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
 const rowKey = (row: UnansweredQuestionRow) => JSON.stringify([row.agentId, row.askedAt, row.replyText]);
 const touch = { minHeight: 44, minWidth: 44, paddingHorizontal: 10, justifyContent: "center" as const };
+/**
+ * Columns one character takes on the row's second line. Han, kana, hangul, full-width forms
+ * and emoji take about twice the width of a Latin letter, so a name is cut by what it shows,
+ * not by its code-point count.
+ */
+const WIDE_CHARACTER = /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|\p{Extended_Pictographic}/u;
+/** Longest lead name, in columns, on a child row; the first question keeps the rest. */
+const QUEUE_LEAD_MAX_COLUMNS = 24;
+
+/** A lead's name for one row: line breaks fold and a long name ends in an ellipsis. */
+function leadPreview(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const characters = [...flat];
+  let columns = 0;
+  for (let index = 0; index < characters.length; index += 1) {
+    columns += WIDE_CHARACTER.test(characters[index]!) ? 2 : 1;
+    if (columns > QUEUE_LEAD_MAX_COLUMNS) return `${characters.slice(0, index).join("")}…`;
+  }
+  return flat;
+}
+
+/**
+ * The lead's name for a child row, or null for a root row. A child whose lead has no
+ * readable title falls back to the same "Untitled conversation" the waiting list uses,
+ * so the row never shows an empty name or an agent id.
+ */
+function parentTitleOf(row: UnansweredQuestionRow, t: Translate): string | null {
+  if (!row.parent) return null;
+  return row.parent.title?.trim() || t("myMessages.screenUntitled");
+}
 
 type AdvanceReason = "sent" | "changed" | "dismissed" | "skipped";
 type QueueList = { rows: UnansweredQuestionRow[]; status: "loading" | "ready" | "partial" | "error" };
@@ -491,7 +521,13 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
   const id = row.workspaceId ?? "";
   const workspaceTitle = useWorkspaceTitle(hostId, id);
   const [hovered, setHovered] = React.useState(false);
-  const detail = [id && workspaceTitle?.trim(), plainCardText(row.firstQuestionTitle).trim()].filter(Boolean).join(" · ");
+  // A child names its lead first; a root row keeps the workspace line it always had.
+  const parent = parentTitleOf(row, t);
+  const detail = [
+    parent ? t("answerQueue.subAgentOf", { title: leadPreview(parent) })
+      : id && workspaceTitle?.trim(),
+    plainCardText(row.firstQuestionTitle).trim(),
+  ].filter(Boolean).join(" · ");
   const count = row.questionCount === 1 ? t("myMessages.unanswered.questionsOne")
     : t("myMessages.unanswered.questions", { count: row.questionCount });
   const summary = [count, formatWaitText(t, row.askedAt, now, true)].filter(Boolean).join(" · ");
@@ -570,6 +606,8 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   const sent = ready && session?.replyText === load.reply.text && session.sendState === "sent";
   const queued = session?.sendState === "queued" && (row.replyText === undefined || session.replyText === row.replyText);
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
+  const muted = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
+  const parentTitle = parentTitleOf(row, t);
   const retire = React.useCallback((reason: AdvanceReason) => {
     if (lifecycle.retired) return;
     lifecycle.retired = true;
@@ -708,6 +746,9 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   };
 
   return <View testID="answer-queue-active" style={{ flex: 1, minHeight: 0, gap: 8 }}>
+    {parentTitle ? <Text testID="answer-queue-parent" style={muted} numberOfLines={1}>
+      {t("answerQueue.subAgentOf", { title: parentTitle })}
+    </Text> : null}
     <Text accessibilityRole="header" style={{ ...body, fontWeight: "700" }} numberOfLines={2}>{title}</Text>
     {sent ? <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
       : ready ? <>

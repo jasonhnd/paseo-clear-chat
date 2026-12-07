@@ -979,6 +979,93 @@ test("Answer queue rows show question titles as plain text", async t => {
   q.listRows().forEach((row, index) => assert.ok(row.props.accessibilityLabel.endsWith(expected[index])));
 });
 
+const childRow = (title, agentId = "lead") => ({ ...amber, parent: { agentId, title } });
+const detailOf = (q, row) => q.h.nodes(row, node => node.type === "Text").at(-1).props.children;
+
+test("a child's queue row names its lead before the first question and a root row keeps the workspace line", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const workspaces = new Map([[JSON.stringify(["host", "shop"]), { title: "shop" }]]);
+  const q = fixture(t, { compact: false, height: 800, workspaces });
+  q.state.rows = [
+    { ...childRow("API migration"), workspaceId: "shop" },
+    { ...blue, workspaceId: "shop" },
+  ];
+  await q.settle();
+  const [child, root] = q.listRows();
+  assert.equal(detailOf(q, child), "Sub-agent of API migration · Which plan?");
+  assert.equal(detailOf(q, root), "shop · Which plan?");
+  assert.equal(q.h.nodes(child, node => node.type === "Text").at(-1).props.numberOfLines, 1);
+  assert.ok(child.props.accessibilityLabel.endsWith("Sub-agent of API migration · Which plan?"));
+  assert.ok(root.props.accessibilityLabel.endsWith("shop · Which plan?"));
+  assert.deepEqual(q.rowTitles(), [amber.title, blue.title], "the wait order and row titles are unchanged");
+});
+
+test("the active card shows the lead above the child title and still sends to the child", async t => {
+  const q = fixture(t);
+  q.state.rows = [childRow("API migration"), blue];
+  await q.settle();
+  const line = q.one("answer-queue-parent");
+  assert.equal(q.h.text(line), "Sub-agent of API migration");
+  assert.equal(line.props.numberOfLines, 1);
+  const texts = q.h.nodes(q.one("answer-queue-active"), node => node.type === "Text");
+  assert.deepEqual(texts.slice(0, 2).map(node => node.props.children),
+    ["Sub-agent of API migration", amber.title], "the grey line sits above the card title");
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/);
+  assert.doesNotMatch(q.h.text(q.one("option-send")), /API migration/);
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+  assert.equal(q.h.text(q.one("answer-queue-receipt")), "Sent to Amber conversation");
+});
+
+test("a root card draws no sub-agent line", async t => {
+  const q = fixture(t, { compact: false });
+  await q.settle();
+  assert.equal(q.one("answer-queue-parent"), undefined);
+  assert.doesNotMatch(q.h.text(q.one("answer-queue-active")), /Sub-agent of/);
+  assert.equal(detailOf(q, q.listRows()[0]), "Which plan?");
+});
+
+for (const [label, title] of [["no title", null], ["an empty title", ""], ["a blank title", "   "]]) {
+  test(`a child with ${label} on its lead falls back to Untitled conversation`, async t => {
+    const q = fixture(t, { compact: false });
+    q.state.rows = [childRow(title), blue];
+    await q.settle();
+    assert.equal(q.h.text(q.one("answer-queue-parent")), "Sub-agent of Untitled conversation");
+    assert.equal(detailOf(q, q.listRows()[0]), "Sub-agent of Untitled conversation · Which plan?");
+  });
+}
+
+for (const [label, title, shown] of [
+  ["a Latin name", "API migration for the shop rewrite and the legacy checkout", "API migration for the sh…"],
+  ["a Han name", "接口迁移和旧结算流程的缓存选择", "接口迁移和旧结算流程的缓…"],
+  ["a name that exactly fits", "API migration for the sh", "API migration for the sh"],
+]) {
+  test(`a long ${label} is cut on the row only when it must be, and the first question still shows`, async t => {
+    const q = fixture(t, { compact: false });
+    q.state.rows = [childRow(title), blue];
+    await q.settle();
+    const detail = detailOf(q, q.listRows()[0]);
+    assert.equal(detail, `Sub-agent of ${shown} · Which plan?`);
+    assert.equal(q.h.text(q.one("answer-queue-parent")), `Sub-agent of ${title}`,
+      "the full name still fits the card's own line");
+  });
+}
+
+// This harness models only the direct parent the server sends in `row.parent`
+// (`{ agentId, title }`); a grandparent chain cannot be built here, so the name
+// checks what it can: one parent name, not a chain.
+test("a child's row names only its nearest parent, never an ancestor chain", async t => {
+  const q = fixture(t, { compact: false });
+  q.state.rows = [childRow("Routes", "lead-2"), blue];
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-parent")), "Sub-agent of Routes");
+  const detail = detailOf(q, q.listRows()[0]);
+  assert.equal(detail, "Sub-agent of Routes · Which plan?");
+  assert.equal(detail.split("Sub-agent of").length - 1, 1);
+});
+
 test("the compact queue exposes Q3 directly and uses the jump dialog for longer cards", async t => {
   for (const count of [3, 5]) {
     const reply = Array.from({ length: count }, (_, i) => `${i + 1}) Plan ${i + 1}?\nA Ship\nB Wait`).join("\n\n") + "\n\nReply with one letter per question.";

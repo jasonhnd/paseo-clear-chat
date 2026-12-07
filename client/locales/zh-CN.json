@@ -2,6 +2,7 @@
   "answerQueue": {
     "agentRunning": "正在等待代理…",
     "agentArchived": "对话已归档",
+    "subAgentOf": "{{title}} 的子代理",
     "confirmContinue": "确认第 {{question}} 题并继续",
     "title": "答题队列",
     "keywords": { "answer": "答题", "question": "问题", "queue": "队列" },
