@@ -1942,6 +1942,33 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const partialNoteFullText = t("answerCard.partialNoteFull", { note: partialNoteText });
   const preview = hasCustomAnswer && previewAnswer !== null
     ? <Text testID="option-send-preview" selectable numberOfLines={shortPreview || queue ? 2 : undefined} ellipsizeMode="tail" style={{ ...label, color: tokens.foregroundMuted, ...(shortPreview ? { paddingHorizontal: 12, paddingTop: 12, lineHeight: tokens.fs(18) } : {}) }}>{previewAnswer}</Text> : null;
+  // The restatement editor belongs to the question it edits. Inside a capped popover the
+  // card body can be shorter than its contents, so an editor placed beside the body paints
+  // over the pinned footer; it sits in the question's scroll area instead.
+  const rephraseEditor = rephraseEditorOpen ? <View testID="option-rephrase-editor" accessibilityLiveRegion="polite" style={{ gap: 6 }}>
+          <Text style={muted}>{t("answerCard.rephraseHint", { question: number(index) })}</Text>
+          <TextInput testID="option-rephrase-input" accessibilityLabel={t("answerCard.rephrasePlaceholder")}
+            autoFocus multiline={false} value={rephraseText}
+            onChangeText={text => { setRephraseText(text); if (rephraseError) setRephraseError(null); }}
+            placeholder={t("answerCard.rephrasePlaceholder")}
+            style={{ ...label, fontSize: width <= 390 ? Math.max(16, tokens.fs(16)) : label.fontSize,
+              minHeight: Math.max(44, tokens.fs(32)), paddingHorizontal: 8, borderWidth: 1, borderColor: tokens.border, borderRadius: 8 }} />
+          {rephraseError ? <Text testID="option-rephrase-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>
+            {t(rephraseError === "answerShape" ? "answerCard.rephraseShapeBlocked" : "answerCard.rephraseSendFailed")}
+          </Text> : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable {...focusProps("option-rephrase-send")} testID="option-rephrase-send" accessibilityRole="button"
+              disabled={rephraseBusy} accessibilityState={{ disabled: rephraseBusy }}
+              onPress={() => { void submitRephrase(); }}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accentBg }, focusStyle("option-rephrase-send")]}>
+              <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.rephraseSend")}</Text>
+            </Pressable>
+            <Pressable {...focusProps("option-rephrase-cancel")} testID="option-rephrase-cancel" accessibilityRole="button" onPress={() => { setRephraseOpen(null); setRephraseText(""); setRephraseError(null); }}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-rephrase-cancel")]}>
+              <Text style={label}>{t("answerCard.rephraseCancel")}</Text>
+            </Pressable>
+          </View>
+        </View> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
     <ScrollView testID="option-question-scroll" {...popoverScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }}>
       {body}
@@ -2104,30 +2131,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </View> : <Pressable testID="option-dismiss" accessibilityRole="button" onPress={openDismissConfirm} style={{ minHeight: 44, justifyContent: "center" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable>}
           </View> : null}
         </View>
-        {rephraseEditorOpen ? <View testID="option-rephrase-editor" accessibilityLiveRegion="polite" style={{ gap: 6 }}>
-          <Text style={muted}>{t("answerCard.rephraseHint", { question: number(index) })}</Text>
-          <TextInput testID="option-rephrase-input" accessibilityLabel={t("answerCard.rephrasePlaceholder")}
-            autoFocus multiline={false} value={rephraseText}
-            onChangeText={text => { setRephraseText(text); if (rephraseError) setRephraseError(null); }}
-            placeholder={t("answerCard.rephrasePlaceholder")}
-            style={{ ...label, fontSize: width <= 390 ? Math.max(16, tokens.fs(16)) : label.fontSize,
-              minHeight: Math.max(44, tokens.fs(32)), paddingHorizontal: 8, borderWidth: 1, borderColor: tokens.border, borderRadius: 8 }} />
-          {rephraseError ? <Text testID="option-rephrase-error" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>
-            {t(rephraseError === "answerShape" ? "answerCard.rephraseShapeBlocked" : "answerCard.rephraseSendFailed")}
-          </Text> : null}
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Pressable {...focusProps("option-rephrase-send")} testID="option-rephrase-send" accessibilityRole="button"
-              disabled={rephraseBusy} accessibilityState={{ disabled: rephraseBusy }}
-              onPress={() => { void submitRephrase(); }}
-              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accentBg }, focusStyle("option-rephrase-send")]}>
-              <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.rephraseSend")}</Text>
-            </Pressable>
-            <Pressable {...focusProps("option-rephrase-cancel")} testID="option-rephrase-cancel" accessibilityRole="button" onPress={() => { setRephraseOpen(null); setRephraseText(""); setRephraseError(null); }}
-              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-rephrase-cancel")]}>
-              <Text style={label}>{t("answerCard.rephraseCancel")}</Text>
-            </Pressable>
-          </View>
-        </View> : null}
+        {pinnedBody ? null : rephraseEditor}
         {newerQuestion}
         {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text testID="option-card-intro-text" style={{ ...muted, flex: 1 }}>{sendHoldEnabled ? t("answerCard.introWithUndo") : t("answerCard.intro")}</Text>
@@ -2225,9 +2229,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             {session.set.questions.map((_, i) => i === index ? renderQuestion(i) : <View key={i} testID="option-question-measure" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" {...({ "aria-hidden": true } as object)} style={{ visibility: "hidden", pointerEvents: "none" } as ViewStyle}>{renderQuestion(i, true)}</View>)}
           </View> : renderQuestion(index);
           if (!pinnedBody) return body;
-          if (compactSheet) return <>{body}{customOpen && customConfirmed === undefined
+          if (compactSheet) return <>{body}{rephraseEditor}{customOpen && customConfirmed === undefined
             ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight }}>{t("answerCard.hintCustom")}</Text> : null}{savedRepliesRow}</>;
-          return scrollQuestionBody(<>{body}{savedRepliesRow}</>);
+          return scrollQuestionBody(<>{body}{rephraseEditor}{savedRepliesRow}</>);
         })()}
         {queue ? null : <>{nextQuestion}{sendError}</>}
         {/* Keep the full preview in the narrow sheet without expanding its footer. */}

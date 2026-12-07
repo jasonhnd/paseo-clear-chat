@@ -1739,6 +1739,20 @@ function applyRephraseCarry(agentId: string, session: OptionSession): OptionSess
   for (const [index, value] of Object.entries(result.choices)) choices[Number(index)] = value;
   const notes = { ...session.notes };
   for (const [index, value] of Object.entries(result.notes)) if (value) notes[Number(index)] = value;
+  const multi = { ...session.multi, ...result.multi };
+  const limitNotices = { ...session.limitNotices };
+  // A cap the new card states wins over the run the old card carried, exactly as it does
+  // when a stored draft is restored: keep the first letters and say which ones. Leaving
+  // three ticks beside "At most 2 per answer" would tell the reader nothing until Send.
+  for (const entry of result.applied) {
+    const limit = session.set.questions[entry.newIndex]?.maxChoices;
+    if (limit === undefined || multi[entry.newIndex] !== true) continue;
+    const letters = choiceLetters(choices[entry.newIndex] ?? "");
+    if (letters.length <= limit) continue;
+    choices[entry.newIndex] = letters.slice(0, limit).join(",");
+    entry.letters = letters.slice(0, limit);
+    limitNotices[entry.newIndex] = "trimmed";
+  }
   pendingRephrases.delete(agentId);
   return {
     ...session,
@@ -1746,7 +1760,8 @@ function applyRephraseCarry(agentId: string, session: OptionSession): OptionSess
     notes,
     customDrafts: { ...session.customDrafts, ...result.customDrafts },
     customOpen: { ...session.customOpen, ...result.customOpen },
-    multi: { ...session.multi, ...result.multi },
+    multi,
+    ...(Object.keys(limitNotices).length ? { limitNotices } : {}),
     rephrase: {
       requestedAt: pending.requestedAt,
       oldQuestions: pending.questions,
