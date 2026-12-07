@@ -166,6 +166,25 @@ test("an older notification settings document keeps workspace snoozes and has no
   assert.deepEqual(notification.replySnoozes, [], "an old document carries no reply snoozes");
 });
 
+test("a notification settings document from the first build keeps its askedAt reply snoozes", async (t) => {
+  const h = fixture(t);
+  const definition = h.load("shared/settings.ts").presentationSettings;
+  const values = {
+    preferences: {
+      showQuestionNotifications: true,
+      questionNudgeSnoozes: [{ workspaceId: "ws-1", day: "2026-12-03" }],
+      questionNudgeReplySnoozes: [{ agentId: "agent-a", askedAt: 1000, day: "2026-12-03" }],
+    },
+    legacyMigrated: true,
+  };
+  const migrated = definition.schema.parse(await definition.migrate(values, 2));
+  assert.deepEqual(migrated, values, "the first build's entry is still a valid document");
+  const notification = h.load("server/question-notifications.ts")
+    .questionNotificationSettings(migrated.preferences);
+  assert.deepEqual(notification.replySnoozes,
+    [{ agentId: "agent-a", askedAt: 1000, day: "2026-12-03" }]);
+});
+
 test("version two settings retain fold choices during schema migration", async (t) => {
   const h = fixture(t);
   const definition = h.load("shared/settings.ts").presentationSettings;

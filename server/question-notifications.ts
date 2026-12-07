@@ -20,7 +20,7 @@ import {
   questionWasWaitingBefore,
   selectNewQuestionRows,
   selectQuestionReminders,
-  type QuestionNudgeReplySnooze,
+  type QuestionNudgeReplySnoozeEntry,
   type QuestionNudgeSettings,
   type QuestionNudgeSnooze,
   type QuestionNotificationLanguage,
@@ -58,7 +58,7 @@ export interface QuestionNotificationSettings {
   quietStart: string | null;
   quietEnd: string | null;
   snoozes: readonly QuestionNudgeSnooze[];
-  replySnoozes: readonly QuestionNudgeReplySnooze[];
+  replySnoozes: readonly QuestionNudgeReplySnoozeEntry[];
 }
 
 /** The stored snooze list, keeping only entries the daemon can use. */
@@ -75,19 +75,42 @@ function questionNudgeSnoozes(value: unknown): QuestionNudgeSnooze[] {
   return snoozes;
 }
 
-/** The stored reply snooze list, keeping only entries the daemon can use. */
-function questionNudgeReplySnoozes(value: unknown): QuestionNudgeReplySnooze[] {
+/** The stored reply snooze list, keeping only entries the daemon can use. The stable shape
+ * carries the reply-text hash and the directory's user message; the legacy shape (page
+ * instant) is kept so a document written by the first build still loads. */
+function questionNudgeReplySnoozes(value: unknown): QuestionNudgeReplySnoozeEntry[] {
   if (!Array.isArray(value)) return [];
-  const snoozes: QuestionNudgeReplySnooze[] = [];
+  const snoozes: QuestionNudgeReplySnoozeEntry[] = [];
   for (const entry of value) {
     if (!entry || typeof entry !== "object") continue;
-    const record = entry as { agentId?: unknown; askedAt?: unknown; day?: unknown };
+    const record = entry as {
+      agentId?: unknown;
+      replyFingerprint?: unknown;
+      lastUserMessageAt?: unknown;
+      askedAt?: unknown;
+      day?: unknown;
+    };
     if (typeof record.agentId !== "string" || record.agentId.length === 0) continue;
-    if (typeof record.askedAt !== "number" || !Number.isFinite(record.askedAt)) continue;
     if (typeof record.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(record.day)) continue;
-    snoozes.push({ agentId: record.agentId, askedAt: record.askedAt, day: record.day });
+    if (typeof record.replyFingerprint === "string" && record.replyFingerprint.length > 0) {
+      const stamp = record.lastUserMessageAt;
+      if (stamp !== null && stamp !== undefined
+        && (typeof stamp !== "number" || !Number.isFinite(stamp))) continue;
+      snoozes.push({
+        agentId: record.agentId,
+        replyFingerprint: record.replyFingerprint,
+        lastUserMessageAt: stamp ?? null,
+        day: record.day,
+      });
+      continue;
+    }
+    if (typeof record.askedAt === "number" && Number.isFinite(record.askedAt)) {
+      snoozes.push({ agentId: record.agentId, askedAt: record.askedAt, day: record.day });
+    }
   }
-  return snoozes;
+  // The settings schema caps the list too; this keeps a hand-edited document from making
+  // the scan hold more entries than the UI can write.
+  return snoozes.slice(-100);
 }
 
 /** The subset of the host settings this feature reads. */
@@ -637,7 +660,8 @@ export function createQuestionNotifications(
         continue;
       }
       // Rule 13: a workspace snooze holds reminders only. The first notification for a new
-      // waiting question is still sent; the snooze is applied when reminders are selected.
+      // waiting question is still sent; the snooze is applied when reminders are selected,
+      // where a reply snooze is checked first and the workspace snooze second.
       candidates.push(row);
     }
     const announcedWorkspaces = new Map<string, NonNullable<ReturnType<typeof state.clock>>>();

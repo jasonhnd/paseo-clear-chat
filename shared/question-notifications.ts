@@ -246,19 +246,31 @@
  *     nothing is replayed: the next scan that finds a due reminder applies the normal batching.
  *     Snooze: the unanswered list offers "No more reminders today" per row. Tapping it first
  *     opens a two-choice menu. "Only this one" (the first, default choice) stores
- *     `preferences.questionNudgeReplySnoozes` as `{ agentId, askedAt, day }`: the row's
- *     conversation, the reply's page instant and the local date. The daemon holds reminders
- *     for that reply while the day matches, so a newer reply in the same conversation (a new
- *     `askedAt`) is reminded normally; a host rewrite of `askedAt` also stops the match, which
- *     is accepted because the key follows the row. "Whole workspace" keeps the earlier
- *     behavior: `preferences.questionNudgeSnoozes` as `{ workspaceId, day }` holds every
- *     reminder in that workspace for the local day. The scan checks the reply list first and
- *     then the workspace list; only a row in neither is reminded. Both lists are bounded at
- *     100 entries, oldest first, and an entry stops matching after local midnight. A client
- *     from before this change does not know the reply list: the settings schema drops the
- *     unknown key, so it behaves as if no reply were snoozed instead of failing. The first
- *     question notification is not affected by either list: a new waiting question is still
- *     announced, and only its reminder ladder is held. The button lives in the list because
+ *     `preferences.questionNudgeReplySnoozes` with a stable reply identity: `agentId`, the
+ *     reply-text hash (`replyFingerprint`, the same value the scan row carries) and the
+ *     directory's `lastUserMessageAt` (null when the host has none), plus the local `day`.
+ *     The key is `agentId\0replyFingerprint\0lastUserMessageAt\0day`, with an empty string for
+ *     a missing user message. Page timestamps are not part of it, so an ACP `session/load`
+ *     replay that restamps every row leaves the snooze matching. A new reply with different
+ *     text is a new identity and is announced and reminded normally; an edited reply also
+ *     stops matching, because its text hash changed. A rewrite that keeps the same text and
+ *     the same directory stamp is the same row and stays snoozed. Entries written by the
+ *     first build of this feature used `askedAt` instead; those are still read for the same
+ *     reply on the same local day (a replay can stop that legacy match, which is accepted
+ *     for old entries) and are dropped by the same 100-entry cap. Choosing "Only this one"
+ *     after "Whole workspace" withdraws that workspace's mute for the day, so the person's
+ *     last choice is the one that applies; choosing "Whole workspace" clears this row's
+ *     finer entry. The row label follows the effective scope: a muted workspace reads as a
+ *     muted workspace even when an older reply entry also exists.
+ *     "Whole workspace" keeps the earlier behavior: `preferences.questionNudgeSnoozes` as
+ *     `{ workspaceId, day }` holds every reminder in that workspace for the local day. The
+ *     scan checks the reply list first and then the workspace list; only a row in neither is
+ *     reminded. Both lists are bounded at 100 entries, oldest first, and an entry stops
+ *     matching after local midnight. A client from before this change does not know the
+ *     reply list: the settings schema drops the unknown key, so it behaves as if no reply
+ *     were snoozed instead of failing. The first question notification is not affected by
+ *     either list: a new waiting question is still announced, and only its reminder ladder
+ *     is held. The button lives in the list because
  *     `client.onNotificationOpen` receives only an event and navigation actions; it has no
  *     rendering surface for a button. The master switch (rule 8) off stops reminders too. A
  *     reminder send follows rule 9: `sent`/`deduplicated` count, any other answer is logged
@@ -382,14 +394,27 @@ export interface QuestionNudgeSnooze {
   day: string;
 }
 
-/** One reply's snooze for one local calendar day (rule 13). */
+/** One reply's snooze for one local calendar day (rule 13). The identity is stable across
+ * a host replay: the conversation, the reply-text hash and the directory's user message. */
 export interface QuestionNudgeReplySnooze {
   agentId: string;
-  /** The reply's page instant, the row's identity for this feature. */
-  askedAt: number;
+  /** Hash of the reply text, the same value as `replyFingerprint` on the scan row. */
+  replyFingerprint: string;
+  /** The directory's latest user message; null when the host has none. */
+  lastUserMessageAt: number | null;
   /** `YYYY-MM-DD` on the daemon's local calendar. */
   day: string;
 }
+
+/** An entry written by the first build of this feature, keyed by the page instant. It is
+ * still honoured for the same reply on the same day, but a replay can stop the match. */
+export interface QuestionNudgeLegacyReplySnooze {
+  agentId: string;
+  askedAt: number;
+  day: string;
+}
+
+export type QuestionNudgeReplySnoozeEntry = QuestionNudgeReplySnooze | QuestionNudgeLegacyReplySnooze;
 
 /** The reminder settings a scan reads (rule 13). */
 export interface QuestionNudgeSettings {
@@ -399,7 +424,7 @@ export interface QuestionNudgeSettings {
   quietStart: string | null;
   quietEnd: string | null;
   snoozes: readonly QuestionNudgeSnooze[];
-  replySnoozes: readonly QuestionNudgeReplySnooze[];
+  replySnoozes: readonly QuestionNudgeReplySnoozeEntry[];
 }
 
 /** The state file's reminder clocks for one identity (rule 13). */
@@ -452,17 +477,46 @@ export function questionNudgeSnoozed(
 }
 
 /**
- * Rule 13: this reply was snoozed for this local day. The key follows the row's `askedAt`,
- * not the reply text, so a rewritten reply with a new instant is not held by the old entry.
+ * Rule 13: the stable key of one reply's snooze, with the local day. The directory's user
+ * message is the empty string when the host has none, matching the notification identity.
+ */
+export function questionNudgeReplyKey(row: {
+  agentId: string;
+  replyFingerprint?: string | null;
+  lastUserMessageAt?: number | null;
+}, day: string): string {
+  const stamp = row.lastUserMessageAt === null || row.lastUserMessageAt === undefined
+    ? ""
+    : String(row.lastUserMessageAt);
+  return `${row.agentId}\u0000${row.replyFingerprint ?? ""}\u0000${stamp}\u0000${day}`;
+}
+
+/**
+ * Rule 13: this reply was snoozed for this local day. The key follows the conversation, the
+ * reply-text hash and the directory's user message, never the page instant, so an ACP replay
+ * that restamps every row cannot release the reminder. A legacy entry written by the first
+ * build still matches its own page instant on the same day.
  */
 export function questionNudgeReplySnoozed(
-  row: { agentId: string; askedAt: number },
-  replySnoozes: readonly QuestionNudgeReplySnooze[] | undefined,
+  row: {
+    agentId: string;
+    askedAt?: number;
+    replyFingerprint?: string | null;
+    lastUserMessageAt?: number | null;
+  },
+  replySnoozes: readonly QuestionNudgeReplySnoozeEntry[] | undefined,
   day: string,
 ): boolean {
-  if (!row.agentId || !Number.isFinite(row.askedAt)) return false;
-  return (replySnoozes ?? []).some(entry => entry.agentId === row.agentId
-    && entry.askedAt === row.askedAt && entry.day === day);
+  if (!row.agentId) return false;
+  const stable = typeof row.replyFingerprint === "string" && row.replyFingerprint.length > 0;
+  const key = stable ? questionNudgeReplyKey(row, day) : null;
+  return (replySnoozes ?? []).some(entry => {
+    if (entry.agentId !== row.agentId || entry.day !== day) return false;
+    if ("askedAt" in entry) {
+      return typeof row.askedAt === "number" && entry.askedAt === row.askedAt;
+    }
+    return key !== null && questionNudgeReplyKey(entry, entry.day) === key;
+  });
 }
 
 /**

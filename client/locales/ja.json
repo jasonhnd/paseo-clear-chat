@@ -360,7 +360,7 @@
       "snooze": "今日は再通知しない",
       "snoozed": "今日は再通知しない（設定済み）",
       "snoozeMenuLabel": "通知の選択肢",
-      "snoozeOne": "この 1 件だけ",
+      "snoozeOne": "この1件だけ",
       "snoozeOneHint": "この返信のリマインダーだけを止める",
       "snoozeWorkspace": "ワークスペース全体",
       "snoozeWorkspaceHint": "このワークスペースの回答待ちすべてのリマインダーを止める",

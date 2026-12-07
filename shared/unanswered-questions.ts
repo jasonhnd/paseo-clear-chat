@@ -229,6 +229,11 @@ export interface UnansweredQuestionRow {
   firstQuestionTitle: string;
   /** Exact question identity, returned only for the answer queue. */
   replyText?: string;
+  /** Hash of the reply text; with `agentId` and `lastUserMessageAt` it names one reply
+   *  across a host replay (the reminder snooze keys on it). */
+  replyFingerprint?: string;
+  /** The directory's latest user message, for the same stable reply identity. */
+  lastUserMessageAt?: number | null;
   /** For a child, the parent's visible workspace, never the child's own workspace.
    *  The host workspace of the conversation is what the reminder snooze is keyed by (rule 13). */
   workspaceId?: string | null;
@@ -281,7 +286,9 @@ export function unansweredTitlePreview(text: string, max: number = UNANSWERED_TI
  *
  * The daemon reads the conversation directory and one latest timeline page per candidate.
  * No message text crosses the boundary: a row carries the conversation id and title, the
- * reply time, the question count and the first question's title. The client owns the two
+ * reply time, the question count, the first question's title, the reply-text hash and the
+ * directory's last user message. The hash and stamp let a client key a reminder snooze on a
+ * reply identity that a host replay does not rewrite. The client owns the two
  * states only it can know (a dismissed card and a card still counting down), so they are
  * not in this answer.
  */
@@ -313,6 +320,9 @@ export const unansweredQuestionRowSchema = z.object({
   /** The first question's title, uncut; the client shortens it for display. */
   firstQuestionTitle: z.string(),
   replyText: z.string().optional(),
+  /** The reply-text hash and the directory's user message: a replay-stable reply identity. */
+  replyFingerprint: z.string().optional(),
+  lastUserMessageAt: z.number().finite().nullable().optional(),
   /** The workspace a reminder snooze is keyed by; null when the host did not name one. */
   workspaceId: z.string().nullable().optional(),
   parent: z.object({ agentId: z.string(), title: z.string().nullable() }).optional(),

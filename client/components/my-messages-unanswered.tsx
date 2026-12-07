@@ -452,12 +452,15 @@ export function MyMessagesUnanswered({
                 preferences.questionNudgeReplySnoozes,
                 today,
               );
+              const canSnoozeReply = !!question.replyFingerprint;
               const menuKey = `${question.agentId}:${question.askedAt}`;
               const menuOpen = snoozeMenuFor === menuKey;
-              const snoozeLabel = replySnoozed
-                ? t("myMessages.unanswered.snoozedOne")
-                : snoozed
-                  ? t("myMessages.unanswered.snoozedWorkspace")
+              // The label follows the effective scope: a muted workspace reads as a muted
+              // workspace even when an older, finer entry also exists.
+              const snoozeLabel = snoozed
+                ? t("myMessages.unanswered.snoozedWorkspace")
+                : replySnoozed
+                  ? t("myMessages.unanswered.snoozedOne")
                   : t("myMessages.unanswered.snooze");
               return (
                 <Pressable
@@ -513,26 +516,30 @@ export function MyMessagesUnanswered({
                       accessibilityLabel={t("myMessages.unanswered.snoozeMenuLabel")}
                       style={{ gap: 4, paddingTop: 4 }}
                     >
-                      <Pressable
-                        testID="my-messages-unanswered-snooze-one"
-                        accessibilityRole="button"
-                        accessibilityLabel={t("myMessages.unanswered.snoozeOne")}
-                        onPress={(event) => {
-                          event?.stopPropagation?.();
-                          setSnoozeMenuFor(null);
-                          void snoozeQuestionNudgeReply(
-                            question.agentId,
-                            question.askedAt,
-                            localDateKey(nowMs()),
-                          );
-                        }}
-                        style={{ ...button, borderColor: tokens.accent, backgroundColor: tokens.accentBg, gap: 2 }}
-                      >
-                        <Text style={{ ...small, fontWeight: "600", color: tokens.accent }}>
-                          {t("myMessages.unanswered.snoozeOne")}
-                        </Text>
-                        <Text style={small}>{t("myMessages.unanswered.snoozeOneHint")}</Text>
-                      </Pressable>
+                      {canSnoozeReply ? (
+                        <Pressable
+                          testID="my-messages-unanswered-snooze-one"
+                          accessibilityRole="button"
+                          accessibilityLabel={t("myMessages.unanswered.snoozeOne")}
+                          onPress={(event) => {
+                            event?.stopPropagation?.();
+                            setSnoozeMenuFor(null);
+                            void snoozeQuestionNudgeReply({
+                              agentId: question.agentId,
+                              replyFingerprint: question.replyFingerprint ?? "",
+                              lastUserMessageAt: question.lastUserMessageAt ?? null,
+                              workspaceId: question.workspaceId,
+                              askedAt: question.askedAt,
+                            }, localDateKey(nowMs()));
+                          }}
+                          style={{ ...button, borderColor: tokens.accent, backgroundColor: tokens.accentBg, gap: 2 }}
+                        >
+                          <Text style={{ ...small, fontWeight: "600", color: tokens.accent }}>
+                            {t("myMessages.unanswered.snoozeOne")}
+                          </Text>
+                          <Text style={small}>{t("myMessages.unanswered.snoozeOneHint")}</Text>
+                        </Pressable>
+                      ) : null}
                       <Pressable
                         testID="my-messages-unanswered-snooze-workspace"
                         accessibilityRole="button"
@@ -541,7 +548,16 @@ export function MyMessagesUnanswered({
                           event?.stopPropagation?.();
                           setSnoozeMenuFor(null);
                           if (!question.workspaceId) return;
-                          void snoozeQuestionNudges(question.workspaceId, localDateKey(nowMs()));
+                          void snoozeQuestionNudges(
+                            question.workspaceId,
+                            localDateKey(nowMs()),
+                            {
+                              agentId: question.agentId,
+                              replyFingerprint: question.replyFingerprint ?? "",
+                              lastUserMessageAt: question.lastUserMessageAt ?? null,
+                              askedAt: question.askedAt,
+                            },
+                          );
                         }}
                         style={{ ...button, gap: 2 }}
                       >

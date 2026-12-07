@@ -1260,6 +1260,9 @@ function screenRow(index, askedAt = NOW - (index + 1) * HOUR) {
     askedAt,
     questionCount: index === 0 ? 2 : 1,
     firstQuestionTitle: index === 0 ? "Which plan?" : `Question ${index}`,
+    // The reminder snooze keys on this replay-stable identity, not the page instant.
+    replyFingerprint: `fingerprint-${index}`,
+    lastUserMessageAt: NOW - (index + 2) * HOUR,
   };
 }
 
@@ -1721,8 +1724,8 @@ test("a row with a workspace offers a menu whose second choice stores the whole 
   assert.equal(fixture.one(tree, "my-messages-unanswered-snooze-menu"), undefined, "the menu closes");
   assert.deepEqual(fixture.h.preferences.questionNudgeSnoozes,
     [{ workspaceId: "ws-1", day: dayKey() }]);
-  assert.equal(fixture.h.preferences.questionNudgeReplySnoozes, undefined,
-    "the whole-workspace choice does not write a reply snooze");
+  assert.deepEqual(fixture.h.preferences.questionNudgeReplySnoozes, [],
+    "the whole-workspace choice clears this row's finer entry");
 });
 
 test("the snooze menu puts Only this one first and stores exactly that reply", async t => {
@@ -1742,8 +1745,13 @@ test("the snooze menu puts Only this one first and stores exactly that reply", a
   await flush();
   tree = fixture.draw();
   assert.deepEqual(fixture.h.preferences.questionNudgeReplySnoozes,
-    [{ agentId: row.agentId, askedAt: row.askedAt, day: dayKey() }]);
-  assert.equal(fixture.h.preferences.questionNudgeSnoozes, undefined,
+    [{
+      agentId: row.agentId,
+      replyFingerprint: row.replyFingerprint,
+      lastUserMessageAt: row.lastUserMessageAt,
+      day: dayKey(),
+    }]);
+  assert.deepEqual(fixture.h.preferences.questionNudgeSnoozes, [],
     "the reply choice does not mute the workspace");
   assert.ok(fixture.h.text(fixture.one(tree, "my-messages-unanswered-snooze"))
     .includes("No more reminders for this reply today"));
@@ -1766,6 +1774,68 @@ test("snoozing one reply leaves the other waiting row in the same workspace acti
   assert.match(labels[0], /No more reminders for this reply today/);
   assert.match(labels[1], /No more reminders today/);
   assert.doesNotMatch(labels[1], /this reply today/, "the other row is not marked as snoozed");
+});
+
+test("the last scope chosen wins and the row label follows the effective scope", async t => {
+  const older = { ...screenRow(1), workspaceId: "ws-1" };
+  const newer = { ...screenRow(0), workspaceId: "ws-1" };
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([older, newer]),
+    preferences: {
+      questionNudgeSnoozes: [{ workspaceId: "ws-1", day: dayKey() }],
+      // Both scopes are present: the workspace mute is what actually applies, so the label
+      // must read as the workspace even for the row that also has a finer entry.
+      questionNudgeReplySnoozes: [{
+        agentId: older.agentId,
+        replyFingerprint: older.replyFingerprint,
+        lastUserMessageAt: older.lastUserMessageAt,
+        day: dayKey(),
+      }],
+    },
+  });
+  const labels = tree => fixture.all(tree, "my-messages-unanswered-snooze")
+    .map(node => fixture.h.text(node));
+  let tree = await readyScreen(fixture);
+  assert.match(labels(tree)[0], /this workspace today/);
+  assert.match(labels(tree)[1], /this workspace today/);
+
+  // Narrow the whole-workspace mute to the older row.
+  fixture.all(tree, "my-messages-unanswered-snooze")[0].props.onPress({ stopPropagation() {} });
+  tree = fixture.draw();
+  fixture.one(tree, "my-messages-unanswered-snooze-one").props.onPress({ stopPropagation() {} });
+  await flush();
+  tree = fixture.draw();
+  assert.match(labels(tree)[0], /this reply today/);
+  assert.match(labels(tree)[1], /No more reminders today/);
+  assert.deepEqual(fixture.h.preferences.questionNudgeSnoozes, [],
+    "the finer choice withdraws the workspace mute");
+  assert.equal(fixture.h.preferences.questionNudgeReplySnoozes.length, 1);
+
+  // Widen from the same row: the workspace entry comes back and this row's finer entry goes.
+  fixture.all(tree, "my-messages-unanswered-snooze")[0].props.onPress({ stopPropagation() {} });
+  tree = fixture.draw();
+  fixture.one(tree, "my-messages-unanswered-snooze-workspace").props.onPress({ stopPropagation() {} });
+  await flush();
+  tree = fixture.draw();
+  assert.match(labels(tree)[0], /this workspace today/);
+  assert.match(labels(tree)[1], /this workspace today/);
+  assert.deepEqual(fixture.h.preferences.questionNudgeReplySnoozes, [],
+    "the broader choice clears this row's reply entry");
+  assert.deepEqual(fixture.h.preferences.questionNudgeSnoozes,
+    [{ workspaceId: "ws-1", day: dayKey() }]);
+});
+
+test("a row without a reply identity offers only the whole-workspace choice", async t => {
+  const row = { ...screenRow(0), workspaceId: "ws-1" };
+  delete row.replyFingerprint;
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([row]) });
+  let tree = await readyScreen(fixture);
+  fixture.one(tree, "my-messages-unanswered-snooze").props.onPress({ stopPropagation() {} });
+  tree = fixture.draw();
+  assert.ok(fixture.one(tree, "my-messages-unanswered-snooze-menu"));
+  assert.equal(fixture.one(tree, "my-messages-unanswered-snooze-one"), undefined,
+    "an old daemon's row cannot be snoozed per reply");
+  assert.ok(fixture.one(tree, "my-messages-unanswered-snooze-workspace"));
 });
 
 test("a row without a workspace has no snooze control", async t => {
