@@ -1,0 +1,364 @@
+const assert = require("node:assert/strict");
+const { join, resolve } = require("node:path");
+const test = require("node:test");
+const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { createToolHarness } = require("./helpers/tool-harness.cjs");
+
+const root = resolve(__dirname, "..");
+const modules = createTsModules();
+const rephrase = modules.load(join(root, "shared/rephrase.ts"));
+const ledger = modules.load(join(root, "shared/decision-ledger.ts"));
+
+const CARD = `1) Storage?
+A Server
+B File
+
+2) Queue?
+A New queue
+B Old queue
+
+3) Ship?
+A Today
+B Later
+
+Reply with a letter for each.`;
+
+const RESTATED = `1) Storage?
+A Server
+B File
+
+2) Queue?
+A New queue (v2)
+B Old queue (v2)
+
+3) Ship?
+A Today
+B Later
+
+Reply with a letter for each.`;
+
+const UNRELATED = `1) Colour?
+A Red
+B Blue
+
+2) Size?
+A Small
+B Large
+
+3) Time?
+A Now
+B Later
+
+Reply with a letter for each.`;
+
+const emptyDraft = () => ({
+  choices: {}, notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, multi: {},
+});
+
+function question(number, stem, texts) {
+  return { number, stem, options: texts.map((text, index) => ({ letter: "ABCDEFGH"[index], text })) };
+}
+
+function optionSet(...questions) {
+  return {
+    questions: questions.map(entry => ({
+      number: entry.number,
+      title: entry.stem,
+      text: entry.stem,
+      options: entry.options.map(option => ({ ...option, recommended: false })),
+    })),
+    hint: false,
+    recommendedFound: false,
+  };
+}
+
+// One row per question pair. `expect` is the only outcome the rules allow.
+const pairs = [
+  // carry: the option texts are unchanged, so the letter still means the same thing.
+  ["identical question", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "File"]), "carry"],
+  ["stem whitespace", question(1, "Which  storage?", ["Server", "File"]), question(1, "Which storage? ", ["Server", "File"]), "carry"],
+  ["stem punctuation", question(1, "Storage?", ["Server", "File"]), question(1, "Storage!", ["Server", "File"]), "carry"],
+  ["stem case", question(1, "STORAGE?", ["Server", "File"]), question(1, "storage", ["Server", "File"]), "carry"],
+  ["stem bold markers", question(1, "**Storage?**", ["Server", "File"]), question(1, "Storage?", ["Server", "File"]), "carry"],
+  ["stem full-width punctuation", question(1, "Storage？", ["Server", "File"]), question(1, "Storage?", ["Server", "File"]), "carry"],
+  ["stem newline", question(1, "Which\nstorage?", ["Server", "File"]), question(1, "Which storage?", ["Server", "File"]), "carry"],
+  ["CJK stem spaces", question(1, "数据 放在 哪里？", ["服务器", "文件"]), question(1, "数据放在哪里", ["服务器", "文件"]), "carry"],
+  ["reworded stem, same options", question(1, "Which storage?", ["Server", "File"]), question(1, "Where should the data live?", ["Server", "File"]), "carry"],
+  ["options reordered", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["File", "Server"]), "changed"],
+  ["option trailing space", question(1, "Storage?", ["Server ", "File"]), question(1, "Storage?", ["Server", "File"]), "carry"],
+  ["option case", question(1, "Storage?", ["SERVER", "File"]), question(1, "Storage?", ["server", "File"]), "carry"],
+  ["four options same order", question(1, "Storage?", ["Server", "File", "Cache", "Other"]), question(1, "Storage?", ["Server", "File", "Cache", "Other"]), "carry"],
+  ["four options reordered", question(1, "Storage?", ["Server", "File", "Cache", "Other"]), question(1, "Storage?", ["Other", "Cache", "File", "Server"]), "changed"],
+  ["two-digit number", question(10, "Storage?", ["Server", "File"]), question(10, "Where?", ["Server", "File"]), "carry"],
+  ["Japanese stem", question(1, "どこに保存？", ["サーバー", "ファイル"]), question(1, "どこに保存しますか", ["サーバー", "ファイル"]), "carry"],
+  ["empty stem", question(1, "", ["Server", "File"]), question(1, "", ["Server", "File"]), "carry"],
+  ["numbers 1 and 3", question(3, "Ship?", ["Today", "Later"]), question(3, "When?", ["Today", "Later"]), "carry"],
+
+  // changed: the stem is the same, the option texts are not. No letter is guessed.
+  ["one option reworded", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "Disk"]), "changed"],
+  ["option added", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "File", "Cache"]), "changed"],
+  ["option removed", question(1, "Storage?", ["Server", "File", "Cache"]), question(1, "Storage?", ["Server", "File"]), "changed"],
+  ["letter set changed", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "Disk"]), "changed"],
+  ["two options reworded", question(1, "Storage?", ["Server", "File", "Cache"]), question(1, "Storage?", ["Host", "File", "Disk"]), "changed"],
+  ["option texts swapped", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["File", "Server"]), "changed"],
+  ["CJK option reworded", question(1, "存储？", ["服务器", "文件"]), question(1, "存储？", ["服务器", "磁盘"]), "changed"],
+  ["Japanese option reworded", question(1, "保存先？", ["サーバー", "ファイル"]), question(1, "保存先？", ["サーバー", "ディスク"]), "changed"],
+  ["number ten option reworded", question(10, "Storage?", ["Server", "File"]), question(10, "Storage?", ["Server", "Disk"]), "changed"],
+
+  // skip: neither the stem nor the option texts are equal. This is another question.
+  ["different number", question(1, "Storage?", ["Server", "File"]), question(2, "Storage?", ["Server", "File"]), "skip"],
+  ["different stem and options", question(1, "Storage?", ["Server", "File"]), question(1, "Colour?", ["Red", "Blue"]), "skip"],
+  ["one shared option, different stem", question(1, "Storage?", ["Server", "File"]), question(1, "Colour?", ["Server", "Blue"]), "skip"],
+  ["one shared option word, different stem", question(1, "Which storage?", ["Server", "File"]), question(1, "Which region?", ["Server", "EU"]), "skip"],
+  ["different numbers ten and one", question(10, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "File"]), "skip"],
+  ["letter renamed, different stem", question(1, "Storage?", ["Server", "File"]), question(1, "Where?", ["Server", "Disk"]), "skip"],
+  ["option added, different stem", question(1, "Storage?", ["Server", "File"]), question(1, "Where?", ["Server", "File", "Cache"]), "skip"],
+  ["CJK different stem and options", question(1, "存储？", ["服务器", "文件"]), question(1, "颜色？", ["红色", "蓝色"]), "skip"],
+  ["Japanese different stem and options", question(1, "保存先？", ["サーバー", "ファイル"]), question(1, "色？", ["赤", "青"]), "skip"],
+];
+
+for (const [name, oldQuestion, newQuestion, expected] of pairs) {
+  test(`matching: ${name} -> ${expected}`, () => {
+    const result = rephrase.carryRephraseAnswers([oldQuestion], emptyDraft(), optionSet(newQuestion));
+    const outcome = result.carried.length ? "carry" : result.changed.length ? "changed" : "skip";
+    assert.equal(outcome, expected);
+    assert.equal(result.matched, expected !== "skip" || result.carried.length + result.changed.length > 0);
+    if (expected === "changed") assert.ok(result.changed[0].letters.length > 0);
+    if (expected === "skip") assert.deepEqual(result.changed, []);
+  });
+}
+
+test("matching pairs by the number shown on the card, not by position", () => {
+  const oldQuestions = [
+    question(1, "Storage?", ["Server", "File"]),
+    question(2, "Queue?", ["New", "Old"]),
+  ];
+  const result = rephrase.carryRephraseAnswers(
+    oldQuestions,
+    emptyDraft(),
+    optionSet(question(2, "Queue?", ["New", "Old"]), question(1, "Storage?", ["Server", "File"])),
+  );
+  assert.deepEqual(result.carried.map(entry => [entry.number, entry.newIndex]), [[2, 0], [1, 1]]);
+});
+
+test("empty sets match nothing", () => {
+  const result = rephrase.carryRephraseAnswers([], emptyDraft(), optionSet());
+  assert.equal(result.matched, false);
+  assert.deepEqual(result.carried, []);
+  assert.deepEqual(result.changed, []);
+  assert.deepEqual(result.skipped, []);
+});
+
+/* ---------------------------------------------------------------------------------------
+ * Session integration: the request message, the 10-minute window, one-shot carry, the
+ * new card's own draft winning, and the ledger staying empty.
+ * ------------------------------------------------------------------------------------- */
+
+function fixture(t) {
+  const h = createToolHarness("web", { agents: { a: { status: "idle" }, b: { status: "idle" } } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const data = {};
+  s.setAnswerDraftStore({ read: key => data[key], write: (key, value) => { data[key] = value; } });
+  t.after(() => s.setAnswerDraftStore(null));
+  const sent = [];
+  s.setOptionSender(async (agentId, text) => { sent.push({ agentId, text }); });
+  return { h, s, sent };
+}
+
+async function requestOnCard(s, at = 10, detail = "what is the difference between B and C?", language = "en") {
+  s.publishAssistantReply("a", { at, text: CARD });
+  s.choose("a", 0, "B");
+  s.setNote("a", 0, "keep this");
+  s.choose("a", 2, "A");
+  const result = await s.sendRephraseRequest("a", at, detail, language);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  return result;
+}
+
+test("the request is an ordinary message, keeps the draft, and carries into the new card", async t => {
+  const { s, sent } = fixture(t);
+  const result = await requestOnCard(s);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].agentId, "a");
+  assert.equal(sent[0].text, "Please restate Q2: what is the difference between B and C?");
+  const old = s.getOptionSessionAt("a", 10);
+  assert.equal(old.sendState, "idle", "the card is not put into a send state");
+  assert.equal(old.rephrasePendingAt !== undefined, true);
+
+  // The host echoes the message like any other user message.
+  s.publishUserMessage("a", 11, result.text);
+  const waiting = s.getOptionSessionAt("a", 10);
+  assert.equal(waiting.readOnly, true, "an ordinary message makes the old card read-only");
+  assert.equal(waiting.followupStatus, "waiting", "the draft is kept for Continue answering");
+  assert.equal(waiting.choices[0], "B");
+  assert.equal(waiting.choices[2], "A");
+  assert.equal(waiting.notes[0], "keep this");
+
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  const next = s.getOptionSessionAt("a", 20);
+  assert.deepEqual(next.choices, { 0: "B", 2: "A" });
+  assert.equal(next.notes[0], "keep this");
+  assert.equal(next.customDrafts[1], undefined, "the changed question is not guessed at");
+  assert.deepEqual(next.rephrase.carried.map(entry => entry.number).sort(), [1, 3]);
+  assert.deepEqual(next.rephrase.changed.map(entry => entry.number), [2]);
+  assert.deepEqual(next.rephrase.changed[0].letters, ["A", "B"]);
+  assert.equal(next.sendState, "idle");
+  assert.equal(sent.length, 1, "carrying never sends anything");
+});
+
+test("the ledger records no decision for the restatement message", () => {
+  const message = rephrase.formatRephraseMessage("en", 2, "what is the difference between B and C?");
+  const rows = ledger.decisionsFromExchange({
+    replyText: CARD, messageText: message, at: 11, agentId: "a", title: null, messageId: null,
+  });
+  assert.deepEqual(rows, []);
+  // Sibling case: the same fixture does record a real answer, so the empty result is not dead.
+  const answered = ledger.decisionsFromExchange({
+    replyText: CARD, messageText: "1B 3A", at: 11, agentId: "a", title: null, messageId: null,
+  });
+  assert.deepEqual(answered.map(row => [row.question, row.letter]), [[1, "B"], [3, "A"]]);
+});
+
+test("a detail that looks like an answer is refused before the host sees it", async t => {
+  const { s, sent } = fixture(t);
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  const result = await s.sendRephraseRequest("a", 10, "2B 是什么意思", "en");
+  assert.deepEqual(result, { ok: false, reason: "answerShape" });
+  assert.equal(sent.length, 0);
+  assert.equal(s.getOptionSessionAt("a", 10).rephrasePendingAt, undefined);
+});
+
+test("the 10-minute window starts when the host accepts the request", async t => {
+  const { s } = fixture(t);
+  let now = 1_000_000;
+  s.__setRephraseClockForTests(() => now);
+  t.after(() => s.__setRephraseClockForTests(null));
+  await requestOnCard(s);
+  now += rephrase.REPHRASE_WINDOW_MS;
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  assert.deepEqual(s.getOptionSessionAt("a", 20).choices, { 0: "B", 2: "A" }, "the last millisecond still counts");
+
+  const second = fixture(t);
+  let later = 1_000_000;
+  second.s.__setRephraseClockForTests(() => later);
+  t.after(() => second.s.__setRephraseClockForTests(null));
+  await requestOnCard(second.s);
+  later += rephrase.REPHRASE_WINDOW_MS + 1;
+  second.s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  assert.deepEqual(second.s.getOptionSessionAt("a", 20).choices, {}, "past the window nothing is carried");
+  assert.equal(second.s.getOptionSessionAt("a", 20).rephrase, undefined);
+});
+
+test("a request never crosses conversations or reaches an older card", async t => {
+  const { s } = fixture(t);
+  await requestOnCard(s);
+  s.publishAssistantReply("b", { at: 20, text: RESTATED });
+  assert.deepEqual(s.getOptionSessionAt("b", 20).choices, {});
+  assert.equal(s.getOptionSessionAt("b", 20).rephrase, undefined);
+  assert.equal(s.getOptionSessionAt("a", 20), null, "only a later reply on the same agent qualifies");
+});
+
+test("only the first later card consumes the request", async t => {
+  const { s } = fixture(t);
+  await requestOnCard(s);
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  assert.deepEqual(s.getOptionSessionAt("a", 20).choices, { 0: "B", 2: "A" });
+  s.publishAssistantReply("a", { at: 30, text: RESTATED });
+  assert.deepEqual(s.getOptionSessionAt("a", 30).choices, {});
+  assert.equal(s.getOptionSessionAt("a", 30).rephrase, undefined);
+});
+
+test("an unrelated reply does not consume the request; the next matching card still carries", async t => {
+  const { s } = fixture(t);
+  await requestOnCard(s);
+  s.publishAssistantReply("a", { at: 20, text: UNRELATED });
+  assert.deepEqual(s.getOptionSessionAt("a", 20).choices, {});
+  assert.equal(s.getOptionSessionAt("a", 20).rephrase, undefined);
+  s.publishAssistantReply("a", { at: 30, text: RESTATED });
+  assert.deepEqual(s.getOptionSessionAt("a", 30).choices, { 0: "B", 2: "A" });
+});
+
+test("the new card's own draft wins over a carried answer", async t => {
+  const h = createToolHarness("web", { agents: { a: { status: "idle" } } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const data = {};
+  s.setAnswerDraftStore({ read: key => data[key], write: (key, value) => { data[key] = value; } });
+  t.after(() => s.setAnswerDraftStore(null));
+  const sent = [];
+  s.setOptionSender(async (agentId, text) => { sent.push({ agentId, text }); });
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  s.choose("a", 0, "B");
+  s.setNote("a", 0, "old note");
+  s.choose("a", 2, "A");
+  await s.sendRephraseRequest("a", 10, "", "en");
+  data[s.answerDraftKey("a", 20)] = {
+    schema: 1, choices: { 0: "A" }, customDrafts: {}, customOpen: {}, activeQuestion: 0, replyText: RESTATED,
+  };
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  const next = s.getOptionSessionAt("a", 20);
+  assert.equal(next.choices[0], "A", "the reader's newer draft keeps Q1");
+  assert.equal(next.notes[0], undefined);
+  assert.equal(next.choices[2], "A", "Q3 was untouched and is carried");
+  assert.deepEqual(next.rephrase.carried.map(entry => entry.number), [3]);
+});
+
+test("an unconfirmed Other text is carried open and unconfirmed", async t => {
+  const h = createToolHarness("web", { agents: { a: { status: "idle" } } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  s.setOptionSender(async () => {});
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  s.openCustom("a", 0, 10);
+  s.setCustomDraft("a", 0, "half-typed thought", 10);
+  await s.sendRephraseRequest("a", 10, "", "en");
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  const next = s.getOptionSessionAt("a", 20);
+  assert.equal(next.customDrafts[0], "half-typed thought");
+  assert.equal(next.customOpen[0], true);
+  assert.equal(next.customConfirmed[0], undefined);
+  assert.equal(next.choices[0], undefined);
+});
+
+test("a confirmed written answer becomes an open, unconfirmed draft", async t => {
+  const h = createToolHarness("web", { agents: { a: { status: "idle" } } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  s.setOptionSender(async () => {});
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  s.openCustom("a", 0, 10);
+  s.setCustomDraft("a", 0, "written but never sent", 10);
+  assert.equal(s.confirmCustom("a", 0, 10), "confirmed");
+  await s.sendRephraseRequest("a", 10, "", "en");
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  const next = s.getOptionSessionAt("a", 20);
+  assert.equal(next.customDrafts[0], "written but never sent");
+  assert.equal(next.customOpen[0], true);
+  assert.equal(next.customConfirmed[0], undefined, "the written answer is not auto-confirmed");
+  assert.equal(next.choices[0], undefined);
+});
+
+test("a failed send leaves no request and keeps the card editable", async t => {
+  const h = createToolHarness("web", { agents: { a: { status: "idle" } } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  s.setOptionSender(async () => { throw new Error("offline"); });
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  const result = await s.sendRephraseRequest("a", 10, "", "en");
+  assert.deepEqual(result, { ok: false, reason: "send" });
+  const card = s.getOptionSessionAt("a", 10);
+  assert.equal(card.rephrasePendingAt, undefined);
+  assert.equal(card.readOnly, false);
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  assert.deepEqual(s.getOptionSessionAt("a", 20).choices, {});
+});
+
+test("no request means no carry, and a reload has no request to replay", async t => {
+  const { s } = fixture(t);
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  s.choose("a", 0, "B");
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  assert.deepEqual(s.getOptionSessionAt("a", 20).choices, {});
+  assert.equal(s.getOptionSessionAt("a", 20).rephrase, undefined);
+});

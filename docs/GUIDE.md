@@ -118,6 +118,9 @@ A question with a letter or a confirmed **Other** answer shows **Unanswer this q
 
 When any option on the current question has an explanation, the question header shows **Titles only**, off by default. With it on, an option keeps its letter, tick, recommendation badge or checkbox and the first line of its text; the rest of that block and any following block are hidden, and **Show details** below the option opens that one explanation and changes to **Hide details**. The reveal control is a sibling of the option row, not inside it, so it never selects or sends; it has a 44-point target and an expanded state for a screen reader. The accessible name and the option label keep the full text. The switch and the opened explanations belong to the open card and the question visit: a new card or a replaced reply starts expanded, and changing the question hides what was opened on the previous one. A collapse or expansion keeps the pressed control at its offset inside the card's scroll area.
 
+### Restating a question
+
+If a question is unclear, press **Restate this question…** next to **Not options**, optionally write what is unclear, and send. Clear Chat posts a normal chat message naming the question, for example **Please restate Q2: what is the difference between B and C?**; it is not an answer. Your answers stay on the old card, which becomes read-only with its draft kept. When the agent's new card arrives within ten minutes, the answers for questions whose options did not change are filled in for you as a draft: nothing is confirmed or sent. A question whose options changed is left empty and names the letters that changed. The new card says **Restated — earlier wording kept**; press it to read the old wording. The request and the old wording live only in this app session.
 
 ## Approvals in the waiting list
 
