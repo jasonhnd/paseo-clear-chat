@@ -5,8 +5,8 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const afterFocus = () => new Promise(resolve => setTimeout(resolve, 10));
 
-function fixture(t, text) {
-  const h = createToolHarness("web", { width: 1280, agents: { a: { status: "idle" } } });
+function fixture(t, text, { width = 1280 } = {}) {
+  const h = createToolHarness("web", { width, agents: { a: { status: "idle" } } });
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
   const Card = h.load("client/components/option-card.tsx").OptionCard;
@@ -157,6 +157,48 @@ test("Options below scrolls to the first option without choosing or sending", as
   assert.deepEqual(s.getOptionSessionAt("a", 10).dismissed, false);
 });
 
+test("the question stem shows a focus ring while it holds the keyboard", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const props = queueProps(h);
+  let tree = h.draw({ type: Card, props });
+  const view = viewportCard({ scrollTop: 0, rows: { F: [250, 300] } });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  const outline = node => [node.props.style].flat().find(part => part && "outlineStyle" in part) ?? {};
+  let stem = byId(h, tree, "option-question-stem");
+  assert.equal(typeof stem.props.onFocus, "function", "the stem reports its own focus on the web");
+  assert.equal(outline(stem).outlineStyle, "none", "no ring before the stem is focused");
+  stem.props.onFocus();
+  tree = h.draw({ type: Card, props });
+  stem = byId(h, tree, "option-question-stem");
+  assert.equal(outline(stem).outlineStyle, "solid", "a programmatic focus must be visible, not only :focus-visible");
+  assert.equal(outline(stem).outlineColor, h.tokens.accent);
+  stem.props.onBlur();
+  tree = h.draw({ type: Card, props });
+  assert.equal(outline(byId(h, tree, "option-question-stem")).outlineStyle, "none");
+});
+
+test("Options below takes a keyboard focus ring and a 44 px target on a narrow screen", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const props = queueProps(h);
+  let tree = h.draw({ type: Card, props });
+  const outline = node => [node.props.style].flat().find(part => part && "outlineStyle" in part) ?? {};
+  const height = node => [node.props.style].flat().find(part => part && "minHeight" in part)?.minHeight;
+  let link = byId(h, tree, "option-options-below");
+  assert.equal(typeof link.props.onFocus, "function", "the link joins the card's focus ring");
+  assert.equal(outline(link).outlineStyle, "none");
+  link.props.onFocus();
+  tree = h.draw({ type: Card, props });
+  link = byId(h, tree, "option-options-below");
+  assert.equal(outline(link).outlineStyle, "solid");
+  assert.equal(height(link), 24, "a mouse-width card keeps the small link");
+
+  const narrow = fixture(t, sixOptions, { width: 390 });
+  const narrowTree = narrow.h.draw({ type: narrow.Card, props: queueProps(narrow.h) });
+  assert.equal(height(byId(narrow.h, narrowTree, "option-options-below")), 44,
+    "a narrow web queue must reach the 44 px touch target");
+});
+
 test("only the queue surface offers Options below", async t => {
   const { h, Card } = fixture(t, sixOptions);
   for (const surface of ["popover", "timeline"]) {
@@ -199,7 +241,7 @@ function queuePage(id, at) {
     entries: [{ timestamp: new Date(at).toISOString(), item: { type: "assistant_message", text: queueReply } }] };
 }
 
-function queueFixture(t) {
+function queueFixture(t, params = {}) {
   const rows = [queueRow("blue", "Blue conversation", SECOND), queueRow("amber", "Amber conversation", FIRST)];
   const agents = {
     ref(ref) {
@@ -220,7 +262,7 @@ function queueFixture(t) {
   const session = h.load("client/option-session.ts");
   const Screen = h.load("client/components/answer-queue-screen.tsx").AnswerQueueScreen;
   t.after(() => { h.unmount(); session.abortSendHolds(); h.dispose(); });
-  const props = { theme: { colors: {} }, layout: { compact: false, platform: "web" }, host: { id: "host" }, params: {}, navigation: undefined };
+  const props = { theme: { colors: {} }, layout: { compact: false, platform: "web" }, host: { id: "host" }, params, navigation: undefined };
   const draw = () => h.draw({ type: Screen, props });
   const one = (id, root = draw()) => h.nodes(root, node => node.props.testID === id)[0];
   async function settle() {
@@ -241,8 +283,8 @@ function queueFixture(t) {
 function queueCardProbe(q) {
   const focused = [];
   let scroller = null;
-  const attach = (tree, title) => {
-    scroller = { scrollTop: 0, clientHeight: 200, scrollHeight: 600,
+  const attach = (tree, title, { scrollTop = 0 } = {}) => {
+    scroller = { scrollTop, clientHeight: 200, scrollHeight: 600,
       getBoundingClientRect: () => ({ top: 0, bottom: 200, left: 0, right: 320 }) };
     const rows = new Map(q.h.nodes(tree, node => /^option-row-[A-Z]$/.test(node.props.testID ?? "")).map(({ props }) => {
       const id = props.testID;
@@ -277,7 +319,8 @@ test("J opens the next queue card at its top and a letter from the stem still an
   card.props.onKeyDown({ key: "b", nativeEvent: {}, target: stem, preventDefault() {}, stopPropagation() {} });
   assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "B");
 
-  assert.equal(q.key("j", { closest: () => null }), true);
+  // J from the stem itself: the queue root handles the bubble, no list row involved.
+  assert.equal(q.key("j", stem), true);
   const blueTree = await q.settle();
   probe.attach(blueTree, "Blue conversation");
   t.mock.timers.tick(0);
@@ -285,3 +328,17 @@ test("J opens the next queue card at its top and a letter from the stem still an
   assert.equal(probe.scroller().scrollTop, 0, "the next card starts at its own top");
 });
 
+test("a notification landing opens the named card at its top and focuses the stem", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const q = queueFixture(t, { agentId: "blue" });
+  const probe = queueCardProbe(q);
+  const tree = await q.settle();
+  const active = q.one("answer-queue-active");
+  assert.ok(active, "the notification's card is open");
+  assert.match(q.h.text(active), /Blue conversation/,
+    "the named card opens, not the oldest waiting one");
+  probe.attach(tree, "Blue conversation", { scrollTop: 69 });
+  t.mock.timers.tick(0);
+  assert.deepEqual(probe.focused, [["Blue conversation", "option-question-stem", { preventScroll: true }]]);
+  assert.equal(probe.scroller().scrollTop, 0, "the landed card starts at its own top");
+});

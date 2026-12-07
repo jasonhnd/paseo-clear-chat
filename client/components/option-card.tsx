@@ -1579,7 +1579,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ) : null;
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
-          <View testID={measure ? undefined : "option-question-stem"} {...(Platform.OS === "web" ? { tabIndex: -1 } : {})} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+          <View testID={measure ? undefined : "option-question-stem"} {...(Platform.OS === "web" ? { tabIndex: -1, ...focusProps("option-question-stem") } : {})} style={[focusStyle("option-question-stem"), { flexDirection: "row", alignItems: "flex-start", gap: 8 }]}>
             <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(hasHeading ? stem[0]!.text.trim() : "")} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
             {clearControl}
@@ -2202,14 +2202,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </View> : <Pressable testID="option-dismiss" accessibilityRole="button" onPress={openDismissConfirm} style={{ minHeight: 44, justifyContent: "center" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable>}
           </View> : null}
         </View>
-        {queue && Platform.OS === "web" && !readOnlyNow ? <Pressable testID="option-options-below" accessibilityRole="button"
+        {queue && Platform.OS === "web" && !readOnlyNow ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
           onPress={() => {
             const first = session.set.questions[session.activeQuestion]?.options[0];
             if (!first) return;
             const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
             scrollRowToTop(node, "answer-queue-card-scroll");
           }}
-          style={{ alignSelf: "flex-start", justifyContent: "center", minHeight: 24, paddingVertical: 2 }}>
+          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }]}>
           <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
         </Pressable> : null}
         {pinnedBody ? null : rephraseEditor}
