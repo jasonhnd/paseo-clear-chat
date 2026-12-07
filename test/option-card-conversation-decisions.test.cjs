@@ -28,7 +28,7 @@ function fixture(t, { reader, context = true, compact = false, locale = "en", pr
   setDecisionsForAgentReader(reader ?? null);
   for (const id of ["a", "b"]) {
     session.publishAssistantReply(id, { at, text: reply });
-    if (context) contexts.publishCardContexts(id, new Map([[at, { asked: "Compare the options", toolCalls: 2, files: null, plan: null }]]));
+    if (context) contexts.publishCardContexts(id, new Map([[at, { asked: "Compare the options", toolCalls: 2, files: null, plan: null, fileDetails: [], moreFiles: 0, readFiles: 0, commands: [], moreCommands: 0 }]]));
   }
   const { OptionCard } = h.load("client/components/option-card.tsx");
   const draw = (agentId = "a") => h.draw({ type: OptionCard, props: { agentId, at, tokens: h.tokens, surface: "popover", compact } });

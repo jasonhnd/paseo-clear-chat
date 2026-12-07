@@ -18,7 +18,7 @@ import type { Translate } from "../translation";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
-import { OptionCard, replyViewerIsOpen } from "./option-card";
+import { OptionCard, cardOverlayIsOpen } from "./option-card";
 import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
@@ -270,7 +270,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       // The card's reply viewer can sit in a host portal; do not rely on the portal
       // stopping its keys before they reach the queue.
-      if (replyViewerIsOpen() || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+      if (cardOverlayIsOpen() || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const source = event.target as HTMLElement;
       if (isTextEditor(source) || source.closest?.("[data-answer-card-block]")) return;
       const listRow = source.closest?.('[data-testid="answer-queue-row"]');
