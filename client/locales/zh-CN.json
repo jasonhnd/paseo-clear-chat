@@ -154,6 +154,7 @@
     "waitedDays": "等了 {{days}} 天",
     "next": "下一题",
     "notOptions": "不是选项",
+    "optionsBelow": "选项在下面",
     "rephrase": "重说这道题…",
     "rephrasePlaceholder": "哪里不清楚（可不填）",
     "rephraseSend": "发送重说请求",

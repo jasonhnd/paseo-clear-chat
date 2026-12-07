@@ -129,6 +129,26 @@ function scrollRowIntoView(node: HTMLElement | null, scrollerId = "option-questi
   if (next !== scroller.scrollTop) scroller.scrollTop = Math.max(0, Math.min(next, max));
 }
 
+/** True when the row already sits inside the scroller's viewport, clear of the 24 px fade. */
+function rowFitsScrollViewport(node: HTMLElement | null, scroller: HTMLElement | null): boolean {
+  if (!node || !scroller) return false;
+  if (typeof node.getBoundingClientRect !== "function" || typeof scroller.getBoundingClientRect !== "function") return false;
+  const row = node.getBoundingClientRect();
+  const view = scroller.getBoundingClientRect();
+  const fadeInset = 24;
+  return row.top >= view.top + fadeInset && row.bottom <= view.bottom - fadeInset;
+}
+
+/** Put the first option's row at the top of the queue card's own scroll area. */
+function scrollRowToTop(node: HTMLElement | null, scrollerId: string): void {
+  if (!node) return;
+  const scroller = node.closest?.(`[data-testid="${scrollerId}"]`) as HTMLElement | null;
+  if (!scroller || typeof scroller.getBoundingClientRect !== "function" || typeof node.getBoundingClientRect !== "function") return;
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const next = scroller.scrollTop + node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
+  scroller.scrollTop = Math.max(0, Math.min(next, max));
+}
+
 function isInlineLink(target: Element | undefined): boolean {
   return target?.closest?.('[role="link"]')?.getAttribute?.("role") === "link";
 }
@@ -397,15 +417,24 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const focusOptionsOnOpen = surface === "popover" ? !readOnlyNow : cardVisible && (
     (surface === "queue" && queue?.focusOptionsOnOpen === true) || (surface === "dock" && !!takeDockOpenFocus)
   );
-  // Wait for the new card's rows to commit before giving it the keyboard.
+  // Wait for the new card's rows to commit before giving it the keyboard. A queue card also
+  // resets its own scroll area to the top when it opens: the two context lines above the
+  // question stay in view, and nothing here scrolls the card down to an option.
   useEffect(() => {
-    if (Platform.OS !== "web" || !focusOptionsOnOpen) return;
+    if (Platform.OS !== "web") return;
+    if (surface === "queue" ? !cardVisible : !focusOptionsOnOpen) return;
     const timer = setTimeout(() => {
       const card = root.current;
       if (!card) return;
       if (surface === "dock" && (!takeDockOpenFocus?.() || isTextEditor(card.ownerDocument?.activeElement))) return;
       if (surface === "queue" && !queue?.isCurrent()) return;
       if (surface !== "popover" && !isVisibleFocusSurface(card)) return;
+      let queueScroller: HTMLElement | null = null;
+      if (surface === "queue") {
+        queueScroller = card.querySelector<HTMLElement>('[data-testid="answer-queue-card-scroll"]');
+        if (queueScroller && typeof queueScroller.scrollTop === "number") queueScroller.scrollTop = 0;
+        if (!focusOptionsOnOpen) return;
+      }
       const current = getOptionSessionAt(agentId, at);
       if (!current || current.readOnly || current.sending || current.sendState === "sending" || current.holdUntil !== null) return;
       const options = current.set.questions[current.activeQuestion]?.options;
@@ -413,11 +442,19 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       if (!option) return;
       const node = card.querySelector<HTMLElement>(`[data-testid="option-row-${option.letter}"]`);
       if (surface !== "popover" && (current.sendState === "queued" || node?.matches?.(':disabled, [aria-disabled="true"]'))) return;
+      if (surface === "queue") {
+        // Keep keyboard focus and the viewport together: an option below the fold leaves
+        // focus on the question itself, where the letter shortcuts still work.
+        const stem = card.querySelector<HTMLElement>('[data-testid="option-question-stem"]');
+        if (queueScroller && !rowFitsScrollViewport(node, queueScroller) && stem) stem.focus?.({ preventScroll: true });
+        else node?.focus({ preventScroll: true });
+        return;
+      }
       node?.focus({ preventScroll: true });
-      scrollRowIntoView(node, surface === "queue" ? "answer-queue-card-scroll" : undefined);
+      scrollRowIntoView(node, undefined);
     }, 0);
     return () => clearTimeout(timer);
-  }, [agentId, at, surface, focusOptionsOnOpen, takeDockOpenFocus]);
+  }, [agentId, at, surface, focusOptionsOnOpen, cardVisible, takeDockOpenFocus]);
   const cappedPopover = Platform.OS === "web" && surface === "popover" && (!readOnlyNow || followupAvailable);
   // The popover, compact sheet and dock keep the card footer's main Send outside their
   // question scroll; the restatement editor's own Send scrolls with the question.
@@ -1120,6 +1157,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const focusStyle = (id: string) => Platform.OS === "web" ? {
     outlineStyle: focused === id ? "solid" : "none", outlineWidth: 2, outlineOffset: -2, outlineColor: tokens.accent,
   } as ViewStyle : undefined;
+  // Focus events bubble (focusin), so the stem takes the ring only when it is the target;
+  // a Multiple or Clear control inside it must keep its own ring.
+  const stemFocusProps = (id: string) => Platform.OS === "web" ? {
+    tabIndex: -1 as const,
+    onFocus: (event: { target: unknown; currentTarget: unknown }) => {
+      if (event.target === event.currentTarget) setFocused(id);
+    },
+    onBlur: (event: { target: unknown; currentTarget: unknown }) => {
+      if (event.target === event.currentTarget) setFocused(current => current === id ? null : current);
+    },
+  } : {};
   // One entry, two places: after the context lines when they are drawn, otherwise in the
   // card header so a queue card without a cached context block still offers it.
   const replyButton = <Pressable
@@ -1558,7 +1606,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ) : null;
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
-          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+          <View testID={measure ? undefined : "option-question-stem"} {...stemFocusProps("option-question-stem")} style={[focusStyle("option-question-stem"), { flexDirection: "row", alignItems: "flex-start", gap: 8 }]}>
             <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(hasHeading ? stem[0]!.text.trim() : "")} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
             {clearControl}
@@ -2181,6 +2229,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </View> : <Pressable testID="option-dismiss" accessibilityRole="button" onPress={openDismissConfirm} style={{ minHeight: 44, justifyContent: "center" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable>}
           </View> : null}
         </View>
+        {queue && Platform.OS === "web" && !readOnlyNow ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+          onPress={() => {
+            const first = session.set.questions[session.activeQuestion]?.options[0];
+            if (!first) return;
+            const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
+            scrollRowToTop(node, "answer-queue-card-scroll");
+          }}
+          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }]}>
+          <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
+        </Pressable> : null}
         {pinnedBody ? null : rephraseEditor}
         {newerQuestion}
         {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
