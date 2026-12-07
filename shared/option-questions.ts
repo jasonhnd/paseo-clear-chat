@@ -12,15 +12,18 @@ export { escapeCustomContent, unescapeCustomContent, unescapeNote } from "./answ
  *   Chinese — `最多选 2 个`, `最多可选 3 个`, `最多可以选四个`, `至多选 5 项`,
  *             `选最多 2 个`, `选不超过 3 个`. A classifier (`个/项/条/种/款`) is
  *             required, so `最多选2次` and `最多 2 小时` stay prose.
- *   Japanese — `最大2つ選んで`, `最大で 4 個選べます`, `2つまで選`, `5件まで選択できます`.
- *             Arabic digits only.
+ *   Japanese — `最大2つ選んで`, `最大で 4 個選べます`, `2つまで選`, `5件まで選択できます`,
+ *             `ファイルを2つまで選んで`. Arabic digits only.
+ * After that verb the number may be followed by any noun — `pick up to two files`,
+ * `choose at most 3 regions`, `pick up to 8 services` — and English word numbers
+ * (`one`–`ten`) work exactly like digits. Only a time or size unit is excluded, so
+ * `pick up to 2 minutes`, `check up to 1 hour`, `choose at most 50 MB` and
+ * `pick up to one hundred files` stay prose.
  * A cap phrase with no selection verb is prose about something else, not an instruction
  * about this question: `up to 2 minutes`, `at most 2 files`, `up to one hundred`,
- * `最多 2 项`, `最大2つ`, `3つまで` all leave the card unlimited. English word numbers
- * (`one`–`ten`) also need a choice noun (`option(s)`, `choice(s)`, `answer(s)`,
- * `item(s)`) or the end of the sentence right after them, so `up to one minute` and
- * `maximum of one hour` stay prose while `at most two options` and `choose up to two.`
- * count.
+ * `最多 2 项`, `最大2つ`, `3つまで` all leave the card unlimited. A bare `At most two.`
+ * or `Up to 2.` with no verb is deliberately not read either: without the verb it cannot
+ * be told apart from prose about time or size. The guide's known limitations say so.
  * Numbers: Arabic digits and English words `one`–`ten`; Chinese numerals `一`–`十` and
  * `两` inside the Chinese phrase. `1`–`8` apply; `9`, `10` and `0` are outside the
  * supported range and are ignored exactly like an unreadable phrase.
@@ -478,12 +481,14 @@ const ENGLISH_CAP_NUMBERS: Record<string, number> = {
 const CHINESE_CAP_NUMBERS: Record<string, number> = {
   一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
 };
-// A number the phrase may carry: digits, or a word that a choice noun (or the end of the
-// sentence) follows. Two exclusions keep a duration or a count of something else out:
-// a unit right after the number (`pick up to 2 minutes`, `check up to 1 hour`), and a word
-// that is not followed by a choice noun (`up to one minute`, `up to one hundred`).
-const CAP_UNIT = "(?![ \\t]*(?:minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|times?|ms|percent|hundred|thousand)\\b)";
-const CAP_NUMBER = `(?:([0-9]{1,2})(?![0-9])(?!\\.[0-9])${CAP_UNIT}|(one|two|three|four|five|six|seven|eight|nine|ten)(?![a-z])(?=[ \\t]+(?:options?|choices?|answers?|items?)\\b|$|[\\n.,;:!?]))`;
+// A number the phrase may carry: digits, or the word `one`–`ten`. Any noun may follow it
+// (`pick up to two files`, `choose at most 3 regions`): the selection verb above already
+// makes the phrase a cap on this question. Only a time or size unit is excluded, because
+// then the number counts time or size rather than options (`pick up to 2 minutes`,
+// `check up to 1 hour`, `choose at most 50 MB`). `hundred`/`thousand` stay excluded so
+// `pick up to one hundred files` is not read as a cap of one.
+const CAP_UNIT = "(?![ \\t]*(?:(?:minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|times?|ms|bytes?|mbs?|gbs?|kbs?|tbs?|percent|hundred|thousand)\\b|%))";
+const CAP_NUMBER = `(?:([0-9]{1,2})(?![0-9])(?!\\.[0-9])${CAP_UNIT}|(one|two|three|four|five|six|seven|eight|nine|ten)(?![a-z])${CAP_UNIT})`;
 // A selection verb right before the cap phrase. Without it the phrase is prose about
 // something else (`up to 2 minutes`, `at most 2 files`), not a cap on this question.
 const CAP_EN = new RegExp(`(?<![a-z])(?:pick|choose|select|tick|check)[ \\t]+(?:up to|at most|no more than|maximum of|max\\.?)[ \\t]+${CAP_NUMBER}`);

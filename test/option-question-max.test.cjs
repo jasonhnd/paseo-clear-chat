@@ -93,21 +93,29 @@ test("the frozen base-commit parse is unchanged for questions without a cap phra
 });
 
 // Positive table: every wording the rule accepts, and how many options it allows.
-// Each form carries a selection verb next to the cap phrase; that is the whole rule.
+// Each form carries a selection verb next to the cap phrase; after that verb the number
+// may be followed by any noun (`files`, `regions`, `items`), and only a time or size
+// unit is excluded.
 const positive = [
   ["Pick up to 2 files to refactor.", 2],
+  ["Pick up to two files.", 2],
+  ["pick up to two files", 2],
+  ["Choose at most 3 regions.", 3],
   ["Choose at most 3 items.", 3],
   ["Select no more than 4 options.", 4],
   ["Tick at most 6 choices.", 6],
   ["Check up to 7 answers.", 7],
   ["Do not select more than 5 options.", 5],
   ["select at most two options", 2],
+  ["select at most two files", 2],
   ["Choose up to two.", 2],
   ["Please pick up to eight options.", 8],
+  ["Please pick up to eight files.", 8],
   ["You may choose up to 6 items.", 6],
   ["PICK UP TO 2 FILES", 2],
   ["Pick up to ２ files.", 2],
   ["Pick up to 1 file.", 1],
+  ["最多选 2 个文件", 2],
   ["最多选 2 个文件。", 2],
   ["最多可选 3 个", 3],
   ["最多可以选四个", 4],
@@ -121,6 +129,7 @@ const positive = [
   ["最大で 4 個選べます", 4],
   ["2つまで選べます", 2],
   ["3つまで選", 3],
+  ["ファイルを2つまで選んで", 2],
   ["5件まで選択できます", 5],
   ["最大 8 項目選べる", 8],
 ];
@@ -186,15 +195,22 @@ const negative = [
   "At most six answers are allowed.",
   "Maximum of 7 files.",
   "max 8 files",
-  // Must 2: an English word number needs a choice noun or the end of the sentence.
+  // Must 2: a time or size unit after the number stays prose even with the verb; the
+  // same wording with a noun is a cap (see the positive table).
   "up to one minute",
   "Each check takes up to one minute.",
   "maximum of one hour",
   "You can keep up to one hundred files.",
-  "Please pick up to eight files.",
-  "select at most two files",
-  "pick up to two files",
+  "You can pick up to one hundred files.",
   "check up to 1 hour",
+  "select up to 2 minutes",
+  "choose at most 50 MB",
+  "pick up to two minutes",
+  // A bare cap phrase with no selection verb is deliberately not read: without the verb
+  // it looks the same as prose about time or size, so the card stays unlimited and the
+  // Send warning is the way out. Both shapes are listed in the guide's known limitations.
+  "At most two.",
+  "Up to 2.",
   // The same narrowing in Chinese and Japanese: no selection verb, no cap.
   "最多 2 项",
   "不超过 6 个",
@@ -310,6 +326,13 @@ C gamma.ts
 D delta.ts
 
 Reply: A`;
+const cappedMultiWords = `1) Which files should we refactor? Select all that apply. Pick up to two files.
+A alpha.ts
+B beta.ts
+C gamma.ts
+D delta.ts
+
+Reply: A`;
 const cappedSingle = `1) Pick up to 2 files to refactor.
 A alpha.ts
 B beta.ts
@@ -384,6 +407,25 @@ test("the card shows the cap and a full card asks before sending the extra lette
   press("option-send");
   await tick();
   assert.deepEqual(sent, ["1A,B"]);
+});
+
+test("a word number after the selection verb caps a multiple card", async t => {
+  const { h, s, draw, press, sent } = fixture(t, cappedMultiWords);
+  assert.equal(s.getOptionSession("a").multi[0], true);
+  assert.equal(h.text(byId(h, draw(), "option-multi-limit")), "At most 2 per answer");
+
+  press("option-row-A");
+  press("option-row-B");
+  press("option-row-C");
+  assert.equal(s.getOptionSession("a").choices[0], "A,B,C", "the third tick enters the answer");
+  press("option-send");
+  await tick();
+  assert.deepEqual(sent, [], "the over-cap run is not mailed without one answer");
+  assert.equal(h.text(byId(h, draw(), "option-multi-limit-over")),
+    "The question asks for at most 2; 3 are selected.");
+
+  press("option-limit-trim");
+  assert.equal(s.getOptionSession("a").choices[0], "A,B");
 });
 
 test("a cap never turns a single question into a multiple one", t => {
