@@ -307,7 +307,10 @@ async function keepDecisionsCurrent(
   }
 }
 
-/** One day's decisions, newest first, without the archive's internal key. */
+/**
+ * One day's decisions, newest first. The ledger's key travels with each row: a `Change answer`
+ * points at the record it replaced through it, and the week view hides that record exactly.
+ */
 function decisionsOnDay(
   records: readonly DecisionRecord[],
   day: string,
@@ -339,6 +342,10 @@ function decisionsOnDay(
         ...(outcome ? { outcome } : {}),
         unmatched: record.unmatched,
         text: record.text,
+        key: record.key,
+        ...(record.supersedes ? { supersedes: record.supersedes } : {}),
+        ...(record.changedFrom ? { changedFrom: record.changedFrom } : {}),
+        ...(record.supersededBy ? { supersededBy: record.supersededBy } : {}),
       };
     });
 }

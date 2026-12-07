@@ -2,7 +2,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { hasCardSendId } from "../shared/history-card-answer";
 import { readAnswerFollowup } from "../shared/answer-followup";
 import {
-  decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
+  decisionLetters, decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
 } from "../shared/decision-ledger";
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { summarizeAnswerTurn } from "./answer-outcomes";
@@ -255,8 +255,37 @@ export async function readTurns(
   return { turns, complete, resumeCursor: complete || stale ? null : resumeCursor, stale, timedOut };
 }
 
-/** Every decision one conversation made inside the window (paired as rule 7 says). */
+/**
+ * Every decision one conversation made inside the window (paired as rule 7 says).
+ *
+ * A `Change answer` message repeats the whole card. Its row for a question whose answer moved
+ * carries `supersedes` (the earlier record's key) and `changedFrom` (that answer and its
+ * instant), and the earlier record gains `supersededBy`; both records stay in the ledger. A
+ * question the change left alone gets no new row at all. The earlier answer must be in this
+ * read and must sit on the same card; when it is not, the change stays an independent record
+ * rather than guessing which answer it replaced.
+ */
 export const REPLY_LOOKBACK = MAX_REPLY_LOOKBACK;
+
+/**
+ * Two records name the same answer when the card offers the same letters and their option
+ * texts agree. A change repeats the whole card, so the questions the person did not touch
+ * must not turn into a second decision.
+ */
+function sameAnswer(left: DecisionRecord, right: DecisionRecord): boolean {
+  if (left.unmatched || right.unmatched) return false;
+  return decisionLetters(left).join(",") === decisionLetters(right).join(",")
+    && (left.optionText ?? "") === (right.optionText ?? "");
+}
+
+/** The part of a record a change points at: its letters and the message's instant. */
+function answerBefore(decision: DecisionRecord) {
+  return {
+    letter: decision.letter,
+    ...(decision.letters && decision.letters.length > 1 ? { letters: [...decision.letters] } : {}),
+    at: decision.at,
+  };
+}
 
 export function decisionsOfConversation(
   conversation: { id: string; title?: string | null; cwd?: string | null; projectRoot?: string | null },
@@ -271,9 +300,19 @@ export function decisionsOfConversation(
   const replies: Turn[] = [];
   const changeTargets = new Set(turns.flatMap(turn => turn.followup?.kind === "change" ? [turn.followup.at] : []));
   const targetReplies = new Map<number, string | null>();
+  // The assistant turn behind each card instant. Two different replies at one instant cannot
+  // be told apart, so that instant points at nothing and a change through it is left alone.
+  const assistantAt = new Map<number, Turn | null>();
+  // The latest answer recorded for each question of each card, in this read. A change names
+  // the answer it replaced through this map; a question the change left alone stays here
+  // unchanged, so a later change still points at the answer the person really edited.
+  const answersByCard = new Map<Turn, Map<number, DecisionRecord>>();
+  // The rows this call already appended, so superseding one updates that object instead of
+  // appending a second copy with the same key.
+  const emitted = new Set<DecisionRecord>();
   let barrier: Turn | null = null;
-  const record = (turn: Turn, messageText: string, replyTexts: string[]) => {
-    for (const row of decisionsFromExchange({
+  const build = (turn: Turn, messageText: string, replyTexts: string[]): DecisionRecord[] => {
+    return decisionsFromExchange({
       replyTexts,
       messageText,
       at: turn.at,
@@ -282,15 +321,30 @@ export function decisionsOfConversation(
       projectRoot: conversation.projectRoot ?? null,
       title: conversation.title ?? null,
       messageId: turn.messageId,
-    })) {
-      decisions.push({ ...row, text: turn.followup ? turn.text : row.text,
-        ...(turn.cardSent ? { cardSent: true as const } : {}),
-        ...(turn.turnId ? { turnId: turn.turnId } : {}), ...(turn.outcome ? { outcome: turn.outcome } : {}),
-        key: decisionKey(row.agentId, row.messageId, row.at, row.question) });
+    }).map(row => ({
+      ...row,
+      text: turn.followup ? turn.text : row.text,
+      ...(turn.cardSent ? { cardSent: true as const } : {}),
+      ...(turn.turnId ? { turnId: turn.turnId } : {}), ...(turn.outcome ? { outcome: turn.outcome } : {}),
+      key: decisionKey(row.agentId, row.messageId, row.at, row.question),
+    }));
+  };
+  const remember = (card: Turn | null, rows: readonly DecisionRecord[]): void => {
+    if (!card || rows.length === 0) return;
+    let byQuestion = answersByCard.get(card);
+    if (!byQuestion) {
+      byQuestion = new Map();
+      answersByCard.set(card, byQuestion);
+    }
+    for (const row of rows) {
+      if (!row.unmatched) byQuestion.set(row.question, row);
     }
   };
   for (const turn of turns) {
     if (turn.kind === "assistant") {
+      const seen = assistantAt.get(turn.at);
+      if (seen === undefined) assistantAt.set(turn.at, turn);
+      else if (seen !== null && seen.text !== turn.text) assistantAt.set(turn.at, null);
       if (changeTargets.has(turn.at)) {
         // A timestamp shared by different replies cannot safely identify the question.
         const previous = targetReplies.get(turn.at);
@@ -304,9 +358,39 @@ export function decisionsOfConversation(
       continue;
     }
     if (turn.followup) {
-      if (turn.followup.kind === "change" && turn.at >= from && turn.at < until) {
-        const reply = targetReplies.get(turn.followup.at);
-        if (reply && parseOptionQuestions(reply)) record(turn, turn.followup.body, [reply]);
+      const reply = turn.followup.kind === "change" ? targetReplies.get(turn.followup.at) : undefined;
+      if (!reply || !parseOptionQuestions(reply)) continue;
+      const rows = build(turn, turn.followup.body, [reply]);
+      const card = assistantAt.get(turn.followup.at) ?? null;
+      const inWindow = turn.at >= from && turn.at < until;
+      const answered = card ? answersByCard.get(card) : undefined;
+      for (const row of rows) {
+        const original = answered?.get(row.question);
+        const supersedable = original !== undefined && !original.unmatched && !row.unmatched;
+        // The change repeats the whole card. A question whose answer did not move is not a
+        // second decision: its original row stays, the ledger gains no duplicate.
+        if (supersedable && sameAnswer(original, row)) continue;
+        if (supersedable) {
+          row.supersedes = original.key;
+          row.changedFrom = answerBefore(original);
+          if (inWindow) {
+            const supersededBy = { key: row.key, ...answerBefore(row) };
+            if (emitted.has(original)) {
+              original.supersededBy = supersededBy;
+            } else {
+              const updated = { ...original, supersededBy };
+              decisions.push(updated);
+              emitted.add(updated);
+            }
+          }
+        }
+        if (inWindow) {
+          decisions.push(row);
+          emitted.add(row);
+        }
+        // Even a change before the window is remembered: a later change in this read may
+        // chain to it, and its key is the same one the archive already holds.
+        remember(card, [row]);
       }
       continue;
     }
@@ -323,9 +407,20 @@ export function decisionsOfConversation(
         break;
       }
     }
-    if (turn.at >= from && turn.at < until) {
-      const reachable = cardIndex >= 0 ? candidates.slice(0, cardIndex + 1) : candidates;
-      record(turn, classified.text, reachable.map(candidate => candidate.text));
+    if (cardIndex >= 0) {
+      const reachable = candidates.slice(0, cardIndex + 1);
+      const rows = build(turn, classified.text, reachable.map(candidate => candidate.text));
+      // Answers before the window are read only because a change reached back for this card;
+      // remembering them lets that change name the answer it replaced.
+      remember(candidates[cardIndex]!, rows);
+      if (turn.at >= from && turn.at < until) {
+        decisions.push(...rows);
+        for (const row of rows) emitted.add(row);
+      }
+    } else if (turn.at >= from && turn.at < until) {
+      const rows = build(turn, classified.text, candidates.map(candidate => candidate.text));
+      decisions.push(...rows);
+      for (const row of rows) emitted.add(row);
     }
     // Only an answer that found a card sets the barrier; one that found nothing names no card
     // and must not block the next message.

@@ -181,6 +181,7 @@ export function MyMessagesDecisionWeek({
                   time={formatClock(decision.at)}
                   tokens={tokens}
                   t={t}
+                  locale={locale}
                   compact={compact}
                   untitled={untitled}
                   onOpen={onOpen ? () => onOpen(decision.agentId) : undefined}

@@ -1068,6 +1068,12 @@ export function applyDecisions(
     // A later projection may omit IDs or terminal facts. Retain evidence for the same utterance.
     if (previous && previous.at === record.at && previous.text === record.text) {
       if (previous.cardSent && !record.cardSent) next = { ...next, cardSent: true };
+      // A scan that could not reach the earlier answer (page budget, host change) must not
+      // erase a change already written: the merge is read-time, the marker is the evidence.
+      if (!record.supersedes && previous.supersedes) {
+        next = { ...next, supersedes: previous.supersedes, ...(previous.changedFrom ? { changedFrom: previous.changedFrom } : {}) };
+      }
+      if (!record.supersededBy && previous.supersededBy) next = { ...next, supersededBy: previous.supersededBy };
       const oldTurn = previous.turnId ?? previous.outcome?.turnId;
       const newTurn = record.turnId ?? record.outcome?.turnId;
       if (oldTurn && (!newTurn || oldTurn === newTurn)) {
@@ -1106,6 +1112,9 @@ function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
     && left.cardSent === right.cardSent
     && left.turnId === right.turnId
     && JSON.stringify(left.outcome ?? null) === JSON.stringify(right.outcome ?? null)
+    && left.supersedes === right.supersedes
+    && JSON.stringify(left.changedFrom ?? null) === JSON.stringify(right.changedFrom ?? null)
+    && JSON.stringify(left.supersededBy ?? null) === JSON.stringify(right.supersededBy ?? null)
     && left.title === right.title
     && left.question === right.question
     && (left.ambiguousQuestions ?? null) === (right.ambiguousQuestions ?? null)
@@ -1240,6 +1249,10 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
     && (record.project === undefined || nullableString(record.project))
     && (record.cardQuestion === undefined || record.cardQuestion === null
       || isDecisionQuestion(record.cardQuestion))
+    && (record.supersedes === undefined
+      || (typeof record.supersedes === "string" && record.supersedes.length > 0 && record.supersedes.length <= 64))
+    && (record.changedFrom === undefined || isDecisionAnswerBefore(record.changedFrom))
+    && (record.supersededBy === undefined || isDecisionAnswerAfter(record.supersededBy))
     && nullableString(record.note)
     && (record.source === "card" || record.source === "typed")
     && typeof record.unmatched === "boolean"
@@ -1277,6 +1290,25 @@ function isDecisionQuestion(value: unknown): boolean {
     return typeof entry.letter === "string" && /^[A-Z]$/.test(entry.letter)
       && typeof entry.text === "string";
   });
+}
+
+/** The answer a change points at: one letter (or a multiple run) and the instant it was sent. */
+function isDecisionAnswerBefore(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.letter === "string" && /^[A-Z]$/.test(record.letter)
+    && isArchiveInstant(record.at)
+    && (record.letters === undefined
+      || (Array.isArray(record.letters) && record.letters.length >= 2 && record.letters.length <= 26
+        && record.letters.every(letter => typeof letter === "string" && /^[A-Z]$/.test(letter))
+        && record.letters[0] === record.letter));
+}
+
+/** The change that replaced an answer: the same shape plus the replacement decision's key. */
+function isDecisionAnswerAfter(value: unknown): boolean {
+  if (!isDecisionAnswerBefore(value)) return false;
+  const record = value as { key?: unknown };
+  return typeof record.key === "string" && record.key.length > 0 && record.key.length <= 64;
 }
 
 function isArchivedMessage(value: unknown): value is ArchivedMessage {

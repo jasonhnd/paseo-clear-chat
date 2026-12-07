@@ -283,6 +283,34 @@ test("the week view sits beside the decisions filter and opens the conversation 
   assert.deepEqual(opened, [{ agentId: "agent-a", serverId: "host" }]);
 });
 
+test("the week view draws one row for a change and names the answer it replaced", async t => {
+  const monday = decision({ at: at("2026-11-30", 10), key: "key-b" });
+  const tuesday = decision({
+    at: at("2026-12-01", 9), key: "key-c", letter: "C", optionText: "Enterprise",
+    text: "Change to: 1C", supersedes: "key-b", changedFrom: { letter: "B", at: monday.at },
+  });
+  monday.supersededBy = { key: tuesday.key, letter: "C", at: tuesday.at };
+  const { h, draw, one } = fixture(t, { byDay: { "2026-11-30": [monday], "2026-12-01": [tuesday] } });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-week-count")), "Decisions this week: 1",
+    "the change is one decision, not two");
+  const body = h.text(one(tree, "my-messages-decision-week"));
+  assert.ok(body.includes("changed from B · Tue"), body);
+  assert.ok(body.includes("You chose C: Enterprise"), body);
+  assert.equal(body.includes("You chose B: Pro"), false, "the replaced Monday row is not drawn");
+  one(tree, "my-messages-week-copy-csv").props.onPress();
+  await flush();
+  const csv = h.copies.at(-1);
+  assert.equal(csv.split("\n").filter(line => line.startsWith("2026-")).length, 1, csv);
+  assert.ok(csv.includes(",C,Enterprise,"), csv);
+});
+
 test("the week arrows move one week back and stop offering the current week's next", async t => {
   const { draw, one } = fixture(t, { byDay: {} });
   let tree = draw();

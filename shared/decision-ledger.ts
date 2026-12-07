@@ -145,9 +145,35 @@ export interface DecisionRow {
   text: string;
 }
 
+/** The answer a change replaced: what the card held before the person changed it. */
+export interface DecisionAnswerBefore {
+  letter: string;
+  /** Every letter of a multiple answer, first letter included. */
+  letters?: string[];
+  /** Milliseconds since the epoch of the replaced answer's message. */
+  at: number;
+}
+
+/** The change that replaced this answer: what the card holds now, and when it was changed. */
+export interface DecisionAnswerAfter extends DecisionAnswerBefore {
+  /** The key of the decision that replaced this one. */
+  key: string;
+}
+
 export interface DecisionRecord extends DecisionRow {
   /** Stable identity: conversation, message and question number. Never the text. */
   key: string;
+  /**
+   * The key of the decision this message changed (`Change answer`). Absent on ordinary
+   * answers and on records written before this field existed. A record that carries it is
+   * the later half of a change: readers that show only the last answer hide the record named
+   * here, inside the same week or the same project, and never rewrite either one.
+   */
+  supersedes?: string;
+  /** The answer `supersedes` named, kept for display (`changed from B · Tue`). */
+  changedFrom?: DecisionAnswerBefore;
+  /** Set on the answer a later change replaced; the day view names the change with it. */
+  supersededBy?: DecisionAnswerAfter;
   /** The timeline carried a card-send client ID separately from its own message ID. */
   cardSent?: true;
   /** A host turn whose opener is this message, when the lifecycle hooks observed it. */
