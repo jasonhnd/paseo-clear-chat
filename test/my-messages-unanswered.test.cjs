@@ -149,6 +149,27 @@ for (const [name, facts, expected] of DIRECTORY_CASES) {
 }
 
 // ---------------------------------------------------------------------------
+// Rule table: the stopped-agent warning on the queue.
+// ---------------------------------------------------------------------------
+
+const STOP_CASES = [
+  ["an agent that ended in error is stopped", "error", "stopped"],
+  ["a closed conversation is closed", "closed", "closed"],
+  ["an idle agent is an ordinary wait", "idle", null],
+  ["an initializing agent is not stopped", "initializing", null],
+  ["a running agent is not stopped", "running", null],
+  ["a missing status keeps today's behavior", undefined, null],
+  ["an explicit null status keeps today's behavior", null, null],
+  ["an unknown status is not guessed", "paused", null],
+];
+
+for (const [name, status, expected] of STOP_CASES) {
+  test(`stop: ${name}`, () => {
+    assert.equal(rules.unansweredAgentStop(status), expected);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Rule table: the client's two own states.
 // ---------------------------------------------------------------------------
 
@@ -288,6 +309,26 @@ test("a candidate answers with one tail read and rows sorted longest wait first"
   assert.equal(answer.unsupported, false);
   assert.equal(paseo.reads.length, 2);
   assert.ok(paseo.reads.every(read => read.options.direction === "tail"), "only the latest page is read");
+});
+
+test("the answer carries the scan-time agent status for the queue's stopped warning", async () => {
+  const pages = new Map([
+    ["agent-error", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-closed", tail([assistantRow(SINGLE, NOW - HOUR)])],
+    ["agent-idle", tail([assistantRow(SINGLE, NOW - 2 * HOUR)])],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-error", { status: "error" }),
+    conversation("agent-closed", { status: "closed" }),
+    conversation("agent-idle"),
+  ], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows.map(row => [row.agentId, row.status]), [
+    ["agent-idle", "idle"],
+    ["agent-closed", "closed"],
+    ["agent-error", "error"],
+  ]);
 });
 
 test("running, archived, stale and untracked child conversations are never read or listed", async () => {

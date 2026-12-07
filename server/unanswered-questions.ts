@@ -952,6 +952,9 @@ export async function scanUnansweredQuestions(
           lastUserMessageAt: conversation.lastUserMessageAt ?? null,
           workspaceId: conversation.workspaceId ?? null,
           ...children.get(conversation.id),
+          // `error` and `closed` let the queue warn before the reader answers; the scan
+          // still treats them as finished turns, so the row is unchanged otherwise.
+          status: conversation.status ?? null,
           ...(conversation.createdAt !== undefined ? { createdAt: conversation.createdAt } : {}),
         },
       });
@@ -1099,6 +1102,8 @@ export function registerUnansweredQuestions(
           // Rule 13: the unanswered list's "No more reminders today" needs the workspace id.
           workspaceId: row.workspaceId ?? null,
           ...(row.parent ? { parent: row.parent, conversationWorkspaceId: row.conversationWorkspaceId } : {}),
+          // A scan-time `error` or `closed` reaches the queue as a warning; never dropped.
+          status: row.status ?? null,
         })),
         unchecked: scan.unchecked,
         permissions: scan.approvals?.rows,

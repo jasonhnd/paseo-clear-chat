@@ -186,6 +186,24 @@ function plainTitle(text: string): string {
   return (bold ? bold[1]! : trimmed).trim();
 }
 
+/**
+ * How a non-running agent's status reads on the answer queue.
+ *
+ * `error` means the agent stopped before the answer (`Agent stopped`); `closed` means the
+ * conversation was closed (`Conversation closed`). `idle` and `initializing` are ordinary
+ * waiting states, and a host that reports no status keeps today's behavior. The queue still
+ * lists the row and still allows the send: the state is a warning, not a guarantee, because
+ * a closed conversation may be woken by a new message and an error may be temporary.
+ */
+export type UnansweredAgentStop = "stopped" | "closed";
+
+/** The warning an agent status carries on the queue, or null for an ordinary wait. */
+export function unansweredAgentStop(status: string | null | undefined): UnansweredAgentStop | null {
+  if (status === "error") return "stopped";
+  if (status === "closed") return "closed";
+  return null;
+}
+
 /** The directory facts the scope rules read. */
 export interface UnansweredConversationFacts {
   /** Milliseconds of the latest activity (last user message or host update stamp). */
@@ -241,6 +259,12 @@ export interface UnansweredQuestionRow {
   parent?: { agentId: string; title: string | null };
   /** The child's actual workspace, for its composer pill. Never a badge destination. */
   conversationWorkspaceId?: string | null;
+  /**
+   * The host's agent status at scan time. `error` and `closed` mean the agent stopped
+   * before the answer; the queue shows that instead of pretending the send is ordinary.
+   * Absent on older daemons, which then draw no warning.
+   */
+  status?: string | null;
 }
 
 /** A conversation that could not be read inside the budget. */
@@ -327,6 +351,8 @@ export const unansweredQuestionRowSchema = z.object({
   workspaceId: z.string().nullable().optional(),
   parent: z.object({ agentId: z.string(), title: z.string().nullable() }).optional(),
   conversationWorkspaceId: z.string().nullable().optional(),
+  /** Scan-time agent status; an older daemon omits it and the client draws no warning. */
+  status: z.string().nullable().optional(),
 });
 
 export const unansweredConversationSchema = z.object({
