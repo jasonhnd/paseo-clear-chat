@@ -10,7 +10,7 @@ import type { DecisionTurns } from "./decision-turns";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
-import { readWorkspaceRoots, workspaceProjectRoot, type WorkspaceRoots } from "./workspace-roots";
+import { readWorkspaceRoots, workspaceProjectRoot, canonicalProjectPath, type WorkspaceRoots } from "./workspace-roots";
 
 /**
  * Reads the last day or two of conversations and records what the person decided.
@@ -259,7 +259,7 @@ export async function readTurns(
 export const REPLY_LOOKBACK = MAX_REPLY_LOOKBACK;
 
 export function decisionsOfConversation(
-  conversation: { id: string; title?: string | null; cwd?: string | null; workspaceId?: string | null; projectRoot?: string | null },
+  conversation: { id: string; title?: string | null; cwd?: string | null; projectRoot?: string | null },
   turns: readonly Turn[],
   from: number,
   until: number,
@@ -391,8 +391,15 @@ export async function collectDecisions(
     // answer, so the day it covers is reported as possibly incomplete instead of settled.
     if (!read.complete) partial += 1;
     try {
+      const projectRoot = workspaceProjectRoot(roots, conversation);
+      // A git workspace keys its decisions by the root, so its cwd is only a legacy fallback
+      // and stays as it was. Without a root the cwd is the project itself, so it is resolved
+      // once; readers resolve the card's request the same way, and a new record then meets it.
+      const projectCwd = projectRoot
+        ? conversation.cwd
+        : await canonicalProjectPath(conversation.cwd) ?? conversation.cwd;
       decisions.push(...decisionsOfConversation(
-        { ...conversation, projectRoot: workspaceProjectRoot(roots, conversation) },
+        { ...conversation, cwd: projectCwd, projectRoot },
         read.turns, options.from, options.until,
       ));
     } catch (error) {

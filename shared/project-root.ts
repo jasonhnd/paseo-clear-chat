@@ -15,9 +15,10 @@
  *    Callers keep using the agent's `cwd`, exactly as before, so a plain folder behaves as it
  *    always did.
  * 3. A path compares after trimming and without trailing separators (`/work/shop/` is
- *    `/work/shop`). Symlinks are not resolved and case is not folded: the two sides of a
- *    comparison read the same host field, and a miss is preferred to a wrong match. A stored
- *    root and a fresh snapshot of the same workspace therefore compare equal.
+ *    `/work/shop`). This pure comparison does not touch the filesystem: the daemon resolves a
+ *    repository root once on disk when it records or queries one (`server/workspace-roots.ts`),
+ *    so a symlinked spelling and the on-disk case both arrive here as one string. A path the
+ *    process cannot resolve keeps its spelling, and a miss is preferred to a wrong match.
  * 4. A stored decision answers to its `projectRoot` when it has one. An older record written
  *    before this field existed answers to its own `project` (the agent's cwd). That keeps a
  *    main-checkout record usable (its cwd is the repository root) while a record written
@@ -25,8 +26,8 @@
  *    truthful way to guess its root.
  *
  * Known limits: a record written by an older build inside a worktree never matches its
- * repository; a repository opened through two different spellings (a symlink, or another
- * case on a case-insensitive volume) is two projects; and a workspace Paseo no longer lists
+ * repository; a repository path the process cannot resolve on disk (a stale path, or another
+ * volume) stays two projects when spelled two ways; and a workspace Paseo no longer lists
  * resolves to no root, so that conversation falls back to its cwd.
  */
 
@@ -59,14 +60,25 @@ export function normalizeProjectPath(value: string | null | undefined): string |
 /**
  * The repository root of a git workspace, or null when this workspace has no root to share.
  * Null never means "put an empty string in the ledger": callers fall back to the agent's cwd.
+ *
+ * A worktree's own directory is never its repository's root. The host must name a root that
+ * differs from the worktree directory; an empty `projectRootPath` or the worktree path itself
+ * answers null, and the caller keeps the cwd instead of treating one worktree as a project.
+ * A checkout may use its own directory when the host reports no root separately.
  */
 export function projectRootOfWorkspace(
   workspace: WorkspaceRootFields | null | undefined,
 ): string | null {
   if (!workspace) return null;
   if (workspace.projectKind !== "git") return null;
-  return normalizeProjectPath(workspace.projectRootPath)
-    ?? normalizeProjectPath(workspace.directory);
+  const root = normalizeProjectPath(workspace.projectRootPath);
+  const directory = normalizeProjectPath(workspace.directory);
+  if (workspace.kind === "worktree") {
+    if (!root) return null;
+    if (directory && root === directory) return null;
+    return root;
+  }
+  return root ?? directory;
 }
 
 /** The project a stored decision answers to: its root, or the cwd of an older record. */

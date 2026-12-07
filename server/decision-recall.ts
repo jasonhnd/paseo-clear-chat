@@ -7,9 +7,10 @@ import {
   type DecisionRecallMatch,
   type DecisionRecallResult,
 } from "../shared/decision-recall";
-import { decisionProjectKey } from "../shared/project-root";
+import { decisionProjectKey, normalizeProjectPath } from "../shared/project-root";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { readDecisionLedger, type DecisionLedgerArchive } from "./decision-ledger-reader";
+import { canonicalProjectPath } from "./workspace-roots";
 
 /**
  * The daemon side of the "last time" hint, and the ledger copy the agent tool shares.
@@ -80,7 +81,7 @@ export function recallMatches(
   input: DecisionRecallInput,
   window: { now: number; windowMs?: number; project: string },
 ): DecisionRecallMatch[] {
-  const rows = byProject.get(window.project) ?? [];
+  const rows = byProject.get(normalizeProjectPath(window.project) ?? window.project) ?? [];
   const matches: DecisionRecallMatch[] = [];
   for (const [questionIndex, question] of input.questions.entries()) {
     const row = findPreviousDecision(rows, {
@@ -131,7 +132,11 @@ export function createDecisionLedger(options: DecisionRecallOptions): DecisionLe
         if (index?.snapshot !== store) {
           index = { snapshot: store, byProject: buildProjectIndex(store.rows) };
         }
-        return { rows: index.byProject.get(project) ?? [], cacheError: false };
+        // The ledger keys a new row by the root resolved when it was written; a card asks with
+        // the host's spelling. Resolving the question the same way keeps one repository one
+        // bucket, and a path that cannot be resolved falls back to its normalized spelling.
+        const wanted = await canonicalProjectPath(project) ?? project;
+        return { rows: index.byProject.get(wanted) ?? [], cacheError: false };
       } catch (error) {
         log("could not read the decision ledger", error);
         return { rows: [], cacheError: true };
@@ -153,13 +158,17 @@ export function createDecisionRecall(options: DecisionRecallOptions) {
 
   return async function handle(input: DecisionRecallInput): Promise<DecisionRecallResult> {
     try {
-      const read = await ledger.projectRows(input.project);
+      // The card sends the host's spelling of its project; the ledger's bucket is the spelling
+      // resolved when the decision was written. Resolve once here so both sides compare equal
+      // and `findPreviousDecision` checks the same string the bucket is named after.
+      const project = await canonicalProjectPath(input.project) ?? input.project;
+      const read = await ledger.projectRows(project);
       if (read.cacheError) return { matches: [] };
       return {
-        matches: recallMatches(new Map([[input.project, read.rows]]), input, {
+        matches: recallMatches(new Map([[project, read.rows]]), input, {
           now: now(),
           windowMs: options.windowMs ?? RECALL_WINDOW_MS,
-          project: input.project,
+          project,
         }),
       };
     } catch (error) {

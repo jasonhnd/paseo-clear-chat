@@ -1,4 +1,6 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
@@ -168,6 +170,30 @@ test("the daemon builds a per-project index and re-reads only after the ledger c
   archive.bump();
   await handle(input);
   assert.equal(archive.reads, 2, "a decision write invalidates the index");
+});
+
+test("a symlinked spelling of the repository finds the stored root's decisions", async t => {
+  const parent = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-recall-root-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const real = join(parent, "shop");
+  fs.mkdirSync(real);
+  const link = join(parent, "shop-link");
+  try {
+    fs.symlinkSync(real, link, "dir");
+  } catch {
+    t.skip("this platform cannot create a directory symlink");
+    return;
+  }
+  const canonical = fs.realpathSync(real);
+  const archive = fakeArchive([row({ project: "/work/shop-api", projectRoot: canonical })]);
+  const handle = serverRecall.createDecisionRecall({ archive, now: () => NOW });
+  const result = await handle({
+    project: link,
+    agentId: "talk-now",
+    at: NOW,
+    questions: [question("Which plan?", ["Basic", "Pro", "Team", "Enterprise"])],
+  });
+  assert.equal(result.matches.length, 1, "one directory under two spellings is one project");
 });
 
 test("a card with several questions is answered in one call and keyed by index", async () => {

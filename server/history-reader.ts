@@ -74,8 +74,8 @@ export interface HistoryConversation {
   /**
    * The repository root of this conversation's workspace. Filled by the decision scan from the
    * host's workspace list (`server/workspace-roots.ts`) before a decision is recorded; absent
-   * on a directory answer, a non-git workspace, or a host that cannot list workspaces, and the
-   * ledger then falls back to `cwd`.
+   * when the directory read omits it, on a non-git workspace, or on a host that cannot list
+   * workspaces, and the ledger then falls back to `cwd`.
    */
   projectRoot?: string | null;
   /** The workspace the conversation belongs to; a snooze is keyed by it (rule 13). */

@@ -1,5 +1,6 @@
+import { realpath } from "node:fs/promises";
 import type { PaseoApi } from "@getpaseo/client";
-import { projectRootOfWorkspace } from "../shared/project-root";
+import { normalizeProjectPath, projectRootOfWorkspace } from "../shared/project-root";
 
 /**
  * `workspaceId -> repository root` for one scan.
@@ -11,19 +12,38 @@ import { projectRootOfWorkspace } from "../shared/project-root";
  * all compare (`shared/project-root.ts`).
  *
  * Rules:
- * - One `workspaces.list()` call per scan, never one per conversation: a scan walks hundreds of
- *   conversations and the workspace list does not change between them.
+ * - One `workspaces.list()` call per scan, never one per conversation: a scan walks hundreds
+ *   of conversations and the workspace list does not change between them.
  * - A host without the workspace API, a refused call, or an entry without a git root adds
  *   nothing to the map. A conversation without a mapping keeps its `cwd` as the project, which
  *   is exactly the behaviour before this feature; an empty string is never written.
  * - Only a git workspace gets a root. Any other workspace is left out, so the caller's `cwd`
  *   stays its project and a plain folder behaves as it did.
+ * - Every root is resolved on disk once, when it enters the map: a symlinked spelling and the
+ *   on-disk case become the same string, so one repository cannot be recorded as two projects.
+ *   A path this process cannot resolve keeps its normalized spelling; the read side resolves
+ *   the root it asks with the same way, so a stored root and a fresh snapshot still meet.
  */
 
 /** The root of one workspace, or null when this host or workspace cannot supply one. */
 export type WorkspaceRoots = ReadonlyMap<string, string>;
 
 const NO_ROOTS: WorkspaceRoots = new Map();
+
+/**
+ * The filesystem's own spelling of a project path, or its normalized spelling when the path
+ * cannot be resolved (a stale or unreported path, or a platform that cannot read it). Both the
+ * writer and the readers call this, so a repository is one string whichever side asks.
+ */
+export async function canonicalProjectPath(value: string | null | undefined): Promise<string | null> {
+  const normalized = normalizeProjectPath(value);
+  if (!normalized) return null;
+  try {
+    return normalizeProjectPath(await realpath(normalized)) ?? normalized;
+  } catch {
+    return normalized;
+  }
+}
 
 interface WorkspaceListEntry {
   id?: unknown;
@@ -59,12 +79,12 @@ export async function readWorkspaceRoots(
   for (const entry of entries as WorkspaceListEntry[]) {
     const id = typeof entry?.id === "string" ? entry.id : "";
     if (!id) continue;
-    const root = projectRootOfWorkspace({
+    const root = await canonicalProjectPath(projectRootOfWorkspace({
       kind: typeof entry.workspaceKind === "string" ? entry.workspaceKind : null,
       projectKind: typeof entry.projectKind === "string" ? entry.projectKind : null,
       projectRootPath: typeof entry.projectRootPath === "string" ? entry.projectRootPath : null,
       directory: typeof entry.workspaceDirectory === "string" ? entry.workspaceDirectory : null,
-    });
+    }));
     if (root) roots.set(id, root);
   }
   return roots;

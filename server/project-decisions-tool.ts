@@ -12,8 +12,9 @@ import {
   PROJECT_DECISIONS_TOOL_NAME,
   PROJECT_DECISIONS_TOOL_TITLE,
 } from "../shared/project-decisions";
-import { projectRootOfWorkspace } from "../shared/project-root";
+import { normalizeProjectPath, projectRootOfWorkspace } from "../shared/project-root";
 import type { DecisionLedger } from "./decision-recall";
+import { canonicalProjectPath } from "./workspace-roots";
 
 /**
  * The agent-facing side of "what did this project already decide?".
@@ -64,7 +65,11 @@ async function projectOfContext(context: {
   agent?: { cwd?: unknown; workspaceId?: unknown } | null;
   paseo?: { workspaces?: { list?: unknown } } | null;
 } | null | undefined): Promise<string> {
-  const cwd = typeof context?.agent?.cwd === "string" ? context.agent.cwd.trim() : "";
+  // The cwd is a project only when it is the agent's directory, so it keeps the exact
+  // comparison old records were written with; a trailing separator is not a different place.
+  const cwd = normalizeProjectPath(
+    typeof context?.agent?.cwd === "string" ? context.agent.cwd : null,
+  ) ?? "";
   const workspaceId = typeof context?.agent?.workspaceId === "string" ? context.agent.workspaceId : "";
   const workspaces = context?.paseo?.workspaces;
   if (!workspaceId || !workspaces || typeof workspaces.list !== "function") return cwd;
@@ -73,12 +78,12 @@ async function projectOfContext(context: {
     const entries = Array.isArray(result?.entries) ? result.entries : [];
     for (const entry of entries as Array<Record<string, unknown>>) {
       if (entry?.id !== workspaceId) continue;
-      const root = projectRootOfWorkspace({
+      const root = await canonicalProjectPath(projectRootOfWorkspace({
         kind: typeof entry.workspaceKind === "string" ? entry.workspaceKind : null,
         projectKind: typeof entry.projectKind === "string" ? entry.projectKind : null,
         projectRootPath: typeof entry.projectRootPath === "string" ? entry.projectRootPath : null,
         directory: typeof entry.workspaceDirectory === "string" ? entry.workspaceDirectory : null,
-      });
+      }));
       return root ?? cwd;
     }
   } catch {

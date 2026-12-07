@@ -52,11 +52,19 @@ test("a workspace that is not a git repository has no project root", () => {
   assert.equal(root.projectRootOfWorkspace(undefined), null);
 });
 
-test("an empty root falls back to the workspace directory, and never to an empty string", () => {
-  assert.equal(root.projectRootOfWorkspace({ ...worktree, projectRootPath: "" }), "/work/shop-api");
-  assert.equal(root.projectRootOfWorkspace({ ...worktree, projectRootPath: "   " }), "/work/shop-api");
+test("a worktree never borrows its own directory as the project root", () => {
+  // The host must name a root that differs from the worktree; an empty field or the worktree
+  // path itself is not proof of a repository root, so the caller keeps its cwd.
+  assert.equal(root.projectRootOfWorkspace({ ...worktree, projectRootPath: "" }), null);
+  assert.equal(root.projectRootOfWorkspace({ ...worktree, projectRootPath: "   " }), null);
+  assert.equal(root.projectRootOfWorkspace({ ...worktree, projectRootPath: worktree.directory }), null);
+  assert.equal(root.projectRootOfWorkspace({ ...worktree, projectRootPath: `${worktree.directory}/` }), null);
   assert.equal(root.projectRootOfWorkspace({ ...worktree, projectRootPath: "", directory: "" }), null);
   assert.equal(root.projectRootOfWorkspace({ projectKind: "git" }), null);
+  // A checkout may use its own directory when the host reports no root separately.
+  assert.equal(root.projectRootOfWorkspace({
+    kind: "checkout", projectKind: "git", projectRootPath: "", directory: "/work/shop",
+  }), "/work/shop");
 });
 
 test("a stored decision answers to its root, and an older one only to its own cwd", () => {

@@ -776,3 +776,108 @@ test("one run a day still reaches every conversation and keeps a long read's pla
   assert.equal(typeof progress.resume["agent-00"]?.seq, "number", "the nightly reset does not send the read back to its tail");
 
 });
+
+test("the backfill writes the workspace's repository root, resolved on disk", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const parent = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-backfill-root-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const real = join(parent, "shop");
+  fs.mkdirSync(real);
+  const link = join(parent, "shop-link");
+  try {
+    fs.symlinkSync(real, link, "dir");
+  } catch {
+    t.skip("this platform cannot create a directory symlink");
+    return;
+  }
+  const canonical = fs.realpathSync(real);
+  const conversations = [{ ...conversation(0), workspaceId: "ws-1", cwd: "/work/shop-api" }];
+  const paseo = fakePaseo(conversations);
+  let listCalls = 0;
+  paseo.workspaces = {
+    async list() {
+      listCalls += 1;
+      return {
+        entries: [{
+          id: "ws-1", workspaceKind: "worktree", projectKind: "git",
+          projectRootPath: link, workspaceDirectory: "/work/shop-api",
+        }],
+      };
+    },
+  };
+
+  const run = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  assert.equal(run.scanned, 1);
+  assert.equal(listCalls, 1, "one workspace list for the whole batch");
+  const stored = JSON.parse(fs.readFileSync(decisionsFile(home), "utf8"));
+  assert.ok(stored.decisions.length > 0, "the conversation produced decisions");
+  for (const decision of stored.decisions) {
+    assert.equal(decision.project, "/work/shop-api", "the cwd is still recorded");
+    assert.equal(decision.projectRoot, canonical, "the symlinked root is recorded once, resolved");
+  }
+});
+
+test("an injected workspace-roots map is written without a host list", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  const conversations = [{ ...conversation(0), workspaceId: "ws-1", cwd: "/work/shop-api" }];
+  const paseo = fakePaseo(conversations); // no workspaces API: only the injected map supplies a root
+
+  await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, {
+    workspaceRoots: new Map([["ws-1", "/work/shop"]]),
+  }));
+  const stored = JSON.parse(fs.readFileSync(decisionsFile(home), "utf8"));
+  assert.ok(stored.decisions.length > 0);
+  for (const decision of stored.decisions) {
+    assert.equal(decision.projectRoot, "/work/shop");
+  }
+});
+
+test("a non-git workspace or a failed list writes no project root", async t => {
+  const cases = [
+    {
+      label: "non-git",
+      entries: [{
+        id: "ws-1", workspaceKind: "directory", projectKind: "non_git",
+        projectRootPath: "/work/notes", workspaceDirectory: "/work/notes",
+      }],
+    },
+    { label: "failed list", fail: true },
+  ];
+  for (const item of cases) {
+    const home = createHome(t);
+    const archive = new archiveModule.HistoryArchive({ home });
+    const conversations = [{ ...conversation(0), workspaceId: "ws-1", cwd: "/work/notes" }];
+    const paseo = fakePaseo(conversations);
+    paseo.workspaces = item.fail
+      ? { async list() { throw new Error("no workspace list"); } }
+      : { async list() { return { entries: item.entries }; } };
+
+    await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+    const stored = JSON.parse(fs.readFileSync(decisionsFile(home), "utf8"));
+    assert.ok(stored.decisions.length > 0, `${item.label}: the conversation produced decisions`);
+    for (const decision of stored.decisions) {
+      assert.equal(decision.project, "/work/notes", item.label);
+      assert.equal("projectRoot" in decision, false, `${item.label}: no guessed root is written`);
+    }
+  }
+});
+
+test("an idle sweep does not list workspaces", async t => {
+  const home = createHome(t);
+  const archive = new archiveModule.HistoryArchive({ home });
+  let calls = 0;
+  const paseo = {
+    agents: fakePaseo([]).agents,
+    workspaces: {
+      async list() {
+        calls += 1;
+        return { entries: [] };
+      },
+    },
+  };
+  const run = await backfillModule.runDecisionBackfill(options(archive, paseo, []));
+  assert.equal(run.complete, true);
+  assert.equal(calls, 0, "an empty batch costs no workspace call");
+});
