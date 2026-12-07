@@ -4,15 +4,18 @@
  * 1. Tokenize by whitespace and `;` `&` `|`; a quoted run and a `$( ... )` substitution
  *    stay in one word, and every separator is kept so the visible text changes only where
  *    a value is masked.
- * 2. `NAME=value`: split NAME on `_` and `-`; the value is masked only when a whole
- *    segment (case-insensitive) is KEY, APIKEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS,
- *    PASSPHRASE, AUTH, CREDENTIAL or CREDENTIALS. The same rule applies to every
- *    `name=value` inside a quoted form body or URL query string. PASSAGE and AUTHOR stay.
+ * 2. `NAME=value`: split NAME on `_`, `-` and camelCase word starts; the value is masked
+ *    only when a whole segment (case-insensitive) is KEY, APIKEY, TOKEN, SECRET, PASSWORD,
+ *    PASSWD, PASS, PASSPHRASE, AUTH, AUTHORIZATION, BEARER, CREDENTIAL or CREDENTIALS.
+ *    The same rule applies to every `name=value` inside a quoted form body or URL query
+ *    string. PASSAGE and AUTHOR stay.
  * 3. Flags: only the exact names token, password, passwd, pass, passphrase, api-key,
  *    apikey, secret, auth-token, access-token, client-secret, private-key and key (case-
  *    insensitive) mask a space- or `=`-attached value. A private-key/key value that looks
  *    like a path is left to the home-path rule. A space-form value starting with `--` is
- *    another flag. `-u` and `--user` mask only the password after the first colon.
+ *    another flag. `-u`, `-u<value>` and `--user` mask everything after the first colon
+ *    through the end of the value (the word end or closing quote), so a password may
+ *    contain `@` and `:`.
  * 4. `Name: value`, JSON `"name": "value"` and nested JSON: every key in one word is
  *    scanned in order, not only the first. A key masks its value when its segments hit
  *    rule 2 or it is Authorization. A quoted form body `a=1&password=x` uses rule 2.
@@ -20,12 +23,17 @@
  * 5. A home path (`/Users/<name>/`, `/home/<name>/`, `X:\Users\<name>\`,
  *    `X:/Users/<name>/`; users case-insensitive) becomes `~/` only at a word start, after
  *    whitespace, `=` or a quote, so a URL's `/home/` is left alone.
- * 6. A URL query parameter whose name hits rule 2 masks its value; a URL's
- *    `user:pass@host` masks only the password. `-p<password>` is intentionally not
- *    handled because it is too broad; the card can still show it.
+ * 6. A URL query parameter whose name hits rule 2 masks its value. In a URL's
+ *    `user:pass@host`, the authority ends at the first `/`, `?` or `#`, the last `@`
+ *    ends the userinfo, and everything after the userinfo's first colon through that
+ *    `@` is masked, so the password may contain `@` and `:`.
  * 7. `sh -c "..."` and `bash -c "..."` re-run the same rules on the quoted script.
- * 8. A value that is a `$( ... )` substitution becomes `***` as one whole, never half a
- *    pair of parentheses.
+ *    A `$( ... )` inside a quoted word is also re-scanned with the same rules.
+ * 8. A value that is a whole `$( ... )` substitution becomes `***`, never half a pair of
+ *    parentheses.
+ *
+ * `-p<password>` is intentionally not handled because it is too broad; the card can still
+ * show it.
  *
  * The scanner walks left to right and each pattern is a single repetition or alternation,
  * never a nested quantifier.
@@ -33,7 +41,7 @@
 
 const SECRET_NAME_SEGMENTS = new Set([
   "KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "PASSPHRASE",
-  "AUTH", "CREDENTIAL", "CREDENTIALS",
+  "AUTH", "AUTHORIZATION", "BEARER", "CREDENTIAL", "CREDENTIALS",
 ]);
 const SECRET_HEADER_SEGMENTS = new Set([...SECRET_NAME_SEGMENTS, "AUTHORIZATION"]);
 const SECRET_FLAGS = new Set([
@@ -43,7 +51,34 @@ const SECRET_FLAGS = new Set([
 const PATH_FLAGS = new Set(["private-key", "key"]);
 const COMMAND_SEPARATOR = /^[\s;&|]+$/u;
 const HOME_PATH = /(^|[\s="'])((?:[A-Za-z]:[\\/]users[\\/]|\/(?:users|home)\/)[^\\/\s;&|]+[\\/]?)/gi;
-const TRAILING_CLOSERS = /["'}\]]+$/u;
+const MAX_MASK_DEPTH = 32;
+
+function isUpper(char: string): boolean {
+  return /[A-Z]/u.test(char);
+}
+
+function isLower(char: string): boolean {
+  return /[a-z]/u.test(char);
+}
+
+/** Splits on `_`, `-` and camelCase boundaries; every part is uppercased. */
+function nameSegments(name: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  const flush = () => { if (current) { parts.push(current.toUpperCase()); current = ""; } };
+  for (let index = 0; index < name.length; index += 1) {
+    const char = name[index]!;
+    if (char === "_" || char === "-") { flush(); continue; }
+    if (isUpper(char) && current) {
+      const previous = name[index - 1]!;
+      const next = name[index + 1];
+      if (isLower(previous) || (isUpper(previous) && next !== undefined && isLower(next))) flush();
+    }
+    current += char;
+  }
+  flush();
+  return parts;
+}
 
 /** Splits by whitespace and `;` `&` `|`; quoted runs and `$(...)` stay inside one word. */
 function tokenizeCommand(text: string): string[] {
@@ -110,10 +145,6 @@ function previousWordIndex(tokens: readonly string[], index: number): number | n
     if (!COMMAND_SEPARATOR.test(tokens[cursor]!)) return cursor;
   }
   return null;
-}
-
-function nameSegments(name: string): string[] {
-  return name.toUpperCase().split(/[-_]+/u).filter(segment => segment.length > 0);
 }
 
 function isSecretName(name: string): boolean {
@@ -332,9 +363,9 @@ function maskUrlUserInfo(text: string): string {
     let end = start;
     while (end < text.length && !"/ ?#".includes(text[end]!)) end += 1;
     const authority = text.slice(start, end);
-    const at = authority.indexOf("@");
-    const colon = at > 0 ? authority.lastIndexOf(":", at) : -1;
-    if (colon > 0) {
+    const at = authority.lastIndexOf("@");
+    const colon = at > 0 ? authority.indexOf(":") : -1;
+    if (colon > 0 && colon < at) {
       out += `${text.slice(cursor, start)}${authority.slice(0, colon + 1)}***${authority.slice(at)}`;
     } else {
       out += text.slice(cursor, end);
@@ -344,18 +375,37 @@ function maskUrlUserInfo(text: string): string {
   return out;
 }
 
-function maskInnerPairs(text: string): string {
-  let out = maskEqualsPairs(text);
-  out = maskColonPairs(out);
-  out = maskUrlUserInfo(out);
+function maskSubstitutions(text: string, depth: number): string {
+  let out = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf("$(", cursor);
+    if (start < 0) { out += text.slice(cursor); break; }
+    const end = substitutionEnd(text, start);
+    if (end === null) { out += text.slice(cursor); break; }
+    if (depth >= MAX_MASK_DEPTH) {
+      out += `${text.slice(cursor, start)}***`;
+    } else {
+      out += `${text.slice(cursor, start)}$(${sanitizeCommandTextAt(text.slice(start + 2, end - 1), depth + 1)})`;
+    }
+    cursor = end;
+  }
   return out;
 }
 
-function maskWordPairs(word: string): string {
+function maskInnerPairs(text: string, depth: number): string {
+  let out = maskEqualsPairs(text);
+  out = maskColonPairs(out);
+  out = maskUrlUserInfo(out);
+  out = maskSubstitutions(out, depth);
+  return out;
+}
+
+function maskWordPairs(word: string, depth: number): string {
   if (isWholeQuoted(word)) {
-    return `${word[0]}${maskInnerPairs(word.slice(1, -1))}${word[0]}`;
+    return `${word[0]}${maskInnerPairs(word.slice(1, -1), depth)}${word[0]}`;
   }
-  return maskInnerPairs(word);
+  return maskInnerPairs(word, depth);
 }
 
 /** `Name:` with the value on the next word, e.g. `Authorization: Bearer ***`. */
@@ -370,9 +420,7 @@ function headerNameAtEnd(word: string): string | null {
 function maskUserPass(text: string): string {
   const colon = text.indexOf(":");
   if (colon < 0) return text;
-  const at = text.indexOf("@");
-  const stop = at > colon ? at : text.length;
-  return `${text.slice(0, colon + 1)}***${text.slice(stop)}`;
+  return `${text.slice(0, colon + 1)}***`;
 }
 
 function maskUserPassToken(token: string): string {
@@ -387,6 +435,10 @@ interface FlagResult {
 
 function maskFlagWord(word: string, nextWord: string | undefined): FlagResult {
   const lower = word.toLowerCase();
+  if (word.startsWith("-u") && !word.startsWith("--") && word.length > 2) {
+    const value = word.slice(2);
+    if (value.includes(":")) return { word: `-u${maskUserPass(value)}` };
+  }
   if (lower === "-u" || lower === "--user") {
     return nextWord !== undefined && !nextWord.startsWith("--") ? { word, next: maskUserPassToken(nextWord) } : { word };
   }
@@ -421,7 +473,7 @@ function maskHomePath(word: string): string {
   });
 }
 
-export function sanitizeCommandText(text: string): string {
+function sanitizeCommandTextAt(text: string, depth: number): string {
   const tokens = tokenizeCommand(text);
   const wordIndexes = tokens
     .map((token, index) => COMMAND_SEPARATOR.test(token) ? -1 : index)
@@ -434,7 +486,7 @@ export function sanitizeCommandText(text: string): string {
       const next = nextValueIndex(tokens, index);
       if (previous !== null && isShellWord(tokens[previous]!) && next !== null && isWholeQuoted(tokens[next]!)) {
         const script = tokens[next]!;
-        tokens[next] = `${script[0]}${sanitizeCommandText(script.slice(1, -1))}${script[0]}`;
+        tokens[next] = `${script[0]}${sanitizeCommandTextAt(script.slice(1, -1), depth + 1)}${script[0]}`;
       }
     }
     const headerName = headerNameAtEnd(word);
@@ -449,7 +501,7 @@ export function sanitizeCommandText(text: string): string {
         }
       }
     }
-    word = maskWordPairs(word);
+    word = maskWordPairs(word, depth);
     const next = nextValueIndex(tokens, index);
     const flag = maskFlagWord(word, next === null ? undefined : tokens[next]!);
     word = flag.word;
@@ -466,4 +518,8 @@ export function sanitizeCommandText(text: string): string {
 
   for (const index of wordIndexes) tokens[index] = maskHomePath(tokens[index]!);
   return tokens.join("");
+}
+
+export function sanitizeCommandText(text: string): string {
+  return sanitizeCommandTextAt(text, 0);
 }
