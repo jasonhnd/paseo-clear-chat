@@ -3,6 +3,7 @@ import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type 
 import { useAgent, usePaseo, useRpc, useTranslation, useWorkspace, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import { answerMessageId } from "../../shared/answer-outcome";
+import { emptyQueueFreshness, markQueueRowOpened, observeQueueScan, type QueueFreshness } from "../../shared/answer-queue-freshness";
 import { historyUnansweredRpc, unansweredAgentStop, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
 import { publishCardContexts } from "../answer-context";
@@ -16,7 +17,7 @@ import {
 } from "../option-session";
 import { useEnhancerPreferences } from "../preferences";
 import type { Translate } from "../translation";
-import { mergeUnansweredAnswer } from "../unanswered-badges";
+import { mergeUnansweredAnswer, documentIsVisible, subscribeDocumentVisibility } from "../unanswered-badges";
 import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { OptionCard, cardOverlayIsOpen } from "./option-card";
@@ -25,6 +26,13 @@ import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
 const rowKey = (row: UnansweredQuestionRow) => JSON.stringify([row.agentId, row.askedAt, row.replyText]);
+/**
+ * How often an open, visible queue asks the host again. The row timer inside `QueueRows`
+ * only redraws wait ages; this clock spends a scan. The service keeps its own budget, so
+ * this number is a user-visible latency, not a read budget: a new question can take up to
+ * a minute to show up, and this is not a notification path.
+ */
+const QUEUE_SCAN_INTERVAL_MS = 60_000;
 const touch = { minHeight: 44, minWidth: 44, paddingHorizontal: 10, justifyContent: "center" as const };
 /**
  * Columns one character takes on the row's second line. Han, kana, hangul, full-width forms
@@ -137,6 +145,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const [expanded, setExpanded] = React.useState(!layout.compact || !!params.agentId);
   const [changedTitle, setChangedTitle] = React.useState<string | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [freshness, setFreshness] = React.useState<QueueFreshness>(emptyQueueFreshness);
   const scanToken = React.useRef<object | null>(null);
   const unchecked = React.useRef<string[]>([]);
   const root = React.useRef<HTMLElement | null>(null);
@@ -188,6 +197,30 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     void refresh();
     return () => { scanToken.current = null; };
   }, [refresh]);
+  // What counts as new is decided from the rows the screen actually shows, so a row kept
+  // from the last good answer on an incomplete scan is never announced twice.
+  React.useEffect(() => {
+    const keys = list.rows.map(rowKey);
+    setFreshness(current => observeQueueScan(current, keys, list.status));
+  }, [list]);
+  // A visible queue asks again every minute. A hidden page stops the clock and scans once
+  // when it comes back instead of waiting for the next minute. The open scan above already
+  // ran, so this effect only starts the clock.
+  React.useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let visible = documentIsVisible();
+    const stop = () => { if (timer !== null) { clearInterval(timer); timer = null; } };
+    const start = () => { stop(); timer = setInterval(() => { void refresh(); }, QUEUE_SCAN_INTERVAL_MS); };
+    if (visible) start();
+    const unsubscribe = subscribeDocumentVisibility(() => {
+      const next = documentIsVisible();
+      if (next === visible) return;
+      visible = next;
+      if (visible) { void refresh(); start(); }
+      else stop();
+    });
+    return () => { stop(); unsubscribe(); };
+  }, [refresh]);
   React.useEffect(() => {
     const node = root.current;
     if (node && isVisibleFocusSurface(node) && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true });
@@ -218,6 +251,8 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const skipped = skippedAll.filter(row => inWorkspace(row, workspaceFilter));
   const rows = [...waiting, ...skipped];
   const next = waiting[0];
+  // Only rows the list shows count as new: a workspace chip never announces a row it hides.
+  const newRows = rows.filter(row => freshness.fresh.has(rowKey(row)));
   // Counts come from the same visible rows the list renders, so a chip never disagrees
   // with the rows behind it. The active filter keeps its chip at zero to stay orientable.
   const chipGroups = workspaceGroups(rowsAll);
@@ -301,6 +336,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     setVerifiedRow(null);
     setChangedTitle(null);
     setSelection({ row, keepListFocus });
+    setFreshness(current => markQueueRowOpened(current, rowKey(row)));
     return true;
   };
   const skip = () => {
@@ -360,7 +396,10 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       {answeringNotification || staleNotification ? <Text testID="answer-queue-target" accessibilityLiveRegion="polite" style={muted}>
         {answeringNotification ? t("answerQueue.notification", { title: titleFor(active) }) : t("answerQueue.notificationAnswered")}
       </Text> : null}
-      {expanded && rows.length > 0 ? <QueueRows rows={rows} activeKey={activeKey} disabled={locked || landing}
+      {newRows.length > 0 ? <Text testID="answer-queue-new-since" accessibilityLiveRegion="polite" style={muted}>
+        {newRows.length === 1 ? t("answerQueue.newSinceOne") : t("answerQueue.newSince", { count: newRows.length })}
+      </Text> : null}
+      {expanded && rows.length > 0 ? <QueueRows rows={rows} activeKey={activeKey} disabled={locked || landing} fresh={freshness.fresh}
         hostId={host.id} t={t} tokens={tokens} titleFor={titleFor} pick={pick} /> : null}
       {Platform.OS === "web" && active && verifiedRow === active && !locked ? <Text testID="answer-queue-keyboard-hint" style={muted}>
         {t("answerQueue.keyboardHint")}
@@ -471,10 +510,11 @@ function WorkspaceEmpty({ hostId, workspaceId, t, tokens, onSeeAll }: {
   </View>;
 }
 
-function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pick }: {
+function QueueRows({ rows, activeKey, disabled, fresh, hostId, t, tokens, titleFor, pick }: {
   rows: UnansweredQuestionRow[];
   activeKey: string | null;
   disabled: boolean;
+  fresh: ReadonlySet<string>;
   hostId: string;
   t: Translate;
   tokens: ExtendedThemeTokens;
@@ -510,7 +550,7 @@ function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pic
     }}>
     {rows.map(row => {
       const key = rowKey(row);
-      return <QueueRow key={key} row={row} title={titleFor(row)} hostId={hostId} selected={key === activeKey}
+      return <QueueRow key={key} row={row} title={titleFor(row)} hostId={hostId} selected={key === activeKey} fresh={fresh.has(key)}
         disabled={disabled} now={now} tokens={tokens} t={t} onPress={() => pick(row)}
         onLayout={event => {
           positions.current.set(key, event.nativeEvent.layout);
@@ -520,11 +560,12 @@ function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pic
   </ScrollView>;
 }
 
-function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPress, onLayout }: {
+function QueueRow({ row, title, hostId, selected, fresh, disabled, now, t, tokens, onPress, onLayout }: {
   row: UnansweredQuestionRow;
   title: string;
   hostId: string;
   selected: boolean;
+  fresh: boolean;
   disabled: boolean;
   now: number;
   t: Translate;
@@ -558,6 +599,8 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
     style={({ pressed }) => ({ ...touch, paddingVertical: 4, borderRadius: 8,
       backgroundColor: pressed ? tokens.surface2 : selected ? tokens.accentBg : hovered ? tokens.surface1 : undefined })}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+      {fresh ? <View testID="answer-queue-new-dot" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
+        style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, backgroundColor: tokens.accent }} /> : null}
       <AgentConversationIcon agentId={row.agentId} />
       <Text style={{ color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi, flex: 1, minWidth: 0,
         fontWeight: selected ? "700" : "400" }} numberOfLines={1}>{title}</Text>
