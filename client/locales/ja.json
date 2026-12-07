@@ -2,6 +2,7 @@
   "answerQueue": {
     "agentRunning": "エージェントの応答を待っています…",
     "agentArchived": "会話はアーカイブ済みです",
+    "subAgentOf": "{{title}} の子エージェント",
     "confirmContinue": "Q{{question}} を確定して続ける",
     "title": "回答キュー",
     "keywords": { "answer": "回答", "question": "質問", "queue": "キュー" },

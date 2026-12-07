@@ -311,7 +311,7 @@ Select any row to open its card. On web, J and K move down and up, the up and do
 
 On the visible web queue, a newly loaded card focuses the recommended option, or its first option. J and K hand focus to the destination card after verification, while the list's arrow keys keep focus in the list. The card still handles option letters and moves focus to Send when the last unanswered question is answered from the keyboard.
 
-Each row gives the conversation title, question count and wait age, followed by the workspace title when the host supplies one and the first question title. The list grows with its contents up to 40 percent of the viewport height.
+Each row gives the conversation title, question count and wait age, followed by the first question title. A root row also names the workspace when the host supplies one; a child row starts with **Sub-agent of** and its lead's name instead, cut by display width so the question keeps its room, and the active card repeats that line in grey above its own title (the send label and **Sent to …** still use the child's title). A child whose lead has no readable title reads **Untitled conversation**, and a row the server gives no parent keeps the root row it had. The list grows with its contents up to 40 percent of the viewport height.
 
 The queue renders one card at a time and pins its send controls outside the scrolling question body. Reordering keeps the active card. A complete refresh that no longer lists that exact card advances the queue. A running or archived update rechecks the active card immediately. If that check is inconclusive, the reader can retry it or skip for now without dismissing the question or losing the draft.
 
