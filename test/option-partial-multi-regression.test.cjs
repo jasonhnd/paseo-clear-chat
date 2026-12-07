@@ -476,3 +476,62 @@ test("the partial button sends only the answered questions with the hold off", a
   await sleep(50);
   assert.deepEqual(sent, [["a", "1A"]]);
 });
+
+// S7: a partial answer that is over the question's cap goes through the same warning.
+const capPartialReply = `1) Pick up to 2 files.
+A alpha
+B beta
+C gamma
+D delta
+
+2) Which branch?
+A main
+B feature
+
+Reply with a letter for each.`;
+
+test("a partial send of an over-cap card asks once before sending the extra letters", async t => {
+  const { h, s, Card } = fixture(t);
+  const sent = [];
+  s.setOptionSender(async (agentId, text) => { sent.push([agentId, text]); });
+  s.publishAssistantReply("a", { at: 10, text: capPartialReply });
+  s.reuseOptionAnswer("a", 0, ["A", "B", "C"], 10);
+  const draw = () => h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens } });
+  const press = id => {
+    const node = byId(h, draw(), id);
+    assert.ok(node, `missing ${id}`);
+    node.props.onPress();
+  };
+  assert.equal(s.getOptionSessionAt("a", 10).choices[0], "A,B,C");
+  press("option-send-answered");
+  await sleep(50);
+  assert.deepEqual(sent, [], "the partial exit does not send while the card is over the cap");
+  assert.ok(byId(h, draw(), "option-multi-limit-over"), "the same warning appears for the partial exit");
+  press("option-limit-send-anyway");
+  assert.deepEqual(sent, [], "the override needs its second press here too");
+  press("option-limit-confirm");
+  await sleep(50);
+  assert.deepEqual(sent, [["a", "1A,B,C"]], "the confirmed partial send carries the letters the card holds");
+});
+
+test("Keep only N from the partial warning trims and still sends the partial answer", async t => {
+  const { h, s, Card } = fixture(t);
+  const sent = [];
+  s.setOptionSender(async (agentId, text) => { sent.push([agentId, text]); });
+  s.publishAssistantReply("a", { at: 10, text: capPartialReply });
+  s.reuseOptionAnswer("a", 0, ["A", "B", "C"], 10);
+  const draw = () => h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens } });
+  const press = id => {
+    const node = byId(h, draw(), id);
+    assert.ok(node, `missing ${id}`);
+    node.props.onPress();
+  };
+  press("option-send-answered");
+  await sleep(50);
+  assert.deepEqual(sent, []);
+  press("option-limit-trim");
+  assert.equal(s.getOptionSessionAt("a", 10).choices[0], "A,B");
+  press("option-send-answered");
+  await sleep(50);
+  assert.deepEqual(sent, [["a", "1A,B"]], "the trimmed partial answer goes out without another warning");
+});

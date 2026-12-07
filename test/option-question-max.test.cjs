@@ -92,40 +92,37 @@ test("the frozen base-commit parse is unchanged for questions without a cap phra
   }
 });
 
-// Positive table: every form the rule accepts. `cap` is the expected `maxChoices`.
+// Positive table: every wording the rule accepts, and how many options it allows.
+// Each form carries a selection verb next to the cap phrase; that is the whole rule.
 const positive = [
   ["Pick up to 2 files to refactor.", 2],
-  ["Pick up to two files to refactor (choose at most 2).", 2],
   ["Choose at most 3 items.", 3],
-  ["Choose up to 3 items.", 3],
-  ["Select no more than 4 files.", 4],
+  ["Select no more than 4 options.", 4],
+  ["Tick at most 6 choices.", 6],
+  ["Check up to 7 answers.", 7],
   ["Do not select more than 5 options.", 5],
-  ["At most six answers are allowed.", 6],
-  ["Maximum of 7 files.", 7],
-  ["max 8 files", 8],
+  ["select at most two options", 2],
+  ["Choose up to two.", 2],
+  ["Please pick up to eight options.", 8],
+  ["You may choose up to 6 items.", 6],
   ["PICK UP TO 2 FILES", 2],
   ["Pick up to ２ files.", 2],
   ["Pick up to 1 file.", 1],
   ["最多选 2 个文件。", 2],
-  ["最多 2 项", 2],
   ["最多可选 3 个", 3],
   ["最多可以选四个", 4],
   ["至多选 5 项", 5],
-  ["不超过 6 个", 6],
+  ["选最多 2 个", 2],
+  ["选不超过 3 个", 3],
+  ["最多可选两项。", 2],
   ["最多选两个", 2],
   ["最多选 １ 个", 1],
-  ["最大2つ", 2],
-  ["最大で 4 個", 4],
-  ["3つまで", 3],
-  ["5件まで", 5],
-  ["最大 8 項目", 8],
-  ["最大1つ", 1],
-  ["Please pick up to eight files.", 8],
-  ["select at most two of the following", 2],
-  ["You may choose up to 6 items.", 6],
-  ["最多可选两项。", 2],
-  ["最大 6 つまで", 6],
-  ["at most 2.5 files", 2],
+  ["最大2つ選んでください", 2],
+  ["最大で 4 個選べます", 4],
+  ["2つまで選べます", 2],
+  ["3つまで選", 3],
+  ["5件まで選択できます", 5],
+  ["最大 8 項目選べる", 8],
 ];
 
 for (const [wording, cap] of positive) {
@@ -133,12 +130,14 @@ for (const [wording, cap] of positive) {
     assert.equal(questions.choiceLimit(wording), cap);
     const set = questions.parseOptionQuestions(`1) ${wording}\nA One\nB Two\nC Three\nD Four\nE Five\nF Six\nG Seven\nH Eight\n\nReply with a letter.`);
     assert.equal(set.questions[0].maxChoices, cap);
-    assert.equal(set.questions[0].multi, cap > 1, "a cap above one implies Multiple; a cap of one keeps it single");
   });
 }
 
-// Negative table: wording that must not set a cap. A minimum or an exact count is not a cap,
-// and a number without a cap phrase says nothing about how many may be picked.
+// Negative table: wording that must not set a cap. A cap phrase without a selection verb
+// is prose about something else; a minimum or an exact count is not a cap; and a number
+// without a cap phrase says nothing about how many may be picked. The last block is the
+// counter-example set for the misreads: a duration, a bare "at most 2 files", and an
+// English word number followed by a unit or by "hundred".
 const negative = [
   "Which files?",
   "Which two files should we refactor?",
@@ -178,6 +177,37 @@ const negative = [
   "You can pick a couple.",
   "Pick several files.",
   "No cap here.",
+  // Must 1: a duration or a bare phrase in the closing prose is not a cap.
+  "up to 2 minutes",
+  "The full run takes up to 2 minutes.",
+  "pick up to 2 minutes",
+  "at most 2 files",
+  "at most 2",
+  "At most six answers are allowed.",
+  "Maximum of 7 files.",
+  "max 8 files",
+  // Must 2: an English word number needs a choice noun or the end of the sentence.
+  "up to one minute",
+  "Each check takes up to one minute.",
+  "maximum of one hour",
+  "You can keep up to one hundred files.",
+  "Please pick up to eight files.",
+  "select at most two files",
+  "pick up to two files",
+  "check up to 1 hour",
+  // The same narrowing in Chinese and Japanese: no selection verb, no cap.
+  "最多 2 项",
+  "不超过 6 个",
+  "最大2つ",
+  "3つまで",
+  "5件まで",
+  "最大 8 項目",
+  "最大1つ",
+  // The verb has to sit right before the phrase, so a cap tacked onto another clause is
+  // not read: `Select all that apply, up to 2` needs `Pick up to 2` to be recognised.
+  "Select all that apply, up to 2.",
+  // A decimal is not a whole number of options.
+  "select at most 2.5 files",
 ];
 
 for (const wording of negative) {
@@ -189,7 +219,7 @@ for (const wording of negative) {
 }
 
 test("a cap in one question does not leak into the next one", () => {
-  const set = questions.parseOptionQuestions(`1) Pick up to 2 files.
+  const set = questions.parseOptionQuestions(`1) Which files? Select all that apply. Pick up to 2 files.
 A One
 B Two
 C Three
@@ -214,25 +244,83 @@ C Three
 Pick up to 2 files.
 Reply with a letter.`);
   assert.equal(set.questions[0].maxChoices, 2);
-  assert.equal(set.questions[0].multi, true);
+});
+
+test("a cap never changes whether a question is multiple", () => {
+  const single = questions.parseOptionQuestions(`1) Pick up to 2 files to refactor.
+A One
+B Two
+C Three
+
+Reply: A`);
+  assert.equal(single.questions[0].maxChoices, 2);
+  assert.equal(single.questions[0].multi, false, "a cap alone does not turn a single question into a multiple one");
+
+  const multi = questions.parseOptionQuestions(`1) Which files? Select all that apply. Pick up to 2 files.
+A One
+B Two
+C Three
+
+Reply: A`);
+  assert.equal(multi.questions[0].maxChoices, 2);
+  assert.equal(multi.questions[0].multi, true);
+
+  const one = questions.parseOptionQuestions(`1) Which file? Select all that apply. Pick up to 1 file.
+A One
+B Two
+C Three
+
+Reply: A`);
+  assert.equal(one.questions[0].maxChoices, 1);
+  assert.equal(one.questions[0].multi, true, "a cap of one no longer forces a single answer");
+});
+
+test("closing prose about a duration leaves the question uncapped", () => {
+  const set = questions.parseOptionQuestions(`1) Which checks should run?
+A Build
+B Lint
+C Tests
+
+The full run takes up to 2 minutes.
+Each step takes up to one minute.
+Reply with a letter.`);
+  assert.equal(set.questions[0].maxChoices, undefined);
+  assert.equal(set.questions[0].multi, false);
+});
+
+test("the design example reads the cap from its 'choose at most 2'", () => {
+  const set = questions.parseOptionQuestions(`1) Pick up to two files to refactor (choose at most 2).
+A One
+B Two
+C Three
+
+Reply: A`);
+  assert.equal(set.questions[0].maxChoices, 2);
+  assert.equal(set.questions[0].multi, false, "a cap alone does not open Multiple");
 });
 
 // ---------------------------------------------------------------------------
 // Card behaviour
 // ---------------------------------------------------------------------------
 
-const capped = `1) Pick up to 2 files to refactor.
+const cappedMulti = `1) Which files? Select all that apply. Pick up to 2 files.
 A alpha.ts
 B beta.ts
 C gamma.ts
 D delta.ts
 
 Reply: A`;
-const cappedMulti = `1) Which files? Select all that apply, up to 2.
+const cappedSingle = `1) Pick up to 2 files to refactor.
 A alpha.ts
 B beta.ts
 C gamma.ts
 D delta.ts
+
+Reply: A`;
+const capOneMulti = `1) Which file? Select all that apply. Pick up to 1 file.
+A alpha.ts
+B beta.ts
+C gamma.ts
 
 Reply: A`;
 const uncapped = `1) Which files? Select all that apply.
@@ -242,17 +330,11 @@ C gamma.ts
 D delta.ts
 
 Reply: A`;
-const singleCap = `1) Pick up to 1 file.
-A alpha.ts
-B beta.ts
-C gamma.ts
-
-Reply: A`;
 
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
-function fixture(t, text = capped, preferences = {}) {
+function fixture(t, text = cappedMulti, preferences = {}) {
   const h = createToolHarness("ios", {
     width: 390,
     locale: "en",
@@ -275,28 +357,57 @@ function fixture(t, text = capped, preferences = {}) {
   return { h, s, draw, press, sent };
 }
 
-test("the card shows the cap under the options and blocks the extra tick", t => {
-  const { h, s, draw, press } = fixture(t);
+test("the card shows the cap and a full card asks before sending the extra letter", async t => {
+  const { h, s, draw, press, sent } = fixture(t);
   let tree = draw();
-  assert.equal(h.text(byId(h, tree, "option-multi-limit")), "At most 2 options");
-  assert.equal(byId(h, tree, "option-multi-limit-hint"), undefined);
+  assert.equal(h.text(byId(h, tree, "option-multi-limit")), "At most 2 per answer");
 
   press("option-row-A");
   press("option-row-B");
   tree = draw();
   assert.equal(s.getOptionSession("a").choices[0], "A,B");
-  assert.equal(byId(h, tree, "option-row-C").props.accessibilityState.checked, false);
-  assert.equal(byId(h, tree, "option-row-C").props.accessibilityState.disabled, true, "an unselected row is disabled at the cap");
-  assert.equal(byId(h, tree, "option-row-D").props.accessibilityState.disabled, true);
-  assert.equal(byId(h, tree, "option-row-A").props.accessibilityState.disabled, false, "a selected row can still be unticked");
-  assert.match(byId(h, tree, "option-row-C").props.accessibilityHint, /At most 2 options/);
+  const rowC = byId(h, tree, "option-row-C");
+  assert.equal(rowC.props.accessibilityState.disabled, false, "an unselected row stays pressable at the cap");
+  assert.match(String(rowC.props.accessibilityHint), /At most 2 per answer/);
+  assert.equal(byId(h, tree, "option-row-A").props.accessibilityHint, undefined, "a selected row needs no cap hint");
 
   press("option-row-C");
-  assert.equal(s.getOptionSession("a").choices[0], "A,B", "the third letter never enters the choice");
-  press("option-row-A");
-  assert.equal(s.getOptionSession("a").choices[0], "B", "unticking stays possible at the cap");
+  assert.equal(s.getOptionSession("a").choices[0], "A,B,C", "the extra tick enters the choice instead of being swallowed");
+  press("option-send");
+  await tick();
+  assert.deepEqual(sent, [], "Send does not mail an over-cap run without one answer");
   tree = draw();
-  assert.equal(byId(h, tree, "option-row-C").props.accessibilityState.disabled, false, "a free slot re-enables the row");
+  assert.equal(h.text(byId(h, tree, "option-multi-limit-over")), "The question asks for at most 2; 3 are selected.");
+
+  press("option-limit-trim");
+  assert.equal(s.getOptionSession("a").choices[0], "A,B");
+  press("option-send");
+  await tick();
+  assert.deepEqual(sent, ["1A,B"]);
+});
+
+test("a cap never turns a single question into a multiple one", t => {
+  const { h, s, draw, press } = fixture(t, cappedSingle);
+  assert.equal(s.getOptionSession("a").multi[0], undefined, "the wording, not the cap, decides Multiple");
+  assert.equal(byId(h, draw(), "option-multi-limit"), undefined, "a single question shows no cap line");
+  press("option-row-A");
+  press("option-row-C");
+  assert.equal(s.getOptionSession("a").choices[0], "C", "single selection still replaces the letter");
+});
+
+test("a cap of one on a Multiple question warns instead of locking the second letter", async t => {
+  const { h, s, draw, press, sent } = fixture(t, capOneMulti);
+  assert.equal(s.getOptionSession("a").multi[0], true, "the Multiple wording survives a cap of one");
+  assert.equal(h.text(byId(h, draw(), "option-multi-limit")), "At most 1 per answer");
+  press("option-row-A");
+  press("option-row-B");
+  assert.equal(s.getOptionSession("a").choices[0], "A,B");
+  press("option-send");
+  await tick();
+  assert.deepEqual(sent, []);
+  assert.equal(h.text(byId(h, draw(), "option-multi-limit-over")), "The question asks for at most 1; 2 are selected.");
+  press("option-limit-trim");
+  assert.equal(s.getOptionSession("a").choices[0], "A");
 });
 
 test("no cap wording keeps the old unlimited multiple card", t => {
@@ -309,22 +420,17 @@ test("no cap wording keeps the old unlimited multiple card", t => {
   assert.equal(s.getOptionSession("a").choices[0], "A,B,C,D");
 });
 
-test("a cap of one starts single and never shows the cap line", t => {
-  const { h, s, draw, press } = fixture(t, singleCap);
-  assert.equal(s.getOptionSession("a").multi[0], undefined, "up to 1 is single by default");
-  assert.equal(byId(h, draw(), "option-multi-limit"), undefined);
-  press("option-row-A");
-  press("option-row-C");
-  assert.equal(s.getOptionSession("a").choices[0], "C", "single selection replaces the letter");
-});
-
-test("turning Multiple off lifts the cap, turning it on restores it", t => {
-  const { h, s, draw, press } = fixture(t, capped);
+test("turning Multiple off lifts the cap and drops an over-cap run to its first letter", t => {
+  const { h, s, draw, press } = fixture(t);
   press("option-row-A");
   press("option-row-B");
+  press("option-row-C");
+  assert.equal(s.getOptionSession("a").choices[0], "A,B,C");
   press("option-multi-toggle");
-  assert.equal(s.getOptionSession("a").multi[0], false);
-  assert.equal(s.getOptionSession("a").choices[0], "A", "turning Multiple off keeps the first letter");
+  const session = s.getOptionSession("a");
+  assert.equal(session.multi[0], false);
+  assert.equal(session.choices[0], "A", "a single answer is one letter");
+  assert.equal(session.limitNotices, undefined, "no trim notice survives the collapse");
   assert.equal(byId(h, draw(), "option-multi-limit"), undefined, "the cap line belongs to Multiple");
   press("option-row-C");
   assert.equal(s.getOptionSession("a").choices[0], "C");
@@ -350,14 +456,14 @@ test("a restored draft over the cap is cut to the cap with a notice", t => {
   t.after(() => s.setAnswerDraftStore(null));
   store[s.answerDraftKey("a", 10)] = {
     schema: 1, choices: { 0: "A,B,C,D" }, customDrafts: {}, customOpen: {}, activeQuestion: 0,
-    multi: { 0: true }, replyText: capped,
+    multi: { 0: true }, replyText: cappedMulti,
   };
-  s.publishAssistantReply("a", { at: 10, text: capped });
+  s.publishAssistantReply("a", { at: 10, text: cappedMulti });
   const session = s.getOptionSession("a");
   assert.equal(session.choices[0], "A,B", "the first letters within the cap survive");
   assert.equal(session.limitNotices[0], "trimmed", "the cut is recorded, not silent");
   const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens } });
-  assert.equal(h.text(byId(h, tree, "option-multi-limit-trimmed")), "Kept the first 2 options (the question's limit)");
+  assert.equal(h.text(byId(h, tree, "option-multi-limit-trimmed")), "Kept the first 2 (the question's limit)");
 });
 
 test("a last-decision reuse above the cap warns at Send and can be trimmed", async t => {
@@ -397,7 +503,7 @@ test("sending above the cap needs a second confirmation", async t => {
   assert.deepEqual(sent, ["1A,B,C"], "the override sends exactly the letters the card holds");
 });
 
-test("cancelling the override returns to the warning without sending", async t => {
+test("cancelling the override closes the warning without sending", async t => {
   const { s, draw, press, sent, h } = fixture(t);
   s.reuseOptionAnswer("a", 0, ["A", "B", "C"], 10);
   press("option-send");
@@ -406,11 +512,11 @@ test("cancelling the override returns to the warning without sending", async t =
   await tick();
   assert.deepEqual(sent, []);
   assert.equal(s.getOptionSession("a").choices[0], "A,B,C", "cancel keeps the letters");
-  assert.ok(byId(h, draw(), "option-multi-limit-over"), "the card still says it is over the cap");
-  assert.equal(byId(h, draw(), "option-limit-confirm"), undefined, "the second confirmation is closed");
+  assert.equal(byId(h, draw(), "option-multi-limit-over"), undefined, "cancel closes the warning row");
   press("option-send");
   await tick();
   assert.deepEqual(sent, [], "Send warns again instead of sending the over-cap run");
+  assert.ok(byId(h, draw(), "option-multi-limit-over"));
 });
 
 test("trimToLimit leaves a question that is within its cap alone", t => {
@@ -421,6 +527,18 @@ test("trimToLimit leaves a question that is within its cap alone", t => {
   assert.equal(s.getOptionSession("a").limitNotices, undefined);
 });
 
+test("the trim notice goes away as soon as the answer changes", async t => {
+  const { h, s, draw, press } = fixture(t);
+  s.reuseOptionAnswer("a", 0, ["A", "B", "C"], 10);
+  press("option-send");
+  press("option-limit-trim");
+  assert.equal(s.getOptionSession("a").limitNotices?.[0], "trimmed");
+  assert.ok(byId(h, draw(), "option-multi-limit-trimmed"));
+  press("option-row-D");
+  assert.equal(s.getOptionSession("a").limitNotices?.[0], undefined, "changing the answer drops the notice");
+  assert.equal(byId(h, draw(), "option-multi-limit-trimmed"), undefined);
+});
+
 test("the cap never applies to a read-only card restored from the chat", t => {
   const { h, s, draw } = fixture(t);
   s.publishUserMessage("a", 11, "1A,B,C");
@@ -428,13 +546,16 @@ test("the cap never applies to a read-only card restored from the chat", t => {
   assert.equal(session.readOnly, true);
   assert.equal(session.choices[0], "A,B,C", "what the person actually sent is shown unchanged");
   assert.deepEqual(s.overLimitQuestions("a", 10).length, 0, "a sent answer is not re-checked against a cap");
-  assert.equal(byId(h, draw(), "option-multi-limit-over"), undefined);
+  const tree = draw();
+  assert.equal(byId(h, tree, "option-multi-limit"), undefined, "a read-only card does not repeat a cap it broke");
+  assert.equal(byId(h, tree, "option-multi-limit-trimmed"), undefined);
+  assert.equal(byId(h, tree, "option-multi-limit-over"), undefined);
 });
 
 test("a message over the cap keeps its offered letters in the ledger", () => {
   const ledger = modules.load(join(repositoryRoot, "shared/decision-ledger.ts"));
   const rows = ledger.decisionsFromExchange({
-    replyText: capped, messageText: "1A,B,C", at: 1, agentId: "a", title: null, messageId: null,
+    replyText: cappedMulti, messageText: "1A,B,C", at: 1, agentId: "a", title: null, messageId: null,
   });
   assert.equal(rows.length, 1);
   assert.deepEqual(rows[0].letters, ["A", "B", "C"], "the ledger reads the letters as sent, not the cap");
@@ -442,7 +563,7 @@ test("a message over the cap keeps its offered letters in the ledger", () => {
 });
 
 test("a send within the cap formats exactly like before the cap existed", () => {
-  const set = questions.parseOptionQuestions(capped);
+  const set = questions.parseOptionQuestions(cappedMulti);
   assert.equal(questions.formatOptionAnswer(set, { 0: { letter: "A,B" } }), "1A,B");
   assert.equal(questions.formatPartialOptionAnswer(set, { 0: { letter: "B" } }), "1B ");
 });

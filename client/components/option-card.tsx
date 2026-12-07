@@ -917,9 +917,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const hasCustomAnswer = Object.keys(session.customConfirmed).length > 0;
   const draftReady = customOpen && customConfirmed === undefined && !!session.customDrafts[index]?.trim();
   const sendDisabled = disabled || (answer === null && !draftReady);
-  // A card can hold more letters than its question allows only when something filled it
-  // without going through `choose` (a last-decision reuse, a hand-edited old draft). Send
-  // then asks once instead of quietly mailing an answer the agent will reject.
+  // A card can hold more letters than its question allows when a tick went past the cap (it
+  // is never swallowed) or when something filled it without going through `choose` (a
+  // last-decision reuse, a hand-edited old draft). Send then asks once instead of quietly
+  // mailing an answer the agent will reject.
   const overLimit = !readOnly && !postSend ? overLimitQuestions(agentId, at) : [];
   const limitStep = limitConfirm !== null && limitConfirm.key === cardKey ? limitConfirm : null;
   const number = (i: number) => questionNumber(session.set, i);
@@ -1393,8 +1394,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const customConfirmed = session.customConfirmed[index];
     const multi = session.multi[index] === true;
     const chosenLetters = choiceLetters(session.choices[index] ?? "");
-    // A cap applies only while Multiple is on. At the cap, rows that are not selected are
-    // greyed and disabled; a selected row still unticks, so the reader can swap letters.
+    // A cap applies only while Multiple is on. At the cap the remaining rows are drawn
+    // muted with a hint that names the cap, but they stay pressable: the extra letter has
+    // to be able to enter the answer, or a cap the parser misread would trap the reader.
     const choiceCap = question.maxChoices;
     const capFull = multi && choiceCap !== undefined && chosenLetters.length >= choiceCap;
     const capHint = choiceCap !== undefined ? t("answerCard.multiLimitHint", { count: choiceCap }) : undefined;
@@ -1499,9 +1501,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             // copy text stay the full option (`plain` above).
             const detailsShown = !titlesOnlyOn || detailsOpen(option.letter);
             const canReveal = titlesOnlyOn && details.length > 0;
-            const rowDisabled = disabled || (capFull && !selected);
-            // At the cap an unselected row reads as unavailable, not as a broken button:
-            // same muted fill as a read-only row, plus a hint that names the cap.
+            // At the cap an unselected row is only marked as one over the limit: it keeps
+            // the muted fill and gains a hint, but it is not disabled, because the reader
+            // must be able to tick past a cap that turns out to be a misread.
+            const rowDisabled = disabled;
             const dim = readOnly || (capFull && !selected);
             const rowStyle = { minHeight: 48, flexDirection: "row" as const, alignItems: "center" as const, gap: 10, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: dim ? tokens.border : selected ? tokens.accent : tokens.border, backgroundColor: fills.row[dim ? "readOnly" : selected ? "selected" : "editable"] };
             const contents = <>
@@ -1554,12 +1557,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               {detailsShown ? details.map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i) : null) : null}
             </React.Fragment>;
           })}
-          {multi && choiceCap !== undefined ? (
+          {!readOnly && multi && choiceCap !== undefined ? (
             <Text testID={measure ? undefined : "option-multi-limit"} accessibilityLiveRegion="polite" style={muted}>
               {t("answerCard.multiLimit", { count: choiceCap })}
             </Text>
           ) : null}
-          {choiceCap !== undefined && session.limitNotices?.[index] === "trimmed" ? (
+          {!readOnly && choiceCap !== undefined && session.limitNotices?.[index] === "trimmed" ? (
             <Text testID={measure ? undefined : "option-multi-limit-trimmed"} accessibilityLiveRegion="polite" style={muted}>
               {t("answerCard.multiLimitTrimmed", { count: choiceCap })}
             </Text>
@@ -2265,10 +2268,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialButton = partialAvailable ? <Pressable {...focusProps("option-send-answered")} testID="option-send-answered" accessibilityRole="button" accessibilityState={{ disabled: false }} onPress={partialPress} style={[{ minHeight: queue ? 44 : 28, justifyContent: "center" }, focusStyle("option-send-answered")]}>
           <Text numberOfLines={queue && !queueing ? 2 : undefined} style={{ ...label, color: tokens.foregroundMuted, textDecorationLine: "underline" }}>{t(queueing ? "answerCard.queueAnswered" : queue ? "answerQueue.sendAnswered" : "answerCard.sendAnswered", { ...(queue ? { title: queue.title } : {}), chosen: answeredCount, total: session.set.questions.length })}</Text>
         </Pressable> : null;
-        // The over-cap warning. It replaces neither Send nor the partial exit; it sits above
-        // them and asks once. `trim` keeps the first letters within the cap, `anyway` asks
-        // for a second press, and the second press sends exactly what the card holds.
-        const limitRow = overLimit.length ? (() => {
+        // The over-cap warning. It appears when Send is pressed, replaces neither Send nor
+        // the partial exit, and asks once. `trim` keeps the first letters within the cap,
+        // `anyway` asks for a second press, and that second press sends exactly what the
+        // card holds. With no warning open the row is absent, so the card can be edited
+        // freely before the reader commits.
+        const limitRow = overLimit.length && limitStep ? (() => {
           const first = overLimit[0]!;
           const confirming = limitStep?.step === "confirm";
           const action = limitStep?.kind ?? "send";

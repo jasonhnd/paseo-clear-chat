@@ -576,6 +576,17 @@ function clearQuestion(
   return { ...snapshot, ...change, choices, customConfirmed, notes, ...(snapshot.limitNotices ? { limitNotices } : {}) };
 }
 
+/**
+ * Drop one question's "kept the first N" note. Every path that changes that question's
+ * answer calls this, so the note cannot outlive the cut it describes.
+ */
+function withoutLimitNotice(snapshot: OptionSession, questionIndex: number): OptionSession["limitNotices"] {
+  if (!snapshot.limitNotices?.[questionIndex]) return snapshot.limitNotices;
+  const limitNotices = { ...snapshot.limitNotices };
+  delete limitNotices[questionIndex];
+  return Object.keys(limitNotices).length ? limitNotices : undefined;
+}
+
 /** The reader has moved this card since it was published, so a late draft must not take their place. */
 function readerHasAnswered(session: OptionSession): boolean {
   if (session.activeQuestion !== 0) return true;
@@ -1770,9 +1781,9 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
     if (snapshot.multi[questionIndex] === true) {
       // Multiple: a letter ticks or unticks its option and the card stays on this question.
       const chosen = choiceLetters(snapshot.customConfirmed[questionIndex] !== undefined ? "" : snapshot.choices[questionIndex] ?? "");
-      // A cap the question states blocks a new letter once the run is full. Unticking is
-      // always allowed, so the reader can swap a letter instead of being stuck.
-      if (!chosen.includes(letter) && question.maxChoices !== undefined && chosen.length >= question.maxChoices) return snapshot;
+      // A cap never swallows a tick. Once the run is full the row is drawn muted with a
+      // hint, but the letter still enters; Send then asks once before mailing more than the
+      // question allows, which is the way out of a cap the parser misread.
       const next = chosen.includes(letter) ? chosen.filter(candidate => candidate !== letter) : [...chosen, letter].sort();
       if (!next.length) {
         // The last letter was unticked. A late draft must not paint it back.
@@ -1782,7 +1793,7 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
       const customConfirmed = { ...snapshot.customConfirmed };
       delete customConfirmed[questionIndex];
       markQuestionEdited(agentId, snapshot.at, questionIndex);
-      return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false } };
+      return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, limitNotices: withoutLimitNotice(snapshot, questionIndex) };
     }
     if (snapshot.choices[questionIndex] === letter) return snapshot;
     markQuestionEdited(agentId, snapshot.at, questionIndex);
@@ -1795,7 +1806,7 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
       : -1;
     const customConfirmed = { ...snapshot.customConfirmed };
     delete customConfirmed[questionIndex];
-    return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: next < 0 ? snapshot.activeQuestion : next };
+    return { ...snapshot, invalidDraft: false, choices, customConfirmed, customOpen: { ...snapshot.customOpen, [questionIndex]: false }, activeQuestion: next < 0 ? snapshot.activeQuestion : next, limitNotices: withoutLimitNotice(snapshot, questionIndex) };
   }, at);
 }
 
@@ -1813,6 +1824,7 @@ export function reuseOptionAnswer(agentId: string, questionIndex: number, letter
       choices: { ...snapshot.choices, [questionIndex]: [...letters].sort().join(",") },
       multi: letters.length > 1 ? { ...snapshot.multi, [questionIndex]: true } : snapshot.multi,
       customOpen: { ...snapshot.customOpen, [questionIndex]: false },
+      limitNotices: withoutLimitNotice(snapshot, questionIndex),
     };
   }, at);
 }
@@ -1833,8 +1845,11 @@ export function toggleMulti(agentId: string, questionIndex: number, at?: number)
     const choices = { ...snapshot.choices };
     const limitNotices = { ...snapshot.limitNotices };
     if (on) {
+      // Turning Multiple off keeps one letter. The trim note described a run that is gone,
+      // so it goes with it.
       const chosen = choiceLetters(choices[questionIndex] ?? "");
       if (chosen.length > 1) choices[questionIndex] = chosen[0]!;
+      delete limitNotices[questionIndex];
     } else {
       // Turning Multiple on re-applies the question's cap to whatever is already chosen.
       const chosen = choiceLetters(choices[questionIndex] ?? "");
@@ -1935,7 +1950,7 @@ export function confirmCustom(agentId: string, questionIndex: number, at?: numbe
     const count = snapshot.set.questions.length;
     const next = Array.from({ length: count }, (_, offset) => (questionIndex + 1 + offset) % count)
       .find(i => choices[i] === undefined) ?? -1;
-    return { ...snapshot, invalidDraft: false, choices, customConfirmed: { ...snapshot.customConfirmed, [questionIndex]: draft }, customOpen: { ...snapshot.customOpen, [questionIndex]: true }, activeQuestion: wasAnswered || next < 0 ? snapshot.activeQuestion : next };
+    return { ...snapshot, invalidDraft: false, choices, customConfirmed: { ...snapshot.customConfirmed, [questionIndex]: draft }, customOpen: { ...snapshot.customOpen, [questionIndex]: true }, activeQuestion: wasAnswered || next < 0 ? snapshot.activeQuestion : next, limitNotices: withoutLimitNotice(snapshot, questionIndex) };
   }, at);
   return result;
 }
