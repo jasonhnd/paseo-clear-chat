@@ -163,7 +163,7 @@ test("the compact sheet keeps a short clickable turn line", t => {
   session.publishAssistantReply("a", { at: 20, text: questions });
   contexts.publishCardContexts("a", contexts.buildCardContexts([
     { at: 1, type: "user_message", text: "Compare the two plans" },
-    { at: 2, type: "tool_call", detail: { type: "shell" } },
+    { at: 2, type: "tool_call", detail: { type: "shell", command: "npm test", exitCode: 0 } },
     { at: 20, type: "assistant_message", text: questions },
   ]));
   const Content = h.load("client/components/answer-pill-content.tsx").AnswerPillContent;

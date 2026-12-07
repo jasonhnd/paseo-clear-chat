@@ -199,6 +199,70 @@ test("a truncated edit on the same file makes the whole count unknown", () => {
   assert.deepEqual(contexts.get(20).fileDetails, [{ path: "src/a.ts", added: null, deleted: null }]);
 });
 
+test("a missing diff or a write on the same file hides the whole count", () => {
+  const valid = diff(["@@ -1,1 +1,2 @@", "-old", "+new", "+extra"]);
+  const cases = [
+    // An edit with no diff at all first, then a countable edit.
+    [
+      tool({ type: "edit", filePath: "src/a.ts" }, 2),
+      tool({ type: "edit", filePath: "src/a.ts", unifiedDiff: valid }, 3),
+    ],
+    // A write first, then a countable edit.
+    [
+      tool({ type: "write", filePath: "src/a.ts" }, 2),
+      tool({ type: "edit", filePath: "src/a.ts", unifiedDiff: valid }, 3),
+    ],
+    // A countable edit, then a write.
+    [
+      tool({ type: "edit", filePath: "src/a.ts", unifiedDiff: valid }, 2),
+      tool({ type: "write", filePath: "src/a.ts" }, 3),
+    ],
+    // An empty diff string is no diff.
+    [
+      tool({ type: "edit", filePath: "src/a.ts", unifiedDiff: "  \n" }, 2),
+      tool({ type: "edit", filePath: "src/a.ts", unifiedDiff: valid }, 3),
+    ],
+  ];
+  for (const tools of cases) {
+    const context = scan([user("Edit it", 1), ...tools, reply(20)]).get(20);
+    assert.deepEqual(context.fileDetails, [{ path: "src/a.ts", added: null, deleted: null }]);
+  }
+});
+
+test("a shell call without command text is not counted or shown", () => {
+  const mixed = scan([
+    user("Run it", 1),
+    tool({ type: "shell" }, 2),
+    tool({ type: "shell", command: "npm test", exitCode: 0 }, 3),
+    reply(20),
+  ]).get(20);
+  assert.deepEqual(mixed.commands, [{ command: "npm test", exitCode: 0 }]);
+  assert.equal(mixed.moreCommands, 0, "a missing command became a hidden extra");
+  assert.equal(mixed.commands.length + mixed.moreCommands, 1);
+
+  const empty = scan([
+    user("Run it", 1),
+    tool({ type: "shell" }, 2),
+    reply(20),
+  ]).get(20);
+  assert.deepEqual(empty.commands, []);
+  assert.equal(empty.moreCommands, 0, "an empty panel reports a hidden command");
+});
+
+test("a command is masked before it enters the stored context", () => {
+  const context = scan([
+    user("Run it", 1),
+    tool({
+      type: "shell",
+      command: "OPENAI_API_KEY=sk-abc cat /Users/someone/app/secret.txt --token abc",
+      exitCode: 1,
+    }, 2),
+    reply(20),
+  ]).get(20);
+  assert.equal(context.commands[0].command, "OPENAI_API_KEY=*** cat ~/app/secret.txt --token ***");
+  assert.ok(!JSON.stringify(context).includes("sk-abc"));
+});
+
 test("at most 12 files and 8 commands are kept, with counts for the rest", () => {
   const entries = [user("Do a lot", 1)];
   for (let i = 0; i < 14; i += 1) entries.push(tool({ type: "edit", filePath: `src/file-${i}.ts` }, 10 + i));

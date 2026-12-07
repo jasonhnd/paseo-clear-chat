@@ -192,9 +192,14 @@ export function buildCardContexts(entries: readonly ContextEntry[]): Map<number,
           file = { path: filePath, added: null, deleted: null, unknown: false };
           turn.files.set(filePath, file);
         }
-        // A write has no diff; an edit whose diff is cut or malformed makes the file's
-        // counts unknown rather than a lower bound that would read as exact.
-        if (detail.type === "edit" && typeof detail.unifiedDiff === "string" && detail.unifiedDiff.trim() !== "") {
+        // A file's +n -m is shown only when every change to it carries a countable diff.
+        // A write has no diff, and an edit with no diff or a cut/malformed one makes the
+        // whole row a lower bound, so the panel shows the path alone.
+        if (detail.type === "write") {
+          file.unknown = true;
+        } else if (typeof detail.unifiedDiff !== "string" || detail.unifiedDiff.trim() === "") {
+          file.unknown = true;
+        } else {
           const counts = countDiffLines(detail.unifiedDiff);
           if (counts) {
             file.added = (file.added ?? 0) + counts.added;
@@ -206,10 +211,12 @@ export function buildCardContexts(entries: readonly ContextEntry[]): Map<number,
       } else if (detail?.type === "read" && filePath) {
         turn.readFiles.add(filePath);
       } else if (detail?.type === "shell") {
-        turn.commandCount += 1;
-        if (turn.commands.length < TURN_COMMAND_LIMIT) {
-          const command = truncateCommandLine(detail.command ?? "");
-          if (command !== null) {
+        // Only a command that can be shown is counted; a shell row with no command text
+        // must not produce "1 more command" beside the empty state.
+        const command = truncateCommandLine(detail.command ?? "");
+        if (command !== null) {
+          turn.commandCount += 1;
+          if (turn.commands.length < TURN_COMMAND_LIMIT) {
             turn.commands.push({ command, exitCode: typeof detail.exitCode === "number" ? detail.exitCode : null });
           }
         }

@@ -66,12 +66,53 @@ export function displayTurnPath(filePath: string, maxChars: number = TURN_PATH_M
   return `…${points.slice(points.length - maxChars + 1).join("")}`;
 }
 
-/** The first non-blank line of a command, cut to `maxChars` code points. */
+/**
+ * Removes secrets and home paths from one command line before it can reach the panel or
+ * the copy summary. Each rule is a simple alternation or single repetition: no nested
+ * quantifier that could backtrack on a long command.
+ *
+ * 1. A home-absolute path (`/Users/<name>/`, `/home/<name>/`, `C:\Users\<name>\`,
+ *    `C:/Users/<name>/`) becomes `~/`; a bare home path becomes `~`. This is the same
+ *    prefix rule the file rows use.
+ * 2. `Authorization: Bearer <value>` keeps the header name and masks the value.
+ * 3. A `NAME=value` assignment whose name contains KEY, TOKEN, SECRET, PASSWORD, PASS or
+ *    AUTH (case-insensitive) keeps the name and masks the value. A quoted value is one
+ *    value.
+ * 4. A `--token`, `--password`, `--api-key` and similar flag keeps the flag and masks the
+ *    value after it.
+ */
+const SECRET_ENV_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH)/i;
+const HOME_PATH = /(?:[A-Za-z]:[\\/]Users[\\/]|\/Users\/|\/home\/)[^\\/\s]+[\\/]?/g;
+const BEARER = /\bAuthorization:\s*Bearer\s+("[^"]*"|'[^']*'|[^\s'"]+)/gi;
+const ENV_ASSIGNMENT = /\b([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S*)/g;
+const FLAG_ASSIGNMENT = /(^|\s)(--[A-Za-z0-9_-]+)(=|\s+)("[^"]*"|'[^']*'|\S+)/g;
+const SECRET_FLAG_SEGMENT = /(^|[-_])(passwd|password|pass|token|secret|auth)([-_]|$)/i;
+const API_KEY_FLAG = /(^|[-_])api[-_]?key([-_]|$)/i;
+
+function isSecretFlag(flag: string): boolean {
+  const name = flag.slice(2);
+  return SECRET_FLAG_SEGMENT.test(name) || API_KEY_FLAG.test(name);
+}
+
+export function sanitizeCommandText(text: string): string {
+  return text
+    .replace(HOME_PATH, match => (match.endsWith("/") || match.endsWith("\\") ? "~/" : "~"))
+    .replace(BEARER, (_match, value: string) => {
+      const quote = value.startsWith("\"") ? "\"" : value.startsWith("'") ? "'" : "";
+      return `Authorization: Bearer ${quote}***${quote}`;
+    })
+    .replace(ENV_ASSIGNMENT, (match, name: string) => SECRET_ENV_NAME.test(name) ? `${name}=***` : match)
+    .replace(FLAG_ASSIGNMENT, (match, lead: string, flag: string, separator: string) =>
+      isSecretFlag(flag) ? `${lead}${flag}${separator}***` : match);
+}
+
+/** The first non-blank line of a command, masked and cut to `maxChars` code points. */
 export function truncateCommandLine(command: string, maxChars: number = TURN_COMMAND_MAX_CHARS): string | null {
   const first = command.split(/\r?\n/).map(line => line.trim()).find(line => line.length > 0) ?? null;
   if (first === null) return null;
-  const points = Array.from(first);
-  if (points.length <= maxChars) return first;
+  const masked = sanitizeCommandText(first);
+  const points = Array.from(masked);
+  if (points.length <= maxChars) return masked;
   return `${points.slice(0, maxChars - 1).join("").trimEnd()}…`;
 }
 

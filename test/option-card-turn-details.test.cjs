@@ -111,6 +111,46 @@ test("a missing exit code is shown as unknown, not as success", t => {
   assert.equal(f.one("option-turn-command-0", tree).props.style.color, f.h.tokens.foreground);
 });
 
+test("a shell call without a command does not promise a hidden command", t => {
+  const entries = [
+    { at: 1, type: "user_message", text: "Run it" },
+    { at: 2, type: "tool_call", detail: { type: "shell" } },
+    { at: 20, type: "assistant_message", text: questions },
+  ];
+  const f = cardFixture(t, { entries });
+  const tree = f.drawAt();
+  assert.equal(f.h.text(f.one("option-context-turn", tree)), "This turn: 1 tool call");
+  const opened = f.press("option-context-turn", tree);
+  assert.ok(f.one("option-turn-empty", opened), "the empty state is missing");
+  assert.equal(f.one("option-turn-more-commands", opened), undefined, "a missing command is counted as hidden");
+  assert.ok(!f.h.text(f.one("option-turn-details", opened)).includes("more command"));
+});
+
+test("the panel and the copy show the masked command, never the secret", async t => {
+  const entries = [
+    { at: 1, type: "user_message", text: "Run it" },
+    { at: 2, type: "tool_call", detail: {
+      type: "shell",
+      command: "OPENAI_API_KEY=sk-abc cat /Users/someone/app/secret.txt --token abc --verbose",
+      exitCode: 1,
+    } },
+    { at: 20, type: "assistant_message", text: questions },
+  ];
+  const f = cardFixture(t, { entries });
+  let tree = f.press("option-context-turn");
+  const row = f.h.text(f.one("option-turn-command-0", tree));
+  assert.equal(row, "OPENAI_API_KEY=*** cat ~/app/secret.txt --token *** --verbose · exit 1");
+  const panel = f.h.text(f.one("option-turn-details", tree));
+  assert.ok(!panel.includes("sk-abc"), "the panel shows the key");
+  assert.ok(!panel.includes("/Users/someone"), "the panel shows the user path");
+  f.press("option-turn-copy");
+  await settle();
+  const summary = f.h.copies[0];
+  assert.ok(!summary.includes("sk-abc"), "the copy shows the key");
+  assert.ok(!summary.includes("/Users/someone"), "the copy shows the user path");
+  assert.ok(summary.includes("OPENAI_API_KEY=*** cat ~/app/secret.txt --token *** --verbose · exit 1"));
+});
+
 test("the panel is capped at 12 files and 8 commands and says how many remain", t => {
   const entries = [{ at: 1, type: "user_message", text: "Do a lot" }];
   for (let i = 0; i < 14; i += 1) entries.push({ at: 10 + i, type: "tool_call", detail: { type: "edit", filePath: `src/f${i}.ts` } });
