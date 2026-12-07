@@ -30,6 +30,7 @@
     "allSkipped": "已跳过 {{count}} 道题",
     "oneSkipped": "已跳过 1 道题",
     "restart": "再看一遍",
+    "draftCount": "草稿 · {{done}}/{{total}}",
     "notification": "来自通知：{{title}} · 正在回答",
     "notificationAnswered": "通知里的问题已经答过了",
     "waitLessThanMinute": "不到 1 分钟",

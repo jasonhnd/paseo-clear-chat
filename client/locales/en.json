@@ -30,6 +30,7 @@
     "allSkipped": "You skipped {{count}} questions",
     "oneSkipped": "You skipped 1 question",
     "restart": "Go through them again",
+    "draftCount": "Draft · {{done}}/{{total}}",
     "notification": "From notification: {{title}} · answering",
     "notificationAnswered": "The question from the notification was already answered",
     "waitLessThanMinute": "<1 min",
