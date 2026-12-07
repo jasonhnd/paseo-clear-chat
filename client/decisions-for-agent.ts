@@ -15,8 +15,8 @@ export function setDecisionsForAgentReader(next: Reader | null): void {
 
 /**
  * What the card can trust from one answer. A host that answers another shape (an unrelated
- * settings payload, a partial older host) reads as "no answer": the card draws without its
- * lines instead of failing on a missing array. A missing `related` is simply no related line.
+ * settings payload, a partial older host) reads as "no answer": the card draws without that
+ * line instead of failing on a missing array. A missing `related` is simply no related line.
  */
 function usableResult(result: DecisionsForAgentResult | null | undefined): DecisionsForAgentResult | null {
   if (!result || !Array.isArray(result.decisions)) return null;
@@ -38,10 +38,30 @@ export function decisionQuestionsKey(questions: ConversationDecisionQuestions | 
 }
 
 /**
- * Read on card open and after new activity. A late reply must not cross card, conversation or
- * project boundaries. The project and the question texts travel with the request only when
- * both are known: the daemon then also answers the `This project` line. A card without a
- * project asks for this conversation's decisions alone, exactly as before.
+ * The questions the daemon's input schema accepts: a non-blank stem and at least two options
+ * with a single capital letter and non-blank text. A card can publish a question with an empty
+ * stem (options but no question line); sending that shape would make a host that validates its
+ * RPC input reject the whole read, which must never cost the `Decided here` line. Invalid
+ * questions are dropped here, and a card with none asks only for its own decisions.
+ */
+export function recallableQuestions(questions: ConversationDecisionQuestions | null): ConversationDecisionQuestions | null {
+  if (!questions || questions.length === 0 || questions.length > 50) return null;
+  const cleaned: Array<{ text: string; options: Array<{ letter: string; text: string }> }> = [];
+  for (const question of questions) {
+    const text = question.text.trim();
+    if (!text) continue;
+    const options = question.options.filter(option => /^[A-Z]$/.test(option.letter) && option.text.trim().length > 0);
+    if (options.length < 2 || options.length > 26) continue;
+    cleaned.push({ text, options: options.map(option => ({ letter: option.letter, text: option.text })) });
+  }
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * Read on card open and after new activity. The two grey lines have separate reads: this
+ * conversation's decisions never depend on the project's question shape, and a failed related
+ * read cannot take the `Decided here` line down with it. A late reply must not cross card,
+ * conversation or project boundaries; both states carry the identity they were read for.
  */
 export function useDecisionsForAgent(
   agentId: string | null,
@@ -51,43 +71,67 @@ export function useDecisionsForAgent(
   questions: ConversationDecisionQuestions | null,
 ): DecisionsForAgentResult | null {
   const projectKey = project ?? null;
-  const questionsKey = decisionQuestionsKey(questions);
-  const [state, setState] = useState<{
+  const recallQuestions = recallableQuestions(questions);
+  const questionsKey = decisionQuestionsKey(recallQuestions);
+  const [decisionsState, setDecisionsState] = useState<{
     agentId: string;
     at: number;
-    project: string | null;
+    decisions: DecisionsForAgentResult["decisions"];
+  } | null>(null);
+  const [relatedState, setRelatedState] = useState<{
+    agentId: string;
+    at: number;
+    project: string;
     questionsKey: string;
-    result: DecisionsForAgentResult;
+    related: NonNullable<DecisionsForAgentResult["related"]>;
+    total: number;
   } | null>(null);
   useEffect(() => {
     const read = reader;
     if (!agentId || !read) return;
     let live = true;
-    const settle = (result: DecisionsForAgentResult | null) => {
-      const usable = usableResult(result);
-      if (live && reader === read) {
-        setState(usable === null ? null : { agentId, at, project: projectKey, questionsKey, result: usable });
-      }
-    };
-    // The related line needs the card's own questions; a plain conversation read does not.
-    const input: DecisionsForAgentInput = {
-      agentId,
-      ...(projectKey ? { project: projectKey } : {}),
-      ...(projectKey && questionsKey
-        ? { questions: questions!.map(question => ({
+    const current = () => live && reader === read;
+    // The conversation read carries only the agent: no question shape can reject it.
+    void Promise.resolve().then(() => read({ agentId })).then(
+      result => {
+        const usable = usableResult(result);
+        if (current()) setDecisionsState(usable === null ? null : { agentId, at, decisions: usable.decisions });
+      },
+      () => { if (current()) setDecisionsState(null); },
+    );
+    if (projectKey && recallQuestions) {
+      const input: DecisionsForAgentInput = {
+        agentId,
+        project: projectKey,
+        questions: recallQuestions.map(question => ({
           text: question.text,
           options: question.options.map(option => ({ letter: option.letter, text: option.text })),
-        })) }
-        : {}),
-    };
-    void Promise.resolve().then(() => read(input)).then(
-      result => settle(result ?? null),
-      () => settle(null),
-    );
+        })),
+      };
+      void Promise.resolve().then(() => read(input)).then(
+        result => {
+          const usable = usableResult(result);
+          const related = usable?.related;
+          if (!current()) return;
+          setRelatedState(usable && related && related.length > 0
+            ? { agentId, at, project: projectKey, questionsKey, related, total: usable.relatedTotal ?? related.length }
+            : null);
+        },
+        () => { if (current()) setRelatedState(null); },
+      );
+    } else {
+      setRelatedState(null);
+    }
     return () => { live = false; };
   }, [agentId, at, activityAt, projectKey, questionsKey]);
-  // The intro requires a successful empty read, not an unavailable history.
   if (!agentId || !reader) return null;
-  return state?.agentId === agentId && state.at === at && state.project === projectKey
-    && state.questionsKey === questionsKey ? state.result : null;
+  const own = decisionsState && decisionsState.agentId === agentId && decisionsState.at === at ? decisionsState : null;
+  const related = relatedState && relatedState.agentId === agentId && relatedState.at === at
+    && relatedState.project === projectKey && relatedState.questionsKey === questionsKey ? relatedState : null;
+  // An unavailable history draws no line; one successful read still shows its own line.
+  if (!own && !related) return null;
+  return {
+    decisions: own?.decisions ?? [],
+    ...(related ? { related: related.related, relatedTotal: related.total } : {}),
+  };
 }

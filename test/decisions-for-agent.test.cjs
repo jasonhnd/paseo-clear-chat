@@ -186,7 +186,7 @@ function relatedHandlers(archive, nowMs = now) {
 }
 
 const dbCard = { text: "测试数据要不要用同一个数据库？", options: [
-  { letter: "A", text: "要" }, { letter: "B", text: "不要" },
+  { letter: "A", text: "要，用 Postgres" }, { letter: "B", text: "不要，用 SQLite" },
 ] };
 const dbEarlier = { text: "数据库用哪个？", options: [
   { letter: "A", text: "MySQL" }, { letter: "B", text: "Postgres" }, { letter: "C", text: "SQLite" },
@@ -260,14 +260,14 @@ test("the daemon refuses another project, this conversation and the same questio
   assert.equal(result.relatedTotal, 1);
 });
 
-test("the related line shows two rows, newest first, and counts the rest", async () => {
+test("the daemon returns every related row, newest first, and counts them", async () => {
   const lookup = relatedHandlers(archiveOf([
     relatedRecord("first", { at: now - 3000, agentId: "chat-a-api" }),
-    relatedRecord("second", { at: now - 2000, agentId: "chat-b-api", cardQuestion: { text: "数据库能不能换？", options: [{ letter: "A", text: "能" }, { letter: "B", text: "不能" }] }, letter: "A", optionText: "能" }),
-    relatedRecord("third", { at: now - 1000, agentId: "chat-c-api", cardQuestion: { text: "数据库什么时候迁移？", options: [{ letter: "A", text: "今天" }, { letter: "B", text: "明天" }] }, letter: "A", optionText: "今天" }),
+    relatedRecord("second", { at: now - 2000, agentId: "chat-b-api", cardQuestion: { text: "数据库能不能换成 Postgres？", options: [{ letter: "A", text: "能" }, { letter: "B", text: "不能" }] }, letter: "A", optionText: "能" }),
+    relatedRecord("third", { at: now - 1000, agentId: "chat-c-api", cardQuestion: { text: "数据库什么时候迁移到 Postgres？", options: [{ letter: "A", text: "今天" }, { letter: "B", text: "明天" }] }, letter: "A", optionText: "今天" }),
   ]));
   const result = await lookup({ agentId: "chat-a", project: "first-project", questions: [dbCard] });
-  assert.deepEqual(result.related.map(row => row.agentId), ["chat-c-api", "chat-b-api"]);
+  assert.deepEqual(result.related.map(row => row.agentId), ["chat-c-api", "chat-b-api", "chat-a-api"]);
   assert.equal(result.relatedTotal, 3);
   assert.deepEqual(contract.output.parse(result), result);
 });

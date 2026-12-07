@@ -35,6 +35,15 @@ export function shortWeekday(locale: string, at: number): string {
   }
 }
 
+/** The opened row's date, with the same English fallback as the weekday. */
+function fullDate(locale: string, at: number): string {
+  try {
+    return new Intl.DateTimeFormat(locale, { year: "numeric", month: "short", day: "numeric" }).format(new Date(at));
+  } catch {
+    return new Intl.DateTimeFormat("en", { year: "numeric", month: "short", day: "numeric" }).format(new Date(at));
+  }
+}
+
 export function ProjectDecisions({ decisions, total, tokens, compact, open, onOpenChange, focusProps, focusStyle }: {
   decisions: readonly RelatedDecision[];
   /** Every distinct related decision, so the line can name the ones it left out. */
@@ -51,13 +60,14 @@ export function ProjectDecisions({ decisions, total, tokens, compact, open, onOp
   const toggle = useRef<View>(null);
   if (decisions.length === 0) return null;
   const shown = decisions.slice(0, RELATED_DECISION_LIMIT);
-  const items = shown.map(row => `${shortChoice(row)} · ${shortWeekday(locale, row.at)}`).join(" · ");
+  // Two decisions already use " · " inside each item; a semicolon keeps the items apart.
+  const items = shown.map(row => `${shortChoice(row)} · ${shortWeekday(locale, row.at)}`).join("; ");
   const summary = t("answerCard.projectDecisions.summary", { items });
   const more = total > shown.length ? t("answerCard.projectDecisions.more", { count: total - shown.length }) : "";
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12), lineHeight: tokens.fs(16) };
   const body = { ...muted, color: tokens.foreground };
   const touchHeight = compact || Platform.OS !== "web" ? { minHeight: 44 } : {};
-  const date = open ? new Intl.DateTimeFormat(locale, { year: "numeric", month: "short", day: "numeric" }) : null;
+  const openedAt = open ? decisions : [];
   // Closing the modal returns the caret to the line that opened it.
   const changeOpen = (next: boolean) => {
     onOpenChange(next);
@@ -86,12 +96,13 @@ export function ProjectDecisions({ decisions, total, tokens, compact, open, onOp
           testID="option-project-decisions-detail"
           style={{ maxHeight: 280 }}
           contentContainerStyle={{ gap: 8 }}
-          data={shown}
-          keyExtractor={row => `${row.agentId}\u0000${row.at}`}
+          data={openedAt}
+          keyExtractor={row => `${row.agentId}\u0000${row.at}\u0000${row.questionText}`}
           renderItem={({ item }) => {
             const letters = decisionLetterLabel(item);
+            const when = fullDate(locale, item.at);
             return <View testID="option-project-decisions-row" style={{ gap: 2 }}>
-              <Text style={muted}>{date?.format(item.at)}</Text>
+              <Text style={muted}>{item.title ? `${when} · ${item.title}` : when}</Text>
               <Text style={body} selectable>{item.questionText}</Text>
               {item.options.map(option => (
                 <Text key={option.letter} style={body} selectable>{`${option.letter} — ${option.text}`}</Text>

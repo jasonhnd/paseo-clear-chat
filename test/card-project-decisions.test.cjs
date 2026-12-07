@@ -35,7 +35,7 @@ function related(optionText, fields = {}) {
   };
 }
 
-function fixture(t, { reader, context = true, compact = false, locale = "en", preferences = {}, cwd = "/work/shop" } = {}) {
+function fixture(t, { reader, context = true, compact = false, locale = "en", preferences = {}, cwd = "/work/shop", replyText = reply } = {}) {
   const agents = { a: { status: "idle", ...(cwd ? { cwd } : {}) }, b: { status: "idle", cwd: "/work/other" } };
   const h = createToolHarness("web", { width: compact ? 380 : 1280, locale, agents, preferences });
   t.after(() => { h.unmount(); h.dispose(); });
@@ -44,7 +44,7 @@ function fixture(t, { reader, context = true, compact = false, locale = "en", pr
   const { setDecisionsForAgentReader } = h.load("client/decisions-for-agent.ts");
   setDecisionsForAgentReader(reader ?? null);
   for (const id of ["a", "b"]) {
-    session.publishAssistantReply(id, { at, text: reply });
+    session.publishAssistantReply(id, { at, text: replyText });
     if (context) contexts.publishCardContexts(id, new Map([[at, { asked: "Compare the options", toolCalls: 2, files: null, plan: null, fileDetails: [], moreFiles: 0, readFiles: 0, commands: [], moreCommands: 0 }]]));
   }
   const { OptionCard } = h.load("client/components/option-card.tsx");
@@ -91,15 +91,16 @@ test("the line names the earlier choice and its weekday, under Decided here", as
     "This project sits below Decided here");
 });
 
-test("the card asks once with its project and its own questions", async t => {
+test("the card asks once for this conversation and once for the project", async t => {
   const calls = [];
   const { h, draw } = fixture(t, { reader: async input => { calls.push(input); return { decisions: [], related: [], relatedTotal: 0 }; } });
   draw();
   await tick();
   draw();
   await tick();
-  assert.equal(calls.length, 1, "a redraw does not ask again");
-  assert.deepEqual(calls[0], {
+  assert.equal(calls.length, 2, "a redraw does not ask again");
+  assert.deepEqual(calls[0], { agentId: "a" }, "Decided here never depends on the project read");
+  assert.deepEqual(calls[1], {
     agentId: "a",
     project: "/work/shop",
     questions: [{ text: "Pick an approach?", options: [{ letter: "A", text: "One" }, { letter: "B", text: "Two" }] }],
@@ -119,9 +120,53 @@ test("a host that answers another shape leaves the card unchanged", async t => {
   assert.equal(structure(tree), expected, "an unusable answer is no answer, never a broken card");
 });
 
-test("more than two related decisions says how many it left out", async t => {
+test("a failed project read never takes this conversation's line with it", async t => {
+  const calls = [];
   const { h, draw } = fixture(t, {
-    reader: async () => ({ decisions: [], related: [related("Postgres"), related("SQLite", { agentId: "c", at: at - 2 * 24 * 60 * 60 * 1000 })], relatedTotal: 3 }),
+    reader: async input => {
+      calls.push(input);
+      if (input.project) throw new Error("the related read failed");
+      return { decisions: [decision("1", "One")] };
+    },
+  });
+  draw();
+  await tick();
+  const tree = draw();
+  assert.ok(byId(h, tree, "option-decisions-toggle"), "Decided here still draws");
+  assert.equal(byId(h, tree, "option-project-decisions-toggle"), undefined);
+  assert.equal(calls.length, 2);
+});
+
+test("a blank question stem keeps Decided here and asks for no related read", async t => {
+  const calls = [];
+  const contract = h => h.load("shared/decisions-for-agent.ts").decisionsForAgentRpc;
+  const { h, draw } = fixture(t, {
+    replyText: "A One\nB Two\n\nReply with A.",
+    reader: async input => {
+      calls.push(input);
+      assert.equal(contract(h).input.safeParse(input).success, true, JSON.stringify(input));
+      return input.questions ? { decisions: [], related: [], relatedTotal: 0 } : { decisions: [decision("1", "One")] };
+    },
+  });
+  draw();
+  await tick();
+  const tree = draw();
+  assert.ok(byId(h, tree, "option-decisions-toggle"), "Decided here still draws");
+  assert.equal(byId(h, tree, "option-project-decisions-toggle"), undefined);
+  assert.deepEqual(calls, [{ agentId: "a" }], "the blank question is never sent");
+});
+
+test("more than two related decisions says how many it left out and the opened list shows every one", async t => {
+  const { h, draw } = fixture(t, {
+    reader: async () => ({
+      decisions: [],
+      related: [
+        related("Postgres"),
+        related("SQLite", { agentId: "c", at: at - 2 * 24 * 60 * 60 * 1000 }),
+        related("MySQL", { agentId: "d", at: at - 3 * 24 * 60 * 60 * 1000 }),
+      ],
+      relatedTotal: 3,
+    }),
   });
   draw();
   await tick();
@@ -130,9 +175,14 @@ test("more than two related decisions says how many it left out", async t => {
   const older = new Intl.DateTimeFormat("en", { weekday: "short" }).format(new Date(at - 2 * 24 * 60 * 60 * 1000));
   const toggle = byId(h, tree, "option-project-decisions-toggle");
   assert.equal(h.text(byId(h, toggle, "option-project-decisions-summary")),
-    `This project: Postgres · ${weekday} · SQLite · ${older}`);
+    `This project: Postgres · ${weekday}; SQLite · ${older}`);
   assert.match(h.text(toggle), /1 more ›$/);
-  assert.equal(toggle.props.accessibilityLabel, `This project: Postgres · ${weekday} · SQLite · ${older} 1 more`);
+  assert.equal(toggle.props.accessibilityLabel, `This project: Postgres · ${weekday}; SQLite · ${older} 1 more`);
+  toggle.props.onPress();
+  const opened = draw();
+  const list = byId(h, opened, "option-project-decisions-detail");
+  const rows = h.nodes(list, node => node.props.testID === "option-project-decisions-row");
+  assert.equal(rows.length, 3, "every related decision is in the opened list, not only the two on the line");
 });
 
 test("the expanded list shows the date, the earlier question and every option it offered", async t => {

@@ -175,32 +175,37 @@ export function findPreviousDecision(
  * 2. Another conversation. `row.agentId` must differ from the card's `agentId`: a decision in
  *    this conversation belongs to "Decided here", not here.
  * 3. Different question. A row whose normalized question text equals one of the card's
- *    questions is skipped, and so is a row that `isSameQuestion` accepts: the same question
- *    belongs to "Last time", even when its options changed enough for that hint to stay
- *    silent. Showing the same question in two blocks would be a duplicate, and showing a
- *    same-titled question with other options as "related" would read as a contradiction.
- * 4. Related by a strong shared term. Both sides are reduced to terms:
+ *    questions is skipped: the same question belongs to "Last time", even when its options
+ *    changed enough for that hint to stay silent. Showing the same question in two blocks
+ *    would be a duplicate, and showing a same-titled question with other options as
+ *    "related" would read as a contradiction.
+ * 4. Related by strong overlap. Both sides are reduced to strong terms, and a row needs at
+ *    least two different terms in common. Terms are words or phrases, not overlapping
+ *    windows of one phrase: `用户设置` counts once even though it yields two windows.
  *    - Latin: a run of Latin letters and digits, lower-cased, with at least four Latin
- *      letters (`Postgres`, `sqlite`, `pgbouncer`). A run in the stop list is dropped: common
- *      question words (`what`, `which`, `should`, `please`…) tie unrelated questions together.
- *    - Han: every three-character window of a run of Han characters (`数据库`, `迁移脚本`).
- *      A window in the stop list is dropped: `要不要`, `是不是`, `有什么`, `为什么` and similar
- *      carry no subject.
+ *      letters (`Postgres`, `pgbouncer`). A run in the stop list is dropped: generic words
+ *      (`test`, `data`, `code`, `build`, `file`, `user`, `update`, `change`, `value`, `main`)
+ *      and question words (`what`, `which`, `should`…) tie unrelated questions together.
+ *    - Han: every three-character window of a run of Han characters (`数据库`, `迁移脚本`),
+ *      except a window that contains a grammar character (`的`, `了`, `是`, `在`, `这`, `那`,
+ *      `个`, `些`, `哪`, `谁`, `什`, `么`, `怎`…) or is in the stop list (`要不要`, `是不是`…).
+ *      A window with a particle is never a subject (`用户的`, `这个接`), and adjacent shared
+ *      windows of one run form one phrase.
  *    A term is compared only for exact equality, never for prefix or edit distance, so
- *    `Postgres` and `PostgreSQL` do not tie. At least one term must be shared between the
- *    card's question texts and options and the row's question text and options. Stop lists
- *    are deliberately short and literal; a miss only hides a line.
+ *    `Postgres` and `PostgreSQL` do not tie.
  * 5. Window. A row counts only inside `[now - 90 days, now]`, the same span "Last time" uses.
  *    The clock is injected, so tests pin it.
  * 6. Showable rows only. A row must not be `unmatched`, must carry a card question with a
  *    non-empty title, and must carry an option text; there is nothing truthful to show
  *    otherwise.
- * 7. At most two, newest first. The same earlier question answered twice in one conversation
- *    counts once, at its latest answer: a change of mind must not fill both slots. `total`
- *    counts every distinct related decision so the line can say how many it left out.
+ * 7. Newest first. The same earlier question answered twice in one conversation counts once,
+ *    at its latest answer: a change of mind must not fill two slots. `total` counts every
+ *    distinct related decision; the card previews two and opens the rest.
  *
  * Known limits, kept on purpose:
  * - Matching is by text, not meaning: `Deploy where?` and `Where to deploy?` share no term.
+ * - One shared term is not enough, so a single shared subject (`数据库`) hides the line
+ *   unless another strong term also overlaps.
  * - Latin terms of three letters or fewer never tie (`sql`, `api`), and a proper noun written
  *   two ways (`Postgres` / `PostgreSQL`) does not tie.
  * - A Han window needs three characters, so a two-character subject (`缓存`) never ties.
@@ -220,24 +225,54 @@ export interface RelatedQuery {
   questions: ReadonlyArray<RecallQuestionView>;
 }
 
-/** How many related decisions one card shows before it says how many more exist. */
+/** How many related decisions the card line previews before it says how many more exist. */
 export const RELATED_DECISION_LIMIT = 2;
+
+/**
+ * How many different strong terms a row and the card must share before the line appears.
+ * One shared word is too easy to hit by accident: 用户的, test, build and 订单的 tied
+ * unrelated questions in review. Two different words or phrases are the bar.
+ */
+export const RELATED_MIN_SHARED_TERMS = 2;
 
 /** Latin words common enough in questions that they tie unrelated ones; never a reason to show. */
 const LATIN_STOP = new Set([
-  "about", "after", "again", "all", "also", "and", "answer", "any", "are", "before", "both",
-  "can", "choose", "could", "does", "each", "either", "else", "from", "have", "here", "into",
-  "just", "like", "make", "many", "more", "most", "much", "must", "need", "only", "option",
-  "options", "other", "pick", "please", "question", "reply", "same", "select", "should",
-  "some", "such", "than", "that", "the", "their", "then", "there", "these", "they", "this",
-  "those", "want", "what", "when", "where", "which", "will", "with", "would", "your", "yours",
+  "about", "after", "again", "all", "also", "and", "answer", "any", "are", "before", "been", "both",
+  "build", "builds", "can", "change", "changes", "choose", "code", "codes", "could", "data", "does",
+  "each", "either", "else", "file", "files", "from", "have", "here", "into", "just", "like", "main",
+  "make", "many", "more", "most", "much", "must", "need", "only", "option", "options", "other", "pick",
+  "please", "question", "reply", "same", "select", "should", "some", "such", "test", "tests", "than",
+  "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "update",
+  "updates", "user", "users", "value", "values", "want", "were", "what", "when", "where", "which",
+  "while", "will", "with", "would", "your", "yours",
 ]);
 
-/** Han windows that are question grammar rather than a subject; never a reason to show. */
+/** Three-character Han windows that are question grammar rather than a subject. */
 const HAN_STOP = new Set([
-  "要不要", "是不是", "有没有", "有什么", "什么样", "为什么", "哪一个", "怎么办", "可不可以",
-  "好不好", "行不行", "能不能", "会不会", "对不对", "怎么样", "哪些", "这些", "那些",
+  "要不要", "是不是", "有没有", "有什么", "怎么样", "怎么办", "好不好", "行不行", "能不能", "会不会", "对不对",
 ]);
+
+/**
+ * Han characters that make a three-character window grammar rather than a subject. A window
+ * containing one of these is dropped, so `用户的`, `订单的`, `这个接` and `接口的` never tie.
+ * Kept to particles and pronouns on purpose: characters such as 要 and 会 form real words
+ * (重要, 会议) and stay in content windows.
+ */
+const HAN_PARTICLES = new Set(Array.from("的了是在和与这那个些吗呢吧啊呀着得地我你他她它们哪谁什么怎"));
+
+/** The strong-term form of one Latin run, or null when it is too short or generic. */
+function latinTerm(token: string): string | null {
+  const letters = token.match(/[a-z]/g)?.length ?? 0;
+  if (letters < 4 || LATIN_STOP.has(token)) return null;
+  return `l:${token}`;
+}
+
+/** The strong-term form of one Han window, or null when it is grammar rather than a subject. */
+function hanTerm(window: string): string | null {
+  if (HAN_STOP.has(window)) return null;
+  for (const character of window) if (HAN_PARTICLES.has(character)) return null;
+  return `h:${window}`;
+}
 
 /** Every strong term of one text, namespaced so a Latin word never equals a Han window. */
 export function strongTerms(text: string | null | undefined): Set<string> {
@@ -245,17 +280,14 @@ export function strongTerms(text: string | null | undefined): Set<string> {
   if (typeof text !== "string" || !text) return terms;
   const folded = text.normalize("NFKC").toLowerCase();
   for (const match of folded.matchAll(/[\p{Script=Latin}\p{N}]+/gu)) {
-    const token = match[0];
-    const letters = token.match(/[a-z]/g)?.length ?? 0;
-    if (letters < 4 || LATIN_STOP.has(token)) continue;
-    terms.add(`l:${token}`);
+    const term = latinTerm(match[0]);
+    if (term) terms.add(term);
   }
   for (const match of folded.matchAll(/\p{Script=Han}+/gu)) {
     const run = match[0];
     for (let index = 0; index + 3 <= run.length; index += 1) {
-      const term = run.slice(index, index + 3);
-      if (HAN_STOP.has(term)) continue;
-      terms.add(`h:${term}`);
+      const term = hanTerm(run.slice(index, index + 3));
+      if (term) terms.add(term);
     }
   }
   return terms;
@@ -270,10 +302,47 @@ export function relatedTerms(question: RecallQuestionView): Set<string> {
   return terms;
 }
 
+/**
+ * The strong terms one text shares with the card, grouped into words and phrases. Adjacent
+ * shared Han windows belong to one phrase: `用户设置` is one term, not two. Latin runs are
+ * always separate words. The card only needs the term set; the grouping prevents one shared
+ * phrase from satisfying the two-term bar by itself.
+ */
+function sharedTermGroups(text: string | null | undefined, cardTerms: ReadonlySet<string>): string[] {
+  const groups: string[] = [];
+  if (typeof text !== "string" || !text) return groups;
+  const folded = text.normalize("NFKC").toLowerCase();
+  for (const match of folded.matchAll(/[\p{Script=Latin}\p{N}]+/gu)) {
+    const term = latinTerm(match[0]);
+    if (term && cardTerms.has(term)) groups.push(term);
+  }
+  for (const match of folded.matchAll(/\p{Script=Han}+/gu)) {
+    const run = match[0];
+    let start = -1;
+    let end = -1;
+    const flush = () => {
+      if (start >= 0) groups.push(`h:${run.slice(start, end)}`);
+      start = -1;
+      end = -1;
+    };
+    for (let index = 0; index + 3 <= run.length; index += 1) {
+      const term = hanTerm(run.slice(index, index + 3));
+      if (!term || !cardTerms.has(term)) {
+        flush();
+        continue;
+      }
+      if (start < 0) start = index;
+      end = index + 3;
+    }
+    flush();
+  }
+  return groups;
+}
+
 export interface RelatedDecisions {
-  /** At most `RELATED_DECISION_LIMIT` rows, newest first. */
+  /** Every distinct related decision, newest first. The card line previews the first two. */
   items: RecallDecisionRow[];
-  /** Every distinct related decision, including the ones the limit left out. */
+  /** Every distinct related decision, the same count as `items`. */
   total: number;
 }
 
@@ -303,12 +372,13 @@ export function findRelatedProjectDecisions(
     if (!Number.isFinite(row.at) || row.at > window.now || row.at < oldest) continue;
     const text = normalizeRecallText(row.cardQuestion.text);
     if (!text || cardTexts.has(text)) continue;
-    if (query.questions.some(question => isSameQuestion(row.cardQuestion!, question))) continue;
-    let related = false;
-    for (const term of relatedTerms(row.cardQuestion)) {
-      if (cardTerms.has(term)) { related = true; break; }
+    // Count shared words and phrases, not windows: one shared phrase is one term.
+    const shared = new Set<string>();
+    for (const questionText of [row.cardQuestion.text, ...row.cardQuestion.options.map(option => option.text)]) {
+      for (const group of sharedTermGroups(questionText, cardTerms)) shared.add(group);
     }
-    if (related) candidates.push(row);
+    if (shared.size < RELATED_MIN_SHARED_TERMS) continue;
+    candidates.push(row);
   }
   candidates.sort((left, right) => right.at - left.at);
   // One earlier question counts once; a later answer to the same one replaces the older line.
@@ -320,7 +390,7 @@ export function findRelatedProjectDecisions(
     seen.add(key);
     distinct.push(row);
   }
-  return { items: distinct.slice(0, RELATED_DECISION_LIMIT), total: distinct.length };
+  return { items: distinct, total: distinct.length };
 }
 
 /** One related decision as the card receives it. */

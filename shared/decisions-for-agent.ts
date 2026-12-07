@@ -3,7 +3,6 @@ import { z } from "zod";
 import {
   recallQuestionSchema,
   relatedDecisionSchema,
-  RELATED_DECISION_LIMIT,
 } from "./decision-recall";
 
 const letter = z.string().regex(/^[A-Z]$/);
@@ -36,9 +35,9 @@ export const decisionsForAgentRpc = defineRpc({
       letters: z.array(letter).min(2).max(26).optional(),
       optionText: z.string().nullable(),
     })),
-    /** At most two decisions from other conversations in this project, newest first. */
-    related: z.array(relatedDecisionSchema).max(RELATED_DECISION_LIMIT).optional(),
-    /** Every distinct related decision, including the ones the two-item line left out. */
+    /** Every related decision from other conversations in this project, newest first. */
+    related: z.array(relatedDecisionSchema).optional(),
+    /** Every distinct related decision, the same count as `related`. */
     relatedTotal: z.number().int().nonnegative().optional(),
   }),
 });
