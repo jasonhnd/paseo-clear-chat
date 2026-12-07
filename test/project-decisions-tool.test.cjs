@@ -770,6 +770,9 @@ test("the tool asks the ledger for the repository root, so a worktree reads the 
 
 test("the tool falls back to the cwd when the host cannot name a root", async () => {
   // A failed list, a non-git workspace and a missing entry all keep yesterday's behaviour.
+  // The cwd is a subdirectory of the worktree on purpose: a fallback must be the agent's own
+  // directory, never the workspace directory that a worktree must not claim as its root.
+  const cwd = `${WORKTREE_PROJECT}/src`;
   for (const paseo of [
     workspacePaseo([], true),
     workspacePaseo([{ id: "ws-1", workspaceKind: "directory", projectKind: "directory", projectRootPath: WORKTREE_PROJECT, workspaceDirectory: WORKTREE_PROJECT }]),
@@ -781,8 +784,8 @@ test("the tool falls back to the cwd when the host cannot name a root", async ()
   ]) {
     const ledger = { seen: [], async projectRows(project) { this.seen.push(project); return { rows: [], cacheError: false }; } };
     const tool = server.createProjectDecisionTool({ ledger, now: () => NOW, log: () => {} });
-    await tool.execute({}, contextFor({ cwd: WORKTREE_PROJECT }, paseo));
-    assert.deepEqual(ledger.seen, [WORKTREE_PROJECT]);
+    await tool.execute({}, contextFor({ cwd }, paseo));
+    assert.deepEqual(ledger.seen, [cwd]);
   }
 });
 

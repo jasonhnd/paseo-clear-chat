@@ -12,7 +12,7 @@ import {
   PROJECT_DECISIONS_TOOL_NAME,
   PROJECT_DECISIONS_TOOL_TITLE,
 } from "../shared/project-decisions";
-import { normalizeProjectPath, projectRootOfWorkspace } from "../shared/project-root";
+import { projectRootOfWorkspace } from "../shared/project-root";
 import type { DecisionLedger } from "./decision-recall";
 import { canonicalProjectPath } from "./workspace-roots";
 
@@ -65,9 +65,9 @@ async function projectOfContext(context: {
   agent?: { cwd?: unknown; workspaceId?: unknown } | null;
   paseo?: { workspaces?: { list?: unknown } } | null;
 } | null | undefined): Promise<string> {
-  // The cwd is a project only when it is the agent's directory, so it keeps the exact
-  // comparison old records were written with; a trailing separator is not a different place.
-  const cwd = normalizeProjectPath(
+  // The cwd is a project only when it is the agent's directory; it is resolved the same way the
+  // ledger resolves the project it was written with, and a trailing separator is not a place.
+  const cwd = await canonicalProjectPath(
     typeof context?.agent?.cwd === "string" ? context.agent.cwd : null,
   ) ?? "";
   const workspaceId = typeof context?.agent?.workspaceId === "string" ? context.agent.workspaceId : "";
