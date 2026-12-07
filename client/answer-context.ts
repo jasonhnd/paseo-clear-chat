@@ -130,6 +130,8 @@ interface TurnFileDraft {
   path: string;
   added: number | null;
   deleted: number | null;
+  /** A diff was present but could not be counted exactly (cut or malformed). */
+  unknown: boolean;
 }
 
 interface TurnDraft {
@@ -151,8 +153,8 @@ function contextFor(turn: TurnDraft): CardTurnContext {
     plan: turn.plan,
     fileDetails: files.slice(0, TURN_FILE_LIMIT).map(file => ({
       path: displayTurnPath(file.path),
-      added: file.added,
-      deleted: file.deleted,
+      added: file.unknown ? null : file.added,
+      deleted: file.unknown ? null : file.deleted,
     })),
     moreFiles: Math.max(0, files.length - TURN_FILE_LIMIT),
     readFiles: turn.readFiles.size,
@@ -187,15 +189,18 @@ export function buildCardContexts(entries: readonly ContextEntry[]): Map<number,
       if ((detail?.type === "edit" || detail?.type === "write") && filePath) {
         let file = turn.files.get(filePath);
         if (!file) {
-          file = { path: filePath, added: null, deleted: null };
+          file = { path: filePath, added: null, deleted: null, unknown: false };
           turn.files.set(filePath, file);
         }
-        // A write has no diff, and the host may cut an edit's diff; both stay unknown.
-        if (detail.type === "edit") {
+        // A write has no diff; an edit whose diff is cut or malformed makes the file's
+        // counts unknown rather than a lower bound that would read as exact.
+        if (detail.type === "edit" && typeof detail.unifiedDiff === "string" && detail.unifiedDiff.trim() !== "") {
           const counts = countDiffLines(detail.unifiedDiff);
           if (counts) {
             file.added = (file.added ?? 0) + counts.added;
             file.deleted = (file.deleted ?? 0) + counts.deleted;
+          } else {
+            file.unknown = true;
           }
         }
       } else if (detail?.type === "read" && filePath) {

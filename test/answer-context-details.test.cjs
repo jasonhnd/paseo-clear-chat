@@ -187,6 +187,18 @@ test("two edits of one file add their diff counts together", () => {
   assert.deepEqual(context.fileDetails, [{ path: "src/a.ts", added: 3, deleted: 2 }]);
 });
 
+test("a truncated edit on the same file makes the whole count unknown", () => {
+  const valid = diff(["@@ -1,1 +1,1 @@", "-old", "+new"]);
+  const cut = [diff(["@@ -5,1 +5,1 @@", "-two", "+three"]), "... [diff truncated]"].join("\n");
+  const contexts = scan([
+    user("Edit twice", 1),
+    tool({ type: "edit", filePath: "src/a.ts", unifiedDiff: valid }, 2),
+    tool({ type: "edit", filePath: "src/a.ts", unifiedDiff: cut }, 3),
+    reply(20),
+  ]);
+  assert.deepEqual(contexts.get(20).fileDetails, [{ path: "src/a.ts", added: null, deleted: null }]);
+});
+
 test("at most 12 files and 8 commands are kept, with counts for the rest", () => {
   const entries = [user("Do a lot", 1)];
   for (let i = 0; i < 14; i += 1) entries.push(tool({ type: "edit", filePath: `src/file-${i}.ts` }, 10 + i));
