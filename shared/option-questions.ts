@@ -1,6 +1,39 @@
 import { escapeCustomContent, escapeNote } from "./answer-text";
 export { escapeCustomContent, unescapeCustomContent, unescapeNote } from "./answer-text";
 
+/**
+ * Choice-cap rules (round 16, item 4): when a question's own wording says how many
+ * options may be picked, the card must not let the reader tick more. Read this before
+ * changing `choiceLimit`.
+ *
+ * Recognised wording, all matched on NFKC-normalized text:
+ *   English — `up to 2`, `at most two`, `no more than 4`, `not more than 4`,
+ *             `not select more than 4`, `maximum of 6`, `max 6`, wherever it appears in
+ *             the stem or in an instruction line after the options (`choose at most 2`
+ *             is covered by `at most 2`).
+ *   Chinese — `最多选 2 个`, `最多 2 项`, `最多可选 3 个`, `最多可以选四个`, `至多选 5 项`,
+ *             `不超过 6 个`. A classifier (`个/项/条/种/款`) is required so `最多 2 小时`
+ *             and `最多选2次` stay prose.
+ *   Japanese — `最大2つ`, `最大で 4 個`, `3つまで`, `5件まで`, `最大1つ`. Arabic digits only;
+ *             `二つまで` is not recognised.
+ * Numbers: Arabic digits and English words `one`–`ten`; Chinese numerals `一`–`十` and
+ * `两` inside the Chinese phrase. A cap of `1` means the question is single-answer (it
+ * overrides any Multiple wording and never shows a Multiple control by default). A cap
+ * of `2`–`8` applies; `9`, `10` and `0` are outside the supported range and are ignored
+ * exactly like an unreadable phrase. A cap of 2–8 is itself multiple-answer wording, so
+ * the card starts with Multiple on; without a cap nothing here changes the old result.
+ *
+ * Deliberately not recognised: `at least 2`, `exactly two`, `2 or more`, `至少`, `最少`,
+ * `ちょうど`, `2つ以上`, a bare number or a bare number word, and any wording this list
+ * does not name. Those ask for a minimum or an exact count, or say nothing about a cap;
+ * guessing from them is worse than leaving the card unlimited, which is also why the send
+ * step offers an explicit override for a misread.
+ *
+ * Regex shape: every pattern is a fixed prefix, an optional fixed word group and one
+ * bounded number group; no repeated group contains another repetition, so a hostile long
+ * line cannot backtrack exponentially.
+ */
+
 export interface OptionQuestion {
   number: number | string | null;
   title: string;
@@ -10,6 +43,11 @@ export interface OptionQuestion {
   extraLetters?: string[];
   /** The question says it takes more than one option; the card starts with Multiple on. */
   multi?: boolean;
+  /**
+   * The question's own wording caps how many options may be picked. `1` means the question
+   * is single-answer; `2`–`8` apply while Multiple is on. Absent means no cap.
+   */
+  maxChoices?: number;
 }
 
 export interface OptionQuestionSet {
@@ -327,12 +365,18 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
     const questionText = before.join('\n').trim();
     const instruction = after.find(line => /^(?:[-*]\s*)?(?:please\s+)?(?:select|choose|check|tick|pick)\b/i.test(line)
       || /^(?:可多选|多选|複数選択|すべて選んで|いくつでも選)/.test(line));
+    // The cap is read from the stem and from the lines after the options (the same place
+    // `Select all that apply` is read). A cap of 1 overrides Multiple wording; a cap of
+    // 2–8 turns Multiple on by itself, because "pick up to 2" asks for several answers.
+    const limitText = after.length ? `${questionText}\n${after.join('\n')}` : questionText;
+    const choiceCap = choiceLimit(limitText);
     const question: OptionQuestion = {
       number: section.number,
       title: firstSentence(questionText),
       text: questionText,
       options,
-      multi: multiSelectQuestion(instruction ? `${questionText}\n${instruction}` : questionText),
+      multi: choiceCap === 1 ? false : multiSelectQuestion(instruction ? `${questionText}\n${instruction}` : questionText) || choiceCap !== null,
+      ...(choiceCap !== null ? { maxChoices: choiceCap } : {}),
       ...(extraLetters.size ? { extraLetters: [...extraLetters] } : {}),
     };
     let recommended = options.find((_, index) => optionLines[index]!.some(line => /(?:(?<!不)推荐|推奨|(?<!\bnot[ \t]+)(?<![\w-])recommended\b)(?=[ \t]*(?:[)）,，.。!！]|$))/i.test(line)));
@@ -411,6 +455,41 @@ export function multiSelectQuestion(text: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Implementation of the choice-cap rules at the top of this file. The numbers and
+ * patterns here are that comment; a wording change belongs in both places in one edit.
+ */
+const ENGLISH_CAP_NUMBERS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+};
+const CHINESE_CAP_NUMBERS: Record<string, number> = {
+  一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+};
+const CAP_EN = /(?<![a-z])(?:up to|at most|no more than|not(?:[ \t]+(?:select|choose|pick|tick|check))?[ \t]+more[ \t]+than|maximum of|max\.?)[ \t]+(?:([0-9]{1,2})|(one|two|three|four|five|six|seven|eight|nine|ten))(?![a-z0-9])/;
+const CAP_ZH = /(?:最多|至多|不超过)(?:[ \t]*(?:可选|可以选|可挑|可选择|选|挑|勾选|选择)[ \t]*([0-9]{1,2}|[一二两三四五六七八九十])[ \t]*(?:个|项|条|种|款)|[ \t]*([0-9]{1,2}|[一二两三四五六七八九十])[ \t]*(?:个|项|条|种|款))/;
+const CAP_JA = /最大(?:で)?[ \t]*([0-9]{1,2})[ \t]*(?:つ|個|件|項目)|([0-9]{1,2})[ \t]*(?:つ|個|件|項目)[ \t]*まで/;
+
+/** How many options one question allows, from its own wording; null means no cap. */
+export function choiceLimit(text: string): number | null {
+  const value = text.normalize("NFKC").toLowerCase();
+  const read = (match: RegExpExecArray | null): number | null => {
+    if (!match) return null;
+    const raw = match.slice(1).find(part => part !== undefined);
+    if (raw === undefined) return null;
+    const number = /^[0-9]+$/.test(raw)
+      ? Number(raw)
+      : ENGLISH_CAP_NUMBERS[raw] ?? CHINESE_CAP_NUMBERS[raw];
+    if (number === undefined || !Number.isSafeInteger(number)) return null;
+    if (number === 1) return 1;
+    return number >= 2 && number <= 8 ? number : null;
+  };
+  for (const pattern of [CAP_EN, CAP_ZH, CAP_JA]) {
+    const limit = read(pattern.exec(value));
+    if (limit !== null) return limit;
+  }
+  return null;
 }
 
 export function questionNumber(set: OptionQuestionSet, index: number): number {

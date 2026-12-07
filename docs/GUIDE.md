@@ -118,6 +118,10 @@ A question with a letter or a confirmed **Other** answer shows **Unanswer this q
 
 When any option on the current question has an explanation, the question header shows **Titles only**, off by default. With it on, an option keeps its letter, tick, recommendation badge or checkbox and the first line of its text; the rest of that block and any following block are hidden, and **Show details** below the option opens that one explanation and changes to **Hide details**. The reveal control is a sibling of the option row, not inside it, so it never selects or sends; it has a 44-point target and an expanded state for a screen reader. The accessible name and the option label keep the full text. The switch and the opened explanations belong to the open card and the question visit: a new card or a replaced reply starts expanded, and changing the question hides what was opened on the previous one. A collapse or expansion keeps the pressed control at its offset inside the card's scroll area.
 
+### When the question caps how many you may pick
+
+If the question says so — `Pick up to two files`, `choose at most 3`, `最多选 2 个`, `最大2つ`, `3つまで` — the card starts with Multiple on and shows **At most 2 options** under the rows. Once that many are ticked, the other rows are greyed out and do not respond, and a screen reader reads the cap on each of them; unticking a chosen row frees a slot again. A cap of one (`up to 1`) stays a single-answer card, and a question with no such wording is unlimited as before. Turning Multiple off removes the cap, because a single answer is one letter. If an older draft holds more letters than the cap, the card keeps the first ones and says **Kept the first 2 options (the question's limit)** rather than dropping them silently. The cap is read from the wording, not from intent, so a wrong reading is possible: if an editable card is over the cap (for example, reusing a last-time answer), Send first shows **The question asks for at most 2; 3 are selected** with **Keep only 2** and **Send 3 anyway**; the second needs one more press. What was already sent is never rewritten.
+
 
 ## Approvals in the waiting list
 
@@ -354,6 +358,7 @@ Clear Chat’s own text follows the Paseo app language: English, Simplified Chin
 
 ## Known limitations
 
+- A question's option cap is read from its wording, not from intent: an unrelated `at most 2` or `最多 2 项` in the stem can cap the card, and wording the parser does not know leaves it unlimited. A capped question starts with Multiple on. On an editable card that is already over the cap, Send asks once before sending; nothing rewrites an answer that already left.
 - A question notification can arrive while you are already answering: the daemon cannot see the card’s countdown or a send in flight. It is sent at most once per reply, so the same reply is not announced again after your answer lands.
 - Only the latest reply of a conversation is checked. An earlier reply that asked questions is not announced even when it is still unanswered.
 - Conversations with no activity in the last seven days are skipped. Archived conversations and conversations another agent started as a child are never checked.

@@ -268,6 +268,7 @@ function mergeDraftQuestions(session: OptionSession, draft: AnswerDraftV1 | null
   const choices = { ...session.choices };
   const multi = { ...session.multi };
   const customConfirmed = { ...session.customConfirmed };
+  const trimmed = new Set<number>();
   let touched = false;
   session.set.questions.forEach((question, index) => {
     const local = choices[index];
@@ -291,11 +292,20 @@ function mergeDraftQuestions(session: OptionSession, draft: AnswerDraftV1 | null
       customConfirmed[index] = draftText;
     } else {
       if (!letters.length || letters.some(candidate => !question.options.some(option => option.letter === candidate))) return;
-      choices[index] = mode === true ? letters.join(",") : letters[0]!;
+      // A cap the question states wins over a stored run that predates it. The cut is
+      // reported through `trimmed`, so the card can say it kept the first N instead of
+      // quietly dropping letters.
+      const limit = question.maxChoices;
+      if (mode === true && limit !== undefined && letters.length > limit) {
+        choices[index] = letters.slice(0, limit).join(",");
+        trimmed.add(index);
+      } else {
+        choices[index] = mode === true ? letters.join(",") : letters[0]!;
+      }
     }
     touched = true;
   });
-  return { choices, multi, customConfirmed, touched };
+  return { choices, multi, customConfirmed, touched, trimmed };
 }
 
 /** Notes a draft brings to questions the reader has not edited in this client. */
@@ -387,7 +397,9 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       resumed: false,
     };
   }
-  let { choices, multi, customConfirmed, touched } = mergeDraftQuestions(session, draft, skipChoices, skipMulti);
+  let { choices, multi, customConfirmed, touched, trimmed } = mergeDraftQuestions(session, draft, skipChoices, skipMulti);
+  const limitNotices = { ...session.limitNotices };
+  for (const index of trimmed) limitNotices[index] = "trimmed";
   const draftNotes = notesFromDraft(session, draft, skipNotes);
   if (draftNotes.touched) touched = true;
   // A sending snapshot froze its notes with its letters and text. Keep those beside the
@@ -447,6 +459,7 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   return {
     ...session, choices, multi, notes: restoredNotes, customConfirmed, customDrafts, customOpen, activeQuestion: active,
     ...legacyDraft,
+    ...(Object.keys(limitNotices).length ? { limitNotices } : {}),
     ...(draft.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: draft.ignoredAnswerTimes } : {}),
     ...(draft.queueRetryMessageId ? { queueRetryMessageId: draft.queueRetryMessageId, sendUnconfirmed: draft.sendUnconfirmed === true } : {}),
     ...(interruptedSend ? {
@@ -553,12 +566,14 @@ function clearQuestion(
   const choices = { ...snapshot.choices };
   const customConfirmed = { ...snapshot.customConfirmed };
   const notes = { ...snapshot.notes };
+  const limitNotices = { ...snapshot.limitNotices };
   delete choices[questionIndex];
   delete customConfirmed[questionIndex];
   delete notes[questionIndex];
+  delete limitNotices[questionIndex];
   markQuestionEdited(agentId, snapshot.at, questionIndex);
   markNoteEdited(agentId, snapshot.at, questionIndex);
-  return { ...snapshot, ...change, choices, customConfirmed, notes };
+  return { ...snapshot, ...change, choices, customConfirmed, notes, ...(snapshot.limitNotices ? { limitNotices } : {}) };
 }
 
 /** The reader has moved this card since it was published, so a late draft must not take their place. */
@@ -1056,6 +1071,8 @@ export interface OptionSession {
   choices: Record<number, string | undefined>;
   /** Questions the reader switched to multiple answers; absent means single. */
   multi: Record<number, boolean>;
+  /** A restored answer was longer than the question's own cap and was cut to it. */
+  limitNotices?: Record<number, "trimmed">;
   notes: Record<number, string | undefined>;
   customDrafts: Record<number, string>;
   customConfirmed: Record<number, string>;
@@ -1753,6 +1770,9 @@ export function choose(agentId: string, questionIndex: number, letter: string, a
     if (snapshot.multi[questionIndex] === true) {
       // Multiple: a letter ticks or unticks its option and the card stays on this question.
       const chosen = choiceLetters(snapshot.customConfirmed[questionIndex] !== undefined ? "" : snapshot.choices[questionIndex] ?? "");
+      // A cap the question states blocks a new letter once the run is full. Unticking is
+      // always allowed, so the reader can swap a letter instead of being stuck.
+      if (!chosen.includes(letter) && question.maxChoices !== undefined && chosen.length >= question.maxChoices) return snapshot;
       const next = chosen.includes(letter) ? chosen.filter(candidate => candidate !== letter) : [...chosen, letter].sort();
       if (!next.length) {
         // The last letter was unticked. A late draft must not paint it back.
@@ -1811,15 +1831,66 @@ export function toggleMulti(agentId: string, questionIndex: number, at?: number)
     // come back on after a reload, and a plain question turned on must stay on.
     multi[questionIndex] = !on;
     const choices = { ...snapshot.choices };
+    const limitNotices = { ...snapshot.limitNotices };
     if (on) {
       const chosen = choiceLetters(choices[questionIndex] ?? "");
       if (chosen.length > 1) choices[questionIndex] = chosen[0]!;
+    } else {
+      // Turning Multiple on re-applies the question's cap to whatever is already chosen.
+      const chosen = choiceLetters(choices[questionIndex] ?? "");
+      const limit = question.maxChoices;
+      if (limit !== undefined && chosen.length > limit) {
+        choices[questionIndex] = chosen.slice(0, limit).join(",");
+        limitNotices[questionIndex] = "trimmed";
+      }
     }
     // The switch is an edit of its own. A draft saved before the reader turned Multiple
     // off must not restore the run and turn it on, but the same draft's single answer (or
     // the one saved before they turned it on) still belongs to this question.
     markMultiEdited(agentId, snapshot.at, questionIndex);
-    return { ...snapshot, multi, choices };
+    return { ...snapshot, multi, choices, ...(Object.keys(limitNotices).length ? { limitNotices } : {}) };
+  }, at);
+}
+
+/**
+ * Questions whose chosen run is longer than the cap the question's wording states.
+ * Only a Multiple question can be over its cap; a single answer is one letter by
+ * construction, and a read-only card reports what was actually sent.
+ */
+export function overLimitQuestions(agentId: string, at?: number): { index: number; limit: number; letters: string[] }[] {
+  const session = sessionForOperation(agentId, at);
+  if (!session || session.readOnly) return [];
+  return session.set.questions.flatMap((question, index) => {
+    const limit = question.maxChoices;
+    if (limit === undefined || session.multi[index] !== true) return [];
+    const letters = choiceLetters(session.choices[index] ?? "");
+    return letters.length > limit ? [{ index, limit, letters }] : [];
+  });
+}
+
+/**
+ * Cut every over-cap question back to its first letters, in option order. This is the
+ * "remove the extras" path behind the send warning; it records the same notice the draft
+ * restore uses, so the card says what it kept instead of dropping letters silently.
+ */
+export function trimToLimit(agentId: string, at?: number): void {
+  update(agentId, snapshot => {
+    if (isCardLocked(snapshot)) return snapshot;
+    let choices = snapshot.choices;
+    let changed = false;
+    const limitNotices = { ...snapshot.limitNotices };
+    snapshot.set.questions.forEach((question, index) => {
+      const limit = question.maxChoices;
+      if (limit === undefined || snapshot.multi[index] !== true) return;
+      const letters = choiceLetters(snapshot.choices[index] ?? "");
+      if (letters.length <= limit) return;
+      if (!changed) { choices = { ...snapshot.choices }; changed = true; }
+      choices[index] = letters.slice(0, limit).join(",");
+      limitNotices[index] = "trimmed";
+      markQuestionEdited(agentId, snapshot.at, index);
+    });
+    if (!changed) return snapshot;
+    return { ...snapshot, choices, limitNotices };
   }, at);
 }
 
