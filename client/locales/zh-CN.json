@@ -215,6 +215,7 @@
     "sendAgain": "再发一次",
     "sendAgainWarning": "如果第一条其实已经到了，会再发一条。",
     "lateSendDelivered": "刚才那条其实已发出。",
+    "duplicateSendWarning": "这条刚才已经发出过，再按一次发送才会再发一条。",
     "queueAction": "加入队列 · 本轮结束后发送",
     "queueAnswered": "排队发送已答题目（{{chosen}}/{{total}}）",
     "queueCountdown": "{{seconds}} 秒后加入队列",

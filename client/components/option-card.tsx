@@ -887,10 +887,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const stuckAction = liveSendCheck === "failed" ? t("answerCard.sendCheckAgain") : t("answerCard.sendCheckNow");
   const showChecking = (session.sendState === "sending" && session.restoredSendCheck === true) || liveSendCheck === "checking";
   const openConversation = openAgent ?? onClose;
-  const showUnconfirmed = session.sendUnconfirmed === true && !holding && !readOnly && !session.sending && session.sendState !== "sending";
+  const showUnconfirmed = session.sendUnconfirmed === true && session.lateSendNotice !== true && !holding && !readOnly && !session.sending && session.sendState !== "sending";
   const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !queued && !session.sending && session.sendState !== "sending";
   const missing = missingQuestion(agentId, at);
   const answer = answerText(agentId, at);
+  const duplicateSendWarning = session.duplicateSendWarningFor !== undefined && session.duplicateSendWarningFor === answer;
   // A countdown, an in-flight send and a sent card show the snapshot they hold, never a
   // live draft note. Without a frozen text the preview is absent instead of falling back
   // to the editable notes.
@@ -1927,6 +1928,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {showUnconfirmed ? <Text testID="option-send-unconfirmed" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendUnconfirmed")}</Text> : null}
         {showInterrupted ? <Text testID="option-send-interrupted" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.sendInterrupted")}</Text> : null}
         {session.lateSendNotice ? <Text testID="option-send-late-delivered" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.lateSendDelivered")}</Text> : null}
+        {duplicateSendWarning ? <Text testID="option-send-duplicate-again" accessibilityRole="alert" style={{ ...muted, color: tokens.danger }}>{t("answerCard.duplicateSendWarning")}</Text> : null}
         {liveSendCheck === "timedOut" || liveSendCheck === "failed" ? <View testID="option-send-stuck" style={{ gap: 4 }}>
           <Text testID="option-send-stuck-text" accessibilityRole="alert" style={{ ...muted, color: liveSendCheck === "failed" ? tokens.danger : tokens.foregroundMuted }}>
             {stuckText}
@@ -1941,6 +1943,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               onPress={openConversation}
               style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-send-open-conversation")]}>
               <Text style={label}>{t("answerCard.openConversation")}</Text>
+            </Pressable> : null}
+            {liveSendCheck === "failed" ? <Pressable {...focusProps("option-send-back-to-edit")} testID="option-send-back-to-edit" accessibilityRole="button"
+              onPress={() => { if (releaseStuckLiveSend(agentId, at)) focus("option-send"); }}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-send-back-to-edit")]}>
+              <Text style={label}>{t("answerCard.backToEditing")}</Text>
             </Pressable> : null}
           </View>
         </View> : null}
@@ -1958,6 +1965,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent }, focusStyle("option-send-again")]}>
               <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.sendAgain")}</Text>
             </Pressable>
+            {openConversation ? <Pressable {...focusProps("option-send-open-conversation")} testID="option-send-open-conversation" accessibilityRole="button"
+              onPress={openConversation}
+              style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-send-open-conversation")]}>
+              <Text style={label}>{t("answerCard.openConversation")}</Text>
+            </Pressable> : null}
           </View>
         </View> : null}
         {(() => {

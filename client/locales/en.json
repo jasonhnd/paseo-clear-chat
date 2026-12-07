@@ -215,6 +215,7 @@
     "sendAgain": "Send again",
     "sendAgainWarning": "If the first message actually arrived, this sends a second one.",
     "lateSendDelivered": "The earlier message has now been confirmed as sent.",
+    "duplicateSendWarning": "This exact answer was just sent. Press Send again to send another copy.",
     "queueAction": "Queue · sends after this turn",
     "queueAnswered": "Queue answered ({{chosen}}/{{total}})",
     "queueCountdown": "Queueing in {{seconds}}s",

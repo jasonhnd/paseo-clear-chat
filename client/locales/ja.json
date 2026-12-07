@@ -215,6 +215,7 @@
     "sendAgain": "もう一度送信",
     "sendAgainWarning": "最初のメッセージが届いている場合、もう 1 通送信されます。",
     "lateSendDelivered": "先ほどのメッセージは実際に送信されていました。",
+    "duplicateSendWarning": "この回答は先ほど送信済みです。もう一度送信するには、もう一度押してください。",
     "queueAction": "予約送信 · このターンの後に送信",
     "queueAnswered": "回答済みを予約送信（{{chosen}}/{{total}}）",
     "queueCountdown": "{{seconds}}秒後に送信予約",

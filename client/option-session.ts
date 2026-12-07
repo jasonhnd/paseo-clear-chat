@@ -53,40 +53,53 @@ import {
  *     call is issued (not at the Send press, so a send waiting behind an earlier one is
  *     not warned early). A queue dispatch has its own watch and does not start this timer.
  *     When it expires the card stays locked and offers Check now / Open conversation.
- * 13. live Check now reads one projected tail page (`direction: "tail"`,
- *     `projection: "projected"`, `wholeTurns: true`) from the agent handle and searches
- *     that page's user messages plus the already observed timeline for the exact snapshot.
- *     A page is complete only when `hasOlder === false` and `hasNewer === false`. Found
- *     anywhere -> `sent`. No match on a complete page -> still locked with Back to editing
- *     / Send again and the duplicate warning. A missing, failed, gapped, stale or
- *     incomplete read (including `hasOlder === true`, or an empty page that is not
- *     complete) says the check could not be completed and never claims the message is
- *     missing; it offers Check again, not Send again.
+ * 13. live Check now reads the projected tail page (`direction: "tail"`, `projection:
+ *     "projected"`, `wholeTurns: true`) and walks back at most three pages while the
+ *     page's earliest row is later than `sentAt` (the send start). A page whose earliest
+ *     row is at or before `sentAt`, or whose `hasOlder === false`, covers the whole
+ *     post-send window; a covered check with no exact snapshot is `missed` and offers
+ *     Back to editing / Send again with the duplicate warning. A match on any page is
+ *     `sent`. If three pages still do not reach `sentAt`, or the read fails/gaps/stales/
+ *     has no usable cursor, the check is `failed` and offers Check again / Open
+ *     conversation / Back to editing; it never offers Send again and never claims the
+ *     message is missing. `hasOlder` alone is not a failure: long conversations are
+ *     normal.
  * 14. released after Back to editing: `releasedSendToken` keeps the identity of the old
  *     attempt; a newer `sendToken` makes its late result irrelevant. If the old attempt
  *     succeeds while idle and the answer is unchanged -> `settleSent`. If the answer
- *     changed -> keep the draft and mark the old message delivered (`lateSendNotice`).
- *     If a new hold started after the release:
+ *     changed -> keep the draft, set `lateSendNotice`, and clear `sendUnconfirmed` /
+ *     `interruptedSend` (the two conclusions are mutually exclusive). If a new hold
+ *     started after the release:
  *       a. frozen hold text equals the old text -> take and clear the hold timer, then
  *          `settleSent` with `lateSendNotice`; the countdown does not send again.
- *       b. frozen hold text differs -> keep the hold running, mark `lateSendNotice`, and
+ *       b. frozen hold text differs -> keep the hold running, set `lateSendNotice`, and
  *          let the new hold send its own answer; the old text never overwrites the draft.
- *     A late success for an attempt whose token is not the card's current attempt is
- *     ignored.
- * 15. reload while live `timedOut` / `checking` / `missed`: the persisted draft is still
- *     an in-flight `sending` one, so the new client restores `sending` with
+ *     The old text is remembered as `lastConfirmedText`. Sending that exact text again
+ *     first shows `duplicateSendWarningFor` and sends nothing; the next Send press sends
+ *     the duplicate. A late success for an attempt whose token is not the card's current
+ *     attempt is ignored.
+ * 15. reload while live `timedOut` / `checking` / `missed` / `failed`: the persisted draft
+ *     is still an in-flight `sending` one, so the new client restores `sending` with
  *     `restoredSendCheck` and a fresh 15 s window; at that deadline it becomes `idle` +
  *     `sendUnconfirmed` with the choices kept. A released card restores `idle` +
- *     `sendUnconfirmed` and stays editable. A `checking` read is not persisted; it is
- *     restarted as the restored check.
- * 16. a host rejection after the 15 s window (including while `missed`) still runs
- *     `setSendError`: the card becomes `idle` with the error and keeps its choices; the
- *     check row and `missed` choice disappear. It is not a successful late result.
- * 17. a live `send()` that never returns keeps `sending` until the reader checks or
+ *     `sendUnconfirmed` and stays editable, but its `releasedSendToken` / `lastConfirmedText`
+ *     are not persisted: an old echo is then treated as an ordinary idle-card message and
+ *     can become the recorded answer, replacing a changed draft.
+ * 16. a host rejection after the 15 s window (including while `missed`/`failed`) still
+ *     runs `setSendError`: the card becomes `idle` with the error and keeps its choices;
+ *     the check row and `missed` choice disappear. After a release (`sending: false`) the
+ *     old attempt's rejection is ignored for card state: the card stays `idle` +
+ *     `sendUnconfirmed` because the reader already owns it; it is not a confirmed send.
+ * 17. two releases on the same card: the second release overwrites `releasedSendToken`.
+ *     The first attempt's late success then matches neither the current token nor the
+ *     released one, so it is ignored and cannot clear the second release's unconfirmed
+ *     state; a third Send still works. Only the most recently released attempt may set
+ *     `lateSendNotice`.
+ * 18. a live `send()` that never returns keeps `sending` until the reader checks or
  *     reloads; nothing is ever resent automatically.
- * 18. `cancelSendHold` always enters `undone`, never `idle`; `idle` is the initial
+ * 19. `cancelSendHold` always enters `undone`, never `idle`; `idle` is the initial
  *     state, a send failure, a restored countdown, or the post-timeout state.
- * 19. `queued` ignores human chat messages. An exact host delivery advances it to
+ * 20. `queued` ignores human chat messages. An exact host delivery advances it to
  *     `sent`, a confirmed withdrawal restores `undone`, and inconclusive reads keep it locked.
  *     A recovery check unlocks an unconfirmed send only when the queue and complete history lack its ID.
  *
@@ -1150,6 +1163,10 @@ export interface OptionSession {
   releasedSendToken?: number;
   /** A late host result proved an earlier (possibly abandoned) send was delivered. */
   lateSendNotice?: true;
+  /** The exact answer text of that late-confirmed send, for the repeat warning. */
+  lastConfirmedText?: string;
+  /** The text for which one more Send press is armed against a confirmed duplicate. */
+  duplicateSendWarningFor?: string;
   /** Monotonic identity of the send attempt that owns this card; a later attempt wins. */
   sendToken?: number;
   followupStatus?: "waiting" | "ended" | "unsafe";
@@ -2323,6 +2340,8 @@ function sentSession(agentId: string, session: OptionSession, text: string, sent
     liveSendCheck: undefined,
     releasedSendToken: undefined,
     lateSendNotice: lateNotice ? true : undefined,
+    lastConfirmedText: lateNotice ? text : undefined,
+    duplicateSendWarningFor: undefined,
     guardedSend: undefined,
     hostQueue: undefined,
     withdrawing: undefined,
@@ -2618,6 +2637,7 @@ function markSending(agentId: string, at: number, text: string, guardedSend?: Gu
     liveSendCheck: undefined,
     releasedSendToken: undefined,
     lateSendNotice: undefined,
+    duplicateSendWarningFor: undefined,
     sendToken: token ?? ++sendAttemptSeq,
     ...(guardedSend || current.queueRetryMessageId || composerQueueAgent(agentId) ? { guardedSend: true } : {}),
     interruptedSend: true,
@@ -2721,7 +2741,7 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
           takeSendHold(agentId, at);
           settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt, null, true);
         } else {
-          replaceSession(agentId, at, session => ({ ...session, lateSendNotice: true }));
+          markLateDelivered(agentId, at, text);
         }
         return;
       }
@@ -2729,11 +2749,11 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
         if (sessionAnswerText(settledFrom) === text) {
           settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt);
         } else {
-          replaceSession(agentId, at, session => ({ ...session, lateSendNotice: true }));
+          markLateDelivered(agentId, at, text);
         }
         return;
       }
-      replaceSession(agentId, at, session => ({ ...session, lateSendNotice: true }));
+      markLateDelivered(agentId, at, text);
       return;
     }
     const sentAt = settledFrom?.sentAt ?? liveSentAt;
@@ -2801,11 +2821,44 @@ function markLiveCheckFailed(agentId: string, at: number): void {
 }
 
 /**
- * Check now for a live send that passed its window. Reads at most one projected tail
- * page from the agent handle; the page's user messages are published to the ordinary
- * timeline map first, then `findAnswerMessage` decides. A complete page without a match
- * keeps the card locked with the explicit "host has not confirmed" choice; any read
- * failure keeps it locked as failed and never claims the message is missing.
+ * A late success confirmed the old attempt while the current card is editable or
+ * holding a different answer. The confirmed notice and the unconfirmed warning are
+ * mutually exclusive: the old message is known to be delivered.
+ */
+function markLateDelivered(agentId: string, at: number, text: string): void {
+  replaceSession(agentId, at, session => ({
+    ...session,
+    lateSendNotice: true,
+    lastConfirmedText: text,
+    sendUnconfirmed: false,
+    interruptedSend: false,
+    duplicateSendWarningFor: undefined,
+  }));
+}
+
+function checkPageEarliestTime(page: { entries?: readonly { timestamp: string }[] }): number | null {
+  let earliest: number | null = null;
+  for (const entry of page.entries ?? []) {
+    const time = Date.parse(entry.timestamp);
+    if (!Number.isFinite(time)) continue;
+    if (earliest === null || time < earliest) earliest = time;
+  }
+  return earliest;
+}
+
+/** True when this page, or the absence of older rows, covers everything after `sendStart`. */
+function checkPageCoversSend(page: { entries?: readonly { timestamp: string }[]; hasOlder?: boolean }, sendStart: number): boolean {
+  if (page.hasOlder === false) return true;
+  const earliest = checkPageEarliestTime(page);
+  return earliest !== null && earliest <= sendStart;
+}
+
+/**
+ * Check now for a live send that passed its window. It reads the tail page and walks
+ * back at most three pages while the page's earliest row is still after `sentAt`; a
+ * page that starts at or before the send covers everything sent afterwards. A match
+ * settles. A covered check without a match is `missed`; an uncovered or failed walk is
+ * `failed` and offers Check again / Open conversation / Back to editing.
  */
 export async function checkStuckLiveSend(agentId: string, at: number): Promise<void> {
   const session = getOptionSessionAt(agentId, at);
@@ -2813,6 +2866,7 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
   if (session.liveSendCheck !== "timedOut" && session.liveSendCheck !== "failed") return;
   const text = session.sentText;
   if (text === undefined) { markLiveCheckFailed(agentId, at); return; }
+  const sendStart = session.sentAt ?? at;
   replaceSession(agentId, at, current => ({ ...current, liveSendCheck: "checking" }));
   const local = findAnswerMessage(agentId, at, text);
   if (local) {
@@ -2825,44 +2879,56 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
     markLiveCheckFailed(agentId, at);
     return;
   }
-  let page;
-  try {
-    page = await handle.timeline.refetch({ direction: "tail", projection: "projected", wholeTurns: true });
-  } catch {
-    markLiveCheckFailed(agentId, at);
-    return;
+  let request: PaseoAgentTimelineRefetchOptions = { direction: "tail", projection: "projected", wholeTurns: true };
+  let previousCursor: { epoch: string; seq: number } | undefined;
+  for (let pageNumber = 0; pageNumber < 3; pageNumber++) {
+    let page;
+    try {
+      page = await handle.timeline.refetch(request);
+    } catch {
+      markLiveCheckFailed(agentId, at);
+      return;
+    }
+    const current = getOptionSessionAt(agentId, at);
+    if (!current || current.sendState !== "sending" || !current.sending) return;
+    if (!page || page.agentId !== agentId || page.error || page.gap || page.staleCursor) {
+      markLiveCheckFailed(agentId, at);
+      return;
+    }
+    for (const entry of page.entries ?? []) {
+      if (entry.item.type !== "user_message") continue;
+      const time = Date.parse(entry.timestamp);
+      if (!Number.isFinite(time) || time <= at) continue;
+      if (isSystemEnvelope(entry.item.text)) continue;
+      // This also lets the ordinary echo rule settle the card before the explicit match.
+      publishUserMessage(agentId, time, entry.item.text);
+    }
+    const after = getOptionSessionAt(agentId, at);
+    if (!after) return;
+    const match = findAnswerMessage(agentId, at, text);
+    if (match) {
+      // Also covers the ordinary echo rule having settled it while the page was in flight;
+      // settleSent persists the frozen record and clears the check timer in both cases.
+      settleSent(agentId, at, text, after.sentAt ?? match.time, match.time);
+      return;
+    }
+    if (after.sendState !== "sending" || !after.sending) return;
+    if (checkPageCoversSend(page, sendStart)) {
+      snapshots.get(agentId)?.set(at, { ...after, liveSendCheck: "missed" });
+      notify();
+      return;
+    }
+    if (page.hasOlder !== true) { markLiveCheckFailed(agentId, at); return; }
+    const cursor = page.startCursor;
+    if (!cursor || !Number.isFinite(cursor.seq)) { markLiveCheckFailed(agentId, at); return; }
+    if (previousCursor && (cursor.epoch !== previousCursor.epoch || cursor.seq >= previousCursor.seq)) {
+      markLiveCheckFailed(agentId, at);
+      return;
+    }
+    previousCursor = cursor;
+    request = { direction: "before", projection: "projected", wholeTurns: true, cursor };
   }
-  const current = getOptionSessionAt(agentId, at);
-  if (!current || current.sendState !== "sending" || !current.sending) return;
-  if (!page || page.agentId !== agentId || page.error || page.gap || page.staleCursor) {
-    markLiveCheckFailed(agentId, at);
-    return;
-  }
-  for (const entry of page.entries ?? []) {
-    if (entry.item.type !== "user_message") continue;
-    const time = Date.parse(entry.timestamp);
-    if (!Number.isFinite(time) || time <= at) continue;
-    if (isSystemEnvelope(entry.item.text)) continue;
-    // This also lets the ordinary echo rule settle the card before the explicit match.
-    publishUserMessage(agentId, time, entry.item.text);
-  }
-  const after = getOptionSessionAt(agentId, at);
-  if (!after) return;
-  const match = findAnswerMessage(agentId, at, text);
-  if (match) {
-    // Also covers the ordinary echo rule having settled it while the page was in flight;
-    // settleSent persists the frozen record and clears the check timer in both cases.
-    settleSent(agentId, at, text, after.sentAt ?? match.time, match.time);
-    return;
-  }
-  if (after.sendState !== "sending" || !after.sending) return;
-  // A bounded tail page that still has older or newer rows cannot prove absence.
-  if (page.hasOlder !== false || page.hasNewer !== false) {
-    markLiveCheckFailed(agentId, at);
-    return;
-  }
-  snapshots.get(agentId)?.set(at, { ...after, liveSendCheck: "missed" });
-  notify();
+  markLiveCheckFailed(agentId, at);
 }
 
 /**
@@ -2872,7 +2938,8 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
  */
 export function releaseStuckLiveSend(agentId: string, at: number): boolean {
   const session = getOptionSessionAt(agentId, at);
-  if (!session || session.sendState !== "sending" || session.liveSendCheck !== "missed") return false;
+  if (!session || session.sendState !== "sending") return false;
+  if (session.liveSendCheck !== "missed" && session.liveSendCheck !== "failed") return false;
   const token = session.sendToken;
   clearSendCheckTimer(agentId, at);
   // Release only this attempt's placeholders. A newer attempt has a different token and
@@ -2889,6 +2956,7 @@ export function releaseStuckLiveSend(agentId: string, at: number): boolean {
     liveSendCheck: undefined,
     releasedSendToken: token,
     lateSendNotice: undefined,
+    duplicateSendWarningFor: undefined,
     restoredSendCheck: false,
     interruptedSend: true,
     sendUnconfirmed: true,
@@ -2921,6 +2989,18 @@ export function resendStuckLiveSend(agentId: string, at: number, guardedSend?: G
   return true;
 }
 
+/** One extra press is required before sending the exact text a late result confirmed. */
+function guardDuplicateSend(agentId: string, session: OptionSession, text: string): boolean {
+  if (session.lastConfirmedText !== text) return false;
+  if (session.duplicateSendWarningFor === text) {
+    replaceSession(agentId, session.at, current => ({ ...current, duplicateSendWarningFor: undefined }));
+    return false;
+  }
+  replaceSession(agentId, session.at, current => ({ ...current, duplicateSendWarningFor: text }));
+  notify();
+  return true;
+}
+
 /**
  * Lock the card for an undo window. The answer text is captured now: a message
  * the reader sends during the countdown, or a reloaded card, cannot change what
@@ -2933,6 +3013,7 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
   if (!session || session.postSend || isCardLocked(session)) return false;
   const text = sessionAnswerText(session);
   if (text === null) return false;
+  if (guardDuplicateSend(agentId, session, text)) return false;
   return beginSendHold(agentId, session, text, delayMs, guardedSend, { kind: "send", segments: sendReview(agentId, session.at).send });
 }
 
@@ -3020,6 +3101,7 @@ function beginSendHold(agentId: string, session: OptionSession, text: string, de
     restoredSendCheck: false,
     liveSendCheck: undefined,
     lateSendNotice: undefined,
+    duplicateSendWarningFor: undefined,
     ignoredAnswerTimes: undefined,
     interruptedSend: true,
     sendUnconfirmed: false,
@@ -3144,6 +3226,7 @@ export async function sendAnswer(agentId: string, at?: number, guardedSend?: Gua
   const snapshot = sessionForOperation(agentId, at);
   const text = snapshot ? sessionAnswerText(snapshot) : null;
   if (!snapshot || snapshot.postSend || isCardLocked(snapshot) || text === null || sendGates.has(agentId)) return;
+  if (guardDuplicateSend(agentId, snapshot, text)) return;
   const token = ++sendAttemptSeq;
   sendGates.set(agentId, token);
   markSending(agentId, snapshot.at, text, guardedSend, { kind: "send", segments: sendReview(agentId, snapshot.at).send }, token);
