@@ -278,6 +278,22 @@ test("a system envelope and a dismissed reply stay off the card", async t => {
   assert.equal(watched.currentCard(), null);
 });
 
+test("a host system-error row after the question leaves that card on the feed", async t => {
+  // A failed turn is appended by the host as an assistant row starting "[System Error]".
+  // It is not the model's reply, so the question before it stays the current card.
+  const { session, feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  agent.state.recent = [
+    entry("assistant_message", two, 10, "t0"),
+    entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", 20, "t1"),
+  ];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client });
+  t.after(() => watched.stop());
+  await watched.ready;
+  assert.equal(session.getOptionSessionAt("a", 10)?.replyText, two);
+  assert.equal(watched.currentCard()?.at, 10, "the question stays the card, not the host error");
+});
+
 test("switching agents does not mix timelines and unmount cancels the subscription", async t => {
   const { session, feed, host } = await fixture(t);
   const first = host.agent("a");

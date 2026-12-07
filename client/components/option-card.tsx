@@ -444,10 +444,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       if (surface !== "popover" && (current.sendState === "queued" || node?.matches?.(':disabled, [aria-disabled="true"]'))) return;
       if (surface === "queue") {
         // Keep keyboard focus and the viewport together: an option below the fold leaves
-        // focus on the question itself, where the letter shortcuts still work.
+        // focus on the question itself, where the letter shortcuts still work. Focusing
+        // alone does not move the card's own scroll area, so reveal the stem it is now on.
+        // Only that area moves (preventScroll on focus), never the host page.
         const stem = card.querySelector<HTMLElement>('[data-testid="option-question-stem"]');
-        if (queueScroller && !rowFitsScrollViewport(node, queueScroller) && stem) stem.focus?.({ preventScroll: true });
-        else node?.focus({ preventScroll: true });
+        if (queueScroller && !rowFitsScrollViewport(node, queueScroller) && stem) {
+          stem.focus?.({ preventScroll: true });
+          scrollRowIntoView(stem, "answer-queue-card-scroll");
+        } else node?.focus({ preventScroll: true });
         return;
       }
       node?.focus({ preventScroll: true });

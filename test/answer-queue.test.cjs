@@ -51,6 +51,25 @@ for (const [label, entries, lastUserAt] of [
   });
 }
 
+test("readQueueReply reads the question through a host system-error row", async () => {
+  // The host appends a failed turn as an assistant row starting "[System Error]"; the
+  // question before it is still the reply the card sends against.
+  const handle = queueReadHandle("error", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", FIRST + 1000),
+  ]);
+  assert.deepEqual(await readQueueReply(handle), { at: FIRST, text: reply, running: false });
+});
+
+test("readQueueReply does not skip an ordinary new reply before a host system-error row", async () => {
+  const handle = queueReadHandle("idle", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "Done. Anything else?", FIRST + 1000),
+    entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", FIRST + 2000),
+  ]);
+  assert.equal(await readQueueReply(handle), null, "a normal new reply still ends the wait");
+});
+
 function fixture(t, options = {}) {
   const state = { rows: [blue, amber], unchecked: [], directoryPartial: false, failure: false, pages: new Map([
     ["amber", page("amber", [assistant(FIRST, options.reply)])],
@@ -413,6 +432,21 @@ test("an archive event on the bound handle rechecks and advances without sending
   await q.settle();
   assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
   assert.deepEqual(q.sends, []);
+});
+
+test("a failed turn's system-error row still opens the stopped row's question card", async t => {
+  // The server now keeps the row; this walks the card read with the same page shape the
+  // host writes, so the queue's row, warning and card are all exercised together.
+  const q = fixture(t, { compact: false, agents: { amber: { status: "error" } } });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  q.state.pages.set("amber", page("amber", [
+    assistant(FIRST),
+    entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", FIRST + 1000),
+  ], { agent: { id: "amber", status: "error", lastUserMessageAt: new Date(FIRST).toISOString() } }));
+  await q.settle();
+  assert.match(q.h.text(q.listRows()[0]), /Agent stopped/);
+  assert.ok(q.one("option-card"), "the waiting card is still open");
+  assert.match(q.h.text(q.one("option-question-stem")), /Which plan\?/);
 });
 
 test("a stopped agent is named on the row and the card, and Send asks once before sending", async t => {

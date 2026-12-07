@@ -11,9 +11,17 @@ const ENVELOPE_TAGS = new Set([
   "system-notice", "system-reminder", "irc", "system-interrupt", "paseo-system", "agent-response",
 ]);
 const PROCESS_LINE = /^Supervised process ([\w.-]+) ((?:exited|started|stopped|restarted|failed|is ready)\b.*)$/;
+/**
+ * A failed turn is appended to the timeline by the host as an assistant row whose whole text
+ * is `[System Error] <message>`; the row carries no error field, so the prefix is the only
+ * marker the reader gets. It is the host speaking, not the model, so it is skipped wherever
+ * the last real reply is read.
+ */
+const SYSTEM_ERROR_PREFIX = "[System Error]";
 
 export function isSystemEnvelope(text: string): boolean {
   const trimmed = text.trim();
+  if (trimmed.startsWith(SYSTEM_ERROR_PREFIX)) return true;
   const process = trimmed.match(PROCESS_LINE);
   if (process && !trimmed.includes("\n")) return true;
   const tag = trimmed.match(/^<([\w-]+)(?:\s[^>]*)?>/)?.[1]?.toLowerCase();

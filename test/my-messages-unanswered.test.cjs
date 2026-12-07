@@ -123,6 +123,55 @@ for (const [name, entries, expected] of REPLY_CASES) {
 }
 
 // ---------------------------------------------------------------------------
+// Rule table: a failed turn's host row. The host appends the failure as an assistant
+// message whose whole text starts "[System Error]" and carries no error field, so the
+// prefix is the only marker the reader gets. It is the host speaking, not the model.
+// ---------------------------------------------------------------------------
+
+const HOST_ERROR = "[System Error] ACP agent exited unexpectedly (1)";
+
+function hostRow(type, text, at = NOW - HOUR) {
+  return { timestamp: new Date(at).toISOString(), item: { type, text } };
+}
+
+const mapped = rows => rows.map(rules.unansweredTimelineEntry);
+
+const HOST_ERROR_CASES = [
+  ["a host system-error row last does not hide the question", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", HOST_ERROR, NOW - MINUTE),
+  ], { count: 2, at: NOW - HOUR }],
+  ["a host system-error row in the middle leaves the question waiting", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", HOST_ERROR, NOW - 30 * MINUTE),
+    { timestamp: new Date(NOW - 10 * MINUTE).toISOString(), item: { type: "tool_call", callId: "call-1", name: "shell", status: "completed", error: null, detail: { type: "unknown", input: {}, output: {} } } },
+  ], { count: 2 }],
+  ["an ordinary new reply after a host system-error row still ends the wait", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", HOST_ERROR, NOW - 30 * MINUTE),
+    hostRow("assistant_message", "Done. Anything else?", NOW - MINUTE),
+  ], null],
+  ["a host system-error row does not undo the person's later message", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("user_message", "thanks", NOW - 30 * MINUTE),
+    hostRow("assistant_message", HOST_ERROR, NOW - MINUTE),
+  ], null],
+];
+
+for (const [name, rows, expected] of HOST_ERROR_CASES) {
+  test(`host error: ${name}`, () => {
+    const found = rules.unansweredQuestionIn(mapped(rows));
+    if (expected === null) {
+      assert.equal(found, null);
+      return;
+    }
+    assert.ok(found, "expected a waiting question set");
+    assert.equal(found.questionCount, expected.count);
+    if (expected.at !== undefined) assert.equal(found.at, expected.at);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Rule table: directory scope.
 // ---------------------------------------------------------------------------
 
@@ -329,6 +378,26 @@ test("the answer carries the scan-time agent status for the queue's stopped warn
     ["agent-closed", "closed"],
     ["agent-error", "error"],
   ]);
+});
+
+test("a failed turn's host system-error row keeps the question and its stopped warning", async () => {
+  // The host appends the failed turn as an assistant row whose text starts
+  // "[System Error]" (no error field). It must not hide the question before it: the queue
+  // needs that question to list the row, and its exact text is the question, not the error.
+  const pages = new Map([
+    ["agent-error", tail([
+      assistantRow(TWO, NOW - HOUR),
+      assistantRow("[System Error] ACP agent exited unexpectedly (1)", NOW - MINUTE),
+    ])],
+  ]);
+  const paseo = fakePaseo([conversation("agent-error", { status: "error" })], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({ queue: true }, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-error"]);
+  assert.equal(answer.rows[0].questionCount, 2);
+  assert.equal(answer.rows[0].askedAt, NOW - HOUR, "the wait starts at the question, not the host row");
+  assert.equal(answer.rows[0].replyText, TWO, "the exact reply is the question, not the host row");
+  assert.equal(answer.rows[0].status, "error", "the scan-time error still reaches the queue's warning");
 });
 
 test("running, archived, stale and untracked child conversations are never read or listed", async () => {

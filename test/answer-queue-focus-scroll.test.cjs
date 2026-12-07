@@ -43,7 +43,15 @@ function viewportCard({ scrollTop = 0, rows = {}, stem = true } = {}) {
     elements.set(`[data-testid="option-row-${letter}"]`, element);
   }
   if (stem) {
-    elements.set('[data-testid="option-question-stem"]', { focus: options => focused.push(["option-question-stem", options]) });
+    // A pair models the stem's rectangle in the card's viewport; `true` keeps the old
+    // visible-stem stand-in for tests that only care which element took focus.
+    const [top, bottom] = Array.isArray(stem) ? stem : [40, 84];
+    elements.set('[data-testid="option-question-stem"]', {
+      focus: options => focused.push(["option-question-stem", options]),
+      closest: selector => selector === '[data-testid="answer-queue-card-scroll"]' ? scroller : null,
+      getBoundingClientRect: () => ({ top, bottom, left: 0, right: 300 }),
+      scrollIntoView: () => { throw new Error("the host page must not scroll"); },
+    });
   }
   const card = {
     ownerDocument: { visibilityState: "visible", activeElement: null },
@@ -63,6 +71,31 @@ test("a queue card opens at the top and focuses the stem when the recommended op
   await afterFocus();
   assert.equal(view.scroller.scrollTop, 0, "the card starts at its own top, not at the option");
   assert.deepEqual(view.focused, [["option-question-stem", { preventScroll: true }]]);
+});
+
+test("a stem below the fold is scrolled into the card's own viewport when it takes focus", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const tree = h.draw({ type: Card, props: queueProps(h) });
+  // The 200 px reading area with the stem at 208..252: just under the 24 px bottom fade.
+  const view = viewportCard({ scrollTop: 0, rows: { F: [250, 300] }, stem: [208, 252] });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  assert.deepEqual(view.focused, [["option-question-stem", { preventScroll: true }]]);
+  assert.equal(view.scroller.scrollTop, 80, "only the card's own area moves, by the exact deficit");
+  const top = 208 - view.scroller.scrollTop;
+  const bottom = 252 - view.scroller.scrollTop;
+  assert.ok(top >= 24 && bottom <= 200 - 24,
+    `the focused stem is inside the viewport clear of the fade, top=${top} bottom=${bottom}`);
+});
+
+test("a stem already inside the viewport is not scrolled when it takes focus", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const tree = h.draw({ type: Card, props: queueProps(h) });
+  const view = viewportCard({ scrollTop: 0, rows: { F: [250, 300] }, stem: [40, 84] });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  assert.deepEqual(view.focused, [["option-question-stem", { preventScroll: true }]]);
+  assert.equal(view.scroller.scrollTop, 0, "a visible stem stays where the reader left the card");
 });
 
 test("a queue card focuses a recommended option that is already in view without scrolling", async t => {
@@ -307,7 +340,11 @@ function queueCardProbe(q) {
       };
       return [`[data-testid="${id}"]`, element];
     }));
-    const stem = { focus: options => focused.push([title, "option-question-stem", options]) };
+    const stem = {
+      focus: options => focused.push([title, "option-question-stem", options]),
+      closest: selector => selector === '[data-testid="answer-queue-card-scroll"]' ? scroller : null,
+      getBoundingClientRect: () => ({ top: 40, bottom: 84, left: 0, right: 300 }),
+    };
     q.one("option-card", tree).props.ref({
       ownerDocument: { visibilityState: "visible", activeElement: null },
       querySelector: selector => selector === '[data-testid="answer-queue-card-scroll"]' ? scroller

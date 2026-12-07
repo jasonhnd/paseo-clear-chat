@@ -844,3 +844,20 @@ test("a change recorded in a worktree replaces the answer it names in the checko
     "one repository is one project, so the change hides the checkout's answer");
   assert.equal(selection.matched, 1);
 });
+
+test("a change recorded in a worktree replaces an answer recorded there when the checkout asks", () => {
+  // The real scan writes one directory string per conversation: an answer and its later
+  // change both carry the worktree directory when the agent worked there, while the main
+  // checkout asks by repository root. Both lookup maps in `supersededRows` must see those
+  // rows, not only the loop that builds the final list.
+  const worktreeAnswer = row({ at: NOW - 2 * DAY, project: WORKTREE_PROJECT, projectRoot: PROJECT, key: "key-b", letter: "A", optionText: "Fly.io" });
+  const worktreeChange = row({
+    at: NOW - DAY, project: WORKTREE_PROJECT, projectRoot: PROJECT, key: "key-c", letter: "B", optionText: "Render",
+    supersedes: "key-b", changedFrom: { letter: "A", at: NOW - 2 * DAY },
+  });
+  const selection = shared.selectProjectDecisions([worktreeAnswer, worktreeChange], { project: PROJECT, now: NOW });
+  assert.deepEqual(selection.items.map(item => item.letter), ["B"],
+    "the change hides the answer it names even though both rows carry the worktree directory");
+  assert.equal(selection.matched, 1);
+  assert.equal(selection.totalForProject, 1);
+});
