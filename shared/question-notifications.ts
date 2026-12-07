@@ -58,8 +58,10 @@
  *    initialises it), and the projections carry it unchanged (`agent-projections.ts:95` for
  *    a live agent, `:293` and `:316` for a stored one).
  *    A conversation whose last user message is null or at or before the install instant is
- *    old unless rule 14 watched the wait appear. Rule 14 also stops a moved
- *    `lastUserMessageAt` from re-announcing the same waiting reply.
+ *    old unless rule 14 watched the wait appear. Once a conversation has a rule 14 marker, a
+ *    moved `lastUserMessageAt` does not re-announce the same waiting reply; the first scan
+ *    after an upgrade from a file without markers still follows rule 3 and can repeat one
+ *    reply that was already announced if its stamp moved before the upgrade.
  *
  * 4. Once per reply, across restarts. A reply's identity is `agentId`, a hash of the reply
  *    text and the directory's `lastUserMessageAt` in milliseconds (the word `null` when the
@@ -292,9 +294,12 @@
  *     recorded as seen instead of announcing the same wait. `preferences.questionNotifyWithoutUserMessage` (on unless
  *     stored off) gates this rule only. Off keeps the earlier behaviour, and a wait recorded
  *     while it was off is not replayed when it is turned back on. Markers live in the same
- *     state file as rule 4's identities, are bounded by the same 500-entry limit, and the
- *     least recently scanned marker is dropped first. A read that failed, hit its cap, or was
- *     left unchecked changes no marker.
+ *     state file as rule 4's identities; each set is bounded at 500 entries, and the least
+ *     recently scanned marker is dropped first. A read that failed, hit its cap, or was left
+ *     unchecked changes no marker. A conversation's first scan after an upgrade from a file
+ *     without markers has no marker: it follows rules 3 and 4, so a reply that was already
+ *     announced can be announced once more if another plugin moved its stamp before the
+ *     upgrade. That scan records the marker; later scans keep the same wait quiet.
  */
 
 /** One scan about every minute (rule 10). */

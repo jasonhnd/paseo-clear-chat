@@ -320,8 +320,10 @@ async function readProjectNames(
   paseo: PaseoApi,
   rows: readonly QuestionNotificationRow[],
   timers: QuestionNotificationTimers,
-  onFailure: (message: string, error?: unknown) => void,
+  timeoutMs: number,
+  onFailure: (kind: "error" | "timeout", message: string, error?: unknown) => void,
 ): Promise<Map<string, string>> {
+  if (timeoutMs <= 0) return new Map();
   const ids = new Set<string>();
   for (const row of rows) {
     const id = typeof row.workspaceId === "string" ? row.workspaceId.trim() : "";
@@ -332,17 +334,18 @@ async function readProjectNames(
   if (!workspaces || typeof workspaces.list !== "function") return new Map();
   let result: Awaited<ReturnType<typeof workspaces.list>> | null;
   try {
-    result = await withinDeadline(workspaces.list(), timers, PROJECT_NAME_TIMEOUT_MS);
+    result = await withinDeadline(workspaces.list(), timers, timeoutMs);
   } catch (error) {
-    onFailure("could not read the conversation's project name for a question notification", error);
+    onFailure("error", "could not read the conversation's project name for a question notification", error);
     return new Map();
   }
   if (result === null) {
-    onFailure("the workspace directory did not answer in time for a question notification's project name");
+    onFailure("timeout", "the workspace directory did not answer in time for a question notification's project name");
     return new Map();
   }
   const names = new Map<string, string>();
-  for (const entry of result.entries ?? []) {
+  const entries = Array.isArray(result.entries) ? result.entries : [];
+  for (const entry of entries) {
     if (!entry || typeof entry.id !== "string" || !ids.has(entry.id)) continue;
     const name = typeof entry.projectDisplayName === "string"
       ? entry.projectDisplayName.replace(/\s+/g, " ").trim()
@@ -418,8 +421,9 @@ export function createQuestionNotifications(
   let triggerTimer: unknown = null;
   /** The agent whose turn asked for the next scan, when exactly one turn was coalesced. */
   let triggerAgentId: string | undefined;
-  /** Rule 14: a broken workspace directory is logged once, not on every scan. */
-  let projectNameFailureLogged = false;
+  /** Rule 14: a broken workspace directory is logged once per failure kind, not every scan. */
+  let projectNameErrorLogged = false;
+  let projectNameTimeoutLogged = false;
 
   const ensureStateLoaded = async (): Promise<void> => {
     if (stateLoaded === null) stateLoaded = state.load();
@@ -440,10 +444,15 @@ export function createQuestionNotifications(
     state.forget(row);
   };
 
-  /** Rule 14: one log line for a project-name failure; a broken list must not spam the log. */
-  const logProjectNameFailure = (message: string, error?: unknown): void => {
-    if (projectNameFailureLogged) return;
-    projectNameFailureLogged = true;
+  /** Rule 14: one log line per failure kind; a broken list must not spam the log. */
+  const logProjectNameFailure = (kind: "error" | "timeout", message: string, error?: unknown): void => {
+    if (kind === "timeout") {
+      if (projectNameTimeoutLogged) return;
+      projectNameTimeoutLogged = true;
+    } else {
+      if (projectNameErrorLogged) return;
+      projectNameErrorLogged = true;
+    }
     log(message, error);
   };
 
@@ -680,6 +689,9 @@ export function createQuestionNotifications(
     if (!settings) return { status: "settings", waiting: 0, fresh: 0 };
     if (!settings.enabled) return { status: "disabled", waiting: 0, fresh: 0 };
     await ensureStateLoaded();
+    // Rule 14: the project-name read shares the scan's read budget instead of adding its own
+    // wait on top of it.
+    const scanStartedAt = now();
     const result = await scanUnansweredQuestions({
       paseo,
       now,
@@ -791,9 +803,17 @@ export function createQuestionNotifications(
       return false;
     });
     // Rule 14: the project name is decoration for the title; read it once for this scan's
-    // fresh rows. A failure leaves the title's conversation-name fallback intact.
+    // fresh rows, inside whatever is left of the scan's read budget. A failure leaves the
+    // title's conversation-name fallback intact.
     if (fresh.length > 0) {
-      const names = await readProjectNames(paseo, fresh, timers, logProjectNameFailure);
+      const remainingBudgetMs = Math.max(0, budgetMs - Math.max(0, now() - scanStartedAt));
+      const names = await readProjectNames(
+        paseo,
+        fresh,
+        timers,
+        Math.min(PROJECT_NAME_TIMEOUT_MS, remainingBudgetMs),
+        logProjectNameFailure,
+      );
       for (const row of fresh) {
         const id = typeof row.workspaceId === "string" ? row.workspaceId.trim() : "";
         row.projectName = id ? names.get(id) ?? null : null;

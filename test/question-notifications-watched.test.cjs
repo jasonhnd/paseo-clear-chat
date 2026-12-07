@@ -4,6 +4,7 @@ const os = require("node:os");
 const { join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -112,6 +113,7 @@ function fakePaseo(entries, pages, workspaceEntries = []) {
     paseo.workspaces = {
       async list() {
         calls.workspaces += 1;
+        if (workspaceEntries === "hang") return new Promise(() => {});
         if (workspaceEntries instanceof Error) throw workspaceEntries;
         return { entries: workspaceEntries, pageInfo: { hasMore: false, nextCursor: null } };
       },
@@ -403,6 +405,7 @@ test("project: a name that cannot be read falls back to the conversation title",
       workspaceEntries: [{ id: "wks-1", projectDisplayName: "   ", name: "wks-1" }],
     },
     { name: "a host without the workspaces API", workspaceEntries: false },
+    { name: "a workspace list that is not an array", workspaceEntries: 42 },
   ];
   for (const testCase of cases) {
     const when = clock(START + 10 * MINUTE);
@@ -455,6 +458,89 @@ test("project: a cut title keeps the project name", () => {
   assert.equal(huge.title.includes("Nightly check"), false);
 });
 
+test("project: a stalled name lookup falls back after two seconds without the project name", async () => {
+  const clock = createVirtualClock(START + 10 * MINUTE);
+  const entries = [
+    conversation("agent-a", {
+      title: "Nightly check",
+      workspaceId: "wks-1",
+      lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+    }),
+    conversation("agent-b", {
+      title: "Nightly check",
+      workspaceId: "wks-1",
+      lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+    }),
+  ];
+  const pages = new Map([
+    ["agent-a", () => clock.read(10, tail([assistantRow(SINGLE, START + 9 * MINUTE)]))],
+    ["agent-b", tail([])],
+  ]);
+  const paseo = fakePaseo(entries, pages, "hang");
+  const { instance, sent, logs } = service(paseo, {
+    now: clock.now, startedAt: START, timers: clock, budgetMs: 4_000,
+  });
+
+  const firstStart = clock.now();
+  const first = await clock.drive(instance.runOnce());
+  assert.equal(first.status, "sent");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "Questions waiting in “Nightly check”",
+    "a name that never answers leaves the conversation title");
+  assert.equal(paseo.calls.workspaces, 1, "the name lookup was attempted");
+  const firstElapsed = clock.now() - firstStart;
+  assert.ok(firstElapsed >= 2_000 && firstElapsed <= 2_100,
+    `the name lookup waits at most two seconds when the scan budget allows it (${firstElapsed} ms)`);
+  assert.equal(logs.filter(([message]) => /did not answer in time/.test(message)).length, 1);
+
+  // A second fresh conversation in a later scan times out again; the failure kind is logged once.
+  pages.set("agent-b", () => clock.read(10, tail([assistantRow(SINGLE, START + 9 * MINUTE)])));
+  clock.advance(MINUTE);
+  const second = await clock.drive(instance.runOnce());
+  assert.equal(second.status, "sent");
+  assert.equal(sent.length, 2);
+  assert.equal(logs.filter(([message]) => /did not answer in time/.test(message)).length, 1,
+    "the timeout is logged once, not on every scan");
+});
+
+test("project: the name lookup never outlives the scan budget", async () => {
+  const clock = createVirtualClock(START + 10 * MINUTE);
+  const entries = [];
+  const pages = new Map();
+  // Twelve quiet conversations occupy three 900 ms read waves; the waiting conversation is the
+  // thirteenth candidate, read in the fourth wave. The name lookup then gets only the remaining
+  // 400 ms of the four-second budget.
+  for (let index = 0; index < 12; index += 1) {
+    const id = `quiet-${String(index).padStart(2, "0")}`;
+    entries.push(conversation(id, {
+      updatedAt: new Date(START + 9 * MINUTE + index * 100).toISOString(),
+      lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+    }));
+    pages.set(id, () => clock.read(900, tail([])));
+  }
+  entries.push(conversation("agent-waiting", {
+    title: "Nightly check",
+    workspaceId: "wks-1",
+    updatedAt: new Date(START + 1 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+  }));
+  pages.set("agent-waiting", () => clock.read(900, tail([assistantRow(SINGLE, START + 9 * MINUTE)])));
+
+  const paseo = fakePaseo(entries, pages, "hang");
+  const { instance, sent, logs } = service(paseo, {
+    now: clock.now, startedAt: START, timers: clock, budgetMs: 4_000,
+  });
+  const started = clock.now();
+  const result = await clock.drive(instance.runOnce());
+  const elapsed = clock.now() - started;
+  assert.equal(result.status, "sent");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "Questions waiting in “Nightly check”");
+  assert.equal(paseo.calls.workspaces, 1);
+  assert.ok(elapsed <= 4_000, `the scan took ${elapsed} ms, past the 4000 ms budget`);
+  assert.equal(logs.filter(([message]) => /did not answer in time/.test(message)).length, 1);
+});
+
 // ---------------------------------------------------------------------------
 // The state file's waiting markers.
 // ---------------------------------------------------------------------------
@@ -467,9 +553,11 @@ test("state: waiting markers are bounded and evicted least recently scanned firs
   state.observe("c", { replyFingerprint: null });
   assert.equal(state.observation("a").replyFingerprint, null);
   assert.equal(state.observation("b").replyFingerprint, "f-b");
+  assert.equal(state.waitingSize, 3);
 
   state.observe("d", { replyFingerprint: "f-d" });
   assert.equal(state.observation("a"), undefined, "the least recently scanned marker is dropped");
+  assert.equal(state.waitingSize, 3);
 
   // Reading one again makes it the newest, so the next insert drops the next-oldest one.
   state.observe("b", { replyFingerprint: "f-b" });
@@ -523,6 +611,128 @@ test("state: waiting markers survive a reload and an older version 2 file still 
   assert.equal(old.installedAt, START);
   assert.equal(old.has(rules.questionNotificationKey({ agentId: "agent-a", replyFingerprint: "f-a" })), true);
   assert.equal(old.observation("agent-a"), undefined, "no marker is invented for an old file");
+});
+
+// ---------------------------------------------------------------------------
+// Upgrade boundaries: an old file, a deleted file and a restart with markers.
+// ---------------------------------------------------------------------------
+
+/** Run one service scan and return the state file's parsed contents. */
+async function scanWithState(t, paseo, options) {
+  const file = options.stateFile ?? temporaryStateFile(t);
+  const run = service(paseo, { ...options, stateFile: file });
+  const result = await run.instance.runOnce();
+  await run.instance.flushState();
+  return { ...run, result, file };
+}
+
+test("upgrade: an old version 2 file without markers does not announce the waiting batch", async (t) => {
+  const when = clock(START + 10 * MINUTE);
+  const entries = ["agent-a", "agent-b", "agent-c"].map(id => conversation(id, {
+    updatedAt: new Date(START + 9 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+  }));
+  const pages = new Map(entries.map(({ agent }) => [
+    agent.id,
+    tail([assistantRow(SINGLE, START - 5 * MINUTE)]),
+  ]));
+  const paseo = fakePaseo(entries, pages);
+  const file = temporaryStateFile(t);
+
+  // A build before rule 14 already announced these replies and wrote their identities. It had
+  // no `waiting` array, so on the upgrade read no conversation has been observed yet.
+  const before = await scanWithState(t, paseo, { now: when.now, startedAt: START, stateFile: file });
+  assert.equal(before.result.status, "sent");
+  assert.equal(before.sent.length, 1, "the old build announced the batch once");
+  const oldDocument = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete oldDocument.waiting;
+  fs.writeFileSync(file, JSON.stringify(oldDocument), "utf8");
+
+  // The upgrade starts later; the same three replies are still waiting.
+  when.advance(2 * MINUTE);
+  const after = await scanWithState(t, paseo, { now: when.now, startedAt: when.value, stateFile: file });
+  assert.equal(after.result.status, "idle");
+  assert.equal(after.result.waiting, 3);
+  assert.equal(after.sent.length, 0, "an upgrade must not announce a waiting batch");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(stored.installedAt, START, "the upgrade keeps the original install instant");
+  assert.equal(stored.waiting.length, 3, "the first upgrade scan records the three observations");
+});
+
+test("upgrade: a deleted state file does not announce the waiting batch again", async (t) => {
+  const when = clock(START + 10 * MINUTE);
+  const entries = [conversation("agent-a", {
+    lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, START + 9 * MINUTE)])]]);
+  const paseo = fakePaseo(entries, pages);
+  const file = temporaryStateFile(t);
+
+  const first = await scanWithState(t, paseo, { now: when.now, startedAt: START, stateFile: file });
+  assert.equal(first.result.status, "sent");
+  assert.equal(first.sent.length, 1);
+  fs.rmSync(file);
+
+  // A lost file is a new install instant: every reply that is already waiting is old.
+  when.advance(2 * MINUTE);
+  const second = await scanWithState(t, paseo, { now: when.now, startedAt: when.value, stateFile: file });
+  assert.equal(second.result.status, "idle");
+  assert.equal(second.sent.length, 0, "a missing state file must not release a batch");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(stored.installedAt, when.value, "the new start becomes the install instant");
+});
+
+test("restart: a marker loaded from the file keeps a moved stamp from announcing the same wait", async (t) => {
+  const when = clock(START + 10 * MINUTE);
+  const entries = [quietConversation("agent-a")];
+  const pages = new Map([["agent-a", tail([])]]);
+  const paseo = fakePaseo(entries, pages);
+  const file = temporaryStateFile(t);
+
+  await scanWithState(t, paseo, { now: when.now, startedAt: START, stateFile: file });
+  pages.set("agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)]));
+  when.advance(MINUTE);
+  const sent = await scanWithState(t, paseo, { now: when.now, startedAt: START, stateFile: file });
+  assert.equal(sent.result.status, "sent");
+  assert.equal(sent.sent.length, 1);
+
+  // The daemon restarts. Before it starts, another plugin moves the directory stamp; the reply
+  // itself did not change, so the loaded marker must keep the wait quiet.
+  entries[0].agent.lastUserMessageAt = new Date(START + 15 * MINUTE).toISOString();
+  entries[0].agent.updatedAt = new Date(START + 15 * MINUTE).toISOString();
+  when.advance(2 * MINUTE);
+  const restarted = await scanWithState(t, paseo, { now: when.now, startedAt: when.value, stateFile: file });
+  assert.equal(restarted.result.status, "idle");
+  assert.equal(restarted.sent.length, 0, "the marker survives the restart and the moved stamp");
+});
+
+test("upgrade boundary: a moved stamp before the upgrade can repeat one already announced reply", async (t) => {
+  // This is the documented boundary of rule 14: an old file has identities but no markers, so
+  // the first upgrade scan falls back to the pre-rule identity rules. The guide states that a
+  // reply whose stamp another plugin moved before the upgrade can be announced once more. The
+  // test pins that boundary so a future change cannot widen or silently narrow it.
+  const when = clock(START + 10 * MINUTE);
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(START + 9 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])]]);
+  const paseo = fakePaseo(entries, pages);
+  const file = temporaryStateFile(t);
+
+  const before = await scanWithState(t, paseo, { now: when.now, startedAt: START, stateFile: file });
+  assert.equal(before.result.status, "sent");
+  assert.equal(before.sent.length, 1);
+  const oldDocument = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete oldDocument.waiting;
+  fs.writeFileSync(file, JSON.stringify(oldDocument), "utf8");
+
+  entries[0].agent.lastUserMessageAt = new Date(START + 15 * MINUTE).toISOString();
+  entries[0].agent.updatedAt = new Date(START + 15 * MINUTE).toISOString();
+  when.advance(2 * MINUTE);
+  const after = await scanWithState(t, paseo, { now: when.now, startedAt: when.value, stateFile: file });
+  assert.equal(after.result.status, "sent");
+  assert.equal(after.sent.length, 1, "the old identity set cannot recognise a moved stamp");
 });
 
 // ---------------------------------------------------------------------------
