@@ -173,3 +173,119 @@ test("a host can decline the conversation decision RPC and keep the existing han
   assert.ok(methods.includes("decisions.recall"));
   assert.ok(methods.includes("history.day"));
 });
+
+// --- "This project": the related decisions another conversation already made ---
+
+const { registerDecisionsForAgent } = load("server/decisions-for-agent.ts");
+
+/** Register only this contract, with an injected clock, so the 90-day window is pinnable. */
+function relatedHandlers(archive, nowMs = now) {
+  const handlers = new Map();
+  registerDecisionsForAgent({ handle(rpc, handle) { handlers.set(rpc.name, handle); } }, archive, { now: () => nowMs });
+  return handlers.get(contract.name);
+}
+
+const dbCard = { text: "测试数据要不要用同一个数据库？", options: [
+  { letter: "A", text: "要" }, { letter: "B", text: "不要" },
+] };
+const dbEarlier = { text: "数据库用哪个？", options: [
+  { letter: "A", text: "MySQL" }, { letter: "B", text: "Postgres" }, { letter: "C", text: "SQLite" },
+] };
+
+function relatedRecord(key, fields = {}) {
+  return record(key, {
+    agentId: "chat-api",
+    cardQuestion: dbEarlier,
+    letter: "B",
+    optionText: "Postgres",
+    ...fields,
+  });
+}
+
+function archiveOf(decisions) {
+  return { decisionRevision: 1, async readDecisions() { return { decisions, cacheError: false }; } };
+}
+
+test("the contract takes an optional project and its questions and rejects a blank project", () => {
+  const input = contract.input;
+  assert.deepEqual(input.parse({ agentId: "chat-a" }), { agentId: "chat-a" });
+  const withProject = input.parse({ agentId: "chat-a", project: "/work/shop", questions: [dbCard] });
+  assert.equal(withProject.project, "/work/shop");
+  assert.equal(withProject.questions.length, 1);
+  for (const bad of [{ project: "" }, { project: " " }, { project: 1 }, { questions: [] },
+    { questions: [{ text: "", options: dbCard.options }] },
+    { questions: [{ text: "Q", options: [{ letter: "A", text: "only" }] }] }]) {
+    assert.equal(input.safeParse({ agentId: "chat-a", ...bad }).success, false, JSON.stringify(bad));
+  }
+  assert.equal(input.safeParse({ agentId: "chat-a", questions: Array.from({ length: 51 }, () => dbCard) }).success, false);
+});
+
+test("another conversation's related decision travels with this conversation's own rows", async () => {
+  const lookup = relatedHandlers(archiveOf([
+    record("own", { cardQuestion: dbEarlier, optionText: "SQLite" }),
+    relatedRecord("api-db", { at: now - 1000 }),
+  ]));
+  const result = await lookup({ agentId: "chat-a", project: "first-project", questions: [dbCard] });
+  assert.deepEqual(result.decisions.map(row => row.key), ["own"]);
+  assert.equal(result.related.length, 1);
+  assert.deepEqual(result.related[0], {
+    at: now - 1000, agentId: "chat-api", title: "Chat", letter: "B", optionText: "Postgres",
+    questionText: "数据库用哪个？", options: dbEarlier.options,
+  });
+  assert.equal(result.relatedTotal, 1);
+  assert.deepEqual(contract.output.parse(result), result);
+});
+
+test("a read without a project or without questions keeps the old answer shape", async () => {
+  const lookup = relatedHandlers(archiveOf([record("own"), relatedRecord("api-db")]));
+  const plain = await lookup({ agentId: "chat-a" });
+  assert.deepEqual(Object.keys(plain).sort(), ["decisions"]);
+  const noQuestions = await lookup({ agentId: "chat-a", project: "first-project" });
+  assert.deepEqual(Object.keys(noQuestions).sort(), ["decisions"]);
+  const emptyQuestions = await lookup({ agentId: "chat-a", project: "first-project", questions: [] });
+  assert.deepEqual(Object.keys(emptyQuestions).sort(), ["decisions"]);
+});
+
+test("the daemon refuses another project, this conversation and the same question", async () => {
+  const lookup = relatedHandlers(archiveOf([
+    relatedRecord("other-project", { project: "second-project" }),
+    relatedRecord("no-project", { project: null }),
+    relatedRecord("same-chat", { agentId: "chat-a" }),
+    relatedRecord("same-question", { cardQuestion: dbCard }),
+    relatedRecord("unmatched", { unmatched: true }),
+    relatedRecord("kept"),
+  ]));
+  const result = await lookup({ agentId: "chat-a", project: "first-project", questions: [dbCard] });
+  assert.deepEqual(result.related.map(row => row.agentId), ["chat-api"]);
+  assert.equal(result.relatedTotal, 1);
+});
+
+test("the related line shows two rows, newest first, and counts the rest", async () => {
+  const lookup = relatedHandlers(archiveOf([
+    relatedRecord("first", { at: now - 3000, agentId: "chat-a-api" }),
+    relatedRecord("second", { at: now - 2000, agentId: "chat-b-api", cardQuestion: { text: "数据库能不能换？", options: [{ letter: "A", text: "能" }, { letter: "B", text: "不能" }] }, letter: "A", optionText: "能" }),
+    relatedRecord("third", { at: now - 1000, agentId: "chat-c-api", cardQuestion: { text: "数据库什么时候迁移？", options: [{ letter: "A", text: "今天" }, { letter: "B", text: "明天" }] }, letter: "A", optionText: "今天" }),
+  ]));
+  const result = await lookup({ agentId: "chat-a", project: "first-project", questions: [dbCard] });
+  assert.deepEqual(result.related.map(row => row.agentId), ["chat-c-api", "chat-b-api"]);
+  assert.equal(result.relatedTotal, 3);
+  assert.deepEqual(contract.output.parse(result), result);
+});
+
+test("a related decision older than the window, or dated in the future, never appears", async () => {
+  const day = 24 * 60 * 60 * 1000;
+  const lookup = relatedHandlers(archiveOf([
+    relatedRecord("old", { at: now - 91 * day }),
+    relatedRecord("boundary", { at: now - 90 * day }),
+    relatedRecord("future", { at: now + 1 }),
+  ]));
+  const result = await lookup({ agentId: "chat-a", project: "first-project", questions: [dbCard] });
+  assert.deepEqual(result.related.map(() => "kept"), ["kept"]);
+  assert.equal(result.relatedTotal, 1);
+});
+
+test("a failed ledger read still rejects and never reports an empty related line", async () => {
+  const lookup = relatedHandlers({ decisionRevision: 9, async readDecisions() { return { decisions: [], cacheError: true }; } });
+  await assert.rejects(() => lookup({ agentId: "chat-a", project: "first-project", questions: [dbCard] }));
+});
+

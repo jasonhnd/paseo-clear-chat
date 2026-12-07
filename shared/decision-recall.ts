@@ -157,6 +157,201 @@ export function findPreviousDecision(
   return best;
 }
 
+/**
+ * "This project already decided" for the answer card.
+ *
+ * A project runs several conversations at once. One of them may have answered a nearby
+ * question that this card's conversation never saw; the card shows that earlier decision as
+ * one grey line under "Decided here". This is the third scope beside "Decided here" (this
+ * conversation) and "Last time" (this exact question): same project, another conversation,
+ * a different but related question. The three never overlap.
+ *
+ * Matching rules (v1, text only, no model, no fuzzy score). A miss is better than a wrong
+ * match, so every rule below is a guard:
+ * 1. Project. The agent's `cwd` from the host snapshot, compared as an exact string, the same
+ *    rule as "Last time". The comparison is repeated here, on the daemon, so a caller cannot
+ *    leak another project's decisions by passing an over-broad set of rows. A row whose
+ *    project differs, or that has none, never matches.
+ * 2. Another conversation. `row.agentId` must differ from the card's `agentId`: a decision in
+ *    this conversation belongs to "Decided here", not here.
+ * 3. Different question. A row whose normalized question text equals one of the card's
+ *    questions is skipped, and so is a row that `isSameQuestion` accepts: the same question
+ *    belongs to "Last time", even when its options changed enough for that hint to stay
+ *    silent. Showing the same question in two blocks would be a duplicate, and showing a
+ *    same-titled question with other options as "related" would read as a contradiction.
+ * 4. Related by a strong shared term. Both sides are reduced to terms:
+ *    - Latin: a run of Latin letters and digits, lower-cased, with at least four Latin
+ *      letters (`Postgres`, `sqlite`, `pgbouncer`). A run in the stop list is dropped: common
+ *      question words (`what`, `which`, `should`, `please`…) tie unrelated questions together.
+ *    - Han: every three-character window of a run of Han characters (`数据库`, `迁移脚本`).
+ *      A window in the stop list is dropped: `要不要`, `是不是`, `有什么`, `为什么` and similar
+ *      carry no subject.
+ *    A term is compared only for exact equality, never for prefix or edit distance, so
+ *    `Postgres` and `PostgreSQL` do not tie. At least one term must be shared between the
+ *    card's question texts and options and the row's question text and options. Stop lists
+ *    are deliberately short and literal; a miss only hides a line.
+ * 5. Window. A row counts only inside `[now - 90 days, now]`, the same span "Last time" uses.
+ *    The clock is injected, so tests pin it.
+ * 6. Showable rows only. A row must not be `unmatched`, must carry a card question with a
+ *    non-empty title, and must carry an option text; there is nothing truthful to show
+ *    otherwise.
+ * 7. At most two, newest first. The same earlier question answered twice in one conversation
+ *    counts once, at its latest answer: a change of mind must not fill both slots. `total`
+ *    counts every distinct related decision so the line can say how many it left out.
+ *
+ * Known limits, kept on purpose:
+ * - Matching is by text, not meaning: `Deploy where?` and `Where to deploy?` share no term.
+ * - Latin terms of three letters or fewer never tie (`sql`, `api`), and a proper noun written
+ *   two ways (`Postgres` / `PostgreSQL`) does not tie.
+ * - A Han window needs three characters, so a two-character subject (`缓存`) never ties.
+ * - A Japanese subject written only in katakana (`データベース`) never ties; only kanji runs
+ *   and Latin words count.
+ * - Records written before the ledger carried a project or question text never appear; they
+ *   are indistinguishable from unrelated ones.
+ * - The ledger is written by a background scan, so an answer sent a moment ago may be missing.
+ */
+
+/** A decision related to the card's questions: another conversation, same project. */
+export interface RelatedQuery {
+  project: string;
+  /** The card's conversation; its own decisions are "Decided here". */
+  agentId: string;
+  /** Every question on the card, as shown. */
+  questions: ReadonlyArray<RecallQuestionView>;
+}
+
+/** How many related decisions one card shows before it says how many more exist. */
+export const RELATED_DECISION_LIMIT = 2;
+
+/** Latin words common enough in questions that they tie unrelated ones; never a reason to show. */
+const LATIN_STOP = new Set([
+  "about", "after", "again", "all", "also", "and", "answer", "any", "are", "before", "both",
+  "can", "choose", "could", "does", "each", "either", "else", "from", "have", "here", "into",
+  "just", "like", "make", "many", "more", "most", "much", "must", "need", "only", "option",
+  "options", "other", "pick", "please", "question", "reply", "same", "select", "should",
+  "some", "such", "than", "that", "the", "their", "then", "there", "these", "they", "this",
+  "those", "want", "what", "when", "where", "which", "will", "with", "would", "your", "yours",
+]);
+
+/** Han windows that are question grammar rather than a subject; never a reason to show. */
+const HAN_STOP = new Set([
+  "要不要", "是不是", "有没有", "有什么", "什么样", "为什么", "哪一个", "怎么办", "可不可以",
+  "好不好", "行不行", "能不能", "会不会", "对不对", "怎么样", "哪些", "这些", "那些",
+]);
+
+/** Every strong term of one text, namespaced so a Latin word never equals a Han window. */
+export function strongTerms(text: string | null | undefined): Set<string> {
+  const terms = new Set<string>();
+  if (typeof text !== "string" || !text) return terms;
+  const folded = text.normalize("NFKC").toLowerCase();
+  for (const match of folded.matchAll(/[\p{Script=Latin}\p{N}]+/gu)) {
+    const token = match[0];
+    const letters = token.match(/[a-z]/g)?.length ?? 0;
+    if (letters < 4 || LATIN_STOP.has(token)) continue;
+    terms.add(`l:${token}`);
+  }
+  for (const match of folded.matchAll(/\p{Script=Han}+/gu)) {
+    const run = match[0];
+    for (let index = 0; index + 3 <= run.length; index += 1) {
+      const term = run.slice(index, index + 3);
+      if (HAN_STOP.has(term)) continue;
+      terms.add(`h:${term}`);
+    }
+  }
+  return terms;
+}
+
+/** Every strong term of a question: its title and every option's own text. */
+export function relatedTerms(question: RecallQuestionView): Set<string> {
+  const terms = strongTerms(question.text);
+  for (const option of question.options) {
+    for (const term of strongTerms(option.text)) terms.add(term);
+  }
+  return terms;
+}
+
+export interface RelatedDecisions {
+  /** At most `RELATED_DECISION_LIMIT` rows, newest first. */
+  items: RecallDecisionRow[];
+  /** Every distinct related decision, including the ones the limit left out. */
+  total: number;
+}
+
+const NO_RELATED: RelatedDecisions = { items: [], total: 0 };
+
+/** The earlier project decisions worth one line on this card, and how many exist. */
+export function findRelatedProjectDecisions(
+  rows: Iterable<RecallDecisionRow>,
+  query: RelatedQuery,
+  window: RecallWindow,
+): RelatedDecisions {
+  const span = window.windowMs ?? RECALL_WINDOW_MS;
+  const oldest = window.now - span;
+  const cardTerms = new Set<string>();
+  for (const question of query.questions) {
+    for (const term of relatedTerms(question)) cardTerms.add(term);
+  }
+  // No term means no relationship this version can prove; ask nothing.
+  if (cardTerms.size === 0) return NO_RELATED;
+  const cardTexts = new Set(query.questions.map(question => normalizeRecallText(question.text)));
+  const candidates: RecallDecisionRow[] = [];
+  for (const row of rows) {
+    if (row.project !== query.project) continue;
+    if (!row.agentId || row.agentId === query.agentId) continue;
+    if (row.unmatched === true) continue;
+    if (!row.cardQuestion || !row.optionText) continue;
+    if (!Number.isFinite(row.at) || row.at > window.now || row.at < oldest) continue;
+    const text = normalizeRecallText(row.cardQuestion.text);
+    if (!text || cardTexts.has(text)) continue;
+    if (query.questions.some(question => isSameQuestion(row.cardQuestion!, question))) continue;
+    let related = false;
+    for (const term of relatedTerms(row.cardQuestion)) {
+      if (cardTerms.has(term)) { related = true; break; }
+    }
+    if (related) candidates.push(row);
+  }
+  candidates.sort((left, right) => right.at - left.at);
+  // One earlier question counts once; a later answer to the same one replaces the older line.
+  const seen = new Set<string>();
+  const distinct: RecallDecisionRow[] = [];
+  for (const row of candidates) {
+    const key = `${row.agentId}\u0000${normalizeRecallText(row.cardQuestion!.text)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    distinct.push(row);
+  }
+  return { items: distinct.slice(0, RELATED_DECISION_LIMIT), total: distinct.length };
+}
+
+/** One related decision as the card receives it. */
+export interface RelatedDecision {
+  at: number;
+  agentId: string;
+  title: string | null;
+  letter: string;
+  letters?: string[];
+  optionText: string;
+  questionText: string;
+  options: Array<{ letter: string; text: string }>;
+}
+
+/** The card's copy of one related row, or null when the row has nothing truthful to show. */
+export function relatedDecisionOf(row: RecallDecisionRow): RelatedDecision | null {
+  if (!row.cardQuestion || !row.optionText) return null;
+  const questionText = row.cardQuestion.text.trim();
+  if (!questionText) return null;
+  return {
+    at: row.at,
+    agentId: row.agentId,
+    title: row.title,
+    letter: row.letter,
+    ...(row.letters ? { letters: row.letters } : {}),
+    optionText: row.optionText,
+    questionText,
+    options: row.cardQuestion.options.map(option => ({ letter: option.letter, text: option.text })),
+  };
+}
+
 /** One option as the card sends it. Letters stay the card's own A-H; they are never compared. */
 export const recallOptionSchema = z.object({
   letter: z.string().regex(/^[A-Z]$/),
@@ -165,6 +360,21 @@ export const recallOptionSchema = z.object({
 
 export const recallQuestionSchema = z.object({
   text: z.string().min(1),
+  options: z.array(recallOptionSchema).min(2).max(26),
+});
+
+/**
+ * One "this project decided" row as the card receives it. The options travel with it so the
+ * expanded line can show what the earlier card offered, never only its answer.
+ */
+export const relatedDecisionSchema = z.object({
+  at: z.number().finite(),
+  agentId: z.string().min(1),
+  title: z.string().nullable(),
+  letter: z.string().min(1).max(1),
+  letters: z.array(z.string().regex(/^[A-Z]$/)).min(2).max(26).optional(),
+  optionText: z.string().min(1),
+  questionText: z.string().min(1),
   options: z.array(recallOptionSchema).min(2).max(26),
 });
 

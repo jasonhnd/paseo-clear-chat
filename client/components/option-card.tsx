@@ -19,6 +19,7 @@ import { mapRecalledLetters, normalizeRecallText } from "../../shared/decision-r
 import { pinnedOptionKey } from "../../shared/pinned-option";
 import { useDecisionsForAgent } from "../decisions-for-agent";
 import { ConversationDecisions } from "./conversation-decisions";
+import { ProjectDecisions } from "./project-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
 import { answerCardText, choiceLetters, questionNumber } from "../option-questions";
 import type { OptionQuestion, OptionQuestionDisplayPart, OptionQuestionDisplayText } from "../../shared/option-questions";
@@ -205,6 +206,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const runningBlocked = !queue && status === "running" && !queueing;
   useEffect(() => { if (!queue) noteComposerAnswerStatus(agentId, status); }, [agentId, status, !!queue]);
   const [openDecisionsCard, setOpenDecisionsCard] = useState<string | null>(null);
+  const [openProjectDecisionsCard, setOpenProjectDecisionsCard] = useState<string | null>(null);
   const [openReplyCard, setOpenReplyCard] = useState<ReplyViewerState | null>(null);
   const [openTurnDetails, setOpenTurnDetails] = useState<string | null>(null);
   const [turnCopyFailed, setTurnCopyFailed] = useState(false);
@@ -235,21 +237,40 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => {
     if (cardVisible) recheckUnconfirmedQueuedAnswer(agentId, at);
   }, [agentId, at, cardVisible, restoredQueue]);
-  const conversationDecisions = useDecisionsForAgent(cardVisible ? agentId : null, at, agentActivity?.lastActivityAt ?? null);
+  // The project identity is the agent's working directory from the host snapshot (`cwd`).
+  // A conversation whose snapshot has none never asks for a previous decision.
+  const project = useAgent(agentId, agent => agent.cwd) ?? null;
+  // Both grey lines come from one read: this conversation's decisions, and (when the project
+  // and the questions are known) what this project decided in other conversations.
+  const conversationDecisions = useDecisionsForAgent(
+    cardVisible ? agentId : null,
+    at,
+    agentActivity?.lastActivityAt ?? null,
+    project,
+    session?.set.questions ?? null,
+  );
   const showContext = context !== null && preferences.showAnswerContext !== false;
   // The viewer follows the stored reply text alone. The Answer queue can show a card
   // without a cached context block, and hiding the context lines must not hide the entry.
   const replyAvailable = (session?.replyText ?? "").trim().length > 0;
   // The queue screen keeps its own footer and header; the conversation line belongs to the card.
-  const showConversationDecisions = cardVisible && !queue && showContext && conversationDecisions !== null && conversationDecisions.length > 0;
+  const showConversationDecisions = cardVisible && !queue && showContext
+    && conversationDecisions !== null && conversationDecisions.decisions.length > 0;
+  // "This project" sits under "Decided here" and takes the same switch. Its first version has
+  // no setting of its own, and it never depends on the "Last time" switch.
+  const relatedDecisions = conversationDecisions?.related ?? [];
+  const relatedTotal = conversationDecisions?.relatedTotal ?? relatedDecisions.length;
+  const showProjectDecisions = cardVisible && !queue && showContext && relatedDecisions.length > 0;
   const cardKey = focusCardKey(agentId, at);
   const replyIdentity = session?.set ?? null;
   replyViewer.current = openReplyCard;
   const decisionsOpen = showConversationDecisions && openDecisionsCard === cardKey;
+  const projectDecisionsOpen = showProjectDecisions && openProjectDecisionsCard === cardKey;
   const replyOpen = openReplyCard !== null && openReplyCard.card === cardKey && openReplyCard.reply === replyIdentity;
   // Do not carry an open modal across cards, let it reopen after its toggle disappears,
   // or keep it showing when the same turn publishes a different reply.
   if (openDecisionsCard !== null && !decisionsOpen) setOpenDecisionsCard(null);
+  if (openProjectDecisionsCard !== null && !projectDecisionsOpen) setOpenProjectDecisionsCard(null);
   if (openReplyCard !== null && (!cardVisible || !replyAvailable || !replyOpen)) {
     if (replyFocusTimer.current !== null) { clearTimeout(replyFocusTimer.current); replyFocusTimer.current = null; }
     setOpenReplyCard(null);
@@ -285,10 +306,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       lastActivityAt: lastActivityTime(agentActivity?.lastActivityAt),
     });
   }, [agentId, at, showAnswerReceipt, receiptSession?.sendState, receiptSession?.sentAt, status, agentActivity?.lastActivityAt]);
-  // The project identity is the agent's working directory from the host snapshot (`cwd`).
-  // A conversation whose snapshot has none never asks for a previous decision.
-  const project = useAgent(agentId, agent => agent.cwd) ?? null;
   // One request per card open, carrying every question; a redraw reuses the cached answer.
+  // `project` was read above, beside the conversation read.
   const previousDecisions = useLastDecisions(
     session && preferences.showLastDecision !== false && project
       ? {
@@ -897,7 +916,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const holdSeconds = holding ? Math.min(SEND_HOLD_MS / 1000, Math.max(0, sendHoldRemaining(agentId, at, now) ?? 0)) : 0;
   const sendHoldEnabled = preferences.sendHold !== false;
   const showIntro = !queue && !postSend && !readOnly && !queued && areEnhancerPreferencesReady() && preferences.cardIntroSeen === false
-    && conversationDecisions?.length === 0;
+    && conversationDecisions?.decisions.length === 0;
   const showChecking = session.sendState === "sending" && session.restoredSendCheck === true;
   const showUnconfirmed = session.sendUnconfirmed === true && !holding && !readOnly && !session.sending && session.sendState !== "sending";
   const showInterrupted = session.interruptedSend && !session.sendUnconfirmed && !holding && !readOnly && !queued && !session.sending && session.sendState !== "sending";
@@ -1322,7 +1341,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     }
   };
   const handleCustomKey = (event: KeyboardEvent) => {
-    if (replyOpen || decisionsOpen || pickerOpen || turnOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+    if (replyOpen || decisionsOpen || projectDecisionsOpen || pickerOpen || turnOpen || disabled || event.defaultPrevented || event.key !== "Enter" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
     const current = getOptionSessionAt(agentId, at);
     if (current?.at !== at || current.activeQuestion !== index || !current.customOpen[index] || current.readOnly || current.sending) return;
     event.preventDefault(); event.stopPropagation();
@@ -1332,8 +1351,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const keyboardProps = Platform.OS === "web" ? {
     ref: (node: View | null) => { root.current = node as unknown as HTMLElement | null; },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
-      // The reply viewer, the turn panel, the question picker and the decisions popover own their keys while open.
-      if (replyOpen || decisionsOpen || pickerOpen || turnOpen) return;
+      // The reply viewer, the turn panel, the question picker and the decisions popovers own
+      // their keys while open.
+      if (replyOpen || decisionsOpen || projectDecisionsOpen || pickerOpen || turnOpen) return;
       // A pending dismissal owns Escape anywhere in the card, not only on the confirmation row.
       // A child that already handled the key, or an input-method composition, keeps it.
       if (dismissConfirmOpen && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
@@ -1893,13 +1913,24 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {replyAvailable ? replyButton : null}
           {showConversationDecisions ? <ConversationDecisions
             key={cardKey}
-            decisions={conversationDecisions}
+            decisions={conversationDecisions.decisions}
             tokens={tokens}
             compact={compact}
             open={decisionsOpen}
             onOpenChange={open => setOpenDecisionsCard(open ? cardKey : null)}
             focusProps={focusProps("option-decisions-toggle")}
             focusStyle={focusStyle("option-decisions-toggle")}
+          /> : null}
+          {showProjectDecisions ? <ProjectDecisions
+            key={`project-${cardKey}`}
+            decisions={relatedDecisions}
+            total={relatedTotal}
+            tokens={tokens}
+            compact={compact}
+            open={projectDecisionsOpen}
+            onOpenChange={open => setOpenProjectDecisionsCard(open ? cardKey : null)}
+            focusProps={focusProps("option-project-decisions-toggle")}
+            focusStyle={focusStyle("option-project-decisions-toggle")}
           /> : null}
         </View> : null}
         {!showContext && replyAvailable ? <View testID="option-reply-entry">{replyButton}</View> : null}

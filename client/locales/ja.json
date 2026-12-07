@@ -304,6 +304,12 @@
       "filter": "決めたことを絞り込む",
       "noMatches": "一致する決定はありません",
       "unknownQuestion": "質問を確認できません"
+    },
+    "projectDecisions": {
+      "title": "このプロジェクトで決めたこと",
+      "summary": "このプロジェクトの決定：{{items}}",
+      "open": "このプロジェクトの決定を見る",
+      "more": "他に{{count}}件"
     }
   },
   "answerStyle": {

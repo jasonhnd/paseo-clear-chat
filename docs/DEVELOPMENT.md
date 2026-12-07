@@ -166,6 +166,8 @@ Known limits: the ledger is filled by a background scan, so an answer sent a mom
 
 `decisions.for-agent` reads the same archived snapshot as `decisions.recall` without scanning a timeline or writing a file. Paseo's SDK requires lowercase RPC names. The lookup filters by exact conversation ID and returns at most the newest 50 eligible rows. It skips unresolved bare letters with question number zero before applying the limit. An answer that names a question still counts when its original card is unavailable. The archive treats a stored record without a conversation ID as a shard error. Any month read error suppresses the entire line because a partial list could be mistaken for the whole history. A card reads on open and on new conversation activity. Newly answered questions are available once the existing archive runs have recorded them.
 
+The same read also answers the **This project** line. The card sends its `cwd` project and its own questions with the request; the daemon matches them against the same rows and returns at most two related decisions plus a total. Relatedness is `strongTerms` in `shared/decision-recall.ts`: Latin runs of at least four letters and every three-character Han window, minus a short stop list of question grammar (`what`, `should`, `要不要`, `为什么`…). A row is skipped when it belongs to this conversation, when its normalized question equals one of the card's questions or `isSameQuestion` accepts it, when it is `unmatched`, when it has no question or option text, or when it falls outside the 90-day window. The same earlier question answered twice counts once, at its latest answer. When the request carries no project or no questions, the daemon omits the related fields and the answer keeps the old shape. `findRelatedProjectDecisions` compares the project itself, so a caller cannot leak another project's rows. The card hides the line with `showAnswerContext` alone: it does not depend on the `Last time` switch, and there is no new setting.
+
 The context area gets one line for up to three short choices and a count of the rest. Pressing it opens a host modal with a scrolling list of dates, questions and choices, without taking space from the question body. On a compact layout the line grows to the host's 44-point touch height. If the line disappears, the list closes and stops blocking answer shortcuts. The line belongs to the context area, so turning the context switch off hides it. No rows or an unavailable RPC leave the card unchanged.
 
 The filter above the list checks for a substring in each loaded decision's question or chosen option text using `normalizeRecallText`. A query needs two characters after trimming and after normalization. The filter starts empty each time the list opens and does not make a new request or change how the "last time" hint matches. Decision rows remain display only.
@@ -198,6 +200,8 @@ clear-chat/
   client/preferences.ts
   client/components/option-card.tsx
   client/components/last-decision-hint.tsx
+  client/components/conversation-decisions.tsx  # the "Decided here" line and its modal
+  client/components/project-decisions.tsx       # the "This project" line and its modal
   client/components/answer-pill-content.tsx
   client/my-messages-decision-week.ts          # one week of decisions, one day read per day
   client/components/my-messages-decision-week.tsx
