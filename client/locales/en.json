@@ -326,6 +326,12 @@
       "filter": "Filter decisions",
       "noMatches": "No matching decisions",
       "unknownQuestion": "Question unavailable"
+    },
+    "projectDecisions": {
+      "title": "Decided in this project",
+      "summary": "This project: {{items}}",
+      "open": "View decisions from this project",
+      "more": "{{count}} more"
     }
   },
   "answerStyle": {

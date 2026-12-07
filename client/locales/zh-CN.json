@@ -326,6 +326,12 @@
       "filter": "筛选决定",
       "noMatches": "没有匹配的决定",
       "unknownQuestion": "原题不可用"
+    },
+    "projectDecisions": {
+      "title": "本项目定过",
+      "summary": "本项目定过：{{items}}",
+      "open": "查看本项目定过的事",
+      "more": "还有 {{count}} 条"
     }
   },
   "answerStyle": {

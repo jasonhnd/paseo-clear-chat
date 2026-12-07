@@ -227,3 +227,151 @@ test("an unreadable ledger answers no match and never throws", async () => {
   const empty = await corrupt(query());
   assert.deepEqual(empty.matches, []);
 });
+
+// --- "This project": another conversation, same project, a related but different question ---
+
+// The design's own example: the Han subject 数据库 and the product names in the options.
+const dbCard = question("测试数据要不要用同一个数据库？", ["要，用 Postgres", "不要，用 SQLite"]);
+const dbEarlier = question("数据库用哪个？", ["MySQL", "Postgres", "SQLite"]);
+
+function related(overrides = {}) {
+  return { project: "/work/project", agentId: "talk-now", questions: [dbCard], ...overrides };
+}
+
+test("a shared Han subject plus a shared product name tie two different questions in one project", () => {
+  const earlier = row({ agentId: "talk-api", cardQuestion: dbEarlier, letter: "B", optionText: "Postgres" });
+  const found = recall.findRelatedProjectDecisions([earlier], related(), { now: NOW });
+  assert.equal(found.total, 1);
+  assert.deepEqual(found.items, [earlier]);
+});
+
+test("a shared Latin word ties two different questions, with case and width folded", () => {
+  const card = question("Which runtime should the queue use?", ["Node", "Bun"]);
+  const earlierQuestion = question("Which runtime do the queue workers use?", ["Deno", "Node"]);
+  for (const text of ["Node", "NODE", "ＮＯＤＥ", " node. "]) {
+    const earlier = row({
+      agentId: "talk-worker",
+      cardQuestion: { text: earlierQuestion.text, options: earlierQuestion.options.map(option => option.letter === "B" ? { ...option, text } : option) },
+      letter: "B",
+      optionText: text.trim(),
+    });
+    assert.equal(recall.findRelatedProjectDecisions([earlier], related({ questions: [card] }), { now: NOW }).total, 1, text);
+  }
+});
+
+test("options alone can tie two questions whose titles share nothing", () => {
+  const card = question("Where should the queue live?", ["Postgres-backed", "Redis"]);
+  const earlier = row({ agentId: "talk-api", cardQuestion: question("Which store for sessions?", ["Postgres", "Redis"]), optionText: "Postgres" });
+  assert.equal(recall.findRelatedProjectDecisions([earlier], related({ questions: [card] }), { now: NOW }).total, 1);
+});
+
+test("a different project, a record without a project, this conversation and the same question never appear", () => {
+  const base = { cardQuestion: dbEarlier, optionText: "Postgres" };
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, project: "/work/other" })], related(), { now: NOW }).total, 0, "other project");
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, project: null })], related(), { now: NOW }).total, 0, "no project");
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, agentId: "talk-now" })], related(), { now: NOW }).total, 0, "this conversation");
+  // The same question belongs to "Last time", even when its options changed enough for that hint to stay silent.
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, cardQuestion: question("测试数据要不要用同一个数据库？", ["要", "不要"]) })], related(), { now: NOW }).total, 0, "same question");
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, cardQuestion: { ...dbCard, options: [{ letter: "A", text: "Maybe" }, { letter: "B", text: "Later" }] } })], related(), { now: NOW }).total, 0, "same title, other options");
+});
+
+test("unshowable, out-of-window and future rows never appear", () => {
+  const base = { cardQuestion: dbEarlier, optionText: "Postgres" };
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, unmatched: true })], related(), { now: NOW }).total, 0);
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, cardQuestion: null })], related(), { now: NOW }).total, 0);
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, optionText: null })], related(), { now: NOW }).total, 0);
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, at: NOW - 90 * DAY - 1 })], related(), { now: NOW }).total, 0, "older than 90 days");
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, at: NOW - 90 * DAY })], related(), { now: NOW }).total, 1, "the boundary day still counts");
+  assert.equal(recall.findRelatedProjectDecisions([row({ ...base, at: NOW + 1 })], related(), { now: NOW }).total, 0, "future");
+});
+
+test("question grammar and short words never tie two unrelated questions", () => {
+  const stopCards = [
+    [question("What should we choose?", ["One", "Two"]), question("What should I pick?", ["Three", "Four"])],
+    [question("要不要用缓存？", ["是", "否"]), question("要不要部署？", ["好的", "不用"])],
+    [question("Use sql for this?", ["One", "Two"]), question("Pick sql version", ["Three", "Four"])],
+    [question("Postgres setup?", ["Yes", "No"]), question("PostgreSQL config?", ["Yes", "No"])],
+  ];
+  for (const [card, earlierText] of stopCards) {
+    const earlier = row({ agentId: "talk-api", cardQuestion: earlierText, optionText: earlierText.options[0].text });
+    assert.equal(recall.findRelatedProjectDecisions([earlier], related({ questions: [card] }), { now: NOW }).total, 0,
+      `${card.text} / ${earlierText.text}`);
+  }
+});
+
+test("one shared strong term is not enough on its own", () => {
+  // A single Han subject, even a specific one, does not tie: the bar is two strong terms.
+  const card = question("数据库备份策略定哪种？", ["每天全量", "每周全量"]);
+  const earlier = question("数据库恢复流程怎么走？", ["自动", "手动"]);
+  const earlierRow = row({ agentId: "talk-api", cardQuestion: earlier, optionText: "自动" });
+  assert.equal(recall.findRelatedProjectDecisions([earlierRow], related({ questions: [card] }), { now: NOW }).total, 0);
+});
+
+test("overlapping windows of one shared Han phrase count as one term", () => {
+  // 用户设置 yields two shared three-character windows (用户设, 户设置), but it is one phrase.
+  const card = question("用户设置页要支持暗色吗？", ["要", "不要"]);
+  const earlier = question("用户设置文件放哪？", ["仓库", "家目录"]);
+  const earlierRow = row({ agentId: "talk-api", cardQuestion: earlier, optionText: "家目录" });
+  assert.equal(recall.findRelatedProjectDecisions([earlierRow], related({ questions: [card] }), { now: NOW }).total, 0);
+});
+
+test("unrelated pairs that share only grammar windows or generic words never tie", () => {
+  const pairs = [
+    [question("用户的登录方式用哪种？", ["密码", "SSO"]), question("用户的头像存哪？", ["S3", "本地"])],
+    [question("订单的状态怎么改？", ["手动", "自动"]), question("订单的金额怎么退？", ["原路", "余额"])],
+    [question("接口的超时设多少？", ["5 秒", "30 秒"]), question("接口的日志存哪？", ["文件", "数据库"])],
+    [question("测试的账号用哪个？", ["公共", "个人"]), question("测试的报告发给谁？", ["团队", "客户"])],
+    [question("部署的脚本放哪？", ["仓库", "家目录"]), question("部署的时间定哪天？", ["周五", "周一"])],
+    [question("前端的测试要不要跑全量？", ["要", "不要"]), question("接口的测试用哪个框架？", ["Jest", "Vitest"])],
+    [question("生产的数据要不要备份？", ["要", "不要"]), question("测试的数据放在哪？", ["本地", "远程"])],
+    [question("这个接口要不要加缓存？", ["要", "不要"]), question("这个接口的鉴权用哪种？", ["Token", "Cookie"])],
+    [question("Which test data should we use?", ["Fixtures", "Production"]), question("Which test runner should we use?", ["Jest", "Vitest"])],
+    [question("How large should the build be?", ["Small", "Large"]), question("Which build tool do we use?", ["Vite", "Webpack"])],
+    [question("Update the code comments?", ["Yes", "No"]), question("Which code formatter do we use?", ["Prettier", "Biome"])],
+    [question("Do we need a data backup?", ["Yes", "No"]), question("Where does the data live?", ["S3", "Disk"])],
+    [question("Which file should hold the config?", ["JSON", "YAML"]), question("Which config file do we load?", ["Local", "Remote"])],
+    [question("Use the main branch?", ["Yes", "No"]), question("Which main branch name?", ["main", "trunk"])],
+  ];
+  for (const [card, earlier] of pairs) {
+    const earlierRow = row({ agentId: "talk-api", cardQuestion: earlier, optionText: earlier.options[1].text });
+    assert.equal(recall.findRelatedProjectDecisions([earlierRow], related({ questions: [card] }), { now: NOW }).total, 0,
+      `${card.text} / ${earlier.text}`);
+  }
+});
+
+test("at most two related decisions, newest first, with the total for the rest", () => {
+  const rows = [
+    row({ agentId: "talk-a", at: NOW - 3 * DAY, cardQuestion: dbEarlier, optionText: "Postgres" }),
+    row({ agentId: "talk-b", at: NOW - 2 * DAY, cardQuestion: question("数据库能不能换成 Postgres？", ["能", "不能"]), optionText: "能" }),
+    row({ agentId: "talk-c", at: NOW - 1 * DAY, cardQuestion: question("数据库什么时候迁移到 Postgres？", ["今天", "明天"]), optionText: "今天" }),
+  ];
+  const found = recall.findRelatedProjectDecisions(rows, related(), { now: NOW });
+  assert.equal(found.total, 3);
+  assert.deepEqual(found.items.map(item => item.agentId), ["talk-c", "talk-b", "talk-a"]);
+  assert.equal(recall.RELATED_DECISION_LIMIT, 2);
+});
+
+test("one earlier question answered twice counts once, at its latest answer", () => {
+  const older = row({ agentId: "talk-api", at: NOW - 5 * DAY, cardQuestion: dbEarlier, letter: "A", optionText: "MySQL" });
+  const newer = row({ agentId: "talk-api", at: NOW - DAY, cardQuestion: dbEarlier, letter: "B", optionText: "Postgres" });
+  const found = recall.findRelatedProjectDecisions([older, newer], related(), { now: NOW });
+  assert.equal(found.total, 1);
+  assert.deepEqual(found.items, [newer]);
+});
+
+test("a card whose own words carry no strong term asks for nothing", () => {
+  const card = question("Which one?", ["A one", "B two"]);
+  const earlier = row({ agentId: "talk-api", cardQuestion: dbEarlier, optionText: "Postgres" });
+  assert.deepEqual(recall.findRelatedProjectDecisions([earlier], related({ questions: [card] }), { now: NOW }), { items: [], total: 0 });
+});
+
+test("the card copy of a related row keeps the earlier options for the expanded line", () => {
+  const earlier = row({ agentId: "talk-api", title: "API talk", cardQuestion: dbEarlier, letter: "B", optionText: "Postgres" });
+  assert.deepEqual(recall.relatedDecisionOf(earlier), {
+    at: NOW - DAY, agentId: "talk-api", title: "API talk", letter: "B", optionText: "Postgres",
+    questionText: "数据库用哪个？", options: dbEarlier.options,
+  });
+  assert.equal(recall.relatedDecisionOf({ ...earlier, cardQuestion: null }), null);
+  assert.equal(recall.relatedDecisionOf({ ...earlier, optionText: null }), null);
+});
+
