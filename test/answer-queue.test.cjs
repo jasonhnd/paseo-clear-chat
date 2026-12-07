@@ -9,6 +9,8 @@ const SECOND = NOW - 120_000;
 const OLDER = FIRST - 120_000;
 const reply = "1) Which plan?\nA. Ship\nB. Wait\n\nRecommended: A";
 const two = "1) Which plan?\nA. Ship\nB. Wait\n\n2) Which day?\nA. Today\nB. Tomorrow\n\nReply with 1A 2B.";
+// A Multiple question with a cap: three ticks go past the limit and ask twice.
+const cappedMulti = "1) Which files? Select all that apply. Pick up to 2 files.\nA alpha.ts\nB beta.ts\nC gamma.ts\n\nReply: A";
 const row = (agentId, title, askedAt) => ({ agentId, title, askedAt, questionCount: 1, firstQuestionTitle: "Which plan?" });
 const amber = row("amber", "Amber conversation", FIRST);
 const blue = row("blue", "Blue conversation", SECOND);
@@ -127,7 +129,7 @@ function queueFocusProbe(q, document = { visibilityState: "visible", activeEleme
   const focused = [];
   const attach = (tree, title, visibility = {}) => {
     const card = q.one("option-card", tree);
-    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send)$/.test(node.props.testID ?? "")).map(({ props }) => {
+    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send|stopped-confirm-send|limit-send-anyway)$/.test(node.props.testID ?? "")).map(({ props }) => {
       const id = props.testID;
       const element = {
         getAttribute: name => name === "data-testid" ? id : null,
@@ -542,6 +544,52 @@ test("a partial answer on a stopped agent asks once and sends the same partial t
   q.press("option-stopped-confirm-send");
   await q.settle();
   assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
+test("an over-cap answer on a stopped agent clears both gates and keeps the same text", async t => {
+  const q = fixture(t, { compact: false, agents: { amber: { status: "error" } }, reply: cappedMulti });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-row-B");
+  q.press("option-row-C");
+  q.press("option-send");
+  assert.deepEqual(q.sends, [], "the stopped gate asks before the cap warning");
+  assert.ok(q.one("option-stopped-confirm"));
+  assert.equal(q.one("option-multi-limit-over"), undefined, "the cap warning waits behind the stopped gate");
+  q.press("option-stopped-confirm-send");
+  assert.deepEqual(q.sends, [], "the cap still needs its own answer");
+  assert.equal(q.one("option-stopped-confirm"), undefined);
+  assert.equal(q.h.text(q.one("option-multi-limit-over")), "The question asks for at most 2; 3 are selected.");
+  q.press("option-limit-send-anyway");
+  assert.equal(q.h.text(q.one("option-limit-confirm-text")), "Send more than the limit?");
+  q.press("option-limit-confirm");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A,B,C"]], "the confirmed text is exactly what the card held");
+});
+
+test("the stopped confirmation hands keyboard focus to its own Send anyway", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const q = fixture(t, { compact: false, platform: "web", agents: { amber: { status: "error" } }, reply: cappedMulti });
+  q.state.rows = [{ ...amber, status: "error" }, blue];
+  const probe = queueFocusProbe(q);
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  q.press("option-row-A");
+  q.press("option-row-B");
+  q.press("option-row-C");
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  probe.focused.length = 0;
+  q.press("option-send");
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  assert.deepEqual(probe.focused.map(([, id]) => id), ["option-stopped-confirm-send"]);
+  probe.focused.length = 0;
+  q.press("option-stopped-confirm-send");
+  probe.attach(await q.settle(), amber.title);
+  t.mock.timers.tick(0);
+  assert.deepEqual(probe.focused.map(([, id]) => id), ["option-limit-send-anyway"]);
 });
 
 test("a refreshed replacement at the same timestamp gets a fresh card, not the old selections", async t => {
@@ -1226,5 +1274,5 @@ test("the queue card asks before closing: the first press and Cancel keep it, Ye
   assert.equal(q.session.getOptionSessionAt("amber", FIRST), null, "only Yes closes the card");
   await q.settle();
   assert.deepEqual(q.rowTitles(), [blue.title], "the queue advances only after Yes");
-  assert.deepEqual(q.sends, []);
+  assert.deepEqual(q.sends, [], "closing a card never sends an answer");
 });

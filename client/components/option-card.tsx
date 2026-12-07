@@ -2413,6 +2413,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           // own button dispatches, so the answer can never leave on an unconfirmed press.
           if (stopped) {
             setStoppedConfirm({ key: cardKey, kind: "send" });
+            // The confirmation is drawn above Send. Move the keyboard there so Enter on the
+            // prompt's own button can answer it, instead of reopening the prompt from Send.
+            focus("option-stopped-confirm-send");
             return;
           }
           if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "send")) {
@@ -2452,6 +2455,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           if (!current || current.at !== at || (queue && !queue.isCurrent())) return;
           if (stopped) {
             setStoppedConfirm({ key: cardKey, kind: "partial" });
+            focus("option-stopped-confirm-send");
             return;
           }
           if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "partial")) {
@@ -2480,6 +2484,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               if (!current || current.at !== at) return;
               if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === kind)) {
                 setLimitConfirm({ key: cardKey, step: "warn", kind });
+                // The stopped row that held focus is gone; the cap warning replaces it.
+                focus("option-limit-send-anyway");
                 return;
               }
               if (kind === "partial") partialNow(); else sendNow();
