@@ -46,7 +46,7 @@ function createToolHarness(platform = "ios", options = {}) {
   let externalDraws = 0;
   const pendingEffects = [];
   const flushEffects = () => { while (pendingEffects.length) pendingEffects.shift()(); };
-  const jsx = (type, props) => ({ type, props: props ?? {} });
+  const jsx = (type, props, key) => ({ type, props: { ...(props ?? {}), ...(key !== undefined ? { key } : {}) } });
   const passthrough = props => props.children ?? null;
   const noop = () => {};
   const cleanup = () => noop;
@@ -57,6 +57,28 @@ function createToolHarness(platform = "ios", options = {}) {
   const expansionHost = options.expansionHost ?? createExpansionHost();
   const rpcFunctions = new Map();
   const preferenceListeners = new Set();
+  // Action-scope host (0.20.0): a screen activates a named scope while it is mounted, and a
+  // keybinding action runs only through a handler in an active scope. Off unless a suite opts in,
+  // so older-host suites keep the DOM-only keyboard path.
+  const actionScopes = new Set();
+  const actionHandlers = new Map();
+  const actionsHost = options.actionsHost ? {
+    useActionScope(name, scopeOptions) {
+      if (scopeOptions?.active === false) return null;
+      react.useEffect(() => {
+        actionScopes.add(name);
+        return () => { actionScopes.delete(name); };
+      }, [name]);
+      return { name };
+    },
+    useActionHandler(action, handler, handlerOptions) {
+      react.useEffect(() => {
+        const entry = { handler, scope: handlerOptions?.scope?.name ?? null };
+        actionHandlers.set(action, entry);
+        return () => { if (actionHandlers.get(action) === entry) actionHandlers.delete(action); };
+      }, [action, handler]);
+    },
+  } : {};
   const timestamps = new WeakMap();
   let nextTimestamp = Date.parse("2026-01-01T12:00:00Z");
   const paseo = options.paseo ?? { agents: { ref: () => ({ refresh: async () => null }) } };
@@ -287,6 +309,7 @@ function createToolHarness(platform = "ios", options = {}) {
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
       if (id === "react-native") return native;
       if (id === "@getpaseo/plugin/client") return {
+        ...actionsHost,
         ...(options.useComposers ? { useComposers: options.useComposers } : {}),
         defineTranslations: translations.defineTranslations,
         useTranslation: translations.useTranslation,
@@ -473,6 +496,16 @@ function createToolHarness(platform = "ios", options = {}) {
   const unmount = () => { unmountRoot(); lastElement = null; lastTree = null; lastPath = "root"; };
   return {
     settingsScreens, sidebarHeaderItems, composerPills, translations, setLocale: translations.setLocale, load, nodes, text, reveals, links, copies, toasts, imageReads, transformers, renderers, dimensions, get preferences() { return getPreferences(); }, tokens, draw, currentTree: () => lastTree, drawCount: () => externalDraws, expansionHost, unmount, dispose, flushEffects,
+    actionScopeActive: name => actionScopes.has(name),
+    actionScopeNames: () => [...actionScopes],
+    actionActions: () => [...actionHandlers.keys()],
+    runAction(action) {
+      const entry = actionHandlers.get(action);
+      if (!entry) return "missing";
+      if (entry.scope !== null && !actionScopes.has(entry.scope)) return "inactive";
+      const result = entry.handler({ action });
+      return result && result.handled === false ? "declined" : "handled";
+    },
     notifyPreferences() { for (const listener of preferenceListeners) listener(); },
     mount(item, expand = true, identity = {}) {
       unmount(); reveals.length = links.length = copies.length = imageReads.length = 0;

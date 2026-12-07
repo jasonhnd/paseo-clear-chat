@@ -8,7 +8,19 @@ Clear Chat is a Paseo plugin for the answer card, **What I said**, the **Answer 
 
 ## Requirements
 
-`paseo-plugin.json` requires Paseo `>=0.18.0`. The development dependency is `@getpaseo/plugin` 0.19.1.
+`paseo-plugin.json` requires Paseo `>=0.18.0`. The development dependency is `@getpaseo/plugin` 0.20.0.
+
+## The conversation beside the answer queue
+
+`client/components/queue-conversation.tsx` looks up `AgentChat` on the `@getpaseo/plugin/client/ui` module object instead of importing the name directly, so a host that does not export it (Paseo before 0.20.0) still loads the plugin. When the export is not a function, the component renders `null` and the queue draws no pane, no header toggle and no card button; the minimum host stays `>=0.18.0`.
+
+On a window at least 1100 px wide the screen puts the pane in a row beside the card column. The pane is `composer={false}`, so it never adds a second send path; its parent has a fixed height and `minHeight: 0`. The pane's `key` is the card's identity (`agentId + askedAt + replyText`), so switching cards, or the same agent gaining a different reply, remounts it instead of showing the previous conversation. Collapsing the pane removes it from the tree and the card column keeps `maxWidth: 680`. Below 1100 px the card carries a **Conversation** button that opens the same pane as an absolutely positioned sheet over the queue, which keeps the list mounted and its scroll offset intact while it is open. Keys that start inside the pane, and keys typed into a text editor, are left to the pane; the queue's own letter keys and `J` / `K` keep working everywhere else.
+
+## Shortcuts for the answer queue
+
+`index.client.tsx` registers `open-answer-queue` with `context: "global"` and a default `Mod+Shift+A` keybinding only when both `client.addAction` and `client.addKeybinding` are functions; the command center row it already registers is left untouched. It also registers `next-card` (`J`) and `previous-card` (`K`) with `when: { scope: "answer-queue" }`, and only when the client module also exports `useActionScope` and `useActionHandler`. A host without these methods loads the plugin without a shortcut and without an error.
+
+The screen activates the `answer-queue` scope with `useActionScope` while it is mounted and handles `next-card` / `previous-card` with `useActionHandler`; the DOM `onKeyDown` handler removes its `j` / `k` branches when those hooks exist, so a press runs exactly one path and moves one card. It keeps `l` and the list's arrow keys. The handler declines while focus is in a text box or inside the conversation pane. The declarations expose no "current screen" to a global action, so the action always calls `openScreen`; pressing the key while the queue is already open is left for a real-page check rather than guarded by a flag that could outlive the screen.
 
 ## What the entries register
 
