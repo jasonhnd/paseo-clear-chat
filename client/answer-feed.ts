@@ -6,6 +6,7 @@ import { buildCardContexts, clearCardContexts, contextEntryFromTimeline, publish
 import {
   hasNewerAnswerCard,
   listOptionSessions,
+  noteTimelineWindow,
   publishAssistantReply,
   publishUserMessage,
   subscribeOptionSession,
@@ -92,7 +93,7 @@ export function useCurrentAnswerCard(agentId: string): AnswerCardSummary | null 
   return useSyncExternalStore(subscribeOptionSession, read, read);
 }
 
-function publishEntries(agentId: string, entries: readonly TimelineEntry[], streamingTurnId: string | null): void {
+function publishEntries(agentId: string, entries: readonly TimelineEntry[], streamingTurnId: string | null, epoch?: string): void {
   const ordered = [...entries].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.seqStart - b.seqStart);
   // Publish the context first, so a card that appears on this pass already has its lines.
   publishCardContexts(agentId, buildCardContexts(ordered.map(contextEntryFromTimeline)));
@@ -100,7 +101,7 @@ function publishEntries(agentId: string, entries: readonly TimelineEntry[], stre
     const at = Date.parse(entry.timestamp);
     const item = entry.item;
     if (item.type === "user_message") {
-      if (!isSystemEnvelope(item.text)) publishUserMessage(agentId, at, item.text);
+      if (!isSystemEnvelope(item.text)) publishUserMessage(agentId, at, item.text, { seq: entry.seqStart, epoch });
     } else if (item.type === "assistant_message") {
       if (streamingTurnId && entry.turnId === streamingTurnId) continue;
       if (isSystemEnvelope(item.text)) continue;
@@ -109,7 +110,7 @@ function publishEntries(agentId: string, entries: readonly TimelineEntry[], stre
   }
 }
 
-async function readPages(handle: AgentHandle, full: boolean): Promise<TimelineEntry[]> {
+async function readPages(handle: AgentHandle, full: boolean): Promise<{ entries: TimelineEntry[]; epoch?: string; maxSeq?: number }> {
   const collected: TimelineEntry[] = [];
   const seen = new Set<string>();
   let page = await handle.timeline.refetch({
@@ -117,6 +118,8 @@ async function readPages(handle: AgentHandle, full: boolean): Promise<TimelineEn
     projection: "projected",
     ...(full ? {} : { wholeTurns: true }),
   });
+  const epoch = page.epoch;
+  const maxSeq = page.window?.maxSeq;
   for (;;) {
     if (page.error || page.gap || page.staleCursor) throw new Error(page.error || "Timeline page is incomplete");
     collected.unshift(...page.entries);
@@ -127,7 +130,7 @@ async function readPages(handle: AgentHandle, full: boolean): Promise<TimelineEn
     seen.add(key);
     page = await handle.timeline.refetch({ direction: "before", cursor, projection: "projected" });
   }
-  return collected;
+  return { entries: collected, epoch, maxSeq };
 }
 
 export function startAnswerFeed(input: { serverId: string; agentId: string; client?: PaseoApi; history?: "tail" | "full" }): AnswerFeed {
@@ -148,8 +151,10 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   const sync = async (full: boolean) => {
     const refreshed = await handle.refresh();
     streamingTurnId = refreshed?.agent.activeTurn?.turnId ?? null;
-    const entries = await readPages(handle, full);
-    if (!stopped) publishEntries(input.agentId, entries, streamingTurnId);
+    const { entries, epoch, maxSeq } = await readPages(handle, full);
+    if (stopped) return;
+    publishEntries(input.agentId, entries, streamingTurnId, epoch);
+    noteTimelineWindow(input.agentId, epoch, maxSeq);
   };
 
   const sleep = (ms: number) => new Promise<void>(resolve => {

@@ -274,7 +274,7 @@ test("S22: immediate Send after a restored countdown captures the new choices", 
   assert.deepEqual(stored.sentAnswer.choices, { 0: "B", 1: "A" }, "the sent record matches the answer that left");
 });
 
-test("S22: a second reload keeps the captured choices when the old snapshot lands", async t => {
+test("S22: a second reload never settles a legacy no-number snapshot as sent", async t => {
   const drafts = {};
   const first = reloadFixture(t, drafts);
   first.s.publishAssistantReply("a", { at: 10, text: reply });
@@ -296,7 +296,8 @@ test("S22: a second reload keeps the captured choices when the old snapshot land
   const third = reloadFixture(t, drafts);
   third.s.publishUserMessage("a", 11, "1A 2B");
   const after = third.s.getOptionSessionAt("a", 10);
-  assert.equal(after.sendState, "sent");
+  assert.equal(after.sendState, "idle", "a draft without a number is not confirmed as sent");
   assert.equal(after.answeredText, "1A 2B");
-  assert.deepEqual(after.choices, { 0: "A", 1: "B" }, "the landed snapshot keeps its own choices");
+  assert.deepEqual(after.choices, { 0: "A", 1: "B" }, "the message in the chat is the reader's answer");
+  assert.equal(drafts[third.s.answerDraftKey("a", 10)]?.sentAnswer, undefined, "no sent record is written");
 });
