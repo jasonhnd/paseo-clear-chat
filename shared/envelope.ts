@@ -24,14 +24,17 @@ export function isSystemEnvelope(text: string): boolean {
  * The host's own error text on an assistant row. A failed turn is appended as
  * `[System Error] <message>`, and a failed out-of-band command (such as `/goal pause`) as
  * `[Error] <message>`; neither row carries an error field, so the leading text is the only
- * marker. The list is exactly these two prefixes: when the host changes its wording, this
- * list must change with it.
+ * marker. Each entry includes the space after the bracket because the host always writes
+ * `<prefix> <message>`: the space keeps a model reply such as `[Error]: ...` or
+ * `[Errors] ...` an ordinary reply, while a model reply that opens with the exact spaced
+ * prefix is still skipped as host text - the row has no field that could tell them apart.
+ * When the host changes its wording, this list must change with it.
  *
  * This check belongs to the assistant side only. The same text on a user row is the person
  * speaking — pasting a host error back is an ordinary message — so the user side keeps
  * treating it as human, and `isSystemEnvelope` above does not list these prefixes.
  */
-const HOST_ERROR_PREFIXES = ["[System Error]", "[Error]"];
+const HOST_ERROR_PREFIXES = ["[System Error] ", "[Error] "];
 
 /**
  * True for an assistant row the host wrote rather than the model: one of the automation

@@ -86,6 +86,14 @@ test("readQueueReply treats a user row with a host error prefix as the person's 
   assert.equal(await readQueueReply(handle), null, "the person spoke, so the question no longer waits");
 });
 
+test("readQueueReply lets an assistant reply that writes [Error] without the host space end the wait", async () => {
+  const handle = queueReadHandle("idle", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "[Error]: the tool printed a failure", FIRST + 1000),
+  ]);
+  assert.equal(await readQueueReply(handle), null, "the model's own reply still ends the wait");
+});
+
 function fixture(t, options = {}) {
   const state = { rows: [blue, amber], unchecked: [], directoryPartial: false, failure: false, pages: new Map([
     ["amber", page("amber", [assistant(FIRST, options.reply)])],

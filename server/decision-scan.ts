@@ -4,7 +4,7 @@ import { readAnswerFollowup } from "../shared/answer-followup";
 import {
   decisionLetters, decisionsFromExchange, MAX_REPLY_LOOKBACK, parseOptionQuestions, type DecisionRecord,
 } from "../shared/decision-ledger";
-import { classifyUserMessage } from "../shared/user-message-kind";
+import { classifyUserMessage, type ClassifiedMessage } from "../shared/user-message-kind";
 import { summarizeAnswerTurn } from "./answer-outcomes";
 import type { DecisionTurns } from "./decision-turns";
 import { decisionKey } from "./history-archive";
@@ -268,6 +268,15 @@ export async function readTurns(
 export const REPLY_LOOKBACK = MAX_REPLY_LOOKBACK;
 
 /**
+ * The scan's one reading of a non-assistant turn: the person's own words or machine text.
+ * Exposed so the rule can be pinned directly; the answer parser only reads from the start of
+ * a message, so a row that opens with a host error prefix cannot also produce a decision row.
+ */
+export function readUserTurn(text: string): ClassifiedMessage {
+  return classifyUserMessage(text);
+}
+
+/**
  * Two records name the same answer when the card offers the same letters and their option
  * texts agree. A change repeats the whole card, so the questions the person did not touch
  * must not turn into a second decision.
@@ -394,7 +403,7 @@ export function decisionsOfConversation(
       }
       continue;
     }
-    const classified = classifyUserMessage(turn.text);
+    const classified = readUserTurn(turn.text);
     if (classified.kind !== "human") continue;
     // The barrier belongs to the conversation, not the window: an answer before the window
     // still stops a later answer from reaching past it. Only the recording is windowed.

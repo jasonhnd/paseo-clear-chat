@@ -149,6 +149,14 @@ test("a machine message is not a decision even when it looks like one", async ()
   assert.deepEqual(result.decisions, []);
 });
 
+test("a host error prefix on a user row is still the person's words", () => {
+  // The prefix is host text only on assistant rows; the scan must read a user row that
+  // opens with it as the person, so a later answer in that row still belongs to them.
+  assert.equal(scanModule.readUserTurn("[System Error] ACP agent exited unexpectedly (1)\n1A 2B").kind, "human");
+  assert.equal(scanModule.readUserTurn("[Error] plugin command failed\n1A 2B").kind, "human");
+  assert.equal(scanModule.readUserTurn("CONTEXT: pasted material\n1A 2B").kind, "machine");
+});
+
 test("a conversation whose last activity is older than the window is not opened", async () => {
   const paseo = fakePaseo([agent("a", { lastUserMessageAt: new Date(FROM - 86_400_000).toISOString(), updatedAt: new Date(FROM - 86_400_000).toISOString() })], {
     a: [[entry("assistant", REPLY, CARD_AT, 1, "card-1"), entry("user", "1A 2B", ANSWER_AT, 2, "answer-1")]],

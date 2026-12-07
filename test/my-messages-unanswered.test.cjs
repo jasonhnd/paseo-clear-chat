@@ -128,6 +128,8 @@ for (const [name, entries, expected] of REPLY_CASES) {
 // starting "[Error]"; neither carries an error field, so the prefix is the only marker
 // the reader gets. On an assistant row it is the host speaking, not the model. On a
 // user row the same text is the person - pasting an error back - and must stay human.
+// The host always writes a space after the prefix; a reply without that space is the
+// model's own text and must stay an ordinary reply.
 // ---------------------------------------------------------------------------
 
 const HOST_ERROR = "[System Error] ACP agent exited unexpectedly (1)";
@@ -153,6 +155,18 @@ const HOST_ERROR_CASES = [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", HOST_COMMAND_ERROR, NOW - MINUTE),
   ], { count: 2, at: NOW - HOUR }],
+  ["an assistant reply that writes [Error] without the host space is an ordinary new reply", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", "[Error]: the tool printed a failure", NOW - MINUTE),
+  ], null],
+  ["an assistant reply that writes [Errors] is an ordinary new reply", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", "[Errors] were listed", NOW - MINUTE),
+  ], null],
+  ["an assistant reply that writes [System Error] without the host space is an ordinary new reply", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", "[System Error]: the run stopped", NOW - MINUTE),
+  ], null],
   ["a user row that opens with the long host prefix is the person speaking", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("user_message", HOST_ERROR, NOW - MINUTE),
