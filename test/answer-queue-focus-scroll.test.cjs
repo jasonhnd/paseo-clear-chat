@@ -165,17 +165,29 @@ test("the question stem shows a focus ring while it holds the keyboard", async t
   byId(h, tree, "option-card").props.ref(view.card);
   await afterFocus();
   const outline = node => [node.props.style].flat().find(part => part && "outlineStyle" in part) ?? {};
+  const self = node => ({ target: node, currentTarget: node });
   let stem = byId(h, tree, "option-question-stem");
   assert.equal(typeof stem.props.onFocus, "function", "the stem reports its own focus on the web");
   assert.equal(outline(stem).outlineStyle, "none", "no ring before the stem is focused");
-  stem.props.onFocus();
+  stem.props.onFocus(self(stem));
   tree = h.draw({ type: Card, props });
   stem = byId(h, tree, "option-question-stem");
   assert.equal(outline(stem).outlineStyle, "solid", "a programmatic focus must be visible, not only :focus-visible");
   assert.equal(outline(stem).outlineColor, h.tokens.accent);
-  stem.props.onBlur();
+  stem.props.onBlur(self(stem));
   tree = h.draw({ type: Card, props });
   assert.equal(outline(byId(h, tree, "option-question-stem")).outlineStyle, "none");
+
+  // Focus events bubble: a control inside the stem keeps its own ring and must not
+  // repaint the whole stem, or the reader loses track of the smaller control.
+  const multi = byId(h, tree, "option-multi-toggle");
+  multi.props.onFocus(self(multi));
+  byId(h, tree, "option-question-stem").props.onFocus({ target: multi, currentTarget: byId(h, tree, "option-question-stem") });
+  tree = h.draw({ type: Card, props });
+  assert.equal(outline(byId(h, tree, "option-question-stem")).outlineStyle, "none",
+    "a control inside the stem does not draw the stem ring");
+  assert.equal(outline(byId(h, tree, "option-multi-toggle")).outlineStyle, "solid",
+    "the bubbling stem handler must not overwrite the control's ring");
 });
 
 test("Options below takes a keyboard focus ring and a 44 px target on a narrow screen", async t => {

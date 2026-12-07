@@ -1141,6 +1141,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const focusStyle = (id: string) => Platform.OS === "web" ? {
     outlineStyle: focused === id ? "solid" : "none", outlineWidth: 2, outlineOffset: -2, outlineColor: tokens.accent,
   } as ViewStyle : undefined;
+  // Focus events bubble (focusin), so the stem takes the ring only when it is the target;
+  // a Multiple or Clear control inside it must keep its own ring.
+  const stemFocusProps = (id: string) => Platform.OS === "web" ? {
+    tabIndex: -1 as const,
+    onFocus: (event: { target: unknown; currentTarget: unknown }) => {
+      if (event.target === event.currentTarget) setFocused(id);
+    },
+    onBlur: (event: { target: unknown; currentTarget: unknown }) => {
+      if (event.target === event.currentTarget) setFocused(current => current === id ? null : current);
+    },
+  } : {};
   // One entry, two places: after the context lines when they are drawn, otherwise in the
   // card header so a queue card without a cached context block still offers it.
   const replyButton = <Pressable
@@ -1579,7 +1590,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ) : null;
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
-          <View testID={measure ? undefined : "option-question-stem"} {...(Platform.OS === "web" ? { tabIndex: -1, ...focusProps("option-question-stem") } : {})} style={[focusStyle("option-question-stem"), { flexDirection: "row", alignItems: "flex-start", gap: 8 }]}>
+          <View testID={measure ? undefined : "option-question-stem"} {...stemFocusProps("option-question-stem")} style={[focusStyle("option-question-stem"), { flexDirection: "row", alignItems: "flex-start", gap: 8 }]}>
             <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(hasHeading ? stem[0]!.text.trim() : "")} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
             {clearControl}
