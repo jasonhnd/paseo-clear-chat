@@ -23,16 +23,21 @@ import { containsAnswerShape } from "./answer-text";
  *    rule 5 consumes it; later cards never receive the same snapshot.
  * 5. Question matching. Questions are paired by the number shown on the card
  *    (`questionNumber`: the parsed number when every question has a unique one, otherwise the
- *    1-based position). Pairing also requires at least two of three to match: the number
- *    (already required), the stem text and the option texts. Text is compared after NFKC,
- *    lower-casing, and removing Unicode punctuation and whitespace; option order does not
- *    matter, but the letter-to-text map does. A number with neither the stem nor the option
- *    texts equal is a different question: nothing is carried and nothing is shown for it.
- * 6. What is carried. When the option texts are equal the question is carried: the chosen
- *    letters and their note move to the same question on the new card. A comma run also turns
- *    Multiple on, exactly as if it had been typed. An unconfirmed "Other" text moves into the
- *    open Other field, still unconfirmed. A confirmed written answer is carried as that same
- *    open, unconfirmed text; its synthetic letter is not carried, because it names no option.
+ *    1-based position). Text is compared after NFKC, lower-casing, and removing Unicode
+ *    punctuation and whitespace; option order does not matter, but the letter-to-text map
+ *    does. Answers are carried only when the stem also matches: equal after normalization,
+ *    or at least `REPHRASE_STEM_SIMILARITY_MIN` character-bigram similarity. A question whose
+ *    option texts are equal but whose stem is not is not carried: the card says the earlier
+ *    answers were not carried over and still offers the earlier wording. A number with
+ *    neither the stem nor the option texts matching is a different question: nothing is
+ *    carried and nothing is shown for it. Carrying by option text alone is what let an
+ *    unrelated card with the same letters pick up the previous answers.
+ * 6. What is carried. When the stem and the option texts both match the question is carried:
+ *    the chosen letters and their note move to the same question on the new card. A comma run
+ *    also turns Multiple on, exactly as if it had been typed. An unconfirmed "Other" text
+ *    moves into the open Other field, still unconfirmed. A confirmed written answer is carried
+ *    as that same open, unconfirmed text; its synthetic letter is not carried, because it
+ *    names no option.
  *    The Multiple switch, the active question, the cursor, the titles-only state and every
  *    send, receipt and dismissal flag are not carried.
  * 7. Changed options. When the stem is equal but the option texts are not, the question is not
@@ -104,7 +109,7 @@ export interface RephraseChangedQuestion {
 }
 
 export interface RephraseCarryResult {
-  /** At least one question paired as carried or changed. */
+  /** At least one question paired as carried, changed or not carried over. */
   matched: boolean;
   choices: Record<number, string>;
   notes: Record<number, string>;
@@ -113,6 +118,8 @@ export interface RephraseCarryResult {
   multi: Record<number, boolean>;
   carried: RephraseCarriedQuestion[];
   changed: RephraseChangedQuestion[];
+  /** Numbers whose option texts are equal but whose stem is not: no answer moves. */
+  uncarried: number[];
   /** Numbers present on both cards that matched neither rule. */
   skipped: number[];
   applied: RephraseCarriedQuestion[];
@@ -124,11 +131,51 @@ export interface RephraseCardTrace {
   oldQuestions: RephraseQuestionSnapshot[];
   carried: Array<{ number: number; letters: string[] }>;
   changed: Array<{ number: number; letters: string[] }>;
+  /** Questions the old card had answered but whose stem no longer matched. */
+  uncarried: number[];
 }
 
 /** The comparable form of a stem or option text. */
 export function normalizeRephraseText(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\s]+/gu, "");
+}
+
+/** How similar two stems must be before an answer may move: Dice over character bigrams. */
+export const REPHRASE_STEM_SIMILARITY_MIN = 0.8;
+
+/**
+ * Character-bigram Dice coefficient of the normalized texts, 0..1. It needs no tokenizer, so
+ * it behaves the same for languages written without spaces.
+ */
+export function rephraseStemSimilarity(left: string, right: string): number {
+  const a = normalizeRephraseText(left);
+  const b = normalizeRephraseText(right);
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const bigrams = (text: string) => {
+    const counts = new Map<string, number>();
+    for (let index = 0; index + 1 < text.length; index += 1) {
+      const gram = text.slice(index, index + 2);
+      counts.set(gram, (counts.get(gram) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const leftGrams = bigrams(a);
+  const rightGrams = bigrams(b);
+  let overlap = 0;
+  let total = 0;
+  for (const [gram, count] of leftGrams) {
+    overlap += Math.min(count, rightGrams.get(gram) ?? 0);
+    total += count;
+  }
+  for (const count of rightGrams.values()) total += count;
+  return total === 0 ? 0 : (2 * overlap) / total;
+}
+
+/** The stem rule: the same text, allowing for a small reword. */
+export function rephraseStemsMatch(left: string, right: string): boolean {
+  return normalizeRephraseText(left) === normalizeRephraseText(right)
+    || rephraseStemSimilarity(left, right) >= REPHRASE_STEM_SIMILARITY_MIN;
 }
 
 /** Snapshot every question of a card. */
@@ -182,7 +229,7 @@ export function carryRephraseAnswers(
   const result: RephraseCarryResult = {
     matched: false,
     choices: {}, notes: {}, customDrafts: {}, customOpen: {}, multi: {},
-    carried: [], changed: [], skipped: [], applied: [],
+    carried: [], changed: [], uncarried: [], skipped: [], applied: [],
   };
   const byNumber = new Map<number, number>();
   oldQuestions.forEach((question, index) => {
@@ -193,9 +240,10 @@ export function carryRephraseAnswers(
     const oldIndex = byNumber.get(number);
     if (oldIndex === undefined) return;
     const old = oldQuestions[oldIndex]!;
-    const stemMatches = normalizeRephraseText(old.stem) === normalizeRephraseText(question.text);
+    const stemMatches = rephraseStemsMatch(old.stem, question.text);
     const letterChanges = changedOptionLetters(old.options, question.options);
-    if (sameOptionTexts(old.options, question.options)) {
+    const optionsMatch = sameOptionTexts(old.options, question.options);
+    if (stemMatches && optionsMatch) {
       const pair: RephraseCarriedQuestion = { oldIndex, newIndex, number, letters: [], applied: false };
       result.carried.push(pair);
       if (occupied?.(newIndex)) return;
@@ -233,9 +281,20 @@ export function carryRephraseAnswers(
       });
       return;
     }
+    if (optionsMatch) {
+      // The letters would mean the same thing, but the question itself changed. Carrying
+      // them here is exactly the wrong-carry the rule forbids; tell the reader only when
+      // there was something of theirs to lose.
+      const hadAnswer = [draft.choices[oldIndex], draft.notes[oldIndex], draft.customDrafts[oldIndex], draft.customConfirmed[oldIndex]]
+        .some(value => typeof value === "string" && value.trim().length > 0);
+      if (hadAnswer) {
+        result.uncarried.push(number);
+        return;
+      }
+    }
     result.skipped.push(number);
   });
-  result.matched = result.carried.length > 0 || result.changed.length > 0;
+  result.matched = result.carried.length > 0 || result.changed.length > 0 || result.uncarried.length > 0;
   return result;
 }
 

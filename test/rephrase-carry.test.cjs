@@ -51,6 +51,21 @@ B Later
 
 Reply with a letter for each.`;
 
+// A different card whose Q1 and Q3 keep the old numbers and option texts but not the stems.
+const OTHER_CARD = `1) Region?
+A Server
+B File
+
+2) Queue?
+A New queue
+B Old queue
+
+3) Rollback?
+A Today
+B Later
+
+Reply with a letter for each.`;
+
 const emptyDraft = () => ({
   choices: {}, notes: {}, customDrafts: {}, customConfirmed: {}, customOpen: {}, multi: {},
 });
@@ -83,16 +98,19 @@ const pairs = [
   ["stem full-width punctuation", question(1, "Storage？", ["Server", "File"]), question(1, "Storage?", ["Server", "File"]), "carry"],
   ["stem newline", question(1, "Which\nstorage?", ["Server", "File"]), question(1, "Which storage?", ["Server", "File"]), "carry"],
   ["CJK stem spaces", question(1, "数据 放在 哪里？", ["服务器", "文件"]), question(1, "数据放在哪里", ["服务器", "文件"]), "carry"],
-  ["reworded stem, same options", question(1, "Which storage?", ["Server", "File"]), question(1, "Where should the data live?", ["Server", "File"]), "carry"],
+  // A small reword is still the same stem: one extra character keeps the bigram overlap high.
+  ["stem one letter longer", question(1, "Which storage?", ["Server", "File"]), question(1, "Which storages?", ["Server", "File"]), "carry"],
+  ["reworded stem, same options", question(1, "Which storage?", ["Server", "File"]), question(1, "Where should the data live?", ["Server", "File"]), "uncarried"],
+  ["different stem, same options", question(1, "Storage?", ["Server", "File"]), question(1, "Region?", ["Server", "File"]), "uncarried"],
   ["options reordered", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["File", "Server"]), "changed"],
   ["option trailing space", question(1, "Storage?", ["Server ", "File"]), question(1, "Storage?", ["Server", "File"]), "carry"],
   ["option case", question(1, "Storage?", ["SERVER", "File"]), question(1, "Storage?", ["server", "File"]), "carry"],
   ["four options same order", question(1, "Storage?", ["Server", "File", "Cache", "Other"]), question(1, "Storage?", ["Server", "File", "Cache", "Other"]), "carry"],
   ["four options reordered", question(1, "Storage?", ["Server", "File", "Cache", "Other"]), question(1, "Storage?", ["Other", "Cache", "File", "Server"]), "changed"],
-  ["two-digit number", question(10, "Storage?", ["Server", "File"]), question(10, "Where?", ["Server", "File"]), "carry"],
-  ["Japanese stem", question(1, "どこに保存？", ["サーバー", "ファイル"]), question(1, "どこに保存しますか", ["サーバー", "ファイル"]), "carry"],
+  ["two-digit number", question(10, "Storage?", ["Server", "File"]), question(10, "Where?", ["Server", "File"]), "uncarried"],
+  ["Japanese stem", question(1, "どこに保存？", ["サーバー", "ファイル"]), question(1, "どこに保存しますか", ["サーバー", "ファイル"]), "uncarried"],
   ["empty stem", question(1, "", ["Server", "File"]), question(1, "", ["Server", "File"]), "carry"],
-  ["numbers 1 and 3", question(3, "Ship?", ["Today", "Later"]), question(3, "When?", ["Today", "Later"]), "carry"],
+  ["numbers 1 and 3", question(3, "Ship?", ["Today", "Later"]), question(3, "When?", ["Today", "Later"]), "uncarried"],
 
   // changed: the stem is the same, the option texts are not. No letter is guessed.
   ["one option reworded", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "Disk"]), "changed"],
@@ -119,14 +137,40 @@ const pairs = [
 
 for (const [name, oldQuestion, newQuestion, expected] of pairs) {
   test(`matching: ${name} -> ${expected}`, () => {
-    const result = rephrase.carryRephraseAnswers([oldQuestion], emptyDraft(), optionSet(newQuestion));
-    const outcome = result.carried.length ? "carry" : result.changed.length ? "changed" : "skip";
+    // The old card holds one answer, so a question that is not carried has something to lose.
+    const draft = { ...emptyDraft(), choices: { 0: "A" } };
+    const result = rephrase.carryRephraseAnswers([oldQuestion], draft, optionSet(newQuestion));
+    const outcome = result.carried.length ? "carry"
+      : result.changed.length ? "changed"
+      : result.uncarried.length ? "uncarried" : "skip";
     assert.equal(outcome, expected);
-    assert.equal(result.matched, expected !== "skip" || result.carried.length + result.changed.length > 0);
+    assert.equal(result.matched, expected !== "skip");
     if (expected === "changed") assert.ok(result.changed[0].letters.length > 0);
     if (expected === "skip") assert.deepEqual(result.changed, []);
+    if (expected === "uncarried") {
+      assert.deepEqual(result.choices, {});
+      assert.deepEqual(result.changed, []);
+    }
   });
 }
+
+test("the stem rule accepts equality and a small reword, not a different question", () => {
+  assert.equal(rephrase.rephraseStemsMatch("Storage?", "Storage"), true);
+  assert.equal(rephrase.rephraseStemsMatch("Which storage?", "Which storages?"), true);
+  assert.equal(rephrase.rephraseStemsMatch("Storage?", "Region?"), false);
+  assert.equal(rephrase.rephraseStemsMatch("", ""), true);
+  assert.equal(rephrase.rephraseStemsMatch("", "Storage?"), false);
+  assert.ok(rephrase.rephraseStemSimilarity("Which storage?", "Which storages?") >= rephrase.REPHRASE_STEM_SIMILARITY_MIN);
+  assert.ok(rephrase.rephraseStemSimilarity("Storage?", "Region?") < rephrase.REPHRASE_STEM_SIMILARITY_MIN);
+});
+
+test("a question that changed with nothing answered is not reported as lost", () => {
+  const result = rephrase.carryRephraseAnswers(
+    [question(1, "Storage?", ["Server", "File"])], emptyDraft(), optionSet(question(1, "Region?", ["Server", "File"])),
+  );
+  assert.deepEqual(result.uncarried, []);
+  assert.equal(result.matched, false);
+});
 
 test("matching pairs by the number shown on the card, not by position", () => {
   const oldQuestions = [
@@ -146,6 +190,7 @@ test("empty sets match nothing", () => {
   assert.equal(result.matched, false);
   assert.deepEqual(result.carried, []);
   assert.deepEqual(result.changed, []);
+  assert.deepEqual(result.uncarried, []);
   assert.deepEqual(result.skipped, []);
 });
 
@@ -277,6 +322,55 @@ test("an unrelated reply does not consume the request; the next matching card st
   assert.equal(s.getOptionSessionAt("a", 20).rephrase, undefined);
   s.publishAssistantReply("a", { at: 30, text: RESTATED });
   assert.deepEqual(s.getOptionSessionAt("a", 30).choices, { 0: "B", 2: "A" });
+});
+
+test("same numbers and options on a different question carry nothing and are named", async t => {
+  const { s } = fixture(t);
+  await requestOnCard(s);
+  s.publishAssistantReply("a", { at: 20, text: OTHER_CARD });
+  const next = s.getOptionSessionAt("a", 20);
+  assert.deepEqual(next.choices, {}, "no letter is preselected on a question that changed");
+  assert.deepEqual(next.notes, {});
+  assert.equal(s.answerText("a", 20), null);
+  assert.deepEqual(next.rephrase.carried, []);
+  assert.deepEqual(next.rephrase.changed, []);
+  assert.deepEqual(next.rephrase.uncarried, [1, 3]);
+  // The first later card consumes the request, whatever the outcome; a later card gets none.
+  s.publishAssistantReply("a", { at: 30, text: RESTATED });
+  assert.deepEqual(s.getOptionSessionAt("a", 30).choices, {});
+  assert.equal(s.getOptionSessionAt("a", 30).rephrase, undefined);
+});
+
+test("the product send gate refuses a full-width answer shape in the typed detail", async t => {
+  const { s, sent } = fixture(t);
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  const result = await s.sendRephraseRequest("a", 10, "１Ａ ２Ｂ", "en");
+  assert.deepEqual(result, { ok: false, reason: "answerShape" });
+  assert.equal(sent.length, 0);
+});
+
+test("a request on a card that a newer reply already replaced is refused", async t => {
+  const { s, sent } = fixture(t);
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  s.publishAssistantReply("a", { at: 20, text: RESTATED });
+  const result = await s.sendRephraseRequest("a", 10, "", "en");
+  assert.deepEqual(result, { ok: false, reason: "unavailable" });
+  assert.equal(sent.length, 0);
+});
+
+test("the queue card's gate blocks the request before anything is sent", async t => {
+  const { s, sent } = fixture(t);
+  s.publishAssistantReply("a", { at: 10, text: CARD });
+  assert.deepEqual(await s.sendRephraseRequest("a", 10, "", "en", { blocked: "running", isCurrent: () => true }),
+    { ok: false, reason: "unavailable" });
+  assert.deepEqual(await s.sendRephraseRequest("a", 10, "", "en", { blocked: "archived", isCurrent: () => true }),
+    { ok: false, reason: "unavailable" });
+  assert.deepEqual(await s.sendRephraseRequest("a", 10, "", "en", { blocked: null, isCurrent: () => false }),
+    { ok: false, reason: "unavailable" });
+  assert.equal(sent.length, 0);
+  const allowed = await s.sendRephraseRequest("a", 10, "", "en", { blocked: null, isCurrent: () => true });
+  assert.equal(allowed.ok, true);
+  assert.equal(sent.length, 1);
 });
 
 test("the new card's own draft wins over a carried answer", async t => {

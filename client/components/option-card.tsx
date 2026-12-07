@@ -333,6 +333,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [rephraseOpen, setRephraseOpen] = useState<string | null>(null);
   const [rephraseText, setRephraseText] = useState("");
   const [rephraseError, setRephraseError] = useState<"answerShape" | "send" | null>(null);
+  const [rephraseBusy, setRephraseBusy] = useState(false);
   const [rephraseOldOpen, setRephraseOldOpen] = useState<string | null>(null);
   const [inputState, setInputState] = useState({ agentId, at, index: 0, height: 0, empty: false });
   const [now, setNow] = useState(() => Date.now());
@@ -883,19 +884,32 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     : blocked === "archived" ? t("answerQueue.agentArchived") : undefined;
   const disabled = readOnly || session.sending || session.sendState === "sending" || runningBlocked || !!blocked || holding || queued;
   const dismissAvailable = !postSend && !readOnly && !session.sending && session.sendState !== "sending" && !holding && !queued;
-  const rephraseAvailable = dismissAvailable && session.rephrasePendingAt === undefined;
-  const rephraseEditorOpen = dismissAvailable && rephraseOpen === cardKey;
+  // The restate action is gated by the very same judgement that disables Send: an agent that
+  // is running without queue support, or an archived conversation, blocks both. On a queue
+  // card the gate travels to the request as well, so the decision is not re-invented here.
+  const rephraseAvailable = !disabled && !postSend && session.rephrasePendingAt === undefined && !rephraseBusy;
+  const rephraseEditorOpen = !disabled && !postSend && rephraseOpen === cardKey;
   const submitRephrase = async () => {
+    if (rephraseBusy) return;
     const current = getOptionSessionAt(agentId, at);
-    if (!current || current.at !== at || current.set !== session.set || current.readOnly || current.sending) return;
-    const result = await sendRephraseRequest(agentId, at, rephraseText, notificationLanguageFor(locale));
-    if (result.ok) {
-      setRephraseOpen(null);
-      setRephraseText("");
-      setRephraseError(null);
+    if (!current || current.at !== at || current.set !== session.set || current.readOnly || current.sending) {
+      setRephraseError("send");
       return;
     }
-    if (result.reason === "answerShape" || result.reason === "send") setRephraseError(result.reason);
+    setRephraseBusy(true);
+    try {
+      const result = await sendRephraseRequest(agentId, at, rephraseText, notificationLanguageFor(locale),
+        queue ? { blocked: queue.blocked, isCurrent: queue.isCurrent } : undefined);
+      if (result.ok) {
+        setRephraseOpen(null);
+        setRephraseText("");
+        setRephraseError(null);
+        return;
+      }
+      setRephraseError(result.reason === "answerShape" ? "answerShape" : "send");
+    } finally {
+      setRephraseBusy(false);
+    }
   };
   const dismissConfirmOpen = dismissConfirm !== null && !dismissConfirmStale(dismissConfirm, dismissAvailable);
   if (dismissConfirm !== null && !dismissConfirmOpen) setDismissConfirm(null);
@@ -1885,11 +1899,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     {cappedPopover && popoverScrollCue.bottom ? <View testID="option-scroll-fade-bottom" pointerEvents="none" style={scrollFade("bottom")} /> : null}
   </View>;
   const cardBody = <View style={{ padding: pinnedBody ? 12 : 16, gap: pinnedBody ? 8 : 12, ...(pinnedBody && !compactSheet ? { flexShrink: 1, minHeight: 0 } : {}), ...(docked ? { flexGrow: 1 } : {}) }}>
-        {session.rephrase ? <Pressable testID="option-rephrase-banner" accessibilityRole="button"
+        {session.rephrase ? <Pressable {...focusProps("option-rephrase-banner")} testID="option-rephrase-banner" accessibilityRole="button"
           accessibilityHint={t("answerCard.rephraseOldTitle")}
           onPress={() => setRephraseOldOpen(cardKey)}
-          style={{ alignSelf: "stretch", minHeight: 32, justifyContent: "center", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: tokens.accentBg }}>
-          <Text style={{ ...muted, color: tokens.accent, fontWeight: "600" }}>{t("answerCard.rephraseBanner")}</Text>
+          style={[focusStyle("option-rephrase-banner"), { alignSelf: "stretch", minHeight: 44, justifyContent: "center", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: tokens.accentBg }]}>
+          <Text style={{ ...muted, color: tokens.accent, fontWeight: "600" }}>
+            {session.rephrase.carried.length || session.rephrase.changed.length
+              ? t("answerCard.rephraseBanner")
+              : t("answerCard.rephraseBannerUncarried")}
+          </Text>
         </Pressable> : null}
         {showContext ? <View testID="option-context" style={{ gap: 2 }}>
           <Pressable
@@ -1988,10 +2006,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {resumeRetry ? <Text testID="option-resume-retry" accessibilityRole="alert">{t("answerCard.tryAgain")}</Text> : null}
           {readOnly && !session.followupStatus ? <Text testID="option-read-only-status" style={{ ...muted, marginLeft: "auto" }}>{t("answerCard.readOnlyStatus")}</Text> : null}
           {dismissAvailable ? <View testID="option-secondary-actions" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12, marginLeft: "auto", minWidth: 0, maxWidth: "100%", flexShrink: 1 }}>
-            {rephraseAvailable ? <Pressable testID="option-rephrase" accessibilityRole="button"
+            {rephraseAvailable ? <Pressable {...focusProps("option-rephrase")} testID="option-rephrase" accessibilityRole="button"
               accessibilityLabel={t("answerCard.rephrase")}
               onPress={() => { setOpenQuestionPicker(null); setOpenTurnDetails(null); setDismissConfirm(null); setRephraseText(""); setRephraseError(null); setRephraseOpen(cardKey); }}
-              style={{ minHeight: 44, justifyContent: "center" }}>
+              style={[{ minHeight: 44, justifyContent: "center" }, focusStyle("option-rephrase")]}>
               <Text style={muted}>{t("answerCard.rephrase")}</Text>
             </Pressable> : null}
             {dismissConfirmOpen ? <View
@@ -2036,11 +2054,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             {t(rephraseError === "answerShape" ? "answerCard.rephraseShapeBlocked" : "answerCard.rephraseSendFailed")}
           </Text> : null}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Pressable testID="option-rephrase-send" accessibilityRole="button" onPress={() => { void submitRephrase(); }}
+            <Pressable {...focusProps("option-rephrase-send")} testID="option-rephrase-send" accessibilityRole="button"
+              disabled={rephraseBusy} accessibilityState={{ disabled: rephraseBusy }}
+              onPress={() => { void submitRephrase(); }}
               style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accentBg }, focusStyle("option-rephrase-send")]}>
               <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.rephraseSend")}</Text>
             </Pressable>
-            <Pressable testID="option-rephrase-cancel" accessibilityRole="button" onPress={() => { setRephraseOpen(null); setRephraseText(""); setRephraseError(null); }}
+            <Pressable {...focusProps("option-rephrase-cancel")} testID="option-rephrase-cancel" accessibilityRole="button" onPress={() => { setRephraseOpen(null); setRephraseText(""); setRephraseError(null); }}
               style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-rephrase-cancel")]}>
               <Text style={label}>{t("answerCard.rephraseCancel")}</Text>
             </Pressable>
@@ -2113,6 +2133,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             <ScrollView testID="option-rephrase-old-list" nestedScrollEnabled style={{ maxHeight: Math.max(160, Math.round(height * 0.5)) }}>
               <View style={{ gap: 8 }}>
                 {session.rephrase.carried.length ? <Text testID="option-rephrase-carried" style={muted}>{t("answerCard.rephraseCarried", { questions: session.rephrase.carried.map(entry => `Q${entry.number}`).join(", ") })}</Text> : null}
+                {session.rephrase.uncarried.length ? <Text testID="option-rephrase-uncarried" style={muted}>{t("answerCard.rephraseUncarried", { questions: session.rephrase.uncarried.map(number => `Q${number}`).join(", ") })}</Text> : null}
                 {session.rephrase.changed.map(entry => <Text key={`rephrase-changed-${entry.number}`} testID={`option-rephrase-changed-${entry.number}`} style={muted}>
                   {`Q${entry.number} · ${t("answerCard.rephraseChanged", { letters: entry.letters.join(" / ") })}`}
                 </Text>)}

@@ -6,7 +6,7 @@ import { classifyUserMessage } from "../shared/user-message-kind";
 import { choiceLetters, formatPartialAnswers, parseAnswerCardQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
 import {
-  carryRephraseAnswers, formatRephraseMessage, rephraseQuestionsFromSet,
+  carryRephraseAnswers, formatRephraseMessage, rephraseLooksLikeAnswer, rephraseQuestionsFromSet,
   REPHRASE_WINDOW_MS, type RephraseCardTrace, type RephraseDraftSnapshot, type RephraseLanguage,
   type RephraseQuestionSnapshot,
 } from "../shared/rephrase";
@@ -1166,13 +1166,6 @@ export function __setRephraseClockForTests(clock: (() => number) | null): void {
   rephraseClock = clock ?? (() => Date.now());
 }
 
-/** Test-only: drop every in-memory request. */
-export function __clearRephraseStateForTests(): void {
-  pendingRephrases.clear();
-  rephraseInFlight.clear();
-  rephraseClock = () => Date.now();
-}
-
 export function composerQueueAgent(agentId: string): PaseoAgentHandle | null {
   if (!sender?.agent) return null;
   try {
@@ -1731,6 +1724,7 @@ function applyRephraseCarry(agentId: string, session: OptionSession): OptionSess
       oldQuestions: pending.questions,
       carried: result.applied.map(({ number, letters }) => ({ number, letters })),
       changed: result.changed.map(({ number, letters }) => ({ number, letters })),
+      uncarried: result.uncarried,
     },
   };
 }
@@ -2958,6 +2952,18 @@ export type RephraseRequestResult =
   | { ok: false; reason: "unavailable" | "answerShape" | "send" };
 
 /**
+ * The queue screen's own gate, handed to the request unchanged. `blocked` is the reason its
+ * send button is disabled; `isCurrent` is the check its guarded dispatch would run. A queue
+ * card cannot route an ordinary message through `queue.send` (that transport binds the message
+ * to the card's answer id and requires the card's answer send to be in flight), so the request
+ * consults the same gate itself and otherwise uses the ordinary sender.
+ */
+export interface RephraseQueueGate {
+  blocked: "running" | "archived" | null;
+  isCurrent(): boolean;
+}
+
+/**
  * Ask the agent to restate the current question. The message is an ordinary chat message:
  * the card is not put into a send state, and the existing ordinary-follow-up rule keeps the
  * draft and makes the card read-only. Nothing is carried until a later card arrives.
@@ -2967,20 +2973,22 @@ export async function sendRephraseRequest(
   at: number,
   detail: string,
   language: RephraseLanguage,
+  queueGate?: RephraseQueueGate,
 ): Promise<RephraseRequestResult> {
   const session = getOptionSessionAt(agentId, at);
-  if (!session || session.postSend || isCardLocked(session)
+  if (!session || session.postSend || isCardLocked(session) || session.superseded
+    || hasNewerAnswerCard(agentId, at)
     || session.rephrasePendingAt !== undefined || rephraseInFlight.has(agentId)) {
+    return { ok: false, reason: "unavailable" };
+  }
+  if (queueGate && (queueGate.blocked || !queueGate.isCurrent())) {
     return { ok: false, reason: "unavailable" };
   }
   const number = questionNumber(session.set, session.activeQuestion);
   const text = formatRephraseMessage(language, number, detail);
-  const foldedDetail = detail.normalize("NFKC").trim();
-  // The ledger must never see an answer shape in this message. Check the composed text, its
-  // NFKC fold (full-width digits and letters), and the typed detail without its prefix.
-  if (containsCardAnswerShape(session.set, text)
-    || containsCardAnswerShape(session.set, text.normalize("NFKC"))
-    || (foldedDetail.length > 0 && containsCardAnswerShape(session.set, foldedDetail))) {
+  // The ledger must never see an answer shape in this message. The shared gate checks the
+  // composed text, its NFKC fold (full-width digits and letters), and the typed detail.
+  if (rephraseLooksLikeAnswer(cardQuestionRefs(session.set), text, detail)) {
     return { ok: false, reason: "answerShape" };
   }
   const dispatch = sender;
@@ -2989,6 +2997,10 @@ export async function sendRephraseRequest(
   persistDraft(agentId, session, true);
   rephraseInFlight.add(agentId);
   try {
+    // The queue card may have been retired while this call was being prepared.
+    if (queueGate && (queueGate.blocked || !queueGate.isCurrent())) {
+      return { ok: false, reason: "unavailable" };
+    }
     await dispatch.send(agentId, text);
   } catch {
     return { ok: false, reason: "send" };
