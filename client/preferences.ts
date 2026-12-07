@@ -123,6 +123,8 @@ export interface EnhancerPreferences {
   questionNudgeQuietEnd: string;
   /** Workspaces muted for the rest of one local day. */
   questionNudgeSnoozes: NonNullable<PreferenceOverrides["questionNudgeSnoozes"]>;
+  /** Replies muted for the rest of one local day, keyed by conversation and reply instant. */
+  questionNudgeReplySnoozes: NonNullable<PreferenceOverrides["questionNudgeReplySnoozes"]>;
   showJumpChips: boolean;
   keepItemLineBreaks: boolean;
   dismissedOptionReplies: NonNullable<PreferenceOverrides["dismissedOptionReplies"]>;
@@ -175,6 +177,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   questionNudgeQuietStart: "",
   questionNudgeQuietEnd: "",
   questionNudgeSnoozes: [],
+  questionNudgeReplySnoozes: [],
   showJumpChips: false,
   keepItemLineBreaks: false,
   dismissedOptionReplies: [],
@@ -603,15 +606,43 @@ export function updateEnhancerPreferences(update: Partial<EnhancerPreferences>):
   return saved;
 }
 
+/** The reply identity a snooze is keyed on (rule 13). `askedAt` only replaces a legacy entry. */
+export interface QuestionNudgeReplyTarget {
+  agentId: string;
+  /** Hash of the reply text. An empty value means the host did not identify the reply. */
+  replyFingerprint: string;
+  lastUserMessageAt?: number | null;
+  /** The workspace, so this finer choice withdraws that workspace's mute for the day. */
+  workspaceId?: string | null;
+  /** The page instant, only to replace an entry written by the first build. */
+  askedAt?: number;
+}
+
+type ReplySnoozeEntry = NonNullable<PreferenceOverrides["questionNudgeReplySnoozes"]>[number];
+
+/** Does this stored entry name the same reply as the target? Legacy entries match by instant. */
+function sameReplySnooze(entry: ReplySnoozeEntry, target: QuestionNudgeReplyTarget): boolean {
+  if (entry.agentId !== target.agentId) return false;
+  if ("askedAt" in entry) {
+    return target.askedAt !== undefined && entry.askedAt === target.askedAt;
+  }
+  return target.replyFingerprint.length > 0
+    && entry.replyFingerprint === target.replyFingerprint
+    && (entry.lastUserMessageAt ?? null) === (target.lastUserMessageAt ?? null);
+}
+
 /**
  * Rule 13: hold question reminders in one workspace for the rest of the local day. The first
  * notification for a new waiting question is not affected; only the reminder ladder is held.
  * The current day is passed in so the unanswered list can use its own clock; the daemon
  * compares the stored `YYYY-MM-DD` with its local date and drops the entry after midnight.
+ * `reply`, when passed by a "Whole workspace" choice, clears that row's finer entry in the
+ * same write: the last choice is the one that applies.
  */
 export function snoozeQuestionNudges(
   workspaceId: string,
   day: string = localDateKey(Date.now()),
+  reply?: QuestionNudgeReplyTarget,
 ): Promise<void> {
   if (!workspaceId) return Promise.resolve();
   const version = localVersion;
@@ -626,11 +657,57 @@ export function snoozeQuestionNudges(
             .filter(entry => entry.workspaceId !== workspaceId),
           { workspaceId, day },
         ].slice(-100),
+        ...(reply ? {
+          questionNudgeReplySnoozes: (current.preferences.questionNudgeReplySnoozes ?? [])
+            .filter(entry => !sameReplySnooze(entry, reply)),
+        } : {}),
       },
       legacyMigrated: true,
     }));
     applySavedPreferences(values, version, reset);
   }).catch(() => { /* A failed write leaves the row unsnoozed; the next attempt can retry. */ });
+  return pending;
+}
+
+/**
+ * Rule 13: hold question reminders for one reply, keyed by the conversation, the reply-text
+ * hash and the directory's user message, for the rest of the local day. The key never uses
+ * the page instant, so an ACP replay that restamps every row keeps the snooze effective. A
+ * new reply (different text) is not held. The first notification is never affected; only
+ * the reminder ladder is. Choosing this finer scope also withdraws the workspace's
+ * whole-workspace mute for the day, so the person's last choice applies.
+ */
+export function snoozeQuestionNudgeReply(
+  target: QuestionNudgeReplyTarget,
+  day: string = localDateKey(Date.now()),
+): Promise<void> {
+  if (!target.agentId || !target.replyFingerprint) return Promise.resolve();
+  const version = localVersion;
+  const reset = resetVersion;
+  pending = pending.then(async () => {
+    const values = await savePreferences((current) => ({
+      ...current,
+      preferences: {
+        ...current.preferences,
+        ...(target.workspaceId ? {
+          questionNudgeSnoozes: (current.preferences.questionNudgeSnoozes ?? [])
+            .filter(entry => entry.workspaceId !== target.workspaceId),
+        } : {}),
+        questionNudgeReplySnoozes: [
+          ...(current.preferences.questionNudgeReplySnoozes ?? [])
+            .filter(entry => !sameReplySnooze(entry, target)),
+          {
+            agentId: target.agentId,
+            replyFingerprint: target.replyFingerprint,
+            lastUserMessageAt: target.lastUserMessageAt ?? null,
+            day,
+          },
+        ].slice(-100),
+      },
+      legacyMigrated: true,
+    }));
+    applySavedPreferences(values, version, reset);
+  }).catch(() => { /* A failed write leaves the reply unsnoozed; the next attempt can retry. */ });
   return pending;
 }
 

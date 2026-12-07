@@ -1,4 +1,5 @@
 import type { PaseoAgentHandle } from "@getpaseo/client";
+import { buildCardContexts, contextEntryFromTimeline, type CardTurnContext } from "./answer-context";
 import { unansweredQuestionIn, unansweredTimelineEntry } from "../shared/unanswered-questions";
 
 export const QUEUE_RECEIPT_MS = 1_500;
@@ -13,6 +14,8 @@ export interface QueueReply {
   at: number;
   text: string;
   running: boolean;
+  /** The same turn's card context, when the page proves it. Never blocks the card. */
+  context?: CardTurnContext;
 }
 
 /** Null means the listed reply is no longer waiting. A failed read must not be treated as null. */
@@ -41,5 +44,13 @@ export async function readQueueReply(handle: PaseoAgentHandle, allowRunning = fa
     && Math.abs(entry.at - userAt) <= QUEUE_USER_STAMP_TOLERANCE_MS)) {
     throw new Error("The conversation is newer than its timeline");
   }
-  return { at: waiting.at, text: reply.text, running };
+  // The read already carries the whole turn. Scan the same page for the card context, but
+  // never let a context problem hide the card: a failed scan simply leaves the line out.
+  let context: CardTurnContext | undefined;
+  try {
+    context = buildCardContexts(page.entries.map(contextEntryFromTimeline)).get(waiting.at);
+  } catch {
+    context = undefined;
+  }
+  return { at: waiting.at, text: reply.text, running, ...(context ? { context } : {}) };
 }

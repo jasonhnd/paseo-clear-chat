@@ -204,7 +204,7 @@ test("Got it dismisses the intro across cards and fresh clients, and the copy fo
 
 test("the intro waits for decisions, stays hidden in the queue, and does not consume the preference", async t => {
   const f = await fixture(t);
-  f.h.load("client/answer-context.ts").publishCardContexts("a", new Map([[at, { asked: "Compare options", toolCalls: 0, files: null, plan: null }]]));
+  f.h.load("client/answer-context.ts").publishCardContexts("a", new Map([[at, { asked: "Compare options", toolCalls: 0, files: null, plan: null, fileDetails: [], moreFiles: 0, readFiles: 0, commands: [], moreCommands: 0 }]]));
   f.setDecisionsForAgentReader(async ({ agentId }) => ({ decisions: agentId === "a" ? [
     { key: "earlier", at, letter: "A", questionText: "Which option?", optionText: "Choice one" },
   ] : [] }));

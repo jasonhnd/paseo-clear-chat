@@ -1092,6 +1092,10 @@ export function registerUnansweredQuestions(
           questionCount: row.questionCount,
           firstQuestionTitle: row.firstQuestionTitle,
           ...(row.replyText !== undefined ? { replyText: row.replyText } : {}),
+          // Rule 13: a client keys a per-reply reminder snooze on this replay-stable
+          // identity instead of the page instant.
+          replyFingerprint: row.replyFingerprint,
+          lastUserMessageAt: row.lastUserMessageAt,
           // Rule 13: the unanswered list's "No more reminders today" needs the workspace id.
           workspaceId: row.workspaceId ?? null,
           ...(row.parent ? { parent: row.parent, conversationWorkspaceId: row.conversationWorkspaceId } : {}),

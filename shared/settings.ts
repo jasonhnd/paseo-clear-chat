@@ -14,6 +14,35 @@ export const customAccentSchema = z.string().trim()
 
 // Store explicit choices only so resets can restore defaults without replaying
 // legacy browser settings. Text size is shared by all clients of this host.
+const localDayKeySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+/**
+ * One reply snooze. The stable shape (conversation, reply-text hash, directory user
+ * message, day) survives a host replay. The second shape is what the first build of this
+ * feature wrote; it is still read for the same reply on the same day, and the client
+ * replaces it when the person chooses again.
+ */
+const replySnoozeSchema = z.union([
+  z.object({
+    agentId: z.string().min(1),
+    replyFingerprint: z.string().min(1),
+    lastUserMessageAt: z.number().finite().nullable(),
+    day: localDayKeySchema,
+  }),
+  z.object({
+    agentId: z.string().min(1),
+    askedAt: z.number().finite(),
+    day: localDayKeySchema,
+  }),
+]);
+
+/**
+ * The list is capped at the newest 100 entries on read, never rejected for its length: an
+ * over-long document (a hand-edited file, or a writer that did not trim) must not make the
+ * whole settings document unreadable and stop every notification scan.
+ */
+const replySnoozeListSchema = z.array(replySnoozeSchema).transform(entries => entries.slice(-100));
+
 export const preferenceOverridesSchema = z.object({
   accent: z.enum(["host", "jade", "violet", "amber", "rose"]).optional(),
   // Keep the existing enum readable by older clients; they ignore these fields.
@@ -76,6 +105,9 @@ export const preferenceOverridesSchema = z.object({
     workspaceId: z.string().min(1),
     day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   })).max(100).optional(),
+  /** Replies muted for the rest of one local day, keyed by conversation and reply identity.
+   *  The newest 100 are kept; a longer document is truncated on read, not rejected. */
+  questionNudgeReplySnoozes: replySnoozeListSchema.optional(),
   showJumpChips: z.boolean().optional(),
   keepItemLineBreaks: z.boolean().optional(),
   dismissedOptionReplies: z.array(z.object({ agentId: z.string(), at: z.number().finite() })).max(100).optional(),

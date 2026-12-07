@@ -5,6 +5,7 @@ import type { PaseoAgentHandle } from "@getpaseo/client";
 import { answerMessageId } from "../../shared/answer-outcome";
 import { historyUnansweredRpc, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
+import { publishCardContexts } from "../answer-context";
 import { AnswerNotDispatchedError } from "../answer-send-error";
 import { formatWaitText } from "../answer-wait";
 import { canQueueAnswer, checkAnswerQueueSupport, useAnswerQueueSupport } from "../host-answer-queue";
@@ -18,7 +19,7 @@ import type { Translate } from "../translation";
 import { mergeUnansweredAnswer } from "../unanswered-badges";
 import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
-import { OptionCard, replyViewerIsOpen } from "./option-card";
+import { OptionCard, cardOverlayIsOpen } from "./option-card";
 import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
@@ -31,6 +32,56 @@ type QueueList = { rows: UnansweredQuestionRow[]; status: "loading" | "ready" | 
 type NotificationTarget = { agentId: string; key: string | null; sent?: true };
 type QueueOrder = { skipped: string[]; revisiting: string[] };
 type QueueSelection = { row: UnansweredQuestionRow; keepListFocus?: boolean };
+/** null is All. A workspace id narrows the queue; "" is the Other group (no workspace id). */
+type WorkspaceFilter = string | null;
+type WorkspaceGroup = { id: string; rows: UnansweredQuestionRow[] };
+
+function workspaceKeyOf(row: UnansweredQuestionRow): string {
+  return (row.workspaceId ?? "").trim();
+}
+
+function inWorkspace(row: UnansweredQuestionRow, filter: WorkspaceFilter): boolean {
+  return filter === null || workspaceKeyOf(row) === filter;
+}
+
+/** One group per workspace in the order its first row reaches the queue. */
+function workspaceGroups(rows: readonly UnansweredQuestionRow[]): WorkspaceGroup[] {
+  const groups = new Map<string, WorkspaceGroup>();
+  for (const row of rows) {
+    const id = workspaceKeyOf(row);
+    const group = groups.get(id);
+    if (group) group.rows.push(row);
+    else groups.set(id, { id, rows: [row] });
+  }
+  return [...groups.values()];
+}
+
+/** True while the card is counting down, sending or queued: a filter switch must not hide it. */
+function cardIsBusy(row: UnansweredQuestionRow): boolean {
+  const card = getOptionSessionAt(row.agentId, row.askedAt);
+  if (!card || (row.replyText !== undefined && row.replyText !== card.replyText)) return false;
+  return card.sending || card.holdUntil !== null
+    || card.sendState === "sending" || card.sendState === "queued" || card.sendState === "holding";
+}
+
+function useWorkspaceTitle(hostId: string, id: string): string | null {
+  return useWorkspace({ kind: "workspace", hostId, id, key: JSON.stringify([hostId, id]) }, workspace => workspace.title) ?? null;
+}
+
+/** Title and directory in one subscription; the directory tail tells same-name workspaces apart. */
+function useWorkspaceIdentity(hostId: string, id: string): { title: string | null; directory: string | null } {
+  const value = useWorkspace({ kind: "workspace", hostId, id, key: JSON.stringify([hostId, id]) },
+    workspace => [workspace.title ?? "", workspace.directory ?? ""].join("\u0000")) ?? "";
+  if (!value) return { title: null, directory: null };
+  const [title, directory] = value.split("\u0000");
+  return { title: title || null, directory: directory || null };
+}
+
+function directoryTail(path: string | null): string {
+  const parts = (path ?? "").split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? "";
+}
+
 
 function navigationLocked(row: UnansweredQuestionRow | null): boolean {
   if (!row) return false;
@@ -47,6 +98,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const tokens = buildThemeTokens(theme.colors, preferences);
   const [list, setList] = React.useState<QueueList>({ rows: [], status: "loading" });
   const [selection, setSelection] = React.useState<QueueSelection | null>(null);
+  const [workspaceFilter, setWorkspaceFilter] = React.useState<WorkspaceFilter>(null);
   const active = selection?.row ?? null;
   const [verifiedRow, setVerifiedRow] = React.useState<UnansweredQuestionRow | null>(null);
   const [removed, setRemoved] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -108,23 +160,47 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     if (session?.restoredUnboundDraft || (row.replyText !== undefined && session?.replyText !== row.replyText)) return true;
     return !session?.readOnly && !session?.dismissed && session?.sendState !== "sending";
   }).map(row => [rowKey(row), row]));
-  const skipped: UnansweredQuestionRow[] = [];
-  const revisiting: UnansweredQuestionRow[] = [];
-  for (const [keys, group] of [[order.skipped, skipped], [order.revisiting, revisiting]] as const) {
+  const skippedAll: UnansweredQuestionRow[] = [];
+  const revisitingAll: UnansweredQuestionRow[] = [];
+  for (const [keys, group] of [[order.skipped, skippedAll], [order.revisiting, revisitingAll]] as const) {
     for (const key of keys) {
       const row = available.get(key);
       if (row) { group.push(row); available.delete(key); }
     }
   }
-  const waiting = [...revisiting, ...available.values()];
+  const waitingAll = [...revisitingAll, ...available.values()];
+  const rowsAll = [...waitingAll, ...skippedAll];
+  const waiting = waitingAll.filter(row => inWorkspace(row, workspaceFilter));
+  const skipped = skippedAll.filter(row => inWorkspace(row, workspaceFilter));
   const rows = [...waiting, ...skipped];
   const next = waiting[0];
+  // Counts come from the same visible rows the list renders, so a chip never disagrees
+  // with the rows behind it. The active filter keeps its chip at zero to stay orientable.
+  const chipGroups = workspaceGroups(rowsAll);
+  if (workspaceFilter !== null && !chipGroups.some(group => group.id === workspaceFilter)) {
+    chipGroups.push({ id: workspaceFilter, rows: [] });
+  }
+  const showWorkspaceChips = chipGroups.length > 1 || workspaceFilter !== null;
   const notificationAgentId = params.agentId;
   const target = notification?.agentId === notificationAgentId ? notification : null;
   const notificationPending = !!notificationAgentId && !target;
   const notifiedRow = notificationPending ? list.rows.find(row => row.agentId === notificationAgentId) : undefined;
   const landing = notificationPending && (!!notifiedRow || list.status === "ready");
   const locked = navigationLocked(active);
+
+  const chooseWorkspace = (filter: WorkspaceFilter) => {
+    if (landing || filter === workspaceFilter) return;
+    setWorkspaceFilter(filter);
+    if (!active || inWorkspace(active, filter)) return;
+    // A card that is counting down or leaving is never hidden by a filter switch: it stays
+    // on screen until its send finishes, then the queue advances inside the new filter.
+    if (cardIsBusy(active)) return;
+    const candidate = waitingAll.find(row => inWorkspace(row, filter));
+    setVerifiedRow(null);
+    setChangedTitle(null);
+    if (candidate) setSelection({ row: candidate });
+    else setSelection(null);
+  };
 
   // A display filter can hide a held or sending card. Only a complete scan can
   // establish that the target is absent. Until then, leave the visible rows usable.
@@ -134,6 +210,8 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       setExpanded(true);
       setNotification({ agentId: notificationAgentId, key: notifiedRow ? rowKey(notifiedRow) : null });
       if (notifiedRow) {
+        // A notification names a concrete card; show it even if the reader had filtered it out.
+        if (!inWorkspace(notifiedRow, workspaceFilter)) setWorkspaceFilter(null);
         if (active && rowKey(notifiedRow) !== activeKey) cancelQueueSendHold(active.agentId, active.askedAt);
         if (rowKey(notifiedRow) !== activeKey) setSelection({ row: notifiedRow });
       } else if (!active) {
@@ -144,7 +222,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     } else if (!active && next) {
       setSelection({ row: next });
     }
-  }, [landing, locked, notificationAgentId, notifiedRow, next, active, activeKey]);
+  }, [landing, locked, notificationAgentId, notifiedRow, next, active, activeKey, workspaceFilter]);
 
   const staleNotification = !!target && !target.sent && (target.key === null
     || (target.key !== activeKey && list.status === "ready" && !list.rows.some(row => rowKey(row) === target.key)));
@@ -165,7 +243,14 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     setSelection(current => current && rowKey(current.row) === key ? null : current);
     if (reason === "sent" || reason === "changed") void refresh();
   }, [refresh]);
-  const restart = () => setOrder({ skipped: [], revisiting: skipped.map(rowKey) });
+  // Only the current filter's skipped rows return; another project's skipped row stays where it is.
+  const restart = () => {
+    const keys = skipped.map(rowKey);
+    setOrder(previous => ({
+      skipped: previous.skipped.filter(key => !keys.includes(key)),
+      revisiting: [...previous.revisiting.filter(key => !keys.includes(key)), ...keys],
+    }));
+  };
   const pick = (row: UnansweredQuestionRow, keepListFocus = false) => {
     if (landing || rowKey(row) === activeKey || navigationLocked(active)) return false;
     if (active) cancelQueueSendHold(active.agentId, active.askedAt);
@@ -186,7 +271,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       // The card's reply viewer can sit in a host portal; do not rely on the portal
       // stopping its keys before they reach the queue.
-      if (replyViewerIsOpen() || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+      if (cardOverlayIsOpen() || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
       const source = event.target as HTMLElement;
       if (isTextEditor(source) || source.closest?.("[data-answer-card-block]")) return;
       const listRow = source.closest?.('[data-testid="answer-queue-row"]');
@@ -226,6 +311,8 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
           <Text style={muted}>{t("myMessages.screenRefresh")}</Text>
         </Pressable>
       </View>
+      {showWorkspaceChips ? <WorkspaceChips groups={chipGroups} total={rowsAll.length} selected={workspaceFilter}
+        hostId={host.id} t={t} tokens={tokens} onSelect={chooseWorkspace} /> : null}
       {answeringNotification || staleNotification ? <Text testID="answer-queue-target" accessibilityLiveRegion="polite" style={muted}>
         {answeringNotification ? t("answerQueue.notification", { title: titleFor(active) }) : t("answerQueue.notificationAnswered")}
       </Text> : null}
@@ -254,12 +341,90 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
             <Text style={{ ...body, color: tokens.accent }}>{`· ${t("answerQueue.restart")}`}</Text>
           </Pressable>
         </View>
-        : list.status === "ready" && !next ? <Text testID="answer-queue-empty" accessibilityLiveRegion="polite" style={body}>
-          {t("answerQueue.empty")}
-        </Text> : null}
+        : list.status === "ready" && !next ? workspaceFilter !== null
+          ? <WorkspaceEmpty hostId={host.id} workspaceId={workspaceFilter} t={t} tokens={tokens}
+            onSeeAll={() => chooseWorkspace(null)} />
+          : <Text testID="answer-queue-empty" accessibilityLiveRegion="polite" style={body}>
+            {t("answerQueue.empty")}
+          </Text> : null}
     </View>
   </View>;
   return <ConversationProviderCatalog hostId={host.id}>{content}</ConversationProviderCatalog>;
+}
+
+function WorkspaceChips({ groups, total, selected, hostId, t, tokens, onSelect }: {
+  groups: WorkspaceGroup[];
+  total: number;
+  selected: WorkspaceFilter;
+  hostId: string;
+  t: Translate;
+  tokens: ExtendedThemeTokens;
+  onSelect(filter: WorkspaceFilter): void;
+}) {
+  const [names, setNames] = React.useState<Record<string, string>>({});
+  const reportName = React.useCallback((id: string, name: string) => {
+    setNames(previous => previous[id] === name ? previous : { ...previous, [id]: name });
+  }, []);
+  const seen = new Map<string, number>();
+  for (const name of Object.values(names)) seen.set(name, (seen.get(name) ?? 0) + 1);
+  const chip = (key: string, testID: string, label: string, value: WorkspaceFilter, isSelected: boolean) =>
+    <Pressable key={key} testID={testID} accessibilityRole="button" accessibilityState={{ selected: isSelected }}
+      onPress={() => onSelect(value)} style={{
+        minHeight: 44, paddingHorizontal: 12, justifyContent: "center", borderRadius: 22, flexShrink: 0,
+        backgroundColor: isSelected ? tokens.accentBg : tokens.surface1,
+      }}>
+      <Text numberOfLines={1} style={{ color: isSelected ? tokens.accent : tokens.foreground,
+        fontSize: tokens.fs(13), fontFamily: tokens.fontUi }}>{label}</Text>
+    </Pressable>;
+  return <ScrollView horizontal testID="answer-queue-workspace-chips" accessibilityLabel={t("answerQueue.filterWorkspaces")}
+    showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0 }}
+    contentContainerStyle={{ flexDirection: "row", gap: 6 }}>
+    {chip("all", "answer-queue-filter-all", t("answerQueue.filterAll", { count: total }), null, selected === null)}
+    {groups.map(group => <WorkspaceChip key={group.id ? `workspace:${group.id}` : "other"} group={group} selected={selected === group.id}
+      duplicate={(seen.get(names[group.id] ?? "") ?? 0) > 1} onName={reportName}
+      hostId={hostId} t={t} tokens={tokens} chip={chip} />)}
+  </ScrollView>;
+}
+
+function WorkspaceChip({ group, selected, duplicate, onName, hostId, t, tokens, chip }: {
+  group: WorkspaceGroup;
+  selected: boolean;
+  duplicate: boolean;
+  onName(id: string, name: string): void;
+  hostId: string;
+  t: Translate;
+  tokens: ExtendedThemeTokens;
+  chip(key: string, testID: string, label: string, value: WorkspaceFilter, isSelected: boolean): React.ReactElement;
+}) {
+  const identity = useWorkspaceIdentity(hostId, group.id);
+  const base = group.id ? identity.title?.trim() || t("answerQueue.untitledWorkspace") : t("answerQueue.filterOther");
+  // Report the base name, not the suffixed label: a suffix must not change what counts as a duplicate.
+  React.useEffect(() => { onName(group.id, base); }, [group.id, base, onName]);
+  const suffix = duplicate ? directoryTail(identity.directory) || (group.id ? group.id.slice(-6) : "") : "";
+  const name = suffix ? t("answerQueue.filterSameName", { name: base, suffix }) : base;
+  const testID = group.id ? `answer-queue-filter-workspace-${group.id}` : "answer-queue-filter-other";
+  return chip(group.id ? `workspace:${group.id}` : "other", testID,
+    t("answerQueue.filterChip", { name, count: group.rows.length }), group.id, selected);
+}
+
+function WorkspaceEmpty({ hostId, workspaceId, t, tokens, onSeeAll }: {
+  hostId: string;
+  workspaceId: string;
+  t: Translate;
+  tokens: ExtendedThemeTokens;
+  onSeeAll(): void;
+}) {
+  const title = useWorkspaceTitle(hostId, workspaceId);
+  const name = workspaceId ? title?.trim() || t("answerQueue.untitledWorkspace") : t("answerQueue.filterOther");
+  const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
+  return <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
+    <Text testID="answer-queue-workspace-empty" accessibilityLiveRegion="polite" style={body}>
+      {t("answerQueue.workspaceEmpty", { name })}
+    </Text>
+    <Pressable testID="answer-queue-see-all" accessibilityRole="button" onPress={onSeeAll} style={touch}>
+      <Text style={{ ...body, color: tokens.accent }}>{`· ${t("answerQueue.seeAll")}`}</Text>
+    </Pressable>
+  </View>;
 }
 
 function QueueRows({ rows, activeKey, disabled, hostId, t, tokens, titleFor, pick }: {
@@ -324,7 +489,7 @@ function QueueRow({ row, title, hostId, selected, disabled, now, t, tokens, onPr
   onLayout(event: LayoutChangeEvent): void;
 }) {
   const id = row.workspaceId ?? "";
-  const workspaceTitle = useWorkspace({ kind: "workspace", hostId, id, key: JSON.stringify([hostId, id]) }, workspace => workspace.title);
+  const workspaceTitle = useWorkspaceTitle(hostId, id);
   const [hovered, setHovered] = React.useState(false);
   const detail = [id && workspaceTitle?.trim(), plainCardText(row.firstQuestionTitle).trim()].filter(Boolean).join(" · ");
   const count = row.questionCount === 1 ? t("myMessages.unanswered.questionsOne")
@@ -451,6 +616,11 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
           return;
         }
         publishAssistantReply(agentId, reply, true);
+        // The queue read proves the same turn as the feed; publish its context before the
+        // card is shown. A context failure must not turn a readable card into an error.
+        try {
+          if (reply.context) publishCardContexts(agentId, new Map([[reply.at, reply.context]]));
+        } catch { /* The card still shows without the context line. */ }
         const card = getOptionSession(agentId, askedAt);
         if (!card) { retire("changed"); return; }
         if (!card.queueReply || card.replyText !== reply.text) throw new Error("Could not bind the question");

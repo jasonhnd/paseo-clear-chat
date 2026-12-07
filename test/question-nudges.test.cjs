@@ -438,6 +438,220 @@ test("nudge: a snooze today leaves the first notification alone and only holds r
   assert.equal(sent.length, 2, "the waiting question is reminded once the snooze has expired");
 });
 
+test("nudge: a reply snooze holds only that reply and leaves its workspace's other row alone", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const entries = [
+    conversation("agent-a", {
+      updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+      lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+    }),
+    conversation("agent-b", {
+      updatedAt: new Date(START + 8 * MINUTE).toISOString(),
+      lastUserMessageAt: new Date(START + 8 * MINUTE).toISOString(),
+    }),
+  ];
+  const pages = new Map([
+    ["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])],
+    ["agent-b", tail([assistantRow(SINGLE, START + 8 * MINUTE)])],
+  ]);
+  let replySnoozes = [];
+  const { instance, sent } = service(fakePaseo(entries, pages), {
+    now: when.now,
+    stateFile: file,
+    readSettings: async () => settings({ replySnoozes }),
+  });
+  await instance.runOnce();
+  await instance.flushState();
+  assert.equal(sent.length, 1, "one merged first notification");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8")).replies
+    .find(entry => entry.agentId === "agent-a");
+  assert.ok(stored.replyFingerprint);
+
+  replySnoozes = [{
+    agentId: "agent-a",
+    replyFingerprint: stored.replyFingerprint,
+    lastUserMessageAt: stored.lastUserMessageAt,
+    day: localDay.localDateKey(START + 40 * MINUTE),
+  }];
+  when.set(START + 40 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 2, "only the other reply is reminded");
+  assert.equal(sent[1].open.params.agentId, "agent-b");
+  assert.match(sent[1].body, /agent-b/);
+  assert.doesNotMatch(sent[1].body, /agent-a/);
+
+  // The next day the entry stops matching; both due replies can be reminded again.
+  when.set(localAt(1, 12, 0));
+  await instance.runOnce();
+  assert.equal(sent.length, 3, "a snooze expires at local midnight");
+  assert.equal(sent[2].open.params.agentId, "agent-a", "the previously snoozed row is the longest wait");
+});
+
+test("nudge: a reply snooze survives an ACP replay that restamps every row", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])]]);
+  let replySnoozes = [];
+  const { instance, sent } = service(fakePaseo(entries, pages), {
+    now: when.now,
+    startedAt: START,
+    stateFile: file,
+    readSettings: async () => settings({ replySnoozes }),
+  });
+  await instance.runOnce();
+  await instance.flushState();
+  assert.equal(sent.length, 1);
+  const stored = JSON.parse(fs.readFileSync(file, "utf8")).replies[0];
+  replySnoozes = [{
+    agentId: "agent-a",
+    replyFingerprint: stored.replyFingerprint,
+    lastUserMessageAt: stored.lastUserMessageAt,
+    day: localDay.localDateKey(START + 40 * MINUTE),
+  }];
+
+  // The host replays the conversation: every page row is stamped with the load instant,
+  // which is much later than the reply's original page instant. The directory's last user
+  // message is untouched by a replay, so the stable identity still matches.
+  pages.set("agent-a", tail([assistantRow(SINGLE, START + 35 * MINUTE)]));
+  unanswered.clearUnansweredCache();
+  // Prove the fixture really rewrote the page time: the scan row's askedAt moved while the
+  // reply-text hash stayed the same.
+  const replayedPage = await unanswered.scanUnansweredQuestions({
+    paseo: fakePaseo(entries, pages),
+    now: () => START + 40 * MINUTE,
+    budgetMs: 4_000,
+    cache: false,
+    freshDirectory: true,
+  });
+  assert.equal(replayedPage.rows[0]?.askedAt, START + 35 * MINUTE,
+    "the replayed page must carry the load instant as askedAt");
+  assert.equal(replayedPage.rows[0]?.replyFingerprint, stored.replyFingerprint,
+    "the reply text itself did not change");
+
+  when.set(START + 40 * MINUTE);
+  await instance.runOnce({ freshDirectory: true });
+  assert.equal(sent.length, 1, "the 30-minute reminder stays held after the replay");
+  assert.equal(sent.filter(item => /^n1:/.test(item.key)).length, 0);
+
+  // Negative control: the same replayed page without the snooze reminds, proving the scan
+  // really saw the restamped row rather than reusing a cached pre-replay answer.
+  unanswered.clearUnansweredCache();
+  const control = service(fakePaseo(entries, pages), {
+    now: () => START + 40 * MINUTE,
+    stateFile: file,
+    readSettings: async () => settings({}),
+  });
+  await control.instance.runOnce({ freshDirectory: true });
+  assert.equal(control.sent.length, 1, "without the snooze the replay still reminds");
+  assert.match(control.sent[0].key, /^n1:/);
+});
+
+test("nudge: a new question in the same conversation is still announced", async (t) => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const entries = [conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, START + 5 * MINUTE)])]]);
+  let replySnoozes = [];
+  const { instance, sent } = service(fakePaseo(entries, pages), {
+    now: when.now,
+    stateFile: file,
+    readSettings: async () => settings({ replySnoozes }),
+  });
+  await instance.runOnce();
+  await instance.flushState();
+  assert.equal(sent.length, 1, "the first notification is not affected by a reply snooze");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8")).replies[0];
+  replySnoozes = [{
+    agentId: "agent-a",
+    replyFingerprint: stored.replyFingerprint,
+    lastUserMessageAt: stored.lastUserMessageAt,
+    day: localDay.localDateKey(START + 80 * MINUTE),
+  }];
+  when.set(START + 40 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 1, "the snoozed reply's reminder is held");
+
+  // The person answers, and the agent asks a different question: a different reply text.
+  const answeredAt = new Date(START + 44 * MINUTE).toISOString();
+  Object.assign(entries[0].agent, { lastUserMessageAt: answeredAt, updatedAt: answeredAt });
+  pages.set("agent-a", tail([
+    assistantRow(SINGLE, START + 5 * MINUTE),
+    userRow("1A", START + 44 * MINUTE),
+    assistantRow(TWO, START + 45 * MINUTE),
+  ]));
+  unanswered.clearUnansweredCache();
+  when.set(START + 45 * MINUTE);
+  await instance.runOnce({ freshDirectory: true });
+  assert.equal(sent.length, 2, "the new question is announced even though the old one is snoozed");
+
+  when.set(START + 80 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 3, "the old reply's snooze does not hold the new question's reminder");
+});
+
+test("nudge: a first-build askedAt snooze still holds its same-day reply", async (t) => {
+  const file = temporaryStateFile(t);
+  const day = localDay.localDateKey(START + 40 * MINUTE);
+  const when = clock(START + 10 * MINUTE);
+  const replySnoozes = [{ agentId: "agent-a", askedAt: START + 5 * MINUTE, day }];
+  const first = service(liveQuestion(), {
+    now: when.now, stateFile: file, readSettings: async () => settings({ replySnoozes }),
+  });
+  await first.instance.runOnce();
+  await first.instance.flushState();
+  assert.equal(first.sent.length, 1);
+  when.set(START + 40 * MINUTE);
+  await first.instance.runOnce();
+  assert.equal(first.sent.length, 1, "the legacy entry still matches its own page instant");
+
+  // A replay rewrites the page instant; a legacy entry stops matching, which is the
+  // accepted boundary for entries written before the stable identity.
+  const replayed = new Map([["agent-a", tail([assistantRow(SINGLE, START + 35 * MINUTE)])]]);
+  unanswered.clearUnansweredCache();
+  const second = service(fakePaseo([conversation("agent-a", {
+    updatedAt: new Date(START + 5 * MINUTE).toISOString(),
+    lastUserMessageAt: new Date(START + 5 * MINUTE).toISOString(),
+  })], replayed), {
+    now: () => START + 45 * MINUTE,
+    stateFile: file,
+    readSettings: async () => settings({ replySnoozes }),
+  });
+  await second.instance.runOnce({ freshDirectory: true });
+  assert.equal(second.sent.length, 1, "the replayed instant no longer matches the legacy entry");
+  assert.match(second.sent[0].key, /^n1:/);
+});
+
+test("nudge: the settings read keeps workspace snoozes and drops malformed reply snoozes", () => {
+  const parsed = server.questionNotificationSettings({
+    questionNudgeSnoozes: [
+      { workspaceId: "ws-1", day: "2026-12-03" },
+      { workspaceId: "", day: "2026-12-03" },
+      { workspaceId: "ws-2", day: "today" },
+    ],
+    questionNudgeReplySnoozes: [
+      { agentId: "agent-a", replyFingerprint: "f1", lastUserMessageAt: 1000, day: "2026-12-03" },
+      { agentId: "agent-b", askedAt: 2000, day: "2026-12-03" },
+      { agentId: "", replyFingerprint: "f2", lastUserMessageAt: null, day: "2026-12-03" },
+      { agentId: "agent-c", replyFingerprint: "f3", lastUserMessageAt: null, day: "03-12-2026" },
+      { agentId: "agent-d", replyFingerprint: "", askedAt: "2000", day: "2026-12-03" },
+    ],
+  });
+  assert.deepEqual(parsed.snoozes, [{ workspaceId: "ws-1", day: "2026-12-03" }],
+    "an older workspace-only list still parses");
+  assert.deepEqual(parsed.replySnoozes, [
+    { agentId: "agent-a", replyFingerprint: "f1", lastUserMessageAt: 1000, day: "2026-12-03" },
+    { agentId: "agent-b", askedAt: 2000, day: "2026-12-03" },
+  ], "the stable shape and the first build's shape both survive");
+});
+
 test("nudge: the master switch off stops both the first notification and the reminder", async () => {
   const when = clock(START + 10 * MINUTE);
   const { instance, sent } = service(liveQuestion(), {

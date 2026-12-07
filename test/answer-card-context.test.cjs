@@ -155,7 +155,7 @@ test("a page that does not reach the previous message shows no context and does 
   assert.equal(byId(f.h, tree, "option-context"), undefined);
 });
 
-test("the compact sheet shows the asked line only", t => {
+test("the compact sheet keeps a short clickable turn line", t => {
   const h = createToolHarness("web", { locale: "en", agents: { a: { status: "idle" } } });
   t.after(() => { h.unmount(); h.dispose(); });
   const session = h.load("client/option-session.ts");
@@ -163,14 +163,19 @@ test("the compact sheet shows the asked line only", t => {
   session.publishAssistantReply("a", { at: 20, text: questions });
   contexts.publishCardContexts("a", contexts.buildCardContexts([
     { at: 1, type: "user_message", text: "Compare the two plans" },
-    { at: 2, type: "tool_call", detail: { type: "shell" } },
+    { at: 2, type: "tool_call", detail: { type: "shell", command: "npm test", exitCode: 0 } },
     { at: 20, type: "assistant_message", text: questions },
   ]));
   const Content = h.load("client/components/answer-pill-content.tsx").AnswerPillContent;
   const props = { context: "agent", agentId: "a", workspaceId: "w1", theme: { colors: {} }, close: () => {}, layout: { compact: true, platform: "web" }, host: { id: "h", label: "host" } };
-  const tree = h.draw({ type: Content, props });
+  let tree = h.draw({ type: Content, props });
   assert.ok(byId(h, tree, "option-context-asked"), "the sheet loses the asked line");
-  assert.equal(byId(h, tree, "option-context-turn"), undefined, "the sheet keeps the turn line");
+  const turn = byId(h, tree, "option-context-turn");
+  assert.ok(turn, "the sheet hides the turn line");
+  assert.equal(h.text(turn), "1 command");
+  turn.props.onPress();
+  tree = h.draw({ type: Content, props });
+  assert.ok(byId(h, tree, "option-turn-details"), "the compact turn line does not open the panel");
   assert.ok(byId(h, tree, "option-send"), "the sheet still shows Send");
 });
 

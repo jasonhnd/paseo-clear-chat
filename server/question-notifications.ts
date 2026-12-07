@@ -20,6 +20,7 @@ import {
   questionWasWaitingBefore,
   selectNewQuestionRows,
   selectQuestionReminders,
+  type QuestionNudgeReplySnoozeEntry,
   type QuestionNudgeSettings,
   type QuestionNudgeSnooze,
   type QuestionNotificationLanguage,
@@ -57,6 +58,7 @@ export interface QuestionNotificationSettings {
   quietStart: string | null;
   quietEnd: string | null;
   snoozes: readonly QuestionNudgeSnooze[];
+  replySnoozes: readonly QuestionNudgeReplySnoozeEntry[];
 }
 
 /** The stored snooze list, keeping only entries the daemon can use. */
@@ -73,6 +75,45 @@ function questionNudgeSnoozes(value: unknown): QuestionNudgeSnooze[] {
   return snoozes;
 }
 
+/** The stored reply snooze list, keeping only entries the daemon can use. The stable shape
+ * carries the reply-text hash and the directory's user message; the legacy shape (page
+ * instant) is kept so a document written by the first build still loads. */
+function questionNudgeReplySnoozes(value: unknown): QuestionNudgeReplySnoozeEntry[] {
+  if (!Array.isArray(value)) return [];
+  const snoozes: QuestionNudgeReplySnoozeEntry[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as {
+      agentId?: unknown;
+      replyFingerprint?: unknown;
+      lastUserMessageAt?: unknown;
+      askedAt?: unknown;
+      day?: unknown;
+    };
+    if (typeof record.agentId !== "string" || record.agentId.length === 0) continue;
+    if (typeof record.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(record.day)) continue;
+    if (typeof record.replyFingerprint === "string" && record.replyFingerprint.length > 0) {
+      const stamp = record.lastUserMessageAt;
+      if (stamp !== null && stamp !== undefined
+        && (typeof stamp !== "number" || !Number.isFinite(stamp))) continue;
+      snoozes.push({
+        agentId: record.agentId,
+        replyFingerprint: record.replyFingerprint,
+        lastUserMessageAt: stamp ?? null,
+        day: record.day,
+      });
+      continue;
+    }
+    if (typeof record.askedAt === "number" && Number.isFinite(record.askedAt)) {
+      snoozes.push({ agentId: record.agentId, askedAt: record.askedAt, day: record.day });
+    }
+  }
+  // The settings schema truncates this list on read; the slice keeps the same bound for a
+  // caller that hands the sanitizer raw preferences (the test helper, or a host that did not
+  // go through the schema).
+  return snoozes.slice(-100);
+}
+
 /** The subset of the host settings this feature reads. */
 export function questionNotificationSettings(preferences: {
   showQuestionNotifications?: unknown;
@@ -83,6 +124,7 @@ export function questionNotificationSettings(preferences: {
   questionNudgeQuietStart?: unknown;
   questionNudgeQuietEnd?: unknown;
   questionNudgeSnoozes?: unknown;
+  questionNudgeReplySnoozes?: unknown;
 } | null | undefined): QuestionNotificationSettings {
   return {
     enabled: questionNotificationsEnabled(preferences?.showQuestionNotifications),
@@ -96,6 +138,7 @@ export function questionNotificationSettings(preferences: {
     quietEnd: typeof preferences?.questionNudgeQuietEnd === "string"
       ? preferences.questionNudgeQuietEnd : null,
     snoozes: questionNudgeSnoozes(preferences?.questionNudgeSnoozes),
+    replySnoozes: questionNudgeReplySnoozes(preferences?.questionNudgeReplySnoozes),
   };
 }
 
@@ -107,6 +150,7 @@ function nudgeSettings(settings: QuestionNotificationSettings): QuestionNudgeSet
     quietStart: settings.quietStart ?? null,
     quietEnd: settings.quietEnd ?? null,
     snoozes: settings.snoozes ?? [],
+    replySnoozes: settings.replySnoozes ?? [],
   };
 }
 
@@ -617,7 +661,8 @@ export function createQuestionNotifications(
         continue;
       }
       // Rule 13: a workspace snooze holds reminders only. The first notification for a new
-      // waiting question is still sent; the snooze is applied when reminders are selected.
+      // waiting question is still sent; the snooze is applied when reminders are selected,
+      // where a reply snooze is checked first and the workspace snooze second.
       candidates.push(row);
     }
     const announcedWorkspaces = new Map<string, NonNullable<ReturnType<typeof state.clock>>>();
