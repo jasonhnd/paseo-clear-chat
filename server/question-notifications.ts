@@ -13,10 +13,12 @@ import {
   QUESTION_NOTIFICATION_TRIGGER_DELAY_MS,
   formatQuestionNotification,
   formatQuestionReminder,
+  questionAppearanceIsWatched,
   questionNotificationDismissed,
   questionNotificationKey,
   questionNotificationLanguage,
   questionNotificationsEnabled,
+  questionReplyStillWaiting,
   questionWasWaitingBefore,
   selectNewQuestionRows,
   selectQuestionReminders,
@@ -51,6 +53,9 @@ export interface QuestionNotificationSettings {
   enabled: boolean;
   language: QuestionNotificationLanguage;
   dismissed: readonly { agentId: string; at: number }[];
+  /** Rule 14: announce a wait the plugin watched appear in a conversation with no user message;
+   *  on unless stored off. */
+  notifyWithoutUserMessage: boolean;
   /** Rule 13: the first reminder level is on unless stored off. */
   remindAfter30Minutes: boolean;
   /** Rule 13: the second level is on only when stored on. */
@@ -119,6 +124,7 @@ export function questionNotificationSettings(preferences: {
   showQuestionNotifications?: unknown;
   notificationLanguage?: unknown;
   dismissedOptionReplies?: readonly { agentId: string; at: number }[];
+  questionNotifyWithoutUserMessage?: unknown;
   questionNudgeAfter30Minutes?: unknown;
   questionNudgeAfter2Hours?: unknown;
   questionNudgeQuietStart?: unknown;
@@ -130,6 +136,8 @@ export function questionNotificationSettings(preferences: {
     enabled: questionNotificationsEnabled(preferences?.showQuestionNotifications),
     language: questionNotificationLanguage(preferences?.notificationLanguage),
     dismissed: preferences?.dismissedOptionReplies ?? [],
+    // Rule 14: on unless stored off.
+    notifyWithoutUserMessage: preferences?.questionNotifyWithoutUserMessage !== false,
     // Rule 13: the first level is on unless stored off; the second is on only when stored on.
     remindAfter30Minutes: preferences?.questionNudgeAfter30Minutes !== false,
     remindAfter2Hours: preferences?.questionNudgeAfter2Hours === true,
@@ -234,15 +242,15 @@ function defaultLog(message: string, error?: unknown): void {
 }
 
 /**
- * Race one host send against its deadline. `null` means the host did not answer in time;
- * the send keeps running in the host, but this loop does not wait for it and the next
- * scan is still scheduled. A late answer is ignored.
+ * Race one promise against a deadline. `null` means it did not answer in time; the work keeps
+ * running inside the host, but the caller stops waiting. A rejection is passed on so the caller
+ * can decide whether it is worth a log line.
  */
-function withinSendDeadline(
-  promise: Promise<PluginNotificationSendResult>,
+function withinDeadline<T>(
+  promise: Promise<T>,
   timers: QuestionNotificationTimers,
   timeoutMs: number,
-): Promise<PluginNotificationSendResult | null> {
+): Promise<T | null> {
   return new Promise((resolve, reject) => {
     let settled = false;
     const timer = timers.setTimeout(() => {
@@ -268,6 +276,19 @@ function withinSendDeadline(
 }
 
 /**
+ * Race one host send against its deadline. `null` means the host did not answer in time;
+ * the send keeps running in the host, but this loop does not wait for it and the next
+ * scan is still scheduled. A late answer is ignored.
+ */
+function withinSendDeadline(
+  promise: Promise<PluginNotificationSendResult>,
+  timers: QuestionNotificationTimers,
+  timeoutMs: number,
+): Promise<PluginNotificationSendResult | null> {
+  return withinDeadline(promise, timers, timeoutMs);
+}
+
+/**
  * Rule 4: the host's dedup key must name the reply, not the page instant a replay rewrites,
  * and the host rejects a key over 128 characters. A digest of the reply identity is 64 hex
  * characters whatever the agent id looks like; after 60 seconds the identity set, not the
@@ -284,6 +305,51 @@ function hostDedupKey(row: QuestionNotificationRow): string {
 function hostReminderKey(candidate: QuestionReminderCandidate): string {
   const prefix = candidate.level === 2 ? "n2" : "n1";
   return `${prefix}:${createHash("sha256").update(questionNotificationKey(candidate.row)).digest("hex")}`;
+}
+
+/** Rule 14: a project name is decoration; a workspace list that stalls is not waited for long. */
+const PROJECT_NAME_TIMEOUT_MS = 2_000;
+
+/**
+ * Rule 14: the project's display name for every workspace a notification names. The list is
+ * best-effort: a host without the workspace directory, a failed call, a value that is not the
+ * project's own name, or a stalled answer all leave the map short, and the title falls back to
+ * the conversation name. The workspace id is never returned as a name.
+ */
+async function readProjectNames(
+  paseo: PaseoApi,
+  rows: readonly QuestionNotificationRow[],
+  timers: QuestionNotificationTimers,
+  onFailure: (message: string, error?: unknown) => void,
+): Promise<Map<string, string>> {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    const id = typeof row.workspaceId === "string" ? row.workspaceId.trim() : "";
+    if (id) ids.add(id);
+  }
+  if (ids.size === 0) return new Map();
+  const workspaces = paseo.workspaces;
+  if (!workspaces || typeof workspaces.list !== "function") return new Map();
+  let result: Awaited<ReturnType<typeof workspaces.list>> | null;
+  try {
+    result = await withinDeadline(workspaces.list(), timers, PROJECT_NAME_TIMEOUT_MS);
+  } catch (error) {
+    onFailure("could not read the conversation's project name for a question notification", error);
+    return new Map();
+  }
+  if (result === null) {
+    onFailure("the workspace directory did not answer in time for a question notification's project name");
+    return new Map();
+  }
+  const names = new Map<string, string>();
+  for (const entry of result.entries ?? []) {
+    if (!entry || typeof entry.id !== "string" || !ids.has(entry.id)) continue;
+    const name = typeof entry.projectDisplayName === "string"
+      ? entry.projectDisplayName.replace(/\s+/g, " ").trim()
+      : "";
+    if (name) names.set(entry.id, name);
+  }
+  return names;
 }
 
 /** Keep the legacy top-level batch, but coalesce children and their workspace's other rows. */
@@ -352,6 +418,8 @@ export function createQuestionNotifications(
   let triggerTimer: unknown = null;
   /** The agent whose turn asked for the next scan, when exactly one turn was coalesced. */
   let triggerAgentId: string | undefined;
+  /** Rule 14: a broken workspace directory is logged once, not on every scan. */
+  let projectNameFailureLogged = false;
 
   const ensureStateLoaded = async (): Promise<void> => {
     if (stateLoaded === null) stateLoaded = state.load();
@@ -370,6 +438,13 @@ export function createQuestionNotifications(
 
   const forget = (row: QuestionNotificationRow): void => {
     state.forget(row);
+  };
+
+  /** Rule 14: one log line for a project-name failure; a broken list must not spam the log. */
+  const logProjectNameFailure = (message: string, error?: unknown): void => {
+    if (projectNameFailureLogged) return;
+    projectNameFailureLogged = true;
+    log(message, error);
   };
 
   /**
@@ -491,6 +566,15 @@ export function createQuestionNotifications(
     }
     if (result.status === "sent" || result.status === "deduplicated") {
       for (const row of rows) attempts.delete(questionNotificationKey(row));
+      // Rule 14: the send is the last word on this wait; record it so a later scan does not
+      // treat the same reply as a fresh appearance. A failed send leaves the previous marker
+      // alone on purpose, so the next scan may try the reply once more.
+      for (const row of rows) state.observe(row.agentId, {
+        replyFingerprint: row.replyFingerprint,
+        askedAt: row.askedAt,
+        lastUserMessageAt: row.lastUserMessageAt ?? null,
+      });
+      await state.flush();
       return { status: "sent", waiting: rows.length, fresh: rows.length };
     }
     // Rule 9: one log line, no retry now; a later scan may try once more.
@@ -648,10 +732,26 @@ export function createQuestionNotifications(
     const scanDay = localDateKey(scanNow);
     const candidates: QuestionNotificationRow[] = [];
     for (const row of rows) {
-      const baselineAt = row.lastUserMessageAt ?? row.createdAt;
-      if (questionWasWaitingBefore(baselineAt, installedAt)) {
+      const previous = state.observation(row.agentId);
+      // Rule 14: this exact reply is the one the previous scan saw waiting. Its identity may
+      // have changed because a message another plugin submitted moved `lastUserMessageAt`;
+      // record the new identity so it is never announced, but do not announce the same wait.
+      if (questionReplyStillWaiting(previous, row)) {
         remember(row, waitingKeys);
         continue;
+      }
+      // Rule 14: the last successful scan of this conversation found nothing waiting, so this
+      // reply is a question the plugin watched appear. It needs no user message of its own.
+      const watched = settings.notifyWithoutUserMessage !== false
+        && questionAppearanceIsWatched(previous, row);
+      if (!watched) {
+        // Rule 3: unchanged install baseline for a conversation that was already waiting when
+        // it was first read.
+        const baselineAt = row.lastUserMessageAt ?? row.createdAt;
+        if (questionWasWaitingBefore(baselineAt, installedAt)) {
+          remember(row, waitingKeys);
+          continue;
+        }
       }
       // Rule 2: a dismissed card is seen, not merely skipped for this scan. The dismissal is
       // keyed by the page's reply instant, which a replay rewrites, so the identity is
@@ -666,7 +766,10 @@ export function createQuestionNotifications(
       candidates.push(row);
     }
     const announcedWorkspaces = new Map<string, NonNullable<ReturnType<typeof state.clock>>>();
-    for (const row of candidates) {
+    // A child that joins an already announced, still-waiting child shares its alert and
+    // reminder schedule. The announced child may itself be suppressed as the same waiting
+    // reply by rule 14, so this looks at every row, not only this scan's candidates.
+    for (const row of rows) {
       if (!row.parent || !row.workspaceId) continue;
       const clock = state.clock(row);
       if (clock?.notifiedAt != null && !announcedWorkspaces.has(row.workspaceId)) {
@@ -687,6 +790,31 @@ export function createQuestionNotifications(
       if (clock.reminded2At != null) state.markReminded(row, 2, clock.reminded2At);
       return false;
     });
+    // Rule 14: the project name is decoration for the title; read it once for this scan's
+    // fresh rows. A failure leaves the title's conversation-name fallback intact.
+    if (fresh.length > 0) {
+      const names = await readProjectNames(paseo, fresh, timers, logProjectNameFailure);
+      for (const row of fresh) {
+        const id = typeof row.workspaceId === "string" ? row.workspaceId.trim() : "";
+        row.projectName = id ? names.get(id) ?? null : null;
+      }
+    }
+    // Rule 14: record what this scan saw for every conversation it read. Rows about to be sent
+    // are excluded: their marker moves only after a successful send, so a failed send leaves
+    // the previous marker in place for a retry. Deferred rows are unknown and stay untouched.
+    const sending = new Set(fresh.map(row => row.agentId));
+    const waitingRowByAgent = new Map(rows.map(row => [row.agentId, row] as const));
+    for (const agentId of result.checkedConversations) {
+      if (deferred.has(agentId) || sending.has(agentId)) continue;
+      const row = waitingRowByAgent.get(agentId);
+      state.observe(agentId, row
+        ? {
+          replyFingerprint: row.replyFingerprint,
+          askedAt: row.askedAt,
+          lastUserMessageAt: row.lastUserMessageAt ?? null,
+        }
+        : { replyFingerprint: null });
+    }
     if (fresh.length > 0) {
       const batches = notificationBatches(fresh, row => row);
       return batchResult(await Promise.all([...batches.values()].map(batch =>

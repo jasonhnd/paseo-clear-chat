@@ -393,6 +393,14 @@ export function ClearChatSettingsPage({ theme }: PluginSurfaceProps) {
           first={false}
         />
         <ToggleRow
+          title={t("settings.questionNotifications.withoutUserMessageLabel")}
+          description={t("settings.questionNotifications.withoutUserMessageDescription")}
+          value={preferences.questionNotifyWithoutUserMessage !== false}
+          onChange={(questionNotifyWithoutUserMessage) => updateEnhancerPreferences({ questionNotifyWithoutUserMessage })}
+          tokens={tokens}
+          first={false}
+        />
+        <ToggleRow
           title={t("settings.questionNotifications.remind30Label")}
           description={t("settings.questionNotifications.remind30Description")}
           value={preferences.questionNudgeAfter30Minutes !== false}

@@ -35,6 +35,8 @@ test("the question notification switch is on by default", () => {
   });
   const { DEFAULT_PREFERENCES } = h.load("client/preferences.ts");
   assert.equal(DEFAULT_PREFERENCES.showQuestionNotifications, true);
+  assert.equal(DEFAULT_PREFERENCES.questionNotifyWithoutUserMessage, true,
+    "the watched-appearance switch is on by default");
   assert.equal(DEFAULT_PREFERENCES.notificationLanguage, "en");
   assert.equal(DEFAULT_PREFERENCES.questionNudgeAfter30Minutes, true,
     "the thirty-minute reminder is on by default");
@@ -61,7 +63,7 @@ test("the settings page shows the question notification switch in every language
     const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
     assert.ok(h.text(tree).includes(label), `${locale}: ${label}`);
     const switches = h.nodes(tree, node => node.props.accessibilityRole === "switch");
-    assert.equal(switches.length, 11, `${locale}: eleven switches`);
+    assert.equal(switches.length, 12, `${locale}: twelve switches`);
     const question = switches.filter(node => node.props.accessibilityLabel === label);
     assert.equal(question.length, 1, `${locale}: the question switch`);
     assert.equal(question[0].props["aria-checked"], true, `${locale}: on by default`);
@@ -69,6 +71,12 @@ test("the settings page shows the question notification switch in every language
     const { description, optionPreview } = r.settings.questionNotifications;
     assert.ok(h.text(tree).includes(`${description}${locale === "en" ? " " : ""}${optionPreview}`),
       `${locale}: the two notification sentences use the locale's spacing`);
+    const watchedLabel = r.settings.questionNotifications.withoutUserMessageLabel;
+    const watched = switches.filter(node => node.props.accessibilityLabel === watchedLabel);
+    assert.equal(watched.length, 1, `${locale}: the watched-appearance switch`);
+    assert.equal(watched[0].props["aria-checked"], true, `${locale}: watched appearance on by default`);
+    assert.ok(h.text(tree).includes(r.settings.questionNotifications.withoutUserMessageDescription),
+      `${locale}: the watched-appearance description`);
     for (const expected of [
       r.settings.questionNotifications.remind30Label,
       r.settings.questionNotifications.remind2hLabel,
@@ -102,9 +110,13 @@ test("an explicit off reaches the host as a stored false", async () => {
   const preferences = h.load("client/preferences.ts");
   await preferences.initializeEnhancerPreferences(server.rpc);
   assert.equal(preferences.getEnhancerPreferences().showQuestionNotifications, true);
+  assert.equal(preferences.getEnhancerPreferences().questionNotifyWithoutUserMessage, true);
   await preferences.updateEnhancerPreferences({ showQuestionNotifications: false });
   assert.equal(server.values.preferences.showQuestionNotifications, false);
   assert.equal(preferences.getEnhancerPreferences().showQuestionNotifications, false);
+  await preferences.updateEnhancerPreferences({ questionNotifyWithoutUserMessage: false });
+  assert.equal(server.values.preferences.questionNotifyWithoutUserMessage, false);
+  assert.equal(preferences.getEnhancerPreferences().questionNotifyWithoutUserMessage, false);
   h.dispose();
 });
 

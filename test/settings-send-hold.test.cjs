@@ -29,7 +29,7 @@ test("the settings page shows the undo switch and labels it in every language", 
     const tree = h.draw({ type: Page, props: { theme: { colors: {} } } });
     const text = h.text(tree);
     assert.ok(text.includes(label), `${locale}: ${label}`);
-    assert.equal(h.nodes(tree, node => node.props.accessibilityRole === "switch").length, 11, `${locale}: eleven switches`);
+    assert.equal(h.nodes(tree, node => node.props.accessibilityRole === "switch").length, 12, `${locale}: twelve switches`);
     h.unmount();
     h.dispose();
   }
