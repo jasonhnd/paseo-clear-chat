@@ -73,7 +73,7 @@ test("a queue card opens at the top and focuses the stem when the recommended op
   assert.deepEqual(view.focused, [["option-question-stem", { preventScroll: true }]]);
 });
 
-test("a stem below the fold is scrolled into the card's own viewport when it takes focus", async t => {
+test("a stem below the fold rises just far enough to enter the card's own viewport", async t => {
   const { h, Card } = fixture(t, sixOptions);
   const tree = h.draw({ type: Card, props: queueProps(h) });
   // The 200 px reading area with the stem at 208..252: just under the 24 px bottom fade.
@@ -81,11 +81,12 @@ test("a stem below the fold is scrolled into the card's own viewport when it tak
   byId(h, tree, "option-card").props.ref(view.card);
   await afterFocus();
   assert.deepEqual(view.focused, [["option-question-stem", { preventScroll: true }]]);
-  assert.equal(view.scroller.scrollTop, 80, "only the card's own area moves, by the exact deficit");
+  assert.equal(view.scroller.scrollTop, 60,
+    "the stem rises only until its bottom edge and the 8 px margin are inside the area");
   const top = 208 - view.scroller.scrollTop;
   const bottom = 252 - view.scroller.scrollTop;
-  assert.ok(top >= 24 && bottom <= 200 - 24,
-    `the focused stem is inside the viewport clear of the fade, top=${top} bottom=${bottom}`);
+  assert.ok(top >= 0 && bottom <= 200,
+    `the focused stem is inside the viewport, top=${top} bottom=${bottom}`);
 });
 
 test("a stem already inside the viewport is not scrolled when it takes focus", async t => {
@@ -96,6 +97,19 @@ test("a stem already inside the viewport is not scrolled when it takes focus", a
   await afterFocus();
   assert.deepEqual(view.focused, [["option-question-stem", { preventScroll: true }]]);
   assert.equal(view.scroller.scrollTop, 0, "a visible stem stays where the reader left the card");
+});
+
+test("a visible stem with the option far below stays at the card top", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const tree = h.draw({ type: Card, props: queueProps(h) });
+  // The stem is fully readable at the top and the recommended row is below the fold: the
+  // card keeps its own top so the context and decided rows above the question stay in view.
+  const view = viewportCard({ scrollTop: 40, rows: { F: [250, 300] }, stem: [40, 84] });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  assert.equal(view.scroller.scrollTop, 0, "the card opens at its own top");
+  assert.deepEqual(view.focused, [["option-question-stem", { preventScroll: true }]],
+    "the keyboard stays on the question while the option is below the fold");
 });
 
 test("a queue card focuses a recommended option that is already in view without scrolling", async t => {
@@ -125,6 +139,36 @@ test("a card selected while focus stays in the list still starts at the top", as
   await afterFocus();
   assert.equal(view.scroller.scrollTop, 0);
   assert.deepEqual(view.focused, [], "the list keeps the keyboard");
+});
+
+test("a card whose preamble hides the question opens with the least scroll that shows it", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const tree = h.draw({ type: Card, props: queueProps(h, { focusOptionsOnOpen: false }) });
+  // The 200 px reading area with the stem at 208..252: opening at the top shows only the
+  // context lines above it, and the first option would sit far below the fold.
+  const view = viewportCard({ scrollTop: 69, rows: { A: [250, 300] }, stem: [208, 252] });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  assert.equal(view.scroller.scrollTop, 60,
+    "the least movement that shows the stem keeps the context above it in the frame");
+  assert.deepEqual(view.focused, [], "the list keeps the keyboard");
+  const top = 208 - view.scroller.scrollTop;
+  const bottom = 252 - view.scroller.scrollTop;
+  assert.ok(top >= 0 && bottom <= 200,
+    `the question is inside the viewport, top=${top} bottom=${bottom}`);
+});
+
+test("the second reveal pass leaves a scroll the reader took in the meantime", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const tree = h.draw({ type: Card, props: queueProps(h, { focusOptionsOnOpen: false }) });
+  const view = viewportCard({ scrollTop: 69, rows: { A: [250, 300] }, stem: [208, 252] });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  assert.equal(view.scroller.scrollTop, 60, "the first pass shows the stem with the least movement");
+  // The reader scrolls inside the 200 ms the card waits for its footer to settle.
+  view.scroller.scrollTop = 320;
+  await new Promise(resolve => setTimeout(resolve, 260));
+  assert.equal(view.scroller.scrollTop, 320, "the later pass must not pull the reader back");
 });
 
 test("a redraw of the same queue card keeps the reader's scroll position", async t => {

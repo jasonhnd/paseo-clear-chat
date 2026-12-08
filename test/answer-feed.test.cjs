@@ -18,7 +18,7 @@ function entry(type, text, at, turnId) {
   };
 }
 
-function page(entries, hasOlder) {
+function page(entries, hasOlder, hasNewer = false) {
   return {
     requestId: "r",
     agentId: "a",
@@ -33,26 +33,34 @@ function page(entries, hasOlder) {
     startCursor: hasOlder ? { epoch: "e1", seq: 1 } : null,
     endCursor: { epoch: "e1", seq: 2 },
     hasOlder,
-    hasNewer: false,
+    hasNewer,
     entries,
     error: null,
   };
 }
 
-function createAgent(id) {
+function createAgent(id, readyPlan) {
   const state = {
-    older: [], recent: [], activeTurn: null, stopped: 0, failReads: 0,
-    calls: [], subscribeCount: 0,
+    older: [], recent: [], activeTurn: null, stopped: 0, failReads: 0, hasNewer: false,
+    calls: [], subscribeCount: 0, readGates: [], refreshCalls: 0, refreshGates: [],
   };
   const subscribers = [];
   const handle = {
     id,
     async refresh() {
+      state.refreshCalls += 1;
+      // A response describes the host when the request was made: a gated response keeps the
+      // turn it sampled even if the live state changes before the caller receives it.
+      const sampledTurn = state.activeTurn;
+      if (state.refreshGates.length > 0) {
+        const gate = state.refreshGates.shift();
+        await gate.promise;
+      }
       return {
         agent: {
           id,
-          activeTurn: state.activeTurn
-            ? { turnId: state.activeTurn, startedAt: new Date(0).toISOString() }
+          activeTurn: sampledTurn
+            ? { turnId: sampledTurn, startedAt: new Date(0).toISOString() }
             : null,
         },
       };
@@ -65,10 +73,18 @@ function createAgent(id) {
           throw new Error("timeline unavailable");
         }
         const older = options.direction === "before";
-        return page(older ? state.older : state.recent, !older && state.older.length > 0);
+        // A gated read snapshots its page first and delivers it later: this is the row set
+        // the request actually sampled, even if the timeline changes while it is in flight.
+        const result = page(older ? state.older : state.recent, !older && state.older.length > 0, state.hasNewer);
+        if (state.readGates.length > 0) {
+          const gate = state.readGates.shift();
+          await gate.promise;
+        }
+        return result;
       },
       subscribe(handler) {
         state.subscribeCount += 1;
+        const attempt = state.subscribeCount;
         subscribers.push(handler);
         const stop = () => {
           state.stopped += 1;
@@ -76,7 +92,7 @@ function createAgent(id) {
           if (index >= 0) subscribers.splice(index, 1);
         };
         return Object.assign(stop, {
-          ready: Promise.resolve(),
+          ready: readyPlan ? Promise.resolve().then(() => readyPlan(id, attempt)) : Promise.resolve(),
           async release() { stop(); },
         });
       },
@@ -88,12 +104,12 @@ function createAgent(id) {
   return { state, handle };
 }
 
-function createClient() {
+function createClient(readyPlan) {
   const agents = new Map();
   function agent(id) {
     let found = agents.get(id);
     if (!found) {
-      found = createAgent(id);
+      found = createAgent(id, readyPlan);
       agents.set(id, found);
     }
     return found;
@@ -106,6 +122,29 @@ function createClient() {
 
 async function settle() {
   for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve));
+}
+
+/** Hold the next timeline read and return a release function; the page was already sampled. */
+function gateNextRead(agent) {
+  let release;
+  const promise = new Promise(resolve => { release = resolve; });
+  agent.state.readGates.push({ promise });
+  return release;
+}
+
+/** Hold the next refresh response; it keeps the active turn sampled at request time. */
+function gateNextRefresh(agent) {
+  let release;
+  const promise = new Promise(resolve => { release = resolve; });
+  agent.state.refreshGates.push({ promise });
+  return release;
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
 }
 
 function settingsRpc() {
@@ -122,7 +161,7 @@ function settingsRpc() {
   };
 }
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const rpc = settingsRpc();
   const h = createToolHarness("web", { presentationHost: { rpc } });
   const session = h.load("client/option-session.ts");
@@ -135,7 +174,7 @@ async function fixture(t) {
     write: (key, value) => { drafts.set(key, value); },
     clear: key => { drafts.delete(key); },
   });
-  const host = createClient();
+  const host = createClient(options.readyPlan);
   t.after(() => { h.unmount(); h.dispose(); });
   return { h, session, feed, host, preferences, drafts };
 }
@@ -456,3 +495,424 @@ test("a timeline error resubscribes and unmount cancels further retries", async 
   assert.equal(agent.state.subscribeCount, subscribed);
 });
 
+test("a rejected first readiness does not confirm and the recovered feed still accepts events", async t => {
+  const { feed, host } = await fixture(t, {
+    readyPlan: (id, attempt) => attempt === 1 ? Promise.reject(new Error("not ready")) : Promise.resolve(),
+  });
+  const agent = host.agent("a");
+  agent.state.recent = [entry("assistant_message", two, 10, "t1")];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client });
+  t.after(() => watched.stop());
+  await watched.ready;
+  assert.equal(watched.currentCard(), null, "a rejected readiness cannot confirm a card");
+
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(watched.currentCard().questionCount, 2, "the retry reads after it becomes ready");
+  assert.ok(agent.state.subscribeCount >= 2, "a new subscription replaced the failed one");
+  assert.ok(agent.state.stopped >= 1, "the subscription that failed readiness is retired");
+
+  // The recovered feed must accept later events, not buffer them forever.
+  agent.state.recent = [entry("assistant_message", one, 20, "t2")];
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t2" });
+  await settle();
+  assert.equal(watched.currentCard().questionCount, 1, "the recovered feed processes turn completions");
+});
+
+test("a tail page that reports newer data is not a successful confirmation", async t => {
+  const { feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  agent.state.recent = [entry("assistant_message", two, 10, "t1")];
+  agent.state.hasNewer = true;
+  const seen = [];
+  const watched = feed.startAnswerFeed({
+    serverId: "srv", agentId: "a", client: host.client,
+    onSync: (ok, latest) => seen.push([ok, latest]),
+  });
+  t.after(() => watched.stop());
+  await watched.ready;
+  assert.equal(seen.some(([ok]) => ok), false, "a page with omitted newer rows cannot confirm");
+});
+
+test("a held first read cannot publish past a buffered replacement and terminal error", async t => {
+  const warnings = warnSpy(t);
+  const { session, feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  agent.state.recent = [entry("assistant_message", two, 10, "t1")];
+  const release = gateNextRead(agent);
+  const seen = [];
+  const watched = feed.startAnswerFeed({
+    serverId: "srv", agentId: "a", client: host.client, history: "tail",
+    onSync: (ok, latest) => seen.push([ok, latest]),
+  });
+  t.after(() => watched.stop());
+  await settle();
+  assert.equal(agent.state.calls.length, 1, "the first read is the held one");
+
+  // The replacement and then the terminal error arrive while that read is still pending.
+  agent.handle.emit({ type: "replacement", epoch: "e2" });
+  agent.handle.emit({ type: "error", error: "socket closed" });
+  release();
+  await settle();
+
+  assert.equal(seen.some(([ok]) => ok), false, "the held read must not confirm after the error");
+  assert.equal(session.getOptionSessionAt("a", 10), null, "the held read must not publish");
+  assert.equal(agent.state.stopped, 1, "the error retires the first subscription");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.ok(agent.state.subscribeCount >= 2, "the error starts the next subscription");
+  assert.equal(watched.currentCard()?.at, 10, "the recovered subscription publishes the live timeline");
+  assert.ok(warnings.length > 0);
+});
+
+test("a buffered replacement cannot swallow the terminal error of a recovering subscription", async t => {
+  const secondReady = deferred();
+  const { session, feed, host } = await fixture(t, {
+    readyPlan: (id, attempt) => attempt === 2 ? secondReady.promise : Promise.resolve(),
+  });
+  const agent = host.agent("a");
+  agent.state.recent = [];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+
+  agent.handle.emit({ type: "error", error: "socket closed" });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(agent.state.subscribeCount, 2, "the first error started a replacement subscription");
+
+  // While the replacement subscription is not ready, a replacement and then an error
+  // arrive. The error must end that subscription too, not be filtered by the replacement.
+  agent.state.recent = [entry("assistant_message", two, 10, "t1")];
+  agent.handle.emit({ type: "replacement", epoch: "e2" });
+  agent.handle.emit({ type: "error", error: "socket closed again" });
+  secondReady.resolve();
+  await settle();
+
+  assert.ok(agent.state.stopped >= 2, "the terminal error retires the replacement subscription");
+  assert.equal(session.getOptionSessionAt("a", 10), null,
+    "the buffered replacement must not publish before the next subscription is ready");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.ok(agent.state.subscribeCount >= 3, "the error starts another subscription");
+  assert.equal(watched.currentCard()?.at, 10, "the next ready subscription publishes");
+});
+
+test("a read queued before an error cannot publish under the replacement subscription", async t => {
+  const never = new Promise(() => {});
+  const { session, feed, host } = await fixture(t, {
+    readyPlan: (id, attempt) => attempt === 2 ? never : Promise.resolve(),
+  });
+  const agent = host.agent("a");
+  agent.state.recent = [];
+  const seen = [];
+  const watched = feed.startAnswerFeed({
+    serverId: "srv", agentId: "a", client: host.client, history: "tail",
+    onSync: (ok, latest) => seen.push([ok, latest]),
+  });
+  t.after(() => watched.stop());
+  await watched.ready;
+
+  agent.state.recent = [entry("assistant_message", two, 10, "t1")];
+  const release = gateNextRead(agent);
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t1" });
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t1" });
+  await settle();
+  agent.handle.emit({ type: "error", error: "socket closed" });
+  release();
+  await settle();
+  await new Promise(resolve => setTimeout(resolve, 60));
+
+  assert.equal(session.getOptionSessionAt("a", 10), null, "the queued read must not publish after the error");
+  assert.equal(seen.some(([ok, latest]) => ok && latest === 10), false,
+    "a read queued before the error must not confirm under the next subscription");
+});
+
+test("a sleeping retry cannot adopt a subscription that replaced the failed one", async t => {
+  const never = new Promise(() => {});
+  const { session, feed, host } = await fixture(t, {
+    readyPlan: (id, attempt) => attempt === 2 ? never : Promise.resolve(),
+  });
+  const agent = host.agent("a");
+  agent.state.recent = [];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+
+  agent.state.recent = [entry("assistant_message", two, 10, "t1")];
+  agent.state.failReads = 1;
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t1" });
+  await new Promise(resolve => setTimeout(resolve, 3));
+  agent.handle.emit({ type: "error", error: "socket closed" });
+  await new Promise(resolve => setTimeout(resolve, 60));
+
+  assert.equal(session.getOptionSessionAt("a", 10), null, "the retry must not publish under the new subscription");
+});
+
+test("a replacement during a press read cannot restore the old confirmation", async t => {
+  const { h, session, host } = await fixture(t);
+  const freshness = h.load("client/recent-answer-freshness.ts");
+  const agent = host.agent("a");
+  agent.state.recent = [entry("assistant_message", two, 10, "t1")];
+  const releaseWatch = freshness.retainRecentAnswerWatch("a", host.client);
+  t.after(() => releaseWatch());
+  await settle();
+  assert.equal(freshness.recentAnswerWatchLatest("a"), 10);
+
+  const release = gateNextRead(agent);
+  const result = freshness.confirmRecentAnswerCurrent("a", 10, host.client);
+  await settle();
+
+  // The timeline is replaced while the press read is still holding the old page.
+  agent.state.recent = [];
+  agent.handle.emit({ type: "replacement", epoch: "e2" });
+  await settle();
+  assert.equal(freshness.recentAnswerWatchLatest("a"), null, "the replacement withdrew the confirmation");
+  release();
+
+  assert.equal(await result, "unknown", "the old press page cannot confirm a superseded timeline");
+  assert.equal(freshness.recentAnswerWatchLatest("a"), null, "the old press page must not restore the confirmation");
+  assert.equal(session.getOptionSessionAt("a", 10)?.replyText, two, "the old press page changed no stored reply");
+});
+
+test("a rewind voids a read that started before it and rereads the timeline", async t => {
+  const { h, session, host } = await fixture(t);
+  const freshness = h.load("client/recent-answer-freshness.ts");
+  const agent = host.agent("a");
+  agent.state.recent = [];
+  const releaseWatch = freshness.retainRecentAnswerWatch("a", host.client);
+  t.after(() => releaseWatch());
+  await settle();
+  assert.equal(freshness.recentAnswerWatchLatest("a"), null);
+  const callsBefore = agent.state.calls.length;
+
+  agent.state.recent = [entry("assistant_message", two, 10, "t1")];
+  const release = gateNextRead(agent);
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t1" });
+  await settle();
+
+  // The rewind removes the rows this pending read sampled, without changing the wire epoch.
+  // The pinned host retires the half-open range [retireFromSeq, seq); the mock removes the
+  // rows that range names, so the held page really lost its row.
+  agent.state.recent = agent.state.recent.filter(row => !(row.seqStart >= 5 && row.seqStart < 11));
+  agent.handle.emit({ type: "rewind", epoch: "e1", seq: 11, retireFromSeq: 5 });
+  release();
+  await settle();
+
+  assert.equal(session.getOptionSessionAt("a", 10), null, "the pre-rewind page must not publish");
+  assert.equal(freshness.recentAnswerWatchLatest("a"), null, "the pre-rewind page must not confirm");
+  assert.ok(agent.state.calls.length > callsBefore + 1, "the rewind rereads the timeline");
+});
+
+test("a completion during a recovery read is not dropped with the previous turn", async t => {
+  const { session, feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  // The feed remembers turn A; its completion and B's start are missed while disconnected.
+  agent.state.activeTurn = "t1";
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+  assert.equal(agent.state.calls.length, 1, "the baseline read saw turn A");
+
+  // The restore names the active turn B and holds its page.
+  agent.state.activeTurn = "t2";
+  const release = gateNextRead(agent);
+  agent.handle.emit({ type: "subscription_restored" });
+  await settle();
+  assert.equal(agent.state.calls.length, 2, "the restore read is the held one");
+
+  // B completes while that read is still in flight. The completion belongs to the turn
+  // the host named, so it must queue a read of its own instead of being matched to A.
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t2" });
+  agent.state.activeTurn = null;
+  agent.state.recent = [entry("assistant_message", one, 20, "t2")];
+  release();
+  await settle();
+  assert.equal(agent.state.calls.length, 3, "the completion queued a read after the recovery one");
+  assert.equal(session.getOptionSession("a")?.at, 20, "the reply finished during the recovery read is shown");
+});
+
+test("a turn started during a held refresh is not replaced by that older snapshot", async t => {
+  const { session, feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  // The feed is accepting and already tracks turn A from its baseline.
+  agent.state.activeTurn = "t1";
+  agent.state.recent = [entry("assistant_message", one, 10, "t1")];
+  const seen = [];
+  const watched = feed.startAnswerFeed({
+    serverId: "srv", agentId: "a", client: host.client, history: "tail",
+    onSync: (ok, latest) => seen.push([ok, latest]),
+  });
+  t.after(() => watched.stop());
+  await watched.ready;
+  seen.length = 0;
+
+  // A recovery refresh samples turn B and holds its response.
+  agent.state.activeTurn = "t2";
+  const releaseRefresh = gateNextRefresh(agent);
+  agent.handle.emit({ type: "subscription_restored" });
+  await settle();
+  assert.equal(agent.state.refreshCalls, 2, "the recovery refresh is the held one");
+
+  // Turn C starts before the B response is delivered. The page read that follows samples
+  // rows before C's reply exists, so only a follow-up read can show it.
+  agent.handle.emit({ type: "turn_started", provider: "mock", turnId: "t3" });
+  const releasePage = gateNextRead(agent);
+  releaseRefresh();
+  await settle();
+
+  // C finishes while that page is in flight. Its completion must queue a read instead of
+  // being compared with the stale B snapshot and dropped.
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t3" });
+  agent.state.activeTurn = null;
+  agent.state.recent = [entry("assistant_message", two, 30, "t3")];
+  releasePage();
+  await settle();
+
+  assert.equal(watched.currentCard()?.at, 30, "the newer turn's completion reached the card");
+  assert.equal(session.getOptionSession("a")?.at, 30, "the newer turn's reply was published");
+  assert.equal(seen.filter(([ok, latest]) => ok && latest === 30).length, 1,
+    "the newer turn's read reported exactly once");
+});
+
+test("a recovery snapshot without an active turn is adopted when no newer start arrives", async t => {
+  const { feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  agent.state.activeTurn = "t1";
+  agent.state.recent = [entry("assistant_message", one, 10, "t1")];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+
+  // The recovery says no turn is active. No live start arrives while that read is pending,
+  // so the snapshot's null must be adopted: the feed must stop treating t1 as streaming.
+  agent.state.activeTurn = null;
+  const releaseRefresh = gateNextRefresh(agent);
+  agent.handle.emit({ type: "subscription_restored" });
+  await settle();
+  const releasePage = gateNextRead(agent);
+  releaseRefresh();
+  await settle();
+  releasePage();
+  await settle();
+
+  // With no turn tracked, a committed assistant row event reads the tail again; while a
+  // turn were still tracked, that event alone would not queue a read.
+  const callsBefore = agent.state.refreshCalls;
+  agent.handle.emit({ type: "timeline", provider: "mock", item: { type: "assistant_message", text: "Later" } });
+  await settle();
+  assert.equal(agent.state.refreshCalls, callsBefore + 1, "the null snapshot was adopted");
+});
+
+test("a completed reply on the recovery page is not withheld by the turn that just ended", async t => {
+  const { session, feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  agent.state.activeTurn = "t1";
+  agent.state.recent = [entry("assistant_message", one, 10, "t1")];
+  const seen = [];
+  const watched = feed.startAnswerFeed({
+    serverId: "srv", agentId: "a", client: host.client, history: "tail",
+    onSync: (ok, latest) => seen.push([ok, latest]),
+  });
+  t.after(() => watched.stop());
+  await watched.ready;
+  seen.length = 0;
+
+  // A recovery refresh samples turn B and holds its response.
+  agent.state.activeTurn = "t2";
+  const releaseRefresh = gateNextRefresh(agent);
+  agent.handle.emit({ type: "subscription_restored" });
+  await settle();
+  assert.equal(agent.state.refreshCalls, 2, "the recovery refresh is the held one");
+
+  // C starts and completes before that response lands, so the recovery page is requested
+  // after C finished and really contains C's finished reply.
+  agent.handle.emit({ type: "turn_started", provider: "mock", turnId: "t3" });
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t3" });
+  agent.state.recent = [
+    entry("assistant_message", one, 10, "t1"),
+    entry("assistant_message", two, 30, "t3"),
+  ];
+  const releasePage = gateNextRead(agent);
+  releaseRefresh();
+  await settle();
+
+  // The follow-up cannot save this page: every attempt fails.
+  agent.state.failReads = 4;
+  releasePage();
+  await settle();
+  await new Promise(resolve => setTimeout(resolve, 120));
+
+  assert.equal(watched.currentCard()?.at, 30, "the reply read on the first recovery page is shown");
+  assert.equal(session.getOptionSession("a")?.at, 30, "the completed reply was published");
+  assert.ok(seen.some(([ok, latest]) => ok && latest === 30), "onSync sees the completed turn");
+});
+
+test("a completion during a refresh that sampled the same turn ends it for the page filter", async t => {
+  const { feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  agent.state.activeTurn = "t1";
+  agent.state.recent = [entry("assistant_message", one, 10, "t1")];
+  const seen = [];
+  const watched = feed.startAnswerFeed({
+    serverId: "srv", agentId: "a", client: host.client, history: "tail",
+    onSync: (ok, latest) => seen.push([ok, latest]),
+  });
+  t.after(() => watched.stop());
+  await watched.ready;
+  seen.length = 0;
+
+  // C is already tracked, and the held refresh samples C as the active turn.
+  agent.handle.emit({ type: "turn_started", provider: "mock", turnId: "t3" });
+  agent.state.activeTurn = "t3";
+  const releaseRefresh = gateNextRefresh(agent);
+  agent.handle.emit({ type: "subscription_restored" });
+  await settle();
+
+  // C completes before the response that names C arrives. The page is requested after the
+  // completion, so it contains the reply the stale snapshot calls streaming.
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t3" });
+  agent.state.recent = [
+    entry("assistant_message", one, 10, "t1"),
+    entry("assistant_message", two, 30, "t3"),
+  ];
+  const releasePage = gateNextRead(agent);
+  releaseRefresh();
+  await settle();
+
+  agent.state.failReads = 4;
+  releasePage();
+  await settle();
+  await new Promise(resolve => setTimeout(resolve, 120));
+
+  assert.equal(watched.currentCard()?.at, 30, "the turn ended by the time its page was read");
+  assert.ok(seen.some(([ok, latest]) => ok && latest === 30), "the first page reports the finished turn");
+});
+
+test("a reply row on a page returned while its turn is still streaming stays withheld", async t => {
+  const { feed, host } = await fixture(t);
+  const agent = host.agent("a");
+  agent.state.activeTurn = "t1";
+  agent.state.recent = [entry("assistant_message", one, 10, "t1")];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+
+  agent.state.activeTurn = "t2";
+  const releaseRefresh = gateNextRefresh(agent);
+  agent.handle.emit({ type: "subscription_restored" });
+  await settle();
+  agent.handle.emit({ type: "turn_started", provider: "mock", turnId: "t3" });
+  agent.state.recent = [
+    entry("assistant_message", one, 10, "t1"),
+    entry("assistant_message", two, 30, "t3"),
+  ];
+  const releasePage = gateNextRead(agent);
+  releaseRefresh();
+  await settle();
+  releasePage();
+  await settle();
+  assert.equal(watched.currentCard()?.at, 10, "a row from the still-streaming turn is not published");
+
+  // Its completion makes the same row displayable on the next read.
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t3" });
+  agent.state.activeTurn = null;
+  await settle();
+  assert.equal(watched.currentCard()?.at, 30, "the finished row publishes after its completion");
+});

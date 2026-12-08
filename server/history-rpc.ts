@@ -327,6 +327,8 @@ function decisionsOnDay(
       return {
         at: record.at,
         agentId: record.agentId,
+        ...(record.projectRoot ? { projectRoot: record.projectRoot } : {}),
+        ...(record.project ? { project: record.project } : {}),
         title: record.title,
         question: record.question,
         ...(record.ambiguousQuestions === undefined || record.ambiguousQuestions === null

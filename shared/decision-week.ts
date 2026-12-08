@@ -34,6 +34,12 @@ import { formatClock } from "./local-day";
  *    · Tue` line. Only an explicit pointer hides a row; a repeated question number from an
  *    older record, or a change whose earlier answer is not in this week, stays as it was. The
  *    day view keeps the earlier row and marks it with `supersededBy`, so history is not erased.
+ * 8. A decision's project is the last folder of its repository root (`projectRoot`), then of
+ *    its working directory (`project`), then the Other bucket. Every worktree of one repository
+ *    shares a root, so it counts once. The chips count the same rows the list shows, so their
+ *    counts add up to the week's rows. A filter hides rows on screen only: the week count, the
+ *    day and conversation grouping and both exports still use the unfiltered week, and the
+ *    exports never gain a project column.
  */
 
 export const DECISION_WEEK_CSV_HEADER = "date,time,conversation,question,letter,option,note";
@@ -181,6 +187,104 @@ export function groupDecisionWeek(
     });
   }
   return groups;
+}
+
+/**
+ * The last folder of a path, or null when the path carries none. Both separators are read, so
+ * a Windows working directory yields the same kind of name as a POSIX one. A trailing
+ * separator is ignored; a root (`/`) has no folder and returns null.
+ */
+export function projectNameFromPath(path: string | null | undefined): string | null {
+  const value = path?.trim();
+  if (!value) return null;
+  const segments = value.split(/[\\/]+/).filter(segment => segment.length > 0);
+  return segments.length > 0 ? segments[segments.length - 1] ?? null : null;
+}
+
+/**
+ * The bucket for a decision whose record carries no readable project path. A NUL byte cannot
+ * appear in a directory name, so this key never collides with a real project.
+ */
+export const DECISION_WEEK_OTHER_PROJECT = "\u0000other";
+
+/**
+ * A decision's project key: the last folder of its repository root, then of its working
+ * directory, then Other. The key is the display name: two repositories whose roots end in the
+ * same folder name share one chip, which the design accepts as a known limit.
+ */
+export function decisionWeekProject(decision: Pick<HistoryDecision, "projectRoot" | "project">): string {
+  return projectNameFromPath(decision.projectRoot)
+    ?? projectNameFromPath(decision.project)
+    ?? DECISION_WEEK_OTHER_PROJECT;
+}
+
+export interface WeekProjectCount {
+  /** A project name, or `DECISION_WEEK_OTHER_PROJECT`. */
+  project: string;
+  count: number;
+}
+
+/**
+ * The chip counts over a grouped week. They count the same rows the list draws, so their sum
+ * equals the unfiltered week's row count. The largest project comes first; Other always sits
+ * last, whatever its count.
+ */
+export function countDecisionWeekProjects(groups: readonly WeekDayGroup[]): WeekProjectCount[] {
+  const counts = new Map<string, number>();
+  for (const day of groups) {
+    for (const decision of day.decisions) {
+      const project = decisionWeekProject(decision);
+      counts.set(project, (counts.get(project) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .map(([project, count]) => ({ project, count }))
+    .sort((left, right) => {
+      const leftOther = left.project === DECISION_WEEK_OTHER_PROJECT;
+      const rightOther = right.project === DECISION_WEEK_OTHER_PROJECT;
+      if (leftOther !== rightOther) return leftOther ? 1 : -1;
+      if (left.count !== right.count) return right.count - left.count;
+      return left.project < right.project ? -1 : left.project > right.project ? 1 : 0;
+    });
+}
+
+/**
+ * Only the rows of `project`, keeping the day and conversation grouping. A day or a
+ * conversation left with no row is dropped; headings and the order inside a conversation are
+ * untouched. `null` means no filter and returns the week as given.
+ */
+export function filterDecisionWeek(
+  groups: readonly WeekDayGroup[],
+  project: string | null,
+): WeekDayGroup[] {
+  if (project === null) return [...groups];
+  const days: WeekDayGroup[] = [];
+  for (const day of groups) {
+    const conversations = day.conversations
+      .map(conversation => ({
+        ...conversation,
+        decisions: conversation.decisions.filter(decision => decisionWeekProject(decision) === project),
+      }))
+      .filter(conversation => conversation.decisions.length > 0);
+    if (conversations.length === 0) continue;
+    days.push({
+      ...day,
+      conversations,
+      decisions: conversations.flatMap(conversation => conversation.decisions),
+    });
+  }
+  return days;
+}
+
+/**
+ * The one project a conversation group belongs to, or null when its rows disagree or belong
+ * to Other. Used only for the label beside a conversation title, so it never guesses.
+ */
+export function decisionWeekGroupProject(group: Pick<WeekDecisionGroup, "decisions">): string | null {
+  const projects = new Set(group.decisions.map(decisionWeekProject));
+  if (projects.size !== 1) return null;
+  const [only] = [...projects];
+  return only === undefined || only === DECISION_WEEK_OTHER_PROJECT ? null : only;
 }
 
 export interface WeekExportDocument {

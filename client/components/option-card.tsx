@@ -23,7 +23,7 @@ import { ConversationDecisions } from "./conversation-decisions";
 import { ProjectDecisions } from "./project-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
 import { answerCardText, choiceLetters, questionNumber } from "../option-questions";
-import type { OptionQuestion, OptionQuestionDisplayPart, OptionQuestionDisplayText } from "../../shared/option-questions";
+import { answerCardStemParts, splitOptionExplanation, type OptionQuestion, type OptionQuestionDisplayPart, type OptionQuestionDisplayText } from "../../shared/option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
 import { withAlpha } from "./theme-tokens";
@@ -139,6 +139,22 @@ function rowFitsScrollViewport(node: HTMLElement | null, scroller: HTMLElement |
   return row.top >= view.top + fadeInset && row.bottom <= view.bottom - fadeInset;
 }
 
+/**
+ * True when the scroll area at its own top shows this row whole. The fade only matters for
+ * a row it would clip, so this test uses the plain bounds: a stem that fits the area from
+ * the card top keeps the card there, which is what leaves the decided lines and the
+ * context above it in the same frame. The card moves down only when the stem would not be
+ * shown at all.
+ */
+function rowShownFromTop(node: HTMLElement | null, scroller: HTMLElement | null): boolean {
+  if (!node || !scroller) return false;
+  if (typeof node.getBoundingClientRect !== "function" || typeof scroller.getBoundingClientRect !== "function") return false;
+  const rect = node.getBoundingClientRect();
+  const offset = scroller.scrollTop + rect.top - scroller.getBoundingClientRect().top;
+  const height = typeof rect.height === "number" ? rect.height : rect.bottom - rect.top;
+  return offset >= 0 && offset + height <= scroller.clientHeight;
+}
+
 /** Put the first option's row at the top of the queue card's own scroll area. */
 function scrollRowToTop(node: HTMLElement | null, scrollerId: string): void {
   if (!node) return;
@@ -147,6 +163,29 @@ function scrollRowToTop(node: HTMLElement | null, scrollerId: string): void {
   const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
   const next = scroller.scrollTop + node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
   scroller.scrollTop = Math.max(0, Math.min(next, max));
+}
+
+/**
+ * Put the stem in the reading area with the least movement that shows it whole. A stem the
+ * bottom edge cuts and a stem entirely below the area both move to the same minimal offset:
+ * the stem's bottom edge plus the margin at the area's bottom, so the decided lines and the
+ * context above it stay in the same frame whenever they fit. Only a stem taller than the
+ * area aligns with its top, because no offset can show it whole. `scrollRowToTop` scrolls
+ * further than this rule allows.
+ */
+function revealStemIn(scroller: HTMLElement, stem: HTMLElement): void {
+  const rect = stem.getBoundingClientRect();
+  const top = scroller.scrollTop + rect.top - scroller.getBoundingClientRect().top;
+  const height = typeof rect.height === "number" ? rect.height : rect.bottom - rect.top;
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const edge = 8;
+  // A stem as tall as the reading area leaves no room for the edge; keeping the margin
+  // would cut its top line, so the stem's own top becomes the least movement.
+  const margin = scroller.clientHeight - height >= edge ? edge : 0;
+  const target = height > scroller.clientHeight
+    ? top
+    : Math.max(0, top + height + margin - scroller.clientHeight);
+  scroller.scrollTop = Math.max(0, Math.min(target, max));
 }
 
 function isInlineLink(target: Element | undefined): boolean {
@@ -168,20 +207,9 @@ export function keptScrollTop(scrollTop: number, before: number, after: number, 
 /**
  * An option's first line is its title; the rest of that first block and every following
  * markdown block are its explanation. The row and the titles-only switch both read this,
- * so "this option has an explanation" means the same thing in both places.
+ * so "this option has an explanation" means the same thing in both places. The split lives
+ * in shared/ so the same-question identity reads the same boundary the card draws.
  */
-export function splitOptionExplanation(
-  option: OptionQuestion["options"][number],
-  display: OptionQuestionDisplayText | undefined,
-): { title: string; explanation: OptionQuestionDisplayPart[] } {
-  const [firstPart, ...following] = display?.options[option.letter] ?? [{ kind: "text" as const, text: option.text }];
-  const [title, ...rest] = (firstPart?.text ?? option.text).split("\n");
-  return {
-    title: title ?? "",
-    explanation: [...(rest.length ? [{ kind: "text" as const, text: rest.join("\n") }] : []), ...following],
-  };
-}
-
 /** True when any option on this question has an explanation under its title line. */
 export function questionHasOptionDetails(question: OptionQuestion, display: OptionQuestionDisplayText | undefined): boolean {
   return question.options.some(option => splitOptionExplanation(option, display).explanation.length > 0);
@@ -202,6 +230,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   keptEditable?: boolean;
   queue?: { title: string; send: GuardedOptionSender; blocked: "running" | "archived" | null; queueing: boolean;
     pendingPermission?: PendingCardPermission | null; isCurrent(): boolean; focusOptionsOnOpen?: boolean;
+    /** Height the question scroll keeps so one stem line never collapses. */
+    scrollFloor?: number;
+    /** Title and stopped warning drawn at the top of the question scroll. */
+    header?: React.ReactNode;
+    /** Reports the fixed footer height to the queue column's budget. */
+    onFooterLayout?(heightPx: number): void;
     /** The host reported `error` or `closed` for this agent at the last read. */
     stopped?: boolean };
 }) {
@@ -283,17 +317,24 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     session?.set.questions ?? null,
   );
   const showContext = context !== null && preferences.showAnswerContext !== false;
+  // The two decision lines have their own gate. The Answer queue can draw a card without the
+  // cached context block, and a decision is a fact about the ledger, not part of the asked or
+  // turn line; a conversation card keeps the old rule, so a card without context shows exactly
+  // what it showed before. The narrow queue sheet keeps one line: the project line needs the
+  // wide queue or a conversation card.
+  const showDecisionLines = queue ? preferences.showAnswerContext !== false : showContext;
+  const showProjectLine = showDecisionLines && !(queue && compact);
   // The viewer follows the stored reply text alone. The Answer queue can show a card
   // without a cached context block, and hiding the context lines must not hide the entry.
   const replyAvailable = (session?.replyText ?? "").trim().length > 0;
   // The queue screen keeps its own footer and header; the conversation line belongs to the card.
-  const showConversationDecisions = cardVisible && !queue && showContext
+  const showConversationDecisions = cardVisible && showDecisionLines
     && conversationDecisions !== null && conversationDecisions.decisions.length > 0;
   // "This project" sits under "Decided here" and takes the same switch. Its first version has
   // no setting of its own, and it never depends on the "Last time" switch.
   const relatedDecisions = conversationDecisions?.related ?? [];
   const relatedTotal = conversationDecisions?.relatedTotal ?? relatedDecisions.length;
-  const showProjectDecisions = cardVisible && !queue && showContext && relatedDecisions.length > 0;
+  const showProjectDecisions = cardVisible && showProjectLine && relatedDecisions.length > 0;
   const cardKey = focusCardKey(agentId, at);
   const replyIdentity = session?.set ?? null;
   replyViewer.current = openReplyCard;
@@ -319,12 +360,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
   }
   // Ancestors cannot see this state; the queue asks this before its own shortcuts.
+  // The two decision lists open in a host portal like the viewer and the turn panel, so an
+  // open list must register too, or L, J and K act on the card behind it.
   // Kept above the card's early return so the hook order never depends on visibility.
   useEffect(() => {
-    if (!replyOpen && !turnOpen) return;
+    if (!replyOpen && !turnOpen && !decisionsOpen && !projectDecisionsOpen) return;
     openCardOverlays += 1;
     return () => { openCardOverlays -= 1; };
-  }, [replyOpen, turnOpen]);
+  }, [replyOpen, turnOpen, decisionsOpen, projectDecisionsOpen]);
   // The card feeds the shared receipt store while it is open; the composer pin keeps
   // feeding it after the send. The store owns the single timer, not this card.
   const showAnswerReceipt = preferences.showAnswerReceipt !== false;
@@ -423,6 +466,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => {
     if (Platform.OS !== "web") return;
     if (surface === "queue" ? !cardVisible : !focusOptionsOnOpen) return;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
     const timer = setTimeout(() => {
       const card = root.current;
       if (!card) return;
@@ -431,8 +475,36 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       if (surface !== "popover" && !isVisibleFocusSurface(card)) return;
       let queueScroller: HTMLElement | null = null;
       if (surface === "queue") {
+        // A queue card opens at its own top: the context lines and the decided rows above
+        // the question stay readable. Only a stem the area does not show whole moves, and it
+        // moves the least distance that shows it: whether the bottom edge cuts it or it sits
+        // entirely below the area, it rises just far enough for its bottom edge and margin,
+        // so the decided lines above it share the frame whenever they fit.
         queueScroller = card.querySelector<HTMLElement>('[data-testid="answer-queue-card-scroll"]');
         if (queueScroller && typeof queueScroller.scrollTop === "number") queueScroller.scrollTop = 0;
+        const revealStem = () => {
+          const stem = card.querySelector<HTMLElement>('[data-testid="option-question-stem"]');
+          if (queueScroller && stem && !rowShownFromTop(stem, queueScroller)) {
+            revealStemIn(queueScroller, stem);
+          }
+        };
+        revealStem();
+        // The footer takes its height after the first pass, so settle twice: a stem the
+        // taller area now shows from the top puts the card back at its top, which keeps the
+        // context and the decided rows visible. `ours` is the scroll this effect last set;
+        // any other value means the reader took over and no later pass moves it.
+        let ours = queueScroller?.scrollTop ?? 0;
+        const settle = () => {
+          if (!queueScroller || queueScroller.scrollTop !== ours) return;
+          const stem = card.querySelector<HTMLElement>('[data-testid="option-question-stem"]');
+          if (stem && rowShownFromTop(stem, queueScroller)) queueScroller.scrollTop = 0;
+          else revealStem();
+          ours = queueScroller.scrollTop;
+        };
+        settleTimer = setTimeout(() => {
+          settle();
+          settleTimer = setTimeout(settle, 400);
+        }, 200);
         if (!focusOptionsOnOpen) return;
       }
       const current = getOptionSessionAt(agentId, at);
@@ -443,21 +515,19 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       const node = card.querySelector<HTMLElement>(`[data-testid="option-row-${option.letter}"]`);
       if (surface !== "popover" && (current.sendState === "queued" || node?.matches?.(':disabled, [aria-disabled="true"]'))) return;
       if (surface === "queue") {
-        // Keep keyboard focus and the viewport together: an option below the fold leaves
-        // focus on the question itself, where the letter shortcuts still work. Focusing
-        // alone does not move the card's own scroll area, so reveal the stem it is now on.
-        // Only that area moves (preventScroll on focus), never the host page.
+        // Keyboard focus stays with the question when the option is below the fold, where
+        // the letter shortcuts still work; the card does not scroll for the option. Only
+        // the stem rule above moves the reading area, and focus never scrolls the host.
         const stem = card.querySelector<HTMLElement>('[data-testid="option-question-stem"]');
         if (queueScroller && !rowFitsScrollViewport(node, queueScroller) && stem) {
           stem.focus?.({ preventScroll: true });
-          scrollRowIntoView(stem, "answer-queue-card-scroll");
         } else node?.focus({ preventScroll: true });
         return;
       }
       node?.focus({ preventScroll: true });
       scrollRowIntoView(node, undefined);
     }, 0);
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); if (settleTimer !== null) clearTimeout(settleTimer); };
   }, [agentId, at, surface, focusOptionsOnOpen, cardVisible, takeDockOpenFocus]);
   const cappedPopover = Platform.OS === "web" && surface === "popover" && (!readOnlyNow || followupAvailable);
   // The popover, compact sheet and dock keep the card footer's main Send outside their
@@ -1557,7 +1627,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const markdownProps = { tokens, linkHint: t("answerCard.openLinkHint"), interactive: !measure };
     const renderBlock = (kind: "code" | "table", text: string, key: number) => <CardTextBlock key={key} kind={kind} text={text}
       tokens={tokens} interactive={!measure} label={t(kind === "code" ? "answerCard.codeBlock" : "answerCard.tableBlock")} />;
-    const stem = display?.question ?? [{ kind: "text", text: question.text }];
+    const stem = answerCardStemParts(display, question);
     const rephraseChange = session.rephrase?.changed.find(change => change.number === number(index));
     const hasHeading = stem[0]?.kind === "text";
     const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
@@ -2089,7 +2159,33 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     {cappedPopover && popoverScrollCue.top ? <View testID="option-scroll-fade-top" pointerEvents="none" style={scrollFade("top")} /> : null}
     {cappedPopover && popoverScrollCue.bottom ? <View testID="option-scroll-fade-bottom" pointerEvents="none" style={scrollFade("bottom")} /> : null}
   </View>;
+  // The same two lines can sit inside the context block, or in their own block when an
+  // Answer queue card was published without context. One definition keeps both places equal.
+  const decisionLines = <>
+    {showConversationDecisions ? <ConversationDecisions
+      key={cardKey}
+      decisions={conversationDecisions.decisions}
+      tokens={tokens}
+      compact={compact}
+      open={decisionsOpen}
+      onOpenChange={open => setOpenDecisionsCard(open ? cardKey : null)}
+      focusProps={focusProps("option-decisions-toggle")}
+      focusStyle={focusStyle("option-decisions-toggle")}
+    /> : null}
+    {showProjectDecisions ? <ProjectDecisions
+      key={`project-${cardKey}`}
+      decisions={relatedDecisions}
+      total={relatedTotal}
+      tokens={tokens}
+      compact={compact}
+      open={projectDecisionsOpen}
+      onOpenChange={open => setOpenProjectDecisionsCard(open ? cardKey : null)}
+      focusProps={focusProps("option-project-decisions-toggle")}
+      focusStyle={focusStyle("option-project-decisions-toggle")}
+    /> : null}
+  </>;
   const cardBody = <View style={{ padding: pinnedBody ? 12 : 16, gap: pinnedBody ? 8 : 12, ...(pinnedBody && !compactSheet ? { flexShrink: 1, minHeight: 0 } : {}), ...(docked ? { flexGrow: 1 } : {}) }}>
+    {queue?.header ?? null}
         {session.rephrase ? <Pressable {...focusProps("option-rephrase-banner")} testID="option-rephrase-banner" accessibilityRole="button"
           accessibilityHint={t("answerCard.rephraseOldTitle")}
           onPress={() => setRephraseOldOpen(cardKey)}
@@ -2133,29 +2229,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             <Text style={contextLine} numberOfLines={compact ? 1 : 2} ellipsizeMode="tail">{compact ? compactTurnLine : turnLine}</Text>
           </Pressable>}
           {replyAvailable ? replyButton : null}
-          {showConversationDecisions ? <ConversationDecisions
-            key={cardKey}
-            decisions={conversationDecisions.decisions}
-            tokens={tokens}
-            compact={compact}
-            open={decisionsOpen}
-            onOpenChange={open => setOpenDecisionsCard(open ? cardKey : null)}
-            focusProps={focusProps("option-decisions-toggle")}
-            focusStyle={focusStyle("option-decisions-toggle")}
-          /> : null}
-          {showProjectDecisions ? <ProjectDecisions
-            key={`project-${cardKey}`}
-            decisions={relatedDecisions}
-            total={relatedTotal}
-            tokens={tokens}
-            compact={compact}
-            open={projectDecisionsOpen}
-            onOpenChange={open => setOpenProjectDecisionsCard(open ? cardKey : null)}
-            focusProps={focusProps("option-project-decisions-toggle")}
-            focusStyle={focusStyle("option-project-decisions-toggle")}
-          /> : null}
+          {decisionLines}
         </View> : null}
         {!showContext && replyAvailable ? <View testID="option-reply-entry">{replyButton}</View> : null}
+        {!showContext && (showConversationDecisions || showProjectDecisions) ? <View testID="option-decisions-standalone" style={{ gap: 2 }}>{decisionLines}</View> : null}
         {queue
           ? <AnswerCardPendingPermission kind={queue.pendingPermission ?? null} openAgent={openAgent} tokens={tokens} t={t} />
           : <LiveAnswerCardPendingPermission agentId={agentId} serverId={serverId} openAgent={openAgent} tokens={tokens} t={t} />}
@@ -2428,7 +2505,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       {onDock ? <Pressable testID="option-dock" accessibilityRole="button" onPress={onDock} style={{ alignSelf: "flex-end", justifyContent: "center", minHeight: 36, paddingHorizontal: 12 }}>
         <Text style={{ ...muted, color: tokens.accent }}>{t("answerCard.dockToSide")}</Text>
       </Pressable> : null}
-      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
+      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: queue.scrollFloor && queue.scrollFloor > 0 ? queue.scrollFloor : 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
       {pinnedBody ? null : savedRepliesRow}
       {postSend?.kind === "change" && followupAvailable && !queued && !holding && !session.sending
         ? <View style={{ alignItems: "flex-start", paddingHorizontal: 12 }}>{cancelFollowup}</View> : null}
@@ -2672,7 +2749,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         const partialNoteRow = (horizontal: number, top: number) => partialButton && partialNote
           ? <View testID="option-partial-note-row" style={{ paddingHorizontal: horizontal, ...(top ? { paddingTop: top } : {}) }}>{partialNote}</View>
           : null;
-        if (queue) return <View testID="answer-queue-footer" style={{ flexShrink: 0, gap: 4, padding: 12, borderTopWidth: 1, borderColor: tokens.border, backgroundColor: fills.raisedFooter }}>
+        if (queue) return <View testID="answer-queue-footer" onLayout={queue.onFooterLayout ? event => queue.onFooterLayout!(event.nativeEvent.layout.height) : undefined} style={{ flexShrink: 0, gap: 4, padding: 12, borderTopWidth: 1, borderColor: tokens.border, backgroundColor: fills.raisedFooter }}>
           {nextQuestion}
           {sendError}
           {session.sending ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.checking")}</Text> : null}

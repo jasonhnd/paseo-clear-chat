@@ -2,6 +2,10 @@ import { useSyncExternalStore } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { STARTUP_MESSAGES } from "../shared/startup-diagnostics";
 import { answerTurnOutcomeSchema, type AnswerTurnOutcome } from "../shared/answer-outcome";
+import {
+  addQueueTriageHash, emptyQueueTriageRecord, removeQueueTriageHashes,
+  type QueueTriageKind, type QueueTriageRecord,
+} from "../shared/answer-queue-triage";
 import { localDateKey } from "../shared/local-day";
 import {
   preferenceOverridesSchema,
@@ -130,6 +134,8 @@ export interface EnhancerPreferences {
   showJumpChips: boolean;
   keepItemLineBreaks: boolean;
   dismissedOptionReplies: NonNullable<PreferenceOverrides["dismissedOptionReplies"]>;
+  /** The Answer queue's skip and seen marks for one local day. */
+  answerQueueTriage?: NonNullable<PreferenceOverrides["answerQueueTriage"]>;
   delegatedTools: string;
   delegatedCodeBlocks: string;
   hiddenTools: string;
@@ -227,7 +233,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
       if (key === "pinnedOptionText") continue;
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "questionNotifyWithoutUserMessage", "showApprovalNotifications", "approvalNotificationHintSeen", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "questionNotifyWithoutUserMessage", "showApprovalNotifications", "approvalNotificationHintSeen", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerQueueTriage", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }
@@ -770,6 +776,75 @@ export function saveDismissedOptionReply(agentId: string, at: number): Promise<v
     applySavedPreferences(values, version, reset);
   }).catch(() => { /* Dismissal remains effective locally if persistence fails. */ });
   return pending;
+}
+
+/**
+ * Today's Answer queue triage record, as of the last settings read. Throws while the
+ * settings have not answered yet, so the queue keeps this visit's marks instead of
+ * treating an unknown record as empty. A record written on another local day is not this
+ * day's, so a stale day never marks a row.
+ */
+export function getStoredQueueTriage(day: string = localDateKey(Date.now())): QueueTriageRecord {
+  if (!ready) throw new SettingsFailure(STARTUP_MESSAGES.settingsRead);
+  const stored = preferences.answerQueueTriage;
+  if (!stored || stored.day !== day) return emptyQueueTriageRecord(day);
+  return { day, skipped: [...stored.skipped], seen: [...stored.seen] };
+}
+
+/**
+ * One revision-checked read-modify-write of today's record. A failed read or write leaves
+ * the in-memory marks of the visit untouched: the queue then behaves as it did before the
+ * record existed, and it never reports an error for it.
+ */
+function writeQueueTriage(
+  day: string,
+  change: (record: QueueTriageRecord) => QueueTriageRecord,
+): Promise<void> {
+  if (!ready) return Promise.resolve();
+  const version = localVersion;
+  const reset = resetVersion;
+  pending = pending.then(async () => {
+    const values = await savePreferences((current) => {
+      const stored = current.preferences.answerQueueTriage;
+      const base = stored && stored.day === day ? stored : emptyQueueTriageRecord(day);
+      const next = change({ day, skipped: [...base.skipped], seen: [...base.seen] });
+      return {
+        ...current,
+        preferences: { ...current.preferences, answerQueueTriage: next },
+        legacyMigrated: true,
+      };
+    });
+    applySavedPreferences(values, version, reset);
+  }).catch(() => { /* The visit keeps its own marks when the write fails. */ });
+  return pending;
+}
+
+/** Remember one skipped or opened row for the local day; best effort. */
+export function rememberQueueTriage(
+  kind: QueueTriageKind,
+  hash: string,
+  day: string = localDateKey(Date.now()),
+): Promise<void> {
+  return writeQueueTriage(day, record => (kind === "skipped"
+    ? { ...record, skipped: addQueueTriageHash(record.skipped, hash) }
+    : { ...record, seen: addQueueTriageHash(record.seen, hash) }));
+}
+
+/** Forget the given hashes: those rows are waiting again, or the day was cleared. */
+export function forgetQueueTriage(
+  kind: QueueTriageKind,
+  hashes: readonly string[],
+  day: string = localDateKey(Date.now()),
+): Promise<void> {
+  if (!hashes.length) return Promise.resolve();
+  return writeQueueTriage(day, record => (kind === "skipped"
+    ? { ...record, skipped: removeQueueTriageHashes(record.skipped, hashes) }
+    : { ...record, seen: removeQueueTriageHashes(record.seen, hashes) }));
+}
+
+/** Empty today's record; the queue clears its own marks in the same action. */
+export function clearQueueTriage(day: string = localDateKey(Date.now())): Promise<void> {
+  return writeQueueTriage(day, () => emptyQueueTriageRecord(day));
 }
 
 export function getOptionAnswerDraft(agentId: string, at: number): { block?: string } | undefined {

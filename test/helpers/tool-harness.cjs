@@ -201,7 +201,7 @@ function createToolHarness(platform = "ios", options = {}) {
       const sent = previous && previous.sentAnswer;
       if (!previous || !sent || sent.messageId !== messageId || sent.outcome) return undefined;
       return { ...previous, sentAnswer: { ...sent, outcome } };
-    }, getEnhancerPreferencesError: () => options.preferencesError ?? null, getOptionAnswerDraft: (agentId, at) => answerDrafts.get(JSON.stringify([agentId, at])), saveOptionAnswerDraft: async (agentId, at, block) => { answerDrafts.set(JSON.stringify([agentId, at]), { block }); }, answerDraftQuestionCount: () => {
+    }, getEnhancerPreferencesError: () => options.preferencesError ?? null, getStoredQueueTriage: () => { throw new Error("settings not read"); }, rememberQueueTriage: async () => {}, forgetQueueTriage: async () => {}, clearQueueTriage: async () => {}, getOptionAnswerDraft: (agentId, at) => answerDrafts.get(JSON.stringify([agentId, at])), saveOptionAnswerDraft: async (agentId, at, block) => { answerDrafts.set(JSON.stringify([agentId, at]), { block }); }, answerDraftQuestionCount: () => {
       // The default harness carries no draft-badge behaviour: its draft map stores
       // `{ block }` records under other keys, not stored answer drafts. A suite that needs
       // real counts (and their failure modes) passes `presentationHost` to load the real

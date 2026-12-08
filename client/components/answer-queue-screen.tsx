@@ -5,6 +5,11 @@ import * as PluginClient from "@getpaseo/plugin/client";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import { answerMessageId } from "../../shared/answer-outcome";
 import { emptyQueueFreshness, markQueueRowOpened, observeQueueScan, type QueueFreshness } from "../../shared/answer-queue-freshness";
+import {
+  addQueueTriageHash, answerQueueTriageHash, emptyQueueTriageRecord, removeQueueTriageHashes,
+  type QueueTriageKind, type QueueTriageRecord,
+} from "../../shared/answer-queue-triage";
+import { localDateKey } from "../../shared/local-day";
 import { historyUnansweredRpc, unansweredAgentStop, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, PREVIOUS_CARD_ACTION } from "../../shared/answer-queue";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
@@ -20,15 +25,19 @@ import {
   answerDraftKey,
 } from "../option-session";
 import {
-  answerDraftQuestionCount, areEnhancerPreferencesReady, subscribeEnhancerPreferences, useEnhancerPreferences,
+  answerDraftQuestionCount, areEnhancerPreferencesReady, clearQueueTriage, forgetQueueTriage,
+  getStoredQueueTriage, rememberQueueTriage, subscribeEnhancerPreferences, useEnhancerPreferences,
 } from "../preferences";
 import type { Translate } from "../translation";
 import { mergeUnansweredAnswer, documentIsVisible, subscribeDocumentVisibility } from "../unanswered-badges";
 import { cachedOptionPreviewText, retainOptionPreviewKeys } from "../../shared/option-preview";
+import { cachedQuestionIdentity, retainQuestionIdentityKeys } from "../../shared/question-identity";
 import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { OptionCard, cardOverlayIsOpen } from "./option-card";
+import { SameQuestionHint } from "./answer-queue-same-question";
 import { QueueConversation, QUEUE_CONVERSATION_MIN_WIDTH, queueConversationAvailable } from "./queue-conversation";
+import { RecentAnswers, type RecentAnswer } from "./answer-queue-recent-answers";
 import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
@@ -136,8 +145,119 @@ function navigationLocked(row: UnansweredQuestionRow | null): boolean {
     && (card.sending || card.sendState === "sent");
 }
 
+/**
+ * Height budget for the queue column, spent by priority instead of by a share of the
+ * window. The column is a flex box, not a scroller, so anything the children ask for
+ * beyond the window is simply cut off — that put the card's Send button below the window
+ * at 1280x720 and left the question body at 0 px at 390x700. The window is spent in this
+ * order, and each step that does not fit is skipped:
+ *
+ *   1. the card footer (progress row and Send) never shrinks, so the card keeps at least
+ *      cardTop + footer;
+ *   2. the question scroll keeps one stem line (44 px); it gets less only once step 3 has
+ *      given everything, and never turns into a negative;
+ *   3. the list shrinks and scrolls inside: about three rows when the window has room, one
+ *      row when it is tight, and only its "Waiting (N)" toggle when even one row would
+ *      push the footer out of the window;
+ *   4. the "Just answered" block takes what is left, down to one of its rows, and folds
+ *      only when even that row would push the footer out of the window.
+ *
+ * The fixed heights are measured on the page instead of assumed: the queue reports the
+ * chrome above the list and the rows between the list and the card, the card reports its
+ * footer and Skip, and the list reports one row. An extra hint line or a wrapped title
+ * changes the budget instead of sliding the footer out of the window.
+ */
+export const QUEUE_LAYOUT = {
+  /** One list row and the one question line the card keeps, until a row is measured. */
+  rowPx: 44,
+  /** The reveal keeps this much above a stem that fits, so a stem line needs row plus margin. */
+  stemMarginPx: 8,
+  /** The column gap between two blocks; the budget reserves the four gaps it can draw. */
+  gapPx: 8,
+  /** Rows the list may show when the window has room for them. */
+  listRows: 3,
+  /** The "Just answered" block never takes more than this. */
+  recentMaxPx: 120,
+};
+
+/** Heights measured on the page; the budget spends these instead of guessing them. */
+export type AnswerQueueMetrics = {
+  /** Every fixed row above the list: header, workspace chips and notices. */
+  chromePx: number;
+  /** Every fixed row between the list and the card: hints, errors, the conversation link. */
+  tailPx: number;
+  /** The card footer (progress row and Send); it never shrinks. */
+  footerPx: number;
+  /** The Skip row below the card. */
+  skipPx: number;
+  /** One list row; 0 until the first row lays out. */
+  rowPx: number;
+  /** The column's own height, padding included; 0 until it lays out. */
+  columnPx: number;
+};
+
+export const EMPTY_QUEUE_METRICS: AnswerQueueMetrics = { chromePx: 0, tailPx: 0, footerPx: 0, skipPx: 0, rowPx: 0, columnPx: 0 };
+
+export type AnswerQueueBudget = {
+  /** True when the footer and one stem line fit the window; false means it is too short. */
+  fits: boolean;
+  /** Height the list keeps; 0 folds it away, leaving its "Waiting (N)" toggle in the chrome. */
+  listMin: number;
+  /** Height the list may take at most; it scrolls inside that. */
+  listMax: number;
+  listFolded: boolean;
+  /** Height the card area keeps; its scroll takes whatever the column has left. */
+  cardMin: number;
+  /** Height the card's question scroll keeps; 0 only when nothing else is left. */
+  scrollMin: number;
+  /** Height the "Just answered" block may take; 0 folds it away. */
+  recentMax: number;
+};
+
+export function answerQueueBudget(windowHeight: number, compact: boolean, rowCount: number, recentCount: number,
+  measured: AnswerQueueMetrics = EMPTY_QUEUE_METRICS): AnswerQueueBudget {
+  const L = QUEUE_LAYOUT;
+  const rowPx = measured.rowPx > 0 ? measured.rowPx : L.rowPx;
+  // The card body and Skip are siblings inside the card, with the column gap between
+  // them; the footer and Skip never leave the window, so that gap is spent with them.
+  const cardGap = L.gapPx;
+  const fixed = measured.chromePx + measured.tailPx + measured.footerPx + measured.skipPx + L.gapPx * 4 + cardGap;
+  const wantedList = compact || rowCount >= L.listRows ? Math.min(rowPx * L.listRows, Math.round(windowHeight * 0.16)) : 0;
+  const oneRow = Math.min(wantedList, rowPx);
+  const recentFull = recentCount > 0 ? Math.min(L.recentMaxPx, Math.round(windowHeight * 0.13)) : 0;
+  const need = (list: number, scroll: number, recent: number) => fixed + recent + list + scroll;
+  let listMin = wantedList;
+  let scrollMin = rowPx + L.stemMarginPx;
+  // 4. the just-answered block takes what the column has left, down to one of its own rows;
+  // it folds only once even that row no longer fits. Shrinking it first keeps the list and
+  // the stem line at their priority while a window that has room for a strip still shows
+  // the answers this visit sent.
+  let recentMax = 0;
+  if (recentFull > 0) {
+    const spare = windowHeight - need(listMin, scrollMin, 0);
+    recentMax = spare >= rowPx ? Math.min(recentFull, spare) : 0;
+  }
+  // 3. the list drops to one row, and folds before it takes the stem line away: a sliver
+  // of question is worth less than nothing at all on a narrow window that starts with the
+  // list collapsed anyway.
+  if (need(listMin, scrollMin, recentMax) > windowHeight) listMin = oneRow;
+  if (need(listMin, scrollMin, recentMax) > windowHeight) listMin = 0;
+  // 2. the stem line goes last; the scroll may shrink but is never negative.
+  if (need(listMin, scrollMin, recentMax) > windowHeight) scrollMin = 0;
+  return {
+    fits: need(listMin, scrollMin, recentMax) <= windowHeight,
+    listMin,
+    listMax: wantedList,
+    listFolded: wantedList > 0 && listMin === 0,
+    cardMin: measured.footerPx + measured.skipPx + cardGap + scrollMin,
+    scrollMin,
+    recentMax,
+  };
+}
+
 export function AnswerQueueScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
   const { t } = useTranslation(messages);
+  const { height: windowHeight, width: windowWidth } = useWindowDimensions();
   const { agents } = usePaseo();
   const request = useRpc(historyUnansweredRpc);
   const preferences = useEnhancerPreferences();
@@ -154,10 +274,33 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const [changedTitle, setChangedTitle] = React.useState<string | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
   const [freshness, setFreshness] = React.useState<QueueFreshness>(emptyQueueFreshness);
+  // The cards this visit sent, newest last. Memory only: leaving the screen drops them.
+  const [recentAnswers, setRecentAnswers] = React.useState<RecentAnswer[]>([]);
   // How many questions of each row already hold a stored draft. Counted when a scan
   // lands or the draft cache becomes readable, never while rendering: rendering only
   // reads this table.
   const [draftCounts, setDraftCounts] = React.useState<Record<string, number>>({});
+  // What this visit knows of today's skip and seen marks. Only a short row-key hash is
+  // stored. The settings are usually readable before the queue opens, so the first render
+  // starts from today's stored record: the day's order and marks are on the first frame
+  // instead of arriving after a merge. An unreadable document falls back to this visit's
+  // own marks, and the effect below retries when the settings answer later.
+  const triageLoaded = React.useRef(false);
+  const [triage, setTriage] = React.useState<QueueTriageRecord>(() => {
+    const day = localDateKey(Date.now());
+    try {
+      const stored = getStoredQueueTriage(day);
+      triageLoaded.current = true;
+      return stored;
+    } catch {
+      return emptyQueueTriageRecord(day);
+    }
+  });
+  const triageDay = localDateKey(Date.now());
+  const triageToday = triage.day === triageDay ? triage : emptyQueueTriageRecord(triageDay);
+  // The handler reads the latest marks without being rebuilt on every render.
+  const triageRef = React.useRef(triageToday);
+  React.useEffect(() => { triageRef.current = triageToday; }, [triageToday]);
   const draftCacheReady = React.useSyncExternalStore(subscribeEnhancerPreferences, areEnhancerPreferencesReady, areEnhancerPreferencesReady);
   // The conversation pane starts open on a wide window; the card carries the button elsewhere.
   const [conversationOpen, setConversationOpen] = React.useState(true);
@@ -234,6 +377,53 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     const unsubscribe = subscribeEnhancerPreferences(() => queueMicrotask(() => { if (live) readDraftCounts(list.rows); }));
     return () => { live = false; unsubscribe(); };
   }, [list.rows, draftCacheReady, readDraftCounts]);
+
+  // Adopt today's stored marks once the settings can be read. An unreadable document
+  // leaves this visit on its own marks, which is exactly the behaviour before the record
+  // existed; it is retried whenever the preferences publish again.
+  React.useEffect(() => {
+    if (triageLoaded.current) return;
+    const day = localDateKey(Date.now());
+    let stored: QueueTriageRecord;
+    try { stored = getStoredQueueTriage(day); } catch { return; }
+    triageLoaded.current = true;
+    const current = triageRef.current.day === day ? triageRef.current : emptyQueueTriageRecord(day);
+    const merge = (first: readonly string[], second: readonly string[]) =>
+      second.reduce((list, hash) => addQueueTriageHash(list, hash), [...first]);
+    const merged = { day, skipped: merge(current.skipped, stored.skipped), seen: merge(current.seen, stored.seen) };
+    setTriage(merged);
+    // A mark made while the settings were still answering was never written; write it now.
+    for (const kind of ["skipped", "seen"] as const) {
+      for (const hash of merged[kind]) {
+        if (!stored[kind].includes(hash)) void rememberQueueTriage(kind, hash, day);
+      }
+    }
+  }, [preferences, draftCacheReady]);
+
+  // A queue left open past midnight starts the new day clean: the saved record no longer
+  // names this day, and the skip order kept for the day that ended goes with it.
+  const triageDaySeen = React.useRef(triageDay);
+  React.useEffect(() => {
+    if (triageDaySeen.current === triageDay) return;
+    triageDaySeen.current = triageDay;
+    setOrder({ skipped: [], revisiting: [] });
+    setTriage(current => (current.day === triageDay ? current : emptyQueueTriageRecord(triageDay)));
+  }, [triageDay]);
+
+  /** Mark one row for today in this visit and, best effort, in the settings. */
+  const markTriage = React.useCallback((kind: QueueTriageKind, hash: string) => {
+    const day = localDateKey(Date.now());
+    const base = triageRef.current.day === day ? triageRef.current : emptyQueueTriageRecord(day);
+    if (base[kind].includes(hash)) return;
+    setTriage(current => {
+      const today = current.day === day ? current : emptyQueueTriageRecord(day);
+      if (today[kind].includes(hash)) return today;
+      return kind === "skipped"
+        ? { ...today, skipped: addQueueTriageHash(today.skipped, hash) }
+        : { ...today, seen: addQueueTriageHash(today.seen, hash) };
+    });
+    void rememberQueueTriage(kind, hash, day);
+  }, []);
 
   const refresh = React.useCallback(async (background = false) => {
     if (scanToken.current) return;
@@ -316,12 +506,48 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       if (row) { group.push(row); available.delete(key); }
     }
   }
+  // A row skipped earlier today belongs at the tail even before this visit touches it.
+  // The row key carries the reply text, so the record is compared by its short hash.
+  const skippedToday = new Set(triageToday.skipped);
+  const seenToday = new Set(triageToday.seen);
+  for (const [key, row] of [...available]) {
+    if (skippedToday.has(answerQueueTriageHash(key))) { skippedAll.push(row); available.delete(key); }
+  }
   const waitingAll = [...revisitingAll, ...available.values()];
   const rowsAll = [...waitingAll, ...skippedAll];
   const waiting = waitingAll.filter(row => inWorkspace(row, workspaceFilter));
   const skipped = skippedAll.filter(row => inWorkspace(row, workspaceFilter));
   const rows = [...waiting, ...skipped];
   const next = waiting[0];
+  // Rows that ask the same first question. Only the rows this list shows take part, so a
+  // name in the hint is always a row the reader can select. The signature is cached by row
+  // key, so a redraw compares strings instead of parsing the replies again, and a row
+  // without reply text has no identity and never takes part. A row's mark counts the other
+  // rows in its group — the same number the hint above the card names.
+  const sameQuestion = React.useMemo(() => {
+    const groups = new Map<string, UnansweredQuestionRow[]>();
+    const keys: string[] = [];
+    for (const row of rows) {
+      const key = rowKey(row);
+      keys.push(key);
+      const identity = cachedQuestionIdentity(key, row.replyText);
+      if (identity === null) continue;
+      const group = groups.get(identity);
+      if (group) group.push(row); else groups.set(identity, [row]);
+    }
+    retainQuestionIdentityKeys(keys);
+    const counts: Record<string, number> = {};
+    const others: Record<string, UnansweredQuestionRow[]> = {};
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      for (const row of group) {
+        const key = rowKey(row);
+        counts[key] = group.length - 1;
+        others[key] = group.filter(item => item !== row);
+      }
+    }
+    return { counts, others };
+  }, [rows]);
   // Only rows the list shows count as new: a workspace chip never announces a row it hides.
   const newRows = rows.filter(row => freshness.fresh.has(rowKey(row)));
   // Counts come from the same visible rows the list renders, so a chip never disagrees
@@ -337,6 +563,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const notifiedRow = notificationPending ? list.rows.find(row => row.agentId === notificationAgentId) : undefined;
   const landing = notificationPending && (!!notifiedRow || list.status === "ready");
   const locked = navigationLocked(active);
+  const sameQuestionOthers = activeKey === null ? undefined : sameQuestion.others[activeKey];
   // A scan must never end a card that is counting down, sending or queued: its send is
   // already under way and the send itself rechecks the question before anything leaves.
   // The one exception is a replacement at the same instant: the row still names that
@@ -358,8 +585,10 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     const candidate = waitingAll.find(row => inWorkspace(row, filter));
     setVerifiedRow(null);
     setChangedTitle(null);
-    if (candidate) setSelection({ row: candidate });
-    else setSelection(null);
+    if (candidate) {
+      markTriage("seen", answerQueueTriageHash(rowKey(candidate)));
+      setSelection({ row: candidate });
+    } else setSelection(null);
   };
 
   // A display filter can hide a held or sending card. Only a complete scan can
@@ -377,6 +606,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         // The reader is looking at this card now, whether it replaced another one or was
         // already open; a dot that stays on a card being answered would be a false count.
         setFreshness(current => markQueueRowOpened(current, rowKey(notifiedRow)));
+        markTriage("seen", answerQueueTriageHash(rowKey(notifiedRow)));
       } else if (!active) {
         // The target is confirmed absent. Keep whatever card the reader picked (and any
         // countdown on it); only an empty screen falls back to the oldest card.
@@ -405,6 +635,15 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       setRemoved(previous => new Set([...previous, key]));
       setNotification(previous => previous?.key !== key ? previous
         : reason === "sent" ? { ...previous, sent: true } : { ...previous, key: null });
+      if (reason === "sent") {
+        // Recorded where the card retires after a confirmed send: a failed send never
+        // reaches this reason, so it stays in the queue and out of the block.
+        const sentAt = getOptionSessionAt(row.agentId, row.askedAt)?.sentAt;
+        if (sentAt !== undefined && Number.isFinite(sentAt)) {
+          setRecentAnswers(previous => [...previous.filter(entry => !(entry.agentId === row.agentId && entry.at === row.askedAt)),
+            { agentId: row.agentId, at: row.askedAt, title, sentAt }].slice(-5));
+        }
+      }
     }
     setChangedTitle(reason === "changed" ? title : null);
     setVerifiedRow(current => current === row ? null : current);
@@ -414,10 +653,25 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   // Only the current filter's skipped rows return; another project's skipped row stays where it is.
   const restart = () => {
     const keys = skipped.map(rowKey);
+    const hashes = keys.map(answerQueueTriageHash);
     setOrder(previous => ({
       skipped: previous.skipped.filter(key => !keys.includes(key)),
       revisiting: [...previous.revisiting.filter(key => !keys.includes(key)), ...keys],
     }));
+    if (!hashes.length) return;
+    // Revisited rows are waiting again, so the day's skip marks must go with the order.
+    const day = localDateKey(Date.now());
+    setTriage(current => (current.day === day
+      ? { ...current, skipped: removeQueueTriageHashes(current.skipped, hashes) }
+      : current));
+    void forgetQueueTriage("skipped", hashes, day);
+  };
+  // One key clears every mark of today, including the skip order this visit kept.
+  const clearTriage = () => {
+    const day = localDateKey(Date.now());
+    setOrder({ skipped: [], revisiting: [] });
+    setTriage(emptyQueueTriageRecord(day));
+    void clearQueueTriage(day);
   };
   const pick = (row: UnansweredQuestionRow, keepListFocus = false) => {
     if (landing || rowKey(row) === activeKey || navigationLocked(active)) return false;
@@ -426,11 +680,13 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     setChangedTitle(null);
     setSelection({ row, keepListFocus });
     setFreshness(current => markQueueRowOpened(current, rowKey(row)));
+    markTriage("seen", answerQueueTriageHash(rowKey(row)));
     return true;
   };
   const skip = () => {
     if (!active || landing || navigationLocked(active)) return false;
     cancelQueueSendHold(active.agentId, active.askedAt);
+    markTriage("skipped", answerQueueTriageHash(rowKey(active)));
     advance(active, "skipped", titleFor(active));
     return true;
   };
@@ -458,12 +714,14 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     return !!activeElement.closest?.('[data-testid="answer-queue-conversation"], [data-testid="answer-queue-conversation-sheet"]');
   }, []);
   if (cardKeysHost) {
+    // The host runs these from a global keybinding, so no DOM event passes the card's
+    // portal check: an open reply viewer, turn panel or decision list has to decline here too.
     PluginClient.useActionHandler(NEXT_CARD_ACTION, () => {
-      if (conversationSheet || shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
+      if (conversationSheet || cardOverlayIsOpen() || shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
       step(1, null);
     }, { scope: queueActionScope });
     PluginClient.useActionHandler(PREVIOUS_CARD_ACTION, () => {
-      if (conversationSheet || shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
+      if (conversationSheet || cardOverlayIsOpen() || shortcutFocusIsElsewhere() || landing || navigationLocked(active) || !rows.length) return { handled: false as const };
       step(-1, null);
     }, { scope: queueActionScope });
   }
@@ -508,11 +766,40 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
 
   const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
   const muted = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
+  // Measured heights from the page itself: an extra hint line or a wrapped title changes
+  // the budget instead of sliding the footer out of the window.
+  const [measured, setMeasured] = React.useState<AnswerQueueMetrics>(EMPTY_QUEUE_METRICS);
+  const reportMeasured = React.useCallback((patch: Partial<AnswerQueueMetrics>) => {
+    setMeasured(previous => {
+      let changed = false;
+      const next = { ...previous };
+      for (const key of Object.keys(patch) as (keyof AnswerQueueMetrics)[]) {
+        const value = Math.max(0, Math.round(patch[key] ?? 0));
+        if (next[key] !== value) { next[key] = value; changed = true; }
+      }
+      return changed ? next : previous;
+    });
+  }, []);
+  // Both floors come out of one budget, so the card's footer stays inside the window.
+  const narrowLayout = layout.compact === true || windowWidth < 480;
+  // The plugin view can be shorter than the browser window (the host bar above it), so the
+  // column reports its own height; its padding is not part of the children the budget sums.
+  const availableHeight = measured.columnPx > 0
+    ? Math.max(0, measured.columnPx - (layout.compact ? 16 : 40))
+    : windowHeight;
+  const budget = answerQueueBudget(availableHeight, narrowLayout, rows.length, recentAnswers.length, measured);
+  // When the measured chrome and the card footer cannot share the window, the hint rows
+  // above the card are what gives way: the footer and Skip never shrink.
+  const hideTail = measured.columnPx > 0 && budget.scrollMin === 0;
+  const tightBudget = hideTail
+    ? answerQueueBudget(availableHeight, narrowLayout, rows.length, recentAnswers.length, { ...measured, tailPx: 0 })
+    : budget;
   const content = <View {...keyboard} testID="answer-queue" style={{ flex: 1, minHeight: 0, alignItems: "center", backgroundColor: tokens.surface0 }}>
     <View style={{ flex: 1, minHeight: 0, width: "100%", flexDirection: wideConversation && conversationOpen ? "row" : "column",
       alignItems: wideConversation && conversationOpen ? "stretch" : "center",
       justifyContent: "center", gap: wideConversation && conversationOpen ? 12 : 0, padding: wideConversation && conversationOpen ? 12 : 0 }}>
-    <View testID="answer-queue-column" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
+    <View testID="answer-queue-column" onLayout={event => reportMeasured({ columnPx: event.nativeEvent.layout.height })} style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
+      <View testID="answer-queue-chrome" style={{ flexShrink: 0, gap: 8 }} onLayout={event => reportMeasured({ chromePx: event.nativeEvent.layout.height })}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
         <Pressable testID="answer-queue-list-toggle" accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={touch}>
           <Text style={body}>{t(expanded ? "answerQueue.hideList" : "answerQueue.showList", { count: rows.length })}</Text>
@@ -522,6 +809,10 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
             accessibilityState={{ expanded: conversationOpen }} onPress={() => setConversationOpen(value => !value)} style={touch}>
             <Text style={muted}>{t(conversationOpen ? "answerQueue.hideConversation" : "answerQueue.conversation")}</Text>
           </Pressable> : null}
+          {triageToday.skipped.length + triageToday.seen.length > 0
+            ? <Pressable testID="answer-queue-clear-triage" accessibilityRole="button" onPress={clearTriage} style={touch}>
+              <Text style={muted}>{t("answerQueue.clearTriage")}</Text>
+            </Pressable> : null}
           <Pressable testID="answer-queue-refresh" accessibilityRole="button" disabled={refreshing} onPress={() => { void refresh(); }} style={touch}>
             <Text style={muted}>{t("myMessages.screenRefresh")}</Text>
           </Pressable>
@@ -535,28 +826,36 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       {newRows.length > 0 ? <Text testID="answer-queue-new-since" accessibilityLiveRegion="polite" style={muted}>
         {newRows.length === 1 ? t("answerQueue.newSinceOne") : t("answerQueue.newSince", { count: newRows.length })}
       </Text> : null}
-      {expanded && rows.length > 0 ? <QueueRows rows={rows} activeKey={activeKey} disabled={locked || landing} fresh={freshness.fresh}
-        draftCounts={draftCounts} hostId={host.id} t={t} tokens={tokens} titleFor={titleFor} pick={pick} /> : null}
-      {Platform.OS === "web" && active && verifiedRow === active && !locked ? <Text testID="answer-queue-keyboard-hint" style={muted}>
-        {t("answerQueue.keyboardHint")}
-      </Text> : null}
-      {list.status === "error" || list.status === "partial" ? <Text accessibilityRole="alert" style={muted}>
-        {t(list.status === "error" ? "answerQueue.listError" : "answerQueue.listPartial")}
-      </Text> : null}
-      {changedTitle !== null ? <Text testID="answer-queue-changed" accessibilityLiveRegion="polite" style={muted}>
-        {t("answerQueue.changed", { title: changedTitle })}
-      </Text> : null}
-      {active ? <>
-        {chatAvailable && !wideConversation ? <Pressable ref={attachOpenButton} testID="answer-queue-conversation-open" accessibilityRole="button"
+      </View>
+      {expanded && rows.length > 0 && !tightBudget.listFolded ? <QueueRows rows={rows} activeKey={activeKey} disabled={locked || landing} fresh={freshness.fresh} compact={layout.compact}
+        skippedToday={skippedToday} seenToday={seenToday} listFloor={tightBudget.listMin} listCap={tightBudget.listMax}
+        draftCounts={draftCounts} sameQuestionCounts={sameQuestion.counts} onRowHeight={height => reportMeasured({ rowPx: height })} hostId={host.id} t={t} tokens={tokens} titleFor={titleFor} pick={pick} /> : null}
+      {tightBudget.recentMax > 0 ? <RecentAnswers entries={recentAnswers} tokens={tokens} t={t} serverId={host.id}
+        maxHeight={tightBudget.recentMax}
+        openAgent={navigation?.openAgent ? (agentId: string) => { navigation.openAgent?.({ agentId, serverId: host.id }); } : undefined} /> : null}
+      {hideTail ? null : <View testID="answer-queue-tail" style={{ flexShrink: 0, gap: 8 }} onLayout={event => reportMeasured({ tailPx: event.nativeEvent.layout.height })}>
+        {Platform.OS === "web" && active && verifiedRow === active && !locked ? <Text testID="answer-queue-keyboard-hint" style={muted}>
+          {t("answerQueue.keyboardHint")}
+        </Text> : null}
+        {list.status === "error" || list.status === "partial" ? <Text accessibilityRole="alert" style={muted}>
+          {t(list.status === "error" ? "answerQueue.listError" : "answerQueue.listPartial")}
+        </Text> : null}
+        {changedTitle !== null ? <Text testID="answer-queue-changed" accessibilityLiveRegion="polite" style={muted}>
+          {t("answerQueue.changed", { title: changedTitle })}
+        </Text> : null}
+        {active && chatAvailable && !wideConversation ? <Pressable ref={attachOpenButton} testID="answer-queue-conversation-open" accessibilityRole="button"
           onPress={() => { sheetFocusPending.current = true; setConversationSheet(true); }} style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
           <Text style={{ ...body, color: tokens.accent }}>{t("answerQueue.conversation")}</Text>
         </Pressable> : null}
-        <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact}
+        {active && sameQuestionOthers ? <SameQuestionHint rows={sameQuestionOthers} titleFor={titleFor}
+          onPick={row => { pick(row); }} disabled={locked || landing} t={t} tokens={tokens} /> : null}
+      </View>}
+      {active ? <QueueCard key={activeKey} row={active} title={titleFor(active)} tokens={tokens} compact={layout.compact} cardFloor={tightBudget.cardMin} scrollFloor={tightBudget.scrollMin}
+        onMeasured={reportMeasured}
         openAgent={navigation?.openAgent ? () => navigation.openAgent({ agentId: active.agentId, serverId: host.id }) : undefined}
         hostId={host.id} agents={agents} advance={advance} onReady={reportReady} onStatus={reportStatus} skip={skip} skipDisabled={locked || landing}
         focusOptionsOnOpen={!selection?.keepListFocus}
         missingFromScan={activeMissingFromScan} />
-      </>
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
         : !next && skipped.length ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
           <Text testID="answer-queue-skipped" accessibilityLiveRegion="polite" style={body}>
@@ -661,17 +960,30 @@ function WorkspaceEmpty({ hostId, workspaceId, t, tokens, onSeeAll }: {
   </View>;
 }
 
-function QueueRows({ rows, activeKey, disabled, fresh, draftCounts, hostId, t, tokens, titleFor, pick }: {
+function QueueRows({ rows, activeKey, disabled, fresh, skippedToday, seenToday, draftCounts, sameQuestionCounts, onRowHeight, hostId, t, tokens, titleFor, pick, compact, listFloor: floor, listCap }: {
   rows: UnansweredQuestionRow[];
   activeKey: string | null;
   disabled: boolean;
   fresh: ReadonlySet<string>;
+  /** Row-key hashes skipped today. */
+  skippedToday: ReadonlySet<string>;
+  /** Row-key hashes the person opened today. */
+  seenToday: ReadonlySet<string>;
   draftCounts: Record<string, number>;
+  sameQuestionCounts: Record<string, number>;
+  /** One row's measured height, so the budget uses the real list unit. */
+  onRowHeight?(height: number): void;
   hostId: string;
   t: Translate;
   tokens: ExtendedThemeTokens;
   titleFor(row: UnansweredQuestionRow): string;
   pick(row: UnansweredQuestionRow): void;
+  /** The narrow layout keeps a couple of rows visible under the card. */
+  compact?: boolean;
+  /** Height the list keeps for itself; it comes out of the same budget as the card. */
+  listFloor?: number;
+  /** Height the list may take; about three rows, so a long queue leaves the card its room. */
+  listCap?: number;
 }) {
   const { height } = useWindowDimensions();
   const [now, setNow] = React.useState(Date.now);
@@ -706,7 +1018,14 @@ function QueueRows({ rows, activeKey, disabled, fresh, draftCounts, hostId, t, t
   }, [activeKey]);
   React.useEffect(revealActive, [revealActive]);
 
-  return <ScrollView ref={listRef} testID="answer-queue-list" style={{ flexGrow: 0, flexShrink: 0, maxHeight: Math.floor(height * 0.4) }}
+  // The list may fill up to 40% of the window, but it yields to the open card: with
+  // flexShrink 0 the card area was squeezed until the question scroll collapsed. A wide
+  // window now keeps the narrow layout's floor as well: once three rows are waiting the
+  // list holds about three rows and scrolls inside, instead of shrinking to one. A short
+  // queue keeps its content height, so nothing moves when only a row or two wait.
+  const listFloor = floor ?? (compact || rows.length >= 3 ? Math.min(132, Math.round(height * 0.16)) : 0);
+  const listMax = listCap !== undefined && listCap > 0 ? Math.min(Math.floor(height * 0.4), listCap) : Math.floor(height * 0.4);
+  return <ScrollView ref={listRef} testID="answer-queue-list" style={{ flexGrow: 0, flexShrink: 1, maxHeight: listMax, ...(listFloor > 0 ? { minHeight: listFloor } : {}) }}
     keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
     onScroll={event => { viewport.current.offset = event.nativeEvent.contentOffset.y; }}
     onLayout={event => {
@@ -715,26 +1034,34 @@ function QueueRows({ rows, activeKey, disabled, fresh, draftCounts, hostId, t, t
     }}>
     {rows.map(row => {
       const key = rowKey(row);
+      const hash = answerQueueTriageHash(key);
       return <QueueRow key={key} row={row} title={titleFor(row)} hostId={hostId} selected={key === activeKey} fresh={fresh.has(key)}
-        optionPreview={optionPreviews.get(key) ?? null} draftCount={draftCounts[key]}
+        skipped={skippedToday.has(hash)} seen={seenToday.has(hash) && !skippedToday.has(hash)}
+        optionPreview={optionPreviews.get(key) ?? null} draftCount={draftCounts[key]} sameQuestionCount={sameQuestionCounts[key]}
         disabled={disabled} now={now} tokens={tokens} t={t} onPress={() => pick(row)}
         onLayout={event => {
           positions.current.set(key, event.nativeEvent.layout);
+          onRowHeight?.(event.nativeEvent.layout.height);
           if (key === activeKey) revealActive();
         }} />;
     })}
   </ScrollView>;
 }
 
-function QueueRow({ row, title, hostId, selected, fresh, optionPreview, disabled, draftCount, now, t, tokens, onPress, onLayout }: {
+function QueueRow({ row, title, hostId, selected, fresh, skipped, seen, optionPreview, disabled, draftCount, sameQuestionCount, now, t, tokens, onPress, onLayout }: {
   row: UnansweredQuestionRow;
   title: string;
   hostId: string;
   selected: boolean;
   fresh: boolean;
+  /** The person skipped this row today; it says so and waits at the tail. */
+  skipped: boolean;
+  /** The person opened this row today without answering it. */
+  seen: boolean;
   optionPreview: string | null;
   disabled: boolean;
   draftCount: number | undefined;
+  sameQuestionCount: number | undefined;
   now: number;
   t: Translate;
   tokens: ExtendedThemeTokens;
@@ -752,8 +1079,11 @@ function QueueRow({ row, title, hostId, selected, fresh, optionPreview, disabled
     plainCardText(row.firstQuestionTitle).trim(),
   ].filter(Boolean).join(" · ");
   // The preview rides at the end of the same line, so a narrow window cuts it first and
-  // keeps the title and the wait time above.
-  const detailLine = [detail, optionPreview].filter(Boolean).join(" · ");
+  // keeps the title and the wait time above. The same-question mark sits after the preview
+  // for the same reason: a narrow row loses the mark before it loses the preview.
+  const sameQuestionMark = sameQuestionCount === undefined ? null
+    : t("answerQueue.sameQuestionRow", { count: sameQuestionCount });
+  const detailLine = [detail, optionPreview, sameQuestionMark].filter(Boolean).join(" · ");
   const count = row.questionCount === 1 ? t("myMessages.unanswered.questionsOne")
     : t("myMessages.unanswered.questions", { count: row.questionCount });
   // A stopped agent still waits here; the row says so instead of looking like an ordinary
@@ -768,25 +1098,34 @@ function QueueRow({ row, title, hostId, selected, fresh, optionPreview, disabled
   const summary = [count, draftMark, wait, stopWord].filter(Boolean).join(" · ");
   const muted = { color: tokens.foregroundMuted, fontSize: tokens.fs(13), fontFamily: tokens.fontUi };
   return <Pressable testID="answer-queue-row" accessibilityRole="button" accessibilityState={{ selected, disabled }}
-    accessibilityLabel={[title, summary, detailLine].filter(Boolean).join(", ")}
+    accessibilityLabel={[skipped ? t("answerQueue.skipped") : null, seen ? t("answerQueue.seen") : null,
+      title, summary, detailLine].filter(Boolean).join(", ")}
     disabled={disabled} onPress={onPress} onLayout={onLayout}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     style={({ pressed }) => ({ ...touch, paddingVertical: 4, borderRadius: 8,
       backgroundColor: pressed ? tokens.surface2 : selected ? tokens.accentBg : hovered ? tokens.surface1 : undefined })}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
       {fresh ? <View testID="answer-queue-new-dot" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
-        style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, backgroundColor: tokens.accent }} /> : null}
+        style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, backgroundColor: tokens.accent }} />
+        : seen ? <View testID="answer-queue-seen-dot" accessibilityLabel={t("answerQueue.seen")}
+          style={{ width: 6, height: 6, borderRadius: 3, borderWidth: 1, flexShrink: 0, borderColor: tokens.foregroundMuted }} />
+        : null}
       <AgentConversationIcon agentId={row.agentId} />
       <Text style={{ color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi, flex: 1, minWidth: 0,
         fontWeight: selected ? "700" : "400" }} numberOfLines={1}>{title}</Text>
+      {skipped ? <Text testID="answer-queue-row-skipped" style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>
+        {t("answerQueue.skipped")}
+      </Text> : null}
       {draftMark === null
-        // Without a mark the row keeps its one summary; with one, only the mark may shrink,
+        // Without a mark the row keeps its one summary. With one, only the mark may shrink,
         // so a narrow row truncates "Draft · 2/3" before it can drop the count or the wait.
+        // Both separators ride on the fixed segments around the mark: a separator inside
+        // the shrinking text is what once printed "·Draft · 2/3· 2h".
         ? <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{summary}</Text>
         : <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 1, minWidth: 0 }}>
           <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{`${count} · `}</Text>
-          <Text style={{ ...muted, flexShrink: 1, minWidth: 0 }} numberOfLines={1}>{`${draftMark} · `}</Text>
-          <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{[wait, stopWord].filter(Boolean).join(" · ")}</Text>
+          <Text style={{ ...muted, flexShrink: 1, minWidth: 0 }} numberOfLines={1}>{draftMark}</Text>
+          <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{` · ${[wait, stopWord].filter(Boolean).join(" · ")}`}</Text>
         </View>}
     </View>
     {detailLine ? <Text testID="answer-queue-row-detail" style={muted} numberOfLines={1}>{detailLine}</Text> : null}
@@ -799,7 +1138,7 @@ type CardLoad =
 
 type AgentBlock = "archived" | "running" | null;
 
-function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, advance, onReady, onStatus, skip, skipDisabled, focusOptionsOnOpen, missingFromScan }: {
+function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, advance, onReady, onStatus, skip, skipDisabled, focusOptionsOnOpen, missingFromScan, cardFloor: floor, scrollFloor, onMeasured }: {
   row: UnansweredQuestionRow;
   title: string;
   tokens: ExtendedThemeTokens;
@@ -814,8 +1153,15 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   skipDisabled: boolean;
   focusOptionsOnOpen: boolean;
   missingFromScan: boolean;
+  /** Height the card area keeps; it comes out of the shared budget. */
+  cardFloor?: number;
+  /** Height the card's question scroll keeps so the stem line never collapses. */
+  scrollFloor?: number;
+  /** Reports the footer and Skip heights back to the column's budget. */
+  onMeasured?(patch: Partial<AnswerQueueMetrics>): void;
 }) {
   const { t } = useTranslation(messages);
+  const { height: windowHeight } = useWindowDimensions();
   const { agentId, askedAt } = row;
   const [load, setLoad] = React.useState<CardLoad>({ status: "loading" });
   const [attempt, setAttempt] = React.useState(0);
@@ -1002,7 +1348,11 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
     }
   };
 
-  return <View testID="answer-queue-active" style={{ flex: 1, minHeight: 0, gap: 8 }}>
+  // The title, the stopped warning and the decision lines scroll with the question. Only
+  // the footer and Skip are fixed, so the Send button sits at the card's bottom edge no
+  // matter how many hint lines the card has above its question.
+  const cardFloor = floor ?? 0;
+  const header = <>
     {parentTitle ? <Text testID="answer-queue-parent" style={muted} numberOfLines={1}>
       {t("answerQueue.subAgentOf", { title: parentTitle })}
     </Text> : null}
@@ -1015,22 +1365,34 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
         <Text style={{ ...body, fontSize: tokens.fs(13), color: tokens.accent }}>{t("answerQueue.openConversation")}</Text>
       </Pressable> : null}
     </View> : null}
-    {sent ? <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
+  </>;
+  return <View testID="answer-queue-active" style={{ flex: 1, minHeight: cardFloor, gap: 8 }}>
+    {sent ? <>
+      {header}
+      <Text testID="answer-queue-receipt" accessibilityLiveRegion="polite" style={body}>{t("answerQueue.sent", { title })}</Text>
+    </>
       : ready ? <>
         <OptionCard agentId={agentId} openAgent={openAgent} at={askedAt} compact={compact} tokens={tokens} surface="queue"
-          queue={{ title, send, blocked, queueing, pendingPermission, isCurrent, focusOptionsOnOpen, stopped: stop !== null }} />
+          queue={{ title, send, blocked, queueing, pendingPermission, isCurrent, focusOptionsOnOpen, stopped: stop !== null, scrollFloor,
+            header, onFooterLayout: height => onMeasured?.({ footerPx: height }) }} />
         {!queued && checkFailed ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
           <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
           <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setCheckAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
         </View> : null}
       </>
-      : load.status !== "error" ? <Text style={body}>{t("answerQueue.loadingCard")}</Text>
+      : load.status !== "error" ? <>
+        {header}
+        <Text style={body}>{t("answerQueue.loadingCard")}</Text>
+      </>
       : <>
+        {header}
         <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
         <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
       </>}
     {!sent ? <Pressable testID="answer-queue-skip" accessibilityRole="button" disabled={skipDisabled}
-      accessibilityState={{ disabled: skipDisabled }} onPress={skip} style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
+      accessibilityState={{ disabled: skipDisabled }} onPress={skip}
+      onLayout={event => onMeasured?.({ skipPx: event.nativeEvent.layout.height })}
+      style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
       <Text style={{ ...body, color: tokens.foregroundMuted }}>{t("answerQueue.skip")}</Text>
     </Pressable> : null}
   </View>;

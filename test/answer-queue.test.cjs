@@ -1187,7 +1187,9 @@ test("queue rows show a compact wait and question count and only a known workspa
   assert.equal(title.props.style.flex, 1, "the title yields space to metadata");
   assert.equal(metadata.props.style.flexShrink, 0);
   const list = q.one("answer-queue-list");
-  assert.equal(list.props.style.maxHeight, 320);
+  // Three rows waiting: the list caps at about three rows (128 of a 800 px window), not at
+  // the old 40% share, so the open card always gets the rest of the column.
+  assert.equal(list.props.style.maxHeight, 128);
   assert.equal(list.props.style.height, undefined, "the height is a cap, not a fixed height");
 });
 
@@ -1413,4 +1415,15 @@ test("the queue card asks before closing: the first press and Cancel keep it, Ye
   await q.settle();
   assert.deepEqual(q.rowTitles(), [blue.title], "the queue advances only after Yes");
   assert.deepEqual(q.sends, [], "closing a card never sends an answer");
+});
+
+test("the card footer and Skip never shrink into the column", async t => {
+  const q = fixture(t);
+  await q.settle();
+  const skip = q.one("answer-queue-skip");
+  assert.ok(skip, "Skip is drawn under the card");
+  assert.equal(skip.props.style.flexShrink, 0, "Skip keeps its measured height");
+  const footer = q.one("answer-queue-footer");
+  assert.ok(footer, "the card footer is drawn inside the card");
+  assert.equal(footer.props.style.flexShrink, 0, "the card footer keeps its measured height");
 });
