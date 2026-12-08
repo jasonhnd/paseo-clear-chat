@@ -38,6 +38,7 @@ import { decisionRecallRpc } from "./shared/decision-recall";
 import { setDecisionsForAgentReader } from "./client/decisions-for-agent";
 import { decisionsForAgentRpc } from "./shared/decisions-for-agent";
 import { ANSWER_QUEUE_SCREEN_ID, ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, OPEN_ANSWER_QUEUE_ACTION, OPEN_ANSWER_QUEUE_COMBO, PREVIOUS_CARD_ACTION } from "./shared/answer-queue";
+import { isAnswerQueueScreenMounted } from "./client/answer-queue-presence";
 import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 
@@ -218,7 +219,12 @@ function registerClient(client: PluginClientContext) {
       title: messages.message("answerQueue.actionOpen"),
       icon: "ListChecks",
       context: "global",
-      run: context => context.openScreen({ screenId: ANSWER_QUEUE_SCREEN_ID }),
+      run: context => {
+        // 0.20.0 gives an action's run no current-screen information, so the mounted queue
+        // screen records itself; the host would stack a second copy of the same surface.
+        if (isAnswerQueueScreenMounted()) return;
+        context.openScreen({ screenId: ANSWER_QUEUE_SCREEN_ID });
+      },
     }),
     client.addKeybinding({ action: OPEN_ANSWER_QUEUE_ACTION, combo: OPEN_ANSWER_QUEUE_COMBO }),
   ] : [];

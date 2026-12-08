@@ -403,6 +403,84 @@ test("J and K do not switch cards while the focus is in a text box or the conver
   assert.equal(q.activeAgentId(), before, "the conversation keeps its own keys");
 });
 
+// A client that both registers the shortcut and can draw the queue screen: the guard has to
+// work across the two, so one harness loads both and shares the module state a real client has.
+function openGuardFixture(t) {
+  const agents = {
+    ref(ref) {
+      const id = ref.id;
+      return {
+        id,
+        timeline: { async refetch() { return page(id, [entry(FIRST, reply)]); } },
+        current: () => null,
+        subscribe() { return () => {}; },
+        async send() {},
+      };
+    },
+  };
+  const h = createToolHarness("web", {
+    locale: "en",
+    width: 1440,
+    actionsHost: true,
+    mountClient: false,
+    paseo: { agents },
+    historyRpc: {
+      async unanswered() {
+        const rows = [blue, amber];
+        return {
+          rows,
+          unchecked: [],
+          checkedConversations: rows.map(item => item.agentId),
+          listedConversations: rows.map(item => item.agentId),
+          directoryPartial: false,
+        };
+      },
+    },
+    preferences: { sendHold: false, textScale: 1 },
+  });
+  const actions = new Map();
+  const openScreen = t.mock.fn();
+  const client = {
+    i18n: h.translations.runtime,
+    paseo: { agents },
+    rpc() {},
+    addSettingsScreen() {},
+    addSidebarHeaderItem() { return () => {}; },
+    addScreen() { return () => {}; },
+    addCommandCenterItem() { return () => {}; },
+    addAction(action) { actions.set(action.id, action); return () => { actions.delete(action.id); }; },
+    addKeybinding() { return () => {}; },
+  };
+  const stop = h.load("index.client.tsx").default(client);
+  t.after(stop);
+  const session = h.load("client/option-session.ts");
+  const Screen = h.load("client/components/answer-queue-screen.tsx").AnswerQueueScreen;
+  session.setOptionSender(() => assert.fail("the queue must not use the focused composer's sender"));
+  t.after(() => { h.unmount(); session.abortSendHolds(); h.dispose(); });
+  const draw = () => h.draw({ type: Screen, props: {
+    theme: { colors: {} }, layout: { compact: false, platform: "web" }, host: { id: "host" }, params: {},
+  } });
+  async function settle() {
+    for (let i = 0; i < 5; i++) { draw(); await turn(); }
+    return draw();
+  }
+  const runOpen = () => actions.get("open-answer-queue").run({ context: "global", openScreen });
+  return { h, settle, draw, runOpen, openScreen };
+}
+
+test("the shortcut leaves the queue that is already open alone", async t => {
+  const f = openGuardFixture(t);
+  await f.runOpen();
+  assert.equal(f.openScreen.mock.callCount(), 1, "the first press opens the queue");
+  await f.settle();
+  await f.runOpen();
+  assert.equal(f.openScreen.mock.callCount(), 1, "a press while the queue is open does not stack a second one");
+  f.h.unmount();
+  await f.runOpen();
+  assert.equal(f.openScreen.mock.callCount(), 2, "closing the queue gives the shortcut back");
+  assert.deepEqual(f.openScreen.mock.calls[1].arguments, [{ screenId: "answer-queue" }]);
+});
+
 test("the default queue key is not one the host or the browser already uses", t => {
   const h = createToolHarness("web", { locale: "en", mountClient: false });
   t.after(h.unmount);
