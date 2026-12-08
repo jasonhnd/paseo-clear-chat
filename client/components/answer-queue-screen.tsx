@@ -8,6 +8,7 @@ import { emptyQueueFreshness, markQueueRowOpened, observeQueueScan, type QueueFr
 import { historyUnansweredRpc, unansweredAgentStop, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, PREVIOUS_CARD_ACTION } from "../../shared/answer-queue";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
+import { markAnswerQueueScreenMounted, markAnswerQueueScreenUnmounted } from "../answer-queue-presence";
 import { publishCardContexts } from "../answer-context";
 import { AnswerNotDispatchedError } from "../answer-send-error";
 import { formatWaitText } from "../answer-wait";
@@ -435,6 +436,13 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   };
   // Card keys live in one place: the queue's own actions move the selection, and the DOM
   // listener only keeps them as a fallback on a host that cannot register actions.
+  // The queue has to know that it is the screen the host is already showing: an action's `run`
+  // gets no current-screen information (see client/answer-queue-presence.ts), so the open
+  // shortcut asks this module instead of pushing a second queue on top of this one.
+  React.useEffect(() => {
+    markAnswerQueueScreenMounted();
+    return () => { markAnswerQueueScreenUnmounted(); };
+  }, []);
   const cardKeysHost = typeof PluginClient.useActionScope === "function" && typeof PluginClient.useActionHandler === "function";
   const queueActionScope = cardKeysHost ? PluginClient.useActionScope(ANSWER_QUEUE_SCOPE) : null;
   const step = React.useCallback((offset: 1 | -1, fromList: { nodes: HTMLElement[]; index: number; keepFocus: boolean } | null): number | null => {
