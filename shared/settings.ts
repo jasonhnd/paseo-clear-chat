@@ -83,6 +83,9 @@ export const preferenceOverridesSchema = z.object({
   allowProjectDecisionLookup: z.boolean().optional(),
   /** One Paseo notification when a reply asks lettered questions; on unless stored off. */
   showQuestionNotifications: z.boolean().optional(),
+  /** Also announce a question the plugin watched appear in a conversation with no user
+   *  message; on unless stored off. */
+  questionNotifyWithoutUserMessage: z.boolean().optional(),
   /** A separate opt-in for new host permission requests. */
   showApprovalNotifications: z.boolean().optional(),
   approvalNotificationHintSeen: z.boolean().optional(),

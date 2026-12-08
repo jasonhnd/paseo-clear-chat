@@ -6,6 +6,7 @@ import {
   type RelatedDecision,
 } from "../shared/decision-recall";
 import { readDecisionLedger, type DecisionLedgerArchive } from "./decision-ledger-reader";
+import { canonicalProjectPath } from "./workspace-roots";
 
 /**
  * A long conversation can hold hundreds of decisions; the line needs a preview, not a
@@ -59,9 +60,12 @@ export function registerDecisionsForAgent(
       // A caller that names neither a project nor its questions asked only about this
       // conversation; the related fields stay absent rather than empty.
       if (!project || !questions || questions.length === 0) return { decisions };
+      // The ledger stores the root resolved when the decision was written; the card sends the
+      // host's spelling. Resolve the query once so both name the same repository.
+      const projectRoot = await canonicalProjectPath(project) ?? project;
       const related = findRelatedProjectDecisions(
         ledger.rows,
-        { project, agentId, questions },
+        { project: projectRoot, agentId, questions },
         { now: now(), ...(options.windowMs === undefined ? {} : { windowMs: options.windowMs }) },
       );
       const items: RelatedDecision[] = [];

@@ -21,7 +21,7 @@ export const decisionsForAgentRpc = defineRpc({
   name: "decisions.for-agent",
   input: z.object({
     agentId: z.string().min(1).max(256).refine(id => id.trim().length > 0),
-    /** The agent's cwd from the host snapshot; a worktree is its own project. */
+    /** The project root (`shared/project-root.ts`); every worktree of one repository shares it. */
     project: z.string().min(1).max(4096).refine(value => value.trim().length > 0).optional(),
     /** The card's questions, as shown; required for the related line, absent on a plain read. */
     questions: z.array(recallQuestionSchema).min(1).max(50).optional(),

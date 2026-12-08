@@ -123,6 +123,84 @@ for (const [name, entries, expected] of REPLY_CASES) {
 }
 
 // ---------------------------------------------------------------------------
+// Rule table: host error rows. The host appends a failed turn as an assistant message
+// whose whole text starts "[System Error]", and a failed out-of-band command as one
+// starting "[Error]"; neither carries an error field, so the prefix is the only marker
+// the reader gets. On an assistant row it is the host speaking, not the model. On a
+// user row the same text is the person - pasting an error back - and must stay human.
+// The host always writes a space after the prefix; a reply without that space is the
+// model's own text and must stay an ordinary reply.
+// ---------------------------------------------------------------------------
+
+const HOST_ERROR = "[System Error] ACP agent exited unexpectedly (1)";
+const HOST_COMMAND_ERROR = "[Error] plugin command failed";
+
+function hostRow(type, text, at = NOW - HOUR) {
+  return { timestamp: new Date(at).toISOString(), item: { type, text } };
+}
+
+const mapped = rows => rows.map(rules.unansweredTimelineEntry);
+
+const HOST_ERROR_CASES = [
+  ["a host system-error row last does not hide the question", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", HOST_ERROR, NOW - MINUTE),
+  ], { count: 2, at: NOW - HOUR }],
+  ["a host system-error row in the middle leaves the question waiting", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", HOST_ERROR, NOW - 30 * MINUTE),
+    { timestamp: new Date(NOW - 10 * MINUTE).toISOString(), item: { type: "tool_call", callId: "call-1", name: "shell", status: "completed", error: null, detail: { type: "unknown", input: {}, output: {} } } },
+  ], { count: 2 }],
+  ["a host command-error row last does not hide the question", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", HOST_COMMAND_ERROR, NOW - MINUTE),
+  ], { count: 2, at: NOW - HOUR }],
+  ["an assistant reply that writes [Error] without the host space is an ordinary new reply", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", "[Error]: the tool printed a failure", NOW - MINUTE),
+  ], null],
+  ["an assistant reply that writes [Errors] is an ordinary new reply", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", "[Errors] were listed", NOW - MINUTE),
+  ], null],
+  ["an assistant reply that writes [System Error] without the host space is an ordinary new reply", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", "[System Error]: the run stopped", NOW - MINUTE),
+  ], null],
+  ["a user row that opens with the long host prefix is the person speaking", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("user_message", HOST_ERROR, NOW - MINUTE),
+  ], null],
+  ["a user row that opens with the short host prefix is the person speaking", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("user_message", HOST_COMMAND_ERROR, NOW - MINUTE),
+  ], null],
+  ["an ordinary new reply after a host system-error row still ends the wait", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("assistant_message", HOST_ERROR, NOW - 30 * MINUTE),
+    hostRow("assistant_message", "Done. Anything else?", NOW - MINUTE),
+  ], null],
+  ["a host system-error row does not undo the person's later message", [
+    hostRow("assistant_message", TWO, NOW - HOUR),
+    hostRow("user_message", "thanks", NOW - 30 * MINUTE),
+    hostRow("assistant_message", HOST_ERROR, NOW - MINUTE),
+  ], null],
+];
+
+for (const [name, rows, expected] of HOST_ERROR_CASES) {
+  test(`host error: ${name}`, () => {
+    const found = rules.unansweredQuestionIn(mapped(rows));
+    if (expected === null) {
+      assert.equal(found, null);
+      return;
+    }
+    assert.ok(found, "expected a waiting question set");
+    assert.equal(found.questionCount, expected.count);
+    if (expected.at !== undefined) assert.equal(found.at, expected.at);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Rule table: directory scope.
 // ---------------------------------------------------------------------------
 
@@ -145,6 +223,27 @@ for (const [name, facts, expected] of DIRECTORY_CASES) {
   test(`scope: ${name}`, () => {
     const now = name.includes("non-finite clock") ? Number.NaN : NOW;
     assert.equal(rules.unansweredDirectoryCandidate(facts, now), expected);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Rule table: the stopped-agent warning on the queue.
+// ---------------------------------------------------------------------------
+
+const STOP_CASES = [
+  ["an agent that ended in error is stopped", "error", "stopped"],
+  ["a closed conversation is closed", "closed", "closed"],
+  ["an idle agent is an ordinary wait", "idle", null],
+  ["an initializing agent is not stopped", "initializing", null],
+  ["a running agent is not stopped", "running", null],
+  ["a missing status keeps today's behavior", undefined, null],
+  ["an explicit null status keeps today's behavior", null, null],
+  ["an unknown status is not guessed", "paused", null],
+];
+
+for (const [name, status, expected] of STOP_CASES) {
+  test(`stop: ${name}`, () => {
+    assert.equal(rules.unansweredAgentStop(status), expected);
   });
 }
 
@@ -288,6 +387,63 @@ test("a candidate answers with one tail read and rows sorted longest wait first"
   assert.equal(answer.unsupported, false);
   assert.equal(paseo.reads.length, 2);
   assert.ok(paseo.reads.every(read => read.options.direction === "tail"), "only the latest page is read");
+});
+
+test("the answer carries the scan-time agent status for the queue's stopped warning", async () => {
+  const pages = new Map([
+    ["agent-error", tail([assistantRow(TWO, NOW - HOUR)])],
+    ["agent-closed", tail([assistantRow(SINGLE, NOW - HOUR)])],
+    ["agent-idle", tail([assistantRow(SINGLE, NOW - 2 * HOUR)])],
+  ]);
+  const paseo = fakePaseo([
+    conversation("agent-error", { status: "error" }),
+    conversation("agent-closed", { status: "closed" }),
+    conversation("agent-idle"),
+  ], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({}, { paseo });
+  assert.deepEqual(answer.rows.map(row => [row.agentId, row.status]), [
+    ["agent-idle", "idle"],
+    ["agent-closed", "closed"],
+    ["agent-error", "error"],
+  ]);
+});
+
+test("a failed turn's host system-error row keeps the question and its stopped warning", async () => {
+  // The host appends the failed turn as an assistant row whose text starts
+  // "[System Error]" (no error field). It must not hide the question before it: the queue
+  // needs that question to list the row, and its exact text is the question, not the error.
+  const pages = new Map([
+    ["agent-error", tail([
+      assistantRow(TWO, NOW - HOUR),
+      assistantRow("[System Error] ACP agent exited unexpectedly (1)", NOW - MINUTE),
+    ])],
+  ]);
+  const paseo = fakePaseo([conversation("agent-error", { status: "error" })], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({ queue: true }, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-error"]);
+  assert.equal(answer.rows[0].questionCount, 2);
+  assert.equal(answer.rows[0].askedAt, NOW - HOUR, "the wait starts at the question, not the host row");
+  assert.equal(answer.rows[0].replyText, TWO, "the exact reply is the question, not the host row");
+  assert.equal(answer.rows[0].status, "error", "the scan-time error still reaches the queue's warning");
+});
+
+test("a failed out-of-band command's host error row keeps the question waiting", async () => {
+  // 0.19.x also appends `[Error] <message>` as an assistant row when an out-of-band command
+  // fails; like the failed-turn row it is host text, not the model's reply.
+  const pages = new Map([
+    ["agent-command", tail([
+      assistantRow(TWO, NOW - HOUR),
+      assistantRow("[Error] plugin command failed", NOW - MINUTE),
+    ])],
+  ]);
+  const paseo = fakePaseo([conversation("agent-command", { status: "idle" })], pages);
+  const handler = unansweredHandler({ now: () => NOW, cache: false });
+  const answer = await handler({ queue: true }, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["agent-command"]);
+  assert.equal(answer.rows[0].askedAt, NOW - HOUR, "the wait starts at the question, not the host row");
+  assert.equal(answer.rows[0].replyText, TWO, "the exact reply is the question, not the host row");
 });
 
 test("running, archived, stale and untracked child conversations are never read or listed", async () => {

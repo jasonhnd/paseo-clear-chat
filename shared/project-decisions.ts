@@ -2,6 +2,7 @@ import { z } from "zod";
 import { decisionLetterLabel } from "./decision-ledger";
 import { localDateKey } from "./local-day";
 import { normalizeRecallText } from "./decision-recall";
+import { belongsToProject } from "./project-root";
 
 /**
  * The read-only "what did this project already decide?" tool for agents.
@@ -14,22 +15,30 @@ import { normalizeRecallText } from "./decision-recall";
  *    Nothing is appended to a system prompt.
  * 2. No project files. The tool reads the plugin's own decision ledger under the Paseo home and
  *    never writes anywhere. Its description never asks an agent to create a project file.
- * 3. Project identity is the agent's `cwd`, compared as an exact string, the same rule the
- *    "last time" hint uses (`shared/decision-recall.ts`). A git worktree is its own project.
+ * 3. Project identity is the agent's repository root (see `shared/project-root.ts`), or its
+ *    `cwd` when the host gives no root, the same rule the "last time" hint uses. Every worktree
+ *    of one git repository is one project, so a decision made on another branch is shown too;
+ *    a plain folder keeps using its own directory.
  * 4. Only showable decisions count: a row must carry this project, a question and an option
  *    text, and must not be `unmatched`. A row whose letter matched no option has nothing
  *    truthful to show.
  * 5. The window is the last `days` days (1-365, default 90), measured on the caller's clock.
  *    Rows are newest first; `limit` (1-50, default 20) caps the count on top of the window.
- * 6. `query` filters by normalized text: NFKC, one leading answer-number prefix removed, lower
+ * 6. A `Change answer` replaces an earlier decision, not adds a second one: inside the window
+ *    the record named by the later record's `supersedes` is left out, and its line ends with
+ *    `changed from B on Tue`. Only an explicit pointer moves a row, and only when the earlier
+ *    record's conversation and question agree with the change; a repeated question number, an
+ *    old record without a pointer or a change whose earlier answer is missing stays as a row
+ *    of its own. The change row keeps its own `outcome` and `turnId`.
+ * 7. `query` filters by normalized text: NFKC, one leading answer-number prefix removed, lower
  *    case, punctuation and whitespace stripped (`normalizeRecallText`), then substring. It
  *    matches the question, any option the question offers, or the chosen option text.
- * 7. The answer is one line per decision: date, question, and the chosen letters with their
+ * 8. The answer is one line per decision: date, question, and the chosen letters with their
  *    option text (`A, C: Basic; Team`). The person's note and the original message are never
  *    read. Every field is flattened to one line and cut at 160 characters, and the whole text
  *    is held under 2048 UTF-8 bytes; when the budget drops lines, a last line says how many
  *    are shown out of how many matched, counted after the last drop.
- * 8. Empty answers are literal. With no record for the project at all the text says the ledger
+ * 9. Empty answers are literal. With no record for the project at all the text says the ledger
  *    has no records for it, never that nothing was decided. Records that exist but cannot be
  *    shown as a decision say so. The ledger's older records are named only when the project
  *    really has records older than the window; a project whose only records are dated in the
@@ -76,6 +85,18 @@ export const projectDecisionsInputSchema = z.object({
 export interface ProjectDecisionRow {
   at: number;
   project?: string | null;
+  /** The repository root, when the record was written with one. */
+  projectRoot?: string | null;
+  /** The conversation, used with the question to match an answer a change replaced. */
+  agentId?: string;
+  /** The question number, used with the conversation and instant for that match. */
+  question?: number;
+  /** The ledger's identity for this record; a change points at an earlier record with it. */
+  key?: string;
+  /** The key of the record this `Change answer` message replaced. */
+  supersedes?: string;
+  /** The answer the change replaced, named in the tool's line. */
+  changedFrom?: { letter: string; letters?: string[]; at: number };
   letter: string;
   letters?: string[];
   optionText: string | null;
@@ -92,12 +113,14 @@ export interface ProjectDecisionItem {
   letter: string;
   letters?: string[];
   optionText: string;
+  /** Present when this answer was changed: the answer it replaced. */
+  changedFrom?: { letter: string; letters?: string[]; at: number };
 }
 
 export interface ProjectDecisionSelection {
   /** The newest matches after the window, the query and the limit. */
   items: ProjectDecisionItem[];
-  /** Every ledger row naming this project, showable or not. */
+  /** Rows naming this project that a later change did not replace, showable or not. */
   totalForProject: number;
   /** Rows naming this project that carry a question and an option text. */
   usableForProject: number;
@@ -137,6 +160,43 @@ function matchesQuery(row: ProjectDecisionRow, question: string, optionText: str
   return false;
 }
 
+/**
+ * The rows a later change in the same project replaced. Only an explicit pointer moves a
+ * row: `supersedes` (the earlier record's key) or, when the reader did not carry keys,
+ * `changedFrom`'s instant with the same conversation, question and answer. A repeated
+ * question number alone never hides anything.
+ */
+function supersededRows(rows: readonly ProjectDecisionRow[], project: string): Set<ProjectDecisionRow> {
+  const byKey = new Map<string, ProjectDecisionRow>();
+  const byTriple = new Map<string, ProjectDecisionRow>();
+  for (const row of rows) {
+    if (!belongsToProject(row, project)) continue;
+    if (row.key) byKey.set(row.key, row);
+    if (row.agentId !== undefined && row.question !== undefined) {
+      const triple = `${row.agentId}\u0000${row.question}\u0000${row.at}`;
+      if (!byTriple.has(triple)) byTriple.set(triple, row);
+    }
+  }
+  const hidden = new Set<ProjectDecisionRow>();
+  for (const row of rows) {
+    if (!belongsToProject(row, project)) continue;
+    let target = row.supersedes ? byKey.get(row.supersedes) : undefined;
+    if (!target && row.changedFrom && row.agentId !== undefined && row.question !== undefined) {
+      const candidate = byTriple.get(`${row.agentId}\u0000${row.question}\u0000${row.changedFrom.at}`);
+      if (candidate && decisionLetterLabel(candidate) === decisionLetterLabel(row.changedFrom)) target = candidate;
+    }
+    if (!target || target === row) continue;
+    // A key is globally unique in a healthy ledger, but a hand-edited or damaged record can
+    // name another conversation's key. Only the same conversation may be hidden.
+    if (target.agentId === undefined || row.agentId === undefined || target.agentId !== row.agentId) continue;
+    if (row.question === undefined || target.question !== row.question) continue;
+    // An answer can only be replaced by a later one.
+    if (target.at >= row.at) continue;
+    hidden.add(target);
+  }
+  return hidden;
+}
+
 /** The newest showable decisions for one project, and the counts that explain an empty answer. */
 export function selectProjectDecisions(
   rows: Iterable<ProjectDecisionRow>,
@@ -146,15 +206,22 @@ export function selectProjectDecisions(
   const limit = clampLimit(options.limit);
   const oldest = options.now - days * DAY_MS;
   const query = normalizeRecallText(options.query);
+  const all = [...rows];
+  // A future-dated record cannot hide an answer: it is never shown as a decision itself.
+  const hidden = supersededRows(all.filter(row => !Number.isFinite(row.at) || row.at <= options.now), options.project);
   let totalForProject = 0;
   let usableForProject = 0;
   let inWindow = 0;
   let olderForProject = 0;
   const matched: ProjectDecisionItem[] = [];
-  for (const row of rows) {
+  for (const row of all) {
     // The ledger already indexes by project; checking again keeps a caller from leaking one
-    // project's answer into another when it passes an over-broad reader.
-    if (row.project !== options.project) continue;
+    // project's answer into another when it passes an over-broad reader. A root record and an
+    // older cwd record answer to the same project only when the cwd is exactly that root.
+    if (!belongsToProject(row, options.project)) continue;
+    // A change replaced this answer, so the ledger's last answer for the question is the
+    // change and this row must not be read as a decision of its own.
+    if (hidden.has(row)) continue;
     totalForProject += 1;
     if (row.unmatched === true) continue;
     const question = row.cardQuestion?.text?.trim() ?? "";
@@ -174,6 +241,7 @@ export function selectProjectDecisions(
       letter: row.letter,
       ...(row.letters && row.letters.length > 0 ? { letters: [...row.letters] } : {}),
       optionText,
+      ...(row.changedFrom ? { changedFrom: row.changedFrom } : {}),
     });
   }
   matched.sort((left, right) => right.at - left.at);
@@ -201,8 +269,19 @@ function clip(value: string, max: number): string {
   return `${points.slice(0, max - 1).join("")}…`;
 }
 
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+/** The weekday the change was made, on the daemon's clock: the tool's one language. */
+function weekdayOf(at: number): string {
+  const index = new Date(at).getDay();
+  return WEEKDAYS[index] ?? "";
+}
+
 function lineFor(item: ProjectDecisionItem): string {
-  return `${localDateKey(item.at)} | ${clip(item.question, FIELD_CHARACTERS)} | ${decisionLetterLabel(item)}: ${clip(item.optionText, FIELD_CHARACTERS)}`;
+  const changed = item.changedFrom
+    ? ` | changed from ${decisionLetterLabel(item.changedFrom)} on ${weekdayOf(item.at)}`
+    : "";
+  return `${localDateKey(item.at)} | ${clip(item.question, FIELD_CHARACTERS)} | ${decisionLetterLabel(item)}: ${clip(item.optionText, FIELD_CHARACTERS)}${changed}`;
 }
 
 /** Last resort for a single line larger than the whole budget; the field caps make this rare. */

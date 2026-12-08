@@ -14,7 +14,7 @@ import type { DecisionRecallInput, DecisionRecallMatch } from "../shared/decisio
 
 /** The card's request, before the daemon call. */
 export interface LastDecisionRequest {
-  /** The agent's cwd from the host snapshot. */
+  /** The project root (`shared/project-root.ts`), or the agent's cwd when it has none. */
   project: string;
   agentId: string;
   /** The reply instant of the card. */

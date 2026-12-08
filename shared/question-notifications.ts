@@ -57,20 +57,11 @@
  *    `persistence-hooks.ts:146-148` reads `record.lastUserMessageAt`, `agent-manager.ts:5046`
  *    initialises it), and the projections carry it unchanged (`agent-projections.ts:95` for
  *    a live agent, `:293` and `:316` for a stored one).
- *    Known limitations:
- *    - The install baseline, exactly: a conversation whose last user message is null or at
- *      or before the install instant gets no notification for a question a schedule, another
- *      plugin or another agent produces there after the install, until a user-side message
- *      moves that stamp past the install instant. That covers a question already running at
- *      the install and any card a later machine-started turn asks. The person's first message
- *      there lifts it, and so does a prompt another plugin or a coordinator submits (the next
- *      limitation: the host records that prompt as a user message too).
- *    - The host moves `lastUserMessageAt` for any user message, including one another plugin
- *      or a coordinator submits (`agent-manager.ts:5886` for a live user message, `:6252` for
- *      any submitted prompt, Paseo v0.18.2). After such a message the same question asked
- *      again by the agent is a new identity and is announced once more. If that turn
- *      produces no new assistant text, the card that was already waiting is still the latest
- *      reply and is announced once more too: the stamp moved, and the card did not.
+ *    A conversation whose last user message is null or at or before the install instant is
+ *    old unless rule 14 watched the wait appear. Once a conversation has a rule 14 marker, a
+ *    moved `lastUserMessageAt` does not re-announce the same waiting reply; the first scan
+ *    after an upgrade from a file without markers still follows rule 3 and can repeat one
+ *    reply that was already announced if its stamp moved before the upgrade.
  *
  * 4. Once per reply, across restarts. A reply's identity is `agentId`, a hash of the reply
  *    text and the directory's `lastUserMessageAt` in milliseconds (the word `null` when the
@@ -126,7 +117,10 @@
  *    opened. Two clients with different languages therefore do not flip the value on every
  *    load, and the last explicit choice wins. The title carries the
  *    conversation's title (or a language's "a conversation" when the host has none) or, for
- *    several, the number of conversations. The body carries the number of questions, the
+ *    several, the number of conversations. When one conversation and its project name are
+ *    known, the title is `<project> · <conversation>` and a cut keeps the project name first
+ *    (rule 14); a project name that cannot be read leaves the earlier sentence. The body
+ *    carries the number of questions, the
  *    first question's title and previews of up to three of its options. The first question's
  *    title keeps its 80-unit cap. The whole title and body stay below the host's limits (160
  *    and 500 UTF-16 units), never splitting a surrogate pair. Option previews are dropped
@@ -281,6 +275,31 @@
  *     workspace) gets no reminder until a later read; and a card dismissed with "Not options"
  *     before a daemon restart can still be reminded afterwards, because the stored dismissal
  *     is keyed by the page's reply instant, which the replay rewrites.
+ *
+ * 14. A question the plugin watched appear. Every scan that reads a conversation successfully
+ *     records what it saw there: either the reply-text fingerprint of the waiting reply, or
+ *     "nothing waiting". When the previous record says "nothing waiting" and this scan finds
+ *     a waiting reply, that reply is a new question even when the conversation's last user
+ *     message is null or before the install instant; the person does not have to have written
+ *     in the conversation. A conversation the plugin has never read (first install, an upgrade
+ *     from a file without these markers, or a conversation outside the 40-conversation window)
+ *     is only recorded: its waiting reply still follows rules 3 and 4, never this rule. A scan
+ *     that read the conversation and found nothing waiting clears its record, so a later reply
+ *     is a fresh appearance. The record carries the reply-text fingerprint, the page instant of
+ *     that reply and the directory's user message at the same scan. When the fingerprint is
+ *     unchanged and the user message has not moved, the same reply is still waiting. A moved
+ *     user message (another plugin or a coordinator submitted one) is still the same wait
+ *     unless the page shows a reply newer than the one recorded: an answer followed by the
+ *     agent asking the same words again is a new reply and a new question. The new identity is
+ *     recorded as seen instead of announcing the same wait. `preferences.questionNotifyWithoutUserMessage` (on unless
+ *     stored off) gates this rule only. Off keeps the earlier behaviour, and a wait recorded
+ *     while it was off is not replayed when it is turned back on. Markers live in the same
+ *     state file as rule 4's identities; each set is bounded at 500 entries, and the least
+ *     recently scanned marker is dropped first. A read that failed, hit its cap, or was left
+ *     unchecked changes no marker. A conversation's first scan after an upgrade from a file
+ *     without markers has no marker: it follows rules 3 and 4, so a reply that was already
+ *     announced can be announced once more if another plugin moved its stamp before the
+ *     upgrade. That scan records the marker; later scans keep the same wait quiet.
  */
 
 /** One scan about every minute (rule 10). */
@@ -328,6 +347,8 @@ export interface QuestionNotificationRow {
   lastUserMessageAt: number | null;
   /** The workspace the conversation belongs to; a snooze is keyed by it (rule 13). */
   workspaceId?: string | null;
+  /** The project's display name for the title (rule 14); absent when it could not be read. */
+  projectName?: string | null;
 }
 
 export type QuestionNotificationLanguage = "en" | "zh-CN" | "ja";
@@ -363,6 +384,53 @@ export function questionWasWaitingBefore(
   if (lastUserMessageAt === null || lastUserMessageAt === undefined) return true;
   if (!Number.isFinite(lastUserMessageAt) || !Number.isFinite(installedAt)) return true;
   return lastUserMessageAt <= installedAt;
+}
+
+/**
+ * Rule 14: what one scan saw in one conversation. `undefined` means the plugin has never read
+ * it; `null` fingerprint means it read the conversation and nothing was waiting; a string is
+ * the reply-text fingerprint that was waiting. `askedAt` and `lastUserMessageAt` are recorded
+ * with a fingerprint so the next scan can tell the same waiting reply from the same words
+ * asked again after a human answer.
+ */
+export interface QuestionConversationObservation {
+  replyFingerprint: string | null;
+  /** Milliseconds of the page reply when it was observed waiting; null when nothing waited. */
+  askedAt: number | null;
+  /** The directory's user message at the same scan; null when the host has none. */
+  lastUserMessageAt: number | null;
+}
+
+export type QuestionWaitingFingerprint = QuestionConversationObservation | undefined;
+
+/** Rule 14: the previous scan saw this conversation with nothing waiting. */
+export function questionAppearanceIsWatched(
+  previous: QuestionWaitingFingerprint,
+  row: Pick<QuestionNotificationRow, "replyFingerprint">,
+): boolean {
+  return previous !== undefined && previous.replyFingerprint === null
+    && typeof row.replyFingerprint === "string" && row.replyFingerprint.length > 0;
+}
+
+/**
+ * Rule 14: this exact reply is the one the previous scan saw waiting. The same fingerprint and
+ * the same directory stamp is the same wait. A moved stamp is a different identity: it is new
+ * only when the page reply is newer than the recorded one, which is how the same words asked
+ * again after a human answer are told apart from a stamp another plugin moved under an
+ * unchanged reply.
+ */
+export function questionReplyStillWaiting(
+  previous: QuestionWaitingFingerprint,
+  row: Pick<QuestionNotificationRow, "replyFingerprint" | "askedAt" | "lastUserMessageAt">,
+): boolean {
+  if (!previous || typeof previous.replyFingerprint !== "string"
+    || previous.replyFingerprint.length === 0 || previous.replyFingerprint !== row.replyFingerprint) {
+    return false;
+  }
+  const stamp = row.lastUserMessageAt ?? null;
+  if (previous.lastUserMessageAt === stamp) return true;
+  const askedAt = typeof row.askedAt === "number" && Number.isFinite(row.askedAt) ? row.askedAt : 0;
+  return !(askedAt > (previous.askedAt ?? 0));
 }
 
 /** Rule 8: a missing value is on; only an explicit false turns the notification off. */
@@ -775,6 +843,20 @@ function conversationName(row: QuestionNotificationRow, text: LanguageText): str
   return title ? truncateNotificationText(title, FIRST_QUESTION_MAX) : text.untitled;
 }
 
+/**
+ * Rule 14: `<project> · <conversation>`. The project name is laid down first and the
+ * conversation name gets what is left; only a project name that alone exceeds the title
+ * budget is cut, and then the conversation name is what disappears.
+ */
+function projectConversationTitle(project: string, conversation: string): string {
+  const separator = " · ";
+  const budget = QUESTION_NOTIFICATION_TITLE_MAX - project.length - separator.length;
+  if (budget < 1) {
+    return truncateNotificationText(`${project}${separator}${conversation}`, QUESTION_NOTIFICATION_TITLE_MAX);
+  }
+  return `${project}${separator}${truncateNotificationText(conversation, budget)}`;
+}
+
 function questionPhrase(row: QuestionNotificationRow, text: LanguageText): string {
   return fill(row.questionCount === 1 ? text.questionOne : text.questionMany, { count: row.questionCount });
 }
@@ -840,7 +922,10 @@ export function formatQuestionNotification(
   const firstQuestion = truncateNotificationText(first.firstQuestionTitle ?? "", FIRST_QUESTION_MAX);
   const more = rows.length - 1;
   const titleTemplate = rows.length === 1 ? text.titleOne : text.titleMany;
-  const title = fill(titleTemplate, { title: name, count: rows.length });
+  const project = first.projectName?.replace(/\s+/g, " ").trim() ?? "";
+  const title = rows.length === 1 && project
+    ? projectConversationTitle(project, name)
+    : fill(titleTemplate, { title: name, count: rows.length });
   const body = bodyWithOptionPreviews(firstQuestion, first.firstQuestionOptionPreviews, segment => {
     const template = rows.length === 1
       ? (segment ? text.bodyOne : text.bodyOneNoFirst)

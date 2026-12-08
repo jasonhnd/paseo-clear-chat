@@ -371,6 +371,21 @@ test("a machine-only day is readable and cacheable without human rows", async t 
   assert.deepEqual(readIds(host), ["machine", "machine"], "two pages on the first run and a cache hit on Refresh");
 });
 
+test("a user message that starts with a host error prefix is listed as the person's row", async t => {
+  // A user row opening with a host error prefix is a paste of the error, not the host.
+  const host = fakeHost([[agent("paste", at(0, 9))]]);
+  host.histories.set("paste", [[
+    message("[System Error] ACP agent exited unexpectedly (1)", at(0, 8), 1),
+    message("[Error] plugin command failed", at(0, 8, 30), 2),
+  ]]);
+  const session = feedCase(t, host).mount();
+  await session.ready;
+  assert.deepEqual(texts(session.latest()), [
+    "[Error] plugin command failed",
+    "[System Error] ACP agent exited unexpectedly (1)",
+  ]);
+});
+
 test("a partial read with no user entries today is not unavailable", async t => {
   const host = fakeHost([[agent("partial", at(0, 10))]]);
   host.histories.set("partial", index => timelinePage([], index, 41));

@@ -104,6 +104,8 @@ export interface EnhancerPreferences {
   allowProjectDecisionLookup: boolean;
   /** One Paseo notification when a reply asks lettered questions. */
   showQuestionNotifications: boolean;
+  /** Also announce a question the plugin watched appear in a conversation with no user message. */
+  questionNotifyWithoutUserMessage: boolean;
   showApprovalNotifications: boolean;
   approvalNotificationHintSeen: boolean;
   /** Counts of waiting questions on workspace rows and on the "What I said" row. */
@@ -166,6 +168,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   pinnedOptionText: null,
   allowProjectDecisionLookup: true,
   showQuestionNotifications: true,
+  questionNotifyWithoutUserMessage: true,
   showApprovalNotifications: false,
   approvalNotificationHintSeen: false,
   showUnansweredCounts: true,
@@ -224,7 +227,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
       if (key === "pinnedOptionText") continue;
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "showApprovalNotifications", "approvalNotificationHintSeen", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "questionNotifyWithoutUserMessage", "showApprovalNotifications", "approvalNotificationHintSeen", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }
@@ -379,6 +382,44 @@ export function getStoredAnswerDraft(key: string): unknown {
   if (pendingDraftOperations) throw new SettingsFailure(STARTUP_MESSAGES.settingsRead);
   if (!draftCacheReliable) throw new DraftCacheUnavailable(STARTUP_MESSAGES.settingsRead);
   return answerDrafts[key];
+}
+
+/**
+ * How many questions of one queue row already hold something in its stored draft.
+ * The queue asks this per row; a thrown read means "no mark", never a broken row.
+ *
+ * Rules, applied to the entry `getStoredAnswerDraft` returns for `key`:
+ * - A value that is not a plain object, or an empty object: null.
+ * - An object carrying a `sentAnswer` object: null (that reply was already sent).
+ * - `draft.replyText` and `replyText` both strings and different: null, so a draft of
+ *   an earlier reply at the same instant never marks the newer row. A draft written
+ *   before replies carried their text has no `replyText` and still counts.
+ * - Otherwise every numeric key (`/^\d+$/`) counts once when `choices` (letters),
+ *   `customDrafts` (the Other body) or `notes` holds non-whitespace text. Whitespace
+ *   alone is not an answer, and a question counts once however many of the three it has.
+ * - Zero marks, or a `questionCount` that is not a positive integer: null. The count may
+ *   exceed `questionCount` and is shown as it is.
+ *
+ * Read-only: it never writes the draft or the settings document.
+ */
+export function answerDraftQuestionCount(key: string, questionCount: number, replyText?: string): number | null {
+  if (!Number.isInteger(questionCount) || questionCount <= 0) return null;
+  const raw = getStoredAnswerDraft(key);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const draft = raw as Record<string, unknown>;
+  if (Object.keys(draft).length === 0) return null;
+  if (draft.sentAnswer && typeof draft.sentAnswer === "object" && !Array.isArray(draft.sentAnswer)) return null;
+  if (typeof draft.replyText === "string" && typeof replyText === "string" && draft.replyText !== replyText) return null;
+  const marked = new Set<string>();
+  for (const field of ["choices", "customDrafts", "notes"]) {
+    const record = draft[field];
+    if (!record || typeof record !== "object" || Array.isArray(record)) continue;
+    for (const [index, text] of Object.entries(record)) {
+      if (!/^\d+$/.test(index) || typeof text !== "string" || !text.trim()) continue;
+      marked.add(index);
+    }
+  }
+  return marked.size > 0 ? marked.size : null;
 }
 
 /** Best effort: a draft write never blocks or breaks the card. */

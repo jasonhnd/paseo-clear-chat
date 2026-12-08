@@ -4,7 +4,7 @@ import { questionTitles } from "./decision-ledger";
 import { parseOptionQuestions, type OptionQuestion } from "./option-questions";
 import { pendingApprovalRowSchema } from "./pending-approvals";
 import type { QuestionOptionPreview } from "./question-notifications";
-import { isSystemEnvelope } from "./envelope";
+import { isHostAssistantNotice } from "./envelope";
 import { classifyUserMessage } from "./user-message-kind";
 
 /**
@@ -20,8 +20,9 @@ import { classifyUserMessage } from "./user-message-kind";
  *    change can therefore re-enter an old conversation; the activity stamp is accepted as
  *    the host reports it.
  * 2. A conversation has an unanswered question set when all of these hold:
- *    - its latest agent reply (the last assistant row on the latest timeline page; system
- *      envelopes are not the model's words) is recognized by the shared option-card reader
+ *    - its latest agent reply (the last assistant row on the latest timeline page; host
+ *      envelopes and the host's own `[System Error] …` / `[Error] …` rows are not the
+ *      model's words, so they are skipped) is recognized by the shared option-card reader
  *      (`parseOptionQuestions`), and
  *    - that reply's turn has ended: the directory says the agent is not `running`. `error`,
  *      `closed`, `idle` and `initializing` all count as not running, and
@@ -116,7 +117,7 @@ export function unansweredTimelineEntry(entry: {
   const parsed = Date.parse(entry.timestamp);
   const at = Number.isFinite(parsed) ? parsed : 0;
   const { type, text } = entry.item;
-  if (type === "assistant_message" && typeof text === "string" && !isSystemEnvelope(text)) {
+  if (type === "assistant_message" && typeof text === "string" && !isHostAssistantNotice(text)) {
     return { kind: "assistant", at, text };
   }
   if (type === "user_message" && typeof text === "string") {
@@ -140,9 +141,14 @@ export interface UnansweredReply {
 /**
  * The unanswered question set at the end of one latest-page read, or null.
  *
- * The last assistant row is the only reply considered. A human user row after it means the
- * person has spoken since, so the set is answered (or at least no longer waiting). Only the
- * shared option-card reader decides whether the reply carries lettered questions.
+ * The last assistant row that is the model's own reply is the only reply considered. A host
+ * notice row (a failed turn's `[System Error] …` or a failed out-of-band command's
+ * `[Error] …`) is not the model's words: it is skipped and the previous assistant reply
+ * still decides. Any ordinary assistant reply after a question is not skipped — a new reply
+ * ends the wait, whether or not it asks anything. A human user row after the reply means the
+ * person has spoken since, so the set is answered (or at least no longer waiting); a user row
+ * that opens with one of those host prefixes is still the person. Only the shared option-card
+ * reader decides whether the reply carries lettered questions.
  */
 export function unansweredQuestionIn(
   entries: readonly UnansweredTimelineEntry[],
@@ -151,7 +157,9 @@ export function unansweredQuestionIn(
   let replyIndex = -1;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
-    if (entry.kind === "assistant" && typeof entry.text === "string") {
+    // A caller may hand over a row that still carries host text; the mapper above already
+    // drops these, and this check keeps the rule true for direct callers too.
+    if (entry.kind === "assistant" && typeof entry.text === "string" && !isHostAssistantNotice(entry.text)) {
       replyIndex = index;
       break;
     }
@@ -184,6 +192,24 @@ function plainTitle(text: string): string {
   const trimmed = text.trim();
   const bold = /^\*\*([\s\S]*?)\*\*$/.exec(trimmed);
   return (bold ? bold[1]! : trimmed).trim();
+}
+
+/**
+ * How a non-running agent's status reads on the answer queue.
+ *
+ * `error` means the agent stopped before the answer (`Agent stopped`); `closed` means the
+ * conversation was closed (`Conversation closed`). `idle` and `initializing` are ordinary
+ * waiting states, and a host that reports no status keeps today's behavior. The queue still
+ * lists the row and still allows the send: the state is a warning, not a guarantee, because
+ * a closed conversation may be woken by a new message and an error may be temporary.
+ */
+export type UnansweredAgentStop = "stopped" | "closed";
+
+/** The warning an agent status carries on the queue, or null for an ordinary wait. */
+export function unansweredAgentStop(status: string | null | undefined): UnansweredAgentStop | null {
+  if (status === "error") return "stopped";
+  if (status === "closed") return "closed";
+  return null;
 }
 
 /** The directory facts the scope rules read. */
@@ -241,6 +267,12 @@ export interface UnansweredQuestionRow {
   parent?: { agentId: string; title: string | null };
   /** The child's actual workspace, for its composer pill. Never a badge destination. */
   conversationWorkspaceId?: string | null;
+  /**
+   * The host's agent status at scan time. `error` and `closed` mean the agent stopped
+   * before the answer; the queue shows that instead of pretending the send is ordinary.
+   * Absent on older daemons, which then draw no warning.
+   */
+  status?: string | null;
 }
 
 /** A conversation that could not be read inside the budget. */
@@ -327,6 +359,8 @@ export const unansweredQuestionRowSchema = z.object({
   workspaceId: z.string().nullable().optional(),
   parent: z.object({ agentId: z.string(), title: z.string().nullable() }).optional(),
   conversationWorkspaceId: z.string().nullable().optional(),
+  /** Scan-time agent status; an older daemon omits it and the client draws no warning. */
+  status: z.string().nullable().optional(),
 });
 
 export const unansweredConversationSchema = z.object({

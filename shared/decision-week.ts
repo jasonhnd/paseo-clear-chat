@@ -27,6 +27,13 @@ import { formatClock } from "./local-day";
  *    never quoted for being one. Rows follow the same order as the Markdown list.
  * 6. An answer the ledger could not pair with a question keeps its letter and its own words
  *    (the note) and leaves the question and option empty; the exports never guess them.
+ * 7. A `Change answer` message is one decision, not two. Inside one week, the record named by
+ *    a later record's `supersedes` (or, when the reader did not carry keys, the same
+ *    conversation, question and instant its `changedFrom` names) is left out of the list, the
+ *    count and both exports, and the surviving row keeps `changedFrom` for the `changed from B
+ *    · Tue` line. Only an explicit pointer hides a row; a repeated question number from an
+ *    older record, or a change whose earlier answer is not in this week, stays as it was. The
+ *    day view keeps the earlier row and marks it with `supersededBy`, so history is not erased.
  */
 
 export const DECISION_WEEK_CSV_HEADER = "date,time,conversation,question,letter,option,note";
@@ -87,6 +94,50 @@ function byTime(left: HistoryDecision, right: HistoryDecision): number {
   return left.at - right.at;
 }
 
+function tripleOf(decision: { agentId: string; question: number; at: number }): string {
+  return `${decision.agentId}\u0000${decision.question}\u0000${decision.at}`;
+}
+
+/**
+ * Drop the rows a later change in the same loaded week replaced.
+ *
+ * Only an explicit pointer moves a row: `supersedes` (the earlier record's key) or, for a
+ * reader that did not carry keys, `changedFrom`'s instant with the same conversation, question
+ * and letters. An old record without either keeps its place even when the question number
+ * repeats, and a change whose earlier answer is not in this week hides nothing.
+ */
+export function withoutSupersededDecisions(
+  days: readonly { day: string; decisions: readonly HistoryDecision[] }[],
+): Array<{ day: string; decisions: HistoryDecision[] }> {
+  const all = days.flatMap(entry => entry.decisions);
+  const byKey = new Map<string, HistoryDecision>();
+  const byTriple = new Map<string, HistoryDecision>();
+  for (const decision of all) {
+    if (decision.key) byKey.set(decision.key, decision);
+    const triple = tripleOf(decision);
+    if (!byTriple.has(triple)) byTriple.set(triple, decision);
+  }
+  const hidden = new Set<HistoryDecision>();
+  for (const decision of all) {
+    let target = decision.supersedes ? byKey.get(decision.supersedes) : undefined;
+    if (!target && decision.changedFrom) {
+      const candidate = byTriple.get(tripleOf({ agentId: decision.agentId, question: decision.question, at: decision.changedFrom.at }));
+      // The fallback has no key to compare, so the answer it names must agree too.
+      if (candidate && decisionLetterLabel(candidate) === decisionLetterLabel(decision.changedFrom)) target = candidate;
+    }
+    if (!target || target === decision) continue;
+    // A pointer never hides another conversation's or another question's row, and an answer
+    // can only be replaced by a later one.
+    if (target.agentId !== decision.agentId || target.question !== decision.question) continue;
+    if (target.at >= decision.at) continue;
+    hidden.add(target);
+  }
+  return days.map(entry => ({
+    day: entry.day,
+    decisions: entry.decisions.filter(decision => !hidden.has(decision)),
+  }));
+}
+
 /**
  * One day's decisions grouped by conversation, and the days in calendar order.
  * `heading` turns a day key into the label the current language shows.
@@ -95,7 +146,8 @@ export function groupDecisionWeek(
   days: readonly { day: string; decisions: readonly HistoryDecision[] }[],
   heading: (day: string) => string,
 ): WeekDayGroup[] {
-  const ordered = [...days].sort((left, right) => (left.day < right.day ? -1 : left.day > right.day ? 1 : 0));
+  const visible = withoutSupersededDecisions(days);
+  const ordered = [...visible].sort((left, right) => (left.day < right.day ? -1 : left.day > right.day ? 1 : 0));
   const groups: WeekDayGroup[] = [];
   for (const entry of ordered) {
     if (entry.decisions.length === 0) continue;
