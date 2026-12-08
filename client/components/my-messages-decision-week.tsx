@@ -1,9 +1,13 @@
 import React from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import { formatClock } from "../../shared/local-day";
 import type { HistoryDecisionBackfill } from "../../shared/history-rpc";
 import {
   canGoToNextWeek,
+  countDecisionWeekProjects,
+  DECISION_WEEK_OTHER_PROJECT,
+  decisionWeekGroupProject,
+  filterDecisionWeek,
   formatWeekCsv,
   formatWeekMarkdown,
   groupDecisionWeek,
@@ -55,6 +59,16 @@ export function MyMessagesDecisionWeek({
     [load, locale],
   );
   const count = groups.reduce((total, day) => total + day.decisions.length, 0);
+  const projectCounts = React.useMemo(() => countDecisionWeekProjects(groups), [groups]);
+  // A chip the current week no longer offers falls back to All instead of showing nothing.
+  const [projectFilter, setProjectFilter] = React.useState<string | null>(null);
+  const activeProject = projectFilter !== null && projectCounts.some(entry => entry.project === projectFilter)
+    ? projectFilter
+    : null;
+  const visibleGroups = React.useMemo(
+    () => filterDecisionWeek(groups, activeProject),
+    [groups, activeProject],
+  );
   const loading = load === null;
   const unavailable = load?.unavailable === true;
   const unknown = load !== null && load.unknownDays.length > 0;
@@ -101,6 +115,36 @@ export function MyMessagesDecisionWeek({
     onCopy(formatWeekCsv({ days: groups, untitled }));
   }
 
+  function projectChip(testID: string, label: string, project: string | null, selected: boolean) {
+    return (
+      <Pressable
+        key={project === null ? "all" : `project:${project}`}
+        testID={testID}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ selected }}
+        onPress={() => setProjectFilter(project)}
+        style={{
+          minHeight: compact ? 44 : 32,
+          paddingHorizontal: 12,
+          justifyContent: "center",
+          borderRadius: 16,
+          flexShrink: 0,
+          backgroundColor: selected ? tokens.accentBg : tokens.surface1,
+        }}
+      >
+        <Text
+          numberOfLines={1}
+          style={{
+            color: selected ? tokens.accent : tokens.foreground,
+            fontFamily: tokens.fontUi,
+            fontSize: tokens.fs(12),
+          }}
+        >{label}</Text>
+      </Pressable>
+    );
+  }
+
   const nextAllowed = canGoToNextWeek(weekStart, today);
   return (
     <View testID="my-messages-decision-week" style={{ gap: 8 }}>
@@ -128,6 +172,33 @@ export function MyMessagesDecisionWeek({
         </Pressable>
       </View>
       <Text testID="my-messages-week-count" style={body}>{t("myMessages.decisions.weekCount", { count })}</Text>
+      {count > 0 ? (
+        <ScrollView
+          horizontal
+          testID="my-messages-week-project-chips"
+          accessibilityLabel={t("myMessages.decisions.projectFilter")}
+          showsHorizontalScrollIndicator={false}
+          style={{ flexGrow: 0, flexShrink: 0 }}
+          contentContainerStyle={{ flexDirection: "row", gap: 6 }}
+        >
+          {projectChip(
+            "my-messages-week-project-all",
+            t("myMessages.decisions.projectAll", { count }),
+            null,
+            activeProject === null,
+          )}
+          {projectCounts.map(entry => {
+            const other = entry.project === DECISION_WEEK_OTHER_PROJECT;
+            const name = other ? t("myMessages.decisions.projectOther") : entry.project;
+            return projectChip(
+              "my-messages-week-project-chip",
+              `${name} ${entry.count}`,
+              entry.project,
+              activeProject === entry.project,
+            );
+          })}
+        </ScrollView>
+      ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <Pressable
           testID="my-messages-week-copy-markdown"
@@ -167,29 +238,45 @@ export function MyMessagesDecisionWeek({
       {empty ? (
         <Text testID="my-messages-week-empty" style={muted}>{t("myMessages.decisions.weekEmpty")}</Text>
       ) : null}
-      {groups.map(day => (
+      {visibleGroups.map(day => (
         <View key={day.day} testID="my-messages-week-day" style={{ gap: 6 }}>
           <Text style={{ ...body, fontWeight: "600" }}>{day.heading}</Text>
-          {day.conversations.map(conversation => (
-            <View key={`${day.day}:${conversation.agentId}`} testID="my-messages-week-conversation" style={{ gap: 6 }}>
-              <Text style={muted} numberOfLines={1}>{conversation.title?.trim() || untitled}</Text>
-              {conversation.decisions.map((decision, index) => (
-                <DecisionCard
-                  key={`${decision.agentId}:${decision.at}:${decision.question}:${index}`}
-                  decision={decision}
-                  day={day.day}
-                  time={formatClock(decision.at)}
-                  tokens={tokens}
-                  t={t}
-                  locale={locale}
-                  compact={compact}
-                  untitled={untitled}
-                  onOpen={onOpen ? () => onOpen(decision.agentId) : undefined}
-                  onCopy={onCopy}
-                />
-              ))}
-            </View>
-          ))}
+          {day.conversations.map(conversation => {
+            const project = decisionWeekGroupProject(conversation);
+            const title = conversation.title?.trim() || untitled;
+            return (
+              <View key={`${day.day}:${conversation.agentId}`} testID="my-messages-week-conversation" style={{ gap: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                  <Text
+                    testID="my-messages-week-conversation-title"
+                    style={{ ...muted, flexShrink: 1, minWidth: 0 }}
+                    numberOfLines={1}
+                  >{title}</Text>
+                  {project ? (
+                    <Text
+                      testID="my-messages-week-conversation-project"
+                      style={{ ...muted, flexShrink: 0 }}
+                    >{` · ${project}`}</Text>
+                  ) : null}
+                </View>
+                {conversation.decisions.map((decision, index) => (
+                  <DecisionCard
+                    key={`${decision.agentId}:${decision.at}:${decision.question}:${index}`}
+                    decision={decision}
+                    day={day.day}
+                    time={formatClock(decision.at)}
+                    tokens={tokens}
+                    t={t}
+                    locale={locale}
+                    compact={compact}
+                    untitled={untitled}
+                    onOpen={onOpen ? () => onOpen(decision.agentId) : undefined}
+                    onCopy={onCopy}
+                  />
+                ))}
+              </View>
+            );
+          })}
         </View>
       ))}
     </View>

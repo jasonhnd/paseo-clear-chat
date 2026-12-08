@@ -174,6 +174,43 @@ export interface BackfillProgress {
   covered: Record<string, number>;
   /** Conversations whose read stopped early, and where the next run must resume. */
   resume?: Record<string, { epoch: string; seq: number }>;
+  /** Conversations whose read failed, and when the sweep may try them again. */
+  skipped?: Record<string, BackfillSkip>;
+}
+
+/** One read that failed: what the host said, when, and how many tries it has cost. */
+export interface BackfillSkip {
+  /** The error message; the sweep classifies it as permanent or temporary. */
+  reason: string;
+  /** When the failure was recorded, in epoch milliseconds. */
+  at: number;
+  /** Consecutive failed tries, which set the wait before the next one. */
+  tries: number;
+}
+
+/**
+ * Most failure records the progress file keeps. One per unreadable conversation is enough for a
+ * directory of a thousand conversations several times over; the cap only stops a pathological
+ * file from growing without end.
+ */
+export const BACKFILL_SKIP_LIMIT = 2000;
+
+/**
+ * Keep the newest `limit` failure records, dropping the oldest first. Applied when the file is
+ * read and written, so a file over the bound (or hand-edited into nonsense) still loads and a
+ * failure the directory can never clear cannot push the progress file past the bound.
+ */
+export function trimBackfillSkips(
+  skipped: Readonly<Record<string, BackfillSkip>>, limit: number = BACKFILL_SKIP_LIMIT,
+): Record<string, BackfillSkip> {
+  const bound = Math.max(0, limit);
+  const entries = Object.entries(skipped);
+  if (entries.length <= bound) return { ...skipped };
+  entries.sort((left, right) => right[1].at - left[1].at
+    || (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  const kept: Record<string, BackfillSkip> = {};
+  for (const [id, entry] of entries.slice(0, bound)) kept[id] = entry;
+  return kept;
 }
 
 /** `<Paseo home>/plugin-data/clear-chat/history`, resolved when called. */
@@ -438,13 +475,29 @@ export class HistoryArchive {
         const day = (field: unknown) => typeof field === "string" && /^\d{4}-\d{2}-\d{2}$/.test(field)
           ? field : null;
         const resume: Record<string, { epoch: string; seq: number }> = {};
-        if (record.resume && typeof record.resume === "object") {
+        if (record.resume && typeof record.resume === "object" && !Array.isArray(record.resume)) {
           for (const [id, cursor] of Object.entries(record.resume as Record<string, unknown>)) {
             if (!cursor || typeof cursor !== "object") continue;
             const value = cursor as { epoch?: unknown; seq?: unknown };
             if (typeof value.epoch === "string" && typeof value.seq === "number" && Number.isFinite(value.seq)) {
               resume[id] = { epoch: value.epoch, seq: value.seq };
             }
+          }
+        }
+        // An older file has no failure map, and one bad entry is dropped rather than dropping
+        // the whole progress: the sweep then just tries that conversation again. A field written
+        // as an array is not a map: its numeric keys would pass for conversation ids and take
+        // room from real records, so it reads back empty instead.
+        const skipped: Record<string, BackfillSkip> = {};
+        if (record.skipped && typeof record.skipped === "object" && !Array.isArray(record.skipped)) {
+          for (const [id, entry] of Object.entries(record.skipped as Record<string, unknown>)) {
+            if (!entry || typeof entry !== "object") continue;
+            const value = entry as { reason?: unknown; at?: unknown; tries?: unknown };
+            if (typeof value.reason !== "string" || typeof value.at !== "number"
+              || !Number.isFinite(value.at)) continue;
+            const tries = typeof value.tries === "number" && Number.isFinite(value.tries)
+              ? Math.max(1, Math.floor(value.tries)) : 1;
+            skipped[id] = { reason: value.reason, at: value.at, tries };
           }
         }
         return {
@@ -457,6 +510,7 @@ export class HistoryArchive {
             rotation: typeof record.rotation === "string" ? record.rotation : null,
             covered,
             resume,
+            skipped: trimBackfillSkips(skipped),
           },
           cacheError: false,
         };
@@ -474,7 +528,10 @@ export class HistoryArchive {
       const lock = await this.acquireLock(directory);
       if (lock === "busy" || lock === "error") return false;
       try {
-        return await writeAtomic(this.writeText, directory, BACKFILL_FILE, JSON.stringify(progress));
+        // The bound is applied here as well as on read, so no caller can write a file that the
+        // next read has to shrink.
+        const stored = { ...progress, skipped: trimBackfillSkips(progress.skipped ?? {}) };
+        return await writeAtomic(this.writeText, directory, BACKFILL_FILE, JSON.stringify(stored));
       } finally {
         await this.releaseLock(directory, lock.token);
       }

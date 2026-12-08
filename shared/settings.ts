@@ -1,6 +1,7 @@
 import { defineSettings, settingsRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { answerMessageIdSchema, answerTurnOutcomeSchema } from "./answer-outcome";
+import { QUEUE_TRIAGE_HASH_PATTERN, QUEUE_TRIAGE_LIMIT } from "./answer-queue-triage";
 import { pinnedOptionKey } from "./pinned-option";
 
 export const PRESENTATION_SETTINGS_SCREEN_ID = "chat-presentation";
@@ -42,6 +43,16 @@ const replySnoozeSchema = z.union([
  * whole settings document unreadable and stop every notification scan.
  */
 const replySnoozeListSchema = z.array(replySnoozeSchema).transform(entries => entries.slice(-100));
+
+/**
+ * The Answer queue's skip and seen marks: the newest 200 hashes are kept, and a longer
+ * document (a hand-edited file, or a writer that did not trim) is truncated on read rather
+ * than rejected, so a long record can never make the whole settings document unreadable.
+ */
+const queueTriageHashesSchema = z.preprocess(
+  value => Array.isArray(value) ? value.slice(-QUEUE_TRIAGE_LIMIT) : value,
+  z.array(z.string().regex(QUEUE_TRIAGE_HASH_PATTERN)).max(QUEUE_TRIAGE_LIMIT),
+).default([]);
 
 export const preferenceOverridesSchema = z.object({
   accent: z.enum(["host", "jade", "violet", "amber", "rose"]).optional(),
@@ -114,6 +125,12 @@ export const preferenceOverridesSchema = z.object({
   showJumpChips: z.boolean().optional(),
   keepItemLineBreaks: z.boolean().optional(),
   dismissedOptionReplies: z.array(z.object({ agentId: z.string(), at: z.number().finite() })).max(100).optional(),
+  /** The Answer queue's skip and seen marks for one local day; absent means none. */
+  answerQueueTriage: z.object({
+    day: localDayKeySchema,
+    skipped: queueTriageHashesSchema,
+    seen: queueTriageHashesSchema,
+  }).optional().catch(undefined),
   delegatedTools: z.string().optional(),
   delegatedCodeBlocks: z.string().optional(),
   hiddenTools: z.string().optional(),

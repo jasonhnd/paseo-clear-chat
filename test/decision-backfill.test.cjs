@@ -221,18 +221,27 @@ test("a forced rescan writes no duplicate decision", async t => {
   assert.equal(JSON.parse(fs.readFileSync(decisionsFile(home), "utf8")).decisions.length, 1);
 });
 
-test("a conversation whose timeline fails keeps its place open for the next run", async t => {
+test("a conversation whose timeline fails is retried after its wait, not every run", async t => {
   const home = createHome(t);
   const archive = new archiveModule.HistoryArchive({ home });
   const conversations = [conversation(0), conversation(1)];
-  const paseo = fakePaseo(conversations, { fail: new Set(["agent-00"]) });
+  const fail = new Set(["agent-00"]);
+  const paseo = fakePaseo(conversations, { fail });
   const first = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
   assert.equal(first.scanned, 1);
-  assert.equal(first.remaining, 1, "the unreadable conversation is still waiting");
-  paseo.agents = fakePaseo(conversations).agents;
-  const second = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
-  assert.equal(second.scanned, 1);
-  assert.equal(second.complete, true);
+  assert.equal(first.remaining, 1, "the failed conversation is still waiting, just not in this batch");
+  assert.equal(first.complete, false, "a read waiting out its delay is not a finished sweep");
+  // A run before the wait is over leaves the failed conversation alone.
+  paseo.reads.length = 0;
+  await backfillModule.runDecisionBackfill(options(archive, paseo, conversations));
+  assert.deepEqual(paseo.reads, [], "a failure younger than its wait is not retried");
+  // The first run after the wait tries again, and the failure record goes with it.
+  fail.clear();
+  const later = await backfillModule.runDecisionBackfill(options(archive, paseo, conversations, {
+    now: NOW + 24 * 60 * 60 * 1000,
+  }));
+  assert.equal(later.scanned, 1);
+  assert.equal(later.complete, true);
 });
 
 test("a background sweep and an RPC merge of the same decisions write once", async t => {

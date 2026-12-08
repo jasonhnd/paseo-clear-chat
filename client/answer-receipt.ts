@@ -70,6 +70,22 @@ export interface AnswerReceipt {
   readonly outcome?: AnswerTurnOutcome;
 }
 
+/**
+ * The queue's view of a card it has just sent.
+ *
+ * The phase rules and the one shared timer are the composer receipt's; only the row's
+ * lifetime differs. The composer strip goes away when its pickup sentence has had its ten
+ * seconds, while the queue keeps the row so the reader can change the answer or open the
+ * conversation. `statusVisible` is the only extra fact: it says whether that sentence is
+ * still on screen, never whether the row exists.
+ */
+export interface AnswerQueueReceipt {
+  readonly phase: AnswerReceiptPhase;
+  readonly pickedUpAt: number | null;
+  readonly statusVisible: boolean;
+  readonly outcome?: AnswerTurnOutcome;
+}
+
 export interface AnswerReceiptObservation {
   agentId: string;
   at: number;
@@ -77,6 +93,8 @@ export interface AnswerReceiptObservation {
   sendState: CardSendState;
   /** The send's start time, the reference every later signal is compared with. */
   sentAt?: number;
+  /** The status showing before this send; `running` here predates the answer. */
+  baselineStatus?: string | null;
   status: string | null;
   lastActivityAt: number | null;
   outcome?: AnswerTurnOutcome;
@@ -114,7 +132,10 @@ interface ReceiptEntry {
 }
 
 const entries = new Map<string, ReceiptEntry>();
+/** Cards the Answer queue has sent; they share the phase rules and the one timer. */
+const queueEntries = new Map<string, ReceiptEntry>();
 const snapshots = new Map<string, AnswerReceipt>();
+const queueSnapshots = new Map<string, AnswerQueueReceipt>();
 const listeners = new Set<() => void>();
 let timer: unknown = null;
 let timerAt = Infinity;
@@ -185,7 +206,7 @@ function deadlineOf(entry: ReceiptEntry): number | null {
 /** One timer for every card, aimed at the earliest pending quiet or pickup-hide deadline. */
 function armTimer(): void {
   let earliest = Infinity;
-  for (const entry of entries.values()) {
+  for (const entry of [...entries.values(), ...queueEntries.values()]) {
     const deadline = deadlineOf(entry);
     if (deadline !== null && deadline > clock.now() && deadline < earliest) earliest = deadline;
   }
@@ -202,7 +223,7 @@ function onReceiptDeadline(): void {
   timerAt = Infinity;
   const now = clock.now();
   let changed = false;
-  for (const entry of entries.values()) {
+  for (const entry of [...entries.values(), ...queueEntries.values()]) {
     if (entry.dismissed || entry.hidden || entry.outcome) continue;
     if (entry.status === "error" || entry.status === "closed") continue;
     if (entry.pickedUpAt !== null) {
@@ -270,14 +291,22 @@ export function observeAnswerReceipt(input: AnswerReceiptObservation): void {
     if (changed) { armTimer(); notify(); }
     return;
   }
+  if (applySentObservation(entry, input)) changed = true;
+  if (changed) { armTimer(); notify(); }
+}
+
+/**
+ * The sent path shared by the composer receipt and the queue's receipt: status, activity,
+ * pickup, quiet and the pickup-hide deadline. One rule set, two stores with different
+ * lifetimes.
+ */
+function applySentObservation(entry: ReceiptEntry, input: AnswerReceiptObservation): boolean {
+  let changed = false;
   if (entry.status !== input.status) { entry.status = input.status; changed = true; }
   if (entry.lastActivityAt !== input.lastActivityAt) { entry.lastActivityAt = input.lastActivityAt; changed = true; }
   if (!entry.confirmed) { entry.confirmed = true; changed = true; }
   if (input.outcome && entry.outcome !== input.outcome) { entry.outcome = input.outcome; changed = true; }
-  if (entry.outcome) {
-    if (changed) { armTimer(); notify(); }
-    return;
-  }
+  if (entry.outcome) return changed;
   if (entry.pickedUpAt === null) {
     const newer = input.lastActivityAt !== null && input.lastActivityAt > entry.sentAt;
     const startedRunning = input.status === "running" && entry.baselineStatus !== "running";
@@ -295,7 +324,7 @@ export function observeAnswerReceipt(input: AnswerReceiptObservation): void {
     entry.hidden = true;
     changed = true;
   }
-  if (changed) { armTimer(); notify(); }
+  return changed;
 }
 
 /** The store's view of one card, for a caller that is not a React render. */
@@ -314,6 +343,115 @@ export function dismissAnswerReceipt(agentId: string, at: number): void {
   notify();
 }
 
+/**
+ * The Answer queue's view. It keeps the row after the composer strip would have gone, so
+ * a pickup only withdraws its sentence (`statusVisible`); the row stays until the queue
+ * leaves or a newer answer pushes it out of the five-row block.
+ */
+function queueSnapshotFor(key: string): AnswerQueueReceipt | null {
+  const entry = queueEntries.get(key);
+  if (!entry || !entry.confirmed) return null;
+  const now = clock.now();
+  const phase = phaseOf(entry, now);
+  const statusVisible = phase === "picked-up"
+    ? entry.pickedUpAt !== null && now < entry.pickedUpAt + ANSWER_RECEIPT_PICKUP_MS
+    : true;
+  const previous = queueSnapshots.get(key);
+  if (previous && previous.phase === phase && previous.pickedUpAt === entry.pickedUpAt
+    && previous.statusVisible === statusVisible && previous.outcome === entry.outcome) return previous;
+  const next: AnswerQueueReceipt = { phase, pickedUpAt: entry.pickedUpAt, statusVisible,
+    ...(entry.outcome ? { outcome: entry.outcome } : {}) };
+  queueSnapshots.set(key, next);
+  return next;
+}
+
+/**
+ * Feed one card the queue has sent. The queue reads status and activity from its rows;
+ * the phase and timer rules are the composer receipt's.
+ */
+export function observeQueueAnswerReceipt(input: AnswerReceiptObservation): void {
+  if (input.sendState !== "sent") return;
+  const sentAt = input.sentAt;
+  if (sentAt === undefined || !Number.isFinite(sentAt) || !Number.isFinite(input.at)) return;
+  const key = keyOf(input.agentId, input.at);
+  let entry = queueEntries.get(key);
+  let changed = false;
+  if (!entry) {
+    entry = { sentAt, confirmed: false, baselineStatus: queueBaseline(key, input), status: null, lastActivityAt: null, pickedUpAt: null, quiet: false, dismissed: false, hidden: false };
+    queueEntries.set(key, entry);
+    changed = true;
+  }
+  if (entry.sentAt !== sentAt) {
+    // A second send on the same card starts a new receipt.
+    entry.sentAt = sentAt;
+    entry.confirmed = false;
+    entry.baselineStatus = queueBaseline(key, input);
+    entry.status = null;
+    entry.lastActivityAt = null;
+    entry.pickedUpAt = null;
+    entry.quiet = false;
+    entry.dismissed = false;
+    entry.hidden = false;
+    entry.outcome = undefined;
+    changed = true;
+  }
+  if (applySentObservation(entry, input)) changed = true;
+  if (changed) { armTimer(); notify(); }
+}
+
+/**
+ * The status that was showing before this send.
+ *
+ * The queue's row is only created when the card retires, about a second and a half after
+ * Send; an agent that starts working inside that window would look like it had been
+ * running before the answer. The card also feeds the composer receipt while it is open,
+ * so that record already holds the status from before the send was confirmed. Use it when
+ * it belongs to this same send, and take the observation's own status otherwise.
+ */
+function queueBaseline(key: string, input: AnswerReceiptObservation): string | null {
+  if (input.baselineStatus !== undefined) return input.baselineStatus;
+  const prior = entries.get(key);
+  return prior && prior.sentAt === input.sentAt ? prior.baselineStatus : input.status;
+}
+
+/** The queue's view of one sent card, or null before the send is known to be confirmed. */
+export function answerQueueReceiptFor(agentId: string, at: number): AnswerQueueReceipt | null {
+  return queueSnapshotFor(keyOf(agentId, at));
+}
+
+/**
+ * Keep only the cards still in the block. A row pushed out of the five stops being
+ * observed: its quiet deadline no longer arms the shared timer or notifies anyone.
+ */
+export function retainQueueAnswerReceipts(keys: readonly { agentId: string; at: number }[]): void {
+  if (queueEntries.size === 0) return;
+  const keep = new Set(keys.map(item => keyOf(item.agentId, item.at)));
+  let changed = false;
+  for (const key of [...queueEntries.keys()]) {
+    if (keep.has(key)) continue;
+    queueEntries.delete(key);
+    queueSnapshots.delete(key);
+    changed = true;
+  }
+  if (!changed) return;
+  armTimer();
+  notify();
+}
+
+/** The queue left: its rows are gone, so their observations and timer stop too. */
+export function forgetQueueAnswerReceipts(): void {
+  if (queueEntries.size === 0) return;
+  queueEntries.clear();
+  queueSnapshots.clear();
+  armTimer();
+  notify();
+}
+
+export function useAnswerQueueReceipt(agentId: string, at: number): AnswerQueueReceipt | null {
+  const read = useCallback(() => queueSnapshotFor(keyOf(agentId, at)), [agentId, at]);
+  return useSyncExternalStore(subscribeAnswerReceipt, read, read);
+}
+
 export function useAnswerReceipt(agentId: string, at: number): AnswerReceipt | null {
   const read = useCallback(() => snapshotFor(keyOf(agentId, at)), [agentId, at]);
   return useSyncExternalStore(subscribeAnswerReceipt, read, read);
@@ -322,6 +460,11 @@ export function useAnswerReceipt(agentId: string, at: number): AnswerReceipt | n
 /** Test-only: how many cards are tracked. */
 export function __answerReceiptTrackingCount(): number {
   return entries.size;
+}
+
+/** Test-only: how many queue-sent cards the recent block is observing. */
+export function __queueAnswerReceiptTrackingCount(): number {
+  return queueEntries.size;
 }
 
 /** Test-only: at most one shared timer exists, whatever the number of cards. */
@@ -333,6 +476,8 @@ export function __answerReceiptTimerCount(): number {
 export function __setAnswerReceiptClockForTests(next: AnswerReceiptClock | null): void {
   clearTimer();
   entries.clear();
+  queueEntries.clear();
   snapshots.clear();
+  queueSnapshots.clear();
   clock = next ?? systemClock;
 }

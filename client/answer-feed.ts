@@ -5,6 +5,7 @@ import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
 import { buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
 import {
   hasNewerAnswerCard,
+  latestAssistantReplyAt,
   listOptionSessions,
   noteTimelineWindow,
   publishAssistantReply,
@@ -22,17 +23,59 @@ import {
  * turn is still the agent's active turn is withheld. The active turn is read
  * again on every reload, so a missed end event cannot hide the finished reply.
  * System envelopes are not the model's words and are not published.
+ *
+ * Subscription state and what each state may do:
+ *
+ * | state            | events                                   | reads                         | retries                    | publish / confirm |
+ * |------------------|------------------------------------------|-------------------------------|----------------------------|-------------------|
+ * | not ready        | control events handled on arrival; data  | none; a ready subscription    | readiness rejection backs   | never             |
+ * | (starting /      | events buffered for the current          | reads its baseline after the  | off into a new subscription |                   |
+ * |  resubscribing)  | subscription and data generation         | generation it started under   |                            |                   |
+ * | ready            | all events handled on arrival            | each read is bound to the     | read failure backs off      | only while the    |
+ * |                  |                                          | subscription + generation     | on the same binding         | binding is current|
+ * |                  |                                          | that enqueued it              |                            |                   |
+ * | failed (error)   | data events dropped, `accepting` false;  | none; in-flight and queued    | resubscribe only            | onSync(false) once|
+ * |                  | the next subscription starts unready     | reads are void                |                            |                   |
+ * | generation bump  | replacement / rewind / restore voids     | fresh read under the new      | old-generation retries give | new generation    |
+ * |                  | older buffered data events               | generation when ready         | up                         | only              |
+ * | stopped          | every later callback ignored             | void                          | timers cancelled           | never             |
+ *
+ * Rule: control events (replacement, rewind, subscription_restored, error) govern
+ * the subscription itself and are handled the moment they arrive, even while the
+ * first read is still pending. Data events are buffered only until the current
+ * subscription is ready. A read may publish only while the subscription id and
+ * data generation it was enqueued under are still current; it never samples a
+ * newer generation after a retry or a place in the queue.
  */
 
 const READ_RETRY_DELAYS_MS = [10, 20, 40];
 // One summary object per agent while the card's identity does not change (see below).
 const cardSnapshots = new Map<string, AnswerCardSummary | null>();
+// Feeds that share one agent: one surface stopping must not clear another surface's context.
+const liveFeeds = new Map<string, number>();
 const RESUBSCRIBE_DELAYS_MS = [10, 20, 40];
+// A read that started before a replacement, a restore, a rewind, an error or a new
+// subscription cannot publish or confirm anything: the timeline it sampled is no longer
+// the one live.
+const VOID = Symbol("void");
+// One invalidation counter per agent, shared by every feed and by the one-off press read:
+// when the timeline is replaced, rewound or lost while a read is in flight, that page
+// cannot prove what the live timeline holds, whichever surface started the read.
+const agentGenerations = new Map<string, number>();
+
+function noteAgentTimelineInvalidation(agentId: string): void {
+  agentGenerations.set(agentId, (agentGenerations.get(agentId) ?? 0) + 1);
+}
+
+export function agentTimelineGeneration(agentId: string): number {
+  return agentGenerations.get(agentId) ?? 0;
+}
 
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
 type TimelinePage = Awaited<ReturnType<AgentHandle["timeline"]["refetch"]>>;
 type TimelineEntry = TimelinePage["entries"][number];
 type Unsubscribe = ReturnType<AgentHandle["timeline"]["subscribe"]>;
+type ReadBinding = { subscription: number; epoch: number };
 
 export interface AnswerCardSummary {
   agentId: string;
@@ -120,8 +163,13 @@ async function readPages(handle: AgentHandle, full: boolean): Promise<{ entries:
   });
   const epoch = page.epoch;
   const maxSeq = page.window?.maxSeq;
+  let first = true;
   for (;;) {
-    if (page.error || page.gap || page.staleCursor) throw new Error(page.error || "Timeline page is incomplete");
+    // `hasNewer` on the tail page means the host knows of rows this page omitted, so its
+    // newest reply is not proof of the conversation's newest reply. Older pages may carry
+    // the flag by construction; only the first (tail) page is judged by it.
+    if (page.error || page.gap || page.staleCursor || (first && page.hasNewer)) throw new Error(page.error || "Timeline page is incomplete");
+    first = false;
     collected.unshift(...page.entries);
     if (!full || !page.hasOlder || !page.startCursor) break;
     const cursor = page.startCursor;
@@ -133,28 +181,128 @@ async function readPages(handle: AgentHandle, full: boolean): Promise<{ entries:
   return { entries: collected, epoch, maxSeq };
 }
 
-export function startAnswerFeed(input: { serverId: string; agentId: string; client?: PaseoApi; history?: "tail" | "full" }): AnswerFeed {
+/** Newest finished assistant reply in this page set; null when the page names none. */
+function latestAssistantEntryAt(entries: readonly TimelineEntry[], streamingTurnId: string | null): number | null {
+  let latest: number | null = null;
+  for (const entry of entries) {
+    if (entry.item.type !== "assistant_message") continue;
+    if (streamingTurnId && entry.turnId === streamingTurnId) continue;
+    if (isHostAssistantNotice(entry.item.text)) continue;
+    const at = Date.parse(entry.timestamp);
+    if (Number.isFinite(at) && (latest === null || at > latest)) latest = at;
+  }
+  return latest;
+}
+
+/**
+ * One bounded tail read for a surface that must confirm the newest reply before acting.
+ * It follows the feed's page rules and publication, but never subscribes and never retries.
+ * A thrown read means the caller cannot tell whether the card is still current; null also
+ * covers a timeline that was replaced, rewound or lost while this read was in flight.
+ */
+export interface LatestAnswerReplyRead { at: number | null; generation: number }
+
+export async function readLatestAnswerReply(input: {
+  serverId: string; agentId: string; client?: PaseoApi; shouldPublish?: () => boolean;
+}): Promise<LatestAnswerReplyRead | null> {
+  const api = input.client ?? getPaseoClient(input.serverId);
+  const handle = api.agents.ref(input.agentId);
+  const generation = agentTimelineGeneration(input.agentId);
+  const refreshed = await handle.refresh();
+  const { entries, epoch, maxSeq } = await readPages(handle, false);
+  const streamingTurnId = refreshed?.agent.activeTurn?.turnId ?? null;
+  // A successful read proves only what this page contains. The shared cache may still name
+  // an earlier card after a timeline replacement, so it is never used as proof by itself.
+  const pageLatest = latestAssistantEntryAt(entries, streamingTurnId);
+  // A replacement, rewind, reconnect or terminal error while the read was in flight means
+  // the page cannot prove what the live timeline holds: nothing here may publish or restore
+  // a confirmation from the superseded window.
+  if (generation !== agentTimelineGeneration(input.agentId)) return null;
+  // A row that unmounted while the read was in flight must not publish into shared state.
+  if (!input.shouldPublish || input.shouldPublish()) {
+    publishEntries(input.agentId, entries, streamingTurnId, epoch);
+    noteTimelineWindow(input.agentId, epoch, maxSeq);
+  }
+  return { at: pageLatest, generation };
+}
+
+export function startAnswerFeed(input: { serverId: string; agentId: string; client?: PaseoApi; history?: "tail" | "full"; onSync?: (ok: boolean, latest: number | null) => void }): AnswerFeed {
   // A surface that only needs the newest reply reads the tail page first; `full` (the default)
   // walks every older page up front for surfaces that list earlier cards.
-  const firstSyncFull = (input.history ?? "full") !== "tail";
+  const historyFull = (input.history ?? "full") !== "tail";
   const api = input.client ?? getPaseoClient(input.serverId);
   const handle = api.agents.ref(input.agentId);
   let stopped = false;
+  // Data events are delivered only after the current subscription is ready. Until then the
+  // first read establishes the timeline, and anything the host sends is buffered.
   let accepting = false;
   let streamingTurnId: string | null = null;
+  // Whether the tracked turn already delivered a matching `turn_completed`. A completed turn's
+  // committed row is displayable even if a delayed refresh still names that turn as active.
+  // A live start makes the tracked turn streaming again.
+  let streamingTurnEnded = false;
+  // A refresh response describes the host when that request was made. A `turn_started`
+  // that arrives while the response is in flight is newer than the snapshot: the stale
+  // response cannot become the current turn, or that turn's completion would be compared
+  // with the previous turn and dropped. Only a live start event moves this stamp.
+  let turnStartStamp = 0;
+  // A matching completion that lands while a response is in flight is newer than the
+  // snapshot's "active turn" for that same id. Remember which id ended and when.
+  let turnEndStamp = 0;
+  let lastEndedTurnId: string | null = null;
   let chain: Promise<void> = Promise.resolve();
   let resubscribeAttempt = 0;
   let resubscribeTimer: ReturnType<typeof setTimeout> | null = null;
   let wakeSleep: (() => void) | null = null;
-  const queued: PaseoAgentTimelineEvent[] = [];
+  // Every subscription gets its own id: a callback from a retired subscription cannot
+  // accept events, enqueue reads, or report readiness for the live one.
+  let subscriptionId = 0;
+  // Every replacement/rewind/restore/error/new subscription starts a new data generation:
+  // reads that sampled the previous timeline are void, even when they complete later.
+  let dataEpoch = 0;
+  let current: Unsubscribe | null = null;
+  const queued: { subscription: number; epoch: number; message: PaseoAgentTimelineEvent }[] = [];
 
-  const sync = async (full: boolean) => {
+  const binding = (): ReadBinding => ({ subscription: subscriptionId, epoch: dataEpoch });
+  const bindingIsCurrent = (candidate: ReadBinding): boolean =>
+    !stopped && candidate.subscription === subscriptionId && candidate.epoch === dataEpoch;
+
+  const sync = async (full: boolean, at: ReadBinding): Promise<number | null | typeof VOID> => {
+    // Sample the stamps before the request: a response requested before a newer start event
+    // describes an older host state and must not replace the turn that event recorded. A
+    // matching completion delivered during the request also outranks the snapshot for its id.
+    const startStampAtRequest = turnStartStamp;
+    const endStampAtRequest = turnEndStamp;
     const refreshed = await handle.refresh();
-    streamingTurnId = refreshed?.agent.activeTurn?.turnId ?? null;
-    const { entries, epoch, maxSeq } = await readPages(handle, full);
-    if (stopped) return;
-    publishEntries(input.agentId, entries, streamingTurnId, epoch);
-    noteTimelineWindow(input.agentId, epoch, maxSeq);
+    const activeTurnId = refreshed?.agent.activeTurn?.turnId ?? null;
+    // Record the turn the host names before the page is awaited: a completion that arrives
+    // while this read is in flight then belongs to that turn and can queue its own read.
+    // The binding is checked first, so a superseded read cannot adopt the live timeline.
+    if (!bindingIsCurrent(at)) return VOID;
+    if (startStampAtRequest === turnStartStamp) {
+      if (activeTurnId !== null && activeTurnId === streamingTurnId && streamingTurnEnded) {
+        // A refresh cannot make a turn active again after a matching completion; only a
+        // newer start event can.
+      } else if (activeTurnId !== null && activeTurnId === lastEndedTurnId && endStampAtRequest !== turnEndStamp) {
+        // The response sampled this turn before its completion was delivered: the page this
+        // read returns is requested afterwards, so its finished row must not be withheld.
+        streamingTurnId = activeTurnId;
+        streamingTurnEnded = true;
+      } else {
+        streamingTurnId = activeTurnId;
+        streamingTurnEnded = false;
+      }
+    }
+    // These pages are judged against the turn that is current now, not a stale snapshot.
+    // A turn already known to have completed is not streaming: its committed row publishes.
+    const pageTurnId = streamingTurnEnded ? null : streamingTurnId;
+    const { entries, epoch: pageEpoch, maxSeq } = await readPages(handle, full);
+    // Work queued before an error or a generation change keeps its original binding: it
+    // cannot adopt the newer generation and publish under a subscription it never saw.
+    if (!bindingIsCurrent(at)) return VOID;
+    publishEntries(input.agentId, entries, pageTurnId, pageEpoch);
+    noteTimelineWindow(input.agentId, pageEpoch, maxSeq);
+    return latestAssistantEntryAt(entries, pageTurnId);
   };
 
   const sleep = (ms: number) => new Promise<void>(resolve => {
@@ -170,25 +318,146 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     wakeSleep = finish;
   });
 
-  const syncWithRetry = async (full: boolean) => {
+  const syncWithRetry = async (full: boolean, at: ReadBinding): Promise<boolean | typeof VOID> => {
     for (let attempt = 0; ; attempt += 1) {
-      if (stopped) return;
+      if (!bindingIsCurrent(at)) return VOID;
       try {
-        await sync(full);
-        return;
+        const latest = await sync(full, at);
+        // A stop during the read rejects both publication and a success callback: the
+        // feed that is gone must not confirm a watch that replaced it. The same holds for
+        // a read whose timeline was replaced while it was in flight.
+        if (latest === VOID || !bindingIsCurrent(at)) return VOID;
+        input.onSync?.(true, latest);
+        return true;
       } catch (error) {
+        if (!bindingIsCurrent(at)) return VOID;
         warnFeed("could not read the timeline", error);
+        input.onSync?.(false, null);
         const delay = READ_RETRY_DELAYS_MS[attempt];
-        if (delay === undefined || stopped) return;
+        if (delay === undefined) return false;
+        // The next attempt keeps this binding; a generation change during the sleep makes
+        // the loop give up instead of retrying under the replacement subscription.
         await sleep(delay);
       }
     }
   };
 
-  const enqueue = (full: boolean) => {
-    chain = chain.then(() => (stopped ? undefined : syncWithRetry(full))).catch(error => {
+  const enqueue = (full: boolean, at: ReadBinding): void => {
+    chain = chain.then(async () => {
+      if (!bindingIsCurrent(at)) return;
+      await syncWithRetry(full, at);
+    }).catch(error => {
       warnFeed("could not read the timeline", error);
     });
+  };
+
+  const retireCurrent = () => {
+    const previous = current;
+    current = null;
+    if (!previous) return;
+    try {
+      previous();
+    } catch (error) {
+      warnFeed("could not close the timeline subscription", error);
+    }
+  };
+
+  /** A terminal subscription error: stop trusting everything this subscription started. */
+  const fail = (error: string): void => {
+    warnFeed("lost the timeline subscription", error);
+    // An error ends this subscription: void its in-flight reads and callbacks, hold data
+    // events back until the next subscription is ready, and withdraw any confirmation
+    // before the retry timer runs.
+    subscriptionId += 1;
+    dataEpoch += 1;
+    accepting = false;
+    queued.length = 0;
+    noteAgentTimelineInvalidation(input.agentId);
+    retireCurrent();
+    input.onSync?.(false, null);
+    scheduleResubscribe();
+  };
+
+  /** Data events: only meaningful while the subscription that delivered them is live. */
+  const dispatchData = (message: PaseoAgentTimelineEvent): void => {
+    const event = message.event;
+    if (event.type === "turn_started") {
+      if (event.turnId) {
+        streamingTurnId = event.turnId;
+        streamingTurnEnded = false;
+        turnStartStamp += 1;
+      }
+      return;
+    }
+    if (event.type === "turn_completed" || event.type === "turn_failed" || event.type === "turn_canceled") {
+      if (streamingTurnId && event.turnId !== streamingTurnId) return;
+      if (event.type === "turn_completed" && streamingTurnId) {
+        // A completed turn is no longer streaming: its committed row may publish even if a
+        // delayed refresh still names it. Failed and canceled turns keep the old filter.
+        streamingTurnEnded = true;
+        lastEndedTurnId = streamingTurnId;
+        turnEndStamp += 1;
+      }
+      enqueue(false, binding());
+      return;
+    }
+    if (event.type === "timeline") {
+      if (event.item.type === "user_message") enqueue(false, binding());
+      else if (event.item.type === "assistant_message" && streamingTurnId === null) enqueue(false, binding());
+    }
+  };
+
+  const makeOnMessage = (subscription: number) => (message: PaseoAgentTimelineEvent) => {
+    // A callback delivered by a subscription this feed already retired cannot steer it.
+    if (stopped || subscription !== subscriptionId || message.agentId !== input.agentId) return;
+    const event = message.event;
+    // Terminal and generation-invalidating events steer the subscription itself, so they
+    // are handled on arrival even while the first read is still pending. Buffering them
+    // would let an older generation hide an error that followed a replacement.
+    if (event.type === "error") {
+      fail(event.error);
+      return;
+    }
+    if (event.type === "replacement" || event.type === "rewind" || event.type === "subscription_restored") {
+      // A replacement invalidates the previous epoch; a rewind removes rows without
+      // changing the wire epoch; a restore may have missed updates. All three void the
+      // reads that sampled the old timeline, whatever their page numbers say.
+      dataEpoch += 1;
+      queued.length = 0;
+      noteAgentTimelineInvalidation(input.agentId);
+      if (accepting) enqueue(event.type === "subscription_restored" ? false : historyFull, binding());
+      return;
+    }
+    if (!accepting) {
+      queued.push({ subscription, epoch: dataEpoch, message });
+      return;
+    }
+    dispatchData(message);
+  };
+
+  /**
+   * Establish the timeline for a subscription that just became ready. A generation change
+   * while the baseline read is in flight restarts the baseline under the new generation;
+   * only then does the feed start accepting data events.
+   */
+  const establish = async (subscription: number): Promise<void> => {
+    while (!stopped && subscription === subscriptionId) {
+      const at = binding();
+      const outcome = await syncWithRetry(historyFull, at);
+      if (stopped || subscription !== subscriptionId) return;
+      // The epoch can change between the retry's last check and this resume: that baseline
+      // is for a timeline that is no longer live, so reread instead of becoming ready.
+      if (outcome === VOID || !bindingIsCurrent(at)) continue;
+      accepting = true;
+      const buffered = queued.splice(0);
+      for (const item of buffered) {
+        if (stopped || subscription !== subscriptionId) return;
+        if (item.subscription !== subscription || item.epoch !== dataEpoch) continue;
+        dispatchData(item.message);
+      }
+      await chain;
+      return;
+    }
   };
 
   const scheduleResubscribe = () => {
@@ -202,62 +471,52 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     resubscribeTimer = setTimeout(() => {
       resubscribeTimer = null;
       if (stopped) return;
-      current = handle.timeline.subscribe(onMessage);
-      void current.ready.then(() => {
+      // A resubscription retires the old subscription (and every read it started) before
+      // the new one is asked to become ready.
+      const subscription = subscriptionId + 1;
+      dataEpoch += 1;
+      queued.length = 0;
+      retireCurrent();
+      let next: Unsubscribe;
+      try {
+        next = handle.timeline.subscribe(makeOnMessage(subscription));
+      } catch (error) {
+        warnFeed("could not resubscribe to the timeline", error);
+        scheduleResubscribe();
+        return;
+      }
+      subscriptionId = subscription;
+      current = next;
+      void next.ready.then(() => {
+        if (stopped || subscription !== subscriptionId) return;
         resubscribeAttempt = 0;
-        if (!stopped) enqueue(true);
+        // Recovery from a rejected first readiness must still accept and drain events.
+        void establish(subscription);
       }).catch(error => {
+        if (stopped || subscription !== subscriptionId) return;
         warnFeed("could not resubscribe to the timeline", error);
         scheduleResubscribe();
       });
     }, delay);
   };
 
-  const onMessage = (message: PaseoAgentTimelineEvent) => {
-    if (stopped || message.agentId !== input.agentId) return;
-    if (!accepting) {
-      queued.push(message);
-      return;
-    }
-    const event = message.event;
-    if (event.type === "turn_started") {
-      streamingTurnId = event.turnId ?? streamingTurnId;
-      return;
-    }
-    if (event.type === "turn_completed" || event.type === "turn_failed" || event.type === "turn_canceled") {
-      if (streamingTurnId && event.turnId !== streamingTurnId) return;
-      enqueue(false);
-      return;
-    }
-    if (event.type === "replacement" || event.type === "subscription_restored") {
-      enqueue(event.type === "replacement");
-      return;
-    }
-    if (event.type === "error") {
-      warnFeed("lost the timeline subscription", event.error);
-      scheduleResubscribe();
-      return;
-    }
-    if (event.type === "timeline") {
-      if (event.item.type === "user_message") enqueue(false);
-      else if (event.item.type === "assistant_message" && streamingTurnId === null) enqueue(false);
-    }
-  };
-
-  let current: Unsubscribe = handle.timeline.subscribe(onMessage);
+  const initialSubscription = subscriptionId + 1;
+  current = handle.timeline.subscribe(makeOnMessage(initialSubscription));
+  subscriptionId = initialSubscription;
+  // Count only a live feed; a synchronous subscribe throw must not strand the count.
+  liveFeeds.set(input.agentId, (liveFeeds.get(input.agentId) ?? 0) + 1);
   const ready = (async () => {
     try {
-      await current.ready;
+      await current?.ready;
     } catch (error) {
       warnFeed("could not subscribe to the timeline", error);
-      if (!stopped) scheduleResubscribe();
+      if (!stopped && initialSubscription === subscriptionId) scheduleResubscribe();
+      // A subscription that never became ready cannot prove freshness; wait for a later
+      // resubscribe instead of confirming through a one-off read.
+      return;
     }
-    if (stopped) return;
-    await syncWithRetry(firstSyncFull);
-    if (stopped) return;
-    accepting = true;
-    for (const message of queued.splice(0)) onMessage(message);
-    await chain;
+    if (stopped || initialSubscription !== subscriptionId) return;
+    await establish(initialSubscription);
   })();
 
   return {
@@ -265,13 +524,18 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     stop() {
       if (stopped) return;
       stopped = true;
+      accepting = false;
       if (resubscribeTimer) clearTimeout(resubscribeTimer);
       resubscribeTimer = null;
       wakeSleep?.();
       wakeSleep = null;
-      current();
-      // The conversation is no longer on screen; do not keep its message text in memory.
-      clearCardContexts(input.agentId);
+      retireCurrent();
+      queued.length = 0;
+      // Only the last feed for this agent drops its card context; a queue row leaving must
+      // not clear the context the pill/dock still draws from.
+      const remaining = (liveFeeds.get(input.agentId) ?? 1) - 1;
+      if (remaining > 0) liveFeeds.set(input.agentId, remaining);
+      else { liveFeeds.delete(input.agentId); clearCardContexts(input.agentId); }
     },
     currentCard: () => currentAnswerCard(input.agentId),
   };

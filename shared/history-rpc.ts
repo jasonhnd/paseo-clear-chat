@@ -128,6 +128,15 @@ export const historyDecisionSchema = z.object({
   /** Milliseconds since the epoch of the person's message. */
   at: z.number().finite(),
   agentId: z.string(),
+  /**
+   * The repository root of the conversation's workspace, when the ledger recorded one. Every
+   * worktree of one repository writes the same value, so the week view counts them as one
+   * project. Optional so a record written before the field existed, or answered by an older
+   * daemon, still parses; such a row falls back to `project`, then to Other.
+   */
+  projectRoot: z.string().nullable().optional(),
+  /** The agent's working directory when the ledger recorded one; the fallback project name. */
+  project: z.string().nullable().optional(),
   title: z.string().nullable(),
   question: z.number().int().nonnegative(),
   /** Set when a bare letter answered a card with several questions; the count of them. */

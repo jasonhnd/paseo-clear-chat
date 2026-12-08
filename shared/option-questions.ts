@@ -210,6 +210,40 @@ export interface OptionQuestionDisplayText {
   options: Readonly<Record<string, readonly OptionQuestionDisplayPart[]>>;
 }
 
+/**
+ * The stem blocks exactly as `OptionCard` draws them: every text block is trimmed before
+ * the card's Markdown reader sees it. A stem that opens with an indented fence only becomes
+ * a fence because of that trim, while the code body keeps whatever indentation it has. The
+ * identity reads the stem through this same function so its runs cannot disagree with the
+ * drawing.
+ */
+export function answerCardStemParts(
+  display: OptionQuestionDisplayText | undefined,
+  question: OptionQuestion,
+): OptionQuestionDisplayPart[] {
+  const parts = display?.question ?? [{ kind: "text" as const, text: question.text }];
+  return parts.map(part => part.kind === "text" ? { kind: "text" as const, text: part.text.trim() } : part);
+}
+
+/**
+ * An option's first line is its title; the rest of that first block and every following
+ * markdown block are its explanation. The row, the titles-only switch and the same-question
+ * identity all read this one split, so "this option has an explanation" means the same
+ * thing everywhere, and an inline run cut by the title boundary is never rejoined into one
+ * visible code run.
+ */
+export function splitOptionExplanation(
+  option: OptionQuestion["options"][number],
+  display: OptionQuestionDisplayText | undefined,
+): { title: string; explanation: OptionQuestionDisplayPart[] } {
+  const [firstPart, ...following] = display?.options[option.letter] ?? [{ kind: "text" as const, text: option.text }];
+  const [title, ...rest] = (firstPart?.text ?? option.text).split("\n");
+  return {
+    title: title ?? "",
+    explanation: [...(rest.length ? [{ kind: "text" as const, text: rest.join("\n") }] : []), ...following],
+  };
+}
+
 type DisplayLine = Line | { code: string };
 
 function isPipeRow(line: string): boolean {
