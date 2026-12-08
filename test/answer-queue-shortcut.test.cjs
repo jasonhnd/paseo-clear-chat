@@ -185,6 +185,19 @@ const HOST_DEFAULT_COMBOS_0_20_1 = [
 const HOST_DEFAULT_COMBOS = [...new Set([...HOST_DEFAULT_COMBOS_0_20_0, ...HOST_DEFAULT_COMBOS_0_20_1])];
 const HOST_DEFAULT_COMBO_COUNT = 85;
 
+// Keys Chrome and Edge keep for themselves, from their published shortcut lists (Windows and the
+// Mac list) plus the macOS log-out chord. A browser-level key fires before the page sees it, so a
+// default in this set would open a browser panel instead of the queue: Edge uses Control+Shift+Y
+// for Collections, which ruled out that candidate. Snapshot, not a complete browser table.
+const BROWSER_RESERVED_COMBOS = [
+  "Mod+Shift+A", "Mod+Shift+B", "Mod+Shift+C", "Mod+Shift+D", "Mod+Shift+E", "Mod+Shift+G",
+  "Mod+Shift+H", "Mod+Shift+I", "Mod+Shift+J", "Mod+Shift+K", "Mod+Shift+L", "Mod+Shift+M",
+  "Mod+Shift+N", "Mod+Shift+O", "Mod+Shift+P", "Mod+Shift+Q", "Mod+Shift+R", "Mod+Shift+S",
+  "Mod+Shift+T", "Mod+Shift+U", "Mod+Shift+V", "Mod+Shift+W", "Mod+Shift+Y", "Mod+Shift+Z",
+  "Mod+Shift+Delete", "Mod+Shift+Enter", "Mod+Shift+Tab", "Mod+Q", "Mod+H", "Mod+M", "Mod+N",
+  "Mod+T", "Mod+W",
+];
+
 function registrationFixture(t, options = {}) {
   const h = createToolHarness("web", { locale: "en", mountClient: false, actionsHost: options.actionsHost });
   t.after(h.unmount);
@@ -305,7 +318,7 @@ test("a host with action and keybinding support registers the queue shortcut", a
   assert.equal(f.addAction.mock.callCount(), 3, "open, next and previous");
   const openBinding = f.bindings.find(binding => binding.action === "open-answer-queue");
   assert.ok(openBinding, "the open action has a key");
-  assert.equal(openBinding.combo, "Mod+Shift+Y", "the default key is the modifier form, not a platform name");
+  assert.equal(openBinding.combo, "Mod+Shift+X", "the default key is the modifier form, not a platform name");
   const next = f.bindings.find(binding => binding.action === "next-card");
   const previous = f.bindings.find(binding => binding.action === "previous-card");
   assert.equal(next.combo, "J");
@@ -390,7 +403,7 @@ test("J and K do not switch cards while the focus is in a text box or the conver
   assert.equal(q.activeAgentId(), before, "the conversation keeps its own keys");
 });
 
-test("the default queue key is not one the host already uses", t => {
+test("the default queue key is not one the host or the browser already uses", t => {
   const h = createToolHarness("web", { locale: "en", mountClient: false });
   t.after(h.unmount);
   const { OPEN_ANSWER_QUEUE_COMBO } = h.load("shared/answer-queue.ts");
@@ -403,4 +416,6 @@ test("the default queue key is not one the host already uses", t => {
   for (const prefix of ["", "Cmd+", "Ctrl+", "Mod+"]) {
     assert.equal(HOST_DEFAULT_COMBOS.includes(prefix + key), false, `${prefix + key} is one of the host's own keys`);
   }
+  assert.ok(BROWSER_RESERVED_COMBOS.includes("Mod+Shift+Y"), "the browser table carries the Edge Collections key");
+  assert.equal(BROWSER_RESERVED_COMBOS.includes(OPEN_ANSWER_QUEUE_COMBO), false, `${OPEN_ANSWER_QUEUE_COMBO} is a browser shortcut`);
 });
