@@ -13,6 +13,191 @@ const entry = (at, text) => ({ timestamp: new Date(at).toISOString(), item: { ty
 const page = (id, entries) => ({ agentId: id, agent: { id, status: "idle", lastUserMessageAt: null }, entries });
 const turn = () => new Promise(setImmediate);
 
+// Default keys Paseo itself binds, copied from the host's own keybinding table. "Cmd+" rows are
+// its macOS table and "Ctrl+" rows the Windows/Linux one; a plugin writes "Mod+" and the host
+// resolves it per platform, so the check below tries every platform form. Sources: the installed
+// 0.20.0 server bundle this plugin compiles against, and the 0.20.1 server bundle of the host
+// where the old default collided with New agent. Keep both lists in step with the host.
+const HOST_DEFAULT_COMBOS_0_20_0 = [
+  "Alt+[",
+  "Alt+]",
+  "Alt+Digit",
+  "Alt+Shift+[",
+  "Alt+Shift+]",
+  "Alt+Shift+Digit",
+  "Alt+Shift+W",
+  "Cmd+,",
+  "Cmd+.",
+  "Cmd+[",
+  "Cmd+]",
+  "Cmd+\\\\",
+  "Cmd+Alt+Digit",
+  "Cmd+Alt+Shift+ArrowDown",
+  "Cmd+Alt+Shift+ArrowLeft",
+  "Cmd+Alt+Shift+ArrowRight",
+  "Cmd+Alt+Shift+ArrowUp",
+  "Cmd+Alt+T",
+  "Cmd+B",
+  "Cmd+D",
+  "Cmd+Digit",
+  "Cmd+E",
+  "Cmd+K",
+  "Cmd+L",
+  "Cmd+N",
+  "Cmd+O",
+  "Cmd+P",
+  "Cmd+Shift+\\\\",
+  "Cmd+Shift+A",
+  "Cmd+Shift+ArrowDown",
+  "Cmd+Shift+ArrowLeft",
+  "Cmd+Shift+ArrowRight",
+  "Cmd+Shift+ArrowUp",
+  "Cmd+Shift+B",
+  "Cmd+Shift+Backspace",
+  "Cmd+Shift+D",
+  "Cmd+Shift+E",
+  "Cmd+Shift+F",
+  "Cmd+Shift+G",
+  "Cmd+Shift+P",
+  "Cmd+Shift+T",
+  "Cmd+Shift+W",
+  "Cmd+T",
+  "Cmd+W",
+  "Ctrl+,",
+  "Ctrl+.",
+  "Ctrl+[",
+  "Ctrl+]",
+  "Ctrl+`",
+  "Ctrl+Alt+T",
+  "Ctrl+B",
+  "Ctrl+D",
+  "Ctrl+Digit",
+  "Ctrl+E",
+  "Ctrl+K",
+  "Ctrl+L",
+  "Ctrl+N",
+  "Ctrl+O",
+  "Ctrl+P",
+  "Ctrl+Shift+A",
+  "Ctrl+Shift+B",
+  "Ctrl+Shift+Backspace",
+  "Ctrl+Shift+D",
+  "Ctrl+Shift+E",
+  "Ctrl+Shift+F",
+  "Ctrl+Shift+G",
+  "Ctrl+Shift+P",
+  "Ctrl+Shift+T",
+  "Ctrl+T",
+  "Ctrl+W",
+  "Enter",
+  "Escape",
+  "Shift+?",
+  "Shift+Tab",
+  "Space",
+];
+const HOST_DEFAULT_COMBOS_0_20_1 = [
+  "Alt+[",
+  "Alt+]",
+  "Alt+`",
+  "Alt+Digit",
+  "Alt+Shift+[",
+  "Alt+Shift+]",
+  "Alt+Shift+`",
+  "Alt+Shift+Digit",
+  "Alt+Shift+W",
+  "Cmd+,",
+  "Cmd+.",
+  "Cmd+[",
+  "Cmd+]",
+  "Cmd+\\\\",
+  "Cmd+Alt+Digit",
+  "Cmd+Alt+Shift+ArrowDown",
+  "Cmd+Alt+Shift+ArrowLeft",
+  "Cmd+Alt+Shift+ArrowRight",
+  "Cmd+Alt+Shift+ArrowUp",
+  "Cmd+Alt+T",
+  "Cmd+B",
+  "Cmd+D",
+  "Cmd+Digit",
+  "Cmd+E",
+  "Cmd+K",
+  "Cmd+L",
+  "Cmd+N",
+  "Cmd+O",
+  "Cmd+P",
+  "Cmd+Shift+[",
+  "Cmd+Shift+]",
+  "Cmd+Shift+\\\\",
+  "Cmd+Shift+A",
+  "Cmd+Shift+ArrowDown",
+  "Cmd+Shift+ArrowLeft",
+  "Cmd+Shift+ArrowRight",
+  "Cmd+Shift+ArrowUp",
+  "Cmd+Shift+B",
+  "Cmd+Shift+Backspace",
+  "Cmd+Shift+D",
+  "Cmd+Shift+E",
+  "Cmd+Shift+F",
+  "Cmd+Shift+G",
+  "Cmd+Shift+P",
+  "Cmd+Shift+T",
+  "Cmd+Shift+W",
+  "Cmd+T",
+  "Cmd+W",
+  "Cmd+Z",
+  "Ctrl+,",
+  "Ctrl+.",
+  "Ctrl+[",
+  "Ctrl+]",
+  "Ctrl+`",
+  "Ctrl+Alt+T",
+  "Ctrl+B",
+  "Ctrl+D",
+  "Ctrl+Digit",
+  "Ctrl+E",
+  "Ctrl+K",
+  "Ctrl+L",
+  "Ctrl+N",
+  "Ctrl+O",
+  "Ctrl+P",
+  "Ctrl+Shift+A",
+  "Ctrl+Shift+B",
+  "Ctrl+Shift+Backspace",
+  "Ctrl+Shift+D",
+  "Ctrl+Shift+E",
+  "Ctrl+Shift+F",
+  "Ctrl+Shift+G",
+  "Ctrl+Shift+P",
+  "Ctrl+Shift+T",
+  "Ctrl+Shift+Tab",
+  "Ctrl+T",
+  "Ctrl+Tab",
+  "Ctrl+W",
+  "Ctrl+Z",
+  "Enter",
+  "Escape",
+  "Mod+/",
+  "Mod+Shift+/",
+  "Shift+?",
+  "Shift+Tab",
+  "Space",
+];
+const HOST_DEFAULT_COMBOS = [...new Set([...HOST_DEFAULT_COMBOS_0_20_0, ...HOST_DEFAULT_COMBOS_0_20_1])];
+const HOST_DEFAULT_COMBO_COUNT = 85;
+
+// Keys Chrome and Edge keep for themselves, from their published shortcut lists (Windows and the
+// Mac list) plus the macOS log-out chord. A browser-level key fires before the page sees it, so a
+// default in this set would open a browser panel instead of the queue: Edge uses Control+Shift+Y
+// for Collections, which ruled out that candidate. Snapshot, not a complete browser table.
+const BROWSER_RESERVED_COMBOS = [
+  "Mod+Shift+A", "Mod+Shift+B", "Mod+Shift+C", "Mod+Shift+D", "Mod+Shift+E", "Mod+Shift+G",
+  "Mod+Shift+H", "Mod+Shift+I", "Mod+Shift+J", "Mod+Shift+K", "Mod+Shift+L", "Mod+Shift+M",
+  "Mod+Shift+N", "Mod+Shift+O", "Mod+Shift+P", "Mod+Shift+Q", "Mod+Shift+R", "Mod+Shift+S",
+  "Mod+Shift+T", "Mod+Shift+U", "Mod+Shift+V", "Mod+Shift+W", "Mod+Shift+Y", "Mod+Shift+Z",
+  "Mod+Shift+Delete", "Mod+Shift+Enter", "Mod+Shift+Tab", "Mod+Q", "Mod+H", "Mod+M", "Mod+N",
+  "Mod+T", "Mod+W",
+];
+
 function registrationFixture(t, options = {}) {
   const h = createToolHarness("web", { locale: "en", mountClient: false, actionsHost: options.actionsHost });
   t.after(h.unmount);
@@ -133,7 +318,7 @@ test("a host with action and keybinding support registers the queue shortcut", a
   assert.equal(f.addAction.mock.callCount(), 3, "open, next and previous");
   const openBinding = f.bindings.find(binding => binding.action === "open-answer-queue");
   assert.ok(openBinding, "the open action has a key");
-  assert.equal(openBinding.combo, "Mod+Shift+A", "the default key is the modifier form, not a platform name");
+  assert.equal(openBinding.combo, "Mod+Shift+X", "the default key is the modifier form, not a platform name");
   const next = f.bindings.find(binding => binding.action === "next-card");
   const previous = f.bindings.find(binding => binding.action === "previous-card");
   assert.equal(next.combo, "J");
@@ -216,4 +401,21 @@ test("J and K do not switch cards while the focus is in a text box or the conver
   assert.equal(q.h.runAction("previous-card"), "declined");
   await q.settle();
   assert.equal(q.activeAgentId(), before, "the conversation keeps its own keys");
+});
+
+test("the default queue key is not one the host or the browser already uses", t => {
+  const h = createToolHarness("web", { locale: "en", mountClient: false });
+  t.after(h.unmount);
+  const { OPEN_ANSWER_QUEUE_COMBO } = h.load("shared/answer-queue.ts");
+  assert.match(OPEN_ANSWER_QUEUE_COMBO, /^Mod\+(?:Shift\+)?[A-Za-z]$/, "the default is the modifier form the host resolves per platform");
+  assert.equal(HOST_DEFAULT_COMBOS.length, HOST_DEFAULT_COMBO_COUNT, "the host table has no duplicates");
+  assert.ok(HOST_DEFAULT_COMBO_COUNT >= 80, "the host table is not empty");
+  assert.ok(HOST_DEFAULT_COMBOS.includes("Cmd+Shift+A"), "the table carries the New agent key the old default collided with");
+  assert.ok(HOST_DEFAULT_COMBOS.includes("Ctrl+Shift+A"), "and its Windows/Linux form");
+  const key = OPEN_ANSWER_QUEUE_COMBO.slice("Mod+".length);
+  for (const prefix of ["", "Cmd+", "Ctrl+", "Mod+"]) {
+    assert.equal(HOST_DEFAULT_COMBOS.includes(prefix + key), false, `${prefix + key} is one of the host's own keys`);
+  }
+  assert.ok(BROWSER_RESERVED_COMBOS.includes("Mod+Shift+Y"), "the browser table carries the Edge Collections key");
+  assert.equal(BROWSER_RESERVED_COMBOS.includes(OPEN_ANSWER_QUEUE_COMBO), false, `${OPEN_ANSWER_QUEUE_COMBO} is a browser shortcut`);
 });
