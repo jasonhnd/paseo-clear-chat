@@ -19,6 +19,14 @@ function agentChatStub() {
   return props => ({ type: "Host.AgentChat", props });
 }
 
+/** The nearest node whose direct children include the given testID. */
+function parentOf(h, root, childTestID) {
+  return h.nodes(root, node => {
+    const children = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children];
+    return children.some(child => child && typeof child === "object" && child.props?.testID === childTestID);
+  })[0];
+}
+
 function fixture(t, options = {}) {
   const rows = options.rows ?? [blue, amber];
   const pages = new Map([
@@ -43,6 +51,7 @@ function fixture(t, options = {}) {
     width,
     height: options.height ?? 900,
     agents: options.agents,
+    actionsHost: options.actionsHost,
     paseo: { agents },
     ui: options.ui === undefined ? { AgentChat: agentChatStub() } : options.ui,
     historyRpc: {
@@ -158,7 +167,17 @@ test("a 390 wide queue keeps one column and opens the conversation as a sheet", 
   tree = await q.settle();
   const list = q.one("answer-queue-list", tree);
   assert.ok(list, "the list is on screen");
-  list.props.onScroll({ nativeEvent: { contentOffset: { y: 120 } } });
+  // A real ScrollView owns its offset; the fixture keeps the same object across draws so a
+  // remount or a reset would show up as a changed scrollTop or a scroll call.
+  const scroller = {
+    scrollTop: 0, calls: [],
+    scrollTo(options) { this.calls.push(options.y); this.scrollTop = options.y; },
+  };
+  assert.equal(typeof list.props.ref, "object", "the list keeps its scroll view ref");
+  list.props.ref.current = scroller;
+  scroller.scrollTop = 120;
+  list.props.onScroll({ nativeEvent: { contentOffset: { y: scroller.scrollTop } } });
+  list.props.onLayout({ nativeEvent: { layout: { y: 0, height: 300, width: 390, x: 0 } } });
   button.props.onPress();
   const open = await q.settle();
   const sheet = q.one("answer-queue-conversation-sheet", open);
@@ -166,12 +185,114 @@ test("a 390 wide queue keeps one column and opens the conversation as a sheet", 
   const chat = q.one("answer-queue-agent-chat", open);
   assert.equal(chat.props.agentId, beforeAgent);
   assert.equal(chat.props.composer, false);
-  assert.ok(q.one("answer-queue-list", open), "the queue stays mounted underneath, so its scroll offset survives");
+  assert.ok(q.one("answer-queue-list", open), "the queue stays mounted underneath");
   q.press("answer-queue-conversation-hide");
   const closed = await q.settle();
   assert.equal(q.all("answer-queue-conversation-sheet", closed).length, 0);
   assert.equal(q.activeAgentId(closed), beforeAgent, "closing keeps the current card");
   assert.ok(q.one("answer-queue-list", closed), "the list was never unmounted");
+  assert.equal(scroller.scrollTop, 120, "the list still sits at the offset it was left at");
+  assert.deepEqual(scroller.calls, [], "opening or closing the sheet never scrolls the list");
+});
+
+test("a host without action hooks keeps J off the card under the sheet", async t => {
+  const q = fixture(t, { width: 390 });
+  let tree = await q.settle();
+  const before = q.activeAgentId(tree);
+  q.press("answer-queue-conversation-open");
+  tree = await q.settle();
+  assert.ok(q.one("answer-queue-conversation-sheet", tree));
+  assert.equal(q.key("j"), false, "the queue does not handle a key while the sheet covers it");
+  assert.equal(q.key("a"), false, "a letter key is not handled behind the sheet");
+  tree = await q.settle();
+  assert.equal(q.activeAgentId(tree), before, "the covered card did not change");
+  q.press("answer-queue-conversation-hide");
+  tree = await q.settle();
+  assert.equal(q.key("j"), true, "closing gives the queue its keys back");
+  tree = await q.settle();
+  assert.notEqual(q.activeAgentId(tree), before, "one press moves one card");
+});
+
+test("the card shortcut declines while the sheet covers the card", async t => {
+  const q = fixture(t, { width: 390, actionsHost: true });
+  let tree = await q.settle();
+  const before = q.activeAgentId(tree);
+  const optionState = () => JSON.stringify(q.h.nodes(tree, node =>
+    typeof node.props?.testID === "string" && node.props.testID.startsWith("option-row-"))
+    .map(node => [node.props.testID, node.props.accessibilityState?.selected]));
+  const options = optionState();
+  q.press("answer-queue-conversation-open");
+  tree = await q.settle();
+  assert.equal(q.h.runAction("next-card"), "declined", "the card action declines while the sheet is open");
+  assert.equal(q.h.runAction("previous-card"), "declined");
+  assert.equal(q.key("j"), false, "the DOM path stays out too");
+  tree = await q.settle();
+  assert.equal(q.activeAgentId(tree), before, "the covered card did not change");
+  assert.equal(optionState(), options, "the covered card's options did not change");
+  q.press("answer-queue-conversation-hide");
+  tree = await q.settle();
+  assert.equal(q.h.runAction("next-card"), "handled", "closing gives the shortcut back");
+  tree = await q.settle();
+  assert.notEqual(q.activeAgentId(tree), before, "one action moves one card");
+});
+
+test("the open sheet takes the keyboard and closing returns it to the opener", async t => {
+  const q = fixture(t, { width: 390 });
+  let tree = await q.settle();
+  const opened = [];
+  q.one("answer-queue-conversation-open", tree).props.ref({ focus: options => opened.push(options) });
+  q.press("answer-queue-conversation-open");
+  tree = await q.settle();
+  const focused = [];
+  q.one("answer-queue-conversation-sheet", tree).props.ref({ focus: options => focused.push(options) });
+  assert.equal(focused.length, 1, "the sheet takes the focus when it mounts");
+  q.press("answer-queue-conversation-hide");
+  await q.settle();
+  assert.equal(opened.length, 1, "closing puts the focus back on the button that opened it");
+});
+
+test("a host that exports AgentChat as a wrapped component still gets the pane", async t => {
+  const MemoChat = { $$typeof: Symbol.for("react.memo"), type: agentChatStub() };
+  const q = fixture(t, { width: 1440, ui: { AgentChat: MemoChat } });
+  const tree = await q.settle();
+  assert.ok(q.one("answer-queue-conversation", tree), "the export exists, so the pane exists");
+  const chat = q.one("answer-queue-agent-chat", tree);
+  assert.equal(chat.type, MemoChat, "the host's own component object is rendered");
+  assert.equal(chat.props.agentId, q.activeAgentId(tree));
+  assert.equal(chat.props.composer, false);
+});
+
+test("the one-column queue keeps the card column centred", async t => {
+  for (const [label, options, collapse] of [
+    ["an old host", { width: 1440, ui: {} }, false],
+    ["a wide window with the pane collapsed", { width: 1440 }, true],
+    ["a narrow window", { width: 390 }, false],
+  ]) {
+    const q = fixture(t, options);
+    let tree = await q.settle();
+    if (collapse) {
+      q.press("answer-queue-conversation-toggle");
+      tree = await q.settle();
+    }
+    assert.equal(q.all("answer-queue-conversation", tree).length, 0, `${label}: no pane`);
+    const wrapper = parentOf(q.h, tree, "answer-queue-column");
+    assert.ok(wrapper, `${label}: the card column sits in the row/column wrapper`);
+    assert.equal(wrapper.props.style.flexDirection, "column", `${label}: one column`);
+    assert.equal(wrapper.props.style.alignItems, "center", `${label}: the column is centred across the wrapper`);
+    assert.equal(wrapper.props.style.justifyContent, "center", `${label}: the column is centred down the wrapper`);
+    assert.equal(q.one("answer-queue-column", tree).props.style.maxWidth, 680, `${label}: card width unchanged`);
+  }
+});
+
+test("an open wide pane lays the queue out as a stretched row", async t => {
+  const q = fixture(t, { width: 1440 });
+  const tree = await q.settle();
+  const wrapper = parentOf(q.h, tree, "answer-queue-column");
+  assert.ok(wrapper);
+  assert.equal(wrapper.props.style.flexDirection, "row");
+  assert.equal(wrapper.props.style.alignItems, "stretch", "both columns fill the height");
+  assert.equal(wrapper.props.style.justifyContent, "center");
+  assert.ok(q.one("answer-queue-conversation", tree), "the pane is beside the cards");
 });
 
 test("a host without AgentChat shows no panel and no button and keeps the queue", async t => {
