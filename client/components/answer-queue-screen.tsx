@@ -197,11 +197,13 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     setDraftCounts(counts);
   }, [list.rows, draftCacheReady]);
 
-  const refresh = React.useCallback(async () => {
+  const refresh = React.useCallback(async (background = false) => {
     if (scanToken.current) return;
     const token = {};
     scanToken.current = token;
-    setRefreshing(true);
+    // A clock tick is not something the reader asked for: it must not trade the list or the
+    // empty state for a loading line, and it must not take the Refresh button away.
+    if (!background) setRefreshing(true);
     try {
       const result = await request({
         fresh: true, queue: true,
@@ -220,7 +222,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     } finally {
       if (scanToken.current === token) {
         scanToken.current = null;
-        setRefreshing(false);
+        if (!background) setRefreshing(false);
       }
     }
   }, [request]);
@@ -241,13 +243,13 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     let timer: ReturnType<typeof setInterval> | null = null;
     let visible = documentIsVisible();
     const stop = () => { if (timer !== null) { clearInterval(timer); timer = null; } };
-    const start = () => { stop(); timer = setInterval(() => { void refresh(); }, QUEUE_SCAN_INTERVAL_MS); };
+    const start = () => { stop(); timer = setInterval(() => { void refresh(true); }, QUEUE_SCAN_INTERVAL_MS); };
     if (visible) start();
     const unsubscribe = subscribeDocumentVisibility(() => {
       const next = documentIsVisible();
       if (next === visible) return;
       visible = next;
-      if (visible) { void refresh(); start(); }
+      if (visible) { void refresh(true); start(); }
       else stop();
     });
     return () => { stop(); unsubscribe(); };
@@ -297,6 +299,16 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const notifiedRow = notificationPending ? list.rows.find(row => row.agentId === notificationAgentId) : undefined;
   const landing = notificationPending && (!!notifiedRow || list.status === "ready");
   const locked = navigationLocked(active);
+  // A scan must never end a card that is counting down, sending or queued: its send is
+  // already under way and the send itself rechecks the question before anything leaves.
+  // The one exception is a replacement at the same instant: the row still names that
+  // conversation but its reply text changed, so the old answers no longer belong to it.
+  const activeIsBusy = active ? cardIsBusy(active) : false;
+  const activeKeyListed = active ? list.rows.some(row => rowKey(row) === rowKey(active)) : false;
+  const activeConversationListed = active
+    ? list.rows.some(row => row.agentId === active.agentId && row.askedAt === active.askedAt) : false;
+  const activeMissingFromScan = list.status === "ready" && !activeKeyListed
+    && !(activeIsBusy && !activeConversationListed);
 
   const chooseWorkspace = (filter: WorkspaceFilter) => {
     if (landing || filter === workspaceFilter) return;
@@ -324,13 +336,21 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         if (!inWorkspace(notifiedRow, workspaceFilter)) setWorkspaceFilter(null);
         if (active && rowKey(notifiedRow) !== activeKey) cancelQueueSendHold(active.agentId, active.askedAt);
         if (rowKey(notifiedRow) !== activeKey) setSelection({ row: notifiedRow });
+        // The reader is looking at this card now, whether it replaced another one or was
+        // already open; a dot that stays on a card being answered would be a false count.
+        setFreshness(current => markQueueRowOpened(current, rowKey(notifiedRow)));
       } else if (!active) {
         // The target is confirmed absent. Keep whatever card the reader picked (and any
         // countdown on it); only an empty screen falls back to the oldest card.
-        if (next) setSelection({ row: next });
+        if (next) {
+          setSelection({ row: next });
+          setFreshness(current => markQueueRowOpened(current, rowKey(next)));
+        }
       }
     } else if (!active && next) {
+      // An empty queue opens its only row: that is a card being read, not an unread arrival.
       setSelection({ row: next });
+      setFreshness(current => markQueueRowOpened(current, rowKey(next)));
     }
   }, [landing, locked, notificationAgentId, notifiedRow, next, active, activeKey, workspaceFilter]);
 
@@ -351,7 +371,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     setChangedTitle(reason === "changed" ? title : null);
     setVerifiedRow(current => current === row ? null : current);
     setSelection(current => current && rowKey(current.row) === key ? null : current);
-    if (reason === "sent" || reason === "changed") void refresh();
+    if (reason === "sent" || reason === "changed") void refresh(true);
   }, [refresh]);
   // Only the current filter's skipped rows return; another project's skipped row stays where it is.
   const restart = () => {
@@ -487,7 +507,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         openAgent={navigation?.openAgent ? () => navigation.openAgent({ agentId: active.agentId, serverId: host.id }) : undefined}
         hostId={host.id} agents={agents} advance={advance} onReady={reportReady} onStatus={reportStatus} skip={skip} skipDisabled={locked || landing}
         focusOptionsOnOpen={!selection?.keepListFocus}
-        missingFromScan={list.status === "ready" && !list.rows.some(row => rowKey(row) === rowKey(active))} />
+        missingFromScan={activeMissingFromScan} />
       </>
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
         : !next && skipped.length ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>

@@ -355,25 +355,18 @@ test("an inconclusive running check preserves the draft and lets the reader cont
 
 test("a complete refresh retires a missing active card but a partial refresh does not", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
-  const q = fixture(t, { hold: true });
+  const q = fixture(t);
   await q.settle();
-  q.press("option-row-A");
-  q.press("option-send");
   q.state.rows = [blue];
   q.state.unchecked = [amber];
   q.press("answer-queue-refresh");
   await q.settle();
-  const staleSendNow = q.one("option-hold-send").props.onPress;
-  assert.match(q.h.text(q.one("option-hold-send")), /Amber conversation/);
+  assert.match(q.h.text(q.one("option-send")), /Amber conversation/, "a partial scan cannot prove the card is gone");
   q.state.unchecked = [];
   q.press("answer-queue-refresh");
   await q.settle();
   assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
-  assert.equal(q.session.getOptionSessionAt("amber", FIRST).choices[0], "A");
-  assert.equal(q.session.getOptionSessionAt("amber", FIRST).holdUntil, null);
-  staleSendNow();
-  t.mock.timers.tick(5000);
-  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-changed")), /Amber conversation/);
   assert.deepEqual(q.sends, []);
 });
 
