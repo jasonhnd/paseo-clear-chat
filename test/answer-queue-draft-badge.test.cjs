@@ -137,6 +137,8 @@ test("the count helper follows the documented table", async t => {
   }
   const { preferences: empty } = await draftReader(t, { answerDrafts: { "c\u00001": {} } });
   assert.equal(empty.answerDraftQuestionCount("c\u00001", 3), null, "an empty entry has no mark");
+  const { preferences: emptyChoices } = await draftReader(t, { answerDrafts: { "e\u00001": draft({ choices: {} }) } });
+  assert.equal(emptyChoices.answerDraftQuestionCount("e\u00001", 3), null, "an empty choice set has no mark");
 });
 
 test("sent, mismatched and empty drafts carry no count", async t => {
@@ -163,7 +165,7 @@ test("only Other text or only a note still counts its question once", async t =>
   const both = draft({ customDrafts: { 1: "Ship it" }, notes: { 1: "remember this" } });
   const { preferences } = await draftReader(t, { answerDrafts: { "a\u00001": both } });
   assert.equal(preferences.answerDraftQuestionCount("a\u00001", 3), 1, "one question counts once");
-  assert.equal(preferences.answerDraftQuestionCount("a\u00001", 2), 1, "a count may not exceed its total");
+  assert.equal(preferences.answerDraftQuestionCount("a\u00001", 2), 1, "a count may exceed its total");
 });
 
 test("a count larger than the total prints as it is", async t => {
@@ -180,13 +182,16 @@ test("the row shows Draft · 2/3 and never names the letters", async t => {
   await q.settle();
 
   const text = q.rowText(0);
-  const [summaryLine, detailLine] = text.split("\n").slice(1);
-  assert.match(summaryLine, /^3 questions · Draft · 2\/3 · /,
-    "the mark sits after the question count and before the wait");
+  const lines = text.split("\n");
+  const detailLine = lines[lines.length - 1];
+  const summaryText = lines.slice(1, -1).join("\n");
+  assert.ok(summaryText.includes("3 questions"), summaryText);
+  assert.ok(summaryText.indexOf("3 questions") < summaryText.indexOf("Draft · 2/3"), summaryText);
+  assert.ok(summaryText.indexOf("Draft · 2/3") < summaryText.indexOf("5 min"), summaryText);
   // The row's second line previews the reply's own option letters, so the no-letter rule
-  // is checked on the summary line and on the label's summary segment: the draft mark
+  // is checked on the summary lines and on the label's summary segment: the draft mark
   // itself still never names what was chosen, and the preview stays where it was.
-  assert.ok(!/\b[BC]\b/.test(summaryLine), `the mark must not name a stored letter: ${summaryLine}`);
+  assert.ok(!/\b[BC]\b/.test(summaryText), `the mark must not name a stored letter: ${summaryText}`);
   assert.match(detailLine, /A Ship · B Wait/, "the option preview still rides the second line");
   const label = q.listRows()[0].props.accessibilityLabel;
   assert.ok(label.includes("Draft · 2/3"), label);
@@ -201,18 +206,20 @@ for (const [locale, sentence] of [["zh-CN", "草稿 · 2/3"], ["ja", "下書き 
     await q.settle();
     const text = q.rowText(0);
     assert.ok(text.includes(sentence), text);
-    assert.ok(!/\b[BC]\b/.test(text.split("\n")[1]), text);
+    // The preview on the detail line carries the reply's own letters; the summary must not.
+    assert.ok(!/\b[BC]\b/.test(text.split("\n").slice(1, -1).join("\n")), text);
   });
 }
 
-test("a missing key, an empty choice set or a sent card shows no mark", async t => {
+test("a missing key, empty choices or a sent card shows no mark", async t => {
   const host = settingsHost();
-  host.setDraft(draftKey("blue", SECOND), draft({ choices: { 0: " " } }));
+  host.setDraft(draftKey("blue", SECOND), draft({ choices: {} }));
   host.setDraft(draftKey("green", SECOND + 1000), draft({ choices: { 0: "B" }, sentAnswer: { text: "1B", sentAt: 1, choices: { 0: "B" } } }));
   const q = fixture(t, { rows: [
     row("amber", FIRST), row("blue", SECOND), row("green", SECOND + 1000),
   ], host });
   await q.settle();
+  assert.equal(q.listRows().length, 3, "all three rows rendered");
   for (let index = 0; index < 3; index += 1) {
     assert.ok(!q.rowText(index).includes("Draft"), `row ${index}: ${q.rowText(index)}`);
   }
@@ -293,19 +300,128 @@ test("a cleared draft loses its mark on the next read", async t => {
   assert.ok(!q.rowText(0).includes("Draft"), q.rowText(0));
 });
 
-test("a narrow row keeps the question count and the wait on one line", async t => {
+test("a narrow row keeps the count and the wait while only the draft may shrink", async t => {
   const host = settingsHost();
   host.setDraft(draftKey("amber", FIRST), draft({ choices: { 0: "B", 1: "C" } }));
   const q = fixture(t, { rows: [row("amber", FIRST)], host, width: 390, height: 844 });
   await q.settle();
 
   const texts = q.h.nodes(q.listRows()[0], node => node.type === "Text");
-  assert.equal(texts[0].props.numberOfLines, 1, "the title stays on one line");
-  assert.equal(texts[1].props.numberOfLines, 1, "the summary stays on one line");
-  assert.equal(texts[1].props.style.flexShrink, 0, "the summary keeps its width");
-  const summary = q.h.text(texts[1]);
-  assert.ok(summary.includes("3 questions"), summary);
-  assert.ok(summary.includes("5 min"), summary);
-  assert.ok(summary.includes("Draft · 2/3"), summary);
-  assert.ok(!/\b[BC]\b/.test(summary), summary);
+  const [title, count, mark, wait] = texts;
+  assert.equal(title.props.numberOfLines, 1, "the title stays on one line");
+  assert.equal(count.props.numberOfLines, 1, "the count stays on one line");
+  assert.equal(count.props.style.flexShrink, 0, "the count keeps its width");
+  assert.equal(wait.props.numberOfLines, 1, "the wait stays on one line");
+  assert.equal(wait.props.style.flexShrink, 0, "the wait keeps its width, so a clipped row loses the mark first");
+  assert.equal(mark.props.numberOfLines, 1, "the mark stays on one line");
+  assert.equal(mark.props.style.flexShrink, 1, "only the mark may shrink");
+  assert.ok(q.h.text(count).includes("3 questions"), q.h.text(count));
+  assert.ok(q.h.text(mark).includes("Draft · 2/3"), q.h.text(mark));
+  assert.ok(q.h.text(wait).includes("5 min"), q.h.text(wait));
+  // The preview on the detail line carries the reply's letters; the summary lines must not.
+  assert.ok(!/\b[BC]\b/.test(q.h.text(q.listRows()[0]).split("\n").slice(1, -1).join("\n")), "the letters never reach the summary");
+});
+
+test("opening the card keeps the mark while its draft is still stored", async t => {
+  // The design resumes the stored draft when the card opens and drops the mark only after
+  // a send or a clear, so opening alone must not hide the row's stored draft.
+  const host = settingsHost();
+  host.setDraft(draftKey("amber", FIRST), draft({ choices: { 0: "B", 1: "B" } }));
+  const q = fixture(t, { rows: [row("amber", FIRST)], host });
+  await q.settle();
+  assert.ok(q.one("option-card"), "the queue opened the card");
+  assert.ok(q.rowText(0).includes("Draft · 2/3"), q.rowText(0));
+});
+
+test("choosing answers updates the mark without a scan or a Refresh", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const host = settingsHost();
+  const q = fixture(t, { rows: [row("amber", FIRST)], host });
+  await q.settle();
+  const session = q.h.load("client/option-session.ts");
+  session.setAnswerDraftStore({
+    read: key => q.preferences.getStoredAnswerDraft(key),
+    write: (key, value) => q.preferences.storeAnswerDraft(key, value),
+    clear: key => q.preferences.clearStoredAnswerDraft(key),
+    mergeOnWrite: true,
+  });
+  const scans = q.scans();
+
+  q.press("option-row-B");
+  q.press("option-question-1");
+  q.press("option-row-B");
+  t.mock.timers.tick(400);
+  await turn(); await turn();
+  await q.settle();
+
+  assert.ok(q.rowText(0).includes("Draft · 2/3"), q.rowText(0));
+  assert.equal(q.scans(), scans, "the mark updated from the draft write, not a scan");
+});
+
+test("sending removes the mark without a scan or a Refresh", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const host = settingsHost({ preferences: { sendHold: false } });
+  const q = fixture(t, { rows: [row("amber", FIRST)], host });
+  await q.settle();
+  const session = q.h.load("client/option-session.ts");
+  session.setAnswerDraftStore({
+    read: key => q.preferences.getStoredAnswerDraft(key),
+    write: (key, value) => q.preferences.storeAnswerDraft(key, value),
+    clear: key => q.preferences.clearStoredAnswerDraft(key),
+    mergeOnWrite: true,
+  });
+  q.press("option-row-B");
+  q.press("option-question-1");
+  q.press("option-row-B");
+  q.press("option-question-2");
+  q.press("option-row-B");
+  t.mock.timers.tick(400);
+  await turn(); await turn();
+  await q.settle();
+  assert.ok(q.rowText(0).includes("Draft · 3/3"), q.rowText(0));
+  const scans = q.scans();
+
+  q.press("option-send");
+  await turn(); await turn();
+  t.mock.timers.tick(0);
+  await turn(); await turn();
+  await q.settle();
+
+  assert.ok(!q.rowText(0).includes("Draft"), q.rowText(0));
+  assert.equal(session.getOptionSessionAt("amber", FIRST)?.sendState, "sent", "the card really sent");
+  assert.equal(q.scans(), scans, "the mark dropped from the sent record, not a scan");
+});
+
+test("clearing the answers removes the mark without a scan or a Refresh", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const host = settingsHost();
+  const q = fixture(t, { rows: [row("amber", FIRST)], host });
+  await q.settle();
+  const session = q.h.load("client/option-session.ts");
+  session.setAnswerDraftStore({
+    read: key => q.preferences.getStoredAnswerDraft(key),
+    write: (key, value) => q.preferences.storeAnswerDraft(key, value),
+    clear: key => q.preferences.clearStoredAnswerDraft(key),
+    mergeOnWrite: true,
+  });
+  q.press("option-row-B");
+  q.press("option-question-1");
+  q.press("option-row-B");
+  t.mock.timers.tick(400);
+  await turn(); await turn();
+  await q.settle();
+  assert.ok(q.rowText(0).includes("Draft · 2/3"), q.rowText(0));
+  const scans = q.scans();
+
+  q.press("option-question-0");
+  q.press("option-clear-question");
+  q.press("option-question-1");
+  q.press("option-clear-question");
+  t.mock.timers.tick(400);
+  await turn(); await turn();
+  await q.settle();
+
+  assert.ok(!q.rowText(0).includes("Draft"), q.rowText(0));
+  assert.deepEqual(session.getOptionSessionAt("amber", FIRST)?.choices, {}, "the answers were cleared");
+  assert.equal(q.scans(), scans, "the mark dropped from the cleared draft, not a scan");
 });

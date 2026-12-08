@@ -183,19 +183,28 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     });
   }, []);
   React.useSyncExternalStore(subscribeOptionSession, optionSessionVersion, optionSessionVersion);
-  // A scan replaces the rows, and a draft cache that was not ready may answer now: both
-  // re-read every visible row's mark once. Nothing here polls, and a failed read only
-  // leaves that row unmarked.
-  React.useEffect(() => {
+  // Count each row's stored draft from the settings snapshot, never while rendering. A scan,
+  // a settings read that finally answers, and every completed draft write re-read once; a
+  // send or a clear writes the draft, and its publish lands here, so the mark changes
+  // without a scan, a timer or a Refresh. Nothing here writes a draft or polls.
+  const readDraftCounts = React.useCallback((rows: readonly UnansweredQuestionRow[]) => {
     const counts: Record<string, number> = {};
-    for (const row of list.rows) {
+    for (const row of rows) {
       try {
         const done = answerDraftQuestionCount(answerDraftKey(row.agentId, row.askedAt), row.questionCount, row.replyText);
         if (done !== null) counts[rowKey(row)] = done;
       } catch { /* an unreadable draft is no mark; the row itself stays usable */ }
     }
     setDraftCounts(counts);
-  }, [list.rows, draftCacheReady]);
+  }, []);
+  React.useEffect(() => {
+    let live = true;
+    readDraftCounts(list.rows);
+    // The publish fires inside the write, while a draft read still refuses; the microtask
+    // runs after that write settles, so this is the same snapshot read one step later.
+    const unsubscribe = subscribeEnhancerPreferences(() => queueMicrotask(() => { if (live) readDraftCounts(list.rows); }));
+    return () => { live = false; unsubscribe(); };
+  }, [list.rows, draftCacheReady, readDraftCounts]);
 
   const refresh = React.useCallback(async (background = false) => {
     if (scanToken.current) return;
@@ -715,7 +724,8 @@ function QueueRow({ row, title, hostId, selected, fresh, optionPreview, disabled
   // A stored draft marks its row with how many questions already hold an answer; the
   // sentence carries no letter, so the list never spells out what was chosen.
   const draftMark = draftCount === undefined ? null : t("answerQueue.draftCount", { done: draftCount, total: row.questionCount });
-  const summary = [count, draftMark, formatWaitText(t, row.askedAt, now, true), stopWord].filter(Boolean).join(" · ");
+  const wait = formatWaitText(t, row.askedAt, now, true);
+  const summary = [count, draftMark, wait, stopWord].filter(Boolean).join(" · ");
   const muted = { color: tokens.foregroundMuted, fontSize: tokens.fs(13), fontFamily: tokens.fontUi };
   return <Pressable testID="answer-queue-row" accessibilityRole="button" accessibilityState={{ selected, disabled }}
     accessibilityLabel={[title, summary, detailLine].filter(Boolean).join(", ")}
@@ -729,7 +739,15 @@ function QueueRow({ row, title, hostId, selected, fresh, optionPreview, disabled
       <AgentConversationIcon agentId={row.agentId} />
       <Text style={{ color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi, flex: 1, minWidth: 0,
         fontWeight: selected ? "700" : "400" }} numberOfLines={1}>{title}</Text>
-      <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{summary}</Text>
+      {draftMark === null
+        // Without a mark the row keeps its one summary; with one, only the mark may shrink,
+        // so a narrow row truncates "Draft · 2/3" before it can drop the count or the wait.
+        ? <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{summary}</Text>
+        : <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 1, minWidth: 0 }}>
+          <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{`${count} · `}</Text>
+          <Text style={{ ...muted, flexShrink: 1, minWidth: 0 }} numberOfLines={1}>{`${draftMark} · `}</Text>
+          <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>{[wait, stopWord].filter(Boolean).join(" · ")}</Text>
+        </View>}
     </View>
     {detailLine ? <Text testID="answer-queue-row-detail" style={muted} numberOfLines={1}>{detailLine}</Text> : null}
   </Pressable>;
