@@ -1,5 +1,6 @@
 import { defineSettings, settingsRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { confirmedAnswerChangeSchema } from "./answer-followup";
 import { answerMessageIdSchema, answerTurnOutcomeSchema } from "./answer-outcome";
 import { QUEUE_TRIAGE_HASH_PATTERN, QUEUE_TRIAGE_LIMIT } from "./answer-queue-triage";
 import { pinnedOptionKey } from "./pinned-option";
@@ -178,6 +179,9 @@ export const answerDraftSchema = z.object({
     messageId: answerMessageIdSchema.optional().catch(undefined),
     outcome: answerTurnOutcomeSchema.optional().catch(undefined),
   }).optional(),
+  confirmedChange: confirmedAnswerChangeSchema.optional().catch(undefined),
+  /** A change that has left this device but whose host row has not been claimed yet. */
+  pendingChange: confirmedAnswerChangeSchema.optional().catch(undefined),
   sendUnconfirmed: z.literal(true).optional(),
 }).transform(({ pendingSendPhase, ...draft }) => ({
   ...draft,

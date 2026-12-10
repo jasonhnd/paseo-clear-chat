@@ -708,3 +708,33 @@ test("a tail page that reports newer data cannot confirm Change answer", async t
     "a page with omitted newer rows is not complete freshness evidence");
   assert.ok(q.one("answer-queue-recent-open"));
 });
+
+
+test("the recent-answer row starts its next edit from the confirmed change", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const [spec] = specs(1);
+  const q = fixture(t, { specs: [spec] });
+  await q.settle();
+  await q.answerCurrent();
+  const first = q.session.getOptionSessionAt(spec.id, spec.askedAt);
+  q.session.setOptionSender(async (id, text) => { q.sends.push([id, text]); });
+
+  q.one("answer-queue-recent-change").props.onPress();
+  await q.settle();
+  assert.ok(q.one("answer-queue-recent-card"));
+  q.one("option-row-B").props.onPress();
+  await q.settle();
+  q.one("option-send").props.onPress();
+  t.mock.timers.tick(5_000);
+  await q.settle();
+  assert.deepEqual(q.sends, [[spec.id, "1A"], [spec.id, "Change to: 1B"]]);
+  assert.equal(q.one("answer-queue-recent-card"), undefined);
+  assert.equal(q.session.getOptionSessionAt(spec.id, spec.askedAt).sentAt, first.sentAt);
+  assert.equal(q.session.getOptionSessionAt(spec.id, spec.askedAt).sentMessageId, first.sentMessageId);
+
+  q.one("answer-queue-recent-change").props.onPress();
+  await q.settle();
+  assert.ok(q.one("answer-queue-recent-card"));
+  assert.equal(q.one("option-row-B").props.accessibilityState.selected, true);
+  assert.equal(q.one("option-row-A").props.accessibilityState.selected, false);
+});

@@ -1,7 +1,10 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { PaseoAgentHandle, PaseoAgentTimelineRefetchOptions } from "@getpaseo/client";
 import { containsAnswerShape, matchCardRestore, normalizeNote } from "../shared/answer-text";
-import { answerFollowupId, formatAnswerFollowup, type AnswerFollowupKind } from "../shared/answer-followup";
+import {
+  answerFollowupId, confirmedAnswerChangeSchema, formatAnswerFollowup, hasHostDelivery, latestConfirmedAnswerChange,
+  readAnswerFollowup, sameOriginalAnswer, type AnswerFollowupKind, type ConfirmedAnswerChange,
+} from "../shared/answer-followup";
 import { classifyUserMessage } from "../shared/user-message-kind";
 import { choiceLetters, formatPartialAnswers, parseAnswerCardQuestions, questionNumber } from "./option-questions";
 import type { OptionQuestionSet, PartialAnswerChoice } from "./option-questions";
@@ -67,8 +70,9 @@ import {
  * 14. live Check now reads the projected tail page (`direction: "tail"`, `projection:
  *     "projected"`, `wholeTurns: true`) and walks back at most three pages. A match is
  *     a `user_message` row whose epoch equals the recorded one, whose `seqStart` is
- *     greater than `sendBaselineSeq`, and whose text is exactly the snapshot. Rows at or
- *     before the baseline are never evidence, even when a replay restamped their time;
+ *     greater than `sendBaselineSeq`, and whose text is exactly the snapshot. A change
+ *     follow-up also requires its own message ID. Rows at or before the baseline are
+ *     never evidence, even when a replay restamped their time;
  *     they are not published into the feed. A page reaches the send when it holds a row
  *     at or before the baseline, or when `hasOlder === false`; a check that reaches the
  *     send with no match is `missed` and offers Back to editing / Send again with the
@@ -192,6 +196,12 @@ export interface AnswerDraftV1 {
   ignoredAnswerTimes?: number[];
   /** The card's own confirmed send. This record wins over the timeline on reload. */
   sentAnswer?: SentAnswerRecord;
+  /** Latest confirmed change, for the card display only. */
+  confirmedChange?: ConfirmedAnswerChange;
+  /** A change queued on this device whose host row has not been claimed yet. */
+  pendingChange?: ConfirmedAnswerChange;
+  /** Write-only signal: drop a stored pending claim for this message. Not reloaded. */
+  dropPendingMessageId?: string;
   /** A restored send waited out its confirmation window without finding the answer. */
   sendUnconfirmed?: true;
   /** A late host result confirmed an earlier attempt; persists so a reload keeps it. */
@@ -316,6 +326,9 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
         ...(answerAt !== undefined ? { answerAt } : {}), ...(messageId ? { messageId } : {}), ...(outcome ? { outcome } : {}) };
     }
   }
+  const confirmedChange = sentAnswer ? confirmedAnswerChangeSchema.safeParse(value.confirmedChange).data : undefined;
+  const pendingParsed = sentAnswer ? confirmedAnswerChangeSchema.safeParse(value.pendingChange).data : undefined;
+  const pendingChange = pendingParsed && pendingParsed.messageId !== confirmedChange?.messageId ? pendingParsed : undefined;
   const sendUnconfirmed = value.sendUnconfirmed === true ? true as const : undefined;
   const lateSendNotice = value.lateSendNotice === true ? true as const : undefined;
   const lastConfirmedText = typeof value.lastConfirmedText === "string" && value.lastConfirmedText ? value.lastConfirmedText : undefined;
@@ -341,6 +354,8 @@ function decodeDraft(raw: unknown): AnswerDraftV1 | null {
     ...(queueRetryMessageId ? { queueRetryMessageId } : {}),
     ...(ignoredAnswerTimes?.length ? { ignoredAnswerTimes } : {}),
     ...(sentAnswer ? { sentAnswer } : {}),
+    ...(confirmedChange ? { confirmedChange } : {}),
+    ...(pendingChange ? { pendingChange } : {}),
     ...(sendUnconfirmed ? { sendUnconfirmed } : {}),
     ...(lateSendNotice ? { lateSendNotice } : {}),
     ...(lateSendNotice && lastConfirmedText ? { lastConfirmedText } : {}),
@@ -437,6 +452,11 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
   const legacyDraft = draft.replyText === undefined ? { restoredUnboundDraft: true as const } : {};
   if (draft.sentAnswer) {
     const sent = draft.sentAnswer;
+    const change = draft.confirmedChange;
+    const confirmedChange = change && readAnswerFollowup(change.messageId, change.text)?.at === session.at ? change : undefined;
+    const pendingRaw = draft.pendingChange;
+    const pendingChange = pendingRaw && readAnswerFollowup(pendingRaw.messageId, pendingRaw.text)?.at === session.at
+      && pendingRaw.messageId !== confirmedChange?.messageId ? pendingRaw : undefined;
     const choices: Record<number, string | undefined> = {};
     const customConfirmed: Record<number, string> = {};
     const multi = { ...session.multi };
@@ -484,6 +504,8 @@ function mergeDraft(session: OptionSession, draft: AnswerDraftV1, skipChoices?: 
       sentMessageId: sent.messageId,
       sentOutcome: sent.outcome ?? (sent.messageId && sent.messageId === session.sentMessageId ? session.sentOutcome : undefined),
       answeredText: sent.text,
+      confirmedChange,
+      ...(pendingChange ? { pendingChange } : {}),
       answerAt: sent.answerAt ?? null,
       interruptedSend: false,
       sendUnconfirmed: false,
@@ -901,6 +923,10 @@ function buildDraft(session: OptionSession): AnswerDraftV1 {
     ...(session.queueRetryMessageId ? { queueRetryMessageId: session.queueRetryMessageId } : {}),
     ...(session.ignoredAnswerTimes?.length ? { ignoredAnswerTimes: session.ignoredAnswerTimes } : {}),
     ...(sentAnswer ? { sentAnswer } : {}),
+    ...(sentAnswer && session.confirmedChange ? { confirmedChange: session.confirmedChange } : {}),
+    ...(sentAnswer && session.pendingChange && session.pendingChange.messageId !== session.confirmedChange?.messageId
+      ? { pendingChange: session.pendingChange } : {}),
+    ...(session.dropPendingMessageId ? { dropPendingMessageId: session.dropPendingMessageId } : {}),
     ...(session.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
     ...(session.lateSendNotice ? { lateSendNotice: true as const } : {}),
     ...(session.lateSendNotice && session.lastConfirmedText !== undefined ? { lastConfirmedText: session.lastConfirmedText } : {}),
@@ -970,9 +996,61 @@ function mergeWrittenDraft(session: OptionSession, snapshot: AnswerDraftV1, stor
   return next;
 }
 
+function nextChangeOrder(previous: ConfirmedAnswerChange | undefined): number {
+  return (typeof previous?.changeOrder === "number" ? previous.changeOrder : 0) + 1;
+}
+
+function withChangeOrder(change: ConfirmedAnswerChange, previous: ConfirmedAnswerChange | undefined): ConfirmedAnswerChange {
+  return typeof change.changeOrder === "number" ? change : { ...change, changeOrder: nextChangeOrder(previous) };
+}
+
+/** A queued change on a merging store keeps a pending claim. A note, a direct send, and a plain map do not. */
+function followupPending(session: OptionSession): ConfirmedAnswerChange | undefined {
+  const followup = session.postSend;
+  const change = followup?.change;
+  if (!followup || followup.kind !== "change" || !change || !draftStore?.mergeOnWrite) return undefined;
+  if (session.sendState !== "queued") return undefined;
+  const seq = change.claimSeq ?? session.sendBaselineSeq;
+  const epoch = change.claimEpoch ?? session.sendBaselineEpoch;
+  return withChangeOrder({
+    ...change,
+    ...(seq !== undefined && epoch ? { claimSeq: seq, claimEpoch: epoch } : {}),
+  }, followup.original.confirmedChange);
+}
+
+/** Withdraw and send failure drop the pending claim. Back to editing keeps it. */
+function shouldClearFollowupPending(session: OptionSession): string | undefined {
+  const followup = session.postSend;
+  const messageId = followup?.change?.messageId;
+  if (!followup || followup.kind !== "change" || !messageId) return undefined;
+  if (session.sendUnconfirmed) return undefined;
+  if (session.sendState === "holding" || session.sendState === "sending" || session.sendState === "queued") return undefined;
+  return session.sendState === "idle" || session.sendState === "undone" ? messageId : undefined;
+}
+
 function persistDraft(agentId: string, session: OptionSession, immediate = false, retryFollowup = false): void {
-  // Follow-ups have their own send state and never replace the original saved answer.
-  if (session.postSend) return;
+  if (session.postSend) {
+    const pending = followupPending(session);
+    if (pending) {
+      persistDraft(agentId, { ...session.postSend.original, pendingChange: pending }, immediate);
+      const live = getOptionSessionAt(agentId, session.at);
+      const change = live?.postSend?.change;
+      if (live?.postSend && change && change.messageId === pending.messageId
+        && (change.changeOrder !== pending.changeOrder || change.claimSeq !== pending.claimSeq)) {
+        replaceSession(agentId, session.at, current => current.postSend?.change ? {
+          ...current,
+          postSend: {
+            ...current.postSend,
+            change: { ...current.postSend.change, changeOrder: pending.changeOrder, claimSeq: pending.claimSeq, claimEpoch: pending.claimEpoch },
+          },
+        } : current);
+      }
+      return;
+    }
+    const dropId = shouldClearFollowupPending(session);
+    if (dropId) persistDraft(agentId, { ...session.postSend.original, pendingChange: undefined, dropPendingMessageId: dropId }, immediate);
+    return;
+  }
   const store = draftStore;
   if (!store || typeof store.write !== "function") return;
   const key = answerDraftKey(agentId, session.at);
@@ -1026,9 +1104,34 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
       const merge = (previous: AnswerDraftV1 | null) => {
         // A sent record writes its own `sentAnswer.notes`; the draft's ordinary notes still
         // merge per question against the host copy, like every other draft write.
-        const value = sentAnswer
-          ? withMergedOrdinaryNotes(session, draft, previous, edits)
-          : mergeWrittenDraft(session, draft, previous, edits);
+        if (draft.confirmedChange && previous && (previous.replyText !== draft.replyText
+          || !sameOriginalAnswer(previous.sentAnswer, sentAnswer))) return undefined;
+        const incoming = draft.confirmedChange;
+        const savedChange = previous?.confirmedChange;
+        const confirmedChange = latestConfirmedAnswerChange(savedChange, incoming);
+        let value = incoming && previous
+          ? { ...previous, confirmedChange }
+          : sentAnswer ? withMergedOrdinaryNotes(session, draft, previous, edits)
+            : mergeWrittenDraft(session, draft, previous, edits);
+        if (draft.pendingChange) value = { ...value, pendingChange: draft.pendingChange };
+        // A follow-up must not rewrite the stored sent answer. answerAt learned later
+        // stays off that record; order and the pending claim carry the new attempt.
+        if (previous?.sentAnswer && (draft.confirmedChange || draft.pendingChange || draft.dropPendingMessageId)) {
+          value = { ...value, sentAnswer: previous.sentAnswer };
+        }
+        if (value.pendingChange && value.confirmedChange && (value.pendingChange.messageId === value.confirmedChange.messageId
+          || (typeof value.confirmedChange.changeOrder === "number" && typeof value.pendingChange.changeOrder === "number"
+            && value.confirmedChange.changeOrder >= value.pendingChange.changeOrder))) {
+          const { pendingChange: _covered, ...rest } = value;
+          value = rest;
+        }
+        if (draft.dropPendingMessageId) {
+          if (value.pendingChange?.messageId === draft.dropPendingMessageId) {
+            const { pendingChange: _dropped, ...rest } = value;
+            value = rest;
+          }
+          value = { ...value, dropPendingMessageId: draft.dropPendingMessageId };
+        }
         written = { value, previous };
         return value;
       };
@@ -1036,7 +1139,14 @@ function persistDraft(agentId: string, session: OptionSession, immediate = false
         // Merge again if the host rejects a revision, not just when the local cache is stale.
         await store.write(key, previous => merge(decodeDraft(previous)));
       } else {
-        await store.write(key, merge(stored.kind === "valid" ? stored.value : null));
+        const value = merge(stored.kind === "valid" ? stored.value : null);
+        if (value) {
+          const { dropPendingMessageId: dropId, ...storedDraft } = value;
+          const withoutSignal = dropId && storedDraft.pendingChange?.messageId === dropId
+            ? (({ pendingChange: _pending, ...rest }) => rest)(storedDraft)
+            : storedDraft;
+          await store.write(key, withoutSignal);
+        }
       }
       finish(written, written !== null);
     } catch { finish(null, false); }
@@ -1052,7 +1162,13 @@ function draftReplyIdentity(session: OptionSession): { replyText?: string } {
 
 function canonicalDraft(draft: AnswerDraftV1): string {
   function sort<T>(obj: Record<string, T>) { return Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b))); }
-  return JSON.stringify({ schema: draft.schema, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), notes: sort(draft.notes ?? {}), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendSeq: draft.pendingSendSeq, pendingSendEpoch: draft.pendingSendEpoch, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendNotes: draft.pendingSendNotes ? sort(draft.pendingSendNotes) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices), notes: draft.sentAnswer.notes ? sort(draft.sentAnswer.notes) : null } : null, sendUnconfirmed: draft.sendUnconfirmed === true, lateSendNotice: draft.lateSendNotice === true, lastConfirmedText: draft.lastConfirmedText });
+  const change = draft.confirmedChange;
+  const confirmedChange = change ? { ...change, choices: sort(change.choices), multi: sort(change.multi),
+    customConfirmed: sort(change.customConfirmed), notes: sort(change.notes) } : null;
+  const pending = draft.pendingChange;
+  const pendingChange = pending ? { ...pending, choices: sort(pending.choices), multi: sort(pending.multi),
+    customConfirmed: sort(pending.customConfirmed), notes: sort(pending.notes) } : null;
+  return JSON.stringify({ schema: draft.schema, confirmedChange, pendingChange, replyText: draft.replyText, choices: sort(draft.choices), customDrafts: sort(draft.customDrafts), customOpen: sort(draft.customOpen), notes: sort(draft.notes ?? {}), activeQuestion: draft.activeQuestion, multi: sort(draft.multi ?? {}), interruptedSend: draft.interruptedSend === true, pendingSendText: draft.pendingSendText, pendingSendPhase: draft.pendingSendPhase, pendingSendQueued: draft.pendingSendQueued, queueRetryMessageId: draft.queueRetryMessageId, pendingSendAt: draft.pendingSendAt, pendingSendSeq: draft.pendingSendSeq, pendingSendEpoch: draft.pendingSendEpoch, pendingSendMessageId: draft.pendingSendMessageId, pendingSendChoices: draft.pendingSendChoices ? sort(draft.pendingSendChoices) : null, pendingSendNotes: draft.pendingSendNotes ? sort(draft.pendingSendNotes) : null, pendingSendReview: draft.pendingSendReview ? { kind: draft.pendingSendReview.kind, segments: draft.pendingSendReview.segments } : null, ignoredAnswerTimes: draft.ignoredAnswerTimes ?? [], sentAnswer: draft.sentAnswer ? { text: draft.sentAnswer.text, sentAt: draft.sentAnswer.sentAt, answerAt: draft.sentAnswer.answerAt, messageId: draft.sentAnswer.messageId, outcome: draft.sentAnswer.outcome, choices: sort(draft.sentAnswer.choices), notes: draft.sentAnswer.notes ? sort(draft.sentAnswer.notes) : null } : null, sendUnconfirmed: draft.sendUnconfirmed === true, lateSendNotice: draft.lateSendNotice === true, lastConfirmedText: draft.lastConfirmedText });
 }
 
 function sameWrittenDraft(stored: AnswerDraftV1, written: AnswerDraftV1): boolean {
@@ -1285,11 +1401,17 @@ export interface OptionSession {
   sendError?: Omit<ReturnType<typeof describeSendError>, "reason">;
   answeredText: string | null;
   answerAt: number | null;
+  confirmedChange?: ConfirmedAnswerChange;
+  /** Restored with the sent draft until its host row is claimed. */
+  pendingChange?: ConfirmedAnswerChange;
+  /** Present only on the object passed to a draft write that clears one pending claim. */
+  dropPendingMessageId?: string;
   postSend?: {
     original: OptionSession;
     kind: AnswerFollowupKind;
     note: string;
     attempt?: { text: string; messageId: string };
+    change?: Omit<ConfirmedAnswerChange, "confirmedAt" | "deliverySeq" | "deliveryEpoch">;
   };
 }
 
@@ -1301,7 +1423,7 @@ type OutcomeRegistration = boolean | {
 const replies = new Map<string, number>();
 const messages = new Map<string, Map<number, string>>();
 /** The host row number each published user message carried, when the page supplied one. */
-const messageMeta = new Map<string, Map<number, { seq: number; epoch: string }>>();
+const messageMeta = new Map<string, Map<number, { seq: number; epoch: string; messageId?: string }>>();
 /** The newest timeline window the feed has read for an agent, captured at send start. */
 const timelineWindows = new Map<string, { epoch: string; seq: number }>();
 const replyTimes = new Map<string, Set<number>>();
@@ -1495,14 +1617,25 @@ export function useAnswerFollowupAvailable(agentId: string, at: number, status?:
   return useSyncExternalStore(subscribeOptionSession, read, read);
 }
 
+/** Re-read follow-up eligibility whenever the card snapshot changes. */
+export function useFollowupRevision(agentId: string, at: number): number {
+  const read = useCallback(() => optionSessionVersion(), [agentId, at]);
+  return useSyncExternalStore(subscribeOptionSession, read, read);
+}
+
 export function openAnswerFollowup(agentId: string, at: number, kind: AnswerFollowupKind): boolean {
   const current = getOptionSessionAt(agentId, at);
   if (!current || current.postSend || !canFollowUpOnAnswer(agentId, at)) return false;
-  // A change message starts from the answer that was actually sent: the frozen copy in
-  // `sentNotes` (or its message text) is read by the follow-up formatter. The session's
-  // ordinary `notes` stay the editable draft and are not overwritten here.
+  // Seed a new edit from the last confirmed change. Keep the original record intact
+  // so cancelling or sending a note can restore it without altering its receipt.
+  const change = kind === "change" ? current.confirmedChange : undefined;
   replaceSession(agentId, at, original => ({
     ...original,
+    ...(change ? {
+      choices: { ...change.choices }, multi: { ...change.multi },
+      customConfirmed: { ...change.customConfirmed }, customDrafts: { ...change.customConfirmed },
+      customOpen: Object.fromEntries(Object.keys(change.customConfirmed).map(index => [index, true])),
+    } : {}),
     postSend: { original, kind, note: "" },
     sendState: "idle",
     readOnly: kind === "note",
@@ -1699,8 +1832,50 @@ function reconcileAnswers(agentId: string): boolean {
       const match = session.answeredText === null || session.sentFromQueue
         ? undefined : userMessages.find(([time, text]) => time > at && text === session.answeredText);
       if (match && session.answerAt !== match[0]) {
-        sessions.set(at, { ...session, answerAt: match[0] });
+        session = { ...session, answerAt: match[0] };
+        sessions.set(at, session);
         changed = true;
+      }
+      // A direct send can settle before its timeline row exists. When that row arrives,
+      // keep its host sequence. Never invent one, and never switch to a different change.
+      const change = session.confirmedChange;
+      if (change && !hasHostDelivery(change)) {
+        const seq = change.claimSeq ?? session.sendBaselineSeq;
+        const epoch = change.claimEpoch ?? session.sendBaselineEpoch;
+        const found = changeDelivery(agentId, at, change.text, change.messageId, seq !== undefined && epoch ? { seq, epoch } : undefined);
+        if (found) {
+          const { claimSeq: _claimSeq, claimEpoch: _claimEpoch, ...rest } = change;
+          session = {
+            ...session,
+            confirmedChange: { ...rest, deliverySeq: found.seq, deliveryEpoch: found.epoch },
+            sendBaselineSeq: undefined,
+            sendBaselineEpoch: undefined,
+          };
+          sessions.set(at, session);
+          persistDraft(agentId, session, true);
+          changed = true;
+        }
+      }
+      const pending = session.pendingChange;
+      if (pending && pending.messageId !== session.confirmedChange?.messageId) {
+        const seq = pending.claimSeq ?? session.sendBaselineSeq;
+        const epoch = pending.claimEpoch ?? session.sendBaselineEpoch;
+        const hasBaseline = seq !== undefined && !!epoch;
+        const found = changeDelivery(agentId, at, pending.text, pending.messageId, hasBaseline ? { seq: seq!, epoch: epoch! } : undefined, true);
+        if (found) {
+          const { claimSeq: _claimSeq, claimEpoch: _claimEpoch, ...rest } = pending;
+          session = {
+            ...session,
+            confirmedChange: latestConfirmedAnswerChange(session.confirmedChange, { ...rest, deliverySeq: found.seq, deliveryEpoch: found.epoch }),
+            pendingChange: undefined,
+            dropPendingMessageId: pending.messageId,
+            sendBaselineSeq: undefined,
+            sendBaselineEpoch: undefined,
+          };
+          sessions.set(at, session);
+          persistDraft(agentId, session, true);
+          changed = true;
+        }
       }
       continue;
     }
@@ -2007,14 +2182,15 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
   if (reply.at > latest || changed || alreadySeen) notify();
 }
 
-export function publishUserMessage(agentId: string, at: number, text = "", meta?: { seq?: number; epoch?: string }): void {
+export function publishUserMessage(agentId: string, at: number, text = "", meta?: { seq?: number; epoch?: string; messageId?: string }): void {
   if (!Number.isFinite(at)) return;
   let userMessages = messages.get(agentId);
   if (!userMessages) messages.set(agentId, userMessages = new Map());
   if (meta && typeof meta.seq === "number" && Number.isFinite(meta.seq) && typeof meta.epoch === "string" && meta.epoch) {
     let metas = messageMeta.get(agentId);
     if (!metas) messageMeta.set(agentId, metas = new Map());
-    metas.set(at, { seq: meta.seq, epoch: meta.epoch });
+    const messageId = typeof meta.messageId === "string" && meta.messageId ? meta.messageId : undefined;
+    metas.set(at, { seq: meta.seq, epoch: meta.epoch, ...(messageId ? { messageId } : {}) });
   }
   if (userMessages.get(at) === text) return;
   userMessages.set(at, text);
@@ -2601,7 +2777,7 @@ function snapshotSelectionHeld(session: OptionSession): boolean {
   return Object.entries(session.sentChoices).every(([index, letter]) => session.choices[Number(index)] === letter);
 }
 
-function findAnswerMessage(agentId: string, at: number, text: string, baseline?: { seq?: number; epoch?: string }): { time: number; text: string } | null {
+function findAnswerMessage(agentId: string, at: number, text: string, baseline?: { seq?: number; epoch?: string }): { time: number; text: string; delivery?: { seq: number; epoch: string } } | null {
   const strict = baseline !== undefined && typeof baseline.seq === "number" && Number.isFinite(baseline.seq) && !!baseline.epoch;
   const metas = messageMeta.get(agentId);
   const found = [...(messages.get(agentId) ?? [])]
@@ -2615,7 +2791,7 @@ function findAnswerMessage(agentId: string, at: number, text: string, baseline?:
       return meta.epoch === baseline!.epoch && Number.isFinite(meta.seq) && meta.seq > baseline!.seq!;
     })
     .sort(([a], [b]) => a - b)[0];
-  return found ? { time: found[0], text: found[1] } : null;
+  return found ? { time: found[0], text: found[1], delivery: messageMeta.get(agentId)?.get(found[0]) } : null;
 }
 
 /**
@@ -2680,18 +2856,97 @@ function sentSession(agentId: string, session: OptionSession, text: string, sent
   });
 }
 
+/**
+ * The host row for this send. A row whose message id is this send is claimed even when
+ * the send has no baseline. Any other row still needs a baseline, and a baseline keeps
+ * only a later sequence in that epoch. Without a baseline, an earlier same-text row is
+ * never copied.
+ */
+function changeDelivery(agentId: string, at: number, text: string, messageId: string, baseline?: { seq: number; epoch: string }, claimOwnIdWithoutBaseline = false): { seq: number; epoch: string } | undefined {
+  const metas = messageMeta.get(agentId);
+  const numbered = [...(messages.get(agentId) ?? [])].flatMap(([time, value]) => {
+    if (time <= at || value !== text) return [];
+    const meta = metas?.get(time);
+    if (!meta || !hasHostDelivery({ deliverySeq: meta.seq, deliveryEpoch: meta.epoch })) return [];
+    return [{ seq: meta.seq, epoch: meta.epoch, messageId: meta.messageId }];
+  });
+  const tagged = numbered.filter(row => row.messageId);
+  const mine = tagged.filter(row => row.messageId === messageId);
+  if (mine.length) {
+    if (!baseline) return claimOwnIdWithoutBaseline ? mine.sort((left, right) => left.seq - right.seq).at(-1) : undefined;
+    const later = mine.filter(row => row.epoch === baseline.epoch && row.seq > baseline.seq);
+    return later.sort((left, right) => left.seq - right.seq).at(-1);
+  }
+  if (!baseline) return undefined;
+  const pool = tagged.length ? [] : numbered.filter(row => !row.messageId);
+  const later = pool.filter(row => row.epoch === baseline.epoch && row.seq > baseline.seq);
+  return later.sort((left, right) => left.seq - right.seq).at(-1);
+}
+
+function observedDelivery(agentId: string, at: number, text: string): { seq: number; epoch: string } | undefined {
+  const session = getOptionSessionAt(agentId, at);
+  const change = session?.postSend?.change;
+  const seq = session?.sendBaselineSeq ?? (change?.text === text ? change.claimSeq : undefined);
+  const epoch = session?.sendBaselineEpoch ?? (change?.text === text ? change.claimEpoch : undefined);
+  const messageId = change?.text === text ? change.messageId : "";
+  return changeDelivery(agentId, at, text, messageId, seq !== undefined && epoch ? { seq, epoch } : undefined);
+}
+
+function confirmedAnswerChange(change: NonNullable<OptionSession["postSend"]>["change"], delivery: { seq: number; epoch: string } | undefined, _previous: ConfirmedAnswerChange | undefined): ConfirmedAnswerChange {
+  if (delivery && hasHostDelivery({ deliverySeq: delivery.seq, deliveryEpoch: delivery.epoch })) {
+    return { ...change!, deliverySeq: delivery.seq, deliveryEpoch: delivery.epoch };
+  }
+  return { ...change! };
+}
+
+function rememberConfirmedChange(agentId: string, at: number, change: NonNullable<OptionSession["postSend"]>["change"], delivery?: { seq: number; epoch: string }): void {
+  const current = getOptionSessionAt(agentId, at);
+  const followup = current?.postSend;
+  if (!current || !followup || !change) return;
+  let confirmedChange = withChangeOrder(confirmedAnswerChange(change, delivery, followup.original.confirmedChange), followup.original.confirmedChange);
+  const seq = change.claimSeq;
+  const epoch = change.claimEpoch;
+  if (!hasHostDelivery(confirmedChange) && seq !== undefined && epoch) {
+    confirmedChange = { ...confirmedChange, claimSeq: seq, claimEpoch: epoch };
+  }
+  const original = { ...followup.original, confirmedChange, pendingChange: undefined, dropPendingMessageId: change.messageId };
+  replaceSession(agentId, at, session => session.postSend ? { ...session, postSend: { ...session.postSend, original } } : session);
+  persistDraft(agentId, original, true);
+}
+
 /** Use the same host preference for a dismissed intro and a completed send. */
 export function markCardIntroSeen(): void {
   if (getEnhancerPreferences().cardIntroSeen === false) void updateEnhancerPreferences({ cardIntroSeen: true });
 }
 
 /** The card's own send is confirmed: the snapshot is frozen as the recorded answer. */
-function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null, lateNotice = false): void {
+function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null, lateNotice = false, delivery?: { seq: number; epoch: string }): void {
   const current = getOptionSessionAt(agentId, at);
   clearSendCheckTimer(agentId, at);
   if (!current) return;
   if (current.postSend) {
-    replaceSession(agentId, at, () => current.postSend!.original);
+    const { original, change } = current.postSend;
+    if (change?.text === text) {
+      let confirmedChange = withChangeOrder(confirmedAnswerChange(change, delivery, original.confirmedChange), original.confirmedChange);
+      const seq = current.sendBaselineSeq ?? change.claimSeq;
+      const epoch = current.sendBaselineEpoch ?? change.claimEpoch;
+      if (!hasHostDelivery(confirmedChange) && seq !== undefined && epoch) {
+        confirmedChange = { ...confirmedChange, claimSeq: seq, claimEpoch: epoch };
+      }
+      const settled = {
+        ...original,
+        confirmedChange,
+        pendingChange: undefined,
+        dropPendingMessageId: change.messageId,
+        ...(!hasHostDelivery(confirmedChange) && seq !== undefined && epoch
+          ? { sendBaselineSeq: seq, sendBaselineEpoch: epoch }
+          : {}),
+      };
+      replaceSession(agentId, at, () => settled);
+      persistDraft(agentId, settled, true);
+    } else {
+      replaceSession(agentId, at, () => original);
+    }
     return;
   }
   const settled = sentSession(agentId, current, text, sentAt, answerAt, lateNotice);
@@ -2770,7 +3025,7 @@ function watchMatches(agentId: string, at: number, watch: QueueWatch): boolean {
 }
 
 /** A match proves delivery. Null means proven absent and undefined means not fully checked. */
-async function queuedAnswerEcho(watch: QueueWatch, recover: boolean, isCurrent: () => boolean): Promise<{ answerAt: number | null } | null | undefined> {
+async function queuedAnswerEcho(watch: QueueWatch, recover: boolean, isCurrent: () => boolean): Promise<{ answerAt: number | null; delivery?: { seq: number; epoch: string } } | null | undefined> {
   let request: PaseoAgentTimelineRefetchOptions = { direction: "tail", projection: "projected", wholeTurns: true };
   let tailWindow: { minSeq: number; maxSeq: number } | undefined;
   let complete = true;
@@ -2781,7 +3036,8 @@ async function queuedAnswerEcho(watch: QueueWatch, recover: boolean, isCurrent: 
       && (item.clientMessageId === watch.messageId || item.messageId === watch.messageId));
     if (echo) {
       const at = Date.parse(echo.timestamp);
-      return { answerAt: Number.isFinite(at) ? at : null };
+      const seq = typeof echo.seqStart === "number" && Number.isFinite(echo.seqStart) ? echo.seqStart : typeof echo.seqEnd === "number" && Number.isFinite(echo.seqEnd) ? echo.seqEnd : undefined;
+      return { answerAt: Number.isFinite(at) ? at : null, ...(seq !== undefined && page.epoch ? { delivery: { seq, epoch: page.epoch } } : {}) };
     }
     if (!recover) return undefined;
     const from = request.cursor;
@@ -2825,7 +3081,7 @@ async function readQueuedAnswer(agentId: string, at: number, watch: QueueWatch, 
     if (!isCurrent()) return;
     if (echo) {
       stopQueueWatch(sendHoldKey(agentId, at));
-      settleSent(agentId, at, card.sentText, echo.answerAt ?? card.sentAt, echo.answerAt);
+      settleSent(agentId, at, card.sentText, echo.answerAt ?? card.sentAt, echo.answerAt, false, echo.delivery);
       return;
     }
     if (recover && found === false && echo === null) {
@@ -3080,15 +3336,21 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
       if (settledFrom.sendState === "holding") {
         if (settledFrom.sentText === text) {
           takeSendHold(agentId, at);
-          settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt, null, true);
+          settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt, null, true, observedDelivery(agentId, at, text));
         } else {
           markLateDelivered(agentId, at, text);
         }
         return;
       }
       if (settledFrom.sendState === "idle") {
-        if (sessionAnswerText(settledFrom) === text) {
-          settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt);
+        const sentChange = followup?.change?.text === text ? followup.change : undefined;
+        const body = sentChange ? readAnswerFollowup(sentChange.messageId, sentChange.text)?.body : undefined;
+        if (sentChange && body !== undefined && sessionAnswerText(settledFrom) !== body) {
+          rememberConfirmedChange(agentId, at, sentChange, observedDelivery(agentId, at, text));
+          return;
+        }
+        if (sentChange || sessionAnswerText(settledFrom) === text) {
+          settleSent(agentId, at, text, settledFrom.sentAt ?? liveSentAt, null, false, observedDelivery(agentId, at, text));
         } else {
           markLateDelivered(agentId, at, text);
         }
@@ -3098,7 +3360,7 @@ async function runSend(agentId: string, at: number, text: string, guardedSend?: 
       return;
     }
     const sentAt = settledFrom?.sentAt ?? liveSentAt;
-    settleSent(agentId, at, text, sentAt);
+    settleSent(agentId, at, text, sentAt, null, false, observedDelivery(agentId, at, text));
   } catch (error) {
     if (getOptionSessionAt(agentId, at)?.sendToken !== attempt) return;
     if (getOptionSessionAt(agentId, at)?.postSend?.attempt !== followup?.attempt) return;
@@ -3118,7 +3380,7 @@ function scheduleRestoredSendCheck(agentId: string, at: number): void {
     const match = session.sentText === undefined || session.queueRetryMessageId || !numbered ? null
       : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
     if (match && session.sentText !== undefined) {
-      settleSent(agentId, at, session.sentText, session.sentAt ?? match.time, match.time);
+      settleSent(agentId, at, session.sentText, session.sentAt ?? match.time, match.time, false, match.delivery);
       return;
     }
     const next: OptionSession = { ...session, sending: false, sendState: "idle", restoredSendCheck: false, interruptedSend: true, sendUnconfirmed: true, sentNotes: undefined, sentReview: undefined };
@@ -3233,16 +3495,20 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
     markLiveCheckFailed(agentId, at);
     return;
   }
+  // A follow-up change has its own host ID. Text-only feed echoes cannot
+  // distinguish a matching message from another device or an earlier change.
+  const changeId = session.postSend?.kind === "change" ? session.postSend.attempt?.messageId : undefined;
+  const sameChangeAttempt = () => !changeId || getOptionSessionAt(agentId, at)?.sendToken === session.sendToken;
   replaceSession(agentId, at, current => ({ ...current, liveSendCheck: "checking" }));
   let finished = false;
   const stop = () => {
     if (finished) return false;
     finished = true;
     clearTimeout(timer);
-    return true;
+    return sameChangeAttempt();
   };
   const timer = setTimeout(() => {
-    if (finished) return;
+    if (finished || !sameChangeAttempt()) return;
     const current = getOptionSessionAt(agentId, at);
     if (!current || current.liveSendCheck !== "checking") return;
     finished = true;
@@ -3250,10 +3516,10 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
   }, liveCheckTimeoutMs);
   (timer as unknown as { unref?: () => void }).unref?.();
   try {
-    const local = findAnswerMessage(agentId, at, text, { seq: baselineSeq, epoch: baselineEpoch });
+    const local = changeId ? null : findAnswerMessage(agentId, at, text, { seq: baselineSeq, epoch: baselineEpoch });
     if (local) {
       stop();
-      settleSent(agentId, at, text, session.sentAt ?? local.time, local.time);
+      settleSent(agentId, at, text, session.sentAt ?? local.time, local.time, false, local.delivery);
       return;
     }
     let handle: PaseoAgentHandle | undefined;
@@ -3273,7 +3539,7 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
         if (stop()) markLiveCheckFailed(agentId, at);
         return;
       }
-      if (finished) return;
+      if (finished || !sameChangeAttempt()) return;
       const current = getOptionSessionAt(agentId, at);
       if (!current || current.sendState !== "sending" || current.liveSendCheck !== "checking") return;
       if (!page || page.agentId !== agentId || page.error || page.gap || page.staleCursor) {
@@ -3293,7 +3559,7 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
         return;
       }
       const entries = page.entries ?? [];
-      let matched: { time: number } | null = null;
+      let matched: { time: number; delivery?: { seq: number; epoch: string } } | null = null;
       for (const entry of entries) {
         if (entry.item.type !== "user_message") continue;
         const rowNumber = entryRowNumber(entry);
@@ -3305,17 +3571,19 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
         }
         if (rowNumber <= baselineSeq) continue;
         if (isSystemEnvelope(entry.item.text)) continue;
-        if (entry.item.text === text) {
+        if (entry.item.text === text && (!changeId || entry.item.clientMessageId === changeId || entry.item.messageId === changeId)) {
           const parsed = Date.parse(entry.timestamp);
-          matched = { time: Number.isFinite(parsed) ? parsed : current.sentAt ?? at };
+          matched = { time: Number.isFinite(parsed) ? parsed : current.sentAt ?? at, delivery: { seq: rowNumber, epoch: page.epoch } };
           break;
         }
         const parsed = Date.parse(entry.timestamp);
-        if (Number.isFinite(parsed)) publishUserMessage(agentId, parsed, entry.item.text, { seq: rowNumber, epoch: page.epoch });
+        const rowId = typeof entry.item.clientMessageId === "string" && entry.item.clientMessageId ? entry.item.clientMessageId
+          : typeof entry.item.messageId === "string" ? entry.item.messageId : undefined;
+        if (Number.isFinite(parsed)) publishUserMessage(agentId, parsed, entry.item.text, { seq: rowNumber, epoch: page.epoch, ...(rowId ? { messageId: rowId } : {}) });
       }
       if (matched) {
         stop();
-        settleSent(agentId, at, text, current.sentAt ?? matched.time, matched.time);
+        settleSent(agentId, at, text, current.sentAt ?? matched.time, matched.time, false, matched.delivery);
         return;
       }
       const after = getOptionSessionAt(agentId, at);
@@ -3363,8 +3631,16 @@ export function releaseStuckLiveSend(agentId: string, at: number): boolean {
     sendChains.delete(agentId);
     sendChainTokens.delete(agentId);
   }
+  const change = session.postSend?.kind === "change" ? session.postSend.change : undefined;
+  const stamped = change ? {
+    ...change,
+    ...(change.claimSeq === undefined && session.sendBaselineSeq !== undefined && session.sendBaselineEpoch
+      ? { claimSeq: session.sendBaselineSeq, claimEpoch: session.sendBaselineEpoch } : {}),
+    ...(change.changeOrder === undefined ? { changeOrder: nextChangeOrder(session.postSend?.original.confirmedChange) } : {}),
+  } : undefined;
   const next: OptionSession = {
     ...session,
+    ...(stamped && session.postSend ? { postSend: { ...session.postSend, change: stamped } } : {}),
     sending: false,
     sendState: "idle",
     liveSendCheck: undefined,
@@ -3444,9 +3720,13 @@ export function startSendHold(agentId: string, at?: number, delayMs = SEND_HOLD_
  */
 function answerFollowupBody(card: OptionSession, followup: NonNullable<OptionSession["postSend"]>): string {
   if (followup.kind === "note") return followup.note.trim();
-  const sentNotes = followup.original.sentNotes
-    ?? (followup.original.sentText !== undefined ? notesFromFrozenText(card.set, followup.original.sentText) : {});
-  return sessionAnswerText({ ...card, notes: sentNotes }) ?? "";
+  return sessionAnswerText({ ...card, notes: answerFollowupNotes(followup.original) }) ?? "";
+}
+
+/** Notes attached to the effective answer, never the original card's editable draft. */
+export function answerFollowupNotes(original: OptionSession): Record<number, string> {
+  return original.confirmedChange?.notes ?? original.sentNotes
+    ?? (original.sentText !== undefined ? notesFromFrozenText(original.set, original.sentText) : {});
 }
 
 /** The exact follow-up message, prefix included; the card preview uses the same text. */
@@ -3469,7 +3749,12 @@ export function startAnswerFollowupHold(agentId: string, at: number, locale: str
   const attempt = followup.attempt?.text === text ? followup.attempt : undefined;
   const messageId = attempt?.messageId ?? answerFollowupId(followup.kind, at);
   if (!messageId) return false;
-  return beginSendHold(agentId, { ...card, postSend: { ...followup, attempt: attempt ?? { text, messageId } } }, text, SEND_HOLD_MS, undefined, { kind: "send", segments: [] });
+  const change = followup.kind === "change" ? {
+    text, messageId, choices: validatedChoices(card), multi: { ...card.multi },
+    customConfirmed: { ...card.customConfirmed },
+    notes: frozenNotes({ ...card, notes: answerFollowupNotes(followup.original) }) ?? {},
+  } : undefined;
+  return beginSendHold(agentId, { ...card, postSend: { ...followup, attempt: attempt ?? { text, messageId }, change } }, text, SEND_HOLD_MS, undefined, { kind: "send", segments: [] });
 }
 
 /**
@@ -3550,7 +3835,7 @@ async function expireSendHold(agentId: string, at: number, deadline: number): Pr
   if (!(await waitForDuplicateWindow(key, SEND_DUPLICATE_GRACE_MS))) return;
   const duplicate = !getOptionSessionAt(agentId, at)?.queueRetryMessageId && findAnswerMessage(agentId, at, entry.text);
   if (duplicate) {
-    settleSent(agentId, at, entry.text, duplicate.time, duplicate.time);
+    settleSent(agentId, at, entry.text, duplicate.time, duplicate.time, false, duplicate.delivery);
     return;
   }
   const token = getOptionSessionAt(agentId, at)?.sendToken;
@@ -3607,7 +3892,7 @@ export async function sendHeldAnswer(agentId: string, at?: number, guardedSend?:
   markSending(agentId, session.at, entry.text, dispatch, entry.review);
   const duplicate = dispatch || session.queueRetryMessageId || session.postSend ? null : findAnswerMessage(agentId, session.at, entry.text);
   if (duplicate) {
-    settleSent(agentId, session.at, entry.text, duplicate.time, duplicate.time);
+    settleSent(agentId, session.at, entry.text, duplicate.time, duplicate.time, false, duplicate.delivery);
     return;
   }
   await dispatchHeldSend(agentId, session.at, entry.text, dispatch, session.postSend);

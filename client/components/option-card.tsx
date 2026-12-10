@@ -8,7 +8,8 @@ import { answerCardHiddenWhileAgentRuns } from "../answer-pill";
 import { useAnswerQueueSupport } from "../host-answer-queue";
 import { checkStuckLiveSend, closeAnswerFollowup, composerQueueAgent, latestAssistantReplyAt, noteComposerAnswerStatus, openAnswerFollowup, recheckUnconfirmedQueuedAnswer, releaseStuckLiveSend, resendStuckLiveSend, sendRephraseRequest, startAnswerFollowupHold, updateAnswerFollowupNote, useAnswerFollowupAvailable, useLatestAssistantReplyAt, withdrawQueuedAnswer } from "../option-session";
 import { answerFollowupText } from "../option-session";
-import { resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, overLimitQuestions, partialAnswerText, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, trimToLimit, useOptionSession, SEND_HOLD_MS } from "../option-session";
+import { readAnswerFollowup } from "../../shared/answer-followup";
+import { answerFollowupNotes, resumeAnswerDraft, initializeAnswerState, answeredQuestionCount, unansweredQuestionNumbers, answerIndex, answerText, choose, clearChoice, confirmCustom, customLetterFor, dismiss, getOptionSessionAt, getOptionSession, hasNewerAnswerCard, markCardIntroSeen, missingQuestion, moveCursor, openCustom, overLimitQuestions, partialAnswerText, reuseOptionAnswer, sendAnswer, sendHeldAnswer, sendPartialAnswer, cancelSendHold, sendHoldRemaining, sendReview, setActiveQuestion, setCustomDraft, setNote, startPartialSendHold, startSendHold, toggleMulti, trimToLimit, useOptionSession, useFollowupRevision, canFollowUpOnAnswer, SEND_HOLD_MS } from "../option-session";
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLanguageFor, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
@@ -255,8 +256,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
+  const followupRevision = useFollowupRevision(agentId, at);
   const postSend = session?.postSend;
-  const followupAvailable = useAnswerFollowupAvailable(agentId, queue ? -1 : at, status);
+  // Always call the hook. A mounted card can gain a queue; skipping the hook then
+  // shifts every later hook and the card throws while drawing.
+  const queuedFollowup = useAnswerFollowupAvailable(agentId, queue ? -1 : at, status);
+  const followupAvailable = queue ? queuedFollowup : canFollowUpOnAnswer(agentId, at, status) || followupRevision < 0;
   const followupEnded = !queue && (session?.sendState === "sent" || !!postSend) && !followupAvailable;
   const queueSupported = useAnswerQueueSupport(!queue && status === "running" ? composerQueueAgent(agentId) : null, status === "running");
   const queueing = queue ? queue.queueing : status === "running" && queueSupported;
@@ -1009,6 +1014,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       ? state : { agentId, at, index, height: 0, empty: false }), ...change }));
   };
   const readOnly = readOnlyNow;
+  const confirmedSource = postSend?.original ?? session;
+  const confirmedChange = readOnly ? confirmedSource.confirmedChange : undefined;
+  const answeredBody = confirmedChange ? readAnswerFollowup(confirmedChange.messageId, confirmedChange.text)?.body : undefined;
   const fills = optionCardSurfaces(tokens);
   const cardBackground = fills.card[session.followupStatus ?? "normal"];
   const updatePopoverScrollCue = (offset: number, viewport: number, content: number) => {
@@ -1632,9 +1640,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const hasHeading = stem[0]?.kind === "text";
     const customLetter = getOptionSessionAt(agentId, at)?.at === at ? customLetterFor(agentId, index, at)! : customAnswerLetter(question);
     const customOpen = !!session.customOpen[index];
-    const customConfirmed = session.customConfirmed[index];
-    const multi = session.multi[index] === true;
-    const chosenLetters = choiceLetters(session.choices[index] ?? "");
+    const fallback = readOnly && !confirmedChange && !followupAvailable ? (postSend?.original ?? session) : session;
+    const displayedChoices = confirmedChange?.choices ?? fallback.choices;
+    const displayedMulti = confirmedChange?.multi ?? fallback.multi;
+    const displayedCustom = confirmedChange?.customConfirmed ?? fallback.customConfirmed;
+    const customConfirmed = displayedCustom[index];
+    const multi = displayedMulti[index] === true;
+    const chosenLetters = choiceLetters(displayedChoices[index] ?? "");
     // A cap applies only while Multiple is on. At the cap the remaining rows are drawn
     // muted with a hint that names the cap, but they stay pressable: the extra letter has
     // to be able to enter the answer, or a cap the parser misread would trap the reader.
@@ -1844,7 +1856,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             // A change follow-up edits the answer that was actually sent, so it shows the
             // frozen note and offers no note controls; the editable draft belongs to the
             // original card.
-            const changeNotes = postSend?.kind === "change" ? postSend.original.sentNotes ?? {} : null;
+            const changeNotes = postSend?.kind === "change" ? answerFollowupNotes(postSend.original) : null;
             const note = changeNotes !== null ? changeNotes[index] ?? "" : session.notes[index] ?? "";
             if (readOnly || disabled || !chosenLetters.length || customConfirmed !== undefined || customOpen) return null;
             if (changeNotes !== null) return note
@@ -2524,7 +2536,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         </Pressable> : null}
         {session.withdrawFailed ? <Text accessibilityRole="alert" style={muted}>{t("answerCard.queueWithdrawUnconfirmed")}</Text> : null}
       </View> : readOnly ? <View style={{ padding: 16, gap: 4, borderTopWidth: 1, borderColor: tokens.border, flexShrink: 0 }}>
-        <Text testID="option-answered" style={muted}>{`Answered in the chat: ${session.answeredText}`}</Text>
+        <Text testID="option-answered" style={muted}>{`Answered in the chat: ${answeredBody ?? session.answeredText}`}</Text>
         {postSend && holding ? holdRow : followupAvailable && !postSend
           ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
               {followupButton("option-followup-add-note", t("answerCard.followupAddNote"), () => { openAnswerFollowup(agentId, at, "note"); })}
