@@ -1,3 +1,30 @@
+## [0.20.3.1] - 2026-12-10
+
+### Fixed
+
+- **A changed answer shows on the card.** After **Change answer** is delivered, the ticks move to that choice and **Answered in the chat** names it, for example `Answered in the chat: 1B`. The next change starts from that choice. Changing back to a letter chosen earlier also shows the latest choice, not the earlier message that used the same letters. **Add a note** does not move the ticks. A change that is still waiting, withdrawn or not delivered leaves the card on the last delivered choice. The message already in the chat is not edited; the change is a new message, such as `Change to: 1B`. (553)
+- **Decided here and the agent's lookup show the current choice.** A later change is what that list shows, so the grey **Decided here** line and the decisions an agent can look up no longer keep the replaced answer beside the new one. **This week** already kept one row for the question. Two answers to the same question that are not recorded as one change both stay. (553)
+- **A reload keeps the latest change on this card, and shows it once the agent has received it.** Change the answer and reload before the agent has received it: the card still shows the last choice that was already delivered. The new change stays saved and is not lost. When the host has that message, the card shows this change. Before this release the card kept the old choice even after the host had the message. While a change is queued, the choices stay disabled and the card offers Withdraw, not another Change answer. Withdraw it, send a different choice and reload: the card shows that later choice. The message already in the chat is not rewritten. A message from another client or another card is not this change. The reload before the agent had received the change, and a withdrawn change followed by a different choice, were checked on a real page. (553)
+- **The option card still draws when a queue card follows a conversation card.** Nothing new is added to the card. (553)
+
+### Changed
+
+- **The version is 0.20.3.1.** The minimum host is unchanged at Paseo 0.18.0 (`requirements.paseo` is still `>=0.18.0`). This release was checked on Paseo 0.20.3. **What this release's checks covered.** In the web interface of Paseo 0.20.3, in English, three cases were read on a real page: one **Change answer** sent while the agent was still working, read after it was delivered and again after reload, once **Answered** was opened; a change back to the first letter, read the same way; and a reload before the agent had received the change, where that screen had no open card and no tick was read, and the opened card showed the change once the host had that message. A fourth case was read the same way: while a change was queued, the choices were disabled and the card showed Withdraw, not Change answer; after that change was withdrawn and a different choice was sent, the opened card showed that later choice after delivery and again after another reload, and the agent received that one change only. The checks did not use a real model. Not checked on that page: **Decided here**, because that conversation card had no context block and the line is not drawn there; a second device; a draft saved before this update; the desktop app; a phone; and a real model. (553)
+
+### Known limitations
+
+- **A conversation card without the context block does not show Decided here.** The line needs that block and **Show what led to the question above the card**. An Answer queue card can still show **Decided here** without the cached block when the switch is on. A narrow queue sheet keeps only that line.
+- **Until the agent has received a queued change, a reload still shows the last delivered choice.** The new change is kept. The card changes to it only when the host has that message.
+- **The day view keeps a replaced answer.** It still lists the earlier row and marks what it was changed to. **Decided here**, **This week** and the agent's lookup show the current choice. The message already in the chat is not edited.
+- **A change saved before this update stays as it was stored.** A draft with no stored change keeps the first choice on the card until you change it again. A saved change that has no starting point on the host timeline keeps the choice in the draft and stays unnumbered. Opening the card does not copy a message already in the chat, and a host row that arrives later is not used to number that old change. It does not replace a change the host has already numbered. A new **Change answer** after you update is shown once the host has that message. Until then, after a reload, the card still shows the last delivered choice. The new change is kept. The card showing the change once the host has it was read on a real page; the screen reloaded before that message arrived had no open card, so a tick there was not read.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.20.3.1 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.20.3.1`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host.
+- Clear Chat 0.20.3.1 needs Paseo 0.18.0 or newer, the same floor as the release before it. This fix uses no newer host interface, so the minimum host does not move.
+- This release adds no data file. Settings and saved drafts from the previous release can still be read. A draft can now also store the latest confirmed change, with the point on the host timeline where that send started. A draft that has no stored change loads as before, and the card keeps the first choice until the next confirmed change. A saved change from before this update that has no such starting point keeps the choice in the draft and stays unnumbered. Opening the card does not copy a message already in the chat, and a host row that arrives later is not used to number that old change. It does not replace a change the host has already numbered. A new change after you update is shown once the host has that message. Until then, after a reload, the card still shows the last delivered choice. The new change is kept. The card showing the change once the host has it was read on a real page; the screen reloaded before that message arrived had no open card, so a tick there was not read.
+- If you roll back to the previous release and that release rewrites the draft, it drops the stored change, so the card shows the first choice again. Messages already in the chat stay. The full rollback and re-upgrade was not run.
+
 ## [0.20.2.1] - 2026-12-09
 
 ### Added
@@ -1538,6 +1565,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.20.3.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.20.2.1...v0.20.3.1
 [0.20.2.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.20.1.1...v0.20.2.1
 [0.20.1.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.19.3.4...v0.20.1.1
 [0.19.3.4]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.19.3.3...v0.19.3.4

@@ -140,6 +140,25 @@ test("a long conversation answers with at most its newest fifty decisions", asyn
   assert.deepEqual(contract.output.parse(result), result);
 });
 
+test("Decided here and the agent lookup skip an answer a later change replaced", async () => {
+  const original = record("first", { letter: "A", optionText: "Postgres", at: now - 1000 });
+  const changed = record("second", {
+    letter: "B", optionText: "SQLite", at: now,
+    supersedes: "first", changedFrom: { letter: "A", at: now - 1000 },
+  });
+  const repeated = record("plain-older", { question: 3, letter: "A", optionText: "Postgres", at: now - 3000 });
+  const repeatedLater = record("plain-newer", { question: 3, letter: "B", optionText: "MySQL", at: now - 2500 });
+  const otherConversation = record("foreign", { agentId: "chat-b", optionText: "Other chat", supersedes: "first" });
+  const lookup = relatedHandlers(archiveOf([original, changed, repeated, repeatedLater, otherConversation]));
+  const result = await lookup({ agentId: "chat-a" });
+  assert.deepEqual(result.decisions.map(row => [row.key, row.optionText]), [
+    ["second", "SQLite"],
+    ["plain-newer", "MySQL"],
+    ["plain-older", "Postgres"],
+  ]);
+  assert.ok(!result.decisions.some(row => row.key === "first"));
+});
+
 test("the same archive read serves both card lookups until a decision is written", async () => {
   let revision = 0;
   let reads = 0;

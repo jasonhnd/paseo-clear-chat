@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { latestConfirmedAnswerChange, sameOriginalAnswer } from "../shared/answer-followup";
 import { STARTUP_MESSAGES } from "../shared/startup-diagnostics";
 import { answerTurnOutcomeSchema, type AnswerTurnOutcome } from "../shared/answer-outcome";
 import {
@@ -428,6 +429,35 @@ export function answerDraftQuestionCount(key: string, questionCount: number, rep
   return marked.size > 0 ? marked.size : null;
 }
 
+function claimCovered(
+  confirmed: { messageId?: string; changeOrder?: number } | undefined,
+  pending: { messageId?: string; changeOrder?: number } | undefined,
+): boolean {
+  if (!confirmed || !pending) return false;
+  if (confirmed.messageId && confirmed.messageId === pending.messageId) return true;
+  return typeof confirmed.changeOrder === "number" && typeof pending.changeOrder === "number"
+    && confirmed.changeOrder >= pending.changeOrder;
+}
+
+/** Keep the newer pending claim. A drop signal removes only that message, and a covering confirmed change removes it too. */
+function mergePendingClaim(previous: AnswerDraft | undefined, nextDraft: AnswerDraft): AnswerDraft {
+  const signal = nextDraft as AnswerDraft & { dropPendingMessageId?: string };
+  const dropId = signal.dropPendingMessageId;
+  const { dropPendingMessageId: _drop, ...rest } = signal;
+  let chosen = rest.pendingChange ?? previous?.pendingChange;
+  if (rest.pendingChange && previous?.pendingChange) {
+    chosen = (rest.pendingChange.changeOrder ?? -1) >= (previous.pendingChange.changeOrder ?? -1)
+      ? rest.pendingChange : previous.pendingChange;
+  }
+  if (dropId && chosen?.messageId === dropId) chosen = undefined;
+  if (claimCovered(rest.confirmedChange, chosen)) chosen = undefined;
+  if (!chosen) {
+    const { pendingChange: _pending, ...without } = rest;
+    return without;
+  }
+  return { ...rest, pendingChange: chosen };
+}
+
 /** Best effort: a draft write never blocks or breaks the card. */
 export function storeAnswerDraft(
   key: string,
@@ -446,6 +476,11 @@ export function storeAnswerDraft(
     if (priorAnswer?.outcome && priorAnswer.messageId && nextDraft.sentAnswer?.messageId === priorAnswer.messageId) {
       nextDraft = { ...nextDraft, sentAnswer: { ...nextDraft.sentAnswer, outcome: priorAnswer.outcome } };
     }
+    // A stale write of the same original answer must not erase a confirmed change.
+    if (previous?.confirmedChange && previous.replyText === nextDraft.replyText && sameOriginalAnswer(priorAnswer, nextDraft.sentAnswer)) {
+      nextDraft = { ...nextDraft, confirmedChange: latestConfirmedAnswerChange(previous.confirmedChange, nextDraft.confirmedChange) };
+    }
+    nextDraft = mergePendingClaim(previous, nextDraft);
     const entries = Object.entries({ ...(values.answerDrafts ?? {}), [key]: nextDraft });
     // Count the two kinds separately. A run of sent cards must never push out a draft
     // the reader is still working on; each kind keeps its own newest entries.

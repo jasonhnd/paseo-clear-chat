@@ -144,7 +144,11 @@ function publishEntries(agentId: string, entries: readonly TimelineEntry[], stre
     const at = Date.parse(entry.timestamp);
     const item = entry.item;
     if (item.type === "user_message") {
-      if (!isSystemEnvelope(item.text)) publishUserMessage(agentId, at, item.text, { seq: entry.seqStart, epoch });
+      if (!isSystemEnvelope(item.text)) {
+        const messageId = typeof item.clientMessageId === "string" && item.clientMessageId ? item.clientMessageId
+          : typeof item.messageId === "string" && item.messageId ? item.messageId : undefined;
+        publishUserMessage(agentId, at, item.text, { seq: entry.seqStart, epoch, ...(messageId ? { messageId } : {}) });
+      }
     } else if (item.type === "assistant_message") {
       if (streamingTurnId && entry.turnId === streamingTurnId) continue;
       if (isHostAssistantNotice(item.text)) continue;

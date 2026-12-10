@@ -220,6 +220,14 @@ test("the intro waits for decisions, stays hidden in the queue, and does not con
   assert.ok(f.one("option-card-intro", f.draw("b")));
 });
 
+test("drawing a queue card after a conversation card still renders the option card", async t => {
+  const f = await fixture(t);
+  assert.ok(f.one("option-card"));
+  const queue = { title: "Conversation", send: async () => {}, blocked: null, isCurrent: () => true };
+  const tree = f.draw("b", queue);
+  assert.ok(f.one("option-card", tree), "a queue on a mounted card must not break the hook order");
+});
+
 test("a failed decision read hides the intro without marking it seen", async t => {
   const f = await fixture(t);
   let reads = 0;

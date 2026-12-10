@@ -345,10 +345,10 @@ Mac 上按 **Command+Shift+X**、其他系统按 **Control+Shift+X**，在 Paseo
 
 ## 安装
 
-Clear Chat 0.20.2.1 需要 Paseo 0.18.0 或更新。Paseo 0.16 或 0.17 的 daemon 会拒绝这一版，请继续用 Clear Chat 0.18.2.1；Paseo 0.15.x 上这两版都无法运行，请留在 Clear Chat 0.15.4.x。
+Clear Chat 0.20.3.1 需要 Paseo 0.18.0 或更新。Paseo 0.16 或 0.17 的 daemon 会拒绝这一版，请继续用 Clear Chat 0.18.2.1；Paseo 0.15.x 上这两版都无法运行，请留在 Clear Chat 0.15.4.x。
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.20.2.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.20.3.1
 ```
 
 安装会在 daemon 主机上运行 `npm ci --include=dev --ignore-scripts`，所以那台机器要有 Node.js 和 npm，并且能连到 npm 仓库。
@@ -356,7 +356,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.20.2.1
 把已经安装的 Clear Chat 更新到这一版：
 
 ```bash
-paseo plugin update clear-chat --ref v0.20.2.1 --yes
+paseo plugin update clear-chat --ref v0.20.3.1 --yes
 ```
 
 打开 **Settings → Plugins → Clear Chat**，看 **回答卡片** 卡片里的版本行。从目录安装时会沿用该目录里已有的版本信息，因此可能显示旧版本。构建里没有可用版本时，这一行显示 **未知**。
@@ -400,7 +400,7 @@ Clear Chat 的版本号是它所对应的 Paseo 版本，再加一位，表示�
 ## 升级与回退
 
 ```bash
-paseo plugin update clear-chat --ref v0.20.2.1 --yes
+paseo plugin update clear-chat --ref v0.20.3.1 --yes
 ```
 
 升级到这一版后，仍能读取格式有效的已有设置和已保存的草稿。这一版不新增数据文件。跳过和看过标记写入现有设置，决定补记的重试记录写入已有的进度文件。
@@ -625,7 +625,7 @@ Clear Chat 自己的文字跟随 Paseo 的应用语言：英文、简体中文�
 | 问题 | 怎么办 |
 |---|---|
 | 用 Cafe 插件安装失败。 | 用[安装](#安装)里的 Paseo CLI 命令重试，仓库和版本标签保持不变。Clear Chat 用 `npm ci --include=dev --ignore-scripts` 安装依赖，所以运行 daemon 的主机上要有 Node.js 和 npm，网络也要能连到 npm 仓库。如果代码目录是你自己管理的，请先在那里运行 `npm ci --include=dev --ignore-scripts` 再重试。 |
-| 安装停止，提示插件需要更新的 Paseo 版本。 | Clear Chat 0.20.2.1 需要 daemon 主机用 Paseo 0.18.0 或更新版本。Paseo 0.17.6 的 daemon 会答 `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.`。daemon 在 Paseo 0.16 或 0.17 的，请留在 Clear Chat 0.18.2.1；在 Paseo 0.15.x 上请留在 Clear Chat 0.15.4.x。更旧的宿主见[安装](#安装)。 |
+| 安装停止，提示插件需要更新的 Paseo 版本。 | Clear Chat 0.20.3.1 需要 daemon 主机用 Paseo 0.18.0 或更新版本。Paseo 0.17.6 的 daemon 会答 `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.`。daemon 在 Paseo 0.16 或 0.17 的，请留在 Clear Chat 0.18.2.1；在 Paseo 0.15.x 上请留在 Clear Chat 0.15.4.x。更旧的宿主见[安装](#安装)。 |
 | 带题回复没有收到通知。 | 先看设置页的开关；再确认这是对话最新的一条回复、之后你还没说话、这个对话最近 7 天有动静。有可见窗口正聚焦那个对话时，横幅会被压掉；Paseo 要在运行，通知权限要开着。排在最近活跃 40 个之外的对话，等它再有动静时才检查。 |
 | 一条带题回复来了两条通知。 | Paseo 自己的 **Agent finished** 提醒也开着。Clear Chat 读不到、也改不了 Paseo 的通知偏好。 |
 | Clear Chat 提示需要插件 RPC、设置页面、设置注册和请求处理。 | 把运行 daemon 的主机和所有连着的应用都更新 Paseo，再重新加载 Clear Chat。需要的版本写在 `paseo-plugin.json` 里。 |
@@ -662,7 +662,7 @@ cp -a "${PASEO_HOME:-$HOME/.paseo}/plugin-settings/beautiful-chat" "$legacy_back
 **2. 安装**
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.20.2.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.20.3.1
 ```
 
 **3. 确认后卸载旧插件**
