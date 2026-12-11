@@ -24,6 +24,7 @@ import { ConversationDecisions } from "./conversation-decisions";
 import { ProjectDecisions } from "./project-decisions";
 import { LastDecisionHint } from "./last-decision-hint";
 import { answerCardText, choiceLetters, questionNumber } from "../option-questions";
+import { ANSWER_QUESTION_COPY_MAX_LENGTH, ANSWER_QUESTION_COPY_STATUS_MS, answerQuestionCopyText } from "../answer-question-copy";
 import { answerCardStemParts, splitOptionExplanation, type OptionQuestion, type OptionQuestionDisplayPart, type OptionQuestionDisplayText } from "../../shared/option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
@@ -272,6 +273,20 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [openReplyCard, setOpenReplyCard] = useState<ReplyViewerState | null>(null);
   const [openTurnDetails, setOpenTurnDetails] = useState<string | null>(null);
   const [turnCopyFailed, setTurnCopyFailed] = useState(false);
+  // "Copy this question" belongs to one card and one question; a switch starts it clean.
+  const [questionCopy, setQuestionCopy] = useState<{ key: string; status: "copied" | "failed" | "tooLong" } | null>(null);
+
+  // A copy receipt belongs to the reader's action, not to the pointer. The click itself
+  // blurs the button and the pointer usually leaves it; neither may erase the message.
+  // Keep the receipt for a bounded window, and let the next press replace it.
+  useEffect(() => {
+    if (!questionCopy || (questionCopy.status !== "copied" && questionCopy.status !== "failed")) return;
+    const { key, status } = questionCopy;
+    const timer = setTimeout(() => {
+      setQuestionCopy(current => current?.key === key && current.status === status ? null : current);
+    }, ANSWER_QUESTION_COPY_STATUS_MS);
+    return () => clearTimeout(timer);
+  }, [questionCopy]);
   const replyViewer = useRef<ReplyViewerState | null>(null);
   const replyBatch = useRef(0);
   const replyFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -599,6 +614,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const index = session?.readOnly && viewed?.agentId === agentId && viewed.at === at
     ? viewed.index : session?.activeQuestion ?? 0;
+  // The receipt is per card and question: leaving the question starts the action clean,
+  // and coming back must not resurrect a message from the previous visit.
+  useEffect(() => { setQuestionCopy(null); }, [cardKey, index]);
   // Titles-only is a reading aid for the open card, never a setting. Both pieces of state
   // carry the card identity and the parsed question set, so a new card or a replacement
   // reply published for the same timestamp starts expanded again.
@@ -1913,6 +1931,40 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       onPress={() => insertSavedReply(phrase)} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: tokens.border, borderRadius: 18 }}><Text style={label}>{phrase}</Text></Pressable>)}
   </View> : null;
   const positionLabel = (i: number) => t("answerCard.questionPosition", { position: i + 1, total: questionCount });
+  const copyQuestionKey = `${cardKey}:${index}`;
+  const copyQuestionStatus = questionCopy?.key === copyQuestionKey ? questionCopy.status : null;
+  // Reading the card is not enough: the question must still be the live one, not already
+  // sent and not in a send countdown, or the copy would hand over text that is no longer waiting.
+  const copyQuestionAvailable = !readOnly && !postSend && !session.dismissed && !session.superseded
+    && !session.sending && session.sendState !== "sending" && session.sendState !== "queued"
+    && session.holdUntil === null && (!queue || queue.isCurrent());
+  const copyQuestionLabel = copyQuestionStatus === "copied" ? t("answerCard.copyQuestion.copied")
+    : copyQuestionStatus === "failed" ? t("answerCard.copyQuestion.notCopied")
+    : copyQuestionStatus === "tooLong" ? t("answerCard.copyQuestion.tooLong")
+    : t("answerCard.copyQuestion.action");
+  const copyQuestion = () => {
+    const current = getOptionSessionAt(agentId, at);
+    if (!current || current.at !== at || current.set !== session.set || current.activeQuestion !== index
+      || !isReachable(current) || current.dismissed || current.superseded || current.readOnly || current.sending
+      || current.sendState === "sending" || current.sendState === "queued" || current.holdUntil !== null
+      || (queue && !queue.isCurrent())) return;
+    const live = current.set.questions[index];
+    if (!live) return;
+    const copy = answerQuestionCopyText(live, answerCardText(live), questionNumber(current.set, index), t);
+    if (copy.tooLong) {
+      setQuestionCopy({ key: copyQuestionKey, status: "tooLong" });
+      return;
+    }
+    void copyText(copy.text).then(() => {
+      const after = getOptionSessionAt(agentId, at);
+      if (after?.set !== current.set || after.activeQuestion !== index) return;
+      setQuestionCopy({ key: copyQuestionKey, status: "copied" });
+    }).catch(() => {
+      const after = getOptionSessionAt(agentId, at);
+      if (after?.set !== current.set || after.activeQuestion !== index) return;
+      setQuestionCopy({ key: copyQuestionKey, status: "failed" });
+    });
+  };
   const openNumbers = new Set(unansweredNumbers);
   const isAnswered = (i: number) => !openNumbers.has(number(i));
   const stepHeight = queue || compact || Platform.OS !== "web" ? 44 : 36;
@@ -2276,6 +2328,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             {renderQuestionTabs(false)}
             <Text testID="option-question-position" accessible accessibilityLabel={positionLabel(index)} style={muted}>{`${index + 1}/${questionCount}`}</Text>
           </>}
+          {copyQuestionAvailable ? <Pressable {...focusProps("option-copy-question")} testID="option-copy-question"
+            accessibilityRole="button" accessibilityLabel={copyQuestionLabel}
+            onPress={copyQuestion}
+            style={[{ minHeight: stepHeight, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 8 }, focusStyle("option-copy-question")]}>
+            <Text accessibilityLiveRegion="polite" style={{ ...muted, fontWeight: "600",
+              color: copyQuestionStatus === "failed" ? tokens.danger : copyQuestionStatus === "copied" ? tokens.accent : tokens.foreground }}>
+              {copyQuestionLabel}
+            </Text>
+          </Pressable> : null}
           {questionHasOptionDetails(question, answerCardText(question)) ? <Pressable {...focusProps("option-titles-toggle")} testID="option-titles-toggle"
             accessibilityRole="checkbox" accessibilityState={{ checked: titlesOnlyOn }}
             accessibilityLabel={t("answerCard.titlesOnly")} accessibilityHint={t("answerCard.titlesOnlyHint")}
@@ -2333,6 +2394,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </View> : <Pressable testID="option-dismiss" accessibilityRole="button" onPress={openDismissConfirm} style={{ minHeight: 44, justifyContent: "center" }}><Text style={muted}>{t("answerCard.notOptions")}</Text></Pressable>}
           </View> : null}
         </View>
+        {copyQuestionStatus === "tooLong" ? <Text testID="option-copy-question-note" accessibilityRole="alert" style={muted}>
+          {t("answerCard.copyQuestion.tooLongNote", { limit: ANSWER_QUESTION_COPY_MAX_LENGTH })}
+        </Text> : null}
         {queue && Platform.OS === "web" && !readOnlyNow ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
           onPress={() => {
             const first = session.set.questions[session.activeQuestion]?.options[0];

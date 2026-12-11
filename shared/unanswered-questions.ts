@@ -279,6 +279,9 @@ export interface UnansweredQuestionRow {
 export interface UnansweredConversation {
   agentId: string;
   title: string | null;
+  /** The workspace the directory listing gave it. Absent on older daemons, where the
+   *  client says the ownership is unknown instead of filing it under another project. */
+  workspaceId?: string | null;
 }
 
 function hasCardKey(keys: readonly UnansweredCardKey[], row: UnansweredQuestionRow): boolean {
@@ -337,6 +340,9 @@ export const unansweredQuestionsInputSchema = z.object({
   queueUnchecked: z.array(z.string()).max(10_000).optional(),
   /** Recheck only these conversations in the recent question scan, without scanning approvals. */
   recheckAgentIds: z.array(z.string()).max(20_000).optional(),
+  /** Recheck only these conversations while keeping the queue's whole-live-directory scope.
+   *  The queue uses this instead of `recheckAgentIds`, which turns queue mode off. */
+  queueRecheckAgentIds: z.array(z.string()).max(10_000).optional(),
 });
 
 export type UnansweredQuestionsInput = z.input<typeof unansweredQuestionsInputSchema>;
@@ -366,6 +372,7 @@ export const unansweredQuestionRowSchema = z.object({
 export const unansweredConversationSchema = z.object({
   agentId: z.string(),
   title: z.string().nullable(),
+  workspaceId: z.string().nullable().optional(),
 });
 
 export const unansweredQuestionsResultSchema = z.object({

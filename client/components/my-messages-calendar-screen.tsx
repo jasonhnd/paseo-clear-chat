@@ -6,6 +6,7 @@ import { formatDecisionCopy } from "../../shared/decision-ledger";
 import { historyUtteranceKey, indexPlainCardAnswers } from "../../shared/history-card-answer";
 import { weekStartOf } from "../../shared/decision-week";
 import type { HistorySearchHit } from "../../shared/history-search";
+import type { HistoryDecision } from "../../shared/history-rpc";
 import { messages } from "../messages";
 import type { HistorySource } from "../history-source";
 import { useMyMessageActions, type MyMessagesComposerHost } from "../my-messages-actions";
@@ -28,6 +29,7 @@ import {
 } from "../my-messages-calendar";
 import { displayedDayCount, type MyMessagesCalendarSnapshot } from "../my-messages-calendar-feed";
 import { loadDecisionWeek, type DecisionWeekLoad } from "../my-messages-decision-week";
+import { resetLastDecisionCache } from "../last-decision";
 import { formatDayLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
 import { nowMs } from "../my-messages-clock";
 import type { MyMessagesSearch } from "../my-messages-search";
@@ -35,7 +37,7 @@ import { updateEnhancerPreferences, useEnhancerPreferences } from "../preference
 import { isEmptyMessageText } from "../../shared/user-message-kind";
 import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill } from "./my-messages-calendar-views";
 import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
-import { DecisionCard } from "./my-messages-decision-card";
+import { DecisionCard, ExcludedDecisionCard } from "./my-messages-decision-card";
 import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
 import { MyMessagesRow } from "./my-messages-row";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
@@ -150,6 +152,25 @@ export function MyMessagesCalendarScreen({
     : button;
   const arrowDisabled = { ...arrowButton, opacity: 0.35 };
   const openAgent = typeof navigation?.openAgent === "function" ? navigation.openAgent.bind(navigation) : undefined;
+
+  /**
+   * Exclude one record, or put it back. The write goes to the daemon's exclusion table; only a
+   * confirmed write refreshes the day and the week, so a failed call leaves the row and its
+   * words exactly as they were and the card shows its retry line. Nothing is sent to an agent
+   * and no decision or message is rewritten.
+   */
+  async function setDecisionExcluded(decision: HistoryDecision, excluded: boolean): Promise<boolean> {
+    if (decision.key === undefined) return false;
+    const saved = await history.setExclusion(decision.key, excluded);
+    if (saved) {
+      // The answer card's "last time" copy is cached per card open; an exclusion changes what
+      // that line may say, so the next card open reads again.
+      resetLastDecisionCache();
+      actions.refresh();
+      setWeekReload(value => value + 1);
+    }
+    return saved;
+  }
 
   function changeSearch(text: string) {
     setSearchDraft(text);
@@ -439,6 +460,11 @@ export function MyMessagesCalendarScreen({
   const decisionRows = filterAgentId === null
     ? detail.decisions
     : detail.decisions.filter(decision => decision.agentId === filterAgentId);
+  // The excluded rows obey the same conversation filter: "Excluded" is about the day on
+  // screen, not every conversation of it.
+  const excludedRows = filterAgentId === null
+    ? detail.excludedDecisions
+    : detail.excludedDecisions.filter(decision => decision.agentId === filterAgentId);
   // The slow sweep fills the past in newest-first. A day it still covers is not a day without
   // decisions, and saying so is the whole point of the line; a day outside the sweep's own
   // range is never claimed.
@@ -829,8 +855,29 @@ export function MyMessagesCalendarScreen({
                 ? () => openAgent({ agentId: decision.agentId, serverId: host.id })
                 : undefined}
               onCopy={text => { void copy(text, false); }}
+              {...(history.exclusionsAvailable
+                ? { onExclude: () => setDecisionExcluded(decision, true) }
+                : {})}
             />
           ))}
+          {detail.excludedKnown && excludedRows.length > 0 ? (
+            <View testID="my-messages-decision-excluded-list" style={{ gap: 8, paddingTop: 4 }}>
+              <Text testID="my-messages-decision-excluded-title" style={muted}>
+                {t("myMessages.decisions.excludedSection", { count: excludedRows.length })}
+              </Text>
+              {excludedRows.map((decision, index) => (
+                <ExcludedDecisionCard
+                  key={`excluded:${decision.agentId}:${decision.at}:${decision.question}:${index}`}
+                  decision={decision}
+                  time={formatClock(decision.at)}
+                  tokens={tokens}
+                  t={t}
+                  compact={layout.compact}
+                  onRestore={() => setDecisionExcluded(decision, false)}
+                />
+              ))}
+            </View>
+          ) : null}
         </View>
       ) : layout.compact ? (
         <View testID="my-messages-screen-list" style={{ gap: 8, paddingBottom: padding }}>

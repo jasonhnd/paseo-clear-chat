@@ -13,6 +13,7 @@ import {
   historySearchRpc,
   type HistorySearchResult,
 } from "../shared/history-search";
+import { decisionExclusionsSetRpc } from "../shared/decision-exclusions";
 
 /**
  * The client's side of the history RPCs.
@@ -49,6 +50,8 @@ export interface HistoryCalls {
   day?: (input: { day: string; timeZone: string }) => Promise<unknown>;
   search?: (input: { query: string; timeZone: string }) => Promise<unknown>;
   unanswered?: (input: UnansweredQuestionsInput) => Promise<unknown>;
+  /** `decisions.exclusions.set`: exclude one recorded decision, or put it back. */
+  exclusions?: (input: { key: string; excluded: boolean }) => Promise<unknown>;
 }
 
 export interface HistorySource {
@@ -58,12 +61,19 @@ export interface HistorySource {
   readonly searchAvailable: boolean;
   /** The unanswered-questions method exists; false means the block stays hidden. */
   readonly unansweredAvailable: boolean;
+  /** The exclusion method exists; false means the day card offers no "not a decision". */
+  readonly exclusionsAvailable: boolean;
   /** The zone sent with every call; the daemon falls back to its own clock if unknown. */
   readonly timeZone: string;
   days(): Promise<HistoryDaysState>;
   day(day: string): Promise<HistoryDayState>;
   search(query: string): Promise<HistorySearchState>;
   unanswered(input?: UnansweredQuestionsInput): Promise<HistoryUnansweredState>;
+  /**
+   * Exclude one recorded decision, or put it back. True means the table now holds the requested
+   * state; false is any failure (no method, a rejected call, a damaged table, a refused record).
+   */
+  setExclusion(key: string, excluded: boolean): Promise<boolean>;
 }
 
 export function createHistorySource(
@@ -80,10 +90,13 @@ export function createHistorySource(
   const invokeSearch = both && typeof calls?.search === "function" ? calls.search : undefined;
   // The unanswered block is the same kind of addition: hidden when the method is absent.
   const invokeUnanswered = both && typeof calls?.unanswered === "function" ? calls.unanswered : undefined;
+  // "Not a decision" is a write, and only meaningful on a host that also reads the calendar.
+  const invokeExclusions = both && typeof calls?.exclusions === "function" ? calls.exclusions : undefined;
   return {
     available: both,
     searchAvailable: invokeSearch !== undefined,
     unansweredAvailable: invokeUnanswered !== undefined,
+    exclusionsAvailable: invokeExclusions !== undefined,
     timeZone: zone,
     days() {
       return request(invokeDays, historyDaysRpc.output, { timeZone: zone });
@@ -96,6 +109,30 @@ export function createHistorySource(
     },
     unanswered(input = {}) {
       return request(invokeUnanswered, historyUnansweredRpc.output, input);
+    },
+    /**
+     * The write behind "not a decision". True means this call proved the new state: the server
+     * read the table and reported a change. False is any answer that does not prove it — no
+     * method, a rejected call, a shape this client cannot read, `cacheError` (the table could
+     * not be read; on a damaged table the server refuses and leaves the file alone), a refused
+     * record, or a no-op that only claims the state already held. A no-op cannot be checked
+     * from here, and treating it as done is what once made a restore over a damaged table look
+     * finished while every earlier exclusion silently re-entered the counts. The card keeps the
+     * row and offers a retry on false.
+     */
+    async setExclusion(key, excluded) {
+      if (typeof invokeExclusions !== "function") return false;
+      try {
+        const value = await invokeExclusions({ key, excluded });
+        const parsed = decisionExclusionsSetRpc.output.safeParse(value);
+        if (!parsed.success) return false;
+        return parsed.data.cacheError !== true
+          && parsed.data.reason === undefined
+          && parsed.data.changed === true
+          && parsed.data.excluded === excluded;
+      } catch {
+        return false;
+      }
     },
   };
 }

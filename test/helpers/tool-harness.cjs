@@ -320,6 +320,12 @@ function createToolHarness(platform = "ios", options = {}) {
             if (!rpcFunctions.has(contract.name)) rpcFunctions.set(contract.name, impl);
             return rpcFunctions.get(contract.name);
           }
+          if (contract.name === "decisions.exclusions.set") {
+            const impl = options.historyRpc?.exclusions;
+            if (typeof impl !== "function") return undefined;
+            if (!rpcFunctions.has(contract.name)) rpcFunctions.set(contract.name, impl);
+            return rpcFunctions.get(contract.name);
+          }
           if (contract.name === "file.image") {
             if (!rpcFunctions.has(contract.name)) rpcFunctions.set(contract.name, async value => {
               imageReads.push(value);

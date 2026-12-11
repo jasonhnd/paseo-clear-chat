@@ -132,7 +132,9 @@ export function registerHistorySearch(
       }
       // A decision's instant is also evidence that the person spoke then. The ledger is not
       // a message source, but it can show that a timeline missing older turns is incomplete.
-      for (const record of archiveDecisions?.decisions ?? []) {
+      // An excluded record is still evidence the person spoke: exclusion changes what counts
+      // as a decision, never what happened in the conversation.
+      for (const record of [...archiveDecisions?.decisions ?? [], ...archiveDecisions?.excluded ?? []]) {
         const known = archiveEarliest.get(record.agentId);
         if (known === undefined || record.at < known) archiveEarliest.set(record.agentId, record.at);
       }

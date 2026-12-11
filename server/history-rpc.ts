@@ -198,6 +198,9 @@ export function registerHistoryHandlers(
         counted,
         ...(decisionStore.cacheError ? {} : {
           decisions: decisionsOnDay(decisionStore.decisions, input.day, input.timeZone, options.decisionTurns),
+          // The day's excluded records are named beside the active ones, so the person can see
+          // what they took out of the count and put one back. They never count in `history.days`.
+          excludedDecisions: decisionsOnDay(decisionStore.excluded, input.day, input.timeZone, options.decisionTurns),
         }),
         directoryPartial,
         fromCache: archivedRows.length,
@@ -340,6 +343,11 @@ function decisionsOnDay(
         optionText: record.optionText,
         note: record.note,
         source: record.source,
+        // A host message id is the stable identity the first version requires before it offers
+        // "not a decision"; a record keyed only by its instant stays view-only.
+        ...(typeof record.messageId === "string" && record.messageId.trim().length > 0
+          ? { identified: true as const }
+          : {}),
         ...(hasCardSendEvidence(record) ? { cardSent: true as const } : {}),
         ...(outcome ? { outcome } : {}),
         unmatched: record.unmatched,

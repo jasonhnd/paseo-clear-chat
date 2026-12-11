@@ -10,8 +10,10 @@ import {
   type QueueTriageKind, type QueueTriageRecord,
 } from "../../shared/answer-queue-triage";
 import { localDateKey } from "../../shared/local-day";
-import { historyUnansweredRpc, unansweredAgentStop, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
+import { historyUnansweredRpc, unansweredAgentStop, type UnansweredConversation, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, PREVIOUS_CARD_ACTION } from "../../shared/answer-queue";
+import { coverageForFilter, coverageRecheckIds, mergeQueueRecheck, queueCoverage } from "../answer-queue-coverage";
+import { markPrerequisite, prerequisiteCandidates, prerequisiteView, queueRowKey, type PrerequisiteMark } from "../answer-queue-prerequisite";
 import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
 import { markAnswerQueueScreenMounted, markAnswerQueueScreenUnmounted } from "../answer-queue-presence";
 import { publishCardContexts } from "../answer-context";
@@ -36,13 +38,14 @@ import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { OptionCard, cardOverlayIsOpen } from "./option-card";
 import { SameQuestionHint } from "./answer-queue-same-question";
+import { PrerequisiteBar, PrerequisitePicker } from "./answer-queue-prerequisite";
 import { QueueConversation, QUEUE_CONVERSATION_MIN_WIDTH, queueConversationAvailable } from "./queue-conversation";
 import { RecentAnswers, type RecentAnswer } from "./answer-queue-recent-answers";
 import { AgentConversationIcon, ConversationProviderCatalog } from "./conversation-provider-icon";
 import { buildThemeTokens, type ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
-const rowKey = (row: UnansweredQuestionRow) => JSON.stringify([row.agentId, row.askedAt, row.replyText]);
+const rowKey = queueRowKey;
 /**
  * How often an open, visible queue asks the host again. The row timer inside `QueueRows`
  * only redraws wait ages; this clock spends a scan. The service keeps its own budget, so
@@ -83,7 +86,14 @@ function parentTitleOf(row: UnansweredQuestionRow, t: Translate): string | null 
 }
 
 type AdvanceReason = "sent" | "changed" | "dismissed" | "skipped";
-type QueueList = { rows: UnansweredQuestionRow[]; status: "loading" | "ready" | "partial" | "error" };
+type QueueList = {
+  rows: UnansweredQuestionRow[];
+  status: "loading" | "ready" | "partial" | "error";
+  /** Conversations the last scan could not read, with the workspace the listing gave them. */
+  unchecked: UnansweredConversation[];
+  /** The directory listing itself was short; a scoped recheck cannot prove it complete. */
+  directoryPartial: boolean;
+};
 type NotificationTarget = { agentId: string; key: string | null; sent?: true };
 type QueueOrder = { skipped: string[]; revisiting: string[] };
 type QueueSelection = { row: UnansweredQuestionRow; keepListFocus?: boolean };
@@ -262,7 +272,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const request = useRpc(historyUnansweredRpc);
   const preferences = useEnhancerPreferences();
   const tokens = buildThemeTokens(theme.colors, preferences);
-  const [list, setList] = React.useState<QueueList>({ rows: [], status: "loading" });
+  const [list, setList] = React.useState<QueueList>({ rows: [], status: "loading", unchecked: [], directoryPartial: false });
   const [selection, setSelection] = React.useState<QueueSelection | null>(null);
   const [workspaceFilter, setWorkspaceFilter] = React.useState<WorkspaceFilter>(null);
   const active = selection?.row ?? null;
@@ -276,6 +286,19 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const [freshness, setFreshness] = React.useState<QueueFreshness>(emptyQueueFreshness);
   // The cards this visit sent, newest last. Memory only: leaving the screen drops them.
   const [recentAnswers, setRecentAnswers] = React.useState<RecentAnswer[]>([]);
+  // A scoped recheck spends only its named conversations; the list stays on screen.
+  const [recheckingCoverage, setRecheckingCoverage] = React.useState(false);
+  const [coverageFailed, setCoverageFailed] = React.useState(false);
+  const [coverageOpen, setCoverageOpen] = React.useState(false);
+  // The newest scan this screen has merged, full or scoped, by the instant it started.
+  // Both kinds of result read the queue, so both have to lose to a scan that started later.
+  const lastScanAt = React.useRef<number | undefined>(undefined);
+  // One "answer another question first" pair for this visit. Memory only: closing the
+  // queue drops it, and a new pair replaces the old one.
+  const [prerequisite, setPrerequisite] = React.useState<PrerequisiteMark | null>(null);
+  const [prereqPicker, setPrereqPicker] = React.useState(false);
+  // The cards this visit confirmed sent. A skip, a dismissal or a failed send never lands here.
+  const [sentKeys, setSentKeys] = React.useState<ReadonlySet<string>>(() => new Set());
   // How many questions of each row already hold a stored draft. Counted when a scan
   // lands or the draft cache becomes readable, never while rendering: rendering only
   // reads this table.
@@ -439,11 +462,16 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       });
       if (scanToken.current !== token) return;
       if (result.unsupported) throw new Error("Queue unavailable");
+      // A scoped recheck that started after this scan already holds the newer view; an older
+      // full scan must not put a card it re-read back into the unread list.
+      if (result.generatedAt !== undefined && lastScanAt.current !== undefined && result.generatedAt < lastScanAt.current) return;
+      if (result.generatedAt !== undefined) lastScanAt.current = result.generatedAt;
       unchecked.current = result.unchecked.map(row => row.agentId);
       setList(previous => {
         const complete = !result.directoryPartial && result.unchecked.length === 0;
         const merged = mergeUnansweredAnswer(complete ? [] : previous.rows, result);
-        return { rows: merged.rows, status: merged.stale ? "partial" : "ready" };
+        return { rows: merged.rows, status: merged.stale ? "partial" : "ready",
+          unchecked: [...merged.unchecked], directoryPartial: merged.directoryPartial };
       });
     } catch {
       if (scanToken.current === token) setList(previous => ({ ...previous, status: "error" }));
@@ -454,6 +482,34 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       }
     }
   }, [request]);
+  /**
+   * Re-read only the unread conversations a workspace names. The list, the current card
+   * and every other workspace stay as they are; a subset result is merged by its IDs and
+   * never used to prove the whole directory complete.
+   */
+  const recheckCoverage = React.useCallback(async (filter: WorkspaceFilter) => {
+    if (recheckingCoverage) return;
+    const ids = coverageRecheckIds(list.unchecked, filter);
+    if (!ids.length) return;
+    setRecheckingCoverage(true);
+    setCoverageFailed(false);
+    try {
+      const result = await request({ fresh: true, queue: true, queueRecheckAgentIds: ids });
+      if (result.unsupported) throw new Error("Queue unavailable");
+      // A full scan that finished while this subset was in flight may have started later;
+      // compare with the newest scan now, not with the one that was newest when we asked.
+      if (result.generatedAt !== undefined && lastScanAt.current !== undefined && result.generatedAt < lastScanAt.current) return;
+      if (result.generatedAt !== undefined) lastScanAt.current = result.generatedAt;
+      setList(previous => {
+        const merged = mergeQueueRecheck(previous.rows, previous.unchecked, result, ids);
+        return { ...previous, rows: merged.rows, unchecked: merged.unchecked };
+      });
+    } catch {
+      setCoverageFailed(true);
+    } finally {
+      setRecheckingCoverage(false);
+    }
+  }, [list.unchecked, recheckingCoverage, request]);
   React.useEffect(() => {
     void refresh();
     return () => { scanToken.current = null; };
@@ -518,6 +574,15 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const waiting = waitingAll.filter(row => inWorkspace(row, workspaceFilter));
   const skipped = skippedAll.filter(row => inWorkspace(row, workspaceFilter));
   const rows = [...waiting, ...skipped];
+  // What the queue could not read, scoped to the workspace the reader is looking at. An
+  // older daemon that omits the workspace keeps those entries under "unknown" and never
+  // files them under the current project.
+  const coverage = React.useMemo(() => queueCoverage(list.unchecked), [list.unchecked]);
+  const coverageRows = coverageForFilter(coverage, workspaceFilter);
+  // An unknown workspace is nobody's group: it must not keep a workspace that was read in
+  // full from saying it is empty. The All view still counts it.
+  const coverageUnread = coverageRows.length + (workspaceFilter === null ? coverage.unknown.length : 0);
+  const coverageShown = coverageRows.length > 0 || coverage.unknown.length > 0 || list.directoryPartial;
   const next = waiting[0];
   // Rows that ask the same first question. Only the rows this list shows take part, so a
   // name in the hint is always a row the reader can select. The signature is cached by row
@@ -553,6 +618,12 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   // Counts come from the same visible rows the list renders, so a chip never disagrees
   // with the rows behind it. The active filter keeps its chip at zero to stay orientable.
   const chipGroups = workspaceGroups(rowsAll);
+  // A workspace that only has unread conversations still needs a way in: its chip opens
+  // the coverage line, where the reader can recheck it.
+  for (const conversation of coverage.known) {
+    const id = (conversation.workspaceId ?? "").trim();
+    if (!chipGroups.some(group => group.id === id)) chipGroups.push({ id, rows: [] });
+  }
   if (workspaceFilter !== null && !chipGroups.some(group => group.id === workspaceFilter)) {
     chipGroups.push({ id: workspaceFilter, rows: [] });
   }
@@ -627,8 +698,18 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const answeringNotification = !!target && !target.sent && active && target.key === activeKey
     && verifiedRow === active && getOptionSessionAt(active.agentId, active.askedAt)?.sendState !== "sent";
   const titleFor = (row: UnansweredQuestionRow) => row.title?.trim() || `${t("myMessages.screenUntitled")} · ${row.agentId.slice(0, 8)}`;
+  // The card that named another one has to survive this callback: `advance` is a dependency
+  // of the open card, and a new identity on every scan would reload the card being answered.
+  const advanceContext = React.useRef({ rows: list.rows, filter: workspaceFilter, mark: prerequisite });
+  advanceContext.current = { rows: list.rows, filter: workspaceFilter, mark: prerequisite };
   const advance = React.useCallback((row: UnansweredQuestionRow, reason: AdvanceReason, title: string) => {
     const key = rowKey(row);
+    // A confirmed send of the card this one was waiting for returns to the waiting card:
+    // the reader goes back to the question that named it, not to whatever card is first.
+    const { rows: listedRows, filter: listedFilter, mark } = advanceContext.current;
+    const dependent = reason === "sent" && mark && key === mark.prerequisiteKey
+      ? listedRows.find(item => rowKey(item) === mark.dependentKey) ?? null
+      : null;
     if (reason === "skipped") {
       setOrder(previous => ({ ...previous, skipped: [...previous.skipped.filter(item => item !== key), key] }));
     } else {
@@ -636,6 +717,13 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       setNotification(previous => previous?.key !== key ? previous
         : reason === "sent" ? { ...previous, sent: true } : { ...previous, key: null });
       if (reason === "sent") {
+        // Only a send confirmed in this visit can satisfy a prerequisite order.
+        setSentKeys(previous => {
+          if (previous.has(key)) return previous;
+          const next = new Set(previous);
+          next.add(key);
+          return next;
+        });
         // Recorded where the card retires after a confirmed send: a failed send never
         // reaches this reason, so it stays in the queue and out of the block.
         const sentAt = getOptionSessionAt(row.agentId, row.askedAt)?.sentAt;
@@ -647,7 +735,10 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     }
     setChangedTitle(reason === "changed" ? title : null);
     setVerifiedRow(current => current === row ? null : current);
-    setSelection(current => current && rowKey(current.row) === key ? null : current);
+    // The waiting card may sit in another workspace; opening it is what moves the filter.
+    if (dependent && !inWorkspace(dependent, listedFilter)) setWorkspaceFilter(null);
+    setSelection(current => dependent ? { row: dependent }
+      : current && rowKey(current.row) === key ? null : current);
     if (reason === "sent" || reason === "changed") void refresh(true);
   }, [refresh]);
   // Only the current filter's skipped rows return; another project's skipped row stays where it is.
@@ -676,6 +767,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const pick = (row: UnansweredQuestionRow, keepListFocus = false) => {
     if (landing || rowKey(row) === activeKey || navigationLocked(active)) return false;
     if (active) cancelQueueSendHold(active.agentId, active.askedAt);
+    setPrereqPicker(false);
     setVerifiedRow(null);
     setChangedTitle(null);
     setSelection({ row, keepListFocus });
@@ -689,6 +781,33 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     markTriage("skipped", answerQueueTriageHash(rowKey(active)));
     advance(active, "skipped", titleFor(active));
     return true;
+  };
+  // The one order this card carries, when the card is the one that named it.
+  const activePrerequisite = React.useMemo(() => (
+    prerequisite && activeKey === prerequisite.dependentKey
+      ? prerequisiteView(prerequisite, list.rows, sentKeys,
+        { partial: list.directoryPartial || list.status !== "ready" })
+      : null
+  ), [prerequisite, activeKey, list.rows, sentKeys, list.directoryPartial, list.status]);
+  const prerequisitePicks = React.useMemo(
+    () => (activeKey === null ? [] : prerequisiteCandidates(list.rows, activeKey)),
+    [activeKey, list.rows],
+  );
+  // A picker belongs to the card that opened it; switching cards closes it.
+  React.useEffect(() => { setPrereqPicker(false); }, [activeKey]);
+  // A scan that has not finished cannot confirm the other cards, so none of them may be
+  // named as the first question yet.
+  const canPickPrerequisite = !!active && !activePrerequisite && prerequisitePicks.length > 0
+    && !locked && !landing && list.status === "ready";
+  const openPrerequisite = (row: UnansweredQuestionRow) => {
+    // A cross-workspace first card only moves the filter when the reader opens it.
+    if (!inWorkspace(row, workspaceFilter)) setWorkspaceFilter(null);
+    pick(row);
+  };
+  const markAnotherFirst = (row: UnansweredQuestionRow) => {
+    if (activeKey === null) return;
+    setPrerequisite(markPrerequisite(prerequisite, activeKey, rowKey(row)));
+    setPrereqPicker(false);
   };
   // Card keys live in one place: the queue's own actions move the selection, and the DOM
   // listener only keeps them as a fallback on a host that cannot register actions.
@@ -820,6 +939,11 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       </View>
       {showWorkspaceChips ? <WorkspaceChips groups={chipGroups} total={rowsAll.length} selected={workspaceFilter}
         hostId={host.id} t={t} tokens={tokens} onSelect={chooseWorkspace} /> : null}
+      {coverageShown ? <QueueCoverageNotice filter={workspaceFilter} known={coverageRows} unknown={coverage.unknown.length}
+        directoryPartial={list.directoryPartial} open={coverageOpen} failed={coverageFailed} rechecking={recheckingCoverage}
+        hostId={host.id} t={t} tokens={tokens}
+        onToggle={() => setCoverageOpen(value => !value)}
+        onRecheck={() => { void recheckCoverage(workspaceFilter); }} /> : null}
       {answeringNotification || staleNotification ? <Text testID="answer-queue-target" accessibilityLiveRegion="polite" style={muted}>
         {answeringNotification ? t("answerQueue.notification", { title: titleFor(active) }) : t("answerQueue.notificationAnswered")}
       </Text> : null}
@@ -854,6 +978,13 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         onMeasured={reportMeasured}
         openAgent={navigation?.openAgent ? () => navigation.openAgent({ agentId: active.agentId, serverId: host.id }) : undefined}
         hostId={host.id} agents={agents} advance={advance} onReady={reportReady} onStatus={reportStatus} skip={skip} skipDisabled={locked || landing}
+        prerequisiteBar={activePrerequisite || prereqPicker ? <>
+          {activePrerequisite ? <PrerequisiteBar view={activePrerequisite} tokens={tokens} t={t}
+            onOpen={openPrerequisite} onClear={() => { setPrerequisite(null); setPrereqPicker(false); }} /> : null}
+          {prereqPicker ? <PrerequisitePicker rows={prerequisitePicks} tokens={tokens} t={t}
+            onPick={markAnotherFirst} onCancel={() => setPrereqPicker(false)} /> : null}
+        </> : undefined}
+        onPickPrerequisite={canPickPrerequisite ? () => setPrereqPicker(value => !value) : undefined}
         focusOptionsOnOpen={!selection?.keepListFocus}
         missingFromScan={activeMissingFromScan} />
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
@@ -865,12 +996,18 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
             <Text style={{ ...body, color: tokens.accent }}>{`· ${t("answerQueue.restart")}`}</Text>
           </Pressable>
         </View>
-        : list.status === "ready" && !next ? workspaceFilter !== null
-          ? <WorkspaceEmpty hostId={host.id} workspaceId={workspaceFilter} t={t} tokens={tokens}
-            onSeeAll={() => chooseWorkspace(null)} />
-          : <Text testID="answer-queue-empty" accessibilityLiveRegion="polite" style={body}>
-            {t("answerQueue.empty")}
-          </Text> : null}
+        : (list.status === "ready" || list.status === "partial") && !next ? workspaceFilter !== null
+          ? coverageRows.length > 0 || list.directoryPartial
+            ? <WorkspaceUnread hostId={host.id} workspaceId={workspaceFilter} t={t} tokens={tokens} />
+            : <WorkspaceEmpty hostId={host.id} workspaceId={workspaceFilter} t={t} tokens={tokens}
+              onSeeAll={() => chooseWorkspace(null)} />
+          : coverageUnread > 0 || list.directoryPartial
+            ? <Text testID="answer-queue-empty-unread" accessibilityLiveRegion="polite" style={body}>
+              {t("answerQueue.coverageUnknownEmpty")}
+            </Text>
+            : <Text testID="answer-queue-empty" accessibilityLiveRegion="polite" style={body}>
+              {t("answerQueue.empty")}
+            </Text> : null}
     </View>
     {wideConversation && conversationOpen && active && activeKey !== null ? <QueueConversation hostId={host.id} agentId={active.agentId}
       conversationKey={activeKey} tokens={tokens} onHide={() => setConversationOpen(false)} /> : null}
@@ -958,6 +1095,80 @@ function WorkspaceEmpty({ hostId, workspaceId, t, tokens, onSeeAll }: {
       <Text style={{ ...body, color: tokens.accent }}>{`· ${t("answerQueue.seeAll")}`}</Text>
     </Pressable>
   </View>;
+}
+
+/**
+ * What one queue scan could not read, in the workspace the reader is looking at. The line
+ * only reports the directory's own facts: the listed conversations of one workspace, the
+ * conversations whose workspace the daemon did not name, and whether the directory itself
+ * was short. A recheck reads only the named group and never claims the whole queue clear.
+ */
+function QueueCoverageNotice({ filter, known, unknown, directoryPartial, open, failed, rechecking, hostId, t, tokens, onToggle, onRecheck }: {
+  filter: WorkspaceFilter;
+  known: readonly UnansweredConversation[];
+  unknown: number;
+  directoryPartial: boolean;
+  open: boolean;
+  failed: boolean;
+  rechecking: boolean;
+  hostId: string;
+  t: Translate;
+  tokens: ExtendedThemeTokens;
+  onToggle(): void;
+  onRecheck(): void;
+}) {
+  const title = useWorkspaceTitle(hostId, filter ?? "");
+  const name = filter === null ? null
+    : filter === "" ? t("answerQueue.filterOther")
+      : title?.trim() || t("answerQueue.untitledWorkspace");
+  const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
+  const small = { ...body, fontSize: tokens.fs(13), color: tokens.foregroundMuted };
+  const count = known.length;
+  const summary = name !== null
+    ? count === 1 ? t("answerQueue.coverageKnownOne", { name }) : t("answerQueue.coverageKnown", { name, count })
+    : count === 1 ? t("answerQueue.coverageAllOne") : t("answerQueue.coverageAll", { count });
+  const names = known.slice(0, 3);
+  return <View testID="answer-queue-coverage" style={{ flexShrink: 0, gap: 4 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+      {count > 0 ? <Text testID="answer-queue-coverage-summary" accessibilityLiveRegion="polite" style={small}>{summary}</Text> : null}
+      {count > 0 ? <Pressable testID="answer-queue-coverage-toggle" accessibilityRole="button"
+        accessibilityState={{ expanded: open }} onPress={onToggle} style={touch}>
+        <Text style={{ ...small, color: tokens.accent }}>{t(open ? "answerQueue.coverageHideNames" : "answerQueue.coverageShowNames")}</Text>
+      </Pressable> : null}
+      {count > 0 ? <Pressable testID="answer-queue-coverage-recheck" accessibilityRole="button" disabled={rechecking}
+        accessibilityState={{ disabled: rechecking }} onPress={onRecheck} style={touch}>
+        <Text style={{ ...small, color: tokens.accent }}>
+          {name !== null ? t("answerQueue.coverageRecheck", { name }) : t("answerQueue.coverageRecheckAll")}
+        </Text>
+      </Pressable> : null}
+    </View>
+    {open && names.length ? <View style={{ gap: 2 }}>
+      {names.map(item => <Text key={item.agentId} testID="answer-queue-coverage-name" style={small} numberOfLines={1}>
+        {item.title?.trim() || `${t("myMessages.screenUntitled")} · ${item.agentId.slice(0, 8)}`}
+      </Text>)}
+      {count > names.length ? <Text style={small}>{`+${count - names.length}`}</Text> : null}
+    </View> : null}
+    {unknown > 0 ? <Text testID="answer-queue-coverage-unknown" style={small}>
+      {unknown === 1 ? t("answerQueue.coverageUnknownOne") : t("answerQueue.coverageUnknown", { count: unknown })}
+    </Text> : null}
+    {directoryPartial ? <Text testID="answer-queue-coverage-incomplete" style={small}>{t("answerQueue.coverageIncomplete")}</Text> : null}
+    {failed ? <Text testID="answer-queue-coverage-failed" accessibilityRole="alert" style={small}>{t("answerQueue.coverageRetry")}</Text> : null}
+  </View>;
+}
+
+/** A workspace whose only entries are unread: it has no waiting card yet, not nothing. */
+function WorkspaceUnread({ hostId, workspaceId, t, tokens }: {
+  hostId: string;
+  workspaceId: string;
+  t: Translate;
+  tokens: ExtendedThemeTokens;
+}) {
+  const title = useWorkspaceTitle(hostId, workspaceId);
+  const name = workspaceId ? title?.trim() || t("answerQueue.untitledWorkspace") : t("answerQueue.filterOther");
+  const body = { color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi };
+  return <Text testID="answer-queue-workspace-unread" accessibilityLiveRegion="polite" style={body}>
+    {t("answerQueue.coverageUnreadEmpty", { name })}
+  </Text>;
 }
 
 function QueueRows({ rows, activeKey, disabled, fresh, skippedToday, seenToday, draftCounts, sameQuestionCounts, onRowHeight, hostId, t, tokens, titleFor, pick, compact, listFloor: floor, listCap }: {
@@ -1138,7 +1349,7 @@ type CardLoad =
 
 type AgentBlock = "archived" | "running" | null;
 
-function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, advance, onReady, onStatus, skip, skipDisabled, focusOptionsOnOpen, missingFromScan, cardFloor: floor, scrollFloor, onMeasured }: {
+function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, advance, onReady, onStatus, skip, skipDisabled, focusOptionsOnOpen, missingFromScan, prerequisiteBar, onPickPrerequisite, cardFloor: floor, scrollFloor, onMeasured }: {
   row: UnansweredQuestionRow;
   title: string;
   tokens: ExtendedThemeTokens;
@@ -1153,6 +1364,10 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   skipDisabled: boolean;
   focusOptionsOnOpen: boolean;
   missingFromScan: boolean;
+  /** The prerequisite order or its picker, drawn above the card title. */
+  prerequisiteBar?: React.ReactNode;
+  /** Opens the picker for "answer another question first"; absent when none qualifies. */
+  onPickPrerequisite?(): void;
   /** Height the card area keeps; it comes out of the shared budget. */
   cardFloor?: number;
   /** Height the card's question scroll keeps so the stem line never collapses. */
@@ -1353,6 +1568,7 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
   // matter how many hint lines the card has above its question.
   const cardFloor = floor ?? 0;
   const header = <>
+    {prerequisiteBar}
     {parentTitle ? <Text testID="answer-queue-parent" style={muted} numberOfLines={1}>
       {t("answerQueue.subAgentOf", { title: parentTitle })}
     </Text> : null}
@@ -1389,11 +1605,17 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
         <Text accessibilityRole="alert" style={body}>{t("answerQueue.checkFailed")}</Text>
         <Pressable testID="answer-queue-retry" accessibilityRole="button" onPress={() => setAttempt(value => value + 1)} style={touch}><Text style={body}>{t("myMessages.retry")}</Text></Pressable>
       </>}
-    {!sent ? <Pressable testID="answer-queue-skip" accessibilityRole="button" disabled={skipDisabled}
-      accessibilityState={{ disabled: skipDisabled }} onPress={skip}
-      onLayout={event => onMeasured?.({ skipPx: event.nativeEvent.layout.height })}
-      style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
-      <Text style={{ ...body, color: tokens.foregroundMuted }}>{t("answerQueue.skip")}</Text>
-    </Pressable> : null}
+    {!sent ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+      <Pressable testID="answer-queue-skip" accessibilityRole="button" disabled={skipDisabled}
+        accessibilityState={{ disabled: skipDisabled }} onPress={skip}
+        onLayout={event => onMeasured?.({ skipPx: event.nativeEvent.layout.height })}
+        style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
+        <Text style={{ ...body, color: tokens.foregroundMuted }}>{t("answerQueue.skip")}</Text>
+      </Pressable>
+      {onPickPrerequisite ? <Pressable testID="answer-queue-prerequisite-pick" accessibilityRole="button"
+        onPress={onPickPrerequisite} style={{ ...touch, alignSelf: "flex-start", flexShrink: 0 }}>
+        <Text style={{ ...body, color: tokens.accent }}>{t("answerQueue.prerequisitePick")}</Text>
+      </Pressable> : null}
+    </View> : null}
   </View>;
 }

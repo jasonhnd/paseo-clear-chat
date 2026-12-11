@@ -4,6 +4,15 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { answerTurnOutcomeSchema } from "../shared/answer-outcome";
 import type { DecisionRecord } from "../shared/decision-ledger";
+import {
+  DECISION_EXCLUSIONS_FILE,
+  DECISION_EXCLUSIONS_VERSION,
+  decisionExclusionEligible,
+  parseDecisionExclusions,
+  type DecisionExclusionEntry,
+  type DecisionExclusionResult,
+  type DecisionExclusionTable,
+} from "../shared/decision-exclusions";
 import { zoneDayKey, type HistoryMessageRow } from "./history-reader";
 
 /**
@@ -153,6 +162,11 @@ export interface DecisionMerge {
 
 export interface DecisionRead {
   decisions: DecisionRecord[];
+  /**
+   * Records the exclusion table names, still stored and restorable. The day read names its own
+   * day's excluded records so the person can put one back; every other reader uses `decisions`.
+   */
+  excluded: DecisionRecord[];
   cacheError: boolean;
   /** UTC months whose decision shard could not be read; the other months still answered. */
   failedMonths: string[];
@@ -319,10 +333,11 @@ export class HistoryArchive {
   }
 
   /**
-   * How many times this instance has written at least one changed decision to disk. Readers
-   * that cache an index of the decision ledger compare this number to their own copy instead
-   * of re-reading every month file; the archive is the only writer inside the daemon, so a
-   * changed number is exactly a changed ledger.
+   * How many times this instance has written a changed decision or a changed exclusion to disk.
+   * Readers that cache an index of the decision ledger compare this number to their own copy
+   * instead of re-reading every month file; the archive is the only writer inside the daemon,
+   * so a changed number is exactly a changed ledger (an exclusion changes what the ledger
+   * answers, so it bumps this too).
    */
   get decisionRevision(): number {
     return this.decisionsWritten;
@@ -442,6 +457,16 @@ export class HistoryArchive {
   }
 
   /**
+   * Exclude one decision key, or put it back. Writes only the exclusion table (never a
+   * decision, never a message) and bumps `decisionRevision` so every cached ledger copy
+   * re-reads with the new state. A record that does not exist, or cannot be excluded under
+   * the first version's rule, answers `reason` and writes nothing.
+   */
+  setDecisionExclusion(key: string, excluded: boolean): Promise<DecisionExclusionResult> {
+    return this.enqueue(() => this.setDecisionExclusionNow(key, excluded));
+  }
+
+  /**
    * The sweep's place, or null when none was written yet. Corrupt content is an empty place:
    * the sweep then starts over, which the decision key makes idempotent. A file that cannot be
    * read at all is reported, and the caller then leaves the hint on rather than claim it done.
@@ -538,15 +563,37 @@ export class HistoryArchive {
     });
   }
 
-  /** Stored decisions, optionally limited to those UTC months (a day answer needs one or two). */
+  /**
+   * Stored decisions, optionally limited to those UTC months (a day answer needs one or two).
+   *
+   * `decisions` is what counts: records whose key the exclusion table names are left out.
+   * `excluded` carries those same records inside the requested months, untouched, so the day
+   * view can name them and offer to put one back. The exclusion table is read here, once, and
+   * every decision reader (counts, week, search, recall, agents) is built on this method.
+   */
   readDecisions(months?: readonly string[]): Promise<DecisionRead> {
     return this.enqueue(async () => {
       const directory = historyArchiveDirectory(this.options.home);
       const store = await this.readDecisionStore(
         directory, { repair: false, corruptIsError: true }, months ? new Set(months) : undefined,
       );
+      const table = await this.readExclusionStore(directory);
+      // An unreadable table leaves every record unclassified. Answering the readable rows would
+      // present a possibly wrong count as fact; callers already treat `cacheError` as "could
+      // not read", never as "empty".
+      if (table.cacheError) {
+        return { decisions: [], excluded: [], cacheError: true, failedMonths: [] };
+      }
+      const excludedKeys = new Set(Object.keys(table.entries));
+      const decisions: DecisionRecord[] = [];
+      const excluded: DecisionRecord[] = [];
+      for (const record of store.records.values()) {
+        if (excludedKeys.has(record.key)) excluded.push(record);
+        else decisions.push(record);
+      }
       return {
-        decisions: [...store.records.values()],
+        decisions,
+        excluded,
         cacheError: store.cacheError,
         failedMonths: store.failedFiles
           .map(name => DECISION_MONTH_FILE.exec(name)?.[1])
@@ -658,6 +705,87 @@ export class HistoryArchive {
     } finally {
       await this.releaseLock(directory, lock.token);
     }
+  }
+
+  /**
+   * The one write of the exclusion table. It runs on the same queue and lock as every decision
+   * merge, so two writers can never interleave; the decision record and the table are read under
+   * that lock, so the record the exclusion is judged against is the one on disk and no other
+   * writer can change either between the check and the write.
+   */
+  private async setDecisionExclusionNow(key: string, excluded: boolean): Promise<DecisionExclusionResult> {
+    const directory = historyArchiveDirectory(this.options.home);
+    if (!(await this.ensureDirectory(directory))) {
+      return { key, excluded, changed: false, cacheError: true };
+    }
+    const lock = await this.acquireLock(directory);
+    if (lock === "busy" || lock === "error") return { key, excluded, changed: false, cacheError: true };
+    try {
+      // The record must exist. Decision shards that cannot be read leave the exclusion unproven,
+      // so the call answers a failed read rather than an empty ledger. Reading it inside the
+      // lock closes the window where another process merges a change chain or a card send
+      // between the eligibility check and the table write.
+      const decisions = await this.readDecisionStore(directory, { repair: false, corruptIsError: false });
+      if (decisions.cacheError) return { key, excluded, changed: false, cacheError: true };
+      const record = decisions.records.get(key);
+      if (!record) return { key, excluded, changed: false, reason: "not-found" };
+      if (excluded && !decisionExclusionEligible(record)) {
+        return { key, excluded, changed: false, reason: "not-eligible" };
+      }
+      const current = await this.readExclusionStore(directory);
+      // A damaged table is a real failed read, not an empty one. The file is left exactly where
+      // it is and the write is refused: rebuilding from an empty table would silently reactivate
+      // every earlier exclusion, and answering a restore as a success would leave the person
+      // believing the record is back in the count while its entry is gone. A retry after a repair
+      // loses nothing; a lost exclusion set cannot be reconstructed.
+      if (current.cacheError) return { key, excluded, changed: false, cacheError: true };
+      const entries = current.entries;
+      const present = Object.hasOwn(entries, key);
+      if (excluded === present) return { key, excluded, changed: false };
+      const next: DecisionExclusionTable = { ...entries };
+      if (excluded) next[key] = { excludedAt: this.clock() };
+      else delete next[key];
+      const payload = JSON.stringify({ version: DECISION_EXCLUSIONS_VERSION, exclusions: next });
+      if (!(await writeAtomic(this.writeText, directory, DECISION_EXCLUSIONS_FILE, payload))) {
+        return { key, excluded, changed: false, cacheError: true };
+      }
+      // An exclusion changes what the decision ledger answers, so cached ledger copies that
+      // compare this number must re-read exactly as they do after a decision write.
+      this.decisionsWritten += 1;
+      return { key, excluded, changed: true };
+    } finally {
+      await this.releaseLock(directory, lock.token);
+    }
+  }
+
+  private clock(): number {
+    try {
+      return this.options.now ? this.options.now() : Date.now();
+    } catch {
+      return Date.now();
+    }
+  }
+
+  /** The exclusion table, or a failed read when the file exists but cannot be trusted. */
+  private async readExclusionStore(
+    directory: string,
+  ): Promise<{ entries: DecisionExclusionTable; cacheError: boolean }> {
+    let raw: string;
+    try {
+      raw = await this.readText(join(directory, DECISION_EXCLUSIONS_FILE));
+    } catch (error) {
+      // A missing table means nothing is excluded; any other read failure is reported.
+      return { entries: {}, cacheError: (error as NodeJS.ErrnoException).code !== "ENOENT" };
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return { entries: {}, cacheError: true };
+    }
+    const table = parseDecisionExclusions(value);
+    if (!table) return { entries: {}, cacheError: true };
+    return { entries: table, cacheError: false };
   }
 
   private async readDecisionStore(

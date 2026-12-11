@@ -59,6 +59,16 @@ function receiptLabel(receipt: AnswerQueueReceipt, t: Translate, at: number): st
   return t("answerCard.receiptSent");
 }
 
+/**
+ * The status sentences that already name a clock time: the pickup sentence and a
+ * completed turn's summary. The row draws its own send time only when the sentence
+ * beside it does not, so one row never shows two times.
+ */
+function labelNamesTime(receipt: AnswerQueueReceipt): boolean {
+  if (receipt.phase === "picked-up") return true;
+  return receipt.phase === "outcome" && receipt.outcome?.kind === "completed";
+}
+
 function RecentAnswerRow({ entry, tokens, t, openAgent, serverId, intents }: {
   entry: RecentAnswer;
   tokens: ExtendedThemeTokens;
@@ -106,13 +116,16 @@ function RecentAnswerRow({ entry, tokens, t, openAgent, serverId, intents }: {
   // receipt withdraws "Sent" in the same case, so the row must not keep saying it.
   const staleSent = replaced && receipt?.phase === "sent";
   const label = receipt && receipt.statusVisible && !staleSent ? receiptLabel(receipt, t, at) : null;
+  // A sentence that already carries the time replaces the row's own send time; a bare
+  // Sent or quiet line keeps it. After a pickup sentence leaves, the send time returns.
+  const showSentTime = !(receipt !== null && label !== null && labelNamesTime(receipt));
   const muted = { color: tokens.foregroundMuted, fontSize: tokens.fs(13), fontFamily: tokens.fontUi };
   const action = { ...muted, color: tokens.accent };
   return <View testID="answer-queue-recent-row" style={{ gap: 2, paddingVertical: 4 }}>
     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
       <Text testID="answer-queue-recent-name" numberOfLines={1} style={{ flexShrink: 1, color: tokens.foreground, fontSize: tokens.fs(15), fontFamily: tokens.fontUi }}>{title}</Text>
       {label !== null ? <Text testID="answer-queue-recent-status" accessibilityLiveRegion="polite" style={muted}>{label}</Text> : null}
-      <Text testID="answer-queue-recent-time" style={muted}>{formatReceiptTime(sentAt)}</Text>
+      {showSentTime ? <Text testID="answer-queue-recent-time" style={muted}>{formatReceiptTime(sentAt)}</Text> : null}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginLeft: "auto" }}>
         {canChange ? <Pressable testID="answer-queue-recent-change" accessibilityRole="button"
           onPress={() => { void (async () => {
