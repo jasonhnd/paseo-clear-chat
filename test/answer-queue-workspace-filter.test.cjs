@@ -189,7 +189,7 @@ test("sending a card lowers its workspace count and advances inside the workspac
   t.mock.timers.tick(1_500);
   await q.settle();
   assert.equal(q.text("answer-queue-filter-workspace-wks-a"), "Alpha 0");
-  assert.equal(q.text("answer-queue-workspace-empty"), "Alpha has nothing waiting.");
+  assert.equal(q.text("answer-queue-workspace-empty"), "Alpha: no question in this check.");
   q.press("answer-queue-see-all");
   await q.settle();
   assert.deepEqual(q.rowTitles(), ["b1 conversation"]);

@@ -149,6 +149,11 @@ export const historyDecisionSchema = z.object({
   optionText: z.string().nullable(),
   note: z.string().nullable(),
   source: z.enum(["card", "typed"]),
+  /**
+   * The ledger keyed this record by a host message id, not only by its instant. The first
+   * version offers "not a decision" only for such a record; absent on an older daemon's answer.
+   */
+  identified: z.literal(true).optional(),
   /** The ledger has a card-send ID, not just text shaped like a card answer. */
   cardSent: z.literal(true).optional(),
   outcome: decisionOutcomeSchema.optional().catch(undefined),
@@ -182,6 +187,12 @@ export const historyDayResultSchema = z.object({
    * predates the decision ledger still answers.
    */
   decisions: z.array(historyDecisionSchema).optional(),
+  /**
+   * The day's records the person marked "not a decision", newest first. They are left out of
+   * `decisions` and of every count and export; the day view names them so one can be restored.
+   * Optional: an older daemon never answers it, and the card then draws no excluded section.
+   */
+  excludedDecisions: z.array(historyDecisionSchema).optional(),
   /** True when the conversation directory hit its page limit before the last page. */
   directoryPartial: z.boolean(),
   /** Rows from sessions this fast read did not complete (Hermes deleted or could not read them). */

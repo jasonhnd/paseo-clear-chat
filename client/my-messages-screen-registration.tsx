@@ -4,6 +4,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ANSWER_QUEUE_SCREEN_ID } from "../shared/answer-queue";
 import { historyDayRpc, historyDaysRpc } from "../shared/history-rpc";
 import { historySearchRpc } from "../shared/history-search";
+import { decisionExclusionsSetRpc } from "../shared/decision-exclusions";
 import { PRESENTATION_SETTINGS_SCREEN_ID } from "../shared/settings";
 import { historyUnansweredRpc } from "../shared/unanswered-questions";
 import { createHistorySource } from "./history-source";
@@ -56,9 +57,11 @@ export function registerMyMessagesScreen(
     const day = useRpc(historyDayRpc);
     const search = useRpc(historySearchRpc);
     const unanswered = useRpc(historyUnansweredRpc);
+    // The one write of the day view: "not a decision". A host without it keeps every read.
+    const exclusions = useRpc(decisionExclusionsSetRpc);
     const history = React.useMemo(
-      () => createHistorySource({ days, day, search, unanswered }),
-      [days, day, search, unanswered],
+      () => createHistorySource({ days, day, search, unanswered, exclusions }),
+      [days, day, search, unanswered, exclusions],
     );
     return <MyMessagesScreen {...props} feed={feed} calendarFeed={calendarFeed} history={history}
       composerHost={client} openAnswerQueue={openAnswerQueue} openApprovalSettings={openApprovalSettings} focusedWorkspace={focusedWorkspace} />;

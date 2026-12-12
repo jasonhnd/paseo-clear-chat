@@ -47,6 +47,14 @@ export interface CalendarDetailSnapshot {
   /** The day's answer carried a `decisions` list at all. */
   decisionsKnown: boolean;
   /**
+   * The day's records the person marked "not a decision". They are out of `decisions` and out
+   * of every count; the list names them so one can be restored. Empty when the host did not
+   * send the field; `excludedKnown` tells the two apart.
+   */
+  excludedDecisions: readonly HistoryDecision[];
+  /** The day's answer carried an `excludedDecisions` list at all. */
+  excludedKnown: boolean;
+  /**
    * Messages the day's count already includes that this answer cannot list, because the
    * archive kept only their count. They are a multiset: a timeline row that matches one of
    * them by conversation and instant may be that message rather than a new one, and only as
@@ -228,6 +236,7 @@ interface DaySettlement {
 function emptyDetail(day: DayKey): CalendarDetailSnapshot {
   return {
     day, status: "reading", rows: [], decisions: [], decisionsKnown: false,
+    excludedDecisions: [], excludedKnown: false,
     countedRows: [], countedKnown: false,
     conversations: 0, progress: null,
     partial: [], failed: [], unavailable: [], fromTimeline: false, fromRpc: false,
@@ -608,6 +617,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     let countedKnown = false;
     let decisions: HistoryDecision[] = [];
     let decisionsKnown = false;
+    let excludedDecisions: HistoryDecision[] = [];
+    let excludedKnown = false;
     let fromRpc = false;
     let fromTimeline = false;
     let notices = session.snapshot.notices;
@@ -637,6 +648,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       // An earlier host answers without the field; the day then has no decisions it can name,
       // and the toggle says so instead of calling the day empty.
       decisionsKnown = result.decisions !== undefined;
+      excludedDecisions = [...(result.excludedDecisions ?? [])];
+      excludedKnown = result.excludedDecisions !== undefined;
       // A failed archive shard leaves the identity list short, so it is not a complete answer
       // about which messages the day counted without text.
       countedKnown = result.counted !== undefined && !archiveError;
@@ -656,6 +669,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         notices,
         detail: {
           ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown, decisions, decisionsKnown,
+          excludedDecisions, excludedKnown,
           conversations: countConversations(rpcRows), fromRpc, rpcRows: rpcRows.length,
           directoryPartial, archiveError,
         },
@@ -666,6 +680,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         && countedKnown && !directoryPartial) {
         const ready: CalendarDetailSnapshot = {
           ...emptyDetail(day), status: "ready", fromRpc, countedKnown, rpcRows: 0, decisions, decisionsKnown,
+          excludedDecisions, excludedKnown,
           // A day with no rows can still hold count-only records; the filter and the
           // empty answer both need to know which conversation they belong to. No row was
           // read at all, so each of them is certainly without text on screen.
@@ -687,7 +702,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     } catch {
       const failed: CalendarDetailSnapshot = {
         ...emptyDetail(day), status: rpcRows.length ? "ready" : "error", rows: rpcRows,
-        countedRows, countedKnown, decisions, decisionsKnown,
+        countedRows, countedKnown, decisions, decisionsKnown, excludedDecisions, excludedKnown,
         conversations: countConversations(rpcRows), fromTimeline, fromRpc,
         rpcRows: rpcRows.length, directoryFailed: true, directoryPartial, archiveError,
         unreconciled: fromRpc && !countedKnown,
@@ -706,6 +721,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       && (mode === "all" || slowIds.has(conversation.id)));
     const detail: CalendarDetailSnapshot = {
       ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown, decisions, decisionsKnown,
+      excludedDecisions, excludedKnown,
       conversations: countConversations(rpcRows),
       progress: candidates.length ? { done: 0, total: candidates.length } : null,
       fromTimeline, fromRpc, rpcRows: rpcRows.length, directoryPartial, archiveError,

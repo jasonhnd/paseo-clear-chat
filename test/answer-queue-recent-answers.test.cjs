@@ -3,6 +3,9 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
 const NOW = Date.UTC(2026, 0, 4, 12);
+const timeOf = at => { const date = new Date(at); return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`; };
+const timesIn = value => (value.match(/\b\d{2}:\d{2}\b/g) ?? []).length;
+const pickedUpSentence = { en: /^Picked up at \d{2}:\d{2}$/, ja: /^受け取りました · \d{2}:\d{2}$/, "zh-CN": /^已接上 · \d{2}:\d{2}$/ };
 const reply = "1) Which plan?\nA. Ship\nB. Wait\n\nRecommended: A";
 const entry = (type, text, at) => ({ timestamp: new Date(at).toISOString(), item: { type, text } });
 const page = (id, askedAt) => ({ agentId: id, agent: { id, status: "idle", lastUserMessageAt: null }, entries: [entry("assistant_message", reply, askedAt)] });
@@ -30,6 +33,7 @@ function fixture(t, options = {}) {
   const gateQueue = [];
   const h = createToolHarness("ios", {
     width: 325,
+    locale: options.locale,
     agents,
     paseo: { agents: { ref(ref) {
       const id = typeof ref === "string" ? ref : ref.id;
@@ -169,10 +173,18 @@ test("an agent that starts working says Picked up and the sentence goes after te
   assert.ok(picked, "a pickup replaces Sent for that row");
   assert.match(q.h.text(picked), /^Picked up at \d{2}:\d{2}$/);
 
+  const sent = q.session.getOptionSessionAt(spec.id, spec.askedAt);
+  assert.equal(timesIn(q.h.text(q.one("answer-queue-recent-row"))), 1,
+    "the pickup sentence is the row's only clock time");
+  assert.equal(q.one("answer-queue-recent-time"), undefined,
+    "the send time is not drawn beside the pickup sentence");
+
   t.mock.timers.tick(10_000);
   await q.settle();
   assert.equal(q.all("answer-queue-recent-row").length, 1, "the row itself stays");
   assert.equal(q.one("answer-queue-recent-status"), undefined, "the pickup sentence is withdrawn");
+  assert.equal(q.h.text(q.one("answer-queue-recent-time")), timeOf(sent.sentAt),
+    "the send time comes back after the pickup sentence leaves");
 });
 
 test("ten minutes without a signal says there was no new activity", async t => {
@@ -737,4 +749,73 @@ test("the recent-answer row starts its next edit from the confirmed change", asy
   assert.ok(q.one("answer-queue-recent-card"));
   assert.equal(q.one("option-row-B").props.accessibilityState.selected, true);
   assert.equal(q.one("option-row-A").props.accessibilityState.selected, false);
+});
+
+test("a pickup in the next minute does not keep the earlier send time beside it", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 0, 4, 12, 0, 50) });
+  const [spec] = specs(1);
+  const q = fixture(t, { specs: [spec] });
+  await q.settle();
+  await q.answerCurrent();
+  const sent = q.session.getOptionSessionAt(spec.id, spec.askedAt).sentAt;
+
+  q.agents[spec.id].lastActivityAt = new Date(sent + 20_000).toISOString();
+  q.agents[spec.id].status = "running";
+  await q.settle();
+  const row = q.h.text(q.one("answer-queue-recent-row"));
+  assert.match(row, /Picked up at \d{2}:\d{2}/, "the row carries the pickup time");
+  assert.equal(timesIn(row), 1, "only the later pickup time is on the row");
+  assert.ok(!row.includes(timeOf(sent)), `the earlier send time ${timeOf(sent)} is not repeated`);
+
+  // The pickup is 20 s after the send, so its ten seconds end 30 s after the send.
+  t.mock.timers.tick(30_000);
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-recent-time")), timeOf(sent),
+    "after the pickup sentence leaves, the row keeps the send time");
+});
+
+for (const [locale, pattern] of Object.entries(pickedUpSentence)) {
+  test(`${locale}: the pickup row names its clock time once`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+    const [spec] = specs(1);
+    const q = fixture(t, { specs: [spec], locale });
+    await q.settle();
+    await q.answerCurrent();
+
+    q.agents[spec.id].status = "running";
+    await q.settle();
+    const status = q.one("answer-queue-recent-status");
+    assert.ok(status, "the row carries a pickup sentence");
+    assert.match(q.h.text(status), pattern);
+    assert.equal(timesIn(q.h.text(q.one("answer-queue-recent-row"))), 1,
+      "the whole row names one time in this language");
+
+    t.mock.timers.tick(10_000);
+    await q.settle();
+    assert.equal(q.one("answer-queue-recent-status"), undefined);
+    assert.match(q.h.text(q.one("answer-queue-recent-time")), /^\d{2}:\d{2}$/);
+  });
+}
+
+test("a completed turn's summary does not add a second time to the row", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const [spec] = specs(1);
+  const q = fixture(t, { specs: [spec] });
+  await q.settle();
+  await q.answerCurrent();
+  const sent = q.session.getOptionSessionAt(spec.id, spec.askedAt);
+
+  q.receipt.observeQueueAnswerReceipt({
+    agentId: spec.id, at: spec.askedAt, sendState: "sent", sentAt: sent.sentAt,
+    status: "idle", lastActivityAt: null,
+    outcome: { turnId: "turn-1", kind: "completed", at: sent.sentAt + 120_000, files: 2, commands: 3, failed: 1, failedCommands: 1 },
+  });
+  await q.settle();
+  const status = q.one("answer-queue-recent-status");
+  assert.ok(status, "the row carries the turn summary");
+  assert.match(q.h.text(status), /^Done \d{2}:\d{2} · 2 files · 3 commands \(1 failed\)$/);
+  assert.equal(timesIn(q.h.text(q.one("answer-queue-recent-row"))), 1,
+    "the summary's time is the only time on the row");
+  assert.equal(q.one("answer-queue-recent-time"), undefined,
+    "the separate send time is not drawn beside the summary");
 });

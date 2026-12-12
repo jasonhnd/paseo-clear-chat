@@ -674,7 +674,7 @@ test("a recheck uses the recent scan's per-read cap and leaves a timed-out targe
   await flush();
   assert.deepEqual(paseo.reads.map(read => read.id), ["retry"]);
   const answer = await clock.drive(pending);
-  assert.deepEqual(answer.unchecked, [{ agentId: "retry", title: "retry" }]);
+  assert.deepEqual(answer.unchecked, [{ agentId: "retry", title: "retry", workspaceId: null }]);
   assert.equal(answer.readMs, rules.UNANSWERED_READ_CAP_MS);
   release(tail([]));
   await flush();

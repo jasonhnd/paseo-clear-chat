@@ -1,6 +1,7 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { decisionAnswerLabel, decisionLetterLabel, formatDecisionCopy } from "../../shared/decision-ledger";
+import { canExcludeDecision } from "../../shared/decision-exclusions";
 import type { HistoryDecision } from "../../shared/history-rpc";
 import type { Translate } from "../translation";
 import { plainCardText } from "./inline-card-markdown";
@@ -31,6 +32,12 @@ export interface DecisionCardProps {
   /** Absent when the host has no navigation; the body then copies instead. */
   onOpen?: () => void;
   onCopy(text: string): void;
+  /**
+   * Exclude this record from the decision ledger. Absent when the host has no exclusion method
+   * or this record cannot be excluded (no host message id, a card send, or a change chain).
+   * True means the write landed; false keeps the row and shows a retry line.
+   */
+  onExclude?: () => Promise<boolean>;
   untitled: string;
 }
 
@@ -70,9 +77,12 @@ function outcomeLine(outcome: HistoryDecision["outcome"], t: Translate): { text:
 }
 
 export function DecisionCard({
-  decision, day, time, tokens, t, locale, compact, onOpen, onCopy, untitled,
+  decision, day, time, tokens, t, locale, compact, onOpen, onCopy, onExclude, untitled,
 }: DecisionCardProps) {
   const [expanded, setExpanded] = React.useState(false);
+  const [confirming, setConfirming] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
   const title = decision.title?.trim() ? decision.title : untitled;
@@ -82,6 +92,8 @@ export function DecisionCard({
   const answer = decisionAnswerLabel(decision);
   const letters = decisionLetterLabel(decision);
   const outcome = outcomeLine(decision.outcome, t);
+  const excludeAvailable = onExclude !== undefined && canExcludeDecision(decision);
+  const sourceText = (decision.text ?? "").replace(/\s+/g, " ").trim();
   // A change names the answer it replaced; the replaced answer names the change. Both stay
   // visible, so the week list can show only the last answer without erasing the first. The
   // weekday is the change's own day, as the design writes it (`changed from B · Tue`).
@@ -179,6 +191,17 @@ export function DecisionCard({
             <Text style={muted}>{expanded ? t("myMessages.decisions.collapse") : t("myMessages.decisions.expand")}</Text>
           </Pressable>
         ) : null}
+        {excludeAvailable ? (
+          <Pressable
+            testID="my-messages-decision-exclude"
+            accessibilityRole="button"
+            accessibilityLabel={t("myMessages.decisions.excludeAction")}
+            onPress={() => { setConfirming(true); setFailed(false); }}
+            style={{ paddingVertical: 4, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: tokens.border }}
+          >
+            <Text style={muted}>{t("myMessages.decisions.excludeAction")}</Text>
+          </Pressable>
+        ) : null}
         <Pressable
           testID="my-messages-decision-copy"
           accessibilityRole="button"
@@ -188,6 +211,142 @@ export function DecisionCard({
           <Text style={muted}>{t("myMessages.copy")}</Text>
         </Pressable>
       </View>
+      {confirming && excludeAvailable ? (
+        <View
+          testID="my-messages-decision-exclude-confirm"
+          style={{
+            gap: 6, padding: 8, borderRadius: 8, borderWidth: 1,
+            borderColor: tokens.border, backgroundColor: tokens.surface0,
+          }}
+        >
+          <Text style={{ ...body, fontSize: tokens.fs(13), fontWeight: "600" }}>
+            {t("myMessages.decisions.excludeConfirmTitle")}
+          </Text>
+          <Text style={muted}>{t("myMessages.decisions.excludeConfirmBody")}</Text>
+          <Text testID="my-messages-decision-exclude-source" style={muted}>
+            {t("myMessages.decisions.excludeConfirmSource", { text: sourceText })}
+          </Text>
+          <Text style={muted}>
+            {t("myMessages.decisions.excludeConfirmQuestion", { question: decision.question, answer })}
+          </Text>
+          {!decision.unmatched ? (
+            <Text style={muted}>
+              {t("myMessages.decisions.excludeConfirmOption", { letter: letters, text: option })}
+            </Text>
+          ) : null}
+          {failed ? (
+            <Text testID="my-messages-decision-exclude-failed" style={{ ...muted, color: tokens.warning }}>
+              {t("myMessages.decisions.excludeFailed")}
+            </Text>
+          ) : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <Pressable
+              testID="my-messages-decision-exclude-apply"
+              accessibilityRole="button"
+              accessibilityState={{ disabled: busy }}
+              disabled={busy}
+              onPress={async () => {
+                if (busy || onExclude === undefined) return;
+                setBusy(true);
+                const saved = await onExclude();
+                setBusy(false);
+                if (!saved) setFailed(true);
+              }}
+              style={{ paddingVertical: 6, paddingHorizontal: 10, borderRadius: 6, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accentBg }}
+            >
+              <Text style={{ ...muted, color: tokens.foreground }}>{t("myMessages.decisions.excludeConfirm")}</Text>
+            </Pressable>
+            <Pressable
+              testID="my-messages-decision-exclude-cancel"
+              accessibilityRole="button"
+              onPress={() => { setConfirming(false); setFailed(false); }}
+              style={{ paddingVertical: 6, paddingHorizontal: 10, borderRadius: 6, borderWidth: 1, borderColor: tokens.border }}
+            >
+              <Text style={muted}>{t("myMessages.decisions.excludeCancel")}</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * One record the person marked "not a decision", shown under the day with a restore control.
+ *
+ * The row is the same answer the active list would show, plus the original message it was read
+ * from: that sentence is what the decision was taken to mean, so it stays visible beside the
+ * restore action. Restoring removes the exclusion only; it sends nothing and rewrites no
+ * decision.
+ */
+export interface ExcludedDecisionCardProps {
+  decision: HistoryDecision;
+  time: string;
+  tokens: ExtendedThemeTokens;
+  t: Translate;
+  compact: boolean;
+  onRestore(): Promise<boolean>;
+}
+
+export function ExcludedDecisionCard({ decision, time, tokens, t, compact, onRestore }: ExcludedDecisionCardProps) {
+  const [busy, setBusy] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
+  const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
+  const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
+  const questionTitle = plainCardText(decision.questionTitle ?? "").trim();
+  const sourceText = (decision.text ?? "").replace(/\s+/g, " ").trim();
+  return (
+    <View
+      testID="my-messages-decision-excluded-card"
+      style={{
+        paddingVertical: 8,
+        paddingHorizontal: compact ? 8 : 10,
+        borderRadius: 8,
+        backgroundColor: tokens.surface1,
+        gap: 4,
+        borderWidth: 1,
+        borderColor: tokens.borderSubtle,
+        opacity: 0.85,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+        <Text testID="my-messages-decision-excluded-hint" style={muted}>{t("myMessages.decisions.excludedHint")}</Text>
+        <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>{time}</Text>
+      </View>
+      {questionTitle ? (
+        <Text style={{ ...body, fontSize: tokens.fs(13) }} numberOfLines={2}>{questionTitle}</Text>
+      ) : null}
+      <Text style={body} numberOfLines={2}>
+        {decision.unmatched
+          ? (decision.ambiguousQuestions
+            ? t("myMessages.decisions.ambiguous", { answer: decisionLetterLabel(decision), count: decision.ambiguousQuestions })
+            : t("myMessages.decisions.unmatched", { answer: decisionAnswerLabel(decision) }))
+          : t("myMessages.decisions.choice", { letter: decisionLetterLabel(decision), text: decision.optionText ?? "" })}
+      </Text>
+      <Text testID="my-messages-decision-excluded-source" style={muted}>
+        {t("myMessages.decisions.excludeConfirmSource", { text: sourceText })}
+      </Text>
+      {failed ? (
+        <Text testID="my-messages-decision-restore-failed" style={{ ...muted, color: tokens.warning }}>
+          {t("myMessages.decisions.restoreFailed")}
+        </Text>
+      ) : null}
+      <Pressable
+        testID="my-messages-decision-restore"
+        accessibilityRole="button"
+        accessibilityState={{ disabled: busy }}
+        disabled={busy}
+        onPress={async () => {
+          if (busy) return;
+          setBusy(true);
+          const saved = await onRestore();
+          setBusy(false);
+          if (!saved) setFailed(true);
+        }}
+        style={{ alignSelf: "flex-start", paddingVertical: 4, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: tokens.border }}
+      >
+        <Text style={muted}>{t("myMessages.decisions.restoreAction")}</Text>
+      </Pressable>
     </View>
   );
 }

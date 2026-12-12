@@ -984,7 +984,8 @@ export async function scanUnansweredQuestions(
     const outcome = outcomes.get(conversation.id);
     if (!outcome || !outcome.checked) {
       // A read that failed, hit its cap, or was never attempted before the deadline.
-      unchecked.push({ agentId: conversation.id, title: conversation.title ?? null });
+      unchecked.push({ agentId: conversation.id, title: conversation.title ?? null,
+        workspaceId: conversation.workspaceId ?? null });
       continue;
     }
     checkedConversations.push(conversation.id);
@@ -1067,7 +1068,11 @@ export function registerUnansweredQuestions(
       const fresh = input?.fresh === true;
       const recheckAgentIds = input?.recheckAgentIds;
       const rechecking = recheckAgentIds !== undefined;
-      const queue = !rechecking && input?.queue === true;
+      // The queue's scoped recheck keeps queue mode: a plain `recheckAgentIds` call turns
+      // queue mode off, so the queue asks with its own field instead.
+      const queueRecheckIds = rechecking ? undefined : input?.queueRecheckAgentIds;
+      const queueRechecking = queueRecheckIds !== undefined;
+      const queue = !rechecking && (input?.queue === true || queueRechecking);
       if (useCache && !fresh && !queue && !rechecking) {
         const cached = answerCache.get(context.paseo);
         if (cached && now() - cached.at <= UNANSWERED_ANSWER_REUSE_MS) return cached.result;
@@ -1084,7 +1089,7 @@ export function registerUnansweredQuestions(
         knownApprovalIds: input?.knownApprovalIds,
         queue,
         queueUnchecked: input?.queueUnchecked,
-        recheckAgentIds,
+        recheckAgentIds: queueRechecking ? queueRecheckIds : recheckAgentIds,
       });
       // The older notification hash remains internal; the queue checks exact reply text.
       const result: UnansweredQuestionsResult = {
