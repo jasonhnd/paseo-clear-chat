@@ -788,3 +788,251 @@ test("an answer older than the last one is ignored", async () => {
   assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["c"]);
   store.stop();
 });
+
+// ---------------------------------------------------------------------------
+// An archive-state flip on the agent stream rescans at once, so a conversation
+// restored on this page comes back without a reload.
+// ---------------------------------------------------------------------------
+
+test("unarchiving an agent rescans once and restores its row on the same page", async () => {
+  let rows = [];
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT(rows);
+    },
+    agents: {
+      list: async () => ({
+        entries: [
+          { agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" } },
+          { agent: { id: "bg", workspaceId: "w1", status: "idle", background: true, archivedAt: "2026-01-01T00:00:00.000Z" } },
+        ],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+  assert.deepEqual(store.getSnapshot().rows, []);
+
+  // An ordinary update that keeps the agent archived spends no scan.
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-02T00:00:00.000Z" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "still archived is not a change");
+
+  // Same status, same page: clearing the archive mark alone brings the row back.
+  rows = [ROW("a")];
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  assert.equal(seen.length, 1, "the rescan shares the turn-end delay");
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "unarchiving spends exactly one rescan");
+  assert.equal(seen[1].fresh, true, "the rescan re-lists the directory");
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"]);
+  assert.equal(
+    badges.countUnansweredQuestions(store.getSnapshot().rows, store.getSnapshot().workspaces, store.getSnapshot().permissions).total,
+    1,
+    "the count a badge would show is restored",
+  );
+
+  // Repeated updates that keep the agent unarchived do not rescan again.
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "staying unarchived is not a change");
+
+  // A background helper leaving the archive spends no scan either.
+  handler({ kind: "upsert", agent: { id: "bg", workspaceId: "w1", status: "idle", background: true, archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "a background helper's archive state never scans");
+  store.stop();
+});
+
+test("archiving an agent rescans once and drops its row on the same page", async () => {
+  let rows = [ROW("a")];
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT(rows);
+    },
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } }],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"]);
+
+  rows = [];
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "archiving spends exactly one rescan");
+  assert.equal(seen[1].fresh, true, "the rescan re-lists the directory");
+  assert.deepEqual(store.getSnapshot().rows, [], "the archived conversation leaves the count at once");
+  store.stop();
+});
+
+test("an archive flip first seen on the stream is the baseline, not a change", async () => {
+  let rows = [];
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT(rows);
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  // First sight of an already unarchived agent: no flip has happened on this page.
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "first sight is not a flip");
+
+  rows = [ROW("a")];
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "the flip after first sight does rescan");
+  store.stop();
+});
+
+test("an agent first seen archived on the stream rescans when unarchived", async () => {
+  let rows = [];
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT(rows);
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "first sight archived is not a flip");
+
+  rows = [ROW("a")];
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "leaving the archive rescans");
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"]);
+  store.stop();
+});
+
+test("unarchiving while the page is hidden waits, then scans once when visible", async () => {
+  let visible = false;
+  let rows = [];
+  let handler = null;
+  const visibility = new Set();
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT(rows);
+    },
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" } }],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+    isDocumentVisible: () => visible,
+    subscribeVisibility(listener) {
+      visibility.add(listener);
+      return () => visibility.delete(listener);
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  rows = [ROW("a")];
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "a hidden page must not scan on an archive flip");
+
+  visible = true;
+  for (const listener of visibility) listener();
+  await store.idle();
+  assert.equal(seen.length, 2, "the deferred flip scan runs once when the page is visible");
+  assert.equal(seen[1].fresh, true, "the catch-up scan re-lists the directory");
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"]);
+  store.stop();
+});
+
+test("a directory read that lagged a flip does not resurrect it on the next update", async () => {
+  let rows = [];
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT(rows);
+    },
+    agents: {
+      // The listing keeps reporting the pre-flip archive state; the stream has moved on.
+      list: async () => ({
+        entries: [{ agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" } }],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  rows = [ROW("a")];
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "leaving the archive rescans once");
+
+  // The rescan's own directory read still says archived; the next ordinary update
+  // must not read that lag as a second flip.
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "a lagging directory read spends no second scan");
+  store.stop();
+});
