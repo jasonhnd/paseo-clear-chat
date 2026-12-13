@@ -45,6 +45,24 @@ const replySnoozeSchema = z.union([
  */
 const replySnoozeListSchema = z.array(replySnoozeSchema).transform(entries => entries.slice(-100));
 
+const replyDelaySchema = z.object({
+  agentId: z.string().min(1),
+  replyFingerprint: z.string().min(1),
+  lastUserMessageAt: z.number().finite().nullable(),
+  until: z.number().finite().positive(),
+});
+
+export type QuestionNudgeReplyDelay = z.output<typeof replyDelaySchema>;
+
+export const questionNudgeReplyDelaysSchema = z.array(z.unknown()).transform(entries => {
+  const delays: QuestionNudgeReplyDelay[] = [];
+  for (const entry of entries) {
+    const parsed = replyDelaySchema.safeParse(entry);
+    if (parsed.success) delays.push(parsed.data);
+  }
+  return delays;
+}).catch(() => []);
+
 /**
  * The Answer queue's skip and seen marks: the newest 200 hashes are kept, and a longer
  * document (a hand-edited file, or a writer that did not trim) is truncated on read rather
@@ -123,6 +141,8 @@ export const preferenceOverridesSchema = z.object({
   /** Replies muted for the rest of one local day, keyed by conversation and reply identity.
    *  The newest 100 are kept; a longer document is truncated on read, not rejected. */
   questionNudgeReplySnoozes: replySnoozeListSchema.optional(),
+  /** Absolute deadlines for the reminder of one stable reply. */
+  questionNudgeReplyDelays: questionNudgeReplyDelaysSchema.optional(),
   showJumpChips: z.boolean().optional(),
   keepItemLineBreaks: z.boolean().optional(),
   dismissedOptionReplies: z.array(z.object({ agentId: z.string(), at: z.number().finite() })).max(100).optional(),

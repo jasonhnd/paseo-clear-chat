@@ -7,6 +7,7 @@ const { createTsModules } = require("./helpers/ts-modules.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
+const rules = tsModules.load(join(repositoryRoot, "shared/question-notifications.ts"));
 const server = tsModules.load(join(repositoryRoot, "server/question-notifications.ts"));
 const unanswered = tsModules.load(join(repositoryRoot, "server/unanswered-questions.ts"));
 const localDay = tsModules.load(join(repositoryRoot, "shared/local-day.ts"));
@@ -215,7 +216,7 @@ test("nudge: two waiting conversations merge into one reminder naming the longes
   assert.equal((await instance.runOnce()).status, "sent");
   assert.equal(sent.length, 2, "one reminder covers both conversations");
   assert.equal(sent[1].open.params.agentId, "agent-a", "the tap highlights the longest wait in the queue");
-  assert.equal(sent[1].body, "Still 2 conversations waiting · longest 35 min · Deploy now? · A Yes · B No");
+  assert.equal(sent[1].body, "Still 2 conversations waiting · longest 35 min in “agent-a” · Deploy now? · A Yes · B No");
 
   when.advance(MINUTE);
   await instance.runOnce();
@@ -693,3 +694,169 @@ test("nudge: an ACP replay that restamps the page does not restart the reminder 
   assert.equal(due.sent.length, 1, "the reminder follows the plugin's own first-send instant");
   assert.match(due.sent[0].key, /^n1:/);
 });
+
+for (const quiet of [false, true]) {
+  test(`timed snooze holds a reply across midnight${quiet ? " and respects quiet hours" : ""}`, async t => {
+    const file = temporaryStateFile(t);
+    const firstAt = localAt(0, 22, 0);
+    const until = localAt(1, 1, 0);
+    const when = clock(firstAt);
+    const userAt = firstAt - 2 * MINUTE;
+    const entries = [conversation("agent-a", { lastUserMessageAt: new Date(userAt).toISOString() })];
+    const pages = new Map([["agent-a", tail([assistantRow(SINGLE, firstAt - MINUTE)])]]);
+    let delays = [];
+    const { instance, sent } = service(fakePaseo(entries, pages), {
+      now: when.now,
+      startedAt: firstAt - HOUR,
+      stateFile: file,
+      readSettings: async () => server.questionNotificationSettings({
+        questionNudgeAfter2Hours: true,
+        questionNudgeReplyDelays: delays,
+        ...(quiet ? { questionNudgeQuietStart: "22:15", questionNudgeQuietEnd: "02:00" } : {}),
+      }),
+    });
+    await instance.runOnce();
+    await instance.flushState();
+    assert.equal(sent.length, 1);
+    const { agentId, replyFingerprint, lastUserMessageAt } = JSON.parse(fs.readFileSync(file, "utf8")).replies[0];
+    assert.ok(replyFingerprint);
+    delays = [{ agentId, replyFingerprint, lastUserMessageAt, until }];
+    when.set(until - 1);
+    await instance.runOnce();
+    assert.equal(sent.length, 1, "the same reply is held past midnight, until the absolute cutoff");
+    when.set(until);
+    await instance.runOnce();
+    if (quiet) {
+      assert.equal(sent.length, 1, "expiry does not override quiet hours");
+      when.set(localAt(1, 2, 0));
+      await instance.runOnce();
+    }
+    assert.equal(sent.length, 2, "one escalation is sent when scans can resume");
+    assert.match(sent[1].key, /^n2:/);
+    when.advance(MINUTE);
+    await instance.runOnce();
+    assert.equal(sent.length, 2, "no already-sent or lower reminder is replayed");
+  });
+}
+
+test("timed snooze leaves a new question's first notification and reminder eligible", async t => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const userAt = START + 5 * MINUTE;
+  const entries = [conversation("agent-a", { lastUserMessageAt: new Date(userAt).toISOString() })];
+  const pages = new Map([["agent-a", tail([assistantRow(SINGLE, userAt)])]]);
+  let delays = [];
+  const { instance, sent } = service(fakePaseo(entries, pages), {
+    now: when.now, stateFile: file,
+    readSettings: async () => server.questionNotificationSettings({ questionNudgeReplyDelays: delays }),
+  });
+  await instance.runOnce();
+  await instance.flushState();
+  assert.equal(sent.length, 1);
+  const { agentId, replyFingerprint, lastUserMessageAt } = JSON.parse(fs.readFileSync(file, "utf8")).replies[0];
+  delays = [{ agentId, replyFingerprint, lastUserMessageAt, until: when.value + HOUR }];
+  when.advance(30 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 1, "the old reply's due reminder is held");
+  const answeredAt = when.value + MINUTE;
+  const askedAt = answeredAt + MINUTE;
+  Object.assign(entries[0].agent, { lastUserMessageAt: new Date(answeredAt).toISOString(), updatedAt: new Date(askedAt).toISOString() });
+  pages.set(agentId, tail([assistantRow(SINGLE, userAt), userRow("1A", answeredAt), assistantRow(TWO, askedAt)]));
+  unanswered.clearUnansweredCache();
+  when.set(askedAt);
+  await instance.runOnce({ freshDirectory: true });
+  assert.equal(sent.length, 2, "first notification for the new reply goes out immediately");
+  when.advance(30 * MINUTE);
+  await instance.runOnce();
+  assert.equal(sent.length, 3, "the new reply also gets its own reminder");
+});
+
+test("batch reminder bodies name the longest-waiting conversation in every language", () => {
+  const oldest = { agentId: "agent-a", title: "Nightly build", projectName: "Shop", questionCount: 1 };
+  const newest = { ...oldest, agentId: "agent-b", title: "Release notes" };
+  for (const [language, title, body, fallback] of [
+    ["en", "Still waiting for an answer", "Still 2 conversations waiting · longest 40 min in “Nightly build”", "a conversation"],
+    ["zh-CN", "还在等你回答", "还有 2 个对话在等 · 最久等了 40 分钟的是『Nightly build』", "一个对话"],
+    ["ja", "まだ回答を待っています", "まだ 2 件の会話が回答待ちです · 最長 40 分は「Nightly build」", "ある会話"],
+  ]) {
+    assert.deepEqual(rules.formatQuestionReminder([oldest, newest], language, 1, 40 * MINUTE), {
+      title, body, agentId: oldest.agentId,
+    });
+    assert.equal(rules.formatQuestionReminder([{ ...oldest, title: " " }, newest], language, 1, 40 * MINUTE).body,
+      body.replace("Nightly build", fallback));
+  }
+  assert.equal(rules.formatQuestionReminder([oldest], "en", 1, 40 * MINUTE).body,
+    "“Nightly build” · 1 question · waiting 40 min");
+});
+
+
+test("an already delayed reply still gets its first notification and holds its own reminder", async () => {
+  const when = clock(START + 10 * MINUTE);
+  const paseo = liveQuestion();
+  const { rows } = await unanswered.scanUnansweredQuestions({ paseo, now: when.now, cache: false });
+  assert.equal(rows.length, 1, "the delay targets the same reply that the notification scan will read");
+  const { agentId, replyFingerprint, lastUserMessageAt } = rows[0];
+  const until = when.value + HOUR;
+  const { instance, sent } = service(paseo, {
+    now: when.now,
+    readSettings: async () => server.questionNotificationSettings({
+      questionNudgeReplyDelays: [{ agentId, replyFingerprint, lastUserMessageAt, until }],
+    }),
+  });
+
+  assert.equal((await instance.runOnce()).status, "sent", "the exact delayed reply still sends its first alert");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].key, /^q:/);
+  assert.equal(sent[0].open.params.agentId, agentId);
+  when.advance(30 * MINUTE);
+  assert.deepEqual(await instance.runOnce(), { status: "idle", waiting: 1, fresh: 0 },
+    "the same reply's otherwise due reminder is held by the delay");
+  assert.equal(sent.length, 1);
+  when.set(until);
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].key, /^n1:/);
+});
+
+for (const end of ["expiry", "cancellation"]) {
+  test(`workspace mute holds both due replies after delay ${end}`, async () => {
+    const firstAt = localAt(0, 10, 0);
+    const when = clock(firstAt);
+    const userAt = firstAt - 5 * MINUTE;
+    const entries = [conversation("oldest", { lastUserMessageAt: new Date(userAt).toISOString() }),
+      conversation("newer", { lastUserMessageAt: new Date(userAt).toISOString() })];
+    const paseo = fakePaseo(entries, new Map([
+      ["oldest", tail([assistantRow(SINGLE, userAt + MINUTE)])],
+      ["newer", tail([assistantRow(TWO, userAt + 2 * MINUTE)])],
+    ]));
+    const { rows } = await unanswered.scanUnansweredQuestions({ paseo, now: when.now, cache: false });
+    assert.equal(rows.length, 2);
+    const { agentId, replyFingerprint, lastUserMessageAt } = rows.find(row => row.agentId === "oldest");
+    const until = firstAt + HOUR;
+    let delays = [{ agentId, replyFingerprint, lastUserMessageAt, until }];
+    let workspaceMutes = [{ workspaceId: "ws-1", day: localDay.localDateKey(firstAt) }];
+    const { instance, sent } = service(paseo, {
+      now: when.now, startedAt: firstAt - HOUR,
+      readSettings: async () => server.questionNotificationSettings({
+        questionNudgeReplyDelays: delays, questionNudgeSnoozes: workspaceMutes,
+      }),
+    });
+
+    assert.equal((await instance.runOnce()).status, "sent");
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].body, /and 1 more\b/);
+    when.advance(30 * MINUTE);
+    assert.deepEqual(await instance.runOnce(), { status: "idle", waiting: 2, fresh: 0 });
+    if (end === "expiry") when.set(until);
+    else delays = [];
+    assert.deepEqual(await instance.runOnce(), { status: "idle", waiting: 2, fresh: 0 },
+      "the workspace mute still holds the delayed reply and its peer");
+    assert.equal(sent.length, 1);
+
+    workspaceMutes = [];
+    assert.equal((await instance.runOnce()).status, "sent");
+    assert.equal(sent.length, 2);
+    assert.match(sent[1].key, /^n1:/);
+    assert.match(sent[1].body, /^Still 2 conversations waiting/);
+  });
+}

@@ -1,7 +1,7 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { unansweredTitlePreview, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
-import { questionNudgeReplySnoozed } from "../../shared/question-notifications";
+import { questionNudgeReplyDelayedUntil, questionNudgeReplySnoozed } from "../../shared/question-notifications";
 import type { PendingApprovalRow } from "../../shared/pending-approvals";
 import type { ApprovalAgents } from "../approval-actions";
 import type { FocusedWorkspaceStore } from "../answer-pill";
@@ -24,6 +24,7 @@ import {
 import {
   areEnhancerPreferencesReady,
   getEnhancerPreferences,
+  setQuestionNudgeReplyDelay,
   snoozeQuestionNudges,
   snoozeQuestionNudgeReply,
   subscribeEnhancerPreferences,
@@ -52,6 +53,11 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 export const UNANSWERED_VISIBLE_ROWS = 5;
 const UNCHECKED_VISIBLE_NAMES = 3;
 const WAIT_TICK_MS = 60_000;
+
+function formatReminderClock(until: number): string {
+  const date = new Date(until);
+  return [date.getHours(), date.getMinutes()].map(value => String(value).padStart(2, "0")).join(":");
+}
 const subscribeNoFocus = () => () => {};
 const noFocusedWorkspace = () => null;
 
@@ -453,15 +459,25 @@ export function MyMessagesUnanswered({
                 today,
               );
               const canSnoozeReply = !!question.replyFingerprint;
+              const replyTarget = {
+                agentId, replyFingerprint: question.replyFingerprint ?? "",
+                lastUserMessageAt: question.lastUserMessageAt ?? null,
+                workspaceId: question.workspaceId, askedAt: question.askedAt,
+              };
+              const delayedUntil = questionNudgeReplyDelayedUntil(question, preferences.questionNudgeReplyDelays, displayNow);
+              const delayedClock = delayedUntil === undefined ? null : formatReminderClock(delayedUntil);
               const menuKey = `${question.agentId}:${question.askedAt}`;
               const menuOpen = snoozeMenuFor === menuKey;
               // The label follows the effective scope: a muted workspace reads as a muted
               // workspace even when an older, finer entry also exists.
-              const snoozeLabel = snoozed
+              const mutedLabel = snoozed
                 ? t("myMessages.unanswered.snoozedWorkspace")
                 : replySnoozed
                   ? t("myMessages.unanswered.snoozedOne")
                   : t("myMessages.unanswered.snooze");
+              const snoozeLabel = delayedClock && !snoozed && !replySnoozed
+                ? t("myMessages.unanswered.delayedUntil", { time: delayedClock })
+                : mutedLabel;
               return (
                 <Pressable
                   key={`${question.agentId}:${question.askedAt}`}
@@ -509,8 +525,7 @@ export function MyMessagesUnanswered({
                     ) : null}
                   </View>
                   {menuOpen ? (
-                    // Two clear choices, the finer one first. Choosing either closes the menu;
-                    // the row stays pressable so a person can switch after a wrong tap.
+                    // Keep the per-reply actions together, above the workspace action.
                     <View
                       testID="my-messages-unanswered-snooze-menu"
                       accessibilityLabel={t("myMessages.unanswered.snoozeMenuLabel")}
@@ -524,13 +539,7 @@ export function MyMessagesUnanswered({
                           onPress={(event) => {
                             event?.stopPropagation?.();
                             setSnoozeMenuFor(null);
-                            void snoozeQuestionNudgeReply({
-                              agentId: question.agentId,
-                              replyFingerprint: question.replyFingerprint ?? "",
-                              lastUserMessageAt: question.lastUserMessageAt ?? null,
-                              workspaceId: question.workspaceId,
-                              askedAt: question.askedAt,
-                            }, localDateKey(nowMs()));
+                            void snoozeQuestionNudgeReply(replyTarget, localDateKey(nowMs()));
                           }}
                           style={{ ...button, borderColor: tokens.accent, backgroundColor: tokens.accentBg, gap: 2 }}
                         >
@@ -540,6 +549,35 @@ export function MyMessagesUnanswered({
                           <Text style={small}>{t("myMessages.unanswered.snoozeOneHint")}</Text>
                         </Pressable>
                       ) : null}
+                      {canSnoozeReply ? (delayedUntil !== undefined ? (
+                        <Pressable
+                          testID="my-messages-unanswered-delay-cancel"
+                          accessibilityRole="button"
+                          onPress={event => {
+                            event?.stopPropagation?.();
+                            setSnoozeMenuFor(null);
+                            void setQuestionNudgeReplyDelay(replyTarget, null);
+                          }}
+                          style={button}
+                        >
+                          <Text style={small}>{t("myMessages.unanswered.delayCancel")}</Text>
+                        </Pressable>
+                      ) : ([1, 3] as const).map(hours => (
+                        <Pressable
+                          key={hours}
+                          testID={`my-messages-unanswered-delay-${hours}`}
+                          accessibilityRole="button"
+                          onPress={event => {
+                            event?.stopPropagation?.();
+                            setSnoozeMenuFor(null);
+                            const pressedAt = nowMs();
+                            void setQuestionNudgeReplyDelay(replyTarget, pressedAt + hours * 3_600_000, pressedAt);
+                          }}
+                          style={button}
+                        >
+                          <Text style={small}>{t(hours === 1 ? "myMessages.unanswered.delayOneHour" : "myMessages.unanswered.delayThreeHours")}</Text>
+                        </Pressable>
+                      ))) : null}
                       <Pressable
                         testID="my-messages-unanswered-snooze-workspace"
                         accessibilityRole="button"
@@ -551,12 +589,7 @@ export function MyMessagesUnanswered({
                           void snoozeQuestionNudges(
                             question.workspaceId,
                             localDateKey(nowMs()),
-                            {
-                              agentId: question.agentId,
-                              replyFingerprint: question.replyFingerprint ?? "",
-                              lastUserMessageAt: question.lastUserMessageAt ?? null,
-                              askedAt: question.askedAt,
-                            },
+                            replyTarget,
                           );
                         }}
                         style={{ ...button, gap: 2 }}

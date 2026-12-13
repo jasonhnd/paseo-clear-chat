@@ -1,7 +1,7 @@
 import { decisionAnswerLabel, decisionLetterLabel } from "./decision-ledger";
 import type { DecisionCopyWords } from "./decision-ledger";
 import type { HistoryDecision } from "./history-rpc";
-import { formatClock } from "./local-day";
+import { formatClock, localDateKey } from "./local-day";
 
 /**
  * The weekly decision ledger, and its Markdown and CSV copies.
@@ -142,6 +142,58 @@ export function withoutSupersededDecisions(
     day: entry.day,
     decisions: entry.decisions.filter(decision => !hidden.has(decision)),
   }));
+}
+
+export interface SameDayDecisionHistory {
+  latest: HistoryDecision;
+  previous: HistoryDecision[];
+}
+
+/** Keep ambiguous pointers out of the date-local display history. */
+function indexUniqueDecision(index: Map<string, HistoryDecision | null>, key: string, decision: HistoryDecision) {
+  index.set(key, index.has(key) ? null : decision);
+}
+
+export function groupSameDayDecisionHistory(
+  decisions: readonly HistoryDecision[],
+): SameDayDecisionHistory[] {
+  const byKey = new Map<string, HistoryDecision | null>();
+  const byTriple = new Map<string, HistoryDecision | null>();
+  const eligible = decisions.filter(decision => !decision.unmatched && !decision.ambiguousQuestions);
+  for (const decision of decisions) {
+    if (decision.key) indexUniqueDecision(byKey, decision.key, decision);
+    indexUniqueDecision(byTriple, tripleOf(decision), decision);
+  }
+  const candidates = new Map<HistoryDecision, HistoryDecision>();
+  const successorCounts = new Map<HistoryDecision, number>();
+  for (const decision of eligible) {
+    const change = decision.changedFrom;
+    let target = decision.supersedes ? byKey.get(decision.supersedes) : undefined;
+    if (!decision.supersedes && change) {
+      const earlier = byTriple.get(tripleOf({ agentId: decision.agentId, question: decision.question, at: change.at }));
+      if (earlier && decisionLetterLabel(earlier) === decisionLetterLabel(change)) target = earlier;
+    }
+    if (!target || target.unmatched || target.ambiguousQuestions || target.at >= decision.at
+      || target.agentId !== decision.agentId || target.question !== decision.question
+      || localDateKey(target.at) !== localDateKey(decision.at)) continue;
+    candidates.set(decision, target);
+    successorCounts.set(target, (successorCounts.get(target) ?? 0) + 1);
+  }
+  const previousByDecision = new Map<HistoryDecision, HistoryDecision>();
+  const hidden = new Set<HistoryDecision>();
+  for (const [decision, target] of candidates) {
+    if (successorCounts.get(target) !== 1) continue;
+    previousByDecision.set(decision, target);
+    hidden.add(target);
+  }
+  return decisions.flatMap(decision => {
+    if (hidden.has(decision)) return [];
+    const previous: HistoryDecision[] = [];
+    for (let cursor = previousByDecision.get(decision); cursor; cursor = previousByDecision.get(cursor)) {
+      previous.push(cursor);
+    }
+    return [{ latest: decision, previous }];
+  });
 }
 
 /**

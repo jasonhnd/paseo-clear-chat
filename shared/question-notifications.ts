@@ -1,3 +1,5 @@
+import type { QuestionNudgeReplyDelay } from "./settings";
+
 /**
  * "Question notifications" rules (v1).
  *
@@ -239,7 +241,7 @@
  *     ends crosses midnight). The first notification is not affected. When the window ends,
  *     nothing is replayed: the next scan that finds a due reminder applies the normal batching.
  *     Snooze: the unanswered list offers "No more reminders today" per row. Tapping it first
- *     opens a two-choice menu. "Only this one" (the first, default choice) stores
+ *     opens the reminder menu. "Only this one" (the first choice) stores
  *     `preferences.questionNudgeReplySnoozes` with a stable reply identity: `agentId`, the
  *     reply-text hash (`replyFingerprint`, the same value the scan row carries) and the
  *     directory's `lastUserMessageAt` (null when the host has none), plus the local `day`.
@@ -264,7 +266,10 @@
  *     reply list: the settings schema drops the unknown key, so it behaves as if no reply
  *     were snoozed instead of failing. The first question notification is not affected by
  *     either list: a new waiting question is still announced, and only its reminder ladder
- *     is held. The button lives in the list because
+ *     is held. The same menu can delay one stable reply for 1 or 3 hours, or cancel that
+ *     delay. The absolute deadline crosses midnight and neither action alters the daily
+ *     lists. A scan after the deadline still checks quiet hours and the normal reminder
+ *     levels. The button lives in the list because
  *     `client.onNotificationOpen` receives only an event and navigation actions; it has no
  *     rendering surface for a button. The master switch (rule 8) off stops reminders too. A
  *     reminder send follows rule 9: `sent`/`deduplicated` count, any other answer is logged
@@ -486,6 +491,7 @@ export type QuestionNudgeReplySnoozeEntry = QuestionNudgeReplySnooze | QuestionN
 
 /** The reminder settings a scan reads (rule 13). */
 export interface QuestionNudgeSettings {
+  replyDelays?: readonly QuestionNudgeReplyDelay[];
   after30Minutes: boolean;
   after2Hours: boolean;
   /** Local `HH:MM`; empty or invalid with the end means quiet hours are off. */
@@ -587,6 +593,23 @@ export function questionNudgeReplySnoozed(
   });
 }
 
+/** The latest active deadline for this replay-stable reply, in epoch milliseconds. */
+export function questionNudgeReplyDelayedUntil(
+  row: { agentId: string; replyFingerprint?: string | null; lastUserMessageAt?: number | null },
+  delays: readonly QuestionNudgeReplyDelay[] | undefined,
+  now: number,
+): number | undefined {
+  if (!row.replyFingerprint || !delays) return undefined;
+  for (let index = delays.length - 1; index >= 0; index--) {
+    const entry = delays[index];
+    if (entry && entry.agentId === row.agentId && entry.replyFingerprint === row.replyFingerprint
+      && entry.lastUserMessageAt === (row.lastUserMessageAt ?? null)) {
+      return entry.until > now ? entry.until : undefined;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Rule 13: the highest reminder level that is due and not yet sent for one identity, or null.
  * The 2-hour level wins when both marks are already past, so a plugin that was stopped sends
@@ -642,6 +665,7 @@ export function selectQuestionReminders(
     if (questionNotificationDismissed(row, options.dismissed)) continue;
     // Rule 13: the finer key first, then the workspace. Both must miss for a reminder.
     if (questionNudgeReplySnoozed(row, options.settings.replySnoozes, options.day)) continue;
+    if (questionNudgeReplyDelayedUntil(row, options.settings.replyDelays, options.now) !== undefined) continue;
     if (questionNudgeSnoozed(row.workspaceId, options.settings.snoozes, options.day)) continue;
     const clock = options.clockFor(row);
     const level = questionReminderLevel(clock, options.settings, options.now);
@@ -676,9 +700,7 @@ const OPTION_PREVIEW_COUNT = 3;
 const OPTION_PREVIEW_WORDS = 4;
 const OPTION_PREVIEW_MAX = 28;
 /**
- * The title and body are cut below the host's own limits (160 and 500 characters). They are
- * exported so a test can pin them; with one conversation name capped at 80 code points a
- * normal title never reaches 150, so only the constant itself proves the margin.
+ * The title and body are cut below the host's own limits (160 and 500 UTF-16 units).
  */
 export const QUESTION_NOTIFICATION_TITLE_MAX = 150;
 export const QUESTION_NOTIFICATION_BODY_MAX = 480;
@@ -686,6 +708,7 @@ export const QUESTION_NOTIFICATION_BODY_MAX = 480;
 interface LanguageText {
   titleOne: string;
   titleMany: string;
+  titleManyWithProject: string;
   bodyOne: string;
   bodyMany: string;
   bodyOneNoFirst: string;
@@ -706,6 +729,7 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
   en: {
     titleOne: "Questions waiting in “{title}”",
     titleMany: "{count} conversations are waiting for an answer",
+    titleManyWithProject: "Longest-waiting conversation in the “{project}” project · {count} conversations waiting in this batch",
     bodyOne: "{questions} · {first}",
     bodyMany: "“{title}” · {questions} · {first} · and {more} more",
     bodyOneNoFirst: "{questions}",
@@ -716,7 +740,7 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
     reminderTitle: "Still waiting for an answer",
     reminderTitleSecond: "Still waiting after 2 hours",
     reminderOne: "“{title}” · {questions} · waiting {waited}",
-    reminderMany: "Still {count} conversations waiting · longest {longest}",
+    reminderMany: "Still {count} conversations waiting · longest {longest} in “{title}”",
     minuteShort: "{count} min",
     hourShort: "{count} h",
     hourMinuteShort: "{hours} h {minutes} min",
@@ -724,6 +748,7 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
   "zh-CN": {
     titleOne: "「{title}」有题在等你回答",
     titleMany: "有 {count} 个对话在等你回答",
+    titleManyWithProject: "最久的对话在『{project}』项目 · 本批共 {count} 个对话在等",
     bodyOne: "{questions} · {first}",
     bodyMany: "「{title}」· {questions} · {first} · 另有 {more} 个",
     bodyOneNoFirst: "{questions}",
@@ -734,7 +759,7 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
     reminderTitle: "还在等你回答",
     reminderTitleSecond: "等了 2 小时还没答",
     reminderOne: "「{title}」· {questions} · 已等 {waited}",
-    reminderMany: "还有 {count} 个对话在等你回答 · 最久 {longest}",
+    reminderMany: "还有 {count} 个对话在等 · 最久等了 {longest}的是『{title}』",
     minuteShort: "{count} 分钟",
     hourShort: "{count} 小时",
     hourMinuteShort: "{hours} 小时 {minutes} 分钟",
@@ -742,6 +767,7 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
   ja: {
     titleOne: "「{title}」に回答待ちの質問があります",
     titleMany: "{count} 件の会話が回答を待っています",
+    titleManyWithProject: "最も長く待っている会話は「{project}」プロジェクト · 今回は計 {count} 件が回答待ち",
     bodyOne: "{questions} · {first}",
     bodyMany: "「{title}」· {questions} · {first} · ほかに {more} 件",
     bodyOneNoFirst: "{questions}",
@@ -752,7 +778,7 @@ const TEXT: Record<QuestionNotificationLanguage, LanguageText> = {
     reminderTitle: "まだ回答を待っています",
     reminderTitleSecond: "2 時間たっても回答待ちです",
     reminderOne: "「{title}」· {questions} · 待ち時間 {waited}",
-    reminderMany: "まだ {count} 件の会話が回答待ちです · 最長 {longest}",
+    reminderMany: "まだ {count} 件の会話が回答待ちです · 最長 {longest}は「{title}」",
     minuteShort: "{count} 分",
     hourShort: "{count} 時間",
     hourMinuteShort: "{hours} 時間 {minutes} 分",
@@ -786,7 +812,7 @@ export function previewQuestionOptions(options: readonly QuestionOptionPreview[]
     const words = flat.split(" ", OPTION_PREVIEW_WORDS + 1);
     if (words.length <= OPTION_PREVIEW_WORDS && flat.length <= OPTION_PREVIEW_MAX) return { letter, text: flat };
     const budget = Math.min(OPTION_PREVIEW_MAX - 1, words.slice(0, OPTION_PREVIEW_WORDS).join(" ").length);
-    return { letter, text: `${flat.slice(0, optionPreviewEnd(flat, budget))}…` };
+    return { letter, text: `${flat.slice(0, notificationGraphemeEnd(flat, budget))}…` };
   });
 }
 
@@ -795,7 +821,7 @@ const previewBase = /^[\x20-\x7e\u3041-\u3096\u30a1-\u30fa\p{Unified_Ideograph}\
 const previewExtension = /^[\p{Grapheme_Extend}\p{Emoji_Modifier}]$/u;
 const regionalIndicator = /^\p{Regional_Indicator}$/u;
 
-function optionPreviewEnd(text: string, budget: number): number {
+function notificationGraphemeEnd(text: string, budget: number): number {
   let end = 0;
   if (previewSegmenter) {
     for (const { index, segment } of previewSegmenter.segment(text)) {
@@ -818,6 +844,12 @@ function optionPreviewEnd(text: string, budget: number): number {
   return end;
 }
 
+/** Fit an already flattened batch name to the host's UTF-16 budget at a grapheme boundary. */
+function truncateBatchName(name: string, max: number): string {
+  if (name.length <= max) return name;
+  return `${name.slice(0, notificationGraphemeEnd(name, max - 1))}…`;
+}
+
 /** Fit whole previews in order, keeping the base body and its question title intact. */
 function bodyWithOptionPreviews(
   question: string,
@@ -838,9 +870,10 @@ function bodyWithOptionPreviews(
   return truncateNotificationText(body, QUESTION_NOTIFICATION_BODY_MAX);
 }
 
-function conversationName(row: QuestionNotificationRow, text: LanguageText): string {
+function conversationName(row: QuestionNotificationRow, text: LanguageText, batchReminder = false): string {
   const title = row.title?.replace(/\s+/g, " ").trim();
-  return title ? truncateNotificationText(title, FIRST_QUESTION_MAX) : text.untitled;
+  if (!title) return text.untitled;
+  return batchReminder ? truncateBatchName(title, FIRST_QUESTION_MAX) : truncateNotificationText(title, FIRST_QUESTION_MAX);
 }
 
 /**
@@ -890,13 +923,13 @@ export function formatQuestionReminder(
   const first = rows[0];
   if (!first) return null;
   const text = TEXT[language] ?? TEXT.en;
-  const name = conversationName(first, text);
+  const name = conversationName(first, text, rows.length > 1);
   const questions = questionPhrase(first, text);
   const waited = formatReminderWait(longestMs, language);
   const title = level === 2 ? text.reminderTitleSecond : text.reminderTitle;
   const body = rows.length === 1
     ? fill(text.reminderOne, { title: name, questions, waited })
-    : fill(text.reminderMany, { count: rows.length, longest: waited });
+    : fill(text.reminderMany, { count: rows.length, longest: waited, title: name });
   const previews = first.firstQuestionOptionPreviews;
   const question = previews?.length ? truncateNotificationText(first.firstQuestionTitle ?? "", FIRST_QUESTION_MAX) : "";
   return {
@@ -923,9 +956,18 @@ export function formatQuestionNotification(
   const more = rows.length - 1;
   const titleTemplate = rows.length === 1 ? text.titleOne : text.titleMany;
   const project = first.projectName?.replace(/\s+/g, " ").trim() ?? "";
-  const title = rows.length === 1 && project
-    ? projectConversationTitle(project, name)
-    : fill(titleTemplate, { title: name, count: rows.length });
+  let title = fill(titleTemplate, { title: name, count: rows.length });
+  if (project) {
+    if (rows.length === 1) {
+      title = projectConversationTitle(project, name);
+    } else {
+      const count = rows.length;
+      // Fit the project into the title while keeping the whole-batch count visible.
+      const fixedLength = fill(text.titleManyWithProject, { count }).length;
+      const projectLabel = truncateBatchName(project, QUESTION_NOTIFICATION_TITLE_MAX - fixedLength);
+      title = fill(text.titleManyWithProject, { count, project: projectLabel });
+    }
+  }
   const body = bodyWithOptionPreviews(firstQuestion, first.firstQuestionOptionPreviews, segment => {
     const template = rows.length === 1
       ? (segment ? text.bodyOne : text.bodyOneNoFirst)
