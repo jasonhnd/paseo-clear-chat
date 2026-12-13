@@ -375,6 +375,8 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   const statuses = new Map<string, string>();
   /** Last archive state seen per agent; an absent entry means not seen yet. */
   const archivedStates = new Map<string, boolean>();
+  /** Agents the stream removed on archive, waiting to come back on unarchive. */
+  const removedAgents = new Set<string>();
   let started = false;
   let stopped = false;
   let timer: unknown = null;
@@ -491,6 +493,9 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     if (!canTrackTurn(agent)) return;
     // Entering or leaving the archive changes what the directory answer returns, with no
     // status change to notice: a restored conversation's row only comes back on a rescan.
+    // The default directory subscription reports an archive as a removal, so the same id
+    // coming back as an upsert is the unarchive and needs that rescan.
+    if (removedAgents.delete(agent.id)) scheduleFreshScan();
     if (noteArchived(agent)) scheduleFreshScan();
     if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
   }
@@ -508,6 +513,11 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       const stop = agents.subscribe(update => {
         if (update?.kind === "remove") {
           if (update.agentId) {
+            // Only an agent this store was already tracking can come back: a removal
+            // for one never listed says nothing about a row this store shows.
+            if (statuses.has(update.agentId) || archivedStates.has(update.agentId)) {
+              removedAgents.add(update.agentId);
+            }
             statuses.delete(update.agentId);
             archivedStates.delete(update.agentId);
           }

@@ -888,6 +888,114 @@ test("archiving an agent rescans once and drops its row on the same page", async
   store.stop();
 });
 
+test("the host reports an archive as a removal, and the return rescans once", async () => {
+  // The default directory subscription excludes archived agents: archiving
+  // arrives as { kind: "remove" }, unarchiving as an upsert with a null stamp.
+  let rows = [ROW("a")];
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT(rows);
+    },
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } }],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"]);
+  assert.equal(seen.length, 1);
+
+  // Archiving: a removal, which by itself spends no scan (the query refresh follows).
+  rows = [];
+  handler({ kind: "remove", agentId: "a" });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "the removal alone spends no scan");
+
+  // Unarchiving: the same id comes back with a null stamp.
+  rows = [ROW("a")];
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  assert.equal(seen.length, 1, "the rescan shares the turn-end delay");
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "the return spends exactly one rescan");
+  assert.equal(seen[1].fresh, true, "the rescan re-lists the directory");
+  assert.deepEqual(store.getSnapshot().rows.map(row => row.agentId), ["a"]);
+
+  // A further ordinary update for the returned agent spends nothing.
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "staying returned spends no second scan");
+  store.stop();
+});
+
+test("an agent first seen after a removal it never had spends no rescan", async () => {
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([ROW("a")]);
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  // A removal for an agent this store never listed: its later appearance is a
+  // first sight, not a return, so it must not spend a scan.
+  handler({ kind: "remove", agentId: "ghost" });
+  handler({ kind: "upsert", agent: { id: "ghost", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "a never-listed removal spends no scan on appearance");
+  store.stop();
+});
+
+test("a background agent returning from a removal spends no rescan", async () => {
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "bg", workspaceId: "w1", status: "idle", background: true, archivedAt: null } }],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  handler({ kind: "remove", agentId: "bg" });
+  handler({ kind: "upsert", agent: { id: "bg", workspaceId: "w1", status: "idle", background: true, archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "a background helper's return never scans");
+  store.stop();
+});
+
 test("an archive flip first seen on the stream is the baseline, not a change", async () => {
   let rows = [];
   let handler = null;
