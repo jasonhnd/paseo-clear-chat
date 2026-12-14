@@ -53,7 +53,9 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  *    `agent_update` stream (`running` to any other status); several ends inside
  *    `UNANSWERED_BADGE_TURN_END_DELAY_MS` share one scan, and the scan asks the daemon to
  *    list the directory again so a reply that just finished is not hidden behind a reused
- *    `running` snapshot. A host without that stream falls back to status changes between
+ *    `running` snapshot. An agent entering or leaving the archive on the same stream shares
+ *    the scan: the directory answer drops an archived conversation, so leaving the archive
+ *    needs a fresh listing to bring its row back on this page. A host without that stream falls back to status changes between
  *    directory reads. A hidden page skips both the interval scan and the turn-end scan;
  *    a turn that ended while hidden is remembered and scanned once when the page becomes
  *    visible again. A slow scan does not stack: a refresh requested while one runs is
@@ -371,6 +373,10 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   let snapshot: UnansweredBadgeSnapshot = EMPTY_SNAPSHOT;
   const listeners = new Set<() => void>();
   const statuses = new Map<string, string>();
+  /** Last archive state seen per agent; an absent entry means not seen yet. */
+  const archivedStates = new Map<string, boolean>();
+  /** Agents the stream removed on archive, waiting to come back on unarchive. */
+  const removedAgents = new Set<string>();
   let started = false;
   let stopped = false;
   let timer: unknown = null;
@@ -454,6 +460,20 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     }
   }
 
+  /**
+   * Remember one agent's archive state and say whether it flipped. Only an explicit
+   * stamp counts: a payload without the field says nothing about the archive, so it
+   * neither records a state nor spends a scan, and the state already held stays held
+   * for the next explicit stamp. First sight is the baseline.
+   */
+  function noteArchived(agent: UnansweredBadgeAgentEntry): boolean {
+    if (!("archivedAt" in agent) || agent.archivedAt === undefined) return false;
+    const archived = agent.archivedAt !== null;
+    const previous = archivedStates.get(agent.id as string);
+    archivedStates.set(agent.id as string, archived);
+    return previous !== undefined && previous !== archived;
+  }
+
   function noteAgent(agent: UnansweredBadgeAgentEntry): void {
     if (!agent.id) return;
     if (agent.workspaceId && snapshot.workspaces.get(agent.id) !== agent.workspaceId) {
@@ -471,6 +491,12 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       && snapshot.permissions.some(row => row.parent?.agentId === agent.id)) scheduleFreshScan();
     // Helper turns do not affect the question scan. Their permission changes are checked above.
     if (!canTrackTurn(agent)) return;
+    // Entering or leaving the archive changes what the directory answer returns, with no
+    // status change to notice: a restored conversation's row only comes back on a rescan.
+    // The default directory subscription reports an archive as a removal, so the same id
+    // coming back as an upsert is the unarchive and needs that rescan.
+    if (removedAgents.delete(agent.id)) scheduleFreshScan();
+    if (noteArchived(agent)) scheduleFreshScan();
     if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
   }
 
@@ -485,8 +511,19 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     if (stopAgentEvents !== null || stopped || !agents?.subscribe) return;
     try {
       const stop = agents.subscribe(update => {
-        if (update?.kind === "remove" && snapshot.permissions.some(row => row.agentId === update.agentId || row.parent?.agentId === update.agentId)) {
-          scheduleFreshScan();
+        if (update?.kind === "remove") {
+          if (update.agentId) {
+            // Only an agent this store was already tracking can come back: a removal
+            // for one never listed says nothing about a row this store shows.
+            if (statuses.has(update.agentId) || archivedStates.has(update.agentId)) {
+              removedAgents.add(update.agentId);
+            }
+            statuses.delete(update.agentId);
+            archivedStates.delete(update.agentId);
+          }
+          if (snapshot.permissions.some(row => row.agentId === update.agentId || row.parent?.agentId === update.agentId)) {
+            scheduleFreshScan();
+          }
         }
         if (update?.kind !== "upsert" || !update.agent) return;
         noteAgent(update.agent);
@@ -511,6 +548,12 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
         if (!agent?.id) continue;
         if (agent.workspaceId) found.set(agent.id, agent.workspaceId);
         if (canTrackTurn(agent) && typeof agent.status === "string") noteStatus(agent.id, agent.status, false);
+        // Seed the archive baseline from the listing only when the stream has not
+        // reported this agent yet; a listing that lagged a flip must not resurrect it.
+        if (canTrackTurn(agent) && !archivedStates.has(agent.id)
+          && "archivedAt" in agent && agent.archivedAt !== undefined) {
+          archivedStates.set(agent.id, agent.archivedAt !== null);
+        }
       }
       return found;
     } catch {

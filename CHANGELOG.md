@@ -1,3 +1,24 @@
+## [0.21.3.1] - 2026-12-15
+
+### Fixed
+
+- **The sidebar count and the waiting block come back on the same page after an unarchive.** On Paseo 0.21.3, closing a conversation's tab archives the conversation, and its count leaves the sidebar and its row leaves the **Waiting for me** block. Press **Undo** on the archive notice, or choose **Unarchive** for that conversation in the Command Center's **Archived** tab, and the count returns to its sidebar row and the **Waiting for me** block returns on the same page, without a reload. In the real-page checks on Paseo 0.21.3 the count came back within about half a second after **Undo** and after Command Center **Unarchive**, and the **Waiting for me** block was read when you switch to it on the same page. Unarchiving from the Command Center does not reopen the conversation's tab. (556)
+
+### Changed
+
+- **The version is 0.21.3.1.** The minimum host is unchanged at Paseo 0.18.0. This release follows Paseo 0.21.3. On Paseo 0.21.3, on the build before this fix, closing a tab also took the row out of the **Waiting for me** block; the plugin installed and loaded; the settings page version line read in English, Chinese and Japanese, the settings page title and the answer-button switch, a successful command step, a failed step, the answer queue and the answer card were read in the browser. The full suite on the fixed build passed 3166/3166 with tsc 0. **What this release's checks covered.** On Paseo 0.21.3, in the web interface, with a synthetic agent that did not call a real model: closing a conversation's tab removed its sidebar count and its card; **Undo** brought the count back within about half a second without a reload, and the **Waiting for me** block was back with its question listed when you switch to it on the same page; Command Center **Unarchive** brought the count back within about half a second in the same way and did not reopen the tab; the answer queue listed the question again, as it did before this fix. Not checked in these runs: sending with an image; the final delivery of a change of answer while the agent is still replying; a sub-agent's finished reminder; a Codex large-image turn; a real phone; the desktop app; a real model provider. The cursor staying outside the message box after inserting a saved reply, opening the card or sending was read the same way on Paseo 0.21.2 and is existing behaviour, not a change in this release. (556)
+
+### Known limitations
+
+- **The same-page return was read on Paseo 0.21.3.** Closing a tab archives the conversation on that host, and **Undo** or Command Center **Unarchive** brought the count back to its sidebar row and the **Waiting for me** block back on the same page. An older Paseo was not rechecked for this path, and the open answer card itself was not re-read after an unarchive. Unarchiving from the Command Center does not reopen the conversation's tab.
+- **The cursor stays outside the message box.** Inserting a saved reply, opening the card and sending leave the cursor outside the message box on Paseo 0.21.3; the same was read on Paseo 0.21.2, so this is existing behaviour and not a change in this release.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.21.3.1 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.3.1`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host.
+- Clear Chat 0.21.3.1 declares a Paseo 0.18.0 minimum, the same floor as the release before it. The fix was read on Paseo 0.21.3; an older Paseo was not rechecked for this path.
+- This release changes no settings and adds no data file. Existing settings and saved drafts can still be read. A full rollback and re-upgrade was not tested.
+
 ## [0.21.2.1] - 2026-12-14
 
 ### Added
@@ -1627,6 +1648,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.21.3.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.21.2.1...v0.21.3.1
 [0.21.2.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.20.3.2...v0.21.2.1
 [0.20.3.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.20.3.1...v0.20.3.2
 [0.20.3.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.20.2.1...v0.20.3.1

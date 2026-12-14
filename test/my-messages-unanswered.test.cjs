@@ -1366,6 +1366,66 @@ test("the shared feed waits for its first answer and routes the recheck through 
   assert.equal(published.at(-1).stale, false);
 });
 
+test("the shared block shows a row again when the store rescans after an unarchive", async t => {
+  t.after(() => clockModule.setMyMessagesTimers(null));
+  fakeTimers();
+  let rows = [];
+  let handler = null;
+  const pending = new Map();
+  let nextId = 0;
+  const stopStore = badgesModule.startUnansweredBadges({
+    request: async () => ({
+      rows, unchecked: [], checkedConversations: ["agent-a"],
+      directoryPartial: false, unsupported: false, readMs: 0,
+    }),
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "agent-a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" } }],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+    isEnabled: () => true,
+    subscribeEnabled: () => () => {},
+    timers: {
+      set(callback, ms) {
+        const id = ++nextId;
+        pending.set(id, { callback, ms });
+        return id;
+      },
+      clear(id) { pending.delete(id); },
+    },
+    isDocumentVisible: () => true,
+    subscribeVisibility: () => () => {},
+  });
+  t.after(stopStore);
+  await badgesModule.unansweredBadgesReady();
+
+  const requests = [];
+  const feed = feedModule.createMyMessagesUnansweredFeed(async options => {
+    requests.push(options);
+    return { status: "ready", snapshot: { rows: [], unchecked: [], directoryPartial: false } };
+  });
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  t.after(session.stop);
+  await session.ready;
+  assert.deepEqual(published.at(-1).rows, [], "the archived conversation is absent at first");
+
+  rows = [ROW];
+  handler({ kind: "upsert", agent: { id: "agent-a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  for (const [, item] of [...pending]) {
+    if (item.ms <= badgesModule.UNANSWERED_BADGE_TURN_END_DELAY_MS) item.callback();
+  }
+  await badgesModule.activeUnansweredBadgeStore().idle();
+  await flush();
+  assert.deepEqual(published.at(-1).rows, [ROW],
+    "the same page block shows the restored row without a remount");
+  assert.equal(requests.length, 0, "the block still reads only the shared store");
+});
+
 // ---------------------------------------------------------------------------
 // The screen block.
 // ---------------------------------------------------------------------------
