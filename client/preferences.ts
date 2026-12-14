@@ -14,6 +14,7 @@ import {
   presentationSettingsRpc,
   type PresentationSettings,
   type PreferenceOverrides,
+  type QuestionNudgeReplyDelay,
   type AnswerDraft,
 } from "../shared/settings";
 
@@ -132,6 +133,7 @@ export interface EnhancerPreferences {
   questionNudgeSnoozes: NonNullable<PreferenceOverrides["questionNudgeSnoozes"]>;
   /** Replies muted for the rest of one local day, keyed by conversation and reply instant. */
   questionNudgeReplySnoozes: NonNullable<PreferenceOverrides["questionNudgeReplySnoozes"]>;
+  questionNudgeReplyDelays: QuestionNudgeReplyDelay[];
   showJumpChips: boolean;
   keepItemLineBreaks: boolean;
   dismissedOptionReplies: NonNullable<PreferenceOverrides["dismissedOptionReplies"]>;
@@ -188,6 +190,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   questionNudgeQuietEnd: "",
   questionNudgeSnoozes: [],
   questionNudgeReplySnoozes: [],
+  questionNudgeReplyDelays: [],
   showJumpChips: false,
   keepItemLineBreaks: false,
   dismissedOptionReplies: [],
@@ -703,7 +706,7 @@ export interface QuestionNudgeReplyTarget {
 type ReplySnoozeEntry = NonNullable<PreferenceOverrides["questionNudgeReplySnoozes"]>[number];
 
 /** Does this stored entry name the same reply as the target? Legacy entries match by instant. */
-function sameReplySnooze(entry: ReplySnoozeEntry, target: QuestionNudgeReplyTarget): boolean {
+function sameReplySnooze(entry: ReplySnoozeEntry | QuestionNudgeReplyDelay, target: QuestionNudgeReplyTarget): boolean {
   if (entry.agentId !== target.agentId) return false;
   if ("askedAt" in entry) {
     return target.askedAt !== undefined && entry.askedAt === target.askedAt;
@@ -790,6 +793,37 @@ export function snoozeQuestionNudgeReply(
     }));
     applySavedPreferences(values, version, reset);
   }).catch(() => { /* A failed write leaves the reply unsnoozed; the next attempt can retry. */ });
+  return pending;
+}
+
+/** Hold one replay-stable reply until an absolute time, or cancel that hold. */
+export function setQuestionNudgeReplyDelay(
+  target: QuestionNudgeReplyTarget,
+  until: number | null,
+  now: number = Date.now(),
+): Promise<void> {
+  if (!target.agentId || !target.replyFingerprint) return Promise.resolve();
+  if (until !== null && (!Number.isFinite(until) || until <= now)) return Promise.resolve();
+  const version = localVersion;
+  const reset = resetVersion;
+  pending = pending.then(async () => {
+    const values = await savePreferences(current => {
+      const delays = (current.preferences.questionNudgeReplyDelays ?? [])
+        .filter(entry => !sameReplySnooze(entry, target) && (until === null || entry.until > now));
+      if (until !== null) delays.push({
+        agentId: target.agentId,
+        replyFingerprint: target.replyFingerprint,
+        lastUserMessageAt: target.lastUserMessageAt ?? null,
+        until,
+      });
+      return {
+        ...current,
+        preferences: { ...current.preferences, questionNudgeReplyDelays: delays },
+        legacyMigrated: true,
+      };
+    });
+    applySavedPreferences(values, version, reset);
+  }).catch(() => { /* Leave the stored and displayed hold as it was if the write fails. */ });
   return pending;
 }
 

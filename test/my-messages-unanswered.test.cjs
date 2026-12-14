@@ -2711,3 +2711,42 @@ test("a fresh answer replaces the reused one, so an answered question cannot com
   assert.equal(later.rows.length, 0, "the reused answer is the fresh one, not the pre-answer one");
   assert.equal(later.generatedAt, fresh.generatedAt, "a cache hit keeps the answering scan's instant");
 });
+
+test("the existing row menu can defer a reply for one or three hours and cancel early", async t => {
+  const row = { ...screenRow(0), workspaceId: "ws-1" };
+  const fixture = screenFixture(t, { unanswered: async () => unansweredResult([row]) });
+  const press = id => {
+    const button = fixture.one(fixture.draw(), `my-messages-unanswered-${id}`);
+    assert.ok(button, `${id} is available`);
+    button.props.onPress({ stopPropagation() {} });
+  };
+  await readyScreen(fixture);
+  for (const hours of [1, 3]) {
+    press("snooze");
+    press(`delay-${hours}`);
+    await flush();
+    assert.equal(fixture.h.preferences.questionNudgeReplyDelays[0].until, FROZEN + hours * HOUR);
+    assert.match(fixture.h.text(fixture.one(fixture.draw(), "my-messages-unanswered-snooze")), /Reminders paused until \d\d:\d\d/);
+    press("snooze");
+    press("delay-cancel");
+    await flush();
+    assert.deepEqual(fixture.h.preferences.questionNudgeReplyDelays, []);
+    assert.match(fixture.h.text(fixture.one(fixture.draw(), "my-messages-unanswered-snooze")), /No more reminders today/);
+  }
+});
+
+test("the open waiting list drops the timed label on its clock tick after expiry", async t => {
+  const row = { ...screenRow(0), workspaceId: "ws-1" };
+  const until = FROZEN + 30_000;
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([row]),
+    preferences: { questionNudgeReplyDelays: [{
+      agentId: row.agentId, replyFingerprint: row.replyFingerprint, lastUserMessageAt: row.lastUserMessageAt, until,
+    }] },
+  });
+  const label = tree => fixture.h.text(fixture.one(tree, "my-messages-unanswered-snooze"));
+  assert.match(label(await readyScreen(fixture)), /Reminders paused until/);
+  fixture.setClock(until + 1);
+  fixture.timers.scheduled.at(-1).callback();
+  assert.match(label(fixture.draw()), /No more reminders today/);
+});

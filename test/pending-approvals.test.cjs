@@ -335,13 +335,13 @@ test("an incomplete directory rechecks known approvals by ID without clearing un
   assert.equal(merged.find(row => row.agentId === "moved").workspaceId, "new-workspace");
 });
 
-function notificationHarness(t, readPreferences) {
+function notificationHarness(t, readPreferences, send = async () => undefined) {
   const hooks = new Map();
   const sent = [];
   const stop = registerPendingApprovalHooks({
     handle() {},
     addHook(name, handler) { hooks.set(name, handler); return () => {}; },
-    notifications: { async send(input) { sent.push(input); } },
+    notifications: { async send(input) { sent.push(input); return send(input); } },
   }, readPreferences);
   t.after(stop);
   return { sent, stop, before: hooks.get("agent.permission.before"), after: hooks.get("agent.permission.after") };
@@ -545,3 +545,34 @@ test("child notifications batch by lead workspace and reset only after its last 
   assert.equal(sent.length, 3);
   assert.deepEqual(sent[2].open, { type: "agent", agentId: "a" });
 });
+
+for (const { firstResult, expected } of [
+  { firstResult: { status: "suppressed", reason: "focused" }, expected: ["a", "b"] },
+  { firstResult: { status: "sent" }, expected: ["a"] },
+]) {
+  test(`child approvals preserve workspace batching after a ${firstResult.status} result`, async t => {
+    const { sent, before, after } = notificationHarness(
+      t,
+      async () => ({ showApprovalNotifications: true }),
+      async ({ open }) => open.agentId === "a" ? firstResult : { status: "sent" },
+    );
+    const lead = agent("lead", { workspaceId: "lead-workspace" });
+    const context = { paseo: { agents: { ref: id => ({
+      refresh: async () => id === "lead" ? lead : agent(id, { parentAgentId: "lead" }),
+    }) } } };
+    const request = id => ({ agent: { id }, request: REQUEST });
+    const targets = () => sent.map(message => message.open.agentId);
+
+    await before(request("a"), context);
+    await before(request("a"), context);
+    assert.deepEqual(targets(), ["a"], "the same pending request never submits twice");
+    await before(request("b"), context);
+    assert.deepEqual(targets(), expected, "a later sibling can submit only after focused suppression");
+
+    await before(request("c"), context);
+    assert.deepEqual(targets(), expected, "a sent result fills the batch's notification slot");
+    for (const id of ["a", "b", "c"]) await after({ agent: { id }, requestId: REQUEST.id }, context);
+    await before(request("c"), context);
+    assert.deepEqual(targets(), [...expected, "c"], "a new batch can notify after all requests resolve");
+  });
+}

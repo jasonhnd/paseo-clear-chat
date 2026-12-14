@@ -172,7 +172,8 @@ test("children share their parent's notification across scans, while a different
   const visible = [lead("lead-a", "workspace-a"), lead("lead-b", "workspace-b")];
   const hidden = [
     child("first", "lead-a"), child("second", "lead-a"), child("sibling", "lead-a", { status: "running" }),
-    child("another-workspace", "lead-b"), child("helper", "lead-a", { background: true }),
+    child("another-workspace", "lead-b"), child("another-sibling", "lead-b"),
+    child("helper", "lead-a", { background: true }),
     child("old-child", "lead-a", { createdAt: at(START - MINUTE) }),
   ];
   const pages = new Map(hidden.map(({ agent }) => [agent.id, tail([assistantRow(SINGLE, askedAt)])]));
@@ -181,11 +182,20 @@ test("children share their parent's notification across scans, while a different
     entries: filter.includeBackground ? [...visible, ...hidden] : visible,
     pageInfo: { hasMore: false },
   });
+  pages.set("another-sibling", tail([assistantRow(SINGLE, askedAt + 1)]));
+  c.set(askedAt + 2);
+  paseo.workspaces = { list: async () => ({ entries: [
+    { id: "workspace-a", projectDisplayName: "Shop" },
+    { id: "workspace-b", projectDisplayName: "Docs" },
+  ] }) };
   const { instance, sent } = service(paseo, { now: c.now, startedAt: START, agentPlacements: new Map() });
   await instance.runOnce();
   assert.equal(sent.length, 2, "one alert per parent workspace, including children with no user message");
-  assert.deepEqual(sent.map(item => item.open.params.agentId).sort(), ["another-workspace", "first"]);
-  assert.match(sent.find(item => item.open.params.agentId === "first").title, /2 conversations/);
+  const byTarget = Object.fromEntries(sent.map(item => [item.open.params.agentId, item.title]));
+  assert.deepEqual(byTarget, {
+    first: "Longest-waiting conversation in the “Shop” project · 2 conversations waiting in this batch",
+    "another-workspace": "Longest-waiting conversation in the “Docs” project · 2 conversations waiting in this batch",
+  });
   assert.ok(!paseo.reads.some(read => read.id === "helper"));
 
   const sibling = hidden.find(({ agent }) => agent.id === "sibling").agent;
@@ -1090,14 +1100,105 @@ test("rule 14: a single conversation's title names its project first", () => {
     rules.formatQuestionNotification([{ ...ROW, title: null, projectName: "shop" }], "en").title,
     "shop · a conversation",
   );
-  assert.equal(
-    rules.formatQuestionNotification([
-      { ...ROW, projectName: "shop" },
-      { ...ROW, agentId: "agent-b", projectName: "blog" },
-    ], "en").title,
-    "2 conversations are waiting for an answer",
-    "several conversations keep the count; no single project name is chosen",
-  );
+});
+
+test("a cross-project first notification names the oldest conversation's project and keeps the batch total", async () => {
+  const when = clock(START + 20 * MINUTE);
+  const entries = [
+    conversation("newer", { workspaceId: "docs", title: "Release notes" }),
+    conversation("oldest", { workspaceId: "shop", title: "Nightly build" }),
+  ];
+  const paseo = fakePaseo(entries, new Map([
+    ["newer", tail([assistantRow(SINGLE, START + 10 * MINUTE)])],
+    ["oldest", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+  ]));
+  paseo.workspaces = { list: async () => ({ entries: [
+    { id: "docs", projectDisplayName: "Docs" },
+    { id: "shop", projectDisplayName: "Shop" },
+  ] }) };
+  const { instance, sent } = service(paseo, { now: when.now });
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "Longest-waiting conversation in the “Shop” project · 2 conversations waiting in this batch");
+  assert.match(sent[0].body, /^“Nightly build” · 2 questions · Which plan\?/);
+  assert.equal(sent[0].open.params.agentId, "oldest");
+});
+
+test("batch first notification falls back to the count when the project directory rejects", async () => {
+  const when = clock(START + 20 * MINUTE);
+  const entries = [
+    conversation("oldest", { workspaceId: "shop" }),
+    conversation("newer", { workspaceId: "docs" }),
+  ];
+  const paseo = fakePaseo(entries, new Map([
+    ["oldest", tail([assistantRow(TWO, START + 5 * MINUTE)])],
+    ["newer", tail([assistantRow(SINGLE, START + 10 * MINUTE)])],
+  ]));
+  let workspaceReads = 0;
+  paseo.workspaces = { list: async () => {
+    workspaceReads += 1;
+    throw new Error("directory unavailable");
+  } };
+  const { instance, sent } = service(paseo, { now: when.now });
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(workspaceReads, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "2 conversations are waiting for an answer");
+  assert.equal(sent[0].open.params.agentId, "oldest");
+});
+
+test("batch titles localize the project label and fall back to the count when the oldest project is missing", () => {
+  const newest = { ...ROW, agentId: "agent-b", projectName: "Docs" };
+  const oldest = { ...ROW, projectName: "  Nightly\nJobs  " };
+  for (const [language, title, fallback] of [
+    ["en", "Longest-waiting conversation in the “Nightly Jobs” project · 2 conversations waiting in this batch", "2 conversations are waiting for an answer"],
+    ["zh-CN", "最久的对话在『Nightly Jobs』项目 · 本批共 2 个对话在等", "有 2 个对话在等你回答"],
+    ["ja", "最も長く待っている会話は「Nightly Jobs」プロジェクト · 今回は計 2 件が回答待ち", "2 件の会話が回答を待っています"],
+  ]) {
+    assert.equal(rules.formatQuestionNotification([oldest, newest], language).title, title);
+    for (const projectName of [undefined, null, " \n "]) {
+      assert.equal(rules.formatQuestionNotification([{ ...oldest, projectName }, newest], language).title, fallback);
+    }
+  }
+});
+
+for (const [label, glyph, remainder] of [
+  ["ZWJ emoji", "👩‍🚀", 3],
+  ["combining accent", "e\u0301", 1],
+  ["flag", "🇯🇵", 2],
+]) {
+  test(`batch project and conversation names preserve a ${label} at the cutoff`, () => {
+    const titlePrefix = "Longest-waiting conversation in the “";
+    const titleSuffix = "” project · 2 conversations waiting in this batch";
+    const projectBudget = 150 - titlePrefix.length - titleSuffix.length - 1;
+    const conversationBudget = 79;
+    const newest = { ...ROW, agentId: "agent-b" };
+    for (const fits of [false, true]) {
+      const reserved = fits ? glyph.length : remainder;
+      const project = "p".repeat(projectBudget - reserved);
+      const conversation = "c".repeat(conversationBudget - reserved);
+      const oldest = { ...ROW, projectName: `${project}${glyph} end`, title: `${conversation}${glyph} end` };
+      const kept = fits ? glyph : "";
+      const { title } = rules.formatQuestionNotification([oldest, newest], "en");
+      const { body } = rules.formatQuestionReminder([oldest, newest], "en", 1, 40 * MINUTE);
+      assert.deepEqual({ title, body }, {
+        title: `${titlePrefix}${project}${kept}…${titleSuffix}`,
+        body: `Still 2 conversations waiting · longest 40 min in “${conversation}${kept}…”`,
+      });
+    }
+  });
+}
+
+test("long batch names fit host limits without cutting the batch count or splitting an emoji", () => {
+  const oldest = { ...ROW, projectName: "🚀".repeat(200), title: "🗺".repeat(200), firstQuestionTitle: "題".repeat(100) };
+  const newest = { ...ROW, agentId: "agent-b" };
+  const { title } = rules.formatQuestionNotification([oldest, newest], "en");
+  assert.match(title, /^Longest-waiting conversation in the “(?:🚀)+…” project · 2 conversations waiting in this batch$/u);
+  assert.ok(title.length <= 150 && Array.from(title).length <= 150);
+  oldest.firstQuestionOptionPreviews = [{ letter: "A", text: "Yes" }];
+  const { body } = rules.formatQuestionReminder([oldest, newest], "en", 2, 120 * MINUTE);
+  assert.match(body, /^Still 2 conversations waiting · longest 2 h in “(?:🗺)+…” · 題{79}… · A Yes$/u);
+  assert.ok(body.length <= 480 && Array.from(body).length <= 480);
 });
 
 test("rule 6: the first three option previews keep their letters and original text in every language", () => {
@@ -1180,7 +1281,7 @@ test("rule 6: the body budget drops whole trailing options before touching the q
   const tooLong = { ...first, firstQuestionOptionPreviews: [{ letter: "A", text: "🚀".repeat(limit) }] };
   assert.equal(rules.formatQuestionNotification([tooLong, second], "en").body, base);
   const reminder = rules.formatQuestionReminder([tooLong, second], "en", 2, 120 * MINUTE).body;
-  assert.equal(reminder, `Still 2 conversations waiting · longest 2 h · ${"題".repeat(79)}…`);
+  assert.equal(reminder, `Still 2 conversations waiting · longest 2 h in “Nightly build” · ${"題".repeat(79)}…`);
 });
 
 test("rule 6: option previews stay out of the unanswered RPC and persisted notification state", async (t) => {

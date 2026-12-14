@@ -1,0 +1,112 @@
+[
+  {
+    "label": "redirect glued to the closing quote",
+    "command": "sh -c \"sh -c \\\"echo\\\">/dev/null; mysql -pDemo42\"",
+    "length": 48,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42"
+    ]
+  },
+  {
+    "label": "word glued to the closing quote",
+    "command": "sh -c \"sh -c \\\"echo\\\"x; mysql -pDemo42\"",
+    "length": 39,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42"
+    ]
+  },
+  {
+    "label": "no-break space before the separator",
+    "command": "sh -c \"sh -c \\\"echo\\\" ; mysql -pDemo42\"",
+    "length": 39,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42"
+    ]
+  },
+  {
+    "label": "ideographic space before the separator",
+    "command": "sh -c \"sh -c \\\"echo\\\"　; mysql -pDemo42\"",
+    "length": 39,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42"
+    ]
+  },
+  {
+    "label": "escaped single quote before the separator",
+    "command": "sh -c \"sh -c \\\"echo \\\\'; mysql -pDemo42\\\"\"",
+    "length": 42,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42"
+    ]
+  },
+  {
+    "label": "three-layer shell",
+    "command": "sh -c \"sh -c \\\"sh -c \\\\\\\"TOKEN=Demo42\\\\\\\"\\\"; curl https://:Other1@example.invalid/a\"",
+    "length": 84,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42",
+      "Other1"
+    ]
+  },
+  {
+    "label": "word stuck after the outer quote",
+    "command": "sh -c \"sh -c \\\"TOKEN=Demo42\\\"\"extra",
+    "length": 35,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42"
+    ]
+  },
+  {
+    "label": "odd single quote from the review",
+    "command": "sh -c \"sh -c \\\"TOKEN='Demo42\\\"; curl https://:Other1@example.invalid/a\"",
+    "length": 71,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42",
+      "Other1"
+    ]
+  },
+  {
+    "label": "three-layer shell with a plaintext url password",
+    "command": "sh -c \"sh -c \\\"sh -c \\\\\\\"TOKEN=Demo42\\\\\\\"\\\"; curl https://:Demo42@example.invalid/a\"",
+    "length": 84,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42"
+    ]
+  },
+  {
+    "label": "odd single quote with a plaintext url password",
+    "command": "sh -c \"sh -c \\\"TOKEN='Demo42\\\"; curl https://:Demo42@example.invalid/a\"",
+    "length": 71,
+    "secret": "Demo42",
+    "hidden": [
+      "Demo42"
+    ]
+  },
+  {
+    "label": "real page escaped payload",
+    "command": "sh -c \"sh -c \\\"echo \\$1\\\"; mysql -pR21FAKEESC\"",
+    "length": 46,
+    "secret": "R21FAKEESC",
+    "hidden": [
+      "R21FAKEESC"
+    ]
+  },
+  {
+    "label": "real page odd quote",
+    "command": "sh -c \"sh -c \\\"TOKEN='R21FAKEODD\\\"; curl https://:***@example.invalid\"",
+    "length": 70,
+    "secret": "R21FAKEODD",
+    "hidden": [
+      "R21FAKEODD"
+    ]
+  }
+]

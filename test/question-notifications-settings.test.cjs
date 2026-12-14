@@ -531,3 +531,55 @@ test("the settings schema accepts the new keys and still rejects an unknown lang
   assert.equal(settings.preferenceOverridesSchema.safeParse({ questionNudgeReplySnoozes: [{ agentId: "agent-a", replyFingerprint: "f1", lastUserMessageAt: "1000", day: "2026-12-03" }] }).success, false);
   h.dispose();
 });
+
+test("setting and cancelling a timed snooze preserves other replies and the workspace mute", async () => {
+  const day = "2026-12-03";
+  const workspace = [{ workspaceId: "ws-1", day }];
+  const old = [{ agentId: "agent-legacy", askedAt: 500, day }];
+  const other = { agentId: "agent-b", replyFingerprint: "f2", lastUserMessageAt: null, until: 7_400_000 };
+  const server = host({ preferences: {
+    questionNudgeSnoozes: workspace, questionNudgeReplySnoozes: old, questionNudgeReplyDelays: [other],
+  } });
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  try {
+    const preferences = h.load("client/preferences.ts");
+    await preferences.initializeEnhancerPreferences(server.rpc);
+    const stored = () => h.load("shared/settings.ts").presentationSettings.schema.parse(server.values).preferences;
+    assert.deepEqual(stored().questionNudgeReplySnoozes, old, "older records still parse");
+    assert.deepEqual(stored().questionNudgeReplyDelays, [other], "the host schema reads an existing deadline");
+    const target = { agentId: "agent-a", replyFingerprint: "f1", lastUserMessageAt: 1000, workspaceId: "ws-1" };
+    await preferences.setQuestionNudgeReplyDelay(target, 3_700_000, 100_000);
+    assert.deepEqual(stored().questionNudgeReplyDelays, [other, {
+      agentId: "agent-a", replyFingerprint: "f1", lastUserMessageAt: 1000, until: 3_700_000,
+    }]);
+    assert.deepEqual(stored().questionNudgeSnoozes, workspace);
+    await preferences.setQuestionNudgeReplyDelay(target, null, 100_001);
+    assert.deepEqual(stored().questionNudgeReplyDelays, [other]);
+    assert.deepEqual(stored().questionNudgeSnoozes, workspace);
+    assert.deepEqual(stored().questionNudgeReplySnoozes, old);
+  } finally {
+    h.dispose();
+  }
+});
+
+
+test("setting a timed snooze preserves more than 100 active delays and drops expired delays", async () => {
+  const now = 100_000;
+  const active = Array.from({ length: 100 }, (_, index) => ({
+    agentId: `agent-${index}`, replyFingerprint: `reply-${index}`, lastUserMessageAt: null, until: now + 500_000,
+  }));
+  const expired = { ...active[0], agentId: "expired", until: now };
+  const server = host({ preferences: { questionNudgeReplyDelays: [...active, expired] } });
+  const h = createToolHarness("web", { mountClient: false, presentationHost: { rpc: server.rpc } });
+  try {
+    const preferences = h.load("client/preferences.ts");
+    await preferences.initializeEnhancerPreferences(server.rpc);
+    const schema = h.load("shared/settings.ts").presentationSettings.schema;
+    const target = { agentId: "new", replyFingerprint: "new-reply", lastUserMessageAt: null };
+    const until = now + 3_600_000;
+    await preferences.setQuestionNudgeReplyDelay(target, until, now);
+    assert.deepEqual(schema.parse(server.values).preferences.questionNudgeReplyDelays, [...active, { ...target, until }]);
+  } finally {
+    h.dispose();
+  }
+});

@@ -1,5 +1,6 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
+import { formatClock } from "../../shared/local-day";
 import { decisionAnswerLabel, decisionLetterLabel, formatDecisionCopy } from "../../shared/decision-ledger";
 import { canExcludeDecision } from "../../shared/decision-exclusions";
 import type { HistoryDecision } from "../../shared/history-rpc";
@@ -20,6 +21,7 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
  */
 
 export interface DecisionCardProps {
+  priorChanges?: HistoryDecision[];
   decision: HistoryDecision;
   /** The local day key and clock the card shows and copies. */
   day: string;
@@ -77,9 +79,10 @@ function outcomeLine(outcome: HistoryDecision["outcome"], t: Translate): { text:
 }
 
 export function DecisionCard({
-  decision, day, time, tokens, t, locale, compact, onOpen, onCopy, onExclude, untitled,
+  decision, day, time, tokens, t, locale, compact, onOpen, onCopy, onExclude, untitled, priorChanges,
 }: DecisionCardProps) {
   const [expanded, setExpanded] = React.useState(false);
+  const [historyExpanded, setHistoryExpanded] = React.useState(false);
   const [confirming, setConfirming] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
@@ -180,6 +183,26 @@ export function DecisionCard({
           </View>
         ) : null}
       </Pressable>
+      {priorChanges && priorChanges.length > 0 ? (
+        <View testID="my-messages-decision-history">
+          <Pressable
+            testID="my-messages-decision-history-toggle"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: historyExpanded }}
+            onPress={() => setHistoryExpanded(value => !value)}
+            style={{ paddingVertical: 4 }}
+          >
+            <Text testID="my-messages-decision-history-count" style={muted}>
+              {t(priorChanges.length === 1 ? "myMessages.decisions.priorChanges" : "myMessages.decisions.priorChangesPlural", { count: priorChanges.length })}
+            </Text>
+          </Pressable>
+          {historyExpanded ? priorChanges.map(prior => (
+            <Text key={prior.key ?? prior.at} style={muted}>
+              {`${formatClock(prior.at)} · ${decisionLetterLabel(prior)}: ${prior.optionText ?? ""}`}
+            </Text>
+          )) : null}
+        </View>
+      ) : null}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
         {!decision.unmatched && long ? (
           <Pressable

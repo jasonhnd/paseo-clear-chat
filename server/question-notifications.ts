@@ -29,6 +29,7 @@ import {
   type QuestionNotificationRow,
   type QuestionReminderCandidate,
 } from "../shared/question-notifications";
+import { questionNudgeReplyDelaysSchema, type QuestionNudgeReplyDelay } from "../shared/settings";
 import { localDateKey } from "../shared/local-day";
 import type { UnansweredAgentPlacement } from "./history-conversations";
 import { QuestionNotificationState } from "./question-notification-state";
@@ -64,6 +65,7 @@ export interface QuestionNotificationSettings {
   quietEnd: string | null;
   snoozes: readonly QuestionNudgeSnooze[];
   replySnoozes: readonly QuestionNudgeReplySnoozeEntry[];
+  replyDelays?: readonly QuestionNudgeReplyDelay[];
 }
 
 /** The stored snooze list, keeping only entries the daemon can use. */
@@ -131,6 +133,7 @@ export function questionNotificationSettings(preferences: {
   questionNudgeQuietEnd?: unknown;
   questionNudgeSnoozes?: unknown;
   questionNudgeReplySnoozes?: unknown;
+  questionNudgeReplyDelays?: unknown;
 } | null | undefined): QuestionNotificationSettings {
   return {
     enabled: questionNotificationsEnabled(preferences?.showQuestionNotifications),
@@ -147,6 +150,9 @@ export function questionNotificationSettings(preferences: {
       ? preferences.questionNudgeQuietEnd : null,
     snoozes: questionNudgeSnoozes(preferences?.questionNudgeSnoozes),
     replySnoozes: questionNudgeReplySnoozes(preferences?.questionNudgeReplySnoozes),
+    ...(preferences?.questionNudgeReplyDelays === undefined ? {} : {
+      replyDelays: questionNudgeReplyDelaysSchema.parse(preferences.questionNudgeReplyDelays),
+    }),
   };
 }
 
@@ -159,6 +165,7 @@ function nudgeSettings(settings: QuestionNotificationSettings): QuestionNudgeSet
     quietEnd: settings.quietEnd ?? null,
     snoozes: settings.snoozes ?? [],
     replySnoozes: settings.replySnoozes ?? [],
+    replyDelays: settings.replyDelays,
   };
 }
 

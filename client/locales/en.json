@@ -489,7 +489,11 @@
       "snoozeWorkspace": "Whole workspace",
       "snoozeWorkspaceHint": "Stop reminders for every waiting conversation in this workspace",
       "snoozedOne": "No more reminders for this reply today",
-      "snoozedWorkspace": "No more reminders for this workspace today"
+      "snoozedWorkspace": "No more reminders for this workspace today",
+      "delayOneHour": "Snooze this reply for 1 hour",
+      "delayThreeHours": "Snooze this reply for 3 hours",
+      "delayCancel": "Cancel snooze",
+      "delayedUntil": "Reminders paused until {{time}}"
     },
     "handoff": {
       "copy": "Copy today's handoff",
@@ -548,6 +552,8 @@
       "ambiguous": "Answered {{answer}} ({{count}} questions, cannot tell which one)",
       "note": "Added: {{note}}",
       "changedFrom": "changed from {{letter}} · {{day}}",
+      "priorChanges": "{{count}} more change",
+      "priorChangesPlural": "{{count}} more changes",
       "changedTo": "Changed to {{letter}} on {{day}}",
       "expand": "Show more",
       "collapse": "Show less",

@@ -6,6 +6,7 @@ import { formatDecisionCopy } from "../../shared/decision-ledger";
 import { historyUtteranceKey, indexPlainCardAnswers } from "../../shared/history-card-answer";
 import { weekStartOf } from "../../shared/decision-week";
 import type { HistorySearchHit } from "../../shared/history-search";
+import { groupSameDayDecisionHistory } from "../../shared/decision-week";
 import type { HistoryDecision } from "../../shared/history-rpc";
 import { messages } from "../messages";
 import type { HistorySource } from "../history-source";
@@ -840,9 +841,10 @@ export function MyMessagesCalendarScreen({
                 : t("myMessages.calendar.monthPanelFilterEmpty")}
             </Text>
           ) : null}
-          {decisionRows.map((decision, index) => (
+          {groupSameDayDecisionHistory(decisionRows).map(({ latest: decision, previous }, index) => (
             <DecisionCard
               key={`${decision.agentId}:${decision.at}:${decision.question}:${index}`}
+              priorChanges={previous}
               decision={decision}
               day={detail.day}
               time={formatClock(decision.at)}

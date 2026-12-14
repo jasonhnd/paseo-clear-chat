@@ -84,7 +84,7 @@ const BASE_PREFERENCES = {
 function fixture(t, options = {}) {
   const {
     decisions = [decision()], decisionsKnown = true, dayDecisionsKnown = true, locale = "en", compact = false,
-    decisionBackfill, decisionPartial = false,
+    decisionBackfill, decisionPartial = false, excludedDecisions = [],
   } = options;
   const opened = [];
   const paseo = {
@@ -103,7 +103,10 @@ function fixture(t, options = {}) {
       ...(decisionBackfill === undefined ? {} : { decisionBackfill }),
       ...(decisionPartial ? { decisionPartial: true } : {}),
     }),
-    day: async () => dayResult(decisions, dayDecisionsKnown ? {} : { decisions: undefined }),
+    day: async () => dayResult(decisions, {
+      ...(dayDecisionsKnown ? {} : { decisions: undefined }),
+      excludedDecisions,
+    }),
   };
   const h = createToolHarness("web", { paseo, ui: { SidebarRow: "Host.SidebarRow" }, historyRpc, locale, preferences: { ...BASE_PREFERENCES } });
   const clock = h.load("client/my-messages-clock.ts");
@@ -375,4 +378,131 @@ test("the new sentences are in every locale", () => {
   assert.equal(resources["zh-CN"].myMessages.decisions.unmatched, "回了 {{answer}}（题目没对上）");
   assert.match(resources.ja.myMessages.decisions.only, /\S/);
   assert.match(resources.en.myMessages.decisions.only, /\S/);
+});
+
+test("same-day changes collapse to the latest explicit answer", async t => {
+  const [latest, previous] = changeAgain();
+  const unrelated = decision({ at: at(13), key: "key-c", question: 2, letter: "C", optionText: "Other" });
+  const { h, draw, all, one } = fixture(t, { decisions: [latest, previous, unrelated] });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  const cards = all(tree, "my-messages-decision-card");
+  assert.equal(cards.length, 2);
+  assert.match(h.text(cards[0]), /Saturday/);
+  assert.match(h.text(one(tree, "my-messages-decision-history-count")), /1 more change/);
+  assert.equal(h.text(tree).includes("Friday"), false);
+  one(tree, "my-messages-decision-history-toggle").props.onPress();
+  tree = draw();
+  assert.match(h.text(one(tree, "my-messages-decision-history")), /09:00/);
+  assert.match(h.text(one(tree, "my-messages-decision-history")), /Friday/);
+  one(tree, "my-messages-decision-copy").props.onPress();
+  await flush();
+  assert.deepEqual(h.copies, ["2026-03-15 12:00 〈Plan talk〉 Which plan? chose A: Saturday"]);
+  assert.match(h.text(one(tree, "my-messages-calendar-month-panel")), /Decisions this month: 3/);
+});
+
+function changeAgain() {
+  const first = decision({ at: at(9), key: "key-b", letter: "B", optionText: "Friday" });
+  const second = decision({
+    at: at(12), key: "key-a", letter: "A", optionText: "Saturday",
+    supersedes: first.key, changedFrom: { letter: "B", at: first.at },
+  });
+  first.supersededBy = { key: second.key, letter: second.letter, at: second.at };
+  return [second, first];
+}
+
+test("same-day grouping leaves an unlinked repeat and the excluded section alone", async t => {
+  const [latest, previous] = changeAgain();
+  const repeat = decision({ at: at(14), key: "key-d", letter: "D", optionText: "No chain" });
+  const excluded = decision({ at: at(15), key: "key-e", letter: "E", optionText: "Excluded" });
+  const { h, draw, all, one } = fixture(t, { decisions: [latest, previous, repeat], excludedDecisions: [excluded] });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  assert.equal(all(tree, "my-messages-decision-card").length, 2, "the explicit earlier row is folded and the unlinked repeat stays");
+  assert.match(h.text(one(tree, "my-messages-decision-history-count")), /1 more change/);
+  assert.match(h.text(one(tree, "my-messages-decision-excluded-list")), /Excluded/);
+  assert.equal(all(tree, "my-messages-decision-restore").length, 1);
+});
+
+test("an explicit change across local midnight and a missing target do not fold rows", async t => {
+  const [latest, previous] = changeAgain();
+  previous.at = at(0) - 60_000;
+  latest.changedFrom.at = previous.at;
+  const missing = decision({ at: at(13), key: "missing", supersedes: "absent" });
+  const excluded = decision({ at: at(15), key: "key-e", letter: "E", optionText: "Excluded" });
+  const { h, draw, all, one } = fixture(t, { decisions: [latest, previous, missing], excludedDecisions: [excluded] });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  const cards = all(tree, "my-messages-decision-card");
+  assert.equal(cards.length, 3, "a cross-day earlier answer and an unlinked row stay visible");
+  assert.equal(all(tree, "my-messages-decision-history-count").length, 0);
+  assert.match(h.text(one(tree, "my-messages-decision-excluded-list")), /Excluded/);
+});
+
+for (const [locale, count] of [["en", "2 more changes"], ["zh-CN", "另有 2 次改选"], ["ja", "他 2 回の変更"]]) {
+  test(`${locale}: the day shows the localized count and both earlier changes`, async t => {
+    const [middle, first] = changeAgain();
+    const latest = decision({
+      at: at(14), key: "key-c", letter: "C", optionText: "Sunday ".repeat(40),
+      supersedes: middle.key, changedFrom: { letter: "A", at: middle.at },
+    });
+    const { h, draw, all, one, opened } = fixture(t, { locale, decisions: [latest, middle, first] });
+    let tree = draw();
+    await flush();
+    tree = draw();
+    one(tree, "my-messages-decisions-toggle").props.onPress();
+    tree = draw();
+    assert.equal(all(tree, "my-messages-decision-card").length, 1);
+    assert.equal(h.text(one(tree, "my-messages-decision-history-count")), count);
+    one(tree, "my-messages-decision-expand").props.onPress();
+    tree = draw();
+    assert.equal(h.text(one(tree, "my-messages-decision-history")).includes("Friday"), false);
+    const body = one(tree, "my-messages-decision-body");
+    const toggle = one(tree, "my-messages-decision-history-toggle");
+    assert.equal(h.nodes(body, node => node.props.testID === toggle.props.testID).length, 0);
+    assert.equal(h.text(toggle), count, "the history count is the button label");
+    toggle.props.onPress();
+    tree = draw();
+    const history = h.text(one(tree, "my-messages-decision-history"));
+    assert.match(history, /12:00 · A: Saturday/);
+    assert.match(history, /09:00 · B: Friday/);
+    assert.deepEqual(opened, []);
+  });
+}
+
+test("unmatched answers and competing changes stay visible", async t => {
+  const [latest, previous] = changeAgain();
+  const competing = decision({ at: at(14), key: "competing", supersedes: previous.key });
+  const unmatched = decision({ at: at(15), key: "unmatched", unmatched: true, supersedes: latest.key });
+  const { draw, all, one } = fixture(t, { decisions: [latest, previous, competing, unmatched] });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  assert.equal(all(tree, "my-messages-decision-card").length, 4);
+  assert.equal(all(tree, "my-messages-decision-history-count").length, 0);
+});
+
+test("a legacy change with an unambiguous time and letter folds its previous answer", async t => {
+  const [latest, previous] = changeAgain();
+  delete latest.supersedes;
+  delete previous.key;
+  const { h, draw, all, one } = fixture(t, { decisions: [latest, previous] });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  assert.equal(all(tree, "my-messages-decision-card").length, 1);
+  assert.equal(h.text(one(tree, "my-messages-decision-history-count")), "1 more change");
 });

@@ -95,11 +95,14 @@ export function registerPendingApprovalHooks(
           if (batch.announced) return;
           batch.announced = true;
           try {
-            await server.notifications.send({
+            const result = await server.notifications.send({
               title: copy.child, body: copy.body,
               key: `child-approval:${digest(workspaceId, pair)}`,
               open: { type: "agent", agentId },
             });
+            // The pinned SDK predates the focused suppression result reported by newer hosts.
+            const status: string | undefined = result?.status;
+            if (status === "suppressed") batch.announced = false;
           } catch {
             batch.announced = false;
             releaseChild(pair);

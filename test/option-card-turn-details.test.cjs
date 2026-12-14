@@ -151,6 +151,64 @@ test("the panel and the copy show the masked command, never the secret", async t
   assert.ok(summary.includes("OPENAI_API_KEY=*** cat ~/app/secret.txt --token *** --verbose · exit 1"));
 });
 
+// The sample password is fake. The colon and the at sign are escaped so a secret scanner
+// cannot rewrite this page; the command text is the same either way.
+const sampleUrl = password => `https://\x3a${password}\x40example.invalid`;
+const plainUrl = `curl ${sampleUrl("Demo42")}/health`;
+const maskedUrl = `curl ${sampleUrl("***")}/health`;
+
+for (const [label, command, masked] of [
+  ["proxy authentication", "curl --proxy-user svc:Demo42 https://example.invalid", "curl --proxy-user svc:*** https://example.invalid"],
+  ["MySQL password", "mysql -pDemo42", "mysql -p***"],
+  ["URL without a username", plainUrl, maskedUrl],
+  ["two-layer shell", String.raw`sh -c "sh -c \"TOKEN=Demo42\""`, String.raw`sh -c "sh -c \"TOKEN=***\""`],
+  ["partially quoted proxy password", 'curl --proxy-user svc:"Demo42"', 'curl --proxy-user svc:"***"'],
+  ["escaped separator", String.raw`echo text\;mysql -pShow`, String.raw`echo text\;mysql -p***`],
+  ["empty MySQL password", 'mysql -p""', 'mysql -p""'],
+  ["unbalanced two-layer shell", String.raw`sh -c "sh -c \"TOKEN='Demo42\""`, String.raw`sh -c "sh -c \"***\""`],
+  ["nested shell with an escaped payload", String.raw`sh -c "sh -c \"echo \$1\"; curl ` + sampleUrl("Demo42") + `/a"`, String.raw`sh -c "sh -c \"echo \$1\"; curl ` + sampleUrl("***") + `/a"`],
+]) {
+  test(`${label} is formatted in the turn panel and copied summary`, async t => {
+    const entries = [
+      { at: 1, type: "user_message", text: "Run it" },
+      { at: 2, type: "tool_call", detail: { type: "shell", command, exitCode: 0 } },
+      { at: 20, type: "assistant_message", text: questions },
+    ];
+    const f = cardFixture(t, { entries });
+    const tree = f.press("option-context-turn");
+    const panel = f.h.text(f.one("option-turn-details", tree));
+    f.press("option-turn-copy", tree);
+    await settle();
+    assert.equal(f.h.copies.length, 1);
+    for (const [surface, text] of [["panel", panel], ["clipboard", f.h.copies[0]]]) {
+      assert.ok(text.includes(`${masked} · exit 0`), `${surface} should show the expected command`);
+      if (masked !== command) assert.doesNotMatch(text, /Demo42/u, `${surface} should hide the sample password`);
+    }
+  });
+}
+
+const uncertainCases = require("./fixtures/uncertain-commands.json");
+
+for (const item of uncertainCases) {
+  test(`${item.label} is hidden on the card and in the copy`, async t => {
+    const entries = [
+      { at: 1, type: "user_message", text: "Run it" },
+      { at: 2, type: "tool_call", detail: { type: "shell", command: item.command, exitCode: 0 } },
+      { at: 20, type: "assistant_message", text: questions },
+    ];
+    const f = cardFixture(t, { entries });
+    const tree = f.press("option-context-turn");
+    const panel = f.h.text(f.one("option-turn-details", tree));
+    f.press("option-turn-copy", tree);
+    await settle();
+    for (const surface of [panel, f.h.copies[0]]) {
+      for (const secret of item.hidden) {
+        assert.equal(surface.includes(secret), false, `${item.label} shows ${secret}`);
+      }
+    }
+  });
+}
+
 test("the panel is capped at 12 files and 8 commands and says how many remain", t => {
   const entries = [{ at: 1, type: "user_message", text: "Do a lot" }];
   for (let i = 0; i < 14; i += 1) entries.push({ at: 10 + i, type: "tool_call", detail: { type: "edit", filePath: `src/f${i}.ts` } });

@@ -489,7 +489,11 @@
       "snoozeWorkspace": "ワークスペース全体",
       "snoozeWorkspaceHint": "このワークスペースの回答待ちすべてのリマインダーを止める",
       "snoozedOne": "この返信は今日は再通知しない",
-      "snoozedWorkspace": "このワークスペースは今日は再通知しない"
+      "snoozedWorkspace": "このワークスペースは今日は再通知しない",
+      "delayOneHour": "この返信の再通知を1時間延期",
+      "delayThreeHours": "この返信の再通知を3時間延期",
+      "delayCancel": "延期を取り消す",
+      "delayedUntil": "{{time}}まで再通知を延期"
     },
     "handoff": {
       "copy": "今日の引き継ぎをコピー",
@@ -548,6 +552,8 @@
       "ambiguous": "{{answer}} と回答（{{count}} 問あり、どれか特定できません）",
       "note": "補足：{{note}}",
       "changedFrom": "{{letter}} から変更 · {{day}}",
+      "priorChanges": "他 {{count}} 回の変更",
+      "priorChangesPlural": "他 {{count}} 回の変更",
       "changedTo": "{{day}} に {{letter}} へ変更",
       "expand": "もっと見る",
       "collapse": "閉じる",
