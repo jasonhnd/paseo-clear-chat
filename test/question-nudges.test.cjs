@@ -182,6 +182,7 @@ test("nudge: 29:59 after the first notification sends nothing, 30:00 sends one",
   assert.equal((await instance.runOnce()).status, "sent");
   assert.equal(sent.length, 2, "30:00 is the reminder");
   assert.equal(sent[1].open.params.agentId, "agent-a");
+  assert.equal(sent[1].open.params.askedAt, String(START + 5 * MINUTE), "the reminder carries the named card identity");
   assert.notEqual(sent[1].key, sent[0].key, "the reminder key must differ from the first key");
   assert.match(sent[1].key, /^n1:/);
   assert.equal(sent[1].title, "Still waiting for an answer");

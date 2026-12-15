@@ -34,6 +34,7 @@ import type { Translate } from "../translation";
 import { mergeUnansweredAnswer, documentIsVisible, subscribeDocumentVisibility } from "../unanswered-badges";
 import { cachedOptionPreviewText, retainOptionPreviewKeys } from "../../shared/option-preview";
 import { cachedQuestionIdentity, retainQuestionIdentityKeys } from "../../shared/question-identity";
+import { questionNotificationKey } from "../../shared/question-notifications";
 import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { OptionCard, cardOverlayIsOpen } from "./option-card";
@@ -629,9 +630,52 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   }
   const showWorkspaceChips = chipGroups.length > 1 || workspaceFilter !== null;
   const notificationAgentId = params.agentId;
+  // The notification names one card by its queue identity (agentId + askedAt). An older
+  // notification carries only agentId, and a malformed askedAt is ignored: both name the
+  // first waiting row for that conversation, as before.
+  const rawAskedAt = params.askedAt;
+  const notificationAskedAt = typeof rawAskedAt === "number" && Number.isFinite(rawAskedAt)
+    ? rawAskedAt
+    : typeof rawAskedAt === "string" && rawAskedAt.trim() !== "" && Number.isFinite(Number(rawAskedAt))
+    ? Number(rawAskedAt) : null;
+  // A page replay rewrites `askedAt`. The reply-text hash and the directory's last user
+  // message do not move, and together with the conversation they are the identity this
+  // plugin already keys a notification by, so a tapped notification still names its card
+  // after a replay.
+  const rawFingerprint = params.replyFingerprint;
+  const notificationFingerprint = typeof rawFingerprint === "string" && rawFingerprint.trim() !== ""
+    ? rawFingerprint.trim() : null;
+  const rawUserMessageAt = params.lastUserMessageAt;
+  const notificationUserMessageAt = typeof rawUserMessageAt === "string" && rawUserMessageAt.trim() !== ""
+    && Number.isFinite(Number(rawUserMessageAt)) ? Number(rawUserMessageAt) : null;
   const target = notification?.agentId === notificationAgentId ? notification : null;
   const notificationPending = !!notificationAgentId && !target;
-  const notifiedRow = notificationPending ? list.rows.find(row => row.agentId === notificationAgentId) : undefined;
+  const notifiedIdentity = notificationPending && notificationFingerprint !== null
+    ? questionNotificationKey({ agentId: notificationAgentId, replyFingerprint: notificationFingerprint,
+      lastUserMessageAt: notificationUserMessageAt })
+    : null;
+  // The exact card this notification names, when the scan still lists it: the same waiting
+  // reply by its stable identity first, else the exact page stamp an older notification sent.
+  const identityRow = notifiedIdentity === null ? undefined
+    : list.rows.find(row => row.agentId === notificationAgentId && questionNotificationKey({
+      agentId: row.agentId, replyFingerprint: row.replyFingerprint ?? "",
+      lastUserMessageAt: row.lastUserMessageAt ?? null,
+    }) === notifiedIdentity);
+  const stampRow = notificationAskedAt === null ? undefined
+    : list.rows.find(row => row.agentId === notificationAgentId && row.askedAt === notificationAskedAt);
+  const namedRow = notificationPending ? identityRow ?? stampRow : undefined;
+  // The conversation's first waiting row: the whole target of a notification without an
+  // askedAt, and the landing spot when the named card has left the queue. Either way the
+  // reader stays in the conversation the notification came from.
+  const conversationRow = notificationPending
+    ? list.rows.find(row => row.agentId === notificationAgentId)
+    : undefined;
+  const notifiedRow = namedRow ?? conversationRow;
+  // A notification that named a card the scan no longer lists keeps the "already answered"
+  // header: it must not claim the conversation's newer row is the card it announced. Only a
+  // complete scan can establish that absence; a partial or loading list must not say it.
+  const namedCardGone = notificationPending && notificationAskedAt !== null && !namedRow
+    && list.status === "ready";
   const landing = notificationPending && (!!notifiedRow || list.status === "ready");
   const locked = navigationLocked(active);
   const sameQuestionOthers = activeKey === null ? undefined : sameQuestion.others[activeKey];
@@ -668,7 +712,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     if (landing) {
       if (locked) return;
       setExpanded(true);
-      setNotification({ agentId: notificationAgentId, key: notifiedRow ? rowKey(notifiedRow) : null });
+      setNotification({ agentId: notificationAgentId, key: namedCardGone || !notifiedRow ? null : rowKey(notifiedRow) });
       if (notifiedRow) {
         // A notification names a concrete card; show it even if the reader had filtered it out.
         if (!inWorkspace(notifiedRow, workspaceFilter)) setWorkspaceFilter(null);
@@ -691,7 +735,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       setSelection({ row: next });
       setFreshness(current => markQueueRowOpened(current, rowKey(next)));
     }
-  }, [landing, locked, notificationAgentId, notifiedRow, next, active, activeKey, workspaceFilter]);
+  }, [landing, locked, notificationAgentId, notifiedRow, namedCardGone, next, active, activeKey, workspaceFilter]);
 
   const staleNotification = !!target && !target.sent && (target.key === null
     || (target.key !== activeKey && list.status === "ready" && !list.rows.some(row => rowKey(row) === target.key)));

@@ -12,12 +12,16 @@ function fixture(t, { reducedMotion = false, hideQuestionTab = false, stickAfter
   globals.matchMedia = () => ({ matches: reducedMotion });
   globals.requestAnimationFrame = callback => setTimeout(callback, 0);
   globals.cancelAnimationFrame = clearTimeout;
-  const h = createToolHarness("web", { agents: { a: { status: "idle" } }, globals });
+  let composerFocusCalls = 0;
+  let active = "BODY";
+  const composerElement = { tagName: "TEXTAREA", getAttribute: (name) => name === "data-testid" ? "composer" : null };
+  const composer = { prompt: "", insertText() {}, async focus() { composerFocusCalls++; active = "composer"; globals.document.activeElement = composerElement; } };
+  const h = createToolHarness("web", { agents: { a: { status: "idle" } }, globals, preferences: { sendHold: false }, useComposers: () => [composer] });
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
   const Card = h.load("client/components/option-card.tsx").OptionCard;
   s.publishAssistantReply("a", { at: 10, text: reply });
-  let tree, active = "BODY", questionTries = 0;
+  let tree, questionTries = 0;
   const focusedSelectors = [];
   const docCalls = [];
   const body = { tagName: "BODY" };
@@ -37,6 +41,7 @@ function fixture(t, { reducedMotion = false, hideQuestionTab = false, stickAfter
   const card = { querySelector(selector) {
     const id = selector.match(/"([^"]+)"/)?.[1];
     if (hideQuestionTab && id === "option-question-0") return null;
+    if (id === "composer" || id === "option-elsewhere") return null;
     return {
       get disabled() { return !!byId(h, tree, id)?.props.disabled; },
       getAttribute(name) { return name === "data-testid" ? id : null; },
@@ -75,6 +80,7 @@ function fixture(t, { reducedMotion = false, hideQuestionTab = false, stickAfter
   };
   return {
     h, s, draw, press, clickSend, focusedSelectors, docCalls,
+    composerFocusCalls: () => composerFocusCalls,
     focusElsewhere: () => {
       active = "outside";
       globals.document.activeElement = { tagName: "BUTTON", getAttribute: () => null };
@@ -114,7 +120,7 @@ test("Send confirms a draft and focuses the first control on the next unanswered
   assert.equal(byId(f.h, f.draw(), "option-send").props.style[1].outlineStyle, "none");
 });
 
-test("Send confirming the last draft leaves disabled Send and focuses the first read-only tab", async t => {
+test("Send confirming the last draft leaves disabled Send and focuses the composer", async t => {
   const f = fixture(t);
   await answerLast(f);
   let resolveSend;
@@ -129,13 +135,13 @@ test("Send confirming the last draft leaves disabled Send and focuses the first 
   tree = f.draw();
   await tick();
   assert.equal(f.s.getOptionSession("a", 10).readOnly, true);
+  assert.ok(f.composerFocusCalls() >= 1, "composer was focused after the last send");
   const tab = byId(f.h, tree, "option-question-0");
   assert.ok(tab);
   assert.equal(tab.props.focusable, true);
   assert.equal(tab.props.tabIndex, 0);
-  assert.ok(f.focusedSelectors.includes(QUESTION));
-  assert.equal(f.active(), "option-question-0");
-  assert.notEqual(f.active(), "BODY");
+  assert.equal(f.active(), "composer", "focus landed in the composer, not on body");
+  assert.ok(!f.focusedSelectors.includes(QUESTION), "the question tab no longer takes the cursor");
 });
 
 test("a rejected send does not steal focus on a later read-only transition", async t => {
@@ -180,7 +186,7 @@ test("an absorbed sender failure restores focus to the enabled Send button", asy
   assert.equal(f.active(), "option-send");
 });
 
-test("a successful tab focus is not taken back from another control", async t => {
+test("a successful composer focus is not taken back from another control", async t => {
   const f = fixture(t);
   await answerLast(f);
   let resolveSend;
@@ -190,12 +196,15 @@ test("a successful tab focus is not taken back from another control", async t =>
   await tick();
   f.draw();
   await tick();
-  assert.equal(f.active(), "option-question-0");
+  assert.ok(f.composerFocusCalls() >= 1, "composer was focused after send");
+  assert.equal(f.active(), "composer", "focus landed in the composer, not on body");
   const calls = f.focusedSelectors.length;
+  const composerCalls = f.composerFocusCalls();
   f.focusElsewhere();
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(f.active(), "outside");
   assert.equal(f.focusedSelectors.length, calls);
+  assert.equal(f.composerFocusCalls(), composerCalls);
   assert.equal(f.docCalls.length, 0);
 });
 
@@ -213,20 +222,28 @@ test("a missing tab never looks up another card in the document", async t => {
   assert.notEqual(f.active(), "other-card");
 });
 
-test("unmount and an agent change drop the pending focus entry", async t => {
+test("another agent does not take the pending focus entry; the same card coming back does", async t => {
   const f = fixture(t);
   await answerLast(f);
   let resolveSend;
   f.s.setOptionSender(() => new Promise(resolve => { resolveSend = resolve; }));
   f.clickSend();
   f.focusedSelectors.length = 0;
+  const before = f.composerFocusCalls();
   f.draw({ agentId: "b" });
-  f.h.unmount();
   resolveSend();
   await tick();
+  f.draw({ agentId: "b" });
+  await tick();
+  assert.equal(f.docCalls.length, 0);
+  assert.equal(f.composerFocusCalls(), before, "another agent does not consume this card's pending focus");
+  assert.ok(!f.focusedSelectors.includes(QUESTION));
+  assert.notEqual(f.active(), "option-question-0");
   f.draw();
+  await tick();
   await new Promise(resolve => setTimeout(resolve, 180));
   assert.equal(f.docCalls.length, 0);
+  assert.ok(f.composerFocusCalls() > before, "the same card coming back consumes the pending focus");
   assert.ok(!f.focusedSelectors.includes(QUESTION));
   assert.notEqual(f.active(), "option-question-0");
 });
@@ -247,7 +264,7 @@ test("does not move focus when the user is already on another control", async t 
   assert.equal(f.active(), "outside");
 });
 
-test("retries when focus stays on Send", async t => {
+test("the composer is focused even if focusing the send button sticks", async t => {
   const f = fixture(t, { stickAfter: 2 });
   await answerLast(f);
   let resolveSend;
@@ -257,8 +274,9 @@ test("retries when focus stays on Send", async t => {
   await tick();
   f.draw();
   await new Promise(resolve => setTimeout(resolve, 180));
-  assert.ok(f.focusedSelectors.filter(selector => selector === QUESTION).length >= 2);
-  assert.equal(f.active(), "option-question-0");
+  assert.ok(f.composerFocusCalls() >= 1, "composer was focused after send");
+  assert.equal(f.active(), "composer", "focus landed in the composer, not on body");
+  assert.ok(!f.focusedSelectors.includes(QUESTION), "the question tab no longer takes the cursor");
 });
 
 test("another card leaving does not clear this card's pending focus", async t => {
@@ -278,7 +296,8 @@ test("another card leaving does not clear this card's pending focus", async t =>
   await tick();
   f.draw();
   await tick();
-  assert.ok(f.focusedSelectors.includes(QUESTION));
+  assert.ok(f.composerFocusCalls() >= 1, "another card leaving still focuses this composer");
+  assert.equal(f.active(), "composer", "focus landed in the composer, not on body");
 });
 
 function assertNoSendRing(f) {

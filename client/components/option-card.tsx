@@ -58,6 +58,36 @@ function sameAgentActivity(
 
 const pendingSendFocusAgents = new Map<string, number>();
 const focusCardKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
+// After inserting a saved reply or completing a send, the cursor belongs in the
+// conversation composer. Opening a card is unchanged: it still focuses its options.
+// A host composer without focus() (or a rejecting focus) simply leaves focus where it is.
+function focusComposer(composer: Composer | undefined): void {
+  try {
+    const result = composer?.focus?.();
+    if (result && typeof (result as Promise<void>).catch === "function") {
+      (result as Promise<void>).catch(() => {});
+    }
+  } catch {
+    // No composer focus must never break inserting a reply or completing a send.
+  }
+}
+function onCardControl(rootNode: { querySelector?: (selector: string) => unknown } | null, active: { getAttribute?: (name: string) => string | null } | null): boolean {
+  if (!active) return false;
+  const id = active.getAttribute?.("data-testid") ?? "";
+  if (!id) return false;
+  if (id === "composer") return false;
+  return !!rootNode?.querySelector?.(`[data-testid="${id}"]`);
+}
+function focusComposerIfStillOnCard(rootNode: { querySelector?: (selector: string) => unknown } | null, composer: Composer | undefined): boolean {
+  const doc = (globalThis as { document?: { activeElement?: HTMLElement | null; body?: HTMLElement | null } }).document;
+  const active = doc?.activeElement ?? null;
+  const activeId = active?.getAttribute?.("data-testid") ?? "";
+  if (activeId === "composer") return false;
+  const onBody = !active || active === doc?.body || (active as { tagName?: string }).tagName === "BODY";
+  if (doc && active && !onBody && !onCardControl(rootNode, active)) return false;
+  focusComposer(composer);
+  return true;
+}
 /** Same cap and one-line rule as the note suffix the message carries. */
 const NOTE_MAX_LENGTH = 200;
 /** The reply a viewer was opened on. A replacement at the same turn is a new viewer. */
@@ -419,6 +449,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   );
 
   const root = useRef<HTMLElement | null>(null);
+  const cardMounted = useRef(true);
+  useEffect(() => {
+    cardMounted.current = true;
+    return () => { cardMounted.current = false; };
+  }, []);
   const replyEntry = useRef<HTMLElement | null>(null);
   const replyEntryReply = useRef<OptionSession["set"] | null>(null);
   const mountedFocusKey = useRef(focusCardKey(agentId, at));
@@ -936,56 +971,50 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       collapse.finished.then(finish, finish);
     }, finish);
   }, [session?.readOnly]);
+  // Keyed by agent and turn, and taken by whichever instance of that card commits
+  // read-only. It has to outlive this instance: a held answer closes the host popover,
+  // the card unmounts, and the same card mounts again a moment later. Clearing the
+  // entry on unmount made that expiry send refocus nothing. It is removed only when
+  // the card that is still here consumes it, the user undoes, the send fails or
+  // otherwise leaves the in-flight states, or the 30 s cap below trips.
+  // Arming at the hold start covers both ways out of the window: the undo button
+  // expires on its own (expireSendHold never touches this map) and "send now".
+  // A direct send keeps the entry the button stored until that card, or the one
+  // that comes back, consumes it.
   useEffect(() => {
-    if (queue) return;
+    if (queue || session?.postSend) return;
     const key = focusCardKey(agentId, at);
-    return () => { pendingSendFocusAgents.delete(key); };
-  }, [agentId, at, !!queue]);
+    if (session?.holdUntil !== null && session?.holdUntil !== undefined
+      && session.readOnly !== true && session.sendState === "holding") {
+      pendingSendFocusAgents.set(key, Date.now());
+    } else if (session?.holdUntil == null && session?.readOnly !== true
+      && session?.sendState !== "holding" && session?.sendState !== "sending"
+      && session?.sendState !== "queued") {
+      // Idle, undone, or a send that fell back without staying in flight. Holding,
+      // sending and queued stay armed so the card that turns read-only can still
+      // consume them; a successful expiry never passes through this branch.
+      pendingSendFocusAgents.delete(key);
+    }
+  }, [agentId, at, !!queue, session?.holdUntil, session?.sendState, !!session?.postSend, session?.readOnly]);
   useCommitEffect(() => {
     if (queue) return;
     const key = focusCardKey(agentId, at);
     const armedAt = pendingSendFocusAgents.get(key);
     if (!session?.readOnly || !armedAt) return;
-    if (Date.now() - armedAt > 10000) { pendingSendFocusAgents.delete(key); return; }
+    if (Date.now() - armedAt > 30000) { pendingSendFocusAgents.delete(key); return; }
     if (Platform.OS !== "web") { pendingSendFocusAgents.delete(key); return; }
-    const deadline = Date.now() + 1500;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const stop = () => {
-      pendingSendFocusAgents.delete(key);
-      if (timer) clearTimeout(timer);
-      timer = null;
-    };
-    const testId = (node: { getAttribute?: (name: string) => string | null } | null) => node?.getAttribute?.("data-testid") ?? "";
-    const tick = () => {
-      if (Date.now() >= deadline) { stop(); return; }
-      const rootNode = root.current as unknown as { querySelector?: (selector: string) => HTMLElement | null } | null;
-      const focusId = session.set.questions.length > 3 ? "option-question-picker" : "option-question-0";
-      const scoped = rootNode?.querySelector?.(`[data-testid="${focusId}"]`) ?? null;
-      const tab = scoped && (scoped as { isConnected?: boolean }).isConnected !== false ? scoped : null;
-      const doc = (globalThis as { document?: { activeElement?: HTMLElement | null; body?: HTMLElement | null } }).document;
-      const active = doc?.activeElement ?? null;
-      const onBody = !active || active === doc?.body || (active as { tagName?: string }).tagName === "BODY";
-      const onSend = testId(active) === "option-send";
-      if (tab && active === tab) { stop(); return; }
-      if (doc && active && !onBody && !onSend) { stop(); return; }
-      if (!tab || typeof (tab as { focus?: unknown }).focus !== "function") { timer = setTimeout(tick, 100); return; }
-      tab.focus({ preventScroll: true });
-      const now = doc?.activeElement ?? null;
-      if (!doc || now === tab) { stop(); return; }
-      const nowBody = !now || now === doc?.body || (now as { tagName?: string }).tagName === "BODY";
-      const nowSend = testId(now) === "option-send";
-      if (nowBody || nowSend) {
-        if (Date.now() < deadline) timer = setTimeout(tick, 100);
-        else stop();
-        return;
-      }
-      stop();
-    };
-    timer = setTimeout(tick, 0);
-    return () => { if (timer) clearTimeout(timer); };
+    if (session.postSend !== undefined) { pendingSendFocusAgents.delete(key); return; }
+    pendingSendFocusAgents.delete(key);
+    // After a held send the focused control is gone, so the browser drops focus to
+    // body or leaves it on the send button. Anything else means the user moved on
+    // during the countdown and must not be interrupted.
+    const rootNode = root.current as unknown as { querySelector?: (selector: string) => unknown } | null;
+    focusComposerIfStillOnCard(rootNode, latestComposer.current);
   }, [agentId, at, session?.readOnly]);
   useEffect(() => () => {
-    pendingSendFocusAgents.delete(mountedFocusKey.current);
+    // The pending send-focus entry deliberately survives this unmount; see the note
+    // above. It belongs to the turn, not to this instance, and the card that comes
+    // back takes it.
     pendingSend.current?.stop();
     pendingSend.current = null;
     if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
@@ -1921,6 +1950,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const start = selection ? Math.max(0, Math.min(selection.start, prompt.length)) : prompt.length;
     const previous = start > 0 ? prompt.charAt(start - 1) : "";
     target.insertText(previous !== "" && !/\s/.test(previous) ? ` ${phrase}` : phrase);
+    focusComposer(target);
     onClose?.();
   };
   // Pinned cards keep saved replies in the scroll, below the options.
@@ -2563,7 +2593,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const holdRow = <View testID="option-send-hold" style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
     <Text testID="option-hold-countdown" style={{ ...label, color: tokens.foregroundMuted }}>{t(queueing ? "answerCard.queueCountdown" : "answerCard.holdCountdown", { seconds: holdSeconds })}</Text>
     <Pressable {...focusProps("option-hold-undo")} testID="option-hold-undo" accessibilityRole="button" onPress={() => { if ((!queue || queue.isCurrent()) && cancelSendHold(agentId, at)) focus(postSend?.kind === "note" ? "option-followup-note-send" : partialCapable ? "option-send-answered" : "option-send"); }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-hold-undo")]}><Text style={label}>{t("answerCard.holdUndo")}</Text></Pressable>
-    <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" {...(queue ? { disabled: !!blocked, accessibilityState: { disabled: !!blocked } } : {})} onPress={() => { if (!queue || (!blocked && queue.isCurrent())) void sendHeldAnswer(agentId, at, queue?.send); }} style={[{ minHeight: 44, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent, ...(queue ? { flexShrink: 1 } : {}) }, focusStyle("option-hold-send")]}><Text numberOfLines={queue && !queueing ? 2 : undefined} style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{queueing ? t("answerCard.queueAction") : queue ? blockedLabel ?? t("answerQueue.sendNow", { title: queue.title }) : t("answerCard.holdSendNow")}</Text></Pressable>
+    <Pressable {...focusProps("option-hold-send")} testID="option-hold-send" accessibilityRole="button" {...(queue ? { disabled: !!blocked, accessibilityState: { disabled: !!blocked } } : {})} onPress={() => { if (!queue || (!blocked && queue.isCurrent())) { if (!queue && !session.postSend) pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now()); void sendHeldAnswer(agentId, at, queue?.send); } }} style={[{ minHeight: 44, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent, backgroundColor: tokens.accent, ...(queue ? { flexShrink: 1 } : {}) }, focusStyle("option-hold-send")]}><Text numberOfLines={queue && !queueing ? 2 : undefined} style={{ ...label, color: tokens.accentForeground, fontWeight: "700" }}>{queueing ? t("answerCard.queueAction") : queue ? blockedLabel ?? t("answerQueue.sendNow", { title: queue.title }) : t("answerCard.holdSendNow")}</Text></Pressable>
   </View>;
   const followupButton = (id: string, title: string, onPress: () => void, disabled = false) =>
     <Pressable testID={id} {...focusProps(id)} accessibilityRole="button" disabled={disabled}
@@ -2665,15 +2695,28 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           if (!queue) prepareSend(draftReady);
           const pending = pendingSend.current;
           const finishSend = () => {
-            if (!getOptionSessionAt(agentId, at)?.readOnly) {
+            const currentAfter = getOptionSessionAt(agentId, at);
+            if (!currentAfter?.readOnly) {
               if (!queue) pendingSendFocusAgents.delete(focusCardKey(agentId, at));
               if (pendingSend.current === pending) { pending?.stop(); pendingSend.current = null; }
               if (Platform.OS === "web") setTimeout(() => {
+                if (!cardMounted.current || mountedFocusKey.current !== focusCardKey(agentId, at)) return;
                 const current = getOptionSessionAt(agentId, at);
                 if (!current || current.at !== at || current.readOnly || current.sending) return;
                 const send = root.current?.querySelector<HTMLElement>('[data-testid="option-send"]');
                 if (send && !(send as HTMLButtonElement).disabled && send.getAttribute?.("aria-disabled") !== "true") send.focus({ preventScroll: true });
               }, 0);
+            } else if (!currentAfter.postSend && !queue) {
+              // Still mounted: hand the cursor over now, because the commit effect does
+              // not run on this render path. Closed or switched away: do not focus and
+              // do not drop the entry. composer.focus() opens that agent's tab when it
+              // is off screen, and the card that comes back consumes the entry itself.
+              const key = focusCardKey(agentId, at);
+              if (!pendingSendFocusAgents.has(key)) return;
+              if (!cardMounted.current || mountedFocusKey.current !== key) return;
+              if (Platform.OS !== "web") return;
+              const rootNode = root.current as unknown as { querySelector?: (selector: string) => unknown } | null;
+              focusComposerIfStillOnCard(rootNode, latestComposer.current);
             }
           };
           void sendAnswer(agentId, at, queue?.send).then(finishSend).catch(finishSend);
@@ -2720,7 +2763,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             return;
           }
           if (!queue) pendingSendFocusAgents.set(focusCardKey(agentId, at), Date.now());
-          void sendPartialAnswer(agentId, at, queue?.send).catch(() => {});
+          void sendPartialAnswer(agentId, at, queue?.send).then(() => {
+            if (!cardMounted.current || mountedFocusKey.current !== focusCardKey(agentId, at)) return;
+            const after = getOptionSessionAt(agentId, at);
+            if (after?.readOnly && !after.postSend && !queue) {
+              if (!pendingSendFocusAgents.has(focusCardKey(agentId, at))) return;
+              pendingSendFocusAgents.delete(focusCardKey(agentId, at));
+              if (Platform.OS !== "web") return;
+              const rootNode = root.current as unknown as { querySelector?: (selector: string) => unknown } | null;
+              focusComposerIfStillOnCard(rootNode, latestComposer.current);
+            }
+          }).catch(() => {});
         };
         // A partial answer can carry the same over-cap question, so it goes through the same
         // warning and remembers which action the confirmation belongs to.

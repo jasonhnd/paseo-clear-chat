@@ -6,7 +6,9 @@
  *    a value is masked.
  * 2. `NAME=value`: split NAME on `_`, `-` and camelCase word starts; the value is masked
  *    only when a whole segment (case-insensitive) is KEY, APIKEY, TOKEN, SECRET, PASSWORD,
- *    PASSWD, PASS, PASSPHRASE, AUTH, AUTHORIZATION, BEARER, CREDENTIAL or CREDENTIALS.
+ *    PASSWD, PASS, PASSPHRASE, AUTH, AUTHORIZATION, BEARER, CREDENTIAL or CREDENTIALS, when
+ *    the last segment is PWD (a bare `PWD`, the working directory, stays), when a segment
+ *    ends in PASSWORD (`PGPASSWORD`), or when PASS is the last segment.
  *    The same rule applies to every `name=value` inside a quoted form body or URL query
  *    string. PASSAGE and AUTHOR stay.
  * 3. Flags: only the exact names token, password, passwd, pass, passphrase, api-key,
@@ -48,7 +50,9 @@
  *    api_key, auth, authorization, bearer, credential or credentials, or when two
  *    adjacent segments are api and key (`OPENAI_API_KEY`, `myApiKey`, `api.key`).
  *    A lone key segment does not match, so ssh-keygen, --keyboard and primary_key
- *    stay. `pass` matches only as the whole name, so --pass-through stays. author,
+ *    stay. `pass` matches only as the whole name or the last segment, so --pass-through
+ *    stays while `user.pass` masks. `pwd` matches only as the last segment, so a bare
+ *    `PWD` stays while `MYSQL_PWD` and `PGPASSWORD` (`*PASSWORD`) mask. author,
  *    tokenizer and tokenish stay. Mask only `name=value`, `name:value`, and a `--`
  *    flag followed by a value. A bare word (`grep TOKEN file`, `fix auth timeout`)
  *    stays. A value that starts with a quote runs to its closer, or to the end of
@@ -69,6 +73,13 @@ const SECRET_NAME_SEGMENTS = new Set([
   "KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "PASSPHRASE",
   "AUTH", "AUTHORIZATION", "BEARER", "CREDENTIAL", "CREDENTIALS",
 ]);
+const maskedNameEnding = (name: string): boolean => {
+  const parts = name.split(/[._-]+/u).filter(Boolean);
+  const last = (parts[parts.length - 1] ?? "").toUpperCase();
+  if (last === "PASS") return true;
+  if (last === "PWD") return parts.length > 1;
+  return last.length > "PASSWORD".length && last.endsWith("PASSWORD");
+};
 const SECRET_HEADER_SEGMENTS = new Set([...SECRET_NAME_SEGMENTS, "AUTHORIZATION"]);
 const SECRET_FLAGS = new Set([
   "token", "password", "passwd", "pass", "passphrase", "api-key", "apikey", "secret",
@@ -79,6 +90,44 @@ const COMMAND_SEPARATOR = /^[\s;&|]+$/u;
 const COMMAND_BREAK = /[;&|\r\n]/u;
 const HOME_PATH = /(^|[\s="'])((?:[A-Za-z]:[\\/]users[\\/]|\/(?:users|home)\/)[^\\/\s;&|]+[\\/]?)/gi;
 const MAX_MASK_DEPTH = 32;
+const ESCAPED_VALUE_LIMIT = 4096;
+
+/**
+ * True when the escaped quote at `backslash` starts a key in a JSON object (or the
+ * first key of a bare body). A quoted phrase like `fix \"token\": parsing` is not.
+ */
+function inEscapedJson(text: string, backslash: number): boolean {
+  let before = backslash - 1;
+  while (before >= 0 && /[\s\\]/u.test(text[before]!)) before -= 1;
+  const char = before >= 0 ? text[before]! : "";
+  return char === "" || char === "{" || char === ",";
+}
+
+/**
+ * True when the quote at `quoteAt` closes a JSON value: `}`/`]`/end/command separator,
+ * or a comma that starts another member (`\"name\":`). A comma inside the string does
+ * not close it, so `\"pass\":\"a\",b\"` masks through the last quote.
+ */
+function closesEscapedValue(text: string, quoteAt: number): boolean {
+  let after = quoteAt + 1;
+  while (after < text.length && (text[after] === " " || text[after] === "\t")) after += 1;
+  const next = text[after] ?? "";
+  if (next === "" || "}]".includes(next) || "\n\r".includes(next)) return true;
+  if (next !== ",") return false;
+  let member = after + 1;
+  while (member < text.length && /\s/u.test(text[member]!)) member += 1;
+  if (text[member] === "}" || text[member] === "]") return true;
+  while (member < text.length && text[member] === "\\") member += 1;
+  if (text[member] !== "\"") return false;
+  member += 1;
+  let nameEnd = member;
+  while (nameEnd < text.length && /[A-Za-z0-9_.-]/u.test(text[nameEnd]!)) nameEnd += 1;
+  while (nameEnd < text.length && text[nameEnd] === "\\") nameEnd += 1;
+  if (text[nameEnd] !== "\"") return false;
+  nameEnd += 1;
+  while (nameEnd < text.length && /\s/u.test(text[nameEnd]!)) nameEnd += 1;
+  return text[nameEnd] === ":";
+}
 
 function isUpper(char: string): boolean {
   return /[A-Z]/u.test(char);
@@ -187,7 +236,8 @@ function previousWordIndex(tokens: readonly string[], index: number): number | n
 }
 
 function isSecretName(name: string): boolean {
-  return nameSegments(name).some(segment => SECRET_NAME_SEGMENTS.has(segment));
+  return nameSegments(name).some(segment => SECRET_NAME_SEGMENTS.has(segment))
+    || maskedNameEnding(name);
 }
 
 function isSecretHeaderName(name: string): boolean {
@@ -269,6 +319,22 @@ interface MaskedValue {
 function maskValueAt(text: string, start: number, headerMode: boolean): MaskedValue {
   if (start >= text.length) return { text: "***", end: start };
   const first = text[start]!;
+  // Escaped JSON in a quoted word: the value starts with an escaped quote; mask through the
+  // quote that closes it (`\"` followed by `, } ]` or the end). An inner `\\\"` is payload.
+  if (text[start] === "\\" && (text[start + 1] === "\"" || text[start + 1] === "'")) {
+    const quote = text[start + 1]!;
+    const closer = `\\${quote}`;
+    const limit = Math.min(text.length, start + ESCAPED_VALUE_LIMIT);
+    let close = -1;
+    for (let end = start + 2; end < limit; end += 1) {
+      if (text[end] === "\n" || text[end] === "\r") break;
+      if (!text.startsWith(closer, end)) continue;
+      if (closesEscapedValue(text, end + 1)) { close = end; break; }
+      end += 1;
+    }
+    if (close >= 0) return { text: `\\${quote}***\\${quote}`, end: close + 2 };
+    return { text: `\\${quote}***`, end: lineEnd(text, start + 2) };
+  }
   if (first === "\"" || first === "'") {
     const end = quoteEnd(text, start);
     if (end !== null) return { text: `${first}***${first}`, end };
@@ -339,6 +405,22 @@ interface NameAt {
 /** Parses a bare or quoted name at `index`; colon is -1 when the name has no colon. */
 function nameAt(text: string, index: number): NameAt | null {
   let cursor = index;
+  if (text[cursor] === "\\" && (text[cursor + 1] === "\"" || text[cursor + 1] === "'") && inEscapedJson(text, cursor)) {
+    const q = text[cursor + 1]!;
+    const nameStart = cursor + 2;
+    let nameEnd = nameStart;
+    while (nameEnd < text.length && isNameChar(text[nameEnd]!)) nameEnd += 1;
+    if (nameEnd > nameStart && text.charCodeAt(nameEnd) === 92 && text[nameEnd + 1] === q) {
+      let after = nameEnd + 2;
+      while (after < text.length && text[after] === " ") after += 1;
+      const nm = text.slice(nameStart, nameEnd);
+      if (text[after] !== ":") return { name: nm, end: nameEnd + 2, colon: -1, valueStart: nameEnd + 2 };
+      const colon2 = after;
+      let vs = colon2 + 1;
+      while (vs < text.length && /\s/u.test(text[vs]!)) vs += 1;
+      return { name: nm, end: nameEnd + 2, colon: colon2, valueStart: vs };
+    }
+  }
   let name: string;
   if (text[cursor] === "\"" || text[cursor] === "'") {
     const end = quoteEnd(text, cursor);
@@ -501,7 +583,7 @@ function alreadyMasked(text: string, start: number): number | null {
 
 /**
  * `name=value` whose name is a secret word, or `--flag=value` for an exact secret flag.
- * A dot before the name (`app.token`) and `+=` stay. `--password-file` and `--key` paths
+ * `--password-file` and `--key` paths
  * stay, because the flag name has to be exact and a path flag is left to the home rule.
  * A value that is already `***` is kept. Linear scan, no nested quantifier.
  */
@@ -522,7 +604,7 @@ function maskAssignmentValues(text: string): string {
       if (text.startsWith("--", flagStart)) flag = text.slice(flagStart + 2, equals).toLowerCase();
     }
     const secretFlag = flag.length > 0 && SECRET_FLAGS.has(flag) && !PATH_FLAGS.has(flag);
-    const secretAssign = flag.length === 0 && before !== "." && before !== "+"
+    const secretAssign = flag.length === 0 && before !== "+"
       && name.length > 0 && isNameStart(name[0]!) && isSecretName(name);
     if (!secretFlag && !secretAssign) {
       out += text.slice(index, equals + 1);
@@ -937,7 +1019,10 @@ function hasApiKeyPair(name: string): boolean {
 function secretScanName(name: string): boolean {
   if (name.length === 0) return false;
   const parts = charScanSegments(name);
+  if (parts.length === 1 && parts[0] === "PWD") return false;
   if (hasApiKeyPair(name)) return true;
+  const last = parts[parts.length - 1] ?? "";
+  if (last === "PASS" || last === "PWD" || last.endsWith("PASSWORD")) return true;
   return parts.some(part => CHAR_SCAN_SEGMENTS.has(part) && !(part === "PASS" && parts.length !== 1));
 }
 
@@ -1012,14 +1097,23 @@ function valueSpan(text: string, start: number, activeQuote: string | null, esca
   }
   if (activeQuote) {
     let end = start;
-    while (end < text.length) {
+    const limit = Math.min(text.length, start + ESCAPED_VALUE_LIMIT);
+    while (end < limit) {
       const char = text[end]!;
-      if (activeQuote === "\"" && escapedCloser && char === "\\" && text[end + 1] === activeQuote) break;
+      if (activeQuote === "\"" && escapedCloser && char === "\\" && text[end + 1] === activeQuote) {
+        if (closesEscapedValue(text, end + 1)) {
+          while (end > start && text[end - 1] === "\\") end -= 1;
+          break;
+        }
+        end += 2;
+        continue;
+      }
       if (activeQuote === "'" && escapedCloser && char === "\\") { end += end + 1 < text.length ? 2 : 1; continue; }
       if (activeQuote === "\"" && !escapedCloser && char === "\\") { end += end + 1 < text.length ? 2 : 1; continue; }
       if (char === "\n" || char === "\r" || char === activeQuote || char === ")") break;
       end += 1;
     }
+    if (end >= limit) end = lineEnd(text, end);
     if (end === start || (text.slice(start, end) === "***" && text[end] !== ",")) return null;
     return { contentStart: start, contentEnd: end, resume: end };
   }
@@ -1080,6 +1174,7 @@ function maskByCharacterScan(text: string): string {
   const maskSpan = (span: ValueSpan) => {
     push(span.contentStart);
     parts.push("***");
+    if (span.contentEnd < span.resume) parts.push(text.slice(span.contentEnd, span.resume));
     copied = span.resume;
     index = span.resume;
   };
@@ -1128,25 +1223,36 @@ function maskByCharacterScan(text: string): string {
         if (span) { maskSpan(span); continue; }
       }
     }
-    if (/[A-Za-z_]/u.test(text[index]!) && (before === "" || isScanBoundary(before))) {
+    const escapedNameSep = text[index - 1] === "\"" && text[index - 2] === "\\";
+    const escapedJsonName = escapedNameSep && inEscapedJson(text, index - 2);
+    if (/[A-Za-z_]/u.test(text[index]!)
+      && (before === "" || isScanBoundary(before))
+      && !(escapedNameSep && !escapedJsonName)) {
       let end = index + 1;
       while (end < text.length && isScanNameChar(text[end]!)) end += 1;
       const name = text.slice(index, end);
       let sepAt = end;
-      if ((before === "\"" || before === "'") && text[end] === before) {
-        sepAt = end + 1;
-        while (sepAt < text.length && /\s/u.test(text[sepAt]!)) sepAt += 1;
+      if ((text[end] === "\\" && text[end + 1] === "\"") || ((before === "\"" || before === "'") && text[end] === before)) {
+        sepAt = text[end] === "\\" ? end + 2 : end + 1;
       }
+      while (sepAt < text.length && (text[sepAt] === "\\" || text[sepAt] === "\"" || /\s/u.test(text[sepAt]!))) sepAt += 1;
       const separator = text[sepAt];
       if ((separator === "=" || separator === ":") && secretScanName(name)) {
         let valueStart = sepAt + 1;
-        while (valueStart < text.length && /\s/u.test(text[valueStart]!)) valueStart += 1;
+        if (escapedJsonName) { while (valueStart < text.length && (text.charCodeAt(valueStart) === 92 || text.charCodeAt(valueStart) === 34 || /\s/u.test(text[valueStart]!))) valueStart += 1; }
+        else while (valueStart < text.length && /\s/u.test(text[valueStart]!)) valueStart += 1;
         if (schemeWordEnd(text, valueStart) !== null && separator === ":") {
           index = end;
           continue;
         }
-        const span = spanAt(valueStart);
-        if (span) { maskSpan(span); continue; }
+        const activeQ = innerQuote && quote === "\"" ? innerQuote : escapedJsonName ? "\"" : null;
+        let span = activeQ ? valueSpan(text, valueStart, activeQ, true) : spanAt(valueStart);
+        if (span) {
+          let resume = span.resume;
+          if (resume < text.length && text.charCodeAt(resume) === 92 && text.charCodeAt(resume + 1) === 34) resume += 2;
+          maskSpan({ ...span, resume });
+          continue;
+        }
       }
       index = end;
       continue;
@@ -1162,6 +1268,7 @@ function maskByCharacterScan(text: string): string {
       const nested = text[index + 1]!;
       if (innerQuote === nested) { innerQuote = null; index += 2; continue; }
       if (innerQuote === null && openedAsScript(text, quoteAt)) { innerQuote = nested; index += 2; continue; }
+      if (innerQuote === null && quote === "\"") { innerQuote = nested; index += 2; continue; }
     }
     if (quote === "'" && char === "\\") { index += 1; continue; }
     if (char === "\n" || char === "\r") { quote = null; quoteAt = -1; innerQuote = null; index += 1; continue; }

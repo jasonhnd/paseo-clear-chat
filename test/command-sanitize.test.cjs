@@ -548,3 +548,30 @@ test("draw 800 keeps a colon value that sits after a backslash inside single quo
   assert.equal(command.includes("token:aa," + secret), true);
   assert.equal(sanitize(command).includes(secret), false);
 });
+
+test("password environment names and dotted pass endings are masked", () => {
+  const cases = [
+    ["MYSQL_PWD=Demo42 run", "MYSQL_PWD=*** run"],
+    ["PGPASSWORD=Demo42 psql", "PGPASSWORD=*** psql"],
+    ["export MYSQL_PWD=Demo42", "export MYSQL_PWD=***"],
+    ["user.pass=Demo42 run", "user.pass=*** run"],
+    ["app.db.pass=Demo42 run", "app.db.pass=*** run"],
+    ["PWD=/home/runner/work", "PWD=~/work"],
+    ["password_file=/tmp/pw.txt", "password_file=***"],
+    ["app.password_file=/tmp/pw.txt", "app.password_file=***"],
+    ["mysql -P3306 -h localhost", "mysql -P3306 -h localhost"],
+    ["tool --password-file=/tmp/pw.txt", "tool --password-file=***"],
+    [String.raw`curl -d "{\"pass\":\"a\";b\"}" https://api`, String.raw`curl -d "{\"pass\":\"***\"}" https://api`],
+    [String.raw`curl -d "{\"pass\":\"a\"|b\"}" https://api`, String.raw`curl -d "{\"pass\":\"***\"}" https://api`],
+    [String.raw`curl -d "{\"pass\":\"a\"&b\"}" https://api`, String.raw`curl -d "{\"pass\":\"***\"}" https://api`],
+    [String.raw`curl -d \"{\\\"pass\\\":\\\"a\\\",b\\\"}\" https://api`, String.raw`curl -d \"{\\\"pass\\\":\\\"***\\\"}\" https://api`],
+    [String.raw`curl -d \"{\\\"token\\\":\\\"Demo42\\\"}\" https://api`, String.raw`curl -d \"{\\\"token\\\":\\\"***\\\"}\" https://api`],
+    [String.raw`curl -d \"{\\\"token\\\":\\\"a\\\\\\\"b\\\"}\" https://api`, String.raw`curl -d \"{\\\"token\\\":\\\"***\\\"}\" https://api`],
+    [String.raw`curl -d \"{\\\"token\\\":\\\"ab\\\\\\\"cd\\\",\\\"x\\\":1}\" https://api`, String.raw`curl -d \"{\\\"token\\\":\\\"***\\\",\\\"x\\\":1}\" https://api`],
+    [String.raw`git commit -m "fix \"token\": parsing"`, String.raw`git commit -m "fix \"token\": parsing"`],
+    [String.raw`curl -d "{\"user\":\"b\",\"password\":\"Demo42\"}" https://api`, String.raw`curl -d "{\"user\":\"b\",\"password\":\"***\"}" https://api`],
+    [String.raw`curl -d "{\"name\":\"visible\"}" https://api`, String.raw`curl -d "{\"name\":\"visible\"}" https://api`],
+    ["cat \"my password file.txt\"", "cat \"my password file.txt\""],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});

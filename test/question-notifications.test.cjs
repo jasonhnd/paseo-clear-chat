@@ -242,7 +242,10 @@ test("a detached child in a hidden workspace can notify before its first user me
   const { instance, sent } = service(paseo, { now: () => askedAt + MINUTE, agentPlacements });
   await instance.runOnce();
   assert.deepEqual(sent.map(item => item.open), [
-    { type: "screen", screenId: "answer-queue", params: { agentId: child.agent.id } },
+    { type: "screen", screenId: "answer-queue", params: {
+      agentId: child.agent.id, askedAt: String(askedAt),
+      replyFingerprint: "8089b139", lastUserMessageAt: "null",
+    } },
   ]);
   await instance.runOnce({ freshDirectory: true });
   assert.equal(sent.length, 1, "the detached reply still has just one notification identity");
@@ -256,14 +259,18 @@ test.beforeEach(() => unanswered.clearUnansweredCache());
 
 test("rule 1: a reply with lettered questions that arrives after start sends one notification", async () => {
   const when = clock(START + 10 * MINUTE);
+  const agentA = conversation("agent-a");
   const pages = new Map([["agent-a", tail([assistantRow(TWO, START + 9 * MINUTE)])]]);
-  const paseo = fakePaseo([conversation("agent-a")], pages);
+  const paseo = fakePaseo([agentA], pages);
   const { instance, sent } = service(paseo, { now: when.now });
   const result = await instance.runOnce();
   assert.equal(result.status, "sent");
   assert.equal(sent.length, 1);
   assert.equal(sent[0].open.params.agentId, "agent-a");
-  assert.deepEqual(sent[0].open, { type: "screen", screenId: "answer-queue", params: { agentId: "agent-a" } });
+  assert.deepEqual(sent[0].open, { type: "screen", screenId: "answer-queue", params: {
+    agentId: "agent-a", askedAt: String(START + 9 * MINUTE),
+    replyFingerprint: "92854236", lastUserMessageAt: String(Date.parse(agentA.agent.lastUserMessageAt)),
+  } });
   assert.match(sent[0].title, /agent-a/);
   assert.equal(sent[0].body, "2 questions · Which plan? · A Ship today · B Wait");
   assert.deepEqual(paseo.reads.map(read => read.options.direction), ["tail"]);
@@ -1358,12 +1365,16 @@ test("rule 6: the title and body cut points stay below the host's limits", () =>
 
 test("rule 7: the notification opens the Answer queue on the named conversation", async () => {
   const when = clock(START + 10 * MINUTE);
-  const paseo = fakePaseo([conversation("agent-b")], new Map([
+  const agentB = conversation("agent-b");
+  const paseo = fakePaseo([agentB], new Map([
     ["agent-b", tail([assistantRow(SINGLE, START + 4 * MINUTE)])],
   ]));
   const { instance, sent } = service(paseo, { now: when.now });
   await instance.runOnce();
-  assert.deepEqual(sent[0].open, { type: "screen", screenId: "answer-queue", params: { agentId: "agent-b" } });
+  assert.deepEqual(sent[0].open, { type: "screen", screenId: "answer-queue", params: {
+    agentId: "agent-b", askedAt: String(START + 4 * MINUTE),
+    replyFingerprint: "8089b139", lastUserMessageAt: String(Date.parse(agentB.agent.lastUserMessageAt)),
+  } });
 });
 
 // ---------------------------------------------------------------------------
