@@ -1141,6 +1141,75 @@ test("a notification does not claim the card was answered before the queue scan 
   assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
 });
 
+test("both stamps moving at once does not claim the notified question was answered", async t => {
+  // The page stamp and the directory's last user message both moved, so neither the stable
+  // identity nor the exact stamp names the card any more. The same reply text is still
+  // waiting though, so the queue cannot confirm it was answered: open that conversation's
+  // card without the already-answered banner.
+  const moved = { ...row("blue", "Blue conversation", SECOND + 5_000), replyFingerprint: "fp-blue", lastUserMessageAt: FIRST + 60_000 };
+  const q = fixture(t, {
+    params: { agentId: "blue", askedAt: String(SECOND), replyFingerprint: "fp-blue", lastUserMessageAt: String(FIRST) },
+    compact: false,
+  });
+  q.state.rows = [amber, moved];
+  q.state.pages.set("blue", page("blue", [assistant(SECOND + 5_000)]));
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.doesNotMatch(q.h.text(q.one("answer-queue-target")), /already answered/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  // If namedCardGone ever stops checking the same-fingerprint row, this banner comes back.
+});
+
+test("a notified question with no same-fingerprint row left still shows already answered", async t => {
+  // A ready scan lists a different reply in that conversation and none with the notified
+  // fingerprint: the named question really is gone, so the banner stands and the landing
+  // stays on that conversation's first row.
+  const q = fixture(t, {
+    params: { agentId: "blue", askedAt: String(SECOND), replyFingerprint: "fp-blue", lastUserMessageAt: String(FIRST) },
+    compact: false,
+  });
+  const replacement = { ...row("blue", "Blue conversation", SECOND + 60_000), replyFingerprint: "fp-other", lastUserMessageAt: FIRST + 3_600_000 };
+  q.state.rows = [amber, replacement];
+  q.state.pages.set("blue", page("blue", [assistant(SECOND + 60_000)]));
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-target")), "The question from the notification was already answered");
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+});
+
+test("only the directory stamp moving still lands the notified question by its page stamp", async t => {
+  // The stable identity misses because lastUserMessageAt moved, but the exact page stamp
+  // still names this row, so the card is recognised and no already-answered banner shows.
+  const q = fixture(t, {
+    params: { agentId: "blue", askedAt: String(SECOND), replyFingerprint: "fp-blue", lastUserMessageAt: String(FIRST) },
+    compact: false,
+  });
+  q.state.rows = [amber, { ...row("blue", "Blue conversation", SECOND), replyFingerprint: "fp-blue", lastUserMessageAt: FIRST + 60_000 }];
+  q.state.pages.set("blue", page("blue", [assistant(SECOND)]));
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.doesNotMatch(q.h.text(q.one("answer-queue-target")), /already answered/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+});
+
+test("a notified fingerprint with no row left in its conversation still shows already answered", async t => {
+  // A ready scan lists nothing for that conversation at all and no row carries the notified
+  // fingerprint: the named question is confirmed gone, so the banner stands; the landing
+  // falls back to the oldest waiting card as before.
+  const q = fixture(t, {
+    params: { agentId: "blue", askedAt: String(SECOND), replyFingerprint: "fp-blue", lastUserMessageAt: String(FIRST) },
+    compact: false,
+  });
+  q.state.rows = [amber, older];
+  q.state.pages.set("blue", page("blue", [assistant(SECOND)]));
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-target")), "The question from the notification was already answered");
+  assert.match(q.h.text(q.one("option-send")), /Older conversation/);
+  assert.equal(q.listRows()[0].props.accessibilityState.selected, true);
+});
+
 test("selecting a row switches the card and keeps a draft when returning to it", async t => {
   const q = fixture(t, { compact: false });
   await q.settle();

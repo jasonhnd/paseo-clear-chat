@@ -670,11 +670,21 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const conversationRow = notificationPending
     ? list.rows.find(row => row.agentId === notificationAgentId)
     : undefined;
-  const notifiedRow = namedRow ?? conversationRow;
+  // A replay can move both stamps at once: the page stamp and the directory's last user
+  // message. Then neither lookup names the card, yet the same reply text may still be
+  // waiting under the moved stamps. That is only "not recognised", not proof the person
+  // answered it: only when no waiting row carries the notified fingerprint can a complete
+  // scan confirm the question is gone. A notification without a fingerprint cannot confirm
+  // anything that way and keeps the exact-stamp verdict.
+  const sameFingerprintRow = notificationPending && notificationFingerprint !== null
+    ? list.rows.find(row => row.agentId === notificationAgentId && (row.replyFingerprint ?? "") === notificationFingerprint)
+    : undefined;
+  const notifiedRow = namedRow ?? sameFingerprintRow ?? conversationRow;
   // A notification that named a card the scan no longer lists keeps the "already answered"
   // header: it must not claim the conversation's newer row is the card it announced. Only a
   // complete scan can establish that absence; a partial or loading list must not say it.
   const namedCardGone = notificationPending && notificationAskedAt !== null && !namedRow
+    && !(notificationFingerprint !== null && sameFingerprintRow)
     && list.status === "ready";
   const landing = notificationPending && (!!notifiedRow || list.status === "ready");
   const locked = navigationLocked(active);

@@ -19,7 +19,9 @@
  *    through the end of the value (the word end or closing quote), so a password may
  *    contain `@` and `:`. `--proxy-user` uses the same colon rule in space and `=`
  *    forms. Only a `mysql` or `mariadb` command masks `-p` followed by an attached value,
- *    before `--`. A bare or empty `-p`, grouped short options and `-P` stay as typed.
+ *    before `--`. Backslash-escaped letters in that command word (such as `m\ysql`) are
+ *    removed for the match only, so the word keeps its spelling while the password is
+ *    masked. A bare or empty `-p`, grouped short options and `-P` stay as typed.
  *    The proxy and database rules keep quote delimiters around the password fragments.
  * 4. `Name: value`, JSON `"name": "value"` and nested JSON: every key in one word is
  *    scanned in order, not only the first. A key masks its value when its segments hit
@@ -59,7 +61,8 @@
  *    the line when it never closes; inside an open quote the value runs to that
  *    closer, so a space, semicolon, comma or backslash does not cut it. Bearer and Basic
  *    mask the following value. A quoted key (`"api.key"`, `"app.token"`) uses the same
- *    segments as a bare name. After mysql or mariadb, an attached `-p` value uses
+ *    segments as a bare name. After mysql or mariadb (including a backslash-escaped
+ *    spelling of either), an attached `-p` value uses
  *    the same boundary. A value that is already exactly `***` stays. A following
  *    word that starts with `-` is another flag, not a value.
  * 9. A value that is a whole `$( ... )` substitution becomes `***`, never half a pair of
@@ -523,6 +526,46 @@ function maskInnerPairs(text: string, depth: number): string {
   return out;
 }
 
+/** Removes backslash escapes from one word, for matching a database command name only. */
+function unescapedLetters(word: string): string {
+  let out = "";
+  for (let index = 0; index < word.length; index += 1) {
+    const char = word[index]!;
+    if (char === "\\" && index + 1 < word.length) {
+      const next = word[index + 1]!;
+      if (/[A-Za-z]/u.test(next)) { out += next; index += 1; continue; }
+      // A backslash before a separator or quote is not a letter escape here.
+      out += char;
+      continue;
+    }
+    out += char;
+  }
+  return out.toLowerCase();
+}
+
+/** The word at `start`, when it is a database command with backslashes between letters. */
+function databaseWordAt(text: string, start: number): { end: number; length: number } | null {
+  const names = ["mariadb", "mysql"];
+  for (const name of names) {
+    let cursor = start;
+    let matched = 0;
+    while (matched < name.length && cursor < text.length) {
+      if (text[cursor] === "\\") { cursor += 1; continue; }
+      if (text[cursor]!.toLowerCase() === name[matched]!) { cursor += 1; matched += 1; continue; }
+      break;
+    }
+    if (matched !== name.length) continue;
+    // Strip all backslashes in this spelling before comparing, so a spelling with a
+    // backslash before any letter still has to be exactly the command name.
+    const spelling = text.slice(start, cursor);
+    if (spelling.replace(/\\/gu, "").toLowerCase() !== name) continue;
+    // It must start with a letter: a leading backslash is a separator escape, not a name.
+    if (!/[A-Za-z]/u.test(text[start]!)) continue;
+    return { end: cursor, length: cursor - start };
+  }
+  return null;
+}
+
 /** `mysql -psecret` inside one word, where mysql is not the command word. */
 function maskEmbeddedDatabase(text: string): string {
   const pattern = /((?:mysql|mariadb)[ \t\u00a0\u3000]+-p)/giu;
@@ -531,6 +574,28 @@ function maskEmbeddedDatabase(text: string): string {
   while (index < text.length) {
     pattern.lastIndex = index;
     const match = pattern.exec(text);
+    const escaped = databaseWordAt(text, index);
+    const plainAt = match ? match.index : -1;
+    if (escaped && (plainAt < 0 || escaped.end <= plainAt) && index <= text.length - escaped.end) {
+      // databaseWordAt is checked at every position; only use it at a word start.
+      const before = escaped.end - escaped.length > 0 ? text[escaped.end - escaped.length - 1]! : "";
+      if (before === "" || !/[A-Za-z0-9_]/u.test(before)) {
+        let cursor = escaped.end;
+        while (cursor < text.length && /[ \t\u00a0\u3000]/u.test(text[cursor]!)) cursor += 1;
+        if (text.startsWith("-p", cursor) && cursor > escaped.end && text[cursor + 2] !== "-"
+          && !/\s/u.test(text[cursor + 2] ?? " ")) {
+          const valueStart = cursor + 2;
+          if (valueStart < text.length && !text.startsWith("***", valueStart)) {
+            const masked = maskValueAt(text, valueStart, false);
+            if (masked.end !== valueStart) {
+              out += `${text.slice(index, valueStart)}${masked.text}`;
+              index = masked.end;
+              continue;
+            }
+          }
+        }
+      }
+    }
     if (!match) { out += text.slice(index); break; }
     const leadEnd = match.index + match[0].length;
     if (leadEnd >= text.length || text.startsWith("***", leadEnd)) {
@@ -647,9 +712,10 @@ function maskPlainSecret(text: string, start: number): { text: string; end: numb
 
 /**
  * Secrets a structural scan can leave inside a shell-script quote: `TOKEN=...`,
- * `mysql -p...`, and `--password ...`. Not used on ordinary command text, so a commit
+ * `mysql -p...`, and `--password «redacted-secret» Not used on ordinary command text, so a commit
  * message that mentions `--token` is unchanged. Skips a database word glued on with an
- * escaped separator (`text\;mysql`).
+ * escaped separator (`text\;mysql`). A database name spelled with backslashes between
+ * its letters takes the same path, with its spelling kept.
  */
 function maskShellPayload(text: string): string {
   let out = maskAssignmentValues(text);
@@ -659,16 +725,21 @@ function maskShellPayload(text: string): string {
   while (index < out.length) {
     const mysql = lower.indexOf("mysql", index);
     const maria = lower.indexOf("mariadb", index);
+    const escaped = databaseWordAt(out, index);
     let at = -1;
     let nameLength = 0;
     if (mysql >= 0 && (maria < 0 || mysql <= maria)) { at = mysql; nameLength = 5; }
     else if (maria >= 0) { at = maria; nameLength = 7; }
+    if (escaped && (at < 0 || index + escaped.length <= at)) {
+      at = index;
+      nameLength = escaped.length;
+    }
     if (at < 0) { next += out.slice(index); break; }
     const before = at > 0 ? out[at - 1]! : "";
     const after = out[at + nameLength] ?? "";
-    const escaped = before === "\\" || (at > 1 && /[;&|]/.test(before) && out[at - 2] === "\\");
+    const escapedSeparator = before === "\\" || (at > 1 && /[;&|]/.test(before) && out[at - 2] === "\\");
     const whole = (at === 0 || !/[A-Za-z0-9_]/.test(before)) && !/[A-Za-z0-9_]/.test(after);
-    if (!whole || escaped) { next += out.slice(index, at + nameLength); index = at + nameLength; continue; }
+    if (!whole || escapedSeparator) { next += out.slice(index, at + nameLength); index = at + nameLength; continue; }
     let cursor = at + nameLength;
     while (cursor < out.length && /[ \t\u00a0\u3000]/u.test(out[cursor]!)) cursor += 1;
     if (!out.startsWith("-p", cursor) || out[cursor + 2] === "-" || /\s/u.test(out[cursor + 2] ?? " ")) {
@@ -715,7 +786,12 @@ function maskShellPayload(text: string): string {
 }
 
 function maskOrphanDatabaseArgument(tokens: string[], scriptIndex: number, original: string): void {
-  if (!/(?:mysql|mariadb)['"\\]*$/iu.test(original)) return;
+  const tail = /['"\\]*$/u.exec(original)?.[0] ?? "";
+  const core = original.slice(0, original.length - tail.length);
+  const starts = 0;
+  const database = databaseWordAt(core, starts);
+  const isPlain = /(?:mysql|mariadb)$/iu.test(core);
+  if (!database && !isPlain) return;
   const after = nextValueIndex(tokens, scriptIndex);
   if (after === null) return;
   const word = tokens[after]!;
@@ -917,7 +993,8 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
     if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) {
       atCommandStart = false;
       const executable = word.slice(word.lastIndexOf("/") + 1);
-      databaseOptions = executable === "mysql" || executable === "mariadb";
+      const plain = executable === "mysql" || executable === "mariadb";
+      databaseOptions = plain || unescapedLetters(executable) === "mysql" || unescapedLetters(executable) === "mariadb";
     } else if (databaseOptions) {
       const { endOfOptions, passwordAt } = databaseOption(word);
       if (endOfOptions) databaseOptions = false;
@@ -1044,11 +1121,29 @@ function firstMysqlEnd(text: string): number {
     let length = 0;
     if (mysql >= 0 && (maria < 0 || mysql <= maria)) { at = mysql; length = 5; }
     else if (maria >= 0) { at = maria; length = 7; }
-    else return -1;
+    let earliestEnd = -1;
+    let earliestAt = -1;
+    let earliestLength = 0;
+    for (let probe = from; probe < text.length; probe += 1) {
+      const hit = databaseWordAt(text, probe);
+      if (!hit) continue;
+      earliestAt = probe;
+      earliestLength = hit.length;
+      earliestEnd = probe + hit.length;
+      break;
+    }
+    if (earliestAt >= 0 && (at < 0 || earliestEnd <= at)) {
+      const before = earliestAt > 0 ? text[earliestAt - 1]! : "";
+      const after = text[earliestEnd] ?? "";
+      if (!/[A-Za-z0-9_]/u.test(before) && !/[A-Za-z0-9_]/u.test(after)) return earliestEnd;
+      from = earliestEnd;
+      continue;
+    }
+    if (at < 0) return -1;
     const before = at > 0 ? text[at - 1]! : "";
     const after = text[at + length] ?? "";
     if (!/[A-Za-z0-9_]/u.test(before) && !/[A-Za-z0-9_]/u.test(after)) return at + length;
-    from = at + length;
+    from = Math.max(from + 1, at + length);
   }
   return -1;
 }
