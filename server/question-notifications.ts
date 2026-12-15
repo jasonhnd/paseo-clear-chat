@@ -563,7 +563,16 @@ export function createQuestionNotifications(
           title: notification.title,
           body: notification.body,
           key,
-          open: { type: "screen", screenId: ANSWER_QUEUE_SCREEN_ID, params: { agentId: notification.agentId } },
+          // Carry the named card's queue identity so tapping the notification lands on that
+          // card, not merely that conversation's first row. The page stamp moves under an ACP
+          // replay, so the reply hash and the directory's user message travel with it: together
+          // with the conversation they are the notification identity rule 4 already keeps.
+          open: { type: "screen", screenId: ANSWER_QUEUE_SCREEN_ID, params: {
+            agentId: notification.agentId,
+            askedAt: String(first.askedAt),
+            replyFingerprint: first.replyFingerprint,
+            lastUserMessageAt: first.lastUserMessageAt === null ? "null" : String(first.lastUserMessageAt),
+          } },
         }),
         timers,
         sendTimeoutMs,
@@ -657,7 +666,16 @@ export function createQuestionNotifications(
           title: notification.title,
           body: notification.body,
           key: hostReminderKey(first),
-          open: { type: "screen", screenId: ANSWER_QUEUE_SCREEN_ID, params: { agentId: notification.agentId } },
+          // Carry the named card's queue identity so tapping the notification lands on that
+          // card, not merely that conversation's first row. The page stamp moves under an ACP
+          // replay, so the reply hash and the directory's user message travel with it: together
+          // with the conversation they are the notification identity rule 4 already keeps.
+          open: { type: "screen", screenId: ANSWER_QUEUE_SCREEN_ID, params: {
+            agentId: notification.agentId,
+            askedAt: String(first.row.askedAt),
+            replyFingerprint: first.row.replyFingerprint,
+            lastUserMessageAt: first.row.lastUserMessageAt === null ? "null" : String(first.row.lastUserMessageAt),
+          } },
         }),
         timers,
         sendTimeoutMs,

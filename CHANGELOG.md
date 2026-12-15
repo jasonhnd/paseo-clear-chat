@@ -1,3 +1,36 @@
+## [0.21.4.1] - 2026-12-15
+
+### Added
+
+- **The cursor returns to the message box after you send.** After an answer is sent from the card — the undo window expiring, **Send now**, a direct send or a partial send — in the web interface, and not from a card in the Answer queue, the cursor is back in the message box, so you can keep typing; text already typed stays. Inserting a saved reply hands the focus to the message box on every client (read on the web; not read on a real page on the others). The return happens only when the card has no follow-up action after sending (such as adding a note or changing the answer) and you have not moved to a control outside the card. Opening the card still puts the focus on the options, as before. ({{pr}})
+
+- **Three more command-password forms are masked in the turn panel and the copied summary.** The turn panel and **Copy summary** now also mask values whose name ends in `PWD` or `PASSWORD` (`MYSQL_PWD=…`, `PGPASSWORD=…`), dotted keys ending in `pass` (`user.pass=…`), and values inside escaped JSON in double quotes (`curl -d "{\"token\":\"…\"}"`). The forms checked read as `***` in the panel and in the copy, and ordinary commands were left as typed. Masking follows rules, not the shell; see Known limitations. ({{pr}})
+
+- **A reminder now opens the question it named.** First notifications and later reminders carry the conversation, the question's time, and a fingerprint of the reply with the time of the last user message. Pressing one opens the Answer queue on that question; if that question is no longer there but this conversation still has another question waiting, the queue says so and opens this conversation's current card; if this conversation has no question waiting, the queue opens another card from the list as it stands, while the line still says the question was answered. A notification from before this release, carrying only the conversation, still opens that conversation's first row, as before. ({{pr}})
+
+### Changed
+
+- **The version is 0.21.4.1.** The minimum host is unchanged at Paseo 0.18.0. This release follows Paseo 0.21.4. **What this release's checks covered.** On Paseo 0.21.4, in the web interface, with a synthetic agent that did not call a real model: the plugin installed and loaded; after a send the cursor was in the message box with the draft kept, moving the cursor to a control outside the card inside the undo window was not overridden, and inserting a saved reply kept the text and left the cursor in the message box; the four masked command forms checked read as `***` in the turn panel and in the copied summary, with two ordinary commands left as typed; a reminder opened on its own question, an old reminder opened on that conversation's first row, and a reminder for a question already answered — while another question from that conversation was still waiting — showed the already-answered line on that conversation's current card. On the previous release's build under Paseo 0.21.4, the settings page version line read in English, Chinese and Japanese (the line read 0.21.3.1), with the settings page title and the answer-button switch, a successful command step, a failed step, the answer queue and the answer card read in the browser, and a question queued while its agent was still replying could be archived or deleted with its queue row cleared and not revived after a daemon restart. The long-history send, the tab-switch reading position and the quote and code-block spacing were reported read on both Paseo 0.21.4 and Paseo 0.21.3 with the same readings; apart from the archive group, no host-version records were kept to re-check those two hosts. The full suite on this release's build passed 3188/3188 with tsc 0. Not checked in these runs: focus after closing a tab in a split pane; closing a conversation with a queued answer through the tab's close button on a real page; a reminder tap on a real phone; the desktop app; a real model provider; and sending with an image. ({{pr}})
+
+### Known limitations
+
+- **The cursor return on sending is in the web interface only, and not from the Answer queue.** On other clients a send does not return the cursor to the message box, and sending from a card in the Answer queue does not return it either. Inserting a saved reply hands the focus to the message box on every client. A card with a follow-up action after sending keeps the focus instead, and if you moved to a control outside the card during the undo window, sending does not take the focus back.
+- **Opening the card still leaves the cursor outside the message box.** When the card opens, the focus is on the options so you can pick with the keyboard, as before; it returns to the message box only after a send with no follow-up action (not from the Answer queue), or after inserting a saved reply.
+- **Inside the undo window, a marked control on this card counts as not moved away.** During those five seconds, focus on a control with a test marker that appears on this card — the question label, an option row, the copy button or another such control — still allows the return to the message box; only a control outside the card stops it.
+- **Switching away right after a direct send is covered by automated tests only.** If the card is closed or another conversation is opened before a direct send confirms, the cursor is not moved; that timing was not read on a real page.
+- **Reminder landing was read in the browser, not with a real phone tap.** Opening a reminder was checked through the same screen address a press opens in the web interface, on a synthetic agent. A real phone's notification tap was not checked.
+- **A replay that also moves the last user message time can still read as answered.** If reloading the conversation rewrites the question's time and the last user message time has also moved, the reminder cannot be matched to the row and the queue shows the already-answered line, even though the card still opens on that conversation's current question.
+- **Masking does not cover every spelling.** A database command name with backslashes between its letters, such as `m\ysql`, is not covered, and no other unlisted spelling is promised to be masked. Do not treat the panel or the copied summary as a security boundary.
+- **An escaped-JSON value is scanned up to 4KB; past that, the rest of the line is masked.** The scan for the closing quote stops at 4KB; if no closing quote turns up by then, the rest of that line is hidden rather than shown in pieces.
+- **Switching tabs can jump the reading position to the bottom.** In a long conversation, scrolling up, switching away and back put the view near the bottom again; this was reported read on both Paseo 0.21.3 and Paseo 0.21.4 with the same readings, so it is not a change in this release, and apart from the archive group no host-version records were kept to re-check those two hosts.
+- **On Paseo 0.21.4, two paths were not checked.** Focus after closing a tab in a split pane, and closing a conversation that holds a queued answer through the real page's close button (the button was blocked by the card overlay; the command-line archive path was read instead).
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.21.4.1 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.4.1`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host.
+- Clear Chat 0.21.4.1 declares a Paseo 0.18.0 minimum, the same floor as the release before it. This release was checked on Paseo 0.21.4; an older host was not rechecked for the new cursor, masking and reminder-opening behaviour.
+- This release changes no settings and adds no data file. Existing settings and saved drafts can still be read. A full rollback and re-upgrade was not tested.
+
 ## [0.21.3.1] - 2026-12-15
 
 ### Fixed
@@ -1648,6 +1681,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.21.4.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.21.3.1...v0.21.4.1
 [0.21.3.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.21.2.1...v0.21.3.1
 [0.21.2.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.20.3.2...v0.21.2.1
 [0.20.3.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.20.3.1...v0.20.3.2

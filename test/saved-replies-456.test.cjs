@@ -13,7 +13,7 @@ async function fixture(t, savedReplies, platform = 'ios', exposeSelection = true
     get selection() { return selectionAvailable ? { start: cursor, end: cursor } : undefined; },
     setPrompt(text) { setCalls++; prompt = text; },
     insertText(text) { calls.push(['insertText', text]); prompt = prompt.slice(0, cursor) + text + prompt.slice(cursor); cursor += text.length; },
-    async focus() { focusCalls++; },
+    async focus() { focusCalls++; calls.push(['focus', prompt]); },
   };
   let values = { preferences: savedReplies === undefined ? {} : { savedReplies }, legacyMigrated: true };
   const presentationHost = { rpc: async (contract, input) => {
@@ -57,28 +57,28 @@ test('a saved reply inserts into an empty composer without sending', async t => 
   const f = await fixture(t);
   f.press('saved-reply-2');
   assert.equal(f.prompt, 'Continue');
-  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 0);
+  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 1);
 });
 
 test('a saved reply separates from existing text at the end', async t => {
   const f = await fixture(t);
   f.setPrompt('my own words'); f.press('saved-reply-2');
   assert.equal(f.prompt, 'my own words Continue');
-  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 0);
+  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 1);
 });
 
 test('a saved reply inserts after whitespace in the middle without an extra space', async t => {
   const f = await fixture(t);
   f.setPrompt('my own words', 7); f.press('saved-reply-2');
   assert.equal(f.prompt, 'my own Continuewords');
-  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 0);
+  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 1);
 });
 
 test('a saved reply separates from a non-space in the middle', async t => {
   const f = await fixture(t);
   f.setPrompt('my own words', 6); f.press('saved-reply-2');
   assert.equal(f.prompt, 'my own Continue words');
-  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 0);
+  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 1);
 });
 
 test('a saved reply respects whitespace and the start of the prompt', async t => {
@@ -92,7 +92,7 @@ test('a saved reply respects whitespace and the start of the prompt', async t =>
     f.setPrompt(prompt, cursor); f.press('saved-reply-2');
     assert.equal(f.prompt, expected);
   }
-  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 0);
+  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 4);
 });
 
 for (const [name, prompt, cursor, exposeSelection, expected] of [
@@ -113,7 +113,7 @@ for (const [name, prompt, cursor, exposeSelection, expected] of [
     const f = await fixture(t, undefined, 'ios', exposeSelection);
     f.setPrompt(prompt, cursor); f.press('saved-reply-2');
     assert.equal(f.prompt, expected);
-    assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 0);
+    assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 1);
   });
 }
 
@@ -124,7 +124,7 @@ test('a saved reply at the start after blur loses selection assumes the end', as
   f.loseSelection();
   f.press('saved-reply-2');
   assert.equal(f.prompt, ' Continuehello world');
-  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 0);
+  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 1);
 });
 
 test('custom saved replies render in order and insert their text', async t => {
@@ -151,7 +151,7 @@ test('saved reply leaves the selected answer unchanged and does not send', async
   assert.equal(f.session.getOptionSessionAt('a', 1).choices[0], 'B');
   f.press('saved-reply-0');
   assert.equal(f.session.getOptionSessionAt('a', 1).choices[0], 'B');
-  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 0);
+  assert.equal(f.sent, 0); assert.equal(f.setCalls, 0); assert.equal(f.focusCalls, 1);
 });
 
 test('mouse activation preserves composer focus on web', async t => {
@@ -161,7 +161,7 @@ test('mouse activation preserves composer focus on web', async t => {
   chip.props.onMouseDown({ preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
   chip.props.onPress();
-  assert.equal(f.sent, 0); assert.equal(f.focusCalls, 0);
+  assert.equal(f.sent, 0); assert.equal(f.focusCalls, 1);
 });
 
 for (const [index, phrase] of ['Go with the recommended', 'Leave it for now', 'Continue'].entries()) {
@@ -173,10 +173,10 @@ for (const [index, phrase] of ['Go with the recommended', 'Leave it for now', 'C
     const chip = byId(f.h, f.drawPanel(), `saved-reply-${index}`);
     assert.equal(chip.props.accessibilityLabel, `${phrase} — insert in the message box and close the panel`);
     chip.props.onPress();
-    assert.deepEqual(f.calls, [['insertText', ` ${phrase}`], ['close', `My draft ${phrase}`]]);
+    assert.deepEqual(f.calls, [['insertText', ` ${phrase}`], ['focus', `My draft ${phrase}`], ['close', `My draft ${phrase}`]]);
     assert.equal(f.sent, 0);
     assert.equal(f.setCalls, 0);
-    assert.equal(f.focusCalls, 0);
+    assert.equal(f.focusCalls, 1);
     assert.deepEqual(f.session.getOptionSessionAt('a', 1).choices, choices);
     assert.equal(f.session.getOptionSessionAt('a', 1).choices[0], 'B');
     assert.equal(byId(f.h, f.drawPanel(), 'option-row-B').props.accessibilityState.selected, true);

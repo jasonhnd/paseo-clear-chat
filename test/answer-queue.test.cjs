@@ -1058,6 +1058,89 @@ for (const status of ["partial", "error"]) {
   });
 }
 
+for (const [label, askedAt, rowIndex] of [
+  ["a numeric card identity", SECOND, 1],
+  ["a string card identity", String(SECOND), 1],
+]) {
+  test(`a notification carrying ${label} lands on that exact card`, async t => {
+    const newerBlue = row("blue", "Blue conversation", SECOND);
+    const q = fixture(t, { params: { agentId: "blue", askedAt } });
+    q.state.rows = [amber, newerBlue];
+    await q.settle();
+    assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+    assert.equal(q.listRows()[rowIndex].props.accessibilityState.selected, true);
+    assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+    assert.deepEqual(q.reads.map(([id]) => id), ["blue"]);
+  });
+}
+
+test("a notification whose named card is gone falls back to that conversation's first row", async t => {
+  const q = fixture(t, { params: { agentId: "blue", askedAt: String(SECOND - 1000) }, compact: false });
+  const replacement = row("blue", "Blue conversation", SECOND + 60_000);
+  q.state.rows = [amber, replacement];
+  // The scan lists a newer question in that conversation, so its timeline has to carry
+  // that reply: a row and its timeline never disagree in a real scan, and the card would
+  // rightly retire a row whose askedAt its timeline cannot confirm.
+  q.state.pages.set("blue", page("blue", [assistant(SECOND + 60_000)]));
+  await q.settle();
+  assert.equal(q.h.text(q.one("answer-queue-target")), "The question from the notification was already answered");
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+});
+
+test("a legacy notification with only agentId still lands on that conversation's first row", async t => {
+  const q = fixture(t, { params: { agentId: "blue" }, compact: false });
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+});
+
+test("a malformed card identity falls back to the conversation's first row without error", async t => {
+  const q = fixture(t, { params: { agentId: "blue", askedAt: "not-a-number" }, compact: false });
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+});
+
+test("an empty card identity falls back to the conversation's first row without error", async t => {
+  const q = fixture(t, { params: { agentId: "blue", askedAt: "" }, compact: false });
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+});
+
+test("a replayed page stamp still lands the notified question instead of claiming it was answered", async t => {
+  // An ACP session/load replay rewrites the page's askedAt. The reply-text hash and the
+  // directory's last user message survive it, and those are what the plugin already keys a
+  // notification by, so the notification still names this card after the replay.
+  const replayed = { ...row("blue", "Blue conversation", SECOND + 5_000), replyFingerprint: "fp-blue", lastUserMessageAt: FIRST };
+  const q = fixture(t, {
+    params: { agentId: "blue", askedAt: String(SECOND), replyFingerprint: "fp-blue", lastUserMessageAt: String(FIRST) },
+    compact: false,
+  });
+  q.state.rows = [amber, replayed];
+  q.state.pages.set("blue", page("blue", [assistant(SECOND + 5_000)]));
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+  assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
+});
+
+test("a notification does not claim the card was answered before the queue scan is ready", async t => {
+  // The scan is incomplete, so it cannot prove the named card is gone: the banner must not
+  // tell the reader it was already answered while the list is still partial.
+  const q = fixture(t, {
+    params: { agentId: "blue", askedAt: String(SECOND), replyFingerprint: "fp-old", lastUserMessageAt: "null" },
+    compact: false,
+  });
+  q.state.rows = [amber, { ...row("blue", "Blue conversation", SECOND + 1_000), replyFingerprint: "fp-other" }];
+  q.state.pages.set("blue", page("blue", [assistant(SECOND + 1_000)]));
+  q.state.directoryPartial = true;
+  await q.settle();
+  assert.match(q.h.text(q.one("answer-queue-target")), /From notification: Blue conversation/);
+  assert.equal(q.listRows()[1].props.accessibilityState.selected, true);
+});
+
 test("selecting a row switches the card and keeps a draft when returning to it", async t => {
   const q = fixture(t, { compact: false });
   await q.settle();
