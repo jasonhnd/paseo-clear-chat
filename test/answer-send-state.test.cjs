@@ -6,6 +6,16 @@ const reply = "1) First?\nA One\nB Two\n\n2) Second?\nA One\nB Two\n\nReply: A";
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// The 20 ms countdown expiry and the test's sleep can land in the same timers
+// phase under load; the 0 ms immediate draft write then runs after both. Wait
+// for the persisted phase instead of assuming a fixed sleep covered it.
+async function waitForSendPersisted(drafts, s1, agentId = "a", at = 10) {
+  for (let i = 0; i < 200; i++) {
+    if (drafts[s1.answerDraftKey(agentId, at)]?.pendingSendPhase === "sending") return;
+    await sleep(5);
+  }
+}
+
 function fixture(t, sender) {
   const h = createToolHarness("web", { locale: "en", width: 1280, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true, sendHold: true } });
   t.after(() => { h.unmount(); h.dispose(); });
@@ -164,11 +174,18 @@ test("S17: after the confirmation timeout a different answer typed in the chat i
   s1.publishAssistantReply("a", { at: 10, text: reply });
   s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
   assert.equal(s1.startSendHold("a", 10, 20), true);
-  await sleep(60);
+  await waitForSendPersisted(drafts, s1);
+  assert.equal(drafts[s1.answerDraftKey("a", 10)]?.pendingSendPhase, "sending", "the fired send is persisted before unmount");
   first.unmount(); first.dispose();
 
   const second = reloadFixture(t, drafts, "en", 200);
-  await sleep(260);
+  assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending", "the restored send is checking");
+  // The 200 ms window runs on the real clock; poll for the timeout state
+  // instead of sleeping a fixed 260 ms that load can overrun.
+  for (let i = 0; i < 400; i++) {
+    if (second.s.getOptionSessionAt("a", 10).sendUnconfirmed === true) break;
+    await sleep(5);
+  }
   assert.equal(second.s.getOptionSessionAt("a", 10).sendUnconfirmed, true);
   second.s.publishUserMessage("a", 12, "2A 1B");
   const after = second.s.getOptionSessionAt("a", 10);
@@ -188,13 +205,17 @@ test("S21: a different answer typed during the checking window is adopted at the
   s1.publishAssistantReply("a", { at: 10, text: reply });
   s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
   assert.equal(s1.startSendHold("a", 10, 20), true);
-  await sleep(60);
+  await waitForSendPersisted(drafts, s1);
+  assert.equal(drafts[s1.answerDraftKey("a", 10)]?.pendingSendPhase, "sending", "the fired send is persisted before unmount");
   first.unmount(); first.dispose();
 
   const second = reloadFixture(t, drafts, "en", 200);
   assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending");
   second.s.publishUserMessage("a", 12, "2A 1B");
-  await sleep(260);
+  for (let i = 0; i < 400; i++) {
+    if (second.s.getOptionSessionAt("a", 10).answeredText === "2A 1B") break;
+    await sleep(5);
+  }
   const after = second.s.getOptionSessionAt("a", 10);
   assert.equal(after.answeredText, "2A 1B", "the timeout adopts the typed answer");
   assert.deepEqual(after.choices, { 0: "B", 1: "A" });
@@ -223,9 +244,9 @@ test("S9: a reload while sending counts the answer as sent when the timeline has
   s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
   s1.noteTimelineWindow("a", "e1", 8);
   assert.equal(s1.startSendHold("a", 10, 20), true);
-  await sleep(60);
+  await waitForSendPersisted(drafts, s1);
   const stored = drafts[s1.answerDraftKey("a", 10)];
-  assert.equal(stored.pendingSendPhase, "sending");
+  assert.equal(stored?.pendingSendPhase, "sending", "the fired send is persisted before unmount");
   assert.equal(stored.pendingSendText, "1A 2B");
   assert.equal(stored.pendingSendSeq, 8, "the send records its number");
   first.unmount(); first.dispose();
@@ -235,7 +256,10 @@ test("S9: a reload while sending counts the answer as sent when the timeline has
   assert.equal(restored.sendState, "sending", "a restored send waits for the timeline");
   assert.equal(restored.interruptedSend, true);
   second.s.publishUserMessage("a", 12, "1A 2B", { seq: 9, epoch: "e1" });
-  await sleep(500);
+  for (let i = 0; i < 400; i++) {
+    if (second.s.getOptionSessionAt("a", 10)?.sendState === "sent") break;
+    await sleep(5);
+  }
   const after = second.s.getOptionSessionAt("a", 10);
   assert.equal(after.sendState, "sent");
   assert.equal(after.readOnly, true);
@@ -255,7 +279,8 @@ test("S9: a reload while sending waits for the timeline instead of warning early
   s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
   s1.noteTimelineWindow("a", "e1", 8);
   assert.equal(s1.startSendHold("a", 10, 20), true);
-  await sleep(60);
+  await waitForSendPersisted(drafts, s1);
+  assert.equal(drafts[s1.answerDraftKey("a", 10)]?.pendingSendPhase, "sending", "the fired send is persisted before unmount");
   first.unmount(); first.dispose();
 
   const second = reloadFixture(t, drafts, "en", 1200);
@@ -277,7 +302,10 @@ test("S9: a reload while sending waits for the timeline instead of warning early
   await sleep(600);
   assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending", "the check is still waiting, not warning");
   second.s.publishUserMessage("a", 12, "1A 2B", { seq: 9, epoch: "e1" });
-  await sleep(30);
+  for (let i = 0; i < 400; i++) {
+    if (second.s.getOptionSessionAt("a", 10)?.sendState === "sent") break;
+    await sleep(5);
+  }
   const after = second.s.getOptionSessionAt("a", 10);
   assert.equal(after.sendState, "sent");
   assert.equal(after.readOnly, true);
@@ -297,14 +325,18 @@ test("S9: a reload with no timeline answer warns only after the confirmation win
   s1.publishAssistantReply("a", { at: 10, text: reply });
   s1.choose("a", 0, "A"); s1.choose("a", 1, "B");
   assert.equal(s1.startSendHold("a", 10, 20), true);
-  await sleep(60);
+  await waitForSendPersisted(drafts, s1);
+  assert.equal(drafts[s1.answerDraftKey("a", 10)]?.pendingSendPhase, "sending", "the fired send is persisted before unmount");
   first.unmount(); first.dispose();
 
   const second = reloadFixture(t, drafts, "en", 200);
   assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending", "the card checks before it warns");
   await sleep(120);
   assert.equal(second.s.getOptionSessionAt("a", 10).sendState, "sending", "still inside the window");
-  await sleep(150);
+  for (let i = 0; i < 400; i++) {
+    if (second.s.getOptionSessionAt("a", 10).sendUnconfirmed === true) break;
+    await sleep(5);
+  }
   const after = second.s.getOptionSessionAt("a", 10);
   assert.equal(after.sendState, "idle");
   assert.equal(after.interruptedSend, true);
