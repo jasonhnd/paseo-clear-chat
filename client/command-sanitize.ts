@@ -10,7 +10,10 @@
  *    the last segment is PWD (a bare `PWD`, the working directory, stays), when a segment
  *    ends in PASSWORD (`PGPASSWORD`), or when PASS is the last segment.
  *    The same rule applies to every `name=value` inside a quoted form body or URL query
- *    string. PASSAGE and AUTHOR stay.
+ *    string. PASSAGE and AUTHOR stay. An exact OpenSSH ssh_config keyword
+ *    (any case; see SSH_CONFIG_KEYWORDS) is not a secret name, so
+ *    `StrictHostKeyChecking=no` stays. `Password=` and any other spelling
+ *    still mask.
  * 3. Flags: only the exact names token, password, passwd, pass, passphrase, api-key,
  *    apikey, secret, auth-token, access-token, client-secret, private-key and key (case-
  *    insensitive) mask a space- or `=`-attached value. A private-key/key value that looks
@@ -25,7 +28,10 @@
  *    start a segment so the next command word can be recognized; they do not stop
  *    masking. A bare word after a space (a database name or an option value) does not
  *    start a segment. A port-list command word after a space does (`mysql -p… ssh -p22`
- *    keeps 22), unless that word is the value of a bare flag such as `-h`. After a port
+ *    keeps 22), unless that word is the value of a bare flag such as `-h`. While
+ *    the segment command is ssh, the argument-taking options from ssh(1) (see
+ *    SSH_ARGUMENT_OPTION) also keep that area open through the whole next shell
+ *    word. The same letters on psql, nc, ncat or redis-cli do not. After a port
  *    segment, a separator and a non-port command mask again. Backslash-escaped letters in that
  *    command word (such as `m\ysql`) are removed for the match only, so the word keeps
  *    its spelling while the password is masked. A bare or empty `-p`, grouped short
@@ -72,7 +78,8 @@
  *    segments as a bare name. After a mysql or mariadb word (including a backslash-escaped
  *    spelling of either), an attached `-p` value stays masked through later segments.
  *    A separator only starts a segment; masking stops only while that segment's command
- *    word is a port command (see PORT_P_COMMANDS). A later non-port command masks again.
+ *    word is a port command (see PORT_P_COMMANDS). On ssh, argument-taking options
+ *    from ssh(1) keep that area open. A later non-port command masks again.
  *    A value that is already exactly `***` stays. A following word that starts with `-` is
  *    another flag, not a value.
  * 9. A value that is a whole `$( ... )` substitution becomes `***`, never half a pair of
@@ -129,6 +136,50 @@ const isValueTakingOption = (word: string): boolean => {
   return lower === "-h" || lower === "-i" || lower === "-l"
     || lower === "--host" || lower === "--identity" || lower === "--user" || lower === "--login";
 };
+// ssh(1) options that take the next shell word. OpenSSH 9.9p2 synopsis
+// (man7.org ssh(1), tarball openssh-9.9p2, dated 2024-07-18):
+// -B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -P -p -Q -R -S -W -w.
+// Exact two-character flag, case-insensitive, and only while the port
+// segment's command is ssh. -oKeyword=value is not exact, so it does not
+// swallow the following word. Unknown flags still end the area.
+const SSH_ARGUMENT_OPTION = new Set([
+  "b", "c", "d", "e", "f", "i", "j", "l", "m", "o", "p", "q", "r", "s", "w",
+]);
+const isSshCommandWord = (word: string): boolean =>
+  word.slice(word.lastIndexOf("/") + 1).toLowerCase() === "ssh";
+const isSshArgumentOption = (word: string): boolean =>
+  word.length === 2 && word[0] === "-" && SSH_ARGUMENT_OPTION.has(word[1]!.toLowerCase());
+// Client keywords from OpenSSH 9.9p1 readconf.c keywords[] (portable tag
+// V_9_9_P1, 125 names, deprecated and unsupported included). Exact spelling
+// after lowercasing: host_key_alias and NotStrictHostKeyChecking do not match.
+const SSH_CONFIG_KEYWORDS = new Set((
+  "addkeystoagent addressfamily afstokenpassing batchmode bindaddress bindinterface " +
+  "canonicaldomains canonicalizefallbacklocal canonicalizehostname canonicalizemaxdots " +
+  "canonicalizepermittedcnames casignaturealgorithms certificatefile " +
+  "challengeresponseauthentication channeltimeout checkhostip cipher ciphers " +
+  "clearallforwardings compression compressionlevel connectionattempts connecttimeout " +
+  "controlmaster controlpath controlpersist dsaauthentication dynamicforward " +
+  "enableescapecommandline enablesshkeysign escapechar exitonforwardfailure fallbacktorsh " +
+  "fingerprinthash forkafterauthentication forwardagent forwardx11 forwardx11timeout " +
+  "forwardx11trusted gatewayports globalknownhostsfile globalknownhostsfile2 " +
+  "gssapiauthentication gssapidelegatecredentials hashknownhosts host " +
+  "hostbasedacceptedalgorithms hostbasedauthentication hostbasedkeytypes hostkeyalgorithms " +
+  "hostkeyalias hostname identitiesonly identityagent identityfile identityfile2 " +
+  "ignoreunknown include ipqos kbdinteractiveauthentication kbdinteractivedevices keepalive " +
+  "kerberosauthentication kerberostgtpassing kexalgorithms knownhostscommand localcommand " +
+  "localforward loglevel logverbose macs match nohostauthenticationforlocalhost " +
+  "numberofpasswordprompts obscurekeystroketiming passwordauthentication permitlocalcommand " +
+  "permitremoteopen pkcs11provider port preferredauthentications protocol proxycommand " +
+  "proxyjump proxyusefdpass pubkeyacceptedalgorithms pubkeyacceptedkeytypes " +
+  "pubkeyauthentication rekeylimit remotecommand remoteforward requesttty requiredrsasize " +
+  "revokedhostkeys rhostsauthentication rhostsrsaauthentication rsaauthentication " +
+  "securitykeyprovider sendenv serveralivecountmax serveraliveinterval sessiontype setenv " +
+  "skeyauthentication smartcarddevice stdinnull streamlocalbindmask streamlocalbindunlink " +
+  "stricthostkeychecking syslogfacility tag tcpkeepalive tisauthentication tunnel " +
+  "tunneldevice updatehostkeys useprivilegedport user userknownhostsfile userknownhostsfile2 " +
+  "useroaming usersh verifyhostkeydns visualhostkey xauthlocation"
+).split(" "));
+const isSshConfigKeyword = (name: string): boolean => SSH_CONFIG_KEYWORDS.has(name.toLowerCase());
 const isDatabaseCommandWord = (word: string): boolean => {
   const executable = word.slice(word.lastIndexOf("/") + 1);
   return executable === "mysql" || executable === "mariadb"
@@ -283,11 +334,13 @@ function previousWordIndex(tokens: readonly string[], index: number): number | n
 }
 
 function isSecretName(name: string): boolean {
+  if (isSshConfigKeyword(name)) return false;
   return nameSegments(name).some(segment => SECRET_NAME_SEGMENTS.has(segment))
     || maskedNameEnding(name);
 }
 
 function isSecretHeaderName(name: string): boolean {
+  if (isSshConfigKeyword(name)) return false;
   return nameSegments(name).some(segment => SECRET_HEADER_SEGMENTS.has(segment));
 }
 
@@ -1025,6 +1078,7 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
   const nestedScriptIndexes = new Set<number>();
   let seenDatabase = false;
   let segmentPort = false;
+  let sshSegment = false;
   let portClosed = false;
   let takeValue = false;
   let databaseOptions = false;
@@ -1035,6 +1089,7 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
       if (COMMAND_BREAK.test(word)) {
         atCommandStart = true;
         segmentPort = false;
+        sshSegment = false;
         portClosed = false;
         takeValue = false;
         databaseOptions = false;
@@ -1045,21 +1100,24 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
       if (segmentPort) portClosed = true;
       seenDatabase = true;
       segmentPort = false;
+      sshSegment = false;
       takeValue = false;
       databaseOptions = true;
       if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) atCommandStart = false;
     } else if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) {
       atCommandStart = false;
       segmentPort = isPortPCommandWord(word);
+      sshSegment = segmentPort && isSshCommandWord(word);
       portClosed = false;
       takeValue = false;
       databaseOptions = seenDatabase && !segmentPort;
-    } else if (segmentPort && isValueTakingOption(word)) {
+    } else if (segmentPort && (isValueTakingOption(word) || (sshSegment && isSshArgumentOption(word)))) {
       takeValue = true;
     } else if (segmentPort && (word.startsWith("-") || takeValue)) {
       takeValue = false;
     } else if (segmentPort) {
       segmentPort = false;
+      sshSegment = false;
       portClosed = true;
       takeValue = false;
       databaseOptions = seenDatabase;
@@ -1068,6 +1126,7 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
       const prev = previous === null ? "" : tokens[previous]!;
       if (!isBareOption(prev)) {
         segmentPort = true;
+        sshSegment = isSshCommandWord(word);
         takeValue = false;
         databaseOptions = false;
       }
@@ -1170,7 +1229,7 @@ function hasApiKeyPair(name: string): boolean {
 }
 
 function secretScanName(name: string): boolean {
-  if (name.length === 0) return false;
+  if (name.length === 0 || isSshConfigKeyword(name)) return false;
   const parts = charScanSegments(name);
   if (parts.length === 1 && parts[0] === "PWD") return false;
   if (hasApiKeyPair(name)) return true;
@@ -1387,12 +1446,17 @@ function maskByCharacterScan(text: string): string {
   let mysqlCursor = 0;
   let seenDatabase = false;
   let portSegment = false;
+  let sshSegment = false;
   let portClosed = false;
   let takeValue = false;
+  let sshArg = false;
   let awaitingCommand = true;
   // A port command keeps an attached -p only through its own options: until the first
-  // word that does not start with "-" and is not the value of -h/-i/-l. After that
-  // word, and after any mysql/mariadb word, attached -p is masked again.
+  // word that does not start with "-" and is not the value of -h/-i/-l. On ssh, the
+  // ssh(1) argument options keep the area open through the whole next shell word,
+  // including the pieces after "=" or ":". After that word, and after any mysql or
+  // mariadb word, attached -p is masked again.
+  const gluedTail = (at: number): boolean => at > 0 && !/[\s;&|]/u.test(text[at - 1]!);
   const isWordChar = (char: string): boolean => {
     const code = char.charCodeAt(0);
     return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
@@ -1435,12 +1499,16 @@ function maskByCharacterScan(text: string): string {
     if (head === ";" || head === "&" || head === "|" || head === "\n" || head === "\r") {
       awaitingCommand = true;
       portSegment = false;
+      sshSegment = false;
+      sshArg = false;
       portClosed = false;
       takeValue = false;
     }
     if (mysqlCursor < mysqlEnds.length && index >= mysqlEnds[mysqlCursor]!) {
       seenDatabase = true;
       portSegment = false;
+      sshSegment = false;
+      sshArg = false;
       mysqlCursor += 1;
     }
     if (isWordChar(head) && (index === 0 || !isWordChar(text[index - 1]!))) {
@@ -1449,20 +1517,35 @@ function maskByCharacterScan(text: string): string {
         if (portSegment) portClosed = true;
         seenDatabase = true;
         portSegment = false;
+        sshSegment = false;
+        sshArg = false;
         takeValue = false;
         awaitingCommand = false;
+      } else if (portSegment && sshSegment && isSshArgumentOption(word)) {
+        takeValue = true;
+        sshArg = true;
       } else if (portSegment && isValueTakingOption(word)) {
         takeValue = true;
-      } else if (portSegment && (word.startsWith("-") || takeValue)) {
+        sshArg = false;
+      } else if (portSegment && takeValue) {
         takeValue = false;
+      } else if (portSegment && sshArg && gluedTail(index)) {
+        sshArg = true;
+      } else if (portSegment && word.startsWith("-")) {
+        takeValue = false;
+        sshArg = false;
       } else if (portSegment) {
         portSegment = false;
+        sshSegment = false;
+        sshArg = false;
         portClosed = true;
         takeValue = false;
       } else if (awaitingCommand) {
         const envAssign = /^[A-Za-z_][A-Za-z0-9_]*$/u.test(word) && text[index + word.length] === "=";
         if (!envAssign && !word.startsWith("-")) {
           portSegment = isPortPCommandWord(word);
+          sshSegment = portSegment && isSshCommandWord(word);
+          sshArg = false;
           portClosed = false;
           takeValue = false;
           awaitingCommand = false;
@@ -1470,6 +1553,8 @@ function maskByCharacterScan(text: string): string {
       } else if (!portClosed && !word.startsWith("-") && isPortPCommandWord(word)
         && /[ \t\u00a0\u3000]/.test(text[index - 1] ?? "") && !isBareOption(previousScanWord(index))) {
         portSegment = true;
+        sshSegment = isSshCommandWord(word);
+        sshArg = false;
         takeValue = false;
       }
     }
