@@ -1193,8 +1193,9 @@ test("ordinary command lines keep their masks and never drop below the baseline"
     ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***", 2],
     ["ssh -p22 host mysql -pSecret", "ssh -p22 host mysql -p***", 1],
     ["ssh host 'mysql -u root -pSecret'", "ssh host 'mysql -u root -p***'", 1],
-    ["ssh -o StrictHostKeyChecking=no -p22 host", "ssh -o StrictHostKeyChecking=*** -p22 host", 1],
-    ["ssh -o HostKeyAlias=alias1 -p22 host", "ssh -o HostKeyAlias=*** -p22 host", 1],
+    // ssh 允许的例外：ssh -o 已知选项名的值原样显示、星号 0，不按基线个数要求（与上面 ssh 例外块同口径）。
+    ["ssh -o StrictHostKeyChecking=no -p22 host", "ssh -o StrictHostKeyChecking=no -p22 host", 0],
+    ["ssh -o HostKeyAlias=alias1 -p22 host", "ssh -o HostKeyAlias=alias1 -p22 host", 0],
     ["ssh -o PubkeyAuthentication=yes -p22 host", "ssh -o PubkeyAuthentication=yes -p22 host", 0],
     [String.raw`ssh -p22 host m\ysql -pSecret`, String.raw`ssh -p22 host m\ysql -p***`, 1],
     ["cat /Users/someone/app/file.ts", "cat ~/app/file.ts", 0],
