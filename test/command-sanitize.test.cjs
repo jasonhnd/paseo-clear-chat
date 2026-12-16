@@ -937,3 +937,154 @@ test("a 200000-character line with many attached -p values finishes within a wid
   assert.equal(out.includes("Demo42"), false);
   assert.ok(out.includes("ssh -p22 host"));
 });
+
+// r25 一：单引号里用反斜杠转义单引号写成的 JSON（`curl -d '{\'tokens\':\'<值>\'}'`）。
+// 基线把值原样留下，并从最后一个单引号起把整段收成 ***（值露出、地址与后文丢掉）。
+// 现在这种写法的密钥值读作 ***，接口地址与后面的文字原样，和双引号写法一样。
+test("a single-quoted JSON body that escapes its quotes masks the secret and keeps the tail", () => {
+  const cases = [
+    [String.raw`curl -d '{\'tokens\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'tokens\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'token\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'token\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'password\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'password\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'passwd\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'passwd\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'api.key\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'api.key\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'api_key\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'api_key\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'apikey\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'apikey\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'apiKey\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'apiKey\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'secret\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'secret\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'access_token\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'access_token\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'TOKENS\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'TOKENS\':\'***\'}' https://api TAILNOTE`],
+    // A value with a space is masked whole, quotes kept.
+    [String.raw`curl -d '{\'password\':\'Demo 42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'password\':\'***\'}' https://api TAILNOTE`],
+    // No tail at all, and a header carrying the same body.
+    [String.raw`curl -d '{\'tokens\':\'Demo42\'}' https://api`,
+      String.raw`curl -d '{\'tokens\':\'***\'}' https://api`],
+    [String.raw`curl -H 'X: {\'password\':\'Demo42\'}' https://api tail`,
+      String.raw`curl -H 'X: {\'password\':\'***\'}' https://api tail`],
+    [String.raw`curl --data '{\'tokens\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl --data '{\'tokens\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`echo '{\'password\':\'Demo42\'}' tail`,
+      String.raw`echo '{\'password\':\'***\'}' tail`],
+    // A second member keeps its own value; only the secret member is masked.
+    [String.raw`curl -d '{\'user\':\'a\', \'tokens\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'user\':\'a\', \'tokens\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'tokens\':\'a,b\',\'user\':\'c\'}' https://api tail`,
+      String.raw`curl -d '{\'tokens\':\'***\',\'user\':\'c\'}' https://api tail`],
+  ];
+  // A 120-character value is masked as a whole, not cut at a length limit.
+  const longValue = "A".repeat(120);
+  cases.push([
+    "curl -d '{\\'tokens\\':\\'" + longValue + "\\'}' https://api TAILNOTE",
+    "curl -d '{\\'tokens\\':\\'***\\'}' https://api TAILNOTE",
+  ]);
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// 反例：这些名字不是密钥名，值原样。基线在这种写法下也不遮值（只把行尾收成 ***），
+// 所以这里不能因为本轮改动而多遮。
+test("escaped JSON names that are not secret keys keep their value and the tail", () => {
+  const keys = ["foobar", "count", "id", "user", "name", "tokenizer", "monkey"];
+  for (const key of keys) {
+    const command = String.raw`curl -d '{\'` + key + String.raw`\':\'Demo42\'}' https://api TAILNOTE`;
+    const expected = String.raw`curl -d '{\'` + key + String.raw`\':\'Demo42\'}' https://api TAILNOTE`;
+    assert.equal(sanitize(command), expected, key);
+    assert.equal(sanitize(command).includes("Demo42"), true, key);
+  }
+});
+
+// 一个没关上的单引号不再从最后一个引号起把整行吞掉：`\'` 是这个写法自己的转义。
+// 基线读数是 `echo 'a\'b***`、`mysql -p*** 'x\' y***`（各 1 个星号，尾部被吞）；
+// 现在的尾部原样，唯一的星号是数据库密码。真正没关上的引号仍按不确定处理（末例行）。
+test("an escaped single quote keeps the rest of a single-quoted run", () => {
+  const cases = [
+    [String.raw`echo 'a\'b' tail`, String.raw`echo 'a\'b' tail`],
+    [String.raw`mysql -pDemo42 'x\' y'`, String.raw`mysql -p*** 'x\' y'`],
+    [String.raw`echo 'a\'b token=Demo42`, "echo ***"],
+    ["mysql -pDemo42 'x\\' -pSecond42", "mysql -p*** ***"],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// 对照基线 3859dbed：下列普通命令逐字不变，星号个数不得少于基线实跑值。
+// 第三列是基线代码实跑的 *** 个数（先跑到再写死）。少一个都不收。
+test("ordinary command lines keep their masks and never drop below the baseline", () => {
+  const cases = [
+    ["OPENAI_API_KEY=Demo42 cat file", "OPENAI_API_KEY=*** cat file", 1],
+    ["token=Demo42 run", "token=*** run", 1],
+    ["export GITHUB_TOKEN=Demo42", "export GITHUB_TOKEN=***", 1],
+    ["A=1 B=2 SECRET_KEY=Demo42 C=3", "A=1 B=2 SECRET_KEY=*** C=3", 1],
+    ["accessToken=Demo42 run", "accessToken=*** run", 1],
+    ["clientSecret=Demo42 run", "clientSecret=*** run", 1],
+    ['TOKEN="Demo 42" npm test', 'TOKEN="***" npm test', 1],
+    ["TOKEN='abc def' run", "TOKEN='***' run", 1],
+    ["PATH=/usr/bin;TOKEN=Demo42 npm test", "PATH=/usr/bin;TOKEN=*** npm test", 1],
+    ["A=1&&GITHUB_TOKEN=Demo42 run", "A=1&&GITHUB_TOKEN=*** run", 1],
+    ["curl -d 'user=b&password=Demo42' https://x", "curl -d 'user=b&password=***' https://x", 1],
+    ['curl "https://x/cb?token=Demo42"', 'curl "https://x/cb?token=***"', 1],
+    ["curl 'https://x/?a=1&token=Demo42'", "curl 'https://x/?a=1&token=***'", 1],
+    ["curl https://x/?a=1&token=Demo42", "curl https://x/?a=1&token=***", 1],
+    ["curl -H \"Authorization: Bearer " + "Demo42" + "\" https://x", "curl -H \"Authorization: Bearer ***\" https://x", 1],
+    ["curl -H 'X-Api-Key: " + "Demo42" + "' https://x", "curl -H 'X-Api-Key: ***' https://x", 1],
+    ["curl --password " + "Demo42" + " https://x", "curl --password *** https://x", 1],
+    ["curl --password=Demo42 https://x", "curl --password=*** https://x", 1],
+    ["curl -u svc:Demo42 https://x", "curl -u svc:*** https://x", 1],
+    ["curl --proxy-user svc:Demo42 https://x", "curl --proxy-user svc:*** https://x", 1],
+    ["curl https://user:" + "Demo42" + "@example.invalid/x", "curl https://user:***@example.invalid/x", 1],
+    ["mysql -pDemo42 mydb", "mysql -p*** mydb", 1],
+    ["mysql -p'Demo 42' --port=3306", "mysql -p'***' --port=3306", 1],
+    ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p5432", 1],
+    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***", 2],
+    ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***", 2],
+    ["ssh -p22 host mysql -pSecret", "ssh -p22 host mysql -p***", 1],
+    ["ssh host 'mysql -u root -pSecret'", "ssh host 'mysql -u root -p***'", 1],
+    ["ssh -o StrictHostKeyChecking=no -p22 host", "ssh -o StrictHostKeyChecking=*** -p22 host", 1],
+    ["ssh -o HostKeyAlias=alias1 -p22 host", "ssh -o HostKeyAlias=*** -p22 host", 1],
+    ["ssh -o PubkeyAuthentication=yes -p22 host", "ssh -o PubkeyAuthentication=yes -p22 host", 0],
+    [String.raw`ssh -p22 host m\ysql -pSecret`, String.raw`ssh -p22 host m\ysql -p***`, 1],
+    ["cat /Users/someone/app/file.ts", "cat ~/app/file.ts", 0],
+    ["cat /home/someone/app/file.ts", "cat ~/app/file.ts", 0],
+    ["sh -c 'TOKEN=Demo42 curl https://x'", "sh -c 'TOKEN=*** curl https://x'", 1],
+    ['bash -c "export TOKEN=Demo42"', 'bash -c "export TOKEN=***"', 1],
+    [String.raw`curl -d '{"tokens":"Demo42"}' https://x`, String.raw`curl -d '{"tokens":"***"}' https://x`, 1],
+    [String.raw`curl -d "{'tokens':'Demo42'}" https://x`, String.raw`curl -d "{'tokens':'***'}" https://x`, 1],
+    [String.raw`curl -d '{\"tokens\":\"Demo42\"}' https://x`, String.raw`curl -d '{\"tokens\":\"***\"}' https://x`, 1],
+    [String.raw`curl -d '{"tokens":"Demo 42"}' https://x`, String.raw`curl -d '{"tokens":"***"}' https://x`, 1],
+    ["ssh-keygen -t ed25519 -C me@example.com", "ssh-keygen -t ed25519 -C me@example.com", 0],
+    ["git commit -m 'fix token parsing'", "git commit -m 'fix token parsing'", 0],
+    ["grep TOKEN file", "grep TOKEN file", 0],
+    ['echo "fix auth timeout"', 'echo "fix auth timeout"', 0],
+    ["docker run -e PGPASSWORD=Demo42 db", "docker run -e PGPASSWORD=*** db", 1],
+    ['psql "postgres://user:' + "Demo42" + '@db/x"', 'psql "postgres://user:***@db/x"', 1],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars, command + " stars " + stars + " < baseline " + baselineStars);
+  }
+});
+
+// Wide on purpose, like the -p guard above: the ratio is measured outside CI.
+test("a 200000-character line of escaped single-quoted JSON finishes within a wide limit", () => {
+  const chunk = String.raw`curl -d '{\'tokens\':\'Demo42\'}' https://api `;
+  let line = "";
+  while (line.length < 200000) line += chunk;
+  const started = Date.now();
+  const out = sanitize(line);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, "elapsed " + elapsed);
+  assert.equal(out.includes("Demo42"), false);
+  assert.ok(out.includes("https://api"));
+});

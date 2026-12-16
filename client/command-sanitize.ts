@@ -34,7 +34,10 @@
  * 4. `Name: value`, JSON `"name": "value"` and nested JSON: every key in one word is
  *    scanned in order, not only the first. A key masks its value when its segments hit
  *    rule 2 or it is Authorization. A quoted form body `a=1&password=x` uses rule 2.
- *    Bearer and Basic always keep the word and mask the value after it.
+ *    Bearer and Basic always keep the word and mask the value after it. A JSON body
+ *    written inside a single-quoted word may escape its quotes as `\'name\'`; the
+ *    escaped name uses the same segments as the final character scan, and its value
+ *    closes at `\'` followed by `,`, `}`, `]` or the end of the line.
  * 5. A home path (`/Users/<name>/`, `/home/<name>/`, `X:\Users\<name>\`,
  *    `X:/Users/<name>/`; users case-insensitive) becomes `~/` only at a word start, after
  *    whitespace, `=` or a quote, so a URL's `/home/` is left alone.
@@ -49,7 +52,10 @@
  *    that is not a quote is payload bytes. When any layer is uncertain — a quote never
  *    closes, nested quotes do not resolve, a backslash sits on a quote, or nesting is
  *    deeper than the scanner — that command keeps its first word and the rest of the
- *    arguments become `***`. No finer credential match runs inside that fragment.
+ *    arguments become `***`. A backslash before a single quote inside a single-quoted
+ *    run is that form's own escape and keeps the run open, so `'{\'tokens\':\'x\'}'`
+ *    is one closed word rather than an unclosed quote. No finer credential match runs
+ *    inside a fragment that stays uncertain.
  *    Segments split on a separator that is still outside the uncertain region keep the
  *    rules above. If a separator itself might sit inside the unclosed quote, everything
  *    from that quote through the end of the line becomes `***`. A `$( ... )` inside a
@@ -155,7 +161,7 @@ function inEscapedJson(text: string, backslash: number): boolean {
  * or a comma that starts another member (`\"name\":`). A comma inside the string does
  * not close it, so `\"pass\":\"a\",b\"` masks through the last quote.
  */
-function closesEscapedValue(text: string, quoteAt: number): boolean {
+function closesEscapedValue(text: string, quoteAt: number, quote = "\""): boolean {
   let after = quoteAt + 1;
   while (after < text.length && (text[after] === " " || text[after] === "\t")) after += 1;
   const next = text[after] ?? "";
@@ -165,12 +171,12 @@ function closesEscapedValue(text: string, quoteAt: number): boolean {
   while (member < text.length && /\s/u.test(text[member]!)) member += 1;
   if (text[member] === "}" || text[member] === "]") return true;
   while (member < text.length && text[member] === "\\") member += 1;
-  if (text[member] !== "\"") return false;
+  if (text[member] !== quote) return false;
   member += 1;
   let nameEnd = member;
   while (nameEnd < text.length && /[A-Za-z0-9_.-]/u.test(text[nameEnd]!)) nameEnd += 1;
   while (nameEnd < text.length && text[nameEnd] === "\\") nameEnd += 1;
-  if (text[nameEnd] !== "\"") return false;
+  if (text[nameEnd] !== quote) return false;
   nameEnd += 1;
   while (nameEnd < text.length && /\s/u.test(text[nameEnd]!)) nameEnd += 1;
   return text[nameEnd] === ":";
@@ -226,6 +232,9 @@ function tokenizeCommand(text: string): { tokens: string[]; uncertainFrom: numbe
     if (quote !== null) {
       word += char;
       if (quote !== "'" && char === "\\" && index + 1 < text.length) { word += text[index + 1]; index += 1; continue; }
+      // A JSON body written inside a single-quoted word escapes its own quotes as \'
+      // (a habit from JSON, not shell). Keep the quote open so the body stays one word.
+      if (quote === "'" && char === "\\" && text[index + 1] === "'") { word += "'"; index += 1; continue; }
       if (char === quote) { quote = null; quoteAt = -1; }
       continue;
     }
@@ -376,7 +385,7 @@ function maskValueAt(text: string, start: number, headerMode: boolean): MaskedVa
     for (let end = start + 2; end < limit; end += 1) {
       if (text[end] === "\n" || text[end] === "\r") break;
       if (!text.startsWith(closer, end)) continue;
-      if (closesEscapedValue(text, end + 1)) { close = end; break; }
+      if (closesEscapedValue(text, end + 1, quote)) { close = end; break; }
       end += 1;
     }
     if (close >= 0) return { text: `\\${quote}***\\${quote}`, end: close + 2 };
@@ -447,6 +456,8 @@ interface NameAt {
   end: number;
   colon: number;
   valueStart: number;
+  /** True when the name was written as `\'name\'` / `\"name\"` inside a JSON body. */
+  escaped: boolean;
 }
 
 /** Parses a bare or quoted name at `index`; colon is -1 when the name has no colon. */
@@ -456,16 +467,18 @@ function nameAt(text: string, index: number): NameAt | null {
     const q = text[cursor + 1]!;
     const nameStart = cursor + 2;
     let nameEnd = nameStart;
-    while (nameEnd < text.length && isNameChar(text[nameEnd]!)) nameEnd += 1;
+    // A JSON name may hold a dot (`api.key`); the plain and quoted name paths keep
+    // their own character set.
+    while (nameEnd < text.length && (isNameChar(text[nameEnd]!) || text[nameEnd] === ".")) nameEnd += 1;
     if (nameEnd > nameStart && text.charCodeAt(nameEnd) === 92 && text[nameEnd + 1] === q) {
       let after = nameEnd + 2;
       while (after < text.length && text[after] === " ") after += 1;
       const nm = text.slice(nameStart, nameEnd);
-      if (text[after] !== ":") return { name: nm, end: nameEnd + 2, colon: -1, valueStart: nameEnd + 2 };
+      if (text[after] !== ":") return { name: nm, end: nameEnd + 2, colon: -1, valueStart: nameEnd + 2, escaped: true };
       const colon2 = after;
       let vs = colon2 + 1;
       while (vs < text.length && /\s/u.test(text[vs]!)) vs += 1;
-      return { name: nm, end: nameEnd + 2, colon: colon2, valueStart: vs };
+      return { name: nm, end: nameEnd + 2, colon: colon2, valueStart: vs, escaped: true };
     }
   }
   let name: string;
@@ -483,11 +496,11 @@ function nameAt(text: string, index: number): NameAt | null {
   }
   const end = cursor;
   while (cursor < text.length && text[cursor] === " ") cursor += 1;
-  if (text[cursor] !== ":") return { name, end, colon: -1, valueStart: end };
+  if (text[cursor] !== ":") return { name, end, colon: -1, valueStart: end, escaped: false };
   const colon = cursor;
   cursor += 1;
   while (cursor < text.length && /\s/u.test(text[cursor]!)) cursor += 1;
-  return { name, end, colon, valueStart: cursor };
+  return { name, end, colon, valueStart: cursor, escaped: false };
 }
 
 function maskColonPairs(text: string): string {
@@ -499,7 +512,12 @@ function maskColonPairs(text: string): string {
     if (parsed.colon < 0) { out += text.slice(index, parsed.end); index = parsed.end; continue; }
     const valueStart = parsed.valueStart;
     if (valueStart >= text.length) { out += text.slice(index); break; }
-    if (!isSecretHeaderName(parsed.name)) {
+    // An escaped JSON name uses the same segments as the final character scan, so
+    // `\'tokens\'` masks exactly like `"tokens"` does.
+    const secretName = parsed.escaped
+      ? isSecretHeaderName(parsed.name) || secretScanName(parsed.name)
+      : isSecretHeaderName(parsed.name);
+    if (!secretName) {
       if (text[valueStart] === "{" || text[valueStart] === "[") {
         out += text.slice(index, valueStart);
         index = valueStart;
