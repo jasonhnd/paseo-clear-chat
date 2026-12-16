@@ -31,7 +31,7 @@ import {
 import { displayedDayCount, type MyMessagesCalendarSnapshot } from "../my-messages-calendar-feed";
 import { loadDecisionWeek, type DecisionWeekLoad } from "../my-messages-decision-week";
 import { resetLastDecisionCache } from "../last-decision";
-import { formatDayLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
+import { formatDayLabel, formatDecisionMonthLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
 import { nowMs } from "../my-messages-clock";
 import type { MyMessagesSearch } from "../my-messages-search";
 import { updateEnhancerPreferences, useEnhancerPreferences } from "../preferences";
@@ -328,9 +328,11 @@ export function MyMessagesCalendarScreen({
   const rankingState: RankingState = snapshot.daysStatus !== "ready" || !snapshot.conversationMonthsKnown
     ? "unavailable"
     : monthIncomplete ? "partial" : "complete";
-  const panelTitle = visibleMonth === monthKeyOfDay(today)
+  const viewingCurrentMonth = visibleMonth === monthKeyOfDay(today);
+  const panelTitle = viewingCurrentMonth
     ? t("myMessages.calendar.monthPanelTitle")
     : formatMonthTitle(locale, visibleMonth);
+  const decisionMonthLabel = viewingCurrentMonth ? null : formatDecisionMonthLabel(locale, visibleMonth);
 
   const minMonth = monthKeyOfDay(snapshot.firstDay ?? today);
   const maxMonth = monthKeyOfDay(today);
@@ -1021,6 +1023,7 @@ export function MyMessagesCalendarScreen({
                 decisions={monthDecisionCount}
                 decisionsKnown={snapshot.decisionsKnown}
                 decisionsPending={monthBackfillPending}
+                decisionMonthLabel={decisionMonthLabel}
                 compact
                 locale={locale}
                 tokens={tokens}
@@ -1050,6 +1053,7 @@ export function MyMessagesCalendarScreen({
                     decisions={monthDecisionCount}
                     decisionsKnown={snapshot.decisionsKnown}
                     decisionsPending={monthBackfillPending}
+                    decisionMonthLabel={decisionMonthLabel}
                     compact={false}
                     locale={locale}
                     tokens={tokens}

@@ -537,6 +537,8 @@
       "only": "決定だけ",
       "monthCount": "今月の決定 {{count}} 件",
       "monthCountPending": "今月の決定 {{count}}+ 件",
+      "monthCountNamed": "{{month}}の決定 {{count}} 件",
+      "monthCountNamedPending": "{{month}}の決定 {{count}}+ 件",
       "partial": "一部の会話を読めず、決定が欠けている可能性があります。",
       "outcome": {
         "inProgress": "進行中",

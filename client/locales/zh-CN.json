@@ -537,6 +537,8 @@
       "only": "只看决定",
       "monthCount": "本月拍板 {{count}} 次",
       "monthCountPending": "本月拍板 {{count}}+ 次",
+      "monthCountNamed": "{{month}}拍板 {{count}} 次",
+      "monthCountNamedPending": "{{month}}拍板 {{count}}+ 次",
       "partial": "有些对话没读全，部分决定可能没记上。",
       "outcome": {
         "inProgress": "进行中",
