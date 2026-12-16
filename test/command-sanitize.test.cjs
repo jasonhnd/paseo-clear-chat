@@ -631,3 +631,25 @@ test("a later non-database -p port on the same line stays, database passwords st
   ];
   for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
 });
+
+// r24 甲返工一：同一条数据库命令里，库名（位置参数）后面的紧贴 -p 仍是这条命令自己的密码，
+// 两处都遮；不认识的普通词不再当新命令关窗。只有分隔符、或已知把 -p 当端口的命令
+// （ssh、scp、psql 等清单）出现时才关窗。
+test("a database name or unknown word still masks a later -p value in the same command", () => {
+  const cases = [
+    // REVIEW 必改 1 的 4 条：库名、-h 夹在中间，第二处紧贴 -p 密码两处都遮。
+    ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***"],
+    ["mariadb -pFirst42 mydb -pSecond42", "mariadb -p*** mydb -p***"],
+    [String.raw`m\ysql -pFirst42 mydb -pSecond42`, String.raw`m\ysql -p*** mydb -p***`],
+    ["mysql -pFirst42 mydb -h db.example -pSecond42", "mysql -p*** mydb -h db.example -p***"],
+    // 漏遮反证：不认识的命令词不关窗，其后紧贴 -p 仍按数据库命令自己的密码遮。
+    ["mysql -pFirst42 frobnicate -pSecond42", "mysql -p*** frobnicate -p***"],
+    // 引号密码后面空格接 ssh：密码星号、ssh 端口 22 保留（REVIEW 必改 2）。
+    ["mysql -p'Quoted42' ssh -p22 host", "mysql -p'***' ssh -p22 host"],
+    ['mysql -p"Quoted42" ssh -p22 host', 'mysql -p"***" ssh -p22 host'],
+    ["mysql -p'Quoted 42' ssh -p22 host", "mysql -p'***' ssh -p22 host"],
+    // 已知 -p 端口命令的路径形式也关窗（REVIEW 建议项）。
+    ["mysql -pDemo42 /usr/bin/ssh -p22 host", "mysql -p*** /usr/bin/ssh -p22 host"],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
