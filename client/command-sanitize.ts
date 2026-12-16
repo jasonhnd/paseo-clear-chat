@@ -1206,7 +1206,8 @@ function valueSpan(text: string, start: number, activeQuote: string | null, esca
       }
       if (activeQuote === "'" && escapedCloser && char === "\\") { end += end + 1 < text.length ? 2 : 1; continue; }
       if (activeQuote === "\"" && !escapedCloser && char === "\\") { end += end + 1 < text.length ? 2 : 1; continue; }
-      if (char === "\n" || char === "\r" || char === activeQuote || char === ")") break;
+      if (char === "\n" || char === "\r" || char === activeQuote) break;
+      if (char === ")" && !escapedCloser) break;
       end += 1;
     }
     if (!foundCloser && end >= limit) end = lineEnd(text, end);

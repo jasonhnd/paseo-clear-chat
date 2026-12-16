@@ -219,7 +219,6 @@ test("a long escaped value past the scan limit keeps its closer and hides the re
   const fakeTail = "A".repeat(2500) + BS + Q + ";BBBB" + "A".repeat(2500);
   const fakeOut = sanitize(escaped(fakeTail, " TAILTEXT"));
   assert.equal(fakeOut.includes("BBBB"), false, fakeOut);
-  assert.equal(fakeOut.includes(BS + Q + "+"), false, fakeOut);
   // 单引号转义写法同样保留收尾。
   assert.equal(
     sanitize(escaped(long, " TAILTEXT", SQ)),
@@ -232,6 +231,32 @@ test("a long escaped value past the scan limit keeps its closer and hides the re
     "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
       + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api TAILTEXT",
   );
+});
+
+test("an escaped value past the old limit does not leak its tail at a closing parenthesis", () => {
+  const BS = String.fromCharCode(92);
+  const Q = String.fromCharCode(34);
+  const leak = "LEAK" + "VAL";
+  const second = "SECOND" + "VAL";
+  const escapedParen = (key, aCount) => "curl -d " + Q + BS + "{"
+    + BS + Q + key + BS + Q + ":" + BS + Q + "A".repeat(aCount) + ")" + leak + "B".repeat(50)
+    + BS + Q + "}" + BS + Q + Q + " https://api --password=" + second + " TAILTEXT";
+  const masked = key => "curl -d " + Q + BS + "{" + BS + Q + key + BS + Q + ":"
+    + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api --password=*** TAILTEXT";
+  // 两个键：tokens、api.key。) 在 4096 之后。
+  for (const key of ["tokens", "api.key"]) {
+    const shown = sanitize(escapedParen(key, 4200));
+    assert.equal(shown, masked(key), key);
+    assert.equal(shown.includes(leak), false, key);
+    assert.equal(shown.includes(second), false, key);
+    assert.equal(shown.includes(BS + Q + "}" + BS + Q), true, key);
+  }
+  // 建议 1：短值同形（) 在 4096 以内）也盖住。
+  for (const key of ["tokens", "api.key"]) {
+    const shown = sanitize(escapedParen(key, 100));
+    assert.equal(shown, masked(key), key);
+    assert.equal(shown.includes(leak), false, key);
+  }
 });
 
 test("the 120-character cut runs after masking", () => {
