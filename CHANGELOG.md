@@ -1,3 +1,40 @@
+## [0.21.5.2] - {{date}}
+
+### Added
+
+- **A `-p` port on a later `ssh`, `psql`, `nc`, `ncat` or `redis-cli` command is no longer masked along with a database password.** In the turn panel and **Copy summary**, after a `mysql` or `mariadb` command has appeared on a line, an attached `-p` value that belongs to `ssh`, `psql`, `nc`, `ncat` or `redis-cli` later on the same line keeps its text: `mysql -p… ssh -p22 host` reads `mysql -p*** ssh -p22 host`. Only that command's own options are left as typed — up to its first plain word, with `-h`, `-i`, `-l`, `--host`, `--identity`, `--user` and `--login` taking a value — and an `-p` after the host name, inside a remote command, is masked as before. Other command names keep the old behaviour and can still mask a later value; see Known limitations. ({{pr}})
+
+- **Copy this question carries the option lines after `H`.** When a question lists more than eight options, the letters after `H` have no buttons; **Copy this question** now adds those lines, as the reply wrote them and in their own order, after the A–H options of that question, and only to that question. The card's note that those letters have no buttons is not copied. The 20,000-character cap counts them, so a question pushed past it is reported and not copied at all. The card's buttons and a typed answer remain A–H. ({{pr}})
+
+- **A long escaped value keeps its closing marker.** In the turn panel and **Copy summary**, an escaped-JSON value longer than 4,096 characters now reads as `***` and keeps the closing marker that follows it, with the rest of the line still visible. A value with no closing marker still hides the rest of that line. A `tokens` value written with escaped single quotes inside a double-quoted argument can still be shown, as in the release before this one. ({{pr}})
+
+### Changed
+
+- **The version is 0.21.5.2.** The minimum host is unchanged at Paseo 0.18.0. This release follows Paseo 0.21.5. **What this release's checks covered.** On Paseo 0.21.5, in the web interface, with a synthetic agent that did not call a real model: the plugin loaded and the card was drawn. Ports: `mysql -p*** ssh -p22 host.example.invalid · exit 0` and `mysql -p*** | mongosh -p*** · exit 0` read the same in the turn panel and in the copied summary. Copy: a ten-option question kept A–H as buttons with **Other**, and its copy held A–H plus `I) Check packaging` and `J) Check secrets` without the card's note that those letters have no buttons; the second question of the same reply copied with no lines after H. Long values: a 5,074-character escaped JSON command read `***` on the password with its closing marker and the text after it kept, in the panel and in the copy. Regression: after the undo window expired the cursor was in the message box with the draft kept and typing able to continue, and a reminder opened on its own question. Not checked in these runs: a real phone; the desktop app; a real model provider; sending with an image. The full suite on this release's build passed 3218/3218 with tsc 0. ({{pr}})
+
+### Known limitations
+
+- **The phone and desktop cursor return has no real-device reading.** After a send with no follow-up action (not from a card in the Answer queue), the card now asks the host to focus the message box on every client, and text already typed stays. Whether a real phone or the desktop app actually moves the cursor there — and what else that focus call does — was not checked on a real device; the phone and desktop paths rest on automated tests, and the web path was read on a real page. A card with a follow-up action after sending keeps the focus instead, and if you moved to a control outside the card during the undo window, sending does not take the focus back. Inserting a saved reply hands the focus to the message box on every client.
+- **Opening the card still leaves the cursor outside the message box.** When the card opens, the focus is on the options so you can pick with the keyboard, as before; it returns to the message box only after a send with no follow-up action (not from the Answer queue), or after inserting a saved reply.
+- **Inside the undo window, a marked control on this card counts as not moved away.** During those five seconds, focus on a control with a test marker that appears on this card — the question label, an option row, the copy button or another such control — still allows the return to the message box; only a control outside the card stops it.
+- **Switching away right after a direct send is covered by automated tests only.** If the card is closed or another conversation is opened before a direct send confirms, the cursor is not moved; that timing was not read on a real page.
+- **Reminder landing was read in the browser, not with a real phone tap.** Opening a reminder was checked through the same screen address a press opens in the web interface, on a synthetic agent. A real phone's notification tap was not checked.
+- **The both-stamps-moving reminder scene is covered by automated tests only.** When the question's time and the last user message time both move, the queue no longer claims the question was answered while a waiting row carries the notified fingerprint. That scene could not be built on a real page — synthetic session timestamps are written by the host, with no public way to rewrite both and keep the matching row — so whether it occurs in real use was not observed.
+- **Backslash masking covers `mysql` and `mariadb` only.** A database command name with backslashes between its letters is recognised for those two names; other command names written the same way are not covered, and no other unlisted spelling is promised to be masked. Do not treat the panel or the copied summary as a security boundary.
+- **A later `-p` is left as typed only for a port command's own options.** After a `mysql` or `mariadb` command has appeared on a line, an attached `-p` later on that line keeps its text only when it belongs to `ssh`, `psql`, `nc`, `ncat` or `redis-cli` — a path such as `/usr/bin/ssh` counts — and sits among that command's options, before its first plain word. `scp`, `sftp`, `curl`, `wget`, `mongosh` and any other name keep the old behaviour, so their attached `-p` can still read as `***`; the list is deliberately short.
+- **An `-p` after the ssh host name is still masked, port included.** `ssh host -p22 …` puts the `-p` after the first plain word, so after a `mysql` or `mariadb` command on the same line it reads `***`; an `-p` inside a remote command behaves the same way.
+- **An `ssh` word on a line that already has a database command leaves a later value as typed.** In `mysql -p… echo ssh -p…` the value after that `-p` is kept as a port; without the word `ssh`, `mysql -p… echo -p…` masks both values.
+- **A double-quoted `tokens` value with escaped single quotes can still be shown.** A `tokens` or `api.key` value written with escaped single quotes inside a double-quoted argument is left as it is in the turn panel and the copied summary, as in the release before this one.
+- **Switching tabs can jump the reading position to the bottom.** In a long conversation, scrolling up, switching away and back put the view near the bottom again; this was reported read on both Paseo 0.21.3 and Paseo 0.21.4 with the same readings, so it is not a change in this release, and apart from the archive group no host-version records were kept to re-check those two hosts.
+- **On Paseo 0.21.5, two paths were not checked.** Focus after closing a tab in a split pane, and closing a conversation that holds a queued answer through the real page's close button.
+- **Plain HTTP on a non-local address was not checked.** When the page has no Clipboard API, copying a question and copying the turn summary fall back and the copied text matches line by line; that fallback was read on a local address. A plain-HTTP address that is not this machine was not checked, so whether copying works there is not known.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.21.5.2 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.5.2`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host.
+- Clear Chat 0.21.5.2 declares a Paseo 0.18.0 minimum, the same floor as the release before it. This release was checked on Paseo 0.21.5; an older host was not rechecked for the new masking and copy behaviour.
+- This release changes no settings and adds no data file. Existing settings and saved drafts can still be read. A full rollback and re-upgrade was not tested.
+
 ## [0.21.5.1] - 2026-12-16
 
 ### Added
@@ -1716,6 +1753,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.21.5.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.21.5.1...v0.21.5.2
 [0.21.5.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.21.4.1...v0.21.5.1
 [0.21.4.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.21.3.1...v0.21.4.1
 [0.21.3.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.21.2.1...v0.21.3.1
