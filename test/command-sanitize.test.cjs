@@ -179,6 +179,86 @@ test("a long command is masked without hanging", () => {
   assert.ok(elapsed < 1000, `masking 200k characters took ${elapsed.toFixed(1)}ms`);
 });
 
+test("a long escaped value past the scan limit keeps its closer and hides the rest of the line without one", () => {
+  const BS = String.fromCharCode(92);
+  const Q = String.fromCharCode(34);
+  const SQ = String.fromCharCode(39);
+  const long = "A".repeat(5000);
+  const second = "SECOND" + "VAL";
+  const escaped = (pw, suffix, quote = Q) => "curl -d " + Q + BS + "{"
+    + BS + quote + "password" + BS + quote + ":" + BS + quote + pw + BS + quote + "}"
+    + BS + Q + Q + " https://api" + (suffix || "");
+  // 有收尾：值变 ***，收尾记号保留，后面说明文字照旧。
+  assert.equal(
+    sanitize(escaped(long, " TAILTEXT")),
+    "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
+      + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api TAILTEXT",
+  );
+  // 无收尾：整行剩下的不见。
+  assert.equal(
+    sanitize("curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
+      + BS + Q + long + " TAILTEXT"),
+    "curl -d ***",
+  );
+  // 超长值之后藏的第二个密码仍遮（四种写法）。
+  const maskedFirst = "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
+    + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api";
+  assert.equal(sanitize(escaped(long, " --password=" + second + " TAILTEXT")), maskedFirst + " --password=*** TAILTEXT");
+  assert.equal(sanitize(escaped(long, " mysql -p" + second + " TAILTEXT")), maskedFirst + " mysql -p*** TAILTEXT");
+  assert.equal(sanitize(escaped(long, " TOKEN=" + second + " TAILTEXT")), maskedFirst + " TOKEN=*** TAILTEXT");
+  assert.equal(sanitize(escaped(long, "; curl --token=" + second + " TAILTEXT")).includes(second), false);
+  // 同一 JSON 后的第二个成员：值被遮，成员名可见。
+  const sameJson = "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":" + BS + Q + long + BS + Q + ","
+    + BS + Q + "token" + BS + Q + ":" + BS + Q + second + BS + Q + "}" + BS + Q + Q + " https://api";
+  assert.equal(
+    sanitize(sameJson),
+    "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":" + BS + Q + "***" + BS + Q + ","
+      + BS + Q + "token" + BS + Q + ":" + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api",
+  );
+  // 值内部假收尾（转义引号后接分号）不算收尾，整值仍遮。
+  const fakeTail = "A".repeat(2500) + BS + Q + ";BBBB" + "A".repeat(2500);
+  const fakeOut = sanitize(escaped(fakeTail, " TAILTEXT"));
+  assert.equal(fakeOut.includes("BBBB"), false, fakeOut);
+  // 单引号转义写法同样保留收尾。
+  assert.equal(
+    sanitize(escaped(long, " TAILTEXT", SQ)),
+    "curl -d " + Q + BS + "{" + BS + SQ + "password" + BS + SQ + ":"
+      + BS + SQ + "***" + BS + SQ + "}" + BS + Q + Q + " https://api TAILTEXT",
+  );
+  // 短值仍保留收尾（对照）。
+  assert.equal(
+    sanitize(escaped("Demo42", " TAILTEXT")),
+    "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
+      + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api TAILTEXT",
+  );
+});
+
+test("an escaped value past the old limit does not leak its tail at a closing parenthesis", () => {
+  const BS = String.fromCharCode(92);
+  const Q = String.fromCharCode(34);
+  const leak = "LEAK" + "VAL";
+  const second = "SECOND" + "VAL";
+  const escapedParen = (key, aCount) => "curl -d " + Q + BS + "{"
+    + BS + Q + key + BS + Q + ":" + BS + Q + "A".repeat(aCount) + ")" + leak + "B".repeat(50)
+    + BS + Q + "}" + BS + Q + Q + " https://api --password=" + second + " TAILTEXT";
+  const masked = key => "curl -d " + Q + BS + "{" + BS + Q + key + BS + Q + ":"
+    + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api --password=*** TAILTEXT";
+  // 两个键：tokens、api.key。) 在 4096 之后。
+  for (const key of ["tokens", "api.key"]) {
+    const shown = sanitize(escapedParen(key, 4200));
+    assert.equal(shown, masked(key), key);
+    assert.equal(shown.includes(leak), false, key);
+    assert.equal(shown.includes(second), false, key);
+    assert.equal(shown.includes(BS + Q + "}" + BS + Q), true, key);
+  }
+  // 建议 1：短值同形（) 在 4096 以内）也盖住。
+  for (const key of ["tokens", "api.key"]) {
+    const shown = sanitize(escapedParen(key, 100));
+    assert.equal(shown, masked(key), key);
+    assert.equal(shown.includes(leak), false, key);
+  }
+});
+
 test("the 120-character cut runs after masking", () => {
   const h = createToolHarness("ios", {});
   const details = h.load("client/turn-details.ts");
