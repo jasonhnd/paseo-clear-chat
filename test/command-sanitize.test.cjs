@@ -844,3 +844,16 @@ test("only a port command's own options keep an attached -p", () => {
     assert.equal(actual.includes("Xray99") || actual.includes("Yray99") || actual.includes("Zray99") || actual.includes("First42"), false, command);
   }
 });
+
+// Wide on purpose: CI jitter must not fail this. The 200ms budget is measured outside CI.
+test("a 200000-character line with many attached -p values finishes within a wide limit", () => {
+  const chunk = "mysql -pDemo42 ssh -p22 host ";
+  let line = "";
+  while (line.length < 200000) line += chunk;
+  const started = Date.now();
+  const out = sanitize(line);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, "elapsed " + elapsed);
+  assert.equal(out.includes("Demo42"), false);
+  assert.ok(out.includes("ssh -p22 host"));
+});

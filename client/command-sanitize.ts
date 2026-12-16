@@ -1190,43 +1190,80 @@ function isScanBoundary(char: string): boolean {
 
 /**
  * Every database-word end on the line, in order (plain or backslash-escaped spelling,
- * word boundaries as before). The character scan starts masking attached `-p` at each
- * end and keeps masking through later segments, except while the current segment's
- * command word is a port command.
+ * word boundaries as before). Plain `mysql` / `mariadb` hits and escaped spellings each
+ * keep a cursor that only moves forward, so a line with many database words stays linear.
+ * The character scan starts masking attached `-p` at each end.
  */
 function databaseWordEnds(text: string): number[] {
   const ends: number[] = [];
   const lower = text.toLowerCase();
+  const n = lower.length;
   let from = 0;
-  while (from < lower.length) {
-    const mysql = lower.indexOf("mysql", from);
-    const maria = lower.indexOf("mariadb", from);
+  let mysqlAt = lower.indexOf("mysql", 0);
+  let mariaAt = lower.indexOf("mariadb", 0);
+  let mysqlDone = mysqlAt < 0;
+  let mariaDone = mariaAt < 0;
+  let escAt = -1;
+  let escEnd = -1;
+  let escScan = 0;
+  let escDone = text.indexOf("\\") < 0;
+  const boundary = (char: string): boolean => !/[A-Za-z0-9_]/u.test(char);
+  const pullEscaped = (start: number): void => {
+    if (escDone) {
+      escAt = -1;
+      return;
+    }
+    if (escAt >= start) return;
+    let probe = start > escScan ? start : escScan;
+    while (probe < text.length) {
+      const char = text[probe]!;
+      if (char !== "m" && char !== "M") {
+        probe += 1;
+        continue;
+      }
+      const hit = databaseWordAt(text, probe);
+      escScan = probe + 1;
+      if (hit) {
+        escAt = probe;
+        escEnd = probe + hit.length;
+        return;
+      }
+      probe += 1;
+    }
+    escDone = true;
+    escAt = -1;
+    escScan = text.length;
+  };
+  while (from < n) {
+    if (!mysqlDone && mysqlAt < from) {
+      mysqlAt = lower.indexOf("mysql", from);
+      if (mysqlAt < 0) mysqlDone = true;
+    }
+    if (!mariaDone && mariaAt < from) {
+      mariaAt = lower.indexOf("mariadb", from);
+      if (mariaAt < 0) mariaDone = true;
+    }
     let at = -1;
     let length = 0;
-    if (mysql >= 0 && (maria < 0 || mysql <= maria)) { at = mysql; length = 5; }
-    else if (maria >= 0) { at = maria; length = 7; }
-    let earliestEnd = -1;
-    let earliestAt = -1;
-    let earliestLength = 0;
-    for (let probe = from; probe < text.length; probe += 1) {
-      const hit = databaseWordAt(text, probe);
-      if (!hit) continue;
-      earliestAt = probe;
-      earliestLength = hit.length;
-      earliestEnd = probe + hit.length;
-      break;
+    if (mysqlAt >= 0 && (mariaAt < 0 || mysqlAt <= mariaAt)) {
+      at = mysqlAt;
+      length = 5;
+    } else if (mariaAt >= 0) {
+      at = mariaAt;
+      length = 7;
     }
-    if (earliestAt >= 0 && (at < 0 || earliestEnd <= at)) {
-      const before = earliestAt > 0 ? text[earliestAt - 1]! : "";
-      const after = text[earliestEnd] ?? "";
-      if (!/[A-Za-z0-9_]/u.test(before) && !/[A-Za-z0-9_]/u.test(after)) ends.push(earliestEnd);
-      from = earliestEnd;
+    if (!escDone) pullEscaped(from);
+    if (escAt >= 0 && (at < 0 || escEnd <= at)) {
+      const before = escAt > 0 ? text[escAt - 1]! : "";
+      const after = text[escEnd] ?? "";
+      if (boundary(before) && boundary(after)) ends.push(escEnd);
+      from = escEnd;
       continue;
     }
     if (at < 0) break;
     const before = at > 0 ? text[at - 1]! : "";
     const after = text[at + length] ?? "";
-    if (!/[A-Za-z0-9_]/u.test(before) && !/[A-Za-z0-9_]/u.test(after)) ends.push(at + length);
+    if (boundary(before) && boundary(after)) ends.push(at + length);
     from = Math.max(from + 1, at + length);
   }
   return ends;
@@ -1354,17 +1391,21 @@ function maskByCharacterScan(text: string): string {
   // A port command keeps an attached -p only through its own options: until the first
   // word that does not start with "-" and is not the value of -h/-i/-l. After that
   // word, and after any mysql/mariadb word, attached -p is masked again.
-  const wordChar = /[A-Za-z0-9_./\\-]/;
+  const isWordChar = (char: string): boolean => {
+    const code = char.charCodeAt(0);
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      || code === 95 || code === 45 || code === 46 || code === 47 || code === 92;
+  };
   const scanWord = (at: number): string => {
     let end = at;
-    while (end < text.length && wordChar.test(text[end]!)) end += 1;
+    while (end < text.length && isWordChar(text[end]!)) end += 1;
     return text.slice(at, end);
   };
   const previousScanWord = (at: number): string => {
     let cursor = at;
     while (cursor > 0 && /[ \t\u00a0\u3000]/.test(text[cursor - 1]!)) cursor -= 1;
     let start = cursor;
-    while (start > 0 && wordChar.test(text[start - 1]!)) start -= 1;
+    while (start > 0 && isWordChar(text[start - 1]!)) start -= 1;
     return text.slice(start, cursor);
   };
   const push = (end: number) => {
@@ -1388,7 +1429,8 @@ function maskByCharacterScan(text: string): string {
     return valueSpan(text, start, chosen.quote, chosen.escaped);
   };
   while (index < text.length) {
-    if (/[;&|\r\n]/.test(text[index]!)) {
+    const head = text[index]!;
+    if (head === ";" || head === "&" || head === "|" || head === "\n" || head === "\r") {
       awaitingCommand = true;
       portSegment = false;
       portClosed = false;
@@ -1399,7 +1441,7 @@ function maskByCharacterScan(text: string): string {
       portSegment = false;
       mysqlCursor += 1;
     }
-    if (wordChar.test(text[index]!) && !wordChar.test(text[index - 1] ?? "")) {
+    if (isWordChar(head) && (index === 0 || !isWordChar(text[index - 1]!))) {
       const word = scanWord(index);
       if (isDatabaseCommandWord(word)) {
         if (portSegment) portClosed = true;
@@ -1431,14 +1473,14 @@ function maskByCharacterScan(text: string): string {
     }
     const maskP = seenDatabase && !portSegment;
     const before = index > 0 ? text[index - 1]! : "";
-    if (maskP && text.startsWith("-p", index) && before !== "-" && !/[A-Za-z0-9_]/u.test(before)) {
+    if (maskP && head === "-" && text.startsWith("-p", index) && before !== "-" && !/[A-Za-z0-9_]/u.test(before)) {
       const next = text[index + 2];
       if (next !== undefined && !/[\s-]/u.test(next)) {
         const span = spanAt(index + 2);
         if (span) { maskSpan(span); continue; }
       }
     }
-    if (text.startsWith("--", index) && (before === "" || isScanBoundary(before))) {
+    if (head === "-" && text.startsWith("--", index) && (before === "" || isScanBoundary(before))) {
       let end = index + 2;
       while (end < text.length && /[A-Za-z0-9_.-]/u.test(text[end]!)) end += 1;
       const flag = text.slice(index + 2, end);
@@ -1455,7 +1497,7 @@ function maskByCharacterScan(text: string): string {
       }
       if (end > index) { index = end; continue; }
     }
-    const scheme = schemeWordEnd(text, index);
+    const scheme = head === "b" || head === "B" ? schemeWordEnd(text, index) : null;
     if (scheme !== null) {
       let valueStart = scheme;
       while (valueStart < text.length && /\s/u.test(text[valueStart]!)) valueStart += 1;
