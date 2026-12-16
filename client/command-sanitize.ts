@@ -20,7 +20,7 @@
  *    contain `@` and `:`. `--proxy-user` uses the same colon rule in space and `=`
  *    forms. Only a `mysql` or `mariadb` command masks `-p` followed by an attached value,
  *    before `--`. That window covers the database command's own arguments only: it ends at
- *    a command separator, or at a known port-taking command word (ssh, scp, psql, etc.;
+ *    a command separator, or at a known port-taking command word (ssh, psql, nc, etc.;
  *    see PORT_P_COMMANDS) after a completed attached `-p` value, so a later command's
  *    `-p` port stays. An unknown word (a database name, an option value) never closes
  *    it. A later database command on the same line reopens the window. Backslash-escaped letters in that
@@ -96,16 +96,20 @@ const SECRET_FLAGS = new Set([
   "auth-token", "access-token", "client-secret", "private-key", "key",
 ]);
 const PATH_FLAGS = new Set(["private-key", "key"]);
-// Commands whose attached -p value is a port, not a password. A database command's -p
-// window closes only at a command separator or at one of these words (bare or by path,
-// e.g. /usr/bin/ssh); an unknown word (a database name, an option value) never closes
-// it, so a later -p in the same database command still masks. `curl -p` is a proxy
-// port (deprecated -x alias), `nc`/`socat` take -p as local port/bind, `redis-cli -p`
-// is its port, `telnet`/`ftp` compat is by analogy. mysql/mariadb are deliberately
-// absent: their -p is a password.
+// Commands whose attached -p is a port. A database command's -p window closes only at
+// a command separator or at one of these words (bare or by path, e.g. /usr/bin/ssh,
+// case-insensitive last segment). ssh -p is the port. psql -p / --port is the port
+// (the password is -W or PGPASSWORD). nc -p is the source port. ncat -p / --source-port
+// is the source port. redis-cli -p is the port (the password is -a). An unknown word
+// (a database name, an option value) never closes the window, so a later -p in the
+// same database command still masks. Not listed, because -p is not a port: scp and
+// sftp -p keep times and modes (the port is -P); curl -p / --proxytunnel is a flag
+// with no value (the proxy is -x); wget -p is --page-requisites; ftp -p is passive
+// mode (the port is -P); telnet has no -p (the port is positional); socat has no -p
+// (the source port is sourceport=); mongosh -p is --password (the port is --port).
+// mysql and mariadb stay absent: their -p is a password.
 const PORT_P_COMMANDS = new Set([
-  "ssh", "scp", "sftp", "psql", "curl", "nc", "ncat", "socat",
-  "redis-cli", "mongosh", "telnet", "ftp", "wget",
+  "ssh", "psql", "nc", "ncat", "redis-cli",
 ]);
 const isPortPCommandWord = (word: string): boolean => {
   const base = word.slice(word.lastIndexOf("/") + 1).toLowerCase();

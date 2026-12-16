@@ -634,7 +634,7 @@ test("a later non-database -p port on the same line stays, database passwords st
 
 // r24 甲返工一：同一条数据库命令里，库名（位置参数）后面的紧贴 -p 仍是这条命令自己的密码，
 // 两处都遮；不认识的普通词不再当新命令关窗。只有分隔符、或已知把 -p 当端口的命令
-// （ssh、scp、psql 等清单）出现时才关窗。
+// （ssh、psql、nc 等清单）出现时才关窗。
 test("a database name or unknown word still masks a later -p value in the same command", () => {
   const cases = [
     // REVIEW 必改 1 的 4 条：库名、-h 夹在中间，第二处紧贴 -p 密码两处都遮。
@@ -652,4 +652,40 @@ test("a database name or unknown word still masks a later -p value in the same c
     ["mysql -pDemo42 /usr/bin/ssh -p22 host", "mysql -p*** /usr/bin/ssh -p22 host"],
   ];
   for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// r24 甲返工二：-p 不是端口的命令不再关窗。同一条 mysql 后面，这些词之后的紧贴 -p
+// 仍是这条数据库命令自己的密码（或基线会遮的粘连值），两处都遮。mongosh -p 就是密码。
+// ssh／psql／nc／ncat／redis-cli 的 -p 仍是端口，原样留下。
+test("a non-port -p command after mysql still masks the later attached -p", () => {
+  const cases = [
+    ["mysql -pFirst42 scp -pSecond42", "mysql -p*** scp -p***"],
+    ["mysql -pFirst42 sftp -pSecond42", "mysql -p*** sftp -p***"],
+    ["mysql -pFirst42 curl -pSecond42", "mysql -p*** curl -p***"],
+    ["mysql -pFirst42 socat -pSecond42", "mysql -p*** socat -p***"],
+    ["mysql -pFirst42 mongosh -pSecond42", "mysql -p*** mongosh -p***"],
+    ["mysql -pFirst42 telnet -pSecond42", "mysql -p*** telnet -p***"],
+    ["mysql -pFirst42 ftp -pSecond42", "mysql -p*** ftp -p***"],
+    ["mysql -pFirst42 wget -pSecond42", "mysql -p*** wget -p***"],
+    ["mysql -pFirst42 /usr/bin/curl -pSecond42", "mysql -p*** /usr/bin/curl -p***"],
+    ["mysql -pFirst42 /usr/local/bin/wget -pSecond42", "mysql -p*** /usr/local/bin/wget -p***"],
+    ["mysql -pFirst42 /opt/bin/mongosh -pSecond42", "mysql -p*** /opt/bin/mongosh -p***"],
+    ["mysql -pFirst42 curl -s -o out -pSecond42", "mysql -p*** curl -s -o out -p***"],
+    ["mysql -pFirst42 wget -O out -pSecond42", "mysql -p*** wget -O out -p***"],
+    ["mysql -pFirst42 mongosh --username app -pSecond42", "mysql -p*** mongosh --username app -p***"],
+    ["mysql -pFirst42 scp -r -pSecond42", "mysql -p*** scp -r -p***"],
+    ["mysql -pFirst42 CURL -pSecond42", "mysql -p*** CURL -p***"],
+    ["mysql -pFirst42 ssh -p22 host", "mysql -p*** ssh -p22 host"],
+    ["mysql -pFirst42 psql -p5432", "mysql -p*** psql -p5432"],
+    ["mysql -pFirst42 nc -p22 host", "mysql -p*** nc -p22 host"],
+    ["mysql -pFirst42 ncat -p22 host", "mysql -p*** ncat -p22 host"],
+    ["mysql -pFirst42 redis-cli -p6379", "mysql -p*** redis-cli -p6379"],
+    ["mysql -pFirst42 /usr/bin/ssh -p22 host", "mysql -p*** /usr/bin/ssh -p22 host"],
+  ];
+  const misses = [];
+  for (const [command, expected] of cases) {
+    const actual = sanitize(command);
+    if (actual !== expected) misses.push(command + " => " + actual);
+  }
+  assert.equal(misses.join("\n"), "", misses.join("\n"));
 });
