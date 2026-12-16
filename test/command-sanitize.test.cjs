@@ -747,3 +747,100 @@ test("a port-command segment keeps its attached -p and a later non-port command 
     assert.ok(stars <= baselineStars, command);
   }
 });
+
+// r24 甲返工四：端口段豁免到下一个数据库命令名为止。复审三每一条密码都要遮。
+// 第三列是基线 7a80e178 实跑的星号个数；这些行新输出与基线相同，不得少。
+test("a database name ends a port exemption and does not mask fewer than the baseline", () => {
+  const cases = [
+    ["ssh -p22 host mysql -pSecret", "ssh -p22 host mysql -p***", 1],
+    ["ssh host mysql -pSecret", "ssh host mysql -p***", 1],
+    ["ssh -p22 host mysql -p'Quoted 42'", "ssh -p22 host mysql -p'***'", 1],
+    [String.raw`ssh -p22 host m\ysql -pSecret`, String.raw`ssh -p22 host m\ysql -p***`, 1],
+    ["ssh -p22 host /usr/bin/mariadb -pSecret", "ssh -p22 host /usr/bin/mariadb -p***", 1],
+    ["psql -p5432 -c 'select 1' mysql -pSecret", "psql -p5432 -c 'select 1' mysql -p***", 1],
+    ["redis-cli -p6379 ping mysql -pSecret", "redis-cli -p6379 ping mysql -p***", 1],
+    ["nc -p22 host mysql -pSecret", "nc -p22 host mysql -p***", 1],
+    ["ncat -p22 host mysql -pSecret", "ncat -p22 host mysql -p***", 1],
+    ["mysql -pFirst42 | ssh host mysql -pSecond42", "mysql -p*** | ssh host mysql -p***", 2],
+    ["ssh -p22 host env mysql -pSecond42", "ssh -p22 host env mysql -p***", 1],
+    ["ssh host 'mysql -u root -pSecret'", "ssh host 'mysql -u root -p***'", 1],
+    ["ssh host 'mysql mydb -pSecret'", "ssh host 'mysql mydb -p***'", 1],
+    ["ssh host 'mysql -pSecret'", "ssh host 'mysql -p***'", 1],
+    ['ssh host "mysql -pSecret"', 'ssh host "mysql -p***"', 1],
+    ['ssh host "mysql -u root -pSecret"', 'ssh host "mysql -u root -p***"', 1],
+    [String.raw`ssh -p22 host maria\db -pSecret`, String.raw`ssh -p22 host maria\db -p***`, 1],
+    ["ssh host mysql -pSecret | curl -pSecond42", "ssh host mysql -p*** | curl -p***", 2],
+    ["psql -p5432 | mysql -pFirst42", "psql -p5432 | mysql -p***", 1],
+    ["redis-cli -p6379 | mariadb -pFirst42", "redis-cli -p6379 | mariadb -p***", 1],
+    ["nc -p22 | mysql -pFirst42", "nc -p22 | mysql -p***", 1],
+    ["mysql -pFirst42 | curl -pSecond42", "mysql -p*** | curl -p***", 2],
+    ["mariadb -pFirst42 | mongosh -pSecond42", "mariadb -p*** | mongosh -p***", 2],
+    ["mysql -pFirst42; wget -pSecond42", "mysql -p***; wget -p***", 2],
+    ["mysql -pFirst42 && curl -pSecond42", "mysql -p*** && curl -p***", 2],
+    ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***", 2],
+    [String.raw`m\ysql -pFirst42 | curl -pSecond42`, String.raw`m\ysql -p*** | curl -p***`, 2],
+    ["mysql -p'Quoted42' | wget -pSecond42", "mysql -p'***' | wget -p***", 2],
+    ["mysql -pFirst42 frobnicate -pSecond42", "mysql -p*** frobnicate -p***", 2],
+    ["sh -c 'mysql -pFirst42; curl -pSecond42'", "sh -c 'mysql -p***; curl -p***'", 2],
+    ["echo before; mysql -pFirst42; mariadb -pSecond42", "echo before; mysql -p***; mariadb -p***", 2],
+    ["mysql -pFirst42\nmongosh -pSecond42", "mysql -p***\nmongosh -p***", 2],
+    ["mysql -h ssh -pSecret42 | curl -pSecond42", "mysql -h ssh -p*** | curl -p***", 2],
+    ["mysql -pFirst42 || wget -pSecond42", "mysql -p*** || wget -p***", 2],
+    ["mysql -pFirst42 & curl -pSecond42", "mysql -p*** & curl -p***", 2],
+    ["ssh host 'echo -pShow'", "ssh host 'echo -pShow'", 0],
+    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***", 2],
+    ["mysql -pFirst42 | curl -pSecond42 | wget -pThird42", "mysql -p*** | curl -p*** | wget -p***", 3],
+    ["mysql -p'Quoted 42' && curl -pSecond42", "mysql -p'***' && curl -p***", 2],
+    ["mysql -pDemo42\necho -pShow", "mysql -p***\necho -p***", 2],
+    ["mysql -pFirst42; curl -pSecond42", "mysql -p***; curl -p***", 2],
+    ["mariadb -pFirst42 mydb -pSecond42", "mariadb -p*** mydb -p***", 2],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars, command + " stars " + stars + " < baseline " + baselineStars);
+  }
+});
+
+// 数据库词在端口词之后：密码遮，端口词自己的 -p 仍留。基线会把端口也遮，所以星号可以少 1。
+test("a database command after a port word masks its password and keeps the port", () => {
+  const cases = [
+    ["mysql -pFirst42 ssh -p22 host mysql -pSecond42", "mysql -p*** ssh -p22 host mysql -p***", 3],
+    ["LC_ALL=C mysql -P3306 -pFirst42 ssh -p22 host mysql -pSecond42", "LC_ALL=C mysql -P3306 -p*** ssh -p22 host mysql -p***", 3],
+    ["mysql -pFirst42 && FOO=bar ssh -p22 host mysql -pSecond42", "mysql -p*** && FOO=bar ssh -p22 host mysql -p***", 3],
+    ["mysql -pFirst42 | ssh -p22 host mysql -pSecond42", "mysql -p*** | ssh -p22 host mysql -p***", 3],
+    ["mysql -pFirst42 /usr/bin/ssh -p22 host mysql -pSecond42", "mysql -p*** /usr/bin/ssh -p22 host mysql -p***", 3],
+    ["ssh -p22 host mysql -pSecret ssh -p22", "ssh -p22 host mysql -p*** ssh -p***", 2],
+    ["mysql -pFirst42 ssh -p22 host", "mysql -p*** ssh -p22 host", 2],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars - 1, command);
+    assert.equal(actual.includes("Second42") || actual.includes("Secret") || actual.includes("First42"), false, command);
+  }
+});
+
+// r24 甲返工五：豁免只到端口命令自己的选项区。第一个不以 - 开头、又不是
+// -h/-i/-l 的值的词之后，按基线遮。
+// 第二条 ssh host -p22：host 已经结束选项区，-p22 在远程命令里，基线也遮，所以 22 收成星号。
+// 第一条的 -p22 在 host 之前，是 ssh 自己的选项，原样。psql 的 -p5432 在 mydb 之前，
+// 且 db 是 -h 的值，不结束选项区，所以 5432 原样。
+test("only a port command's own options keep an attached -p", () => {
+  const cases = [
+    ["mysql -pFirst42 ssh -p22 host wget -pXray99", "mysql -p*** ssh -p22 host wget -p***", 3, 1],
+    ["mysql -pFirst42 ssh host -p22 echo -pYray99", "mysql -p*** ssh host -p*** echo -p***", 3, 0],
+    ["mysql -pFirst42 psql -h db -p5432 mydb -pZray99", "mysql -p*** psql -h db -p5432 mydb -p***", 3, 1],
+    ["mysql -pFirst42 ssh -i key -p22 host wget -pXray99", "mysql -p*** ssh -i key -p22 host wget -p***", 3, 1],
+    ["mysql -pFirst42 ssh -l user -p22 host wget -pXray99", "mysql -p*** ssh -l user -p22 host wget -p***", 3, 1],
+  ];
+  for (const [command, expected, baselineStars, keptOptionPorts] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars - keptOptionPorts, command + " stars " + stars);
+    assert.equal(actual.includes("Xray99") || actual.includes("Yray99") || actual.includes("Zray99") || actual.includes("First42"), false, command);
+  }
+});

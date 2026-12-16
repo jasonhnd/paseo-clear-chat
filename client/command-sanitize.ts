@@ -122,6 +122,18 @@ const isPortPCommandWord = (word: string): boolean => {
 // not a new command. `-pSecret` does not match: the value is already on the flag.
 const isBareOption = (word: string): boolean =>
   /^-[A-Za-z]$/u.test(word) || /^--[A-Za-z][A-Za-z0-9-]*$/u.test(word);
+// Only flags named here consume the next word. Anything else ends the port
+// option area early, so a later attached -p is masked.
+const isValueTakingOption = (word: string): boolean => {
+  const lower = word.toLowerCase();
+  return lower === "-h" || lower === "-i" || lower === "-l"
+    || lower === "--host" || lower === "--identity" || lower === "--user" || lower === "--login";
+};
+const isDatabaseCommandWord = (word: string): boolean => {
+  const executable = word.slice(word.lastIndexOf("/") + 1);
+  return executable === "mysql" || executable === "mariadb"
+    || unescapedLetters(executable) === "mysql" || unescapedLetters(executable) === "mariadb";
+};
 const COMMAND_SEPARATOR = /^[\s;&|]+$/u;
 const COMMAND_BREAK = /[;&|\r\n]/u;
 const HOME_PATH = /(^|[\s="'])((?:[A-Za-z]:[\\/]users[\\/]|\/(?:users|home)\/)[^\\/\s;&|]+[\\/]?)/gi;
@@ -1014,6 +1026,8 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
   const nestedScriptIndexes = new Set<number>();
   let seenDatabase = false;
   let segmentPort = false;
+  let portClosed = false;
+  let takeValue = false;
   let databaseOptions = false;
   for (let index = 0; index < tokens.length; index += 1) {
     if (nestedScriptIndexes.has(index)) continue;
@@ -1022,22 +1036,40 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
       if (COMMAND_BREAK.test(word)) {
         atCommandStart = true;
         segmentPort = false;
+        portClosed = false;
+        takeValue = false;
         databaseOptions = false;
       }
       continue;
     }
-    if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) {
+    if (isDatabaseCommandWord(word)) {
+      if (segmentPort) portClosed = true;
+      seenDatabase = true;
+      segmentPort = false;
+      takeValue = false;
+      databaseOptions = true;
+      if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) atCommandStart = false;
+    } else if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) {
       atCommandStart = false;
-      const executable = word.slice(word.lastIndexOf("/") + 1);
-      const plain = executable === "mysql" || executable === "mariadb";
-      if (plain || unescapedLetters(executable) === "mysql" || unescapedLetters(executable) === "mariadb") seenDatabase = true;
       segmentPort = isPortPCommandWord(word);
+      portClosed = false;
+      takeValue = false;
       databaseOptions = seenDatabase && !segmentPort;
-    } else if (!atCommandStart && isPortPCommandWord(word)) {
+    } else if (segmentPort && isValueTakingOption(word)) {
+      takeValue = true;
+    } else if (segmentPort && (word.startsWith("-") || takeValue)) {
+      takeValue = false;
+    } else if (segmentPort) {
+      segmentPort = false;
+      portClosed = true;
+      takeValue = false;
+      databaseOptions = seenDatabase;
+    } else if (!portClosed && isPortPCommandWord(word)) {
       const previous = previousWordIndex(tokens, index);
       const prev = previous === null ? "" : tokens[previous]!;
       if (!isBareOption(prev)) {
         segmentPort = true;
+        takeValue = false;
         databaseOptions = false;
       }
     } else if (databaseOptions) {
@@ -1316,10 +1348,12 @@ function maskByCharacterScan(text: string): string {
   let mysqlCursor = 0;
   let seenDatabase = false;
   let portSegment = false;
+  let portClosed = false;
+  let takeValue = false;
   let awaitingCommand = true;
-  // After a database word, attached -p stays masked. A separator only starts a segment.
-  // Masking pauses only while that segment's command word is a port command. A port-list
-  // word after whitespace also starts a port segment, unless it is a bare flag's value.
+  // A port command keeps an attached -p only through its own options: until the first
+  // word that does not start with "-" and is not the value of -h/-i/-l. After that
+  // word, and after any mysql/mariadb word, attached -p is masked again.
   const wordChar = /[A-Za-z0-9_./\\-]/;
   const scanWord = (at: number): string => {
     let end = at;
@@ -1357,24 +1391,42 @@ function maskByCharacterScan(text: string): string {
     if (/[;&|\r\n]/.test(text[index]!)) {
       awaitingCommand = true;
       portSegment = false;
+      portClosed = false;
+      takeValue = false;
     }
     if (mysqlCursor < mysqlEnds.length && index >= mysqlEnds[mysqlCursor]!) {
       seenDatabase = true;
+      portSegment = false;
       mysqlCursor += 1;
     }
     if (wordChar.test(text[index]!) && !wordChar.test(text[index - 1] ?? "")) {
       const word = scanWord(index);
-      if (!word.startsWith("-")) {
+      if (isDatabaseCommandWord(word)) {
+        if (portSegment) portClosed = true;
+        seenDatabase = true;
+        portSegment = false;
+        takeValue = false;
+        awaitingCommand = false;
+      } else if (portSegment && isValueTakingOption(word)) {
+        takeValue = true;
+      } else if (portSegment && (word.startsWith("-") || takeValue)) {
+        takeValue = false;
+      } else if (portSegment) {
+        portSegment = false;
+        portClosed = true;
+        takeValue = false;
+      } else if (awaitingCommand) {
         const envAssign = /^[A-Za-z_][A-Za-z0-9_]*$/u.test(word) && text[index + word.length] === "=";
-        if (awaitingCommand) {
-          if (!envAssign) {
-            portSegment = isPortPCommandWord(word);
-            awaitingCommand = false;
-          }
-        } else if (isPortPCommandWord(word) && /[ \t\u00a0\u3000]/.test(text[index - 1] ?? "")
-          && !isBareOption(previousScanWord(index))) {
-          portSegment = true;
+        if (!envAssign && !word.startsWith("-")) {
+          portSegment = isPortPCommandWord(word);
+          portClosed = false;
+          takeValue = false;
+          awaitingCommand = false;
         }
+      } else if (!portClosed && !word.startsWith("-") && isPortPCommandWord(word)
+        && /[ \t\u00a0\u3000]/.test(text[index - 1] ?? "") && !isBareOption(previousScanWord(index))) {
+        portSegment = true;
+        takeValue = false;
       }
     }
     const maskP = seenDatabase && !portSegment;
