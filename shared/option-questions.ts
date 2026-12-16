@@ -54,6 +54,12 @@ export interface OptionQuestion {
   options: { letter: string; text: string; recommended: boolean }[];
   /** Letters after H that the card lists but does not offer as choices. */
   extraLetters?: string[];
+  /**
+   * The original option-like lines after H, in reply order, for "Copy this question".
+   * The card still draws only A–H as buttons and this field never enters `options`, so
+   * sending and drafts keep seeing A–H alone. Absent when the question has no such lines.
+   */
+  extraOptionLines?: string[];
   /** The question says it takes more than one option; the card starts with Multiple on. */
   multi?: boolean;
   /**
@@ -339,6 +345,7 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
   for (const [sectionIndex, section] of sections.entries()) {
     const options: OptionQuestion['options'] = [];
     const extraLetters = new Set<string>();
+    const extraOptionLines: string[] = [];
     const before: string[] = [];
     const after: string[] = [];
     const optionLines: string[][] = [];
@@ -392,7 +399,10 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
         canAttachIndentedFence = false;
       } else if (option) {
         // Later letters belong to the original reply, not to H or the card's choices.
+        // The copy keeps each such line verbatim on its own question; letters stay
+        // de-duplicated for the card note, lines stay in reply order including repeats.
         extraLetters.add(option.letter);
+        extraOptionLines.push(line.text.trim());
         // Keep the existing blank-line boundary for trailing instructions.
         if (continuation) continuation = "extra";
         canAttachIndentedFence = false;
@@ -425,7 +435,7 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
       options,
       multi: multiSelectQuestion(instruction ? `${questionText}\n${instruction}` : questionText),
       ...(choiceCap !== null ? { maxChoices: choiceCap } : {}),
-      ...(extraLetters.size ? { extraLetters: [...extraLetters] } : {}),
+      ...(extraLetters.size ? { extraLetters: [...extraLetters], extraOptionLines } : {}),
     };
     let recommended = options.find((_, index) => optionLines[index]!.some(line => /(?:(?<!不)推荐|推奨|(?<!\bnot[ \t]+)(?<![\w-])recommended\b)(?=[ \t]*(?:[)）,，.。!！]|$))/i.test(line)));
     if (!recommended) {

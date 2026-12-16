@@ -90,6 +90,16 @@ test("overflow letters are unique, use the existing delimiters, and stay in thei
   assert.equal(one(noteId), undefined);
 });
 
+test("overflow option lines keep their original text on their own question", () => {
+  const reply = base + extras + "\n\n2) Continue?\nA) Yes\nB) No" + hint;
+  const [first, second] = parseOptionQuestions(reply).questions;
+  assert.deepEqual(first.extraOptionLines, ["I) Check packaging", "J) Check secrets"]);
+  assert.deepEqual(first.extraLetters, ["I", "J"]);
+  assert.equal(second.extraOptionLines, undefined);
+  const [only] = parseOptionQuestions(base + hint).questions;
+  assert.equal(only.extraOptionLines, undefined);
+});
+
 test("overflow cannot qualify a reply or turn a recommendation for I into one for H", () => {
   assert.equal(parseOptionQuestions(base + extras), null);
   assert.equal(parseOptionQuestions(base + "\nI) Check packaging (recommended)"), null);
