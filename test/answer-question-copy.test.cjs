@@ -435,6 +435,82 @@ test("a question pushed over the copy budget by its after-H lines is not copied 
   assert.ok(byId(f.h, tree, "option-copy-question-note"), "the card must say why nothing was copied");
 });
 
+test("copying carries each after-H option's own explanation lines verbatim", async t => {
+  const f = fixture(t);
+  const ten = [
+    ...["A", "B", "C", "D", "E", "F", "G", "H"].map(letter => `${letter}) Check ${letter}`),
+    "I) Check packaging",
+    "- check the lockfile",
+    "- check the bundle size",
+    "J) Check secrets",
+    "rotate after the release",
+  ].join("\n");
+  f.s.publishAssistantReply("b", { at: 20, text: `1) Which check?\n${ten}\n\nReply with one letter.` });
+  let tree = f.draw("b", 20);
+  assert.ok(byId(f.h, tree, "option-row-H"), "H keeps its button");
+  assert.equal(byId(f.h, tree, "option-row-J"), undefined, "J still has no button");
+  assert.ok(byId(f.h, tree, "option-extra-letters"), "the card still shows its after-H note");
+  copyControl(f.h, tree).props.onPress();
+  await settle();
+  const expected = [
+    "For checking · Question 1 · Question text, not an answer",
+    "Which check?",
+    "A｜Check A",
+    "B｜Check B",
+    "C｜Check C",
+    "D｜Check D",
+    "E｜Check E",
+    "F｜Check F",
+    "G｜Check G",
+    "H｜Check H",
+    "I) Check packaging",
+    "- check the lockfile",
+    "- check the bundle size",
+    "J) Check secrets",
+    "rotate after the release",
+  ].join("\n");
+  assert.deepEqual(f.h.copies, [expected]);
+  assert.ok(!f.h.copies[0].includes("not shown as buttons"), "the card note must not duplicate into the copy");
+});
+
+test("after-H explanation lines stay on their own question and never cross into the next one", async t => {
+  const f = fixture(t);
+  const first = "1) Which check?\n" + [..."ABCDEFGH"].map(letter => `${letter}) Check ${letter}`).join("\n")
+    + "\nI) Check packaging\n- check the lockfile\nJ) Check secrets\nrotate after the release";
+  f.s.publishAssistantReply("b", { at: 20, text: `${first}\n\n2) Continue?\nA) Yes\nB) No\n\nReply with a letter.` });
+  let tree = f.draw("b", 20);
+  copyControl(f.h, tree).props.onPress();
+  await settle();
+  assert.equal(f.h.copies.length, 1);
+  assert.ok(f.h.copies[0].includes("- check the lockfile"));
+  assert.ok(f.h.copies[0].includes("rotate after the release"));
+  assert.ok(!f.h.copies[0].includes("Continue?"), "the first copy must not carry the second question");
+  byId(f.h, tree, "option-question-1").props.onPress();
+  tree = f.draw("b", 20);
+  copyControl(f.h, tree).props.onPress();
+  await settle();
+  assert.equal(f.h.copies.length, 2);
+  assert.ok(f.h.copies[1].includes("A｜Yes"));
+  assert.ok(!f.h.copies[1].includes("check the lockfile"), "I's explanation belongs to the first question only");
+  assert.ok(!f.h.copies[1].includes("rotate after the release"), "J's explanation belongs to the first question only");
+});
+
+test("an after-H explanation line counts toward the copy budget and the question is withheld whole", async t => {
+  const f = fixture(t);
+  const long = "- " + "x".repeat(19990);
+  const eight = [..."ABCDEFGH"].map(letter => `${letter}) Check ${letter}`).join("\n");
+  f.s.publishAssistantReply("b", { at: 20, text: `1) Q?\n${eight}\nI) Check packaging\n${long}\n\nReply with a letter.` });
+  let tree = f.draw("b", 20);
+  const control = copyControl(f.h, tree);
+  assert.ok(control);
+  control.props.onPress();
+  await settle();
+  tree = f.draw("b", 20);
+  assert.deepEqual(f.h.copies, []);
+  assert.equal(copyControl(f.h, tree).props.accessibilityLabel, "Question too long to copy");
+  assert.ok(byId(f.h, tree, "option-copy-question-note"), "the card must say why nothing was copied");
+});
+
 test("switching away from the question and back starts the copy action clean", async t => {
   const f = fixture(t);
   let tree = f.draw();

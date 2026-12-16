@@ -100,6 +100,27 @@ test("overflow option lines keep their original text on their own question", () 
   assert.equal(only.extraOptionLines, undefined);
 });
 
+test("explanation lines under an after-H option stay attached to that option and its question", () => {
+  const reply = base
+    + "\nI) Check packaging\n- check the lockfile\n- check the bundle size"
+    + "\nJ) Check secrets\nrotate after the release"
+    + "\n\n2) Continue?\nA) Yes\nB) No" + hint;
+  const [first, second] = parseOptionQuestions(reply).questions;
+  assert.deepEqual(first.extraOptionLines, [
+    "I) Check packaging\n- check the lockfile\n- check the bundle size",
+    "J) Check secrets\nrotate after the release",
+  ]);
+  assert.deepEqual(first.extraLetters, ["I", "J"]);
+  assert.deepEqual(first.options.map(option => option.text), letters.map(letter => `Check ${letter}`));
+  assert.equal(second.extraOptionLines, undefined);
+  assert.deepEqual(second.options.map(option => option.text), ["Yes", "No"]);
+});
+
+test("a blank line still ends an after-H explanation, as it does for A through H", () => {
+  const [question] = parseOptionQuestions(base + "\nI) Check packaging\n- kept\n\n- trailing instruction" + hint).questions;
+  assert.deepEqual(question.extraOptionLines, ["I) Check packaging\n- kept"]);
+});
+
 test("overflow cannot qualify a reply or turn a recommendation for I into one for H", () => {
   assert.equal(parseOptionQuestions(base + extras), null);
   assert.equal(parseOptionQuestions(base + "\nI) Check packaging (recommended)"), null);
