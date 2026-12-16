@@ -1002,7 +1002,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const armedAt = pendingSendFocusAgents.get(key);
     if (!session?.readOnly || !armedAt) return;
     if (Date.now() - armedAt > 30000) { pendingSendFocusAgents.delete(key); return; }
-    if (Platform.OS !== "web") { pendingSendFocusAgents.delete(key); return; }
     if (session.postSend !== undefined) { pendingSendFocusAgents.delete(key); return; }
     pendingSendFocusAgents.delete(key);
     // After a held send the focused control is gone, so the browser drops focus to
@@ -2714,7 +2713,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               const key = focusCardKey(agentId, at);
               if (!pendingSendFocusAgents.has(key)) return;
               if (!cardMounted.current || mountedFocusKey.current !== key) return;
-              if (Platform.OS !== "web") return;
               const rootNode = root.current as unknown as { querySelector?: (selector: string) => unknown } | null;
               focusComposerIfStillOnCard(rootNode, latestComposer.current);
             }
@@ -2769,7 +2767,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             if (after?.readOnly && !after.postSend && !queue) {
               if (!pendingSendFocusAgents.has(focusCardKey(agentId, at))) return;
               pendingSendFocusAgents.delete(focusCardKey(agentId, at));
-              if (Platform.OS !== "web") return;
               const rootNode = root.current as unknown as { querySelector?: (selector: string) => unknown } | null;
               focusComposerIfStillOnCard(rootNode, latestComposer.current);
             }

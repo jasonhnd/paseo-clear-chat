@@ -549,6 +549,34 @@ test("draw 800 keeps a colon value that sits after a backslash inside single quo
   assert.equal(sanitize(command).includes(secret), false);
 });
 
+test("a backslash-escaped mysql or mariadb command word keeps its spelling and masks -p", () => {
+  const cases = [
+    [String.raw`m\ysql -pDemo42`, String.raw`m\ysql -p***`],
+    [String.raw`my\sql -pDemo42`, String.raw`my\sql -p***`],
+    [String.raw`maria\db -pDemo42`, String.raw`maria\db -p***`],
+    [String.raw`m\ysql -P3306 -pDemo42`, String.raw`m\ysql -P3306 -p***`],
+    [String.raw`echo m\ysql -pDemo42`, String.raw`echo m\ysql -p***`],
+    [String.raw`sh -c 'm\ysql -pDemo42'`, String.raw`sh -c 'm\ysql -p***'`],
+    [String.raw`echo "m\ysql -pDemo42"`, String.raw`echo "m\ysql -p***"`],
+    ["mysql -pDemo42", "mysql -p***"],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+test("escaped command lookalikes and backslash paths are not database commands", () => {
+  const cases = [
+    ["psql -p5432", "psql -p5432"],
+    [String.raw`grep 'a\.b' file.txt`, String.raw`grep 'a\.b' file.txt`],
+    [String.raw`my\tool -p5432`, String.raw`my\tool -p5432`],
+    [String.raw`m\ysqladmin -pShow`, String.raw`m\ysqladmin -pShow`],
+    [String.raw`m\ysql -P3306`, String.raw`m\ysql -P3306`],
+    [String.raw`cat D:\tools\file.txt`, String.raw`cat D:\tools\file.txt`],
+    [String.raw`m\ysql --port 3306`, String.raw`m\ysql --port 3306`],
+    ["mysql -P3306 -h localhost", "mysql -P3306 -h localhost"],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
 test("password environment names and dotted pass endings are masked", () => {
   const cases = [
     ["MYSQL_PWD=Demo42 run", "MYSQL_PWD=*** run"],
