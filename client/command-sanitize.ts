@@ -18,12 +18,15 @@
  *    another flag. `-u`, `-u<value>` and `--user` mask everything after the first colon
  *    through the end of the value (the word end or closing quote), so a password may
  *    contain `@` and `:`. `--proxy-user` uses the same colon rule in space and `=`
- *    forms. Only a `mysql` or `mariadb` command masks `-p` followed by an attached value,
- *    before `--`. That window covers the database command's own arguments only: it ends at
- *    a command separator, or at a known port-taking command word (ssh, psql, nc, etc.;
- *    see PORT_P_COMMANDS) after a completed attached `-p` value, so a later command's
- *    `-p` port stays. An unknown word (a database name, an option value) never closes
- *    it. A later database command on the same line reopens the window. Backslash-escaped letters in that
+ *    forms. After a `mysql` or `mariadb` word, an attached `-p` value is masked for the
+ *    rest of the text. The only exception is a command segment whose command word takes
+ *    `-p` as a port (`ssh`, `psql`, `nc`, `ncat`, `redis-cli`, including a path; see
+ *    PORT_P_COMMANDS): that segment's attached `-p` stays. `;` `&` `|` and newlines only
+ *    start a segment so the next command word can be recognized; they do not stop
+ *    masking. A bare word after a space (a database name or an option value) does not
+ *    start a segment. A port-list command word after a space does (`mysql -p… ssh -p22`
+ *    keeps 22), unless that word is the value of a bare flag such as `-h`. After a port
+ *    segment, a separator and a non-port command mask again. Backslash-escaped letters in that
  *    command word (such as `m\ysql`) are removed for the match only, so the word keeps
  *    its spelling while the password is masked. A bare or empty `-p`, grouped short
  *    options and `-P` stay as typed.
@@ -67,10 +70,10 @@
  *    closer, so a space, semicolon, comma or backslash does not cut it. Bearer and Basic
  *    mask the following value. A quoted key (`"api.key"`, `"app.token"`) uses the same
  *    segments as a bare name. After a mysql or mariadb word (including a backslash-escaped
- *    spelling of either), an attached `-p` value uses the same boundary, until the line's
- *    next command separator or known port-taking command word (see PORT_P_COMMANDS);
- *    a later database word reopens it. An unknown word never closes the window. A value
- *    that is already exactly `***` stays. A following word that starts with `-` is
+ *    spelling of either), an attached `-p` value stays masked through later segments.
+ *    A separator only starts a segment; masking stops only while that segment's command
+ *    word is a port command (see PORT_P_COMMANDS). A later non-port command masks again.
+ *    A value that is already exactly `***` stays. A following word that starts with `-` is
  *    another flag, not a value.
  * 9. A value that is a whole `$( ... )` substitution becomes `***`, never half a pair of
  *    parentheses.
@@ -115,6 +118,10 @@ const isPortPCommandWord = (word: string): boolean => {
   const base = word.slice(word.lastIndexOf("/") + 1).toLowerCase();
   return PORT_P_COMMANDS.has(base);
 };
+// A flag with no attached value, so the next word is its argument (for example `-h`),
+// not a new command. `-pSecret` does not match: the value is already on the flag.
+const isBareOption = (word: string): boolean =>
+  /^-[A-Za-z]$/u.test(word) || /^--[A-Za-z][A-Za-z0-9-]*$/u.test(word);
 const COMMAND_SEPARATOR = /^[\s;&|]+$/u;
 const COMMAND_BREAK = /[;&|\r\n]/u;
 const HOME_PATH = /(^|[\s="'])((?:[A-Za-z]:[\\/]users[\\/]|\/(?:users|home)\/)[^\\/\s;&|]+[\\/]?)/gi;
@@ -1005,16 +1012,17 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
     .filter(index => index >= 0);
 
   const nestedScriptIndexes = new Set<number>();
+  let seenDatabase = false;
+  let segmentPort = false;
   let databaseOptions = false;
-  let databaseMaskedPassword = false;
   for (let index = 0; index < tokens.length; index += 1) {
     if (nestedScriptIndexes.has(index)) continue;
     let word = tokens[index]!;
     if (COMMAND_SEPARATOR.test(word)) {
       if (COMMAND_BREAK.test(word)) {
         atCommandStart = true;
+        segmentPort = false;
         databaseOptions = false;
-        databaseMaskedPassword = false;
       }
       continue;
     }
@@ -1022,24 +1030,22 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
       atCommandStart = false;
       const executable = word.slice(word.lastIndexOf("/") + 1);
       const plain = executable === "mysql" || executable === "mariadb";
-      databaseOptions = plain || unescapedLetters(executable) === "mysql" || unescapedLetters(executable) === "mariadb";
-      databaseMaskedPassword = false;
+      if (plain || unescapedLetters(executable) === "mysql" || unescapedLetters(executable) === "mariadb") seenDatabase = true;
+      segmentPort = isPortPCommandWord(word);
+      databaseOptions = seenDatabase && !segmentPort;
+    } else if (!atCommandStart && isPortPCommandWord(word)) {
+      const previous = previousWordIndex(tokens, index);
+      const prev = previous === null ? "" : tokens[previous]!;
+      if (!isBareOption(prev)) {
+        segmentPort = true;
+        databaseOptions = false;
+      }
     } else if (databaseOptions) {
       const { endOfOptions, passwordAt } = databaseOption(word);
       if (endOfOptions) databaseOptions = false;
       if (passwordAt !== undefined) {
         tokens[index] = maskPasswordSuffix(word, passwordAt);
-        databaseMaskedPassword = true;
         continue;
-      }
-      // The database window closes only at a command separator (above) or at a known
-      // port-taking command word after a completed attached -p value: a later command's
-      // -p port stays as typed. An unknown word (a database name, an option value) never
-      // closes it, so `mysql -pFirst42 mydb -pSecond42` masks both passwords, and an
-      // embedded `echo mysql -pShow` still masks.
-      if (databaseMaskedPassword && isPortPCommandWord(word)) {
-        databaseOptions = false;
-        databaseMaskedPassword = false;
       }
     }
     if (word === "-c") {
@@ -1152,9 +1158,9 @@ function isScanBoundary(char: string): boolean {
 
 /**
  * Every database-word end on the line, in order (plain or backslash-escaped spelling,
- * word boundaries as before). The character scan opens its `-p` window at each end and
- * closes it at the next command separator or command word, so only a database command's
- * own attached `-p` values mask.
+ * word boundaries as before). The character scan starts masking attached `-p` at each
+ * end and keeps masking through later segments, except while the current segment's
+ * command word is a port command.
  */
 function databaseWordEnds(text: string): number[] {
   const ends: number[] = [];
@@ -1308,21 +1314,24 @@ function maskByCharacterScan(text: string): string {
   let innerQuote: string | null = null;
   const mysqlEnds = databaseWordEnds(text);
   let mysqlCursor = 0;
-  let seenMysql = false;
-  let mysqlMaskedPassword = false;
-  // The -p window opened by a database word covers its own arguments only. It closes at
-  // a command separator, or at a known port-taking command word (PORT_P_COMMANDS, bare
-  // or by path) after a completed attached -p value — `-p***`, `-p'…'`/`-p"…"` already
-  // masked by the structural pass, or masked here; a later database word reopens it.
-  // An unknown word (a database name, an option value) never closes it, so
-  // `mysql -pFirst42 mydb -pSecond42` masks both, and `echo mysql -pShow` still masks.
-  const atPortCommandWord = (at: number): boolean => {
+  let seenDatabase = false;
+  let portSegment = false;
+  let awaitingCommand = true;
+  // After a database word, attached -p stays masked. A separator only starts a segment.
+  // Masking pauses only while that segment's command word is a port command. A port-list
+  // word after whitespace also starts a port segment, unless it is a bare flag's value.
+  const wordChar = /[A-Za-z0-9_./\\-]/;
+  const scanWord = (at: number): string => {
+    let end = at;
+    while (end < text.length && wordChar.test(text[end]!)) end += 1;
+    return text.slice(at, end);
+  };
+  const previousScanWord = (at: number): string => {
     let cursor = at;
     while (cursor > 0 && /[ \t\u00a0\u3000]/.test(text[cursor - 1]!)) cursor -= 1;
-    if (cursor === at) return false;
-    let end = at;
-    while (end < text.length && /[A-Za-z0-9_./\\-]/.test(text[end]!)) end += 1;
-    return isPortPCommandWord(text.slice(at, end));
+    let start = cursor;
+    while (start > 0 && wordChar.test(text[start - 1]!)) start -= 1;
+    return text.slice(start, cursor);
   };
   const push = (end: number) => {
     if (end > copied) parts.push(text.slice(copied, end));
@@ -1345,32 +1354,36 @@ function maskByCharacterScan(text: string): string {
     return valueSpan(text, start, chosen.quote, chosen.escaped);
   };
   while (index < text.length) {
+    if (/[;&|\r\n]/.test(text[index]!)) {
+      awaitingCommand = true;
+      portSegment = false;
+    }
     if (mysqlCursor < mysqlEnds.length && index >= mysqlEnds[mysqlCursor]!) {
-      seenMysql = true;
-      mysqlMaskedPassword = false;
+      seenDatabase = true;
       mysqlCursor += 1;
     }
-    if (seenMysql && /[;&|\r\n]/.test(text[index]!)) {
-      seenMysql = false;
-      mysqlMaskedPassword = false;
+    if (wordChar.test(text[index]!) && !wordChar.test(text[index - 1] ?? "")) {
+      const word = scanWord(index);
+      if (!word.startsWith("-")) {
+        const envAssign = /^[A-Za-z_][A-Za-z0-9_]*$/u.test(word) && text[index + word.length] === "=";
+        if (awaitingCommand) {
+          if (!envAssign) {
+            portSegment = isPortPCommandWord(word);
+            awaitingCommand = false;
+          }
+        } else if (isPortPCommandWord(word) && /[ \t\u00a0\u3000]/.test(text[index - 1] ?? "")
+          && !isBareOption(previousScanWord(index))) {
+          portSegment = true;
+        }
+      }
     }
-    if (seenMysql && mysqlMaskedPassword && /[A-Za-z0-9_/]/.test(text[index]!)
-      && !/[A-Za-z0-9_]/.test(text[index - 1] ?? "") && atPortCommandWord(index)) {
-      seenMysql = false;
-      mysqlMaskedPassword = false;
-      while (mysqlCursor < mysqlEnds.length && mysqlEnds[mysqlCursor]! <= index) mysqlCursor += 1;
-    }
+    const maskP = seenDatabase && !portSegment;
     const before = index > 0 ? text[index - 1]! : "";
-    if (seenMysql && (text.startsWith("-p***", index) || text.startsWith("-p'***'", index)
-      || text.startsWith('-p"***"', index))
-      && before !== "-" && !/[A-Za-z0-9_]/u.test(before)) {
-      mysqlMaskedPassword = true;
-    }
-    if (seenMysql && text.startsWith("-p", index) && before !== "-" && !/[A-Za-z0-9_]/u.test(before)) {
+    if (maskP && text.startsWith("-p", index) && before !== "-" && !/[A-Za-z0-9_]/u.test(before)) {
       const next = text[index + 2];
       if (next !== undefined && !/[\s-]/u.test(next)) {
         const span = spanAt(index + 2);
-        if (span) { mysqlMaskedPassword = true; maskSpan(span); continue; }
+        if (span) { maskSpan(span); continue; }
       }
     }
     if (text.startsWith("--", index) && (before === "" || isScanBoundary(before))) {

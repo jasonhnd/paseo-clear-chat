@@ -207,7 +207,7 @@ test("only the MySQL and MariaDB command words enable masking a value attached t
     ["mysql -pSecret123", "mysql -p***"],
     ["/usr/bin/mariadb -p'Demo 42' --port=3306", "/usr/bin/mariadb -p'***' --port=3306"],
     ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p5432"],
-    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -pShow"],
+    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***"],
     ["mysql -p --port=3306", "mysql -p --port=3306"],
     ["mysql -vpDemo42", "mysql -vpDemo42"],
     ["mysql -- -pShow", "mysql -- -p***"],
@@ -614,8 +614,8 @@ test("a later non-database -p port on the same line stays, database passwords st
     ["mariadb -pDemo42 | psql -p5432", "mariadb -p*** | psql -p5432"],
     ["mysql -pDemo42; ssh -p22 host", "mysql -p***; ssh -p22 host"],
     ["mysql -pDemo42 && ssh -p22 host", "mysql -p*** && ssh -p22 host"],
-    ["mysql -pDemo42 || curl -p8080 x", "mysql -p*** || curl -p8080 x"],
-    ["mysql -pDemo42\necho -pShow", "mysql -p***\necho -pShow"],
+    ["mysql -pDemo42 || curl -p8080 x", "mysql -p*** || curl -p*** x"],
+    ["mysql -pDemo42\necho -pShow", "mysql -p***\necho -p***"],
     // 引号里层（sh -c）同样收窄。
     [String.raw`sh -c 'mysql -pDemo42; ssh -p22 host'`, String.raw`sh -c 'mysql -p***; ssh -p22 host'`],
     [String.raw`sh -c "mysql -pDemo42 | psql -p5432"`, String.raw`sh -c "mysql -p*** | psql -p5432"`],
@@ -688,4 +688,62 @@ test("a non-port -p command after mysql still masks the later attached -p", () =
     if (actual !== expected) misses.push(command + " => " + actual);
   }
   assert.equal(misses.join("\n"), "", misses.join("\n"));
+});
+
+// r24 甲返工三：见过数据库命令后，分隔符只切段，不关窗。非端口命令段的紧贴 -p 仍遮。
+// 下面每行的星号个数是基线 7a80e178 实跑得到的，新输出不得少。
+test("a non-port command after a separator still masks an attached -p", () => {
+  const cases = [
+    ["mysql -pFirst42 | curl -pSecond42", "mysql -p*** | curl -p***", 2],
+    ["mysql -pFirst42 | mongosh -pSecond42", "mysql -p*** | mongosh -p***", 2],
+    ["mysql -pFirst42; curl -pSecond42", "mysql -p***; curl -p***", 2],
+    ["mysql -pFirst42 && wget -pSecond42", "mysql -p*** && wget -p***", 2],
+    ["mysql -pFirst42 || curl -p8080 x", "mysql -p*** || curl -p*** x", 2],
+    ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***", 2],
+    ["mariadb -pFirst42 mydb -pSecond42", "mariadb -p*** mydb -p***", 2],
+    [String.raw`m\ysql -pFirst42 mydb -pSecond42`, String.raw`m\ysql -p*** mydb -p***`, 2],
+    ["mysql -p'Quoted42' mydb -pSecond42", "mysql -p'***' mydb -p***", 2],
+    ['mysql -p"Quoted42" wget -pSecond42', 'mysql -p"***" wget -p***', 2],
+    ["mysql -pFirst42 | mysql -pSecond42", "mysql -p*** | mysql -p***", 2],
+    ["mysql -pFirst42; mariadb -pSecond42", "mysql -p***; mariadb -p***", 2],
+    ["mysql -pFirst42 && mariadb -pSecond42", "mysql -p*** && mariadb -p***", 2],
+    ["mysql -pFirst42 frobnicate -pSecond42", "mysql -p*** frobnicate -p***", 2],
+    ["mysql -pFirst42 /usr/bin/curl -pSecond42", "mysql -p*** /usr/bin/curl -p***", 2],
+    ["mysql -pFirst42 curl -s -o out -pSecond42", "mysql -p*** curl -s -o out -p***", 2],
+    ["sh -c 'mysql -pFirst42 | curl -pSecond42'", "sh -c 'mysql -p*** | curl -p***'", 2],
+    ["mysql -pFirst42\nwget -pSecond42", "mysql -p***\nwget -p***", 2],
+    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***", 2],
+    ["mysql -pFirst42 | curl -pSecond42 | wget -pThird42", "mysql -p*** | curl -p*** | wget -p***", 3],
+    [String.raw`m\ysql -pFirst42; mongosh -pSecond42`, String.raw`m\ysql -p***; mongosh -p***`, 2],
+    ["mysql -p'Quoted 42' && curl -pSecond42", "mysql -p'***' && curl -p***", 2],
+    ["mysql -pDemo42\necho -pShow", "mysql -p***\necho -p***", 2],
+    ["mysql -h ssh -pSecret42", "mysql -h ssh -p***", 1],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars, command + " stars " + stars + " < baseline " + baselineStars);
+  }
+});
+
+// 端口清单命令段的 -p 可以比基线少。基线个数写在第三列，仅作对照，不要求不少于它。
+test("a port-command segment keeps its attached -p and a later non-port command masks again", () => {
+  const cases = [
+    ["mysql -pFirst42 ssh -p22 host", "mysql -p*** ssh -p22 host", 2],
+    ["mariadb -pDemo42 | psql -p5432", "mariadb -p*** | psql -p5432", 2],
+    ["mysql -pFirst42 | nc -p22 host", "mysql -p*** | nc -p22 host", 2],
+    ["mysql -pFirst42 && ncat -p22 host", "mysql -p*** && ncat -p22 host", 2],
+    ["mysql -pFirst42; redis-cli -p6379", "mysql -p***; redis-cli -p6379", 2],
+    ["mysql -pFirst42 /usr/bin/ssh -p22 host", "mysql -p*** /usr/bin/ssh -p22 host", 2],
+    ["mysql -pFirst42 ssh -p22 | curl -pSecond42", "mysql -p*** ssh -p22 | curl -p***", 3],
+    ["mysql -pFirst42 | psql -p5432 | wget -pSecond42", "mysql -p*** | psql -p5432 | wget -p***", 3],
+    ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p5432", 2],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars <= baselineStars, command);
+  }
 });
