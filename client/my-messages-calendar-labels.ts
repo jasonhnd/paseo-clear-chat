@@ -48,6 +48,16 @@ export function formatMonthName(locale: string, month: MonthKey): string {
   return format(locale, monthDate(month), { month: "long" });
 }
 
+/**
+ * Month token on the decision line when the panel is not showing the current
+ * month. Chinese uses the month number ("11 月"). English and Japanese use
+ * the long month name ("November", "11月").
+ */
+export function formatDecisionMonthLabel(locale: string, month: MonthKey): string {
+  if (locale.toLowerCase().startsWith("zh")) return `${monthNumberOfKey(month)} 月`;
+  return formatMonthName(locale, month);
+}
+
 /** "Nov" / "11月" inside a year cell. The header already shows the year. */
 export function formatMonthShort(locale: string, month: MonthKey): string {
   return format(locale, monthDate(month), { month: "short" });

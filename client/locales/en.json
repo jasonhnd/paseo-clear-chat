@@ -537,6 +537,8 @@
       "only": "Only decisions",
       "monthCount": "Decisions this month: {{count}}",
       "monthCountPending": "Decisions this month: {{count}}+",
+      "monthCountNamed": "Decisions in {{month}}: {{count}}",
+      "monthCountNamedPending": "Decisions in {{month}}: {{count}}+",
       "partial": "Some conversations could not be read, so some decisions may be missing.",
       "outcome": {
         "inProgress": "In progress",

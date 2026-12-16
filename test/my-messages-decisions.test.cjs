@@ -85,6 +85,7 @@ function fixture(t, options = {}) {
   const {
     decisions = [decision()], decisionsKnown = true, dayDecisionsKnown = true, locale = "en", compact = false,
     decisionBackfill, decisionPartial = false, excludedDecisions = [],
+    firstDay = DAY, extraDecisionDays = [],
   } = options;
   const opened = [];
   const paseo = {
@@ -99,7 +100,16 @@ function fixture(t, options = {}) {
   };
   const historyRpc = {
     days: async () => daysResult({
-      ...(decisionsKnown ? { decisionDays: decisions.length > 0 ? [{ day: DAY, count: decisions.length }] : [] } : {}),
+      ...(firstDay === DAY ? {} : {
+        firstDay,
+        days: [{ day: firstDay, count: 1 }, { day: DAY, count: 2 }],
+      }),
+      ...(decisionsKnown ? {
+        decisionDays: [
+          ...(decisions.length > 0 ? [{ day: DAY, count: decisions.length }] : []),
+          ...extraDecisionDays,
+        ],
+      } : {}),
       ...(decisionBackfill === undefined ? {} : { decisionBackfill }),
       ...(decisionPartial ? { decisionPartial: true } : {}),
     }),
@@ -491,6 +501,91 @@ test("unmatched answers and competing changes stay visible", async t => {
   tree = draw();
   assert.equal(all(tree, "my-messages-decision-card").length, 4);
   assert.equal(all(tree, "my-messages-decision-history-count").length, 0);
+});
+
+function pressMonth(draw, one, id, times) {
+  for (let step = 0; step < times; step += 1) one(draw(), id).props.onPress();
+}
+
+test("the current month keeps its decision sentence and another month names that month", async t => {
+  for (const compact of [false, true]) {
+    const { h, draw, all, one } = fixture(t, {
+      compact,
+      firstDay: "2025-11-03",
+      extraDecisionDays: [{ day: "2025-11-03", count: 3 }],
+    });
+    let tree = draw();
+    await flush();
+    tree = draw();
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-title")), "This month");
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-decisions")), "Decisions this month: 1");
+    assert.equal(all(tree, "my-messages-calendar-decision-mark").length, 1);
+    assert.equal(all(tree, "my-messages-calendar-row").length, 6);
+    assert.equal(h.text(one(tree, "my-messages-week-toggle")), "This week");
+    assert.equal(one(tree, "my-messages-decision-week"), undefined);
+
+    pressMonth(draw, one, "my-messages-calendar-prev", 4);
+    tree = draw();
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-title")), "November 2025");
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-decisions")), "Decisions in November: 3");
+    assert.equal(all(tree, "my-messages-calendar-decision-mark").length, 1);
+    assert.equal(all(tree, "my-messages-calendar-row").length, 6);
+    assert.equal(h.text(one(tree, "my-messages-week-toggle")), "This week");
+
+    h.setLocale("zh-CN");
+    tree = draw();
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-title")), "2025年11月");
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-decisions")), "11 月拍板 3 次");
+
+    h.setLocale("ja");
+    tree = draw();
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-title")), "2025年11月");
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-decisions")), "11月の決定 3 件");
+
+    h.setLocale("en");
+    pressMonth(draw, one, "my-messages-calendar-next", 4);
+    tree = draw();
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-title")), "This month");
+    assert.equal(h.text(one(tree, "my-messages-calendar-month-decisions")), "Decisions this month: 1");
+    assert.equal(all(tree, "my-messages-calendar-decision-mark").length, 1);
+
+    h.setLocale("zh-CN");
+    assert.equal(h.text(one(draw(), "my-messages-calendar-month-decisions")), "本月拍板 1 次");
+    h.setLocale("ja");
+    assert.equal(h.text(one(draw(), "my-messages-calendar-month-decisions")), "今月の決定 1 件");
+  }
+});
+
+test("a past month the sweep still covers names that month and keeps the lower bound", async t => {
+  const { h, draw, one } = fixture(t, {
+    firstDay: "2026-02-10",
+    extraDecisionDays: [{ day: "2026-02-10", count: 2 }],
+    decisionBackfill: { fromDay: "2026-02-01", pendingThroughDay: "2026-02-20" },
+  });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-calendar-month-decisions")), "Decisions this month: 1");
+  pressMonth(draw, one, "my-messages-calendar-prev", 1);
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-calendar-month-title")), "February 2026");
+  assert.equal(h.text(one(tree, "my-messages-calendar-month-decisions")), "Decisions in February: 2+");
+  h.setLocale("zh-CN");
+  assert.equal(h.text(one(draw(), "my-messages-calendar-month-decisions")), "2 月拍板 2+ 次");
+  h.setLocale("ja");
+  assert.equal(h.text(one(draw(), "my-messages-calendar-month-decisions")), "2月の決定 2+ 件");
+});
+
+test("a named month has a decision sentence in every locale", () => {
+  const resources = Object.fromEntries(["en", "zh-CN", "ja"].map(locale => [locale, require(`../client/locales/${locale}.json`)]));
+  assert.equal(resources.en.myMessages.decisions.monthCountNamed, "Decisions in {{month}}: {{count}}");
+  assert.equal(resources.en.myMessages.decisions.monthCountNamedPending, "Decisions in {{month}}: {{count}}+");
+  assert.equal(resources["zh-CN"].myMessages.decisions.monthCountNamed, "{{month}}拍板 {{count}} 次");
+  assert.equal(resources["zh-CN"].myMessages.decisions.monthCountNamedPending, "{{month}}拍板 {{count}}+ 次");
+  assert.equal(resources.ja.myMessages.decisions.monthCountNamed, "{{month}}の決定 {{count}} 件");
+  assert.equal(resources.ja.myMessages.decisions.monthCountNamedPending, "{{month}}の決定 {{count}}+ 件");
+  assert.equal(resources["zh-CN"].myMessages.decisions.monthCount, "本月拍板 {{count}} 次");
+  assert.equal(resources["zh-CN"].myMessages.decisions.monthCountPending, "本月拍板 {{count}}+ 次");
 });
 
 test("a legacy change with an unambiguous time and letter folds its previous answer", async t => {
