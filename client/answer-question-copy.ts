@@ -67,6 +67,14 @@ export function answerQuestionCopyText(
       if (text) lines.push(text);
     }
   }
+  // Lines after H are not choices, so they never enter `options`; the copy carries each
+  // original line as an ordinary line on this question only. With no such lines this
+  // loop adds nothing, and the text is unchanged. A question pushed over the limit by
+  // them still falls under the budget below.
+  for (const line of question.extraOptionLines ?? []) {
+    const text = line.trim();
+    if (text) lines.push(text);
+  }
   const text = lines.join("\n");
   return { text, tooLong: text.length > ANSWER_QUESTION_COPY_MAX_LENGTH };
 }

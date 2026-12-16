@@ -179,6 +179,86 @@ test("a long command is masked without hanging", () => {
   assert.ok(elapsed < 1000, `masking 200k characters took ${elapsed.toFixed(1)}ms`);
 });
 
+test("a long escaped value past the scan limit keeps its closer and hides the rest of the line without one", () => {
+  const BS = String.fromCharCode(92);
+  const Q = String.fromCharCode(34);
+  const SQ = String.fromCharCode(39);
+  const long = "A".repeat(5000);
+  const second = "SECOND" + "VAL";
+  const escaped = (pw, suffix, quote = Q) => "curl -d " + Q + BS + "{"
+    + BS + quote + "password" + BS + quote + ":" + BS + quote + pw + BS + quote + "}"
+    + BS + Q + Q + " https://api" + (suffix || "");
+  // 有收尾：值变 ***，收尾记号保留，后面说明文字照旧。
+  assert.equal(
+    sanitize(escaped(long, " TAILTEXT")),
+    "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
+      + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api TAILTEXT",
+  );
+  // 无收尾：整行剩下的不见。
+  assert.equal(
+    sanitize("curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
+      + BS + Q + long + " TAILTEXT"),
+    "curl -d ***",
+  );
+  // 超长值之后藏的第二个密码仍遮（四种写法）。
+  const maskedFirst = "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
+    + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api";
+  assert.equal(sanitize(escaped(long, " --password=" + second + " TAILTEXT")), maskedFirst + " --password=*** TAILTEXT");
+  assert.equal(sanitize(escaped(long, " mysql -p" + second + " TAILTEXT")), maskedFirst + " mysql -p*** TAILTEXT");
+  assert.equal(sanitize(escaped(long, " TOKEN=" + second + " TAILTEXT")), maskedFirst + " TOKEN=*** TAILTEXT");
+  assert.equal(sanitize(escaped(long, "; curl --token=" + second + " TAILTEXT")).includes(second), false);
+  // 同一 JSON 后的第二个成员：值被遮，成员名可见。
+  const sameJson = "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":" + BS + Q + long + BS + Q + ","
+    + BS + Q + "token" + BS + Q + ":" + BS + Q + second + BS + Q + "}" + BS + Q + Q + " https://api";
+  assert.equal(
+    sanitize(sameJson),
+    "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":" + BS + Q + "***" + BS + Q + ","
+      + BS + Q + "token" + BS + Q + ":" + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api",
+  );
+  // 值内部假收尾（转义引号后接分号）不算收尾，整值仍遮。
+  const fakeTail = "A".repeat(2500) + BS + Q + ";BBBB" + "A".repeat(2500);
+  const fakeOut = sanitize(escaped(fakeTail, " TAILTEXT"));
+  assert.equal(fakeOut.includes("BBBB"), false, fakeOut);
+  // 单引号转义写法同样保留收尾。
+  assert.equal(
+    sanitize(escaped(long, " TAILTEXT", SQ)),
+    "curl -d " + Q + BS + "{" + BS + SQ + "password" + BS + SQ + ":"
+      + BS + SQ + "***" + BS + SQ + "}" + BS + Q + Q + " https://api TAILTEXT",
+  );
+  // 短值仍保留收尾（对照）。
+  assert.equal(
+    sanitize(escaped("Demo42", " TAILTEXT")),
+    "curl -d " + Q + BS + "{" + BS + Q + "password" + BS + Q + ":"
+      + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api TAILTEXT",
+  );
+});
+
+test("an escaped value past the old limit does not leak its tail at a closing parenthesis", () => {
+  const BS = String.fromCharCode(92);
+  const Q = String.fromCharCode(34);
+  const leak = "LEAK" + "VAL";
+  const second = "SECOND" + "VAL";
+  const escapedParen = (key, aCount) => "curl -d " + Q + BS + "{"
+    + BS + Q + key + BS + Q + ":" + BS + Q + "A".repeat(aCount) + ")" + leak + "B".repeat(50)
+    + BS + Q + "}" + BS + Q + Q + " https://api --password=" + second + " TAILTEXT";
+  const masked = key => "curl -d " + Q + BS + "{" + BS + Q + key + BS + Q + ":"
+    + BS + Q + "***" + BS + Q + "}" + BS + Q + Q + " https://api --password=*** TAILTEXT";
+  // 两个键：tokens、api.key。) 在 4096 之后。
+  for (const key of ["tokens", "api.key"]) {
+    const shown = sanitize(escapedParen(key, 4200));
+    assert.equal(shown, masked(key), key);
+    assert.equal(shown.includes(leak), false, key);
+    assert.equal(shown.includes(second), false, key);
+    assert.equal(shown.includes(BS + Q + "}" + BS + Q), true, key);
+  }
+  // 建议 1：短值同形（) 在 4096 以内）也盖住。
+  for (const key of ["tokens", "api.key"]) {
+    const shown = sanitize(escapedParen(key, 100));
+    assert.equal(shown, masked(key), key);
+    assert.equal(shown.includes(leak), false, key);
+  }
+});
+
 test("the 120-character cut runs after masking", () => {
   const h = createToolHarness("ios", {});
   const details = h.load("client/turn-details.ts");
@@ -206,7 +286,7 @@ test("only the MySQL and MariaDB command words enable masking a value attached t
   const cases = [
     ["mysql -pSecret123", "mysql -p***"],
     ["/usr/bin/mariadb -p'Demo 42' --port=3306", "/usr/bin/mariadb -p'***' --port=3306"],
-    ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p***"],
+    ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p5432"],
     ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***"],
     ["mysql -p --port=3306", "mysql -p --port=3306"],
     ["mysql -vpDemo42", "mysql -vpDemo42"],
@@ -602,4 +682,258 @@ test("password environment names and dotted pass endings are masked", () => {
     ["cat \"my password file.txt\"", "cat \"my password file.txt\""],
   ];
   for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// r24 甲：同一行里后面命令紧贴写的 -p 端口（ssh、psql 等）不再被连带遮；
+// 数据库命令自己的密码、以及后面再次出现的数据库命令照遮。
+test("a later non-database -p port on the same line stays, database passwords still mask", () => {
+  const cases = [
+    // 后面非数据库命令的 -p 端口原样（空间另起命令、管道、分号、&&、|| 各种分隔）。
+    ["mysql -pDemo42 ssh -p22 host", "mysql -p*** ssh -p22 host"],
+    [String.raw`m\ysql -pDemo42 ssh -p22 host`, String.raw`m\ysql -p*** ssh -p22 host`],
+    ["mariadb -pDemo42 | psql -p5432", "mariadb -p*** | psql -p5432"],
+    ["mysql -pDemo42; ssh -p22 host", "mysql -p***; ssh -p22 host"],
+    ["mysql -pDemo42 && ssh -p22 host", "mysql -p*** && ssh -p22 host"],
+    ["mysql -pDemo42 || curl -p8080 x", "mysql -p*** || curl -p*** x"],
+    ["mysql -pDemo42\necho -pShow", "mysql -p***\necho -p***"],
+    // 引号里层（sh -c）同样收窄。
+    [String.raw`sh -c 'mysql -pDemo42; ssh -p22 host'`, String.raw`sh -c 'mysql -p***; ssh -p22 host'`],
+    [String.raw`sh -c "mysql -pDemo42 | psql -p5432"`, String.raw`sh -c "mysql -p*** | psql -p5432"`],
+    // 空格写法的 -p 端口本来就原样，保持不变。
+    ["mysql -pDemo42 ssh -p 22 host", "mysql -p*** ssh -p 22 host"],
+    // 大写 -P 端口原样。
+    ["mysql -P3306 -pDemo42 ssh -P22 host", "mysql -P3306 -p*** ssh -P22 host"],
+    // 漏遮反证：数据库命令自己的密码仍遮（含分隔后又跟数据库命令，两处都遮）。
+    ["mysql -pFirst42 | mysql -pSecond42", "mysql -p*** | mysql -p***"],
+    ["mysql -pFirst42 ssh -p22 host; mariadb -pSecond42", "mysql -p*** ssh -p22 host; mariadb -p***"],
+    [String.raw`mysql -pFirst42 & m\ysql -pSecond42`, String.raw`mysql -p*** & m\ysql -p***`],
+    ["echo x; mysql -pDemo42 -pOther42", "echo x; mysql -p*** -p***"],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// r24 甲返工一：同一条数据库命令里，库名（位置参数）后面的紧贴 -p 仍是这条命令自己的密码，
+// 两处都遮；不认识的普通词不再当新命令关窗。只有分隔符、或已知把 -p 当端口的命令
+// （ssh、psql、nc 等清单）出现时才关窗。
+test("a database name or unknown word still masks a later -p value in the same command", () => {
+  const cases = [
+    // REVIEW 必改 1 的 4 条：库名、-h 夹在中间，第二处紧贴 -p 密码两处都遮。
+    ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***"],
+    ["mariadb -pFirst42 mydb -pSecond42", "mariadb -p*** mydb -p***"],
+    [String.raw`m\ysql -pFirst42 mydb -pSecond42`, String.raw`m\ysql -p*** mydb -p***`],
+    ["mysql -pFirst42 mydb -h db.example -pSecond42", "mysql -p*** mydb -h db.example -p***"],
+    // 漏遮反证：不认识的命令词不关窗，其后紧贴 -p 仍按数据库命令自己的密码遮。
+    ["mysql -pFirst42 frobnicate -pSecond42", "mysql -p*** frobnicate -p***"],
+    // 引号密码后面空格接 ssh：密码星号、ssh 端口 22 保留（REVIEW 必改 2）。
+    ["mysql -p'Quoted42' ssh -p22 host", "mysql -p'***' ssh -p22 host"],
+    ['mysql -p"Quoted42" ssh -p22 host', 'mysql -p"***" ssh -p22 host'],
+    ["mysql -p'Quoted 42' ssh -p22 host", "mysql -p'***' ssh -p22 host"],
+    // 已知 -p 端口命令的路径形式也关窗（REVIEW 建议项）。
+    ["mysql -pDemo42 /usr/bin/ssh -p22 host", "mysql -p*** /usr/bin/ssh -p22 host"],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// r24 甲返工二：-p 不是端口的命令不再关窗。同一条 mysql 后面，这些词之后的紧贴 -p
+// 仍是这条数据库命令自己的密码（或基线会遮的粘连值），两处都遮。mongosh -p 就是密码。
+// ssh／psql／nc／ncat／redis-cli 的 -p 仍是端口，原样留下。
+test("a non-port -p command after mysql still masks the later attached -p", () => {
+  const cases = [
+    ["mysql -pFirst42 scp -pSecond42", "mysql -p*** scp -p***"],
+    ["mysql -pFirst42 sftp -pSecond42", "mysql -p*** sftp -p***"],
+    ["mysql -pFirst42 curl -pSecond42", "mysql -p*** curl -p***"],
+    ["mysql -pFirst42 socat -pSecond42", "mysql -p*** socat -p***"],
+    ["mysql -pFirst42 mongosh -pSecond42", "mysql -p*** mongosh -p***"],
+    ["mysql -pFirst42 telnet -pSecond42", "mysql -p*** telnet -p***"],
+    ["mysql -pFirst42 ftp -pSecond42", "mysql -p*** ftp -p***"],
+    ["mysql -pFirst42 wget -pSecond42", "mysql -p*** wget -p***"],
+    ["mysql -pFirst42 /usr/bin/curl -pSecond42", "mysql -p*** /usr/bin/curl -p***"],
+    ["mysql -pFirst42 /usr/local/bin/wget -pSecond42", "mysql -p*** /usr/local/bin/wget -p***"],
+    ["mysql -pFirst42 /opt/bin/mongosh -pSecond42", "mysql -p*** /opt/bin/mongosh -p***"],
+    ["mysql -pFirst42 curl -s -o out -pSecond42", "mysql -p*** curl -s -o out -p***"],
+    ["mysql -pFirst42 wget -O out -pSecond42", "mysql -p*** wget -O out -p***"],
+    ["mysql -pFirst42 mongosh --username app -pSecond42", "mysql -p*** mongosh --username app -p***"],
+    ["mysql -pFirst42 scp -r -pSecond42", "mysql -p*** scp -r -p***"],
+    ["mysql -pFirst42 CURL -pSecond42", "mysql -p*** CURL -p***"],
+    ["mysql -pFirst42 ssh -p22 host", "mysql -p*** ssh -p22 host"],
+    ["mysql -pFirst42 psql -p5432", "mysql -p*** psql -p5432"],
+    ["mysql -pFirst42 nc -p22 host", "mysql -p*** nc -p22 host"],
+    ["mysql -pFirst42 ncat -p22 host", "mysql -p*** ncat -p22 host"],
+    ["mysql -pFirst42 redis-cli -p6379", "mysql -p*** redis-cli -p6379"],
+    ["mysql -pFirst42 /usr/bin/ssh -p22 host", "mysql -p*** /usr/bin/ssh -p22 host"],
+  ];
+  const misses = [];
+  for (const [command, expected] of cases) {
+    const actual = sanitize(command);
+    if (actual !== expected) misses.push(command + " => " + actual);
+  }
+  assert.equal(misses.join("\n"), "", misses.join("\n"));
+});
+
+// r24 甲返工三：见过数据库命令后，分隔符只切段，不关窗。非端口命令段的紧贴 -p 仍遮。
+// 下面每行的星号个数是基线 7a80e178 实跑得到的，新输出不得少。
+test("a non-port command after a separator still masks an attached -p", () => {
+  const cases = [
+    ["mysql -pFirst42 | curl -pSecond42", "mysql -p*** | curl -p***", 2],
+    ["mysql -pFirst42 | mongosh -pSecond42", "mysql -p*** | mongosh -p***", 2],
+    ["mysql -pFirst42; curl -pSecond42", "mysql -p***; curl -p***", 2],
+    ["mysql -pFirst42 && wget -pSecond42", "mysql -p*** && wget -p***", 2],
+    ["mysql -pFirst42 || curl -p8080 x", "mysql -p*** || curl -p*** x", 2],
+    ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***", 2],
+    ["mariadb -pFirst42 mydb -pSecond42", "mariadb -p*** mydb -p***", 2],
+    [String.raw`m\ysql -pFirst42 mydb -pSecond42`, String.raw`m\ysql -p*** mydb -p***`, 2],
+    ["mysql -p'Quoted42' mydb -pSecond42", "mysql -p'***' mydb -p***", 2],
+    ['mysql -p"Quoted42" wget -pSecond42', 'mysql -p"***" wget -p***', 2],
+    ["mysql -pFirst42 | mysql -pSecond42", "mysql -p*** | mysql -p***", 2],
+    ["mysql -pFirst42; mariadb -pSecond42", "mysql -p***; mariadb -p***", 2],
+    ["mysql -pFirst42 && mariadb -pSecond42", "mysql -p*** && mariadb -p***", 2],
+    ["mysql -pFirst42 frobnicate -pSecond42", "mysql -p*** frobnicate -p***", 2],
+    ["mysql -pFirst42 /usr/bin/curl -pSecond42", "mysql -p*** /usr/bin/curl -p***", 2],
+    ["mysql -pFirst42 curl -s -o out -pSecond42", "mysql -p*** curl -s -o out -p***", 2],
+    ["sh -c 'mysql -pFirst42 | curl -pSecond42'", "sh -c 'mysql -p*** | curl -p***'", 2],
+    ["mysql -pFirst42\nwget -pSecond42", "mysql -p***\nwget -p***", 2],
+    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***", 2],
+    ["mysql -pFirst42 | curl -pSecond42 | wget -pThird42", "mysql -p*** | curl -p*** | wget -p***", 3],
+    [String.raw`m\ysql -pFirst42; mongosh -pSecond42`, String.raw`m\ysql -p***; mongosh -p***`, 2],
+    ["mysql -p'Quoted 42' && curl -pSecond42", "mysql -p'***' && curl -p***", 2],
+    ["mysql -pDemo42\necho -pShow", "mysql -p***\necho -p***", 2],
+    ["mysql -h ssh -pSecret42", "mysql -h ssh -p***", 1],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars, command + " stars " + stars + " < baseline " + baselineStars);
+  }
+});
+
+// 端口清单命令段的 -p 可以比基线少。基线个数写在第三列，仅作对照，不要求不少于它。
+test("a port-command segment keeps its attached -p and a later non-port command masks again", () => {
+  const cases = [
+    ["mysql -pFirst42 ssh -p22 host", "mysql -p*** ssh -p22 host", 2],
+    ["mariadb -pDemo42 | psql -p5432", "mariadb -p*** | psql -p5432", 2],
+    ["mysql -pFirst42 | nc -p22 host", "mysql -p*** | nc -p22 host", 2],
+    ["mysql -pFirst42 && ncat -p22 host", "mysql -p*** && ncat -p22 host", 2],
+    ["mysql -pFirst42; redis-cli -p6379", "mysql -p***; redis-cli -p6379", 2],
+    ["mysql -pFirst42 /usr/bin/ssh -p22 host", "mysql -p*** /usr/bin/ssh -p22 host", 2],
+    ["mysql -pFirst42 ssh -p22 | curl -pSecond42", "mysql -p*** ssh -p22 | curl -p***", 3],
+    ["mysql -pFirst42 | psql -p5432 | wget -pSecond42", "mysql -p*** | psql -p5432 | wget -p***", 3],
+    ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p5432", 2],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars <= baselineStars, command);
+  }
+});
+
+// r24 甲返工四：端口段豁免到下一个数据库命令名为止。复审三每一条密码都要遮。
+// 第三列是基线 7a80e178 实跑的星号个数；这些行新输出与基线相同，不得少。
+test("a database name ends a port exemption and does not mask fewer than the baseline", () => {
+  const cases = [
+    ["ssh -p22 host mysql -pSecret", "ssh -p22 host mysql -p***", 1],
+    ["ssh host mysql -pSecret", "ssh host mysql -p***", 1],
+    ["ssh -p22 host mysql -p'Quoted 42'", "ssh -p22 host mysql -p'***'", 1],
+    [String.raw`ssh -p22 host m\ysql -pSecret`, String.raw`ssh -p22 host m\ysql -p***`, 1],
+    ["ssh -p22 host /usr/bin/mariadb -pSecret", "ssh -p22 host /usr/bin/mariadb -p***", 1],
+    ["psql -p5432 -c 'select 1' mysql -pSecret", "psql -p5432 -c 'select 1' mysql -p***", 1],
+    ["redis-cli -p6379 ping mysql -pSecret", "redis-cli -p6379 ping mysql -p***", 1],
+    ["nc -p22 host mysql -pSecret", "nc -p22 host mysql -p***", 1],
+    ["ncat -p22 host mysql -pSecret", "ncat -p22 host mysql -p***", 1],
+    ["mysql -pFirst42 | ssh host mysql -pSecond42", "mysql -p*** | ssh host mysql -p***", 2],
+    ["ssh -p22 host env mysql -pSecond42", "ssh -p22 host env mysql -p***", 1],
+    ["ssh host 'mysql -u root -pSecret'", "ssh host 'mysql -u root -p***'", 1],
+    ["ssh host 'mysql mydb -pSecret'", "ssh host 'mysql mydb -p***'", 1],
+    ["ssh host 'mysql -pSecret'", "ssh host 'mysql -p***'", 1],
+    ['ssh host "mysql -pSecret"', 'ssh host "mysql -p***"', 1],
+    ['ssh host "mysql -u root -pSecret"', 'ssh host "mysql -u root -p***"', 1],
+    [String.raw`ssh -p22 host maria\db -pSecret`, String.raw`ssh -p22 host maria\db -p***`, 1],
+    ["ssh host mysql -pSecret | curl -pSecond42", "ssh host mysql -p*** | curl -p***", 2],
+    ["psql -p5432 | mysql -pFirst42", "psql -p5432 | mysql -p***", 1],
+    ["redis-cli -p6379 | mariadb -pFirst42", "redis-cli -p6379 | mariadb -p***", 1],
+    ["nc -p22 | mysql -pFirst42", "nc -p22 | mysql -p***", 1],
+    ["mysql -pFirst42 | curl -pSecond42", "mysql -p*** | curl -p***", 2],
+    ["mariadb -pFirst42 | mongosh -pSecond42", "mariadb -p*** | mongosh -p***", 2],
+    ["mysql -pFirst42; wget -pSecond42", "mysql -p***; wget -p***", 2],
+    ["mysql -pFirst42 && curl -pSecond42", "mysql -p*** && curl -p***", 2],
+    ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***", 2],
+    [String.raw`m\ysql -pFirst42 | curl -pSecond42`, String.raw`m\ysql -p*** | curl -p***`, 2],
+    ["mysql -p'Quoted42' | wget -pSecond42", "mysql -p'***' | wget -p***", 2],
+    ["mysql -pFirst42 frobnicate -pSecond42", "mysql -p*** frobnicate -p***", 2],
+    ["sh -c 'mysql -pFirst42; curl -pSecond42'", "sh -c 'mysql -p***; curl -p***'", 2],
+    ["echo before; mysql -pFirst42; mariadb -pSecond42", "echo before; mysql -p***; mariadb -p***", 2],
+    ["mysql -pFirst42\nmongosh -pSecond42", "mysql -p***\nmongosh -p***", 2],
+    ["mysql -h ssh -pSecret42 | curl -pSecond42", "mysql -h ssh -p*** | curl -p***", 2],
+    ["mysql -pFirst42 || wget -pSecond42", "mysql -p*** || wget -p***", 2],
+    ["mysql -pFirst42 & curl -pSecond42", "mysql -p*** & curl -p***", 2],
+    ["ssh host 'echo -pShow'", "ssh host 'echo -pShow'", 0],
+    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***", 2],
+    ["mysql -pFirst42 | curl -pSecond42 | wget -pThird42", "mysql -p*** | curl -p*** | wget -p***", 3],
+    ["mysql -p'Quoted 42' && curl -pSecond42", "mysql -p'***' && curl -p***", 2],
+    ["mysql -pDemo42\necho -pShow", "mysql -p***\necho -p***", 2],
+    ["mysql -pFirst42; curl -pSecond42", "mysql -p***; curl -p***", 2],
+    ["mariadb -pFirst42 mydb -pSecond42", "mariadb -p*** mydb -p***", 2],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars, command + " stars " + stars + " < baseline " + baselineStars);
+  }
+});
+
+// 数据库词在端口词之后：密码遮，端口词自己的 -p 仍留。基线会把端口也遮，所以星号可以少 1。
+test("a database command after a port word masks its password and keeps the port", () => {
+  const cases = [
+    ["mysql -pFirst42 ssh -p22 host mysql -pSecond42", "mysql -p*** ssh -p22 host mysql -p***", 3],
+    ["LC_ALL=C mysql -P3306 -pFirst42 ssh -p22 host mysql -pSecond42", "LC_ALL=C mysql -P3306 -p*** ssh -p22 host mysql -p***", 3],
+    ["mysql -pFirst42 && FOO=bar ssh -p22 host mysql -pSecond42", "mysql -p*** && FOO=bar ssh -p22 host mysql -p***", 3],
+    ["mysql -pFirst42 | ssh -p22 host mysql -pSecond42", "mysql -p*** | ssh -p22 host mysql -p***", 3],
+    ["mysql -pFirst42 /usr/bin/ssh -p22 host mysql -pSecond42", "mysql -p*** /usr/bin/ssh -p22 host mysql -p***", 3],
+    ["ssh -p22 host mysql -pSecret ssh -p22", "ssh -p22 host mysql -p*** ssh -p***", 2],
+    ["mysql -pFirst42 ssh -p22 host", "mysql -p*** ssh -p22 host", 2],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars - 1, command);
+    assert.equal(actual.includes("Second42") || actual.includes("Secret") || actual.includes("First42"), false, command);
+  }
+});
+
+// r24 甲返工五：豁免只到端口命令自己的选项区。第一个不以 - 开头、又不是
+// -h/-i/-l 的值的词之后，按基线遮。
+// 第二条 ssh host -p22：host 已经结束选项区，-p22 在远程命令里，基线也遮，所以 22 收成星号。
+// 第一条的 -p22 在 host 之前，是 ssh 自己的选项，原样。psql 的 -p5432 在 mydb 之前，
+// 且 db 是 -h 的值，不结束选项区，所以 5432 原样。
+test("only a port command's own options keep an attached -p", () => {
+  const cases = [
+    ["mysql -pFirst42 ssh -p22 host wget -pXray99", "mysql -p*** ssh -p22 host wget -p***", 3, 1],
+    ["mysql -pFirst42 ssh host -p22 echo -pYray99", "mysql -p*** ssh host -p*** echo -p***", 3, 0],
+    ["mysql -pFirst42 psql -h db -p5432 mydb -pZray99", "mysql -p*** psql -h db -p5432 mydb -p***", 3, 1],
+    ["mysql -pFirst42 ssh -i key -p22 host wget -pXray99", "mysql -p*** ssh -i key -p22 host wget -p***", 3, 1],
+    ["mysql -pFirst42 ssh -l user -p22 host wget -pXray99", "mysql -p*** ssh -l user -p22 host wget -p***", 3, 1],
+  ];
+  for (const [command, expected, baselineStars, keptOptionPorts] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars - keptOptionPorts, command + " stars " + stars);
+    assert.equal(actual.includes("Xray99") || actual.includes("Yray99") || actual.includes("Zray99") || actual.includes("First42"), false, command);
+  }
+});
+
+// Wide on purpose: CI jitter must not fail this. The 200ms budget is measured outside CI.
+test("a 200000-character line with many attached -p values finishes within a wide limit", () => {
+  const chunk = "mysql -pDemo42 ssh -p22 host ";
+  let line = "";
+  while (line.length < 200000) line += chunk;
+  const started = Date.now();
+  const out = sanitize(line);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, "elapsed " + elapsed);
+  assert.equal(out.includes("Demo42"), false);
+  assert.ok(out.includes("ssh -p22 host"));
 });
