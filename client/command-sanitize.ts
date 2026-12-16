@@ -93,7 +93,6 @@ const COMMAND_SEPARATOR = /^[\s;&|]+$/u;
 const COMMAND_BREAK = /[;&|\r\n]/u;
 const HOME_PATH = /(^|[\s="'])((?:[A-Za-z]:[\\/]users[\\/]|\/(?:users|home)\/)[^\\/\s;&|]+[\\/]?)/gi;
 const MAX_MASK_DEPTH = 32;
-const ESCAPED_VALUE_LIMIT = 4096;
 
 /**
  * True when the escaped quote at `backslash` starts a key in a JSON object (or the
@@ -327,7 +326,7 @@ function maskValueAt(text: string, start: number, headerMode: boolean): MaskedVa
   if (text[start] === "\\" && (text[start + 1] === "\"" || text[start + 1] === "'")) {
     const quote = text[start + 1]!;
     const closer = `\\${quote}`;
-    const limit = Math.min(text.length, start + ESCAPED_VALUE_LIMIT);
+    const limit = text.length;
     let close = -1;
     for (let end = start + 2; end < limit; end += 1) {
       if (text[end] === "\n" || text[end] === "\r") break;
@@ -1192,12 +1191,14 @@ function valueSpan(text: string, start: number, activeQuote: string | null, esca
   }
   if (activeQuote) {
     let end = start;
-    const limit = Math.min(text.length, start + ESCAPED_VALUE_LIMIT);
+    const limit = text.length;
+    let foundCloser = false;
     while (end < limit) {
       const char = text[end]!;
       if (activeQuote === "\"" && escapedCloser && char === "\\" && text[end + 1] === activeQuote) {
         if (closesEscapedValue(text, end + 1)) {
           while (end > start && text[end - 1] === "\\") end -= 1;
+          foundCloser = true;
           break;
         }
         end += 2;
@@ -1208,7 +1209,7 @@ function valueSpan(text: string, start: number, activeQuote: string | null, esca
       if (char === "\n" || char === "\r" || char === activeQuote || char === ")") break;
       end += 1;
     }
-    if (end >= limit) end = lineEnd(text, end);
+    if (!foundCloser && end >= limit) end = lineEnd(text, end);
     if (end === start || (text.slice(start, end) === "***" && text[end] !== ",")) return null;
     return { contentStart: start, contentEnd: end, resume: end };
   }
