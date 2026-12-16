@@ -1233,3 +1233,137 @@ test("a 200000-character line of escaped single-quoted JSON finishes within a wi
   assert.equal(out.includes("Demo42"), false);
   assert.ok(out.includes("https://api"));
 });
+
+function starCount(text) {
+  return text.split("***").length - 1;
+}
+
+// Wrapper options are not the command word. Passwords stay masked.
+// Baseline star counts were measured on the parent of this change.
+test("wrapper options do not reveal passwords or non-command ssh values", () => {
+  const cases = [
+    ["sudo -u root mysql -pXray99", "sudo -u root mysql -p***", 1],
+    ["sudo -uroot mysql -pXray99", "sudo -uroot mysql -p***", 1],
+    ["env -i PGPASSWORD=Xray99 psql", "env -i PGPASSWORD=*** psql", 1],
+    ["env -i PGPASSWORD=Xray99 psql -p5432", "env -i PGPASSWORD=*** psql -p5432", 1],
+    ["sudo -u root echo ssh -o StrictHostKeyChecking=no -p22 host", "sudo -u root echo ssh -o StrictHostKeyChecking=*** -p22 host", 1],
+    ["echo ssh -o StrictHostKeyChecking=no -p22 host", "echo ssh -o StrictHostKeyChecking=*** -p22 host", 1],
+    ["printf %s ssh -o StrictHostKeyChecking=no -p22 host", "printf %s ssh -o StrictHostKeyChecking=*** -p22 host", 1],
+    ["sudo -u root ssh -- -o StrictHostKeyChecking=no -p22 host", "sudo -u root ssh -- -o StrictHostKeyChecking=*** -p22 host", 1],
+    ["sudo -Z ssh -o StrictHostKeyChecking=no -p22 host", "sudo -Z ssh -o StrictHostKeyChecking=*** -p22 host", 1],
+    ["env -c ssh -o StrictHostKeyChecking=no -p22 host", "env -c ssh -o StrictHostKeyChecking=*** -p22 host", 1],
+    ["sudo -u root ssh -o Password=Xray99 -p22 host", "sudo -u root ssh -o Password=*** -p22 host", 1],
+    ["sudo -u root ssh -o NotARealKey=Xray99 -p22 host", "sudo -u root ssh -o NotARealKey=*** -p22 host", 1],
+    ["sudo -u root ssh -o host_key_alias=Xray99 -p22 host", "sudo -u root ssh -o host_key_alias=*** -p22 host", 1],
+    ["mysql -pDemo42 sudo -u root wget -pXray99", "mysql -p*** sudo -u root wget -p***", 2],
+    ["sudo -u user:Xray99 mysql -pDemo42", "sudo -u user:*** mysql -p***", 2],
+    ["env StrictHostKeyChecking=no ssh host", "env StrictHostKeyChecking=*** ssh host", 1],
+    ["export StrictHostKeyChecking=no", "export StrictHostKeyChecking=***", 1],
+    ["mysql -pDemo42 sudo -u root ssh -C host -pXray99", "mysql -p*** sudo -u root ssh -C host -p***", 2],
+    ["sudo -u root ssh -q host -pXray99", "sudo -u root ssh -q host -pXray99", 0],
+    ["mysql -pDemo42 sudo -u root ssh -q host -pXray99", "mysql -p*** sudo -u root ssh -q host -p***", 2],
+    ["nice -n 5 mysql -pXray99", "nice -n 5 mysql -p***", 1],
+    ["time -p mysql -pXray99", "time -p mysql -p***", 1],
+    ["command -p mysql -pXray99", "command -p mysql -p***", 1],
+    ["exec -a name mysql -pXray99", "exec -a name mysql -p***", 1],
+    ["sudo -u root env -i mysql -pXray99", "sudo -u root env -i mysql -p***", 1],
+    ["env -i TOKEN=Xray99 psql", "env -i TOKEN=*** psql", 1],
+    ["sudo --preserve-env mysql -pXray99", "sudo --preserve-env mysql -p***", 1],
+    ["nohup mysql -pXray99", "nohup mysql -p***", 1],
+    ["sudo -u root ssh -f host -pXray99", "sudo -u root ssh -f host -pXray99", 0],
+    ["mysql -pDemo42 sudo -u root ssh -f host -pXray99", "mysql -p*** sudo -u root ssh -f host -p***", 2],
+  ];
+  const misses = [];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = starCount(actual);
+    if (actual !== expected) misses.push(command + " => " + actual);
+    if (stars < baselineStars) misses.push(command + " stars " + stars + " < " + baselineStars);
+  }
+  assert.equal(misses.join("\n"), "");
+});
+
+// Fewer masks than the parent are allowed only for a command-position ssh
+// after a wrapper's own options: known -o names, and -p inside that option area.
+test("ssh after a wrapper option keeps known option values and the option-area port", () => {
+  const cases = [
+    ["sudo -u root ssh -o StrictHostKeyChecking=no -p22 host", "sudo -u root ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo -uroot ssh -o StrictHostKeyChecking=no -p22 host", "sudo -uroot ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["env -i ssh -o StrictHostKeyChecking=no -p22 host", "env -i ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo -u root env -i ssh -o StrictHostKeyChecking=no -p22 host", "sudo -u root env -i ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["time -p ssh -o StrictHostKeyChecking=no -p22 host", "time -p ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["nice -n 5 ssh -o StrictHostKeyChecking=no -p22 host", "nice -n 5 ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["command -p ssh -o StrictHostKeyChecking=no -p22 host", "command -p ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["exec -a name ssh -o StrictHostKeyChecking=no -p22 host", "exec -a name ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo --user=root ssh -o StrictHostKeyChecking=no -p22 host", "sudo --user=root ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo -- ssh -o StrictHostKeyChecking=no -p22 host", "sudo -- ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["env -u DEMOVAR ssh -o StrictHostKeyChecking=no -p22 host", "env -u DEMOVAR ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo -n -u root ssh -o PasswordAuthentication=yes -p22 host", "sudo -n -u root ssh -o PasswordAuthentication=yes -p22 host", 1, 1],
+    ["mysql -pDemo42 sudo -u root ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** sudo -u root ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 sudo -u root ssh -o StrictHostKeyChecking=no -- -p22 host", "mysql -p*** sudo -u root ssh -o StrictHostKeyChecking=no -- -p*** host", 3, 1],
+    ["sudo -g wheel ssh -o ConnectTimeout=10 -p22 host", "sudo -g wheel ssh -o ConnectTimeout=10 -p22 host", 1, 1],
+    ["/usr/bin/sudo -u root /usr/bin/ssh -o StrictHostKeyChecking=no -p22 host", "/usr/bin/sudo -u root /usr/bin/ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["env -i FOO=1 ssh -o StrictHostKeyChecking=no -p22 host", "env -i FOO=1 ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo -C 3 -u root ssh -o StrictHostKeyChecking=no -p22 host", "sudo -C 3 -u root ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["time -- ssh -o StrictHostKeyChecking=no -p22 host", "time -- ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["nice --adjustment=5 ssh -o StrictHostKeyChecking=no -p22 host", "nice --adjustment=5 ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["exec -cl ssh -o StrictHostKeyChecking=no -p22 host", "exec -cl ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo -u root time -p ssh -o StrictHostKeyChecking=no -p22 host", "sudo -u root time -p ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["env - ssh -o StrictHostKeyChecking=no -p22 host", "env - ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo -H -u root ssh -o VisualHostKey=yes -p22 host", "sudo -H -u root ssh -o VisualHostKey=yes -p22 host", 1, 1],
+    ["sh -c 'sudo -u root ssh -o StrictHostKeyChecking=no -p22 host'", "sh -c 'sudo -u root ssh -o StrictHostKeyChecking=no -p22 host'", 1, 1],
+    ["sudo -u root ssh -o NumberOfPasswordPrompts=1 -p22 host", "sudo -u root ssh -o NumberOfPasswordPrompts=1 -p22 host", 1, 1],
+    ["env -i ssh -c aes128-ctr -p22 host", "env -i ssh -c aes128-ctr -p22 host", 0, 0],
+    ["sudo -u root env -C /tmp ssh -o StrictHostKeyChecking=no -p22 host", "sudo -u root env -C /tmp ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["mysql -pDemo42 env -i ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** env -i ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["sudo --preserve-env ssh -o StrictHostKeyChecking=no -p22 host", "sudo --preserve-env ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["nohup ssh -o StrictHostKeyChecking=no -p22 host", "nohup ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["sudo -u root ssh -o Password=Xray99 host", "sudo -u root ssh -o Password=*** host", 1, 0],
+  ];
+  const misses = [];
+  for (const [command, expected, baselineStars, allowedDrop] of cases) {
+    const actual = sanitize(command);
+    const stars = starCount(actual);
+    if (actual !== expected) misses.push(command + " => " + actual);
+    if (stars !== baselineStars - allowedDrop) misses.push(command + " stars " + stars + " baseline " + baselineStars + " drop " + allowedDrop);
+  }
+  assert.equal(misses.join("\n"), "");
+});
+
+test("fixed-seed wrapper fuzz does not reveal passwords", () => {
+  let state = 20261216;
+  const next = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
+  const pick = (list) => list[next() % list.length];
+  const users = ["root", "wheel", "backup"];
+  const keys = ["StrictHostKeyChecking", "PasswordAuthentication", "Password", "NotARealKey"];
+  const secrets = ["Xray99", "Demo42"];
+  let checked = 0;
+  for (let i = 0; i < 2000; i += 1) {
+    const kind = next() % 6;
+    let command = "";
+    if (kind === 0) command = "sudo -u " + pick(users) + " mysql -p" + pick(secrets);
+    else if (kind === 1) command = "env -i PGPASSWORD=" + pick(secrets) + " psql";
+    else if (kind === 2) command = "sudo -u " + pick(users) + " echo ssh -o " + pick(keys) + "=no -p22 host";
+    else if (kind === 3) command = "sudo -u " + pick(users) + " ssh -- -o StrictHostKeyChecking=no -p22 host";
+    else if (kind === 4) command = "mysql -p" + pick(secrets) + " sudo -u " + pick(users) + " wget -p" + pick(secrets);
+    else command = "sudo -Z ssh -o StrictHostKeyChecking=no -p22 host";
+    const actual = sanitize(command);
+    checked += 1;
+    if (command.includes("mysql -p") && !actual.includes("mysql -p***")) {
+      assert.fail(command + " => " + actual);
+    }
+    if (command.includes("PGPASSWORD=") && !actual.includes("PGPASSWORD=***")) {
+      assert.fail(command + " => " + actual);
+    }
+    if (command.includes("wget -p") && !actual.includes("wget -p***")) {
+      assert.fail(command + " => " + actual);
+    }
+    if ((command.includes("echo ssh") || command.includes("ssh --") || command.includes("sudo -Z")) && actual.includes("StrictHostKeyChecking=no")) {
+      assert.fail(command + " => " + actual);
+    }
+  }
+  assert.equal(checked, 2000);
+});
