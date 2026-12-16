@@ -67,10 +67,11 @@ export function answerQuestionCopyText(
       if (text) lines.push(text);
     }
   }
-  // Lines after H are not choices, so they never enter `options`; the copy carries each
-  // original line, with the explanation lines kept under it, as ordinary lines on this
-  // question only. With no such lines this loop adds nothing, and the text is unchanged.
-  // A question pushed over the limit by them still falls under the budget below.
+  // Lines after H are not choices, so they never enter `options`. The copy carries each
+  // original line, with the explanation lines and fenced code kept under it in reply
+  // order, as ordinary lines on this question only. With no such lines this loop adds
+  // nothing, and the text is unchanged. A question pushed over the limit by them still
+  // falls under the budget below.
   for (const line of question.extraOptionLines ?? []) {
     const text = line.trim();
     if (text) lines.push(text);
