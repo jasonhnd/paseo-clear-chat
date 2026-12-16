@@ -925,6 +925,150 @@ test("only a port command's own options keep an attached -p", () => {
   }
 });
 
+// r25 二。下面这些行的输出必须和基线 3859dbed 一样，星号不得少。
+// 第三列是基线实跑的星号个数。
+test("ssh option changes do not mask fewer than the baseline outside the allowed rows", () => {
+  const cases = [
+    ["ssh -o HostbasedAcceptedAlgorithms=ssh-ed25519 -p22 host", "ssh -o HostbasedAcceptedAlgorithms=ssh-ed25519 -p22 host", 0],
+    ["ssh -o PubkeyAuthentication=yes -p22 host", "ssh -o PubkeyAuthentication=yes -p22 host", 0],
+    ["ssh -o ConnectTimeout=10 -p22 host", "ssh -o ConnectTimeout=10 -p22 host", 0],
+    ["ssh -o UserKnownHostsFile=/dev/null -p22 host", "ssh -o UserKnownHostsFile=/dev/null -p22 host", 0],
+    ["ssh -o Password=secret -p22 host", "ssh -o Password=*** -p22 host", 1],
+    ["ssh -o password=secret -p22 host", "ssh -o password=*** -p22 host", 1],
+    ["ssh -o NotARealKey=value -p22 host", "ssh -o NotARealKey=*** -p22 host", 1],
+    ["ssh -o FooPassword=secret -p22 host", "ssh -o FooPassword=*** -p22 host", 1],
+    ["ssh -o host_key_alias=value -p22 host", "ssh -o host_key_alias=*** -p22 host", 1],
+    ["ssh -o NotStrictHostKeyChecking=no -p22 host", "ssh -o NotStrictHostKeyChecking=*** -p22 host", 1],
+    ["ssh -oStrictHostKeyChecking=no -p22 host", "ssh -oStrictHostKeyChecking=no -p22 host", 0],
+    ["ssh -o 'Password=secret' -p22 host", "ssh -o 'Password=***' -p22 host", 1],
+    ["ssh -o SendEnv=TOKEN=abc -p22 host", "ssh -o SendEnv=TOKEN=*** -p22 host", 1],
+    ["ssh -o SetEnv=API_KEY=abc -p22 host", "ssh -o SetEnv=API_KEY=*** -p22 host", 1],
+    ["ssh-keygen -t ed25519 -C me@example.com", "ssh-keygen -t ed25519 -C me@example.com", 0],
+    ["PubkeyAuthentication=yes", "PubkeyAuthentication=yes", 0],
+    ["primary_key=abc", "primary_key=***", 1],
+    ["OPENAI_API_KEY=sk-abc", "OPENAI_API_KEY=***", 1],
+    ["token=abc run", "token=*** run", 1],
+    ["mysql -pDemo42 ssh -p22 host", "mysql -p*** ssh -p22 host", 1],
+    ["mysql -pDemo42 ssh -o ConnectTimeout=10 host -p22", "mysql -p*** ssh -o ConnectTimeout=10 host -p***", 2],
+    ["mysql -pDemo42 ssh -Z foo -p22 host", "mysql -p*** ssh -Z foo -p*** host", 2],
+    ["mysql -pDemo42 psql -o out -p5432", "mysql -p*** psql -o out -p***", 2],
+    ["mysql -pDemo42 psql -F sep -p5432", "mysql -p*** psql -F sep -p***", 2],
+    ["mysql -pDemo42 psql -c select -p5432", "mysql -p*** psql -c select -p***", 2],
+    ["mysql -pDemo42 nc -W 1 -p22 host", "mysql -p*** nc -W 1 -p*** host", 2],
+    ["mysql -pDemo42 ssh -i key -p22 host wget -pXray99", "mysql -p*** ssh -i key -p22 host wget -p***", 2],
+    ["mysql -pDemo42 ssh -l user -p22 host wget -pXray99", "mysql -p*** ssh -l user -p22 host wget -p***", 2],
+    ["ssh -p22 host mysql -pSecret", "ssh -p22 host mysql -p***", 1],
+    ["ssh host 'mysql -u root -pSecret'", "ssh host 'mysql -u root -p***'", 1],
+    ["mysql -pFirst42 | curl -pSecond42", "mysql -p*** | curl -p***", 2],
+    ["mysql -pFirst42 ssh -p22 host wget -pXray99", "mysql -p*** ssh -p22 host wget -p***", 2],
+    ["mysql -p'Quoted42' ssh -p22 host", "mysql -p'***' ssh -p22 host", 1],
+    ["echo mysql -pShow", "echo mysql -p***", 1],
+    ["curl -u user:pass123 https://x", "curl -u user:*** https://x", 1],
+    ["PGPASSWORD=abc psql -p5432", "PGPASSWORD=*** psql -p5432", 1],
+    ["tool --token abc", "tool --token ***", 1],
+    ["mysql -pDemo42 echo ssh -pSecond42", "mysql -p*** echo ssh -pSecond42", 1],
+    ["mysql -pDemo42 ssh -I /usr/lib/lib.so -p22 host", "mysql -p*** ssh -I /usr/lib/lib.so -p22 host", 1],
+    ["mysql -pDemo42 ssh -Q Ciphers", "mysql -p*** ssh -Q Ciphers", 1],
+    ["ssh -o User=me -p22 host", "ssh -o User=me -p22 host", 0],
+    ["StrictHostKeyChecking=no", "StrictHostKeyChecking=***", 1],
+    ["HostKeyAlgorithms=ssh-ed25519", "HostKeyAlgorithms=***", 1],
+    ["PasswordAuthentication=yes", "PasswordAuthentication=***", 1],
+    ["export StrictHostKeyChecking=no", "export StrictHostKeyChecking=***", 1],
+    ["A=1 StrictHostKeyChecking=no B=2", "A=1 StrictHostKeyChecking=*** B=2", 1],
+    ["curl -d '{\"PasswordAuthentication\":\"yes\"}' https://x", "curl -d '{\"PasswordAuthentication\":\"***\"}' https://x", 1],
+    ["curl -d 'StrictHostKeyChecking=no&token=abc' https://x", "curl -d 'StrictHostKeyChecking=***&token=***' https://x", 2],
+    ["curl 'https://x/?PasswordAuthentication=yes'", "curl 'https://x/?PasswordAuthentication=***'", 1],
+    ["env StrictHostKeyChecking=no ssh host", "env StrictHostKeyChecking=*** ssh host", 1],
+    ["VisualHostKey=yes", "VisualHostKey=***", 1],
+    ["AFSTokenPassing=no", "AFSTokenPassing=***", 1],
+    ["mysql -pDemo42 ssh -C host -pSecond42", "mysql -p*** ssh -C host -p***", 2],
+    ["mysql -pDemo42 ssh -C host -p22", "mysql -p*** ssh -C host -p***", 2],
+    ["mysql -pDemo42 ssh -f host -pSecond42", "mysql -p*** ssh -f host -p***", 2],
+    ["mysql -pDemo42 ssh -f host -p22", "mysql -p*** ssh -f host -p***", 2],
+    ["mysql -pDemo42 ssh -M host -pSecond42", "mysql -p*** ssh -M host -p***", 2],
+    ["mysql -pDemo42 ssh -M host -p22", "mysql -p*** ssh -M host -p***", 2],
+    ["mysql -pDemo42 ssh -q host -pSecond42", "mysql -p*** ssh -q host -p***", 2],
+    ["mysql -pDemo42 ssh -q host -p22", "mysql -p*** ssh -q host -p***", 2],
+    ["mysql -pDemo42 ssh -C wget -pXray99", "mysql -p*** ssh -C wget -p***", 2],
+    ["mysql -pDemo42 echo ssh -o A=B -pSecond42", "mysql -p*** echo ssh -o A=B -p***", 2],
+    ["mysql -pDemo42 printf %s ssh -o A=B -pSecond42", "mysql -p*** printf %s ssh -o A=B -p***", 2],
+    ["mysql -pDemo42 ssh -o K=V -- -p22 host", "mysql -p*** ssh -o K=V -- -p*** host", 2],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars, command + " stars " + stars + " < baseline " + baselineStars);
+  }
+});
+
+// 允许比基线少遮的只有两类，单独列在这里：
+// ssh 命令位 -o 的已知选项名的值，以及 ssh 选项区里的 -p 端口。
+// 第三列是基线 3859dbed 实跑的星号个数，第四列是允许少掉的个数。
+test("ssh known option values and ssh option-area ports stay visible", () => {
+  const cases = [
+    ["ssh -o StrictHostKeyChecking=no -p22 host", "ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["ssh -o StrictHostKeyChecking=accept-new -p22 host", "ssh -o StrictHostKeyChecking=accept-new -p22 host", 1, 1],
+    ["ssh -o HostKeyAlgorithms=ssh-ed25519 -p22 host", "ssh -o HostKeyAlgorithms=ssh-ed25519 -p22 host", 1, 1],
+    ["ssh -o HostKeyAlias=alias1 -p22 host", "ssh -o HostKeyAlias=alias1 -p22 host", 1, 1],
+    ["ssh -o PasswordAuthentication=yes -p22 host", "ssh -o PasswordAuthentication=yes -p22 host", 1, 1],
+    ["ssh -o NumberOfPasswordPrompts=1 -p22 host", "ssh -o NumberOfPasswordPrompts=1 -p22 host", 1, 1],
+    ["ssh -o VisualHostKey=yes -p22 host", "ssh -o VisualHostKey=yes -p22 host", 1, 1],
+    ["ssh -o VerifyHostKeyDNS=no -p22 host", "ssh -o VerifyHostKeyDNS=no -p22 host", 1, 1],
+    ["ssh -o SecurityKeyProvider=internal -p22 host", "ssh -o SecurityKeyProvider=internal -p22 host", 1, 1],
+    ["ssh -o PubkeyAcceptedKeyTypes=ssh-ed25519 -p22 host", "ssh -o PubkeyAcceptedKeyTypes=ssh-ed25519 -p22 host", 1, 1],
+    ["ssh -o AFSTokenPassing=no -p22 host", "ssh -o AFSTokenPassing=no -p22 host", 1, 1],
+    ["ssh -o 'StrictHostKeyChecking=no' -p22 host", "ssh -o 'StrictHostKeyChecking=no' -p22 host", 1, 1],
+    ["ssh -o \"StrictHostKeyChecking=no\" -p22 host", "ssh -o \"StrictHostKeyChecking=no\" -p22 host", 1, 1],
+    ["ssh -o 'PasswordAuthentication=yes' -p22 host", "ssh -o 'PasswordAuthentication=yes' -p22 host", 1, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 ssh -o ConnectTimeout=10 -p22 host", "mysql -p*** ssh -o ConnectTimeout=10 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -J jump -p22 host", "mysql -p*** ssh -J jump -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -L 8080:db:80 -p22 host", "mysql -p*** ssh -L 8080:db:80 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -R 18080:localhost:80 -p22 host", "mysql -p*** ssh -R 18080:localhost:80 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -F conf -p22 host", "mysql -p*** ssh -F conf -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -D 1080 -p22 host", "mysql -p*** ssh -D 1080 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -E log -p22 host", "mysql -p*** ssh -E log -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -m hmac-sha2-256 -p22 host", "mysql -p*** ssh -m hmac-sha2-256 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -c aes256-ctr -p22 host", "mysql -p*** ssh -c aes256-ctr -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -S ctl -p22 host", "mysql -p*** ssh -S ctl -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -w 0:0 -p22 host", "mysql -p*** ssh -w 0:0 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -b 127.0.0.1 -p22 host", "mysql -p*** ssh -b 127.0.0.1 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -B eth0 -p22 host", "mysql -p*** ssh -B eth0 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -e none -p22 host", "mysql -p*** ssh -e none -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -O check -p22 host", "mysql -p*** ssh -O check -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -P tag -p22 host", "mysql -p*** ssh -P tag -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -Q Ciphers -p22 host", "mysql -p*** ssh -Q Ciphers -p22 host", 2, 1],
+    ["mysql -pDemo42 /usr/bin/ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** /usr/bin/ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 SSH -o HostKeyAlias=alias1 -p22 host", "mysql -p*** SSH -o HostKeyAlias=alias1 -p22 host", 3, 2],
+    ["mysql -pDemo42 ssh -o Password=secret -p22 host", "mysql -p*** ssh -o Password=*** -p22 host", 3, 1],
+    ["mysql -pDemo42 ssh -o NotARealKey=value -p22 host", "mysql -p*** ssh -o NotARealKey=*** -p22 host", 3, 1],
+    ["mysql -pDemo42 ssh -o host_key_alias=value -p22 host", "mysql -p*** ssh -o host_key_alias=*** -p22 host", 3, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no host -p22", "mysql -p*** ssh -o StrictHostKeyChecking=no host -p***", 3, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no wget -pXray99", "mysql -p*** ssh -o StrictHostKeyChecking=no wget -p***", 3, 1],
+    ["ssh -o StrictHostKeyChecking=no -p22 host mysql -pSecret", "ssh -o StrictHostKeyChecking=no -p22 host mysql -p***", 2, 1],
+    ["LC_ALL=C mysql -P3306 -pDemo42 ssh -o ConnectTimeout=10 -p22 host", "LC_ALL=C mysql -P3306 -p*** ssh -o ConnectTimeout=10 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no -o HostKeyAlias=alias1 -p22 host", "mysql -p*** ssh -o StrictHostKeyChecking=no -o HostKeyAlias=alias1 -p22 host", 4, 3],
+    ["ssh -o PasswordAuthentication=yes -o HostKeyAlgorithms=ssh-ed25519 -J jump -p22 host", "ssh -o PasswordAuthentication=yes -o HostKeyAlgorithms=ssh-ed25519 -J jump -p22 host", 2, 2],
+    ["mysql -pDemo42 ssh -c aes256-ctr -pSecond42 host", "mysql -p*** ssh -c aes256-ctr -pSecond42 host", 2, 1],
+    ["mysql -pDemo42 ssh -F conf -pSecond42 host", "mysql -p*** ssh -F conf -pSecond42 host", 2, 1],
+    ["mysql -pDemo42 ssh -m hmac-sha2-256 -pSecond42 host", "mysql -p*** ssh -m hmac-sha2-256 -pSecond42 host", 2, 1],
+    ["mysql -pDemo42 ssh -Q Ciphers -pSecond42 host", "mysql -p*** ssh -Q Ciphers -pSecond42 host", 2, 1],
+    ["mysql -pDemo42 sudo ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** sudo ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 time ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** time ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 env ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** env ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["sh -c 'ssh -o StrictHostKeyChecking=no -p22 host'", "sh -c 'ssh -o StrictHostKeyChecking=no -p22 host'", 1, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no -- -p22 host", "mysql -p*** ssh -o StrictHostKeyChecking=no -- -p*** host", 3, 1],
+  ];
+  for (const [command, expected, baselineStars, allowedDrop] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.equal(stars, baselineStars - allowedDrop, command + " stars " + stars);
+    assert.equal(actual.includes("Demo42") || actual.includes("Secret") || actual.includes("Xray99"), false, command);
+  }
+});
+
 // Wide on purpose: CI jitter must not fail this. The 200ms budget is measured outside CI.
 test("a 200000-character line with many attached -p values finishes within a wide limit", () => {
   const chunk = "mysql -pDemo42 ssh -p22 host ";
