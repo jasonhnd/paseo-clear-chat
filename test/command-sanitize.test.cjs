@@ -206,8 +206,8 @@ test("only the MySQL and MariaDB command words enable masking a value attached t
   const cases = [
     ["mysql -pSecret123", "mysql -p***"],
     ["/usr/bin/mariadb -p'Demo 42' --port=3306", "/usr/bin/mariadb -p'***' --port=3306"],
-    ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p***"],
-    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***"],
+    ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p5432"],
+    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -pShow"],
     ["mysql -p --port=3306", "mysql -p --port=3306"],
     ["mysql -vpDemo42", "mysql -vpDemo42"],
     ["mysql -- -pShow", "mysql -- -p***"],
@@ -600,6 +600,34 @@ test("password environment names and dotted pass endings are masked", () => {
     [String.raw`curl -d "{\"user\":\"b\",\"password\":\"Demo42\"}" https://api`, String.raw`curl -d "{\"user\":\"b\",\"password\":\"***\"}" https://api`],
     [String.raw`curl -d "{\"name\":\"visible\"}" https://api`, String.raw`curl -d "{\"name\":\"visible\"}" https://api`],
     ["cat \"my password file.txt\"", "cat \"my password file.txt\""],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// r24 甲：同一行里后面命令紧贴写的 -p 端口（ssh、psql 等）不再被连带遮；
+// 数据库命令自己的密码、以及后面再次出现的数据库命令照遮。
+test("a later non-database -p port on the same line stays, database passwords still mask", () => {
+  const cases = [
+    // 后面非数据库命令的 -p 端口原样（空间另起命令、管道、分号、&&、|| 各种分隔）。
+    ["mysql -pDemo42 ssh -p22 host", "mysql -p*** ssh -p22 host"],
+    [String.raw`m\ysql -pDemo42 ssh -p22 host`, String.raw`m\ysql -p*** ssh -p22 host`],
+    ["mariadb -pDemo42 | psql -p5432", "mariadb -p*** | psql -p5432"],
+    ["mysql -pDemo42; ssh -p22 host", "mysql -p***; ssh -p22 host"],
+    ["mysql -pDemo42 && ssh -p22 host", "mysql -p*** && ssh -p22 host"],
+    ["mysql -pDemo42 || curl -p8080 x", "mysql -p*** || curl -p8080 x"],
+    ["mysql -pDemo42\necho -pShow", "mysql -p***\necho -pShow"],
+    // 引号里层（sh -c）同样收窄。
+    [String.raw`sh -c 'mysql -pDemo42; ssh -p22 host'`, String.raw`sh -c 'mysql -p***; ssh -p22 host'`],
+    [String.raw`sh -c "mysql -pDemo42 | psql -p5432"`, String.raw`sh -c "mysql -p*** | psql -p5432"`],
+    // 空格写法的 -p 端口本来就原样，保持不变。
+    ["mysql -pDemo42 ssh -p 22 host", "mysql -p*** ssh -p 22 host"],
+    // 大写 -P 端口原样。
+    ["mysql -P3306 -pDemo42 ssh -P22 host", "mysql -P3306 -p*** ssh -P22 host"],
+    // 漏遮反证：数据库命令自己的密码仍遮（含分隔后又跟数据库命令，两处都遮）。
+    ["mysql -pFirst42 | mysql -pSecond42", "mysql -p*** | mysql -p***"],
+    ["mysql -pFirst42 ssh -p22 host; mariadb -pSecond42", "mysql -p*** ssh -p22 host; mariadb -p***"],
+    [String.raw`mysql -pFirst42 & m\ysql -pSecond42`, String.raw`mysql -p*** & m\ysql -p***`],
+    ["echo x; mysql -pDemo42 -pOther42", "echo x; mysql -p*** -p***"],
   ];
   for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
 });
