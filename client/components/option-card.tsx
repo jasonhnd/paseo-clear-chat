@@ -108,6 +108,12 @@ export function popoverCardMaxHeight(windowHeight: number): number {
   return Math.min(408, Math.max(0, windowHeight - 16 - 32));
 }
 
+// The question scroller paints a 24px fade over its bottom edge, and scrollRowIntoView
+// keeps a revealed row 4px past that fade. A restatement send control that is the last
+// row needs the same room below it, or the fade still covers its lower edge at the end.
+const RESTATEMENT_SEND_CLEARANCE = 24 + 4;
+const restatementSendClearanceStyle = { paddingBottom: RESTATEMENT_SEND_CLEARANCE };
+
 // The host sheet can grow to 80% of the window. Leave room for its handle, title,
 // content padding and bottom safe area, and keep the card bounded on tall windows.
 export function compactCardMaxHeight(windowHeight: number): number {
@@ -716,6 +722,18 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     if (!next || next === previous) return;
     revealPinnedTail("option-send-error");
   }, [session?.sendError]);
+  // The restatement editor is appended at the end of the question scroller, and its
+  // field takes focus on open. On a short capped popover that leaves the send control
+  // past the viewport. Reveal it once per opening: the layout pass runs before paint,
+  // and the passive pass runs after the field's own focus scroll. Later redraws do not
+  // repeat it, so a reader who then scrolls the question keeps that position. A narrow
+  // sheet and a docked card already show the control, so they are not moved.
+  const revealRestatementSend = () => {
+    if (rephraseOpen !== cardKey || !cappedPopover || compactSheet) return;
+    revealPinnedTail("option-rephrase-send");
+  };
+  useCommitEffect(revealRestatementSend, [rephraseOpen, cardKey]);
+  useEffect(revealRestatementSend, [rephraseOpen, cardKey]);
   // A collapse or expansion moves the rows below it. Put the control the person just
   // pressed back under their finger instead of letting the card jump to the top.
   useCommitEffect(() => {
@@ -2246,7 +2264,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </View>
         </View> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
-    <ScrollView testID="option-question-scroll" {...popoverScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }}>
+    <ScrollView testID="option-question-scroll" {...popoverScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }} contentContainerStyle={cappedPopover && !compactSheet && rephraseEditorOpen ? restatementSendClearanceStyle : undefined}>
       {body}
     </ScrollView>
     {cappedPopover && popoverScrollCue.top ? <View testID="option-scroll-fade-top" pointerEvents="none" style={scrollFade("top")} /> : null}
