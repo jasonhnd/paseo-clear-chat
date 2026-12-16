@@ -925,6 +925,150 @@ test("only a port command's own options keep an attached -p", () => {
   }
 });
 
+// r25 二。下面这些行的输出必须和基线 3859dbed 一样，星号不得少。
+// 第三列是基线实跑的星号个数。
+test("ssh option changes do not mask fewer than the baseline outside the allowed rows", () => {
+  const cases = [
+    ["ssh -o HostbasedAcceptedAlgorithms=ssh-ed25519 -p22 host", "ssh -o HostbasedAcceptedAlgorithms=ssh-ed25519 -p22 host", 0],
+    ["ssh -o PubkeyAuthentication=yes -p22 host", "ssh -o PubkeyAuthentication=yes -p22 host", 0],
+    ["ssh -o ConnectTimeout=10 -p22 host", "ssh -o ConnectTimeout=10 -p22 host", 0],
+    ["ssh -o UserKnownHostsFile=/dev/null -p22 host", "ssh -o UserKnownHostsFile=/dev/null -p22 host", 0],
+    ["ssh -o Password=secret -p22 host", "ssh -o Password=*** -p22 host", 1],
+    ["ssh -o password=secret -p22 host", "ssh -o password=*** -p22 host", 1],
+    ["ssh -o NotARealKey=value -p22 host", "ssh -o NotARealKey=*** -p22 host", 1],
+    ["ssh -o FooPassword=secret -p22 host", "ssh -o FooPassword=*** -p22 host", 1],
+    ["ssh -o host_key_alias=value -p22 host", "ssh -o host_key_alias=*** -p22 host", 1],
+    ["ssh -o NotStrictHostKeyChecking=no -p22 host", "ssh -o NotStrictHostKeyChecking=*** -p22 host", 1],
+    ["ssh -oStrictHostKeyChecking=no -p22 host", "ssh -oStrictHostKeyChecking=no -p22 host", 0],
+    ["ssh -o 'Password=secret' -p22 host", "ssh -o 'Password=***' -p22 host", 1],
+    ["ssh -o SendEnv=TOKEN=abc -p22 host", "ssh -o SendEnv=TOKEN=*** -p22 host", 1],
+    ["ssh -o SetEnv=API_KEY=abc -p22 host", "ssh -o SetEnv=API_KEY=*** -p22 host", 1],
+    ["ssh-keygen -t ed25519 -C me@example.com", "ssh-keygen -t ed25519 -C me@example.com", 0],
+    ["PubkeyAuthentication=yes", "PubkeyAuthentication=yes", 0],
+    ["primary_key=abc", "primary_key=***", 1],
+    ["OPENAI_API_KEY=sk-abc", "OPENAI_API_KEY=***", 1],
+    ["token=abc run", "token=*** run", 1],
+    ["mysql -pDemo42 ssh -p22 host", "mysql -p*** ssh -p22 host", 1],
+    ["mysql -pDemo42 ssh -o ConnectTimeout=10 host -p22", "mysql -p*** ssh -o ConnectTimeout=10 host -p***", 2],
+    ["mysql -pDemo42 ssh -Z foo -p22 host", "mysql -p*** ssh -Z foo -p*** host", 2],
+    ["mysql -pDemo42 psql -o out -p5432", "mysql -p*** psql -o out -p***", 2],
+    ["mysql -pDemo42 psql -F sep -p5432", "mysql -p*** psql -F sep -p***", 2],
+    ["mysql -pDemo42 psql -c select -p5432", "mysql -p*** psql -c select -p***", 2],
+    ["mysql -pDemo42 nc -W 1 -p22 host", "mysql -p*** nc -W 1 -p*** host", 2],
+    ["mysql -pDemo42 ssh -i key -p22 host wget -pXray99", "mysql -p*** ssh -i key -p22 host wget -p***", 2],
+    ["mysql -pDemo42 ssh -l user -p22 host wget -pXray99", "mysql -p*** ssh -l user -p22 host wget -p***", 2],
+    ["ssh -p22 host mysql -pSecret", "ssh -p22 host mysql -p***", 1],
+    ["ssh host 'mysql -u root -pSecret'", "ssh host 'mysql -u root -p***'", 1],
+    ["mysql -pFirst42 | curl -pSecond42", "mysql -p*** | curl -p***", 2],
+    ["mysql -pFirst42 ssh -p22 host wget -pXray99", "mysql -p*** ssh -p22 host wget -p***", 2],
+    ["mysql -p'Quoted42' ssh -p22 host", "mysql -p'***' ssh -p22 host", 1],
+    ["echo mysql -pShow", "echo mysql -p***", 1],
+    ["curl -u user:pass123 https://x", "curl -u user:*** https://x", 1],
+    ["PGPASSWORD=abc psql -p5432", "PGPASSWORD=*** psql -p5432", 1],
+    ["tool --token abc", "tool --token ***", 1],
+    ["mysql -pDemo42 echo ssh -pSecond42", "mysql -p*** echo ssh -pSecond42", 1],
+    ["mysql -pDemo42 ssh -I /usr/lib/lib.so -p22 host", "mysql -p*** ssh -I /usr/lib/lib.so -p22 host", 1],
+    ["mysql -pDemo42 ssh -Q Ciphers", "mysql -p*** ssh -Q Ciphers", 1],
+    ["ssh -o User=me -p22 host", "ssh -o User=me -p22 host", 0],
+    ["StrictHostKeyChecking=no", "StrictHostKeyChecking=***", 1],
+    ["HostKeyAlgorithms=ssh-ed25519", "HostKeyAlgorithms=***", 1],
+    ["PasswordAuthentication=yes", "PasswordAuthentication=***", 1],
+    ["export StrictHostKeyChecking=no", "export StrictHostKeyChecking=***", 1],
+    ["A=1 StrictHostKeyChecking=no B=2", "A=1 StrictHostKeyChecking=*** B=2", 1],
+    ["curl -d '{\"PasswordAuthentication\":\"yes\"}' https://x", "curl -d '{\"PasswordAuthentication\":\"***\"}' https://x", 1],
+    ["curl -d 'StrictHostKeyChecking=no&token=abc' https://x", "curl -d 'StrictHostKeyChecking=***&token=***' https://x", 2],
+    ["curl 'https://x/?PasswordAuthentication=yes'", "curl 'https://x/?PasswordAuthentication=***'", 1],
+    ["env StrictHostKeyChecking=no ssh host", "env StrictHostKeyChecking=*** ssh host", 1],
+    ["VisualHostKey=yes", "VisualHostKey=***", 1],
+    ["AFSTokenPassing=no", "AFSTokenPassing=***", 1],
+    ["mysql -pDemo42 ssh -C host -pSecond42", "mysql -p*** ssh -C host -p***", 2],
+    ["mysql -pDemo42 ssh -C host -p22", "mysql -p*** ssh -C host -p***", 2],
+    ["mysql -pDemo42 ssh -f host -pSecond42", "mysql -p*** ssh -f host -p***", 2],
+    ["mysql -pDemo42 ssh -f host -p22", "mysql -p*** ssh -f host -p***", 2],
+    ["mysql -pDemo42 ssh -M host -pSecond42", "mysql -p*** ssh -M host -p***", 2],
+    ["mysql -pDemo42 ssh -M host -p22", "mysql -p*** ssh -M host -p***", 2],
+    ["mysql -pDemo42 ssh -q host -pSecond42", "mysql -p*** ssh -q host -p***", 2],
+    ["mysql -pDemo42 ssh -q host -p22", "mysql -p*** ssh -q host -p***", 2],
+    ["mysql -pDemo42 ssh -C wget -pXray99", "mysql -p*** ssh -C wget -p***", 2],
+    ["mysql -pDemo42 echo ssh -o A=B -pSecond42", "mysql -p*** echo ssh -o A=B -p***", 2],
+    ["mysql -pDemo42 printf %s ssh -o A=B -pSecond42", "mysql -p*** printf %s ssh -o A=B -p***", 2],
+    ["mysql -pDemo42 ssh -o K=V -- -p22 host", "mysql -p*** ssh -o K=V -- -p*** host", 2],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars, command + " stars " + stars + " < baseline " + baselineStars);
+  }
+});
+
+// 允许比基线少遮的只有两类，单独列在这里：
+// ssh 命令位 -o 的已知选项名的值，以及 ssh 选项区里的 -p 端口。
+// 第三列是基线 3859dbed 实跑的星号个数，第四列是允许少掉的个数。
+test("ssh known option values and ssh option-area ports stay visible", () => {
+  const cases = [
+    ["ssh -o StrictHostKeyChecking=no -p22 host", "ssh -o StrictHostKeyChecking=no -p22 host", 1, 1],
+    ["ssh -o StrictHostKeyChecking=accept-new -p22 host", "ssh -o StrictHostKeyChecking=accept-new -p22 host", 1, 1],
+    ["ssh -o HostKeyAlgorithms=ssh-ed25519 -p22 host", "ssh -o HostKeyAlgorithms=ssh-ed25519 -p22 host", 1, 1],
+    ["ssh -o HostKeyAlias=alias1 -p22 host", "ssh -o HostKeyAlias=alias1 -p22 host", 1, 1],
+    ["ssh -o PasswordAuthentication=yes -p22 host", "ssh -o PasswordAuthentication=yes -p22 host", 1, 1],
+    ["ssh -o NumberOfPasswordPrompts=1 -p22 host", "ssh -o NumberOfPasswordPrompts=1 -p22 host", 1, 1],
+    ["ssh -o VisualHostKey=yes -p22 host", "ssh -o VisualHostKey=yes -p22 host", 1, 1],
+    ["ssh -o VerifyHostKeyDNS=no -p22 host", "ssh -o VerifyHostKeyDNS=no -p22 host", 1, 1],
+    ["ssh -o SecurityKeyProvider=internal -p22 host", "ssh -o SecurityKeyProvider=internal -p22 host", 1, 1],
+    ["ssh -o PubkeyAcceptedKeyTypes=ssh-ed25519 -p22 host", "ssh -o PubkeyAcceptedKeyTypes=ssh-ed25519 -p22 host", 1, 1],
+    ["ssh -o AFSTokenPassing=no -p22 host", "ssh -o AFSTokenPassing=no -p22 host", 1, 1],
+    ["ssh -o 'StrictHostKeyChecking=no' -p22 host", "ssh -o 'StrictHostKeyChecking=no' -p22 host", 1, 1],
+    ["ssh -o \"StrictHostKeyChecking=no\" -p22 host", "ssh -o \"StrictHostKeyChecking=no\" -p22 host", 1, 1],
+    ["ssh -o 'PasswordAuthentication=yes' -p22 host", "ssh -o 'PasswordAuthentication=yes' -p22 host", 1, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 ssh -o ConnectTimeout=10 -p22 host", "mysql -p*** ssh -o ConnectTimeout=10 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -J jump -p22 host", "mysql -p*** ssh -J jump -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -L 8080:db:80 -p22 host", "mysql -p*** ssh -L 8080:db:80 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -R 18080:localhost:80 -p22 host", "mysql -p*** ssh -R 18080:localhost:80 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -F conf -p22 host", "mysql -p*** ssh -F conf -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -D 1080 -p22 host", "mysql -p*** ssh -D 1080 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -E log -p22 host", "mysql -p*** ssh -E log -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -m hmac-sha2-256 -p22 host", "mysql -p*** ssh -m hmac-sha2-256 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -c aes256-ctr -p22 host", "mysql -p*** ssh -c aes256-ctr -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -S ctl -p22 host", "mysql -p*** ssh -S ctl -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -w 0:0 -p22 host", "mysql -p*** ssh -w 0:0 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -b 127.0.0.1 -p22 host", "mysql -p*** ssh -b 127.0.0.1 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -B eth0 -p22 host", "mysql -p*** ssh -B eth0 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -e none -p22 host", "mysql -p*** ssh -e none -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -O check -p22 host", "mysql -p*** ssh -O check -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -P tag -p22 host", "mysql -p*** ssh -P tag -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -Q Ciphers -p22 host", "mysql -p*** ssh -Q Ciphers -p22 host", 2, 1],
+    ["mysql -pDemo42 /usr/bin/ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** /usr/bin/ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 SSH -o HostKeyAlias=alias1 -p22 host", "mysql -p*** SSH -o HostKeyAlias=alias1 -p22 host", 3, 2],
+    ["mysql -pDemo42 ssh -o Password=secret -p22 host", "mysql -p*** ssh -o Password=*** -p22 host", 3, 1],
+    ["mysql -pDemo42 ssh -o NotARealKey=value -p22 host", "mysql -p*** ssh -o NotARealKey=*** -p22 host", 3, 1],
+    ["mysql -pDemo42 ssh -o host_key_alias=value -p22 host", "mysql -p*** ssh -o host_key_alias=*** -p22 host", 3, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no host -p22", "mysql -p*** ssh -o StrictHostKeyChecking=no host -p***", 3, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no wget -pXray99", "mysql -p*** ssh -o StrictHostKeyChecking=no wget -p***", 3, 1],
+    ["ssh -o StrictHostKeyChecking=no -p22 host mysql -pSecret", "ssh -o StrictHostKeyChecking=no -p22 host mysql -p***", 2, 1],
+    ["LC_ALL=C mysql -P3306 -pDemo42 ssh -o ConnectTimeout=10 -p22 host", "LC_ALL=C mysql -P3306 -p*** ssh -o ConnectTimeout=10 -p22 host", 2, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no -o HostKeyAlias=alias1 -p22 host", "mysql -p*** ssh -o StrictHostKeyChecking=no -o HostKeyAlias=alias1 -p22 host", 4, 3],
+    ["ssh -o PasswordAuthentication=yes -o HostKeyAlgorithms=ssh-ed25519 -J jump -p22 host", "ssh -o PasswordAuthentication=yes -o HostKeyAlgorithms=ssh-ed25519 -J jump -p22 host", 2, 2],
+    ["mysql -pDemo42 ssh -c aes256-ctr -pSecond42 host", "mysql -p*** ssh -c aes256-ctr -pSecond42 host", 2, 1],
+    ["mysql -pDemo42 ssh -F conf -pSecond42 host", "mysql -p*** ssh -F conf -pSecond42 host", 2, 1],
+    ["mysql -pDemo42 ssh -m hmac-sha2-256 -pSecond42 host", "mysql -p*** ssh -m hmac-sha2-256 -pSecond42 host", 2, 1],
+    ["mysql -pDemo42 ssh -Q Ciphers -pSecond42 host", "mysql -p*** ssh -Q Ciphers -pSecond42 host", 2, 1],
+    ["mysql -pDemo42 sudo ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** sudo ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 time ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** time ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["mysql -pDemo42 env ssh -o StrictHostKeyChecking=no -p22 host", "mysql -p*** env ssh -o StrictHostKeyChecking=no -p22 host", 3, 2],
+    ["sh -c 'ssh -o StrictHostKeyChecking=no -p22 host'", "sh -c 'ssh -o StrictHostKeyChecking=no -p22 host'", 1, 1],
+    ["mysql -pDemo42 ssh -o StrictHostKeyChecking=no -- -p22 host", "mysql -p*** ssh -o StrictHostKeyChecking=no -- -p*** host", 3, 1],
+  ];
+  for (const [command, expected, baselineStars, allowedDrop] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.equal(stars, baselineStars - allowedDrop, command + " stars " + stars);
+    assert.equal(actual.includes("Demo42") || actual.includes("Secret") || actual.includes("Xray99"), false, command);
+  }
+});
+
 // Wide on purpose: CI jitter must not fail this. The 200ms budget is measured outside CI.
 test("a 200000-character line with many attached -p values finishes within a wide limit", () => {
   const chunk = "mysql -pDemo42 ssh -p22 host ";
@@ -936,4 +1080,156 @@ test("a 200000-character line with many attached -p values finishes within a wid
   assert.ok(elapsed < 2000, "elapsed " + elapsed);
   assert.equal(out.includes("Demo42"), false);
   assert.ok(out.includes("ssh -p22 host"));
+});
+
+// r25 一：单引号里用反斜杠转义单引号写成的 JSON（`curl -d '{\'tokens\':\'<值>\'}'`）。
+// 基线把值原样留下，并从最后一个单引号起把整段收成 ***（值露出、地址与后文丢掉）。
+// 现在这种写法的密钥值读作 ***，接口地址与后面的文字原样，和双引号写法一样。
+test("a single-quoted JSON body that escapes its quotes masks the secret and keeps the tail", () => {
+  const cases = [
+    [String.raw`curl -d '{\'tokens\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'tokens\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'token\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'token\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'password\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'password\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'passwd\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'passwd\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'api.key\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'api.key\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'api_key\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'api_key\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'apikey\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'apikey\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'apiKey\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'apiKey\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'secret\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'secret\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'access_token\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'access_token\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'TOKENS\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'TOKENS\':\'***\'}' https://api TAILNOTE`],
+    // A value with a space is masked whole, quotes kept.
+    [String.raw`curl -d '{\'password\':\'Demo 42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'password\':\'***\'}' https://api TAILNOTE`],
+    // No tail at all, and a header carrying the same body.
+    [String.raw`curl -d '{\'tokens\':\'Demo42\'}' https://api`,
+      String.raw`curl -d '{\'tokens\':\'***\'}' https://api`],
+    [String.raw`curl -H 'X: {\'password\':\'Demo42\'}' https://api tail`,
+      String.raw`curl -H 'X: {\'password\':\'***\'}' https://api tail`],
+    [String.raw`curl --data '{\'tokens\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl --data '{\'tokens\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`echo '{\'password\':\'Demo42\'}' tail`,
+      String.raw`echo '{\'password\':\'***\'}' tail`],
+    // A second member keeps its own value; only the secret member is masked.
+    [String.raw`curl -d '{\'user\':\'a\', \'tokens\':\'Demo42\'}' https://api TAILNOTE`,
+      String.raw`curl -d '{\'user\':\'a\', \'tokens\':\'***\'}' https://api TAILNOTE`],
+    [String.raw`curl -d '{\'tokens\':\'a,b\',\'user\':\'c\'}' https://api tail`,
+      String.raw`curl -d '{\'tokens\':\'***\',\'user\':\'c\'}' https://api tail`],
+  ];
+  // A 120-character value is masked as a whole, not cut at a length limit.
+  const longValue = "A".repeat(120);
+  cases.push([
+    "curl -d '{\\'tokens\\':\\'" + longValue + "\\'}' https://api TAILNOTE",
+    "curl -d '{\\'tokens\\':\\'***\\'}' https://api TAILNOTE",
+  ]);
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// 反例：这些名字不是密钥名，值原样。基线在这种写法下也不遮值（只把行尾收成 ***），
+// 所以这里不能因为本轮改动而多遮。
+test("escaped JSON names that are not secret keys keep their value and the tail", () => {
+  const keys = ["foobar", "count", "id", "user", "name", "tokenizer", "monkey"];
+  for (const key of keys) {
+    const command = String.raw`curl -d '{\'` + key + String.raw`\':\'Demo42\'}' https://api TAILNOTE`;
+    const expected = String.raw`curl -d '{\'` + key + String.raw`\':\'Demo42\'}' https://api TAILNOTE`;
+    assert.equal(sanitize(command), expected, key);
+    assert.equal(sanitize(command).includes("Demo42"), true, key);
+  }
+});
+
+// 一个没关上的单引号不再从最后一个引号起把整行吞掉：`\'` 是这个写法自己的转义。
+// 基线读数是 `echo 'a\'b***`、`mysql -p*** 'x\' y***`（各 1 个星号，尾部被吞）；
+// 现在的尾部原样，唯一的星号是数据库密码。真正没关上的引号仍按不确定处理（末例行）。
+test("an escaped single quote keeps the rest of a single-quoted run", () => {
+  const cases = [
+    [String.raw`echo 'a\'b' tail`, String.raw`echo 'a\'b' tail`],
+    [String.raw`mysql -pDemo42 'x\' y'`, String.raw`mysql -p*** 'x\' y'`],
+    [String.raw`echo 'a\'b token=Demo42`, "echo ***"],
+    ["mysql -pDemo42 'x\\' -pSecond42", "mysql -p*** ***"],
+  ];
+  for (const [command, expected] of cases) assert.equal(sanitize(command), expected, command);
+});
+
+// 对照基线 3859dbed：下列普通命令逐字不变，星号个数不得少于基线实跑值。
+// 第三列是基线代码实跑的 *** 个数（先跑到再写死）。少一个都不收。
+test("ordinary command lines keep their masks and never drop below the baseline", () => {
+  const cases = [
+    ["OPENAI_API_KEY=Demo42 cat file", "OPENAI_API_KEY=*** cat file", 1],
+    ["token=Demo42 run", "token=*** run", 1],
+    ["export GITHUB_TOKEN=Demo42", "export GITHUB_TOKEN=***", 1],
+    ["A=1 B=2 SECRET_KEY=Demo42 C=3", "A=1 B=2 SECRET_KEY=*** C=3", 1],
+    ["accessToken=Demo42 run", "accessToken=*** run", 1],
+    ["clientSecret=Demo42 run", "clientSecret=*** run", 1],
+    ['TOKEN="Demo 42" npm test', 'TOKEN="***" npm test', 1],
+    ["TOKEN='abc def' run", "TOKEN='***' run", 1],
+    ["PATH=/usr/bin;TOKEN=Demo42 npm test", "PATH=/usr/bin;TOKEN=*** npm test", 1],
+    ["A=1&&GITHUB_TOKEN=Demo42 run", "A=1&&GITHUB_TOKEN=*** run", 1],
+    ["curl -d 'user=b&password=Demo42' https://x", "curl -d 'user=b&password=***' https://x", 1],
+    ['curl "https://x/cb?token=Demo42"', 'curl "https://x/cb?token=***"', 1],
+    ["curl 'https://x/?a=1&token=Demo42'", "curl 'https://x/?a=1&token=***'", 1],
+    ["curl https://x/?a=1&token=Demo42", "curl https://x/?a=1&token=***", 1],
+    ["curl -H \"Authorization: Bearer " + "Demo42" + "\" https://x", "curl -H \"Authorization: Bearer ***\" https://x", 1],
+    ["curl -H 'X-Api-Key: " + "Demo42" + "' https://x", "curl -H 'X-Api-Key: ***' https://x", 1],
+    ["curl --password " + "Demo42" + " https://x", "curl --password *** https://x", 1],
+    ["curl --password=Demo42 https://x", "curl --password=*** https://x", 1],
+    ["curl -u svc:Demo42 https://x", "curl -u svc:*** https://x", 1],
+    ["curl --proxy-user svc:Demo42 https://x", "curl --proxy-user svc:*** https://x", 1],
+    ["curl https://user:" + "Demo42" + "@example.invalid/x", "curl https://user:***@example.invalid/x", 1],
+    ["mysql -pDemo42 mydb", "mysql -p*** mydb", 1],
+    ["mysql -p'Demo 42' --port=3306", "mysql -p'***' --port=3306", 1],
+    ["LC_ALL=C mysql -P3306 -pDemo42 | psql -p5432", "LC_ALL=C mysql -P3306 -p*** | psql -p5432", 1],
+    ["echo before; mariadb -pDemo42; echo -pShow", "echo before; mariadb -p***; echo -p***", 2],
+    ["mysql -pFirst42 mydb -pSecond42", "mysql -p*** mydb -p***", 2],
+    ["ssh -p22 host mysql -pSecret", "ssh -p22 host mysql -p***", 1],
+    ["ssh host 'mysql -u root -pSecret'", "ssh host 'mysql -u root -p***'", 1],
+    // ssh 允许的例外：ssh -o 已知选项名的值原样显示、星号 0，不按基线个数要求（与上面 ssh 例外块同口径）。
+    ["ssh -o StrictHostKeyChecking=no -p22 host", "ssh -o StrictHostKeyChecking=no -p22 host", 0],
+    ["ssh -o HostKeyAlias=alias1 -p22 host", "ssh -o HostKeyAlias=alias1 -p22 host", 0],
+    ["ssh -o PubkeyAuthentication=yes -p22 host", "ssh -o PubkeyAuthentication=yes -p22 host", 0],
+    [String.raw`ssh -p22 host m\ysql -pSecret`, String.raw`ssh -p22 host m\ysql -p***`, 1],
+    ["cat /Users/someone/app/file.ts", "cat ~/app/file.ts", 0],
+    ["cat /home/someone/app/file.ts", "cat ~/app/file.ts", 0],
+    ["sh -c 'TOKEN=Demo42 curl https://x'", "sh -c 'TOKEN=*** curl https://x'", 1],
+    ['bash -c "export TOKEN=Demo42"', 'bash -c "export TOKEN=***"', 1],
+    [String.raw`curl -d '{"tokens":"Demo42"}' https://x`, String.raw`curl -d '{"tokens":"***"}' https://x`, 1],
+    [String.raw`curl -d "{'tokens':'Demo42'}" https://x`, String.raw`curl -d "{'tokens':'***'}" https://x`, 1],
+    [String.raw`curl -d '{\"tokens\":\"Demo42\"}' https://x`, String.raw`curl -d '{\"tokens\":\"***\"}' https://x`, 1],
+    [String.raw`curl -d '{"tokens":"Demo 42"}' https://x`, String.raw`curl -d '{"tokens":"***"}' https://x`, 1],
+    ["ssh-keygen -t ed25519 -C me@example.com", "ssh-keygen -t ed25519 -C me@example.com", 0],
+    ["git commit -m 'fix token parsing'", "git commit -m 'fix token parsing'", 0],
+    ["grep TOKEN file", "grep TOKEN file", 0],
+    ['echo "fix auth timeout"', 'echo "fix auth timeout"', 0],
+    ["docker run -e PGPASSWORD=Demo42 db", "docker run -e PGPASSWORD=*** db", 1],
+    ['psql "postgres://user:' + "Demo42" + '@db/x"', 'psql "postgres://user:***@db/x"', 1],
+  ];
+  for (const [command, expected, baselineStars] of cases) {
+    const actual = sanitize(command);
+    const stars = actual.split("***").length - 1;
+    assert.equal(actual, expected, command);
+    assert.ok(stars >= baselineStars, command + " stars " + stars + " < baseline " + baselineStars);
+  }
+});
+
+// Wide on purpose, like the -p guard above: the ratio is measured outside CI.
+test("a 200000-character line of escaped single-quoted JSON finishes within a wide limit", () => {
+  const chunk = String.raw`curl -d '{\'tokens\':\'Demo42\'}' https://api `;
+  let line = "";
+  while (line.length < 200000) line += chunk;
+  const started = Date.now();
+  const out = sanitize(line);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, "elapsed " + elapsed);
+  assert.equal(out.includes("Demo42"), false);
+  assert.ok(out.includes("https://api"));
 });
