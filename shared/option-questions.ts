@@ -56,8 +56,10 @@ export interface OptionQuestion {
   extraLetters?: string[];
   /**
    * The original option-like lines after H, in reply order, for "Copy this question".
-   * The card still draws only A–H as buttons and this field never enters `options`, so
-   * sending and drafts keep seeing A–H alone. Absent when the question has no such lines.
+   * The explanation lines under one such option stay with it, joined by newlines, as
+   * A–H keep theirs in the option text. The card still draws only A–H as buttons and
+   * this field never enters `options`, so sending and drafts keep seeing A–H alone.
+   * Absent when the question has no such lines.
    */
   extraOptionLines?: string[];
   /** The question says it takes more than one option; the card starts with Multiple on. */
@@ -409,6 +411,12 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
       } else if (continuation === "option") {
         optionLines[optionLines.length - 1]!.push(line.text.trim());
         if (display) displayOptions[displayOptions.length - 1]!.push({ index: line.index, text: line.text.trim() });
+      } else if (continuation === "extra" && extraOptionLines.length) {
+        // The lines under an after-H option are its explanation, as the lines under an
+        // A–H option are that option's: trimmed the same way, kept on the same option
+        // and the same question. They are never choices and never reach another question.
+        const last = extraOptionLines.length - 1;
+        extraOptionLines[last] = `${extraOptionLines[last]!}\n${line.text.trim()}`;
       } else if (!continuation) {
         // A standalone line after the options may be this question's instruction
         // (`Select all that apply.`), not an option continuation.
