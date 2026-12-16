@@ -10,10 +10,10 @@
  *    the last segment is PWD (a bare `PWD`, the working directory, stays), when a segment
  *    ends in PASSWORD (`PGPASSWORD`), or when PASS is the last segment.
  *    The same rule applies to every `name=value` inside a quoted form body or URL query
- *    string. PASSAGE and AUTHOR stay. An exact OpenSSH ssh_config keyword
- *    (any case; see SSH_CONFIG_KEYWORDS) is not a secret name, so
- *    `StrictHostKeyChecking=no` stays. `Password=` and any other spelling
- *    still mask.
+ *    string. PASSAGE and AUTHOR stay. An exact OpenSSH ssh_config keyword is
+ *    left unmasked only as the value of a command-position `ssh -o` (including
+ *    `ssh -oKey=value`). The same name in an export, another command, JSON or a
+ *    URL still masks.
  * 3. Flags: only the exact names token, password, passwd, pass, passphrase, api-key,
  *    apikey, secret, auth-token, access-token, client-secret, private-key and key (case-
  *    insensitive) mask a space- or `=`-attached value. A private-key/key value that looks
@@ -137,18 +137,21 @@ const isValueTakingOption = (word: string): boolean => {
     || lower === "--host" || lower === "--identity" || lower === "--user" || lower === "--login";
 };
 // ssh(1) options that take the next shell word. OpenSSH 9.9p2 synopsis
-// (man7.org ssh(1), tarball openssh-9.9p2, dated 2024-07-18):
-// -B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -P -p -Q -R -S -W -w.
-// Exact two-character flag, case-insensitive, and only while the port
-// segment's command is ssh. -oKeyword=value is not exact, so it does not
-// swallow the following word. Unknown flags still end the area.
+// (man7.org ssh(1), tarball openssh-9.9p2, dated 2024-07-18). Case-sensitive:
+// -C -f -M -q do not take a value; -c -F -m -Q do. Only while the port
+// segment's command is ssh in command position. -oKeyword=value is not an
+// exact flag, so it does not swallow the following word.
 const SSH_ARGUMENT_OPTION = new Set([
-  "b", "c", "d", "e", "f", "i", "j", "l", "m", "o", "p", "q", "r", "s", "w",
+  "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l",
+  "-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-W", "-w",
 ]);
 const isSshCommandWord = (word: string): boolean =>
   word.slice(word.lastIndexOf("/") + 1).toLowerCase() === "ssh";
-const isSshArgumentOption = (word: string): boolean =>
-  word.length === 2 && word[0] === "-" && SSH_ARGUMENT_OPTION.has(word[1]!.toLowerCase());
+const isSshArgumentOption = (word: string): boolean => SSH_ARGUMENT_OPTION.has(word);
+// Wrappers that do not take command position, so `sudo ssh` / `env ssh` / `time ssh` still count.
+const COMMAND_PREFIX = new Set(["sudo", "env", "time", "command", "nohup", "nice", "exec"]);
+const isCommandPrefix = (word: string): boolean =>
+  COMMAND_PREFIX.has(word.slice(word.lastIndexOf("/") + 1).toLowerCase());
 // Client keywords from OpenSSH 9.9p1 readconf.c keywords[] (portable tag
 // V_9_9_P1, 125 names, deprecated and unsupported included). Exact spelling
 // after lowercasing: host_key_alias and NotStrictHostKeyChecking do not match.
@@ -334,13 +337,11 @@ function previousWordIndex(tokens: readonly string[], index: number): number | n
 }
 
 function isSecretName(name: string): boolean {
-  if (isSshConfigKeyword(name)) return false;
   return nameSegments(name).some(segment => SECRET_NAME_SEGMENTS.has(segment))
     || maskedNameEnding(name);
 }
 
 function isSecretHeaderName(name: string): boolean {
-  if (isSshConfigKeyword(name)) return false;
   return nameSegments(name).some(segment => SECRET_HEADER_SEGMENTS.has(segment));
 }
 
@@ -471,7 +472,7 @@ function maskToken(token: string): string {
   return `${masked.text}${token.slice(masked.end)}`;
 }
 
-function maskEqualsPairs(text: string): string {
+function maskEqualsPairs(text: string, keepKeyword = false): string {
   let out = "";
   let index = 0;
   while (index < text.length) {
@@ -482,7 +483,8 @@ function maskEqualsPairs(text: string): string {
     const name = text.slice(start, equals);
     const before = start > 0 ? text[start - 1]! : "";
     const boundary = start === 0 || "?&;,{([".includes(before) || (/\s/u.test(before) && hasApiKeyPair(name));
-    if (boundary && name.length > 0 && isNameStart(name[0]!) && isSecretName(name)) {
+    const keep = keepKeyword && isSshConfigKeyword(name);
+    if (boundary && name.length > 0 && isNameStart(name[0]!) && isSecretName(name) && !keep) {
       out += text.slice(index, equals + 1);
       const masked = maskValueAt(text, equals + 1, false);
       out += masked.text;
@@ -614,8 +616,8 @@ function maskSubstitutions(text: string, depth: number): string {
   return out;
 }
 
-function maskInnerPairs(text: string, depth: number): string {
-  let out = maskEqualsPairs(text);
+function maskInnerPairs(text: string, depth: number, keepKeyword = false): string {
+  let out = maskEqualsPairs(text, keepKeyword);
   out = maskColonPairs(out);
   out = maskUrlUserInfo(out);
   out = maskSubstitutions(out, depth);
@@ -712,11 +714,11 @@ function maskEmbeddedDatabase(text: string): string {
   return out;
 }
 
-function maskWordPairs(word: string, depth: number): string {
+function maskWordPairs(word: string, depth: number, keepKeyword = false): string {
   if (isWholeQuoted(word)) {
-    return `${word[0]}${maskInnerPairs(word.slice(1, -1), depth)}${word[0]}`;
+    return `${word[0]}${maskInnerPairs(word.slice(1, -1), depth, keepKeyword)}${word[0]}`;
   }
-  return maskInnerPairs(word, depth);
+  return maskInnerPairs(word, depth, keepKeyword);
 }
 
 /**
@@ -749,6 +751,15 @@ function alreadyMasked(text: string, start: number): number | null {
  * stay, because the flag name has to be exact and a path flag is left to the home rule.
  * A value that is already `***` is kept. Linear scan, no nested quantifier.
  */
+/** True when `nameStart` is the value word of an exact `ssh -o` (spaced or glued). */
+function isSshOValueName(text: string, nameStart: number): boolean {
+  let cursor = nameStart - 1;
+  while (cursor >= 0 && (text[cursor] === "'" || text[cursor] === "\"" || /\s/u.test(text[cursor]!))) cursor -= 1;
+  if (cursor < 1 || text[cursor] !== "o" || text[cursor - 1] !== "-") return false;
+  const before = cursor >= 2 ? text[cursor - 2]! : "";
+  return before === "" || !/[A-Za-z0-9_-]/u.test(before);
+}
+
 function maskAssignmentValues(text: string): string {
   let out = "";
   let index = 0;
@@ -767,7 +778,8 @@ function maskAssignmentValues(text: string): string {
     }
     const secretFlag = flag.length > 0 && SECRET_FLAGS.has(flag) && !PATH_FLAGS.has(flag);
     const secretAssign = flag.length === 0 && before !== "+"
-      && name.length > 0 && isNameStart(name[0]!) && isSecretName(name);
+      && name.length > 0 && isNameStart(name[0]!) && isSecretName(name)
+      && !(isSshConfigKeyword(name) && isSshOValueName(text, start));
     if (!secretFlag && !secretAssign) {
       out += text.slice(index, equals + 1);
       index = equals + 1;
@@ -1081,10 +1093,13 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
   let sshSegment = false;
   let portClosed = false;
   let takeValue = false;
+  let oHold = false;
+  let commandHeld = false;
   let databaseOptions = false;
   for (let index = 0; index < tokens.length; index += 1) {
     if (nestedScriptIndexes.has(index)) continue;
     let word = tokens[index]!;
+    let keepKeyword = false;
     if (COMMAND_SEPARATOR.test(word)) {
       if (COMMAND_BREAK.test(word)) {
         atCommandStart = true;
@@ -1092,6 +1107,8 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
         sshSegment = false;
         portClosed = false;
         takeValue = false;
+        oHold = false;
+        commandHeld = false;
         databaseOptions = false;
       }
       continue;
@@ -1102,32 +1119,53 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
       segmentPort = false;
       sshSegment = false;
       takeValue = false;
+      oHold = false;
       databaseOptions = true;
       if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) atCommandStart = false;
+    } else if (atCommandStart && isCommandPrefix(word)) {
+      // sudo / env / time stay in front of the real command word.
     } else if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) {
       atCommandStart = false;
       segmentPort = isPortPCommandWord(word);
       sshSegment = segmentPort && isSshCommandWord(word);
       portClosed = false;
       takeValue = false;
+      oHold = false;
+      if (!segmentPort) commandHeld = true;
       databaseOptions = seenDatabase && !segmentPort;
-    } else if (segmentPort && (isValueTakingOption(word) || (sshSegment && isSshArgumentOption(word)))) {
+    } else if (segmentPort && sshSegment && isSshArgumentOption(word)) {
       takeValue = true;
-    } else if (segmentPort && (word.startsWith("-") || takeValue)) {
+      oHold = word === "-o";
+    } else if (segmentPort && word === "--") {
+      segmentPort = false;
+      sshSegment = false;
+      portClosed = true;
       takeValue = false;
+      oHold = false;
+      databaseOptions = seenDatabase;
+    } else if (segmentPort && isValueTakingOption(word)) {
+      takeValue = true;
+      oHold = false;
+    } else if (segmentPort && (word.startsWith("-") || takeValue)) {
+      keepKeyword = takeValue && oHold && !word.startsWith("-");
+      takeValue = false;
+      oHold = false;
     } else if (segmentPort) {
       segmentPort = false;
       sshSegment = false;
       portClosed = true;
       takeValue = false;
+      oHold = false;
       databaseOptions = seenDatabase;
+      if (!word.startsWith("-")) commandHeld = true;
     } else if (!portClosed && isPortPCommandWord(word)) {
       const previous = previousWordIndex(tokens, index);
       const prev = previous === null ? "" : tokens[previous]!;
       if (!isBareOption(prev)) {
         segmentPort = true;
-        sshSegment = isSshCommandWord(word);
+        sshSegment = isSshCommandWord(word) && !commandHeld;
         takeValue = false;
+        oHold = false;
         databaseOptions = false;
       }
     } else if (databaseOptions) {
@@ -1137,6 +1175,10 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
         tokens[index] = maskPasswordSuffix(word, passwordAt);
         continue;
       }
+    }
+    if (!word.startsWith("-") && !isDatabaseCommandWord(word) && !isPortPCommandWord(word)
+      && !isCommandPrefix(word) && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word) && !keepKeyword) {
+      commandHeld = true;
     }
     if (word === "-c") {
       const previous = previousWordIndex(tokens, index);
@@ -1173,7 +1215,7 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
         }
       }
     }
-    word = maskWordPairs(word, depth);
+    word = maskWordPairs(word, depth, keepKeyword);
     const next = nextValueIndex(tokens, index);
     const flag = maskFlagWord(word, next === null ? undefined : tokens[next]!);
     word = flag.word;
@@ -1229,7 +1271,7 @@ function hasApiKeyPair(name: string): boolean {
 }
 
 function secretScanName(name: string): boolean {
-  if (name.length === 0 || isSshConfigKeyword(name)) return false;
+  if (name.length === 0) return false;
   const parts = charScanSegments(name);
   if (parts.length === 1 && parts[0] === "PWD") return false;
   if (hasApiKeyPair(name)) return true;
@@ -1450,6 +1492,9 @@ function maskByCharacterScan(text: string): string {
   let portClosed = false;
   let takeValue = false;
   let sshArg = false;
+  let oHold = false;
+  let oArg = false;
+  let commandHeld = false;
   let awaitingCommand = true;
   // A port command keeps an attached -p only through its own options: until the first
   // word that does not start with "-" and is not the value of -h/-i/-l. On ssh, the
@@ -1501,6 +1546,9 @@ function maskByCharacterScan(text: string): string {
       portSegment = false;
       sshSegment = false;
       sshArg = false;
+      oHold = false;
+      oArg = false;
+      commandHeld = false;
       portClosed = false;
       takeValue = false;
     }
@@ -1509,6 +1557,8 @@ function maskByCharacterScan(text: string): string {
       portSegment = false;
       sshSegment = false;
       sshArg = false;
+      oHold = false;
+      oArg = false;
       mysqlCursor += 1;
     }
     if (isWordChar(head) && (index === 0 || !isWordChar(text[index - 1]!))) {
@@ -1519,43 +1569,75 @@ function maskByCharacterScan(text: string): string {
         portSegment = false;
         sshSegment = false;
         sshArg = false;
+        oHold = false;
+        oArg = false;
         takeValue = false;
         awaitingCommand = false;
+      } else if (portSegment && word === "--") {
+        portSegment = false;
+        sshSegment = false;
+        sshArg = false;
+        oHold = false;
+        oArg = false;
+        portClosed = true;
+        takeValue = false;
       } else if (portSegment && sshSegment && isSshArgumentOption(word)) {
         takeValue = true;
         sshArg = true;
+        oHold = word === "-o";
+        oArg = false;
       } else if (portSegment && isValueTakingOption(word)) {
         takeValue = true;
         sshArg = false;
+        oHold = false;
+        oArg = false;
       } else if (portSegment && takeValue) {
+        oArg = oHold;
         takeValue = false;
+        oHold = false;
       } else if (portSegment && sshArg && gluedTail(index)) {
         sshArg = true;
       } else if (portSegment && word.startsWith("-")) {
         takeValue = false;
         sshArg = false;
+        oHold = false;
+        oArg = false;
       } else if (portSegment) {
         portSegment = false;
         sshSegment = false;
         sshArg = false;
+        oHold = false;
+        oArg = false;
         portClosed = true;
         takeValue = false;
+        if (!word.startsWith("-")) commandHeld = true;
+      } else if (awaitingCommand && isCommandPrefix(word)) {
+        // prefix stays in front of ssh
       } else if (awaitingCommand) {
         const envAssign = /^[A-Za-z_][A-Za-z0-9_]*$/u.test(word) && text[index + word.length] === "=";
-        if (!envAssign && !word.startsWith("-")) {
+        const assignValue = index > 0 && text[index - 1] === "=";
+        if (!envAssign && !assignValue && !word.startsWith("-")) {
           portSegment = isPortPCommandWord(word);
           sshSegment = portSegment && isSshCommandWord(word);
           sshArg = false;
+          oHold = false;
+          oArg = false;
           portClosed = false;
           takeValue = false;
+          if (!portSegment) commandHeld = true;
           awaitingCommand = false;
         }
       } else if (!portClosed && !word.startsWith("-") && isPortPCommandWord(word)
         && /[ \t\u00a0\u3000]/.test(text[index - 1] ?? "") && !isBareOption(previousScanWord(index))) {
         portSegment = true;
-        sshSegment = isSshCommandWord(word);
+        sshSegment = isSshCommandWord(word) && !commandHeld;
         sshArg = false;
+        oHold = false;
+        oArg = false;
         takeValue = false;
+      } else if (!word.startsWith("-") && !isCommandPrefix(word)) {
+        commandHeld = true;
+        oArg = false;
       }
     }
     const maskP = seenDatabase && !portSegment;
@@ -1607,7 +1689,8 @@ function maskByCharacterScan(text: string): string {
       }
       while (sepAt < text.length && (text[sepAt] === "\\" || text[sepAt] === "\"" || /\s/u.test(text[sepAt]!))) sepAt += 1;
       const separator = text[sepAt];
-      if ((separator === "=" || separator === ":") && secretScanName(name)) {
+      if ((separator === "=" || separator === ":") && secretScanName(name)
+        && !(oArg && separator === "=" && isSshConfigKeyword(name))) {
         let valueStart = sepAt + 1;
         if (escapedJsonName) { while (valueStart < text.length && (text.charCodeAt(valueStart) === 92 || text.charCodeAt(valueStart) === 34 || /\s/u.test(text[valueStart]!))) valueStart += 1; }
         else while (valueStart < text.length && /\s/u.test(text[valueStart]!)) valueStart += 1;
