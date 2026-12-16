@@ -57,8 +57,10 @@ export interface OptionQuestion {
   /**
    * The original option-like lines after H, in reply order, for "Copy this question".
    * The explanation lines under one such option stay with it, joined by newlines, as
-   * A–H keep theirs in the option text. The card still draws only A–H as buttons and
-   * this field never enters `options`, so sending and drafts keep seeing A–H alone.
+   * A–H keep theirs in the option text. A fenced code block under that option is
+   * inserted in the same place, as a plain ``` block with the same indent stripped
+   * as an A–H fence. The card still draws only A–H as buttons and this field never
+   * enters `options`, so sending and drafts keep seeing A–H alone.
    * Absent when the question has no such lines.
    */
   extraOptionLines?: string[];
@@ -300,6 +302,19 @@ function displayParts(lines: readonly DisplayLine[], tables = false): OptionQues
   return parts;
 }
 
+/**
+ * A line that would turn Multiple on, or that states a choice cap, when it sits in the
+ * text after the options. Explanation lines that merely start with a verb such as
+ * "check" are not prompts: only the multiple-wording itself, or a line `choiceLimit`
+ * reads as a cap, counts.
+ */
+function isTrailingPrompt(line: string): boolean {
+  const opensInstruction = /^(?:[-*]\s*)?(?:please\s+)?(?:select|choose|check|tick|pick)\b/i.test(line)
+    || /^(?:可多选|多选|複数選択|すべて選んで|いくつでも選)/.test(line);
+  if (opensInstruction && multiSelectQuestion(line)) return true;
+  return choiceLimit(line) !== null;
+}
+
 export function parseOptionQuestions(text: string, display?: (question: OptionQuestion, text: OptionQuestionDisplayText) => void): OptionQuestionSet | null {
   const lines: Line[] = [];
   let fence: { marker: string; length: number; start: number } | undefined;
@@ -310,7 +325,7 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
     if (fence) {
       const closing = /^ {0,3}(`+|~+)[ \t]*$/.exec(line);
       if (closing && closing[1]!.charAt(0) === fence.marker && closing[1]!.length >= fence.length) {
-        if (display) displayFences.push({ start: fence.start, end: index });
+        displayFences.push({ start: fence.start, end: index });
         fence = undefined;
       }
       continue;
@@ -357,23 +372,42 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
     let optionStarted = false;
     let continuation: "option" | "extra" | undefined;
     let canAttachIndentedFence = false;
+    // A fence under an after-H option follows the same two rules as A–H: any fence while
+    // that option's run is still open, and an indented fence after a blank line.
+    let canAttachExtraIndentedFence = false;
+    // Set when an after-H option itself comes after a blank. Its following lines are
+    // still its explanation, but a multiple-choice prompt or a choice cap stays in
+    // `after`, and every attached line is also recorded there so Multiple and the cap
+    // keep the same inputs as when those lines were not attached.
+    let extraAfterGap = false;
     let invalid = false;
+    const fenceCode = (start: number, closing: number) => {
+      const indent = /^ */.exec(source[start]!)![0].length;
+      return source.slice(start + 1, closing).map(line => line.slice(Math.min(indent, /^ */.exec(line)![0].length))).join("\n");
+    };
     // Recognition never sees a fence. Display it in the stem, or keep the existing
-    // option attachment rule (adjacent, or indented after a blank).
+    // option attachment rule (adjacent, or indented after a blank). An after-H option
+    // takes its own fences the same way, into the copy line rather than the card.
     const addFencesBefore = (end: number) => {
       while (displayFences[fenceIndex] && displayFences[fenceIndex]!.start < end) {
         const { start, end: closing } = displayFences[fenceIndex++]!;
+        const indented = source[start]!.startsWith(" ");
+        const code = fenceCode(start, closing);
+        if (extraOptionLines.length && (continuation === "extra" || (canAttachExtraIndentedFence && indented))) {
+          const last = extraOptionLines.length - 1;
+          extraOptionLines[last] = `${extraOptionLines[last]!}\n\`\`\`\n${code}\n\`\`\``;
+          continue;
+        }
+        if (!display) continue;
         const output = !optionStarted && stemStarted ? displayBefore
-          : continuation === "option" || (canAttachIndentedFence && source[start]!.startsWith(' '))
+          : continuation === "option" || (canAttachIndentedFence && indented)
             ? displayOptions[displayOptions.length - 1] : undefined;
         if (!output) continue;
-        const indent = /^ */.exec(source[start]!)![0].length;
-        const code = source.slice(start + 1, closing).map(line => line.slice(Math.min(indent, /^ */.exec(line)![0].length)));
-        output.push({ code: code.join('\n') });
+        output.push({ code });
       }
     };
     for (const line of section.lines) {
-      if (display) addFencesBefore(line.index);
+      addFencesBefore(line.index);
       let displayText: string | undefined;
       const maxLetter = options[options.length - 1]?.letter === "H" ? "Z" : "H";
       const option = readOptionLine(line.text, maxLetter, display && (value => { displayText = value; }));
@@ -399,15 +433,19 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
         // The marker names an option; it ends the run instead of joining the option above it.
         continuation = undefined;
         canAttachIndentedFence = false;
+        canAttachExtraIndentedFence = false;
       } else if (option) {
         // Later letters belong to the original reply, not to H or the card's choices.
         // The copy keeps each such line verbatim on its own question; letters stay
         // de-duplicated for the card note, lines stay in reply order including repeats.
+        // A blank line before this letter starts a new run. The lines under it still
+        // attach, including after a blank between two such letters.
         extraLetters.add(option.letter);
         extraOptionLines.push(line.text.trim());
-        // Keep the existing blank-line boundary for trailing instructions.
-        if (continuation) continuation = "extra";
+        if (!continuation) extraAfterGap = true;
+        continuation = "extra";
         canAttachIndentedFence = false;
+        canAttachExtraIndentedFence = true;
       } else if (continuation === "option") {
         optionLines[optionLines.length - 1]!.push(line.text.trim());
         if (display) displayOptions[displayOptions.length - 1]!.push({ index: line.index, text: line.text.trim() });
@@ -415,16 +453,28 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
         // The lines under an after-H option are its explanation, as the lines under an
         // A–H option are that option's: trimmed the same way, kept on the same option
         // and the same question. They are never choices and never reach another question.
+        // A run that began after a blank still feeds `after`, so a multiple prompt or a
+        // cap sentence keeps its old effect, and that sentence itself is not an explanation.
+        const text = line.text.trim();
         const last = extraOptionLines.length - 1;
-        extraOptionLines[last] = `${extraOptionLines[last]!}\n${line.text.trim()}`;
+        if (extraAfterGap && isTrailingPrompt(text)) {
+          after.push(text);
+          continuation = undefined;
+          canAttachIndentedFence = false;
+          canAttachExtraIndentedFence = false;
+        } else {
+          extraOptionLines[last] = `${extraOptionLines[last]!}\n${text}`;
+          if (extraAfterGap) after.push(text);
+        }
       } else if (!continuation) {
         // A standalone line after the options may be this question's instruction
         // (`Select all that apply.`), not an option continuation.
         after.push(line.text.trim());
         canAttachIndentedFence = false;
+        canAttachExtraIndentedFence = false;
       }
     }
-    if (display) addFencesBefore(sections[sectionIndex + 1]?.lines[0]?.index ?? source.length);
+    addFencesBefore(sections[sectionIndex + 1]?.lines[0]?.index ?? source.length);
     if (invalid || options.length < 2) continue;
     for (let index = 0; index < options.length; index++) options[index]!.text = optionLines[index]!.join('\n');
     const questionText = before.join('\n').trim();

@@ -528,3 +528,106 @@ test("switching away from the question and back starts the copy action clean", a
   assert.equal(copyControl(f.h, tree).props.accessibilityLabel, "Copy this question", "returning resurrected the old receipt");
   assert.deepEqual(f.h.copies, [expectedQ2], "switching questions must not copy again");
 });
+
+test("a blank before an after-H option still copies its lines and fenced code", async t => {
+  const f = fixture(t);
+  const eight = ["A", "B", "C", "D", "E", "F", "G", "H"].map(letter => `${letter}) Check ${letter}`).join("\n");
+  const text = [
+    "1) Which check?",
+    eight,
+    "",
+    "I) Check packaging",
+    "- check the lockfile",
+    "```ts",
+    "const a = 1",
+    "```",
+    "- after fence",
+    "",
+    "J) Check secrets",
+    "rotate after the release",
+    "",
+    "Reply with a letter.",
+  ].join("\n");
+  f.s.publishAssistantReply("b", { at: 20, text });
+  const tree = f.draw("b", 20);
+  assert.ok(byId(f.h, tree, "option-row-H"), "H keeps its button");
+  assert.equal(byId(f.h, tree, "option-row-J"), undefined, "J still has no button");
+  copyControl(f.h, tree).props.onPress();
+  await settle();
+  const expected = [
+    "For checking · Question 1 · Question text, not an answer",
+    "Which check?",
+    ...["A", "B", "C", "D", "E", "F", "G", "H"].map(letter => `${letter}｜Check ${letter}`),
+    "I) Check packaging",
+    "- check the lockfile",
+    "```",
+    "const a = 1",
+    "```",
+    "- after fence",
+    "J) Check secrets",
+    "rotate after the release",
+  ].join("\n");
+  assert.deepEqual(f.h.copies, [expected]);
+  assert.ok(!f.h.copies[0].includes("Reply with a letter."));
+  assert.ok(!f.h.copies[0].includes("not shown as buttons"));
+});
+
+test("a fenced block under an after-H option counts toward the copy budget", async t => {
+  const f = fixture(t);
+  const eight = ["A", "B", "C", "D", "E", "F", "G", "H"].map(letter => `${letter}) Check ${letter}`).join("\n");
+  const body = "x".repeat(19950);
+  f.s.publishAssistantReply("b", { at: 20, text: `1) Q?\n${eight}\nI) Check packaging\n\`\`\`\n${body}\n\`\`\`\n\nReply with a letter.` });
+  let tree = f.draw("b", 20);
+  copyControl(f.h, tree).props.onPress();
+  await settle();
+  tree = f.draw("b", 20);
+  assert.deepEqual(f.h.copies, []);
+  assert.equal(copyControl(f.h, tree).props.accessibilityLabel, "Question too long to copy");
+});
+
+test("existing question copies stay byte for byte", () => {
+  const { resolve } = require("node:path");
+  const { createTsModules } = require("./helpers/ts-modules.cjs");
+  const modules = createTsModules();
+  const { parseOptionQuestions } = modules.load(resolve(__dirname, "../shared/option-questions.ts"));
+  const { answerQuestionCopyText } = modules.load(resolve(__dirname, "../client/answer-question-copy.ts"));
+  const translate = (key, vars) => {
+    if (key === "answerCard.copyQuestion.heading") return `For checking · Question ${vars.number} · Question text, not an answer`;
+    if (key === "answerCard.copyQuestion.recommended") return "(recommended in the original)";
+    throw new Error(key);
+  };
+  const clip = (text, index = 0) => {
+    const found = [];
+    const set = parseOptionQuestions(text, (_question, display) => found.push(display));
+    assert.ok(set, "the fixture must still parse");
+    return answerQuestionCopyText(set.questions[index], found[index], index + 1, translate).text;
+  };
+  const hint = "\n\nReply with a letter.";
+  const eight = ["A", "B", "C", "D", "E", "F", "G", "H"].map(letter => `${letter}) Check ${letter}`).join("\n");
+  const frozen = [
+    ["plain two", `1) Which check?\nA) Build\nB) Lint${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build\nB｜Lint"],
+    ["eight plain", `1) Which check?\n${eight}${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Check A\nB｜Check B\nC｜Check C\nD｜Check D\nE｜Check E\nF｜Check F\nG｜Check G\nH｜Check H"],
+    ["explanation under B", `1) Which check?\nA) Build\nB) Lint\n- watch the warnings\n- keep the log\nC) Test${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build\nB｜Lint\n- watch the warnings\n- keep the log\nC｜Test"],
+    ["blank ends explanation", `1) Which check?\nA) Build\n- kept\n\n- not part of A\nB) Lint${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build\n- kept\nB｜Lint"],
+    ["fence under B", ["1) Which check?", "A) Build", "B) Lint", "   Old and new both run.", "   ```ts", "   verifyOld(req);", "   verifyNew(req);", "   ```", "C) Test", "", "Reply with a letter."].join("\n"), "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build\nB｜Lint\nOld and new both run.\n```\nverifyOld(req);\nverifyNew(req);\n```\nC｜Test"],
+    ["tilde fence", ["1) Which check?", "A) Build", "~~~", "echo ok", "~~~", "B) Lint", "", "Reply with a letter."].join("\n"), "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build\n```\necho ok\n```\nB｜Lint"],
+    ["recommendation", `1) Which check?\nA) Build\nB) Lint\n\nRecommended: B${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build\nB｜Lint (recommended in the original)"],
+    ["two line stem", `1) Which check?\nThe window is short.\nA) Build\nB) Lint${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nThe window is short.\nA｜Build\nB｜Lint"],
+    ["bold labels", `1) Which check?\n**A)** Build\n- **B**. Lint${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜** Build\nB｜Lint"],
+    ["adjacent extras", `1) Which check?\n${eight}\nI) Check packaging\n- check the lockfile\nJ) Check secrets\nrotate after the release${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Check A\nB｜Check B\nC｜Check C\nD｜Check D\nE｜Check E\nF｜Check F\nG｜Check G\nH｜Check H\nI) Check packaging\n- check the lockfile\nJ) Check secrets\nrotate after the release"],
+    ["blank before extra headers", `1) Which check?\n${eight}\n\nI) Check packaging\nJ) Check secrets${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Check A\nB｜Check B\nC｜Check C\nD｜Check D\nE｜Check E\nF｜Check F\nG｜Check G\nH｜Check H\nI) Check packaging\nJ) Check secrets"],
+    ["stem already multi", `1) Which check? Select all that apply.\nA) Build\nB) Lint${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check? Select all that apply.\nA｜Build\nB｜Lint"],
+    ["stem cap", `1) Which files? Select all that apply. Pick up to 2 files.\nA) One\nB) Two\nC) Three${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich files? Select all that apply. Pick up to 2 files.\nA｜One\nB｜Two\nC｜Three"],
+    ["unnumbered", `Which check?\nA) Build\nB) Lint${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build\nB｜Lint"],
+    ["fullwidth", `1) Which check?\nＡ　Build the package\nＢ　Leave it${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build the package\nB｜Leave it"],
+    ["chinese explanations", `1) 选哪个？\nA) 今晚\n- 先备份\nB) 明早${hint}`, "For checking · Question 1 · Question text, not an answer\n选哪个？\nA｜今晚\n- 先备份\nB｜明早"],
+    ["stem fence", ["1) Which check?", "Read this first.", "```", "npm test", "```", "A) Build", "B) Lint", "", "Reply with a letter."].join("\n"), "For checking · Question 1 · Question text, not an answer\nWhich check?\nRead this first.\n```\nnpm test\n```\nA｜Build\nB｜Lint"],
+    ["parenthesis option", `1) Which check?\nA) Build (fast)\nB) Lint, then stop${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build (fast)\nB｜Lint, then stop"],
+    ["bullet options", `1) Which check?\n- A) Build\n- B) Lint${hint}`, "For checking · Question 1 · Question text, not an answer\nWhich check?\nA｜Build\nB｜Lint"],
+    ["second question", `1) Which check?\nA) Build\nB) Lint\n\n2) Continue?\nA) Yes\nB) No${hint}`, "For checking · Question 2 · Question text, not an answer\nContinue?\nA｜Yes\nB｜No", 1],
+  ];
+  assert.ok(frozen.length >= 20);
+  for (const [name, text, expected, index] of frozen) {
+    assert.equal(clip(text, index || 0), expected, name);
+  }
+});
