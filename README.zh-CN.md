@@ -13,13 +13,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.21.5.4"><img alt="版本 0.21.5.4" src="https://img.shields.io/badge/version-0.21.5.4-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.21.5.5"><img alt="版本 0.21.5.5" src="https://img.shields.io/badge/version-0.21.5.5-blue"></a>
   <a href="LICENSE"><img alt="许可：MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="https://paseo.sh"><img alt="Paseo 0.18.0 或更新 · 在 0.19.3 上检查，部分在 0.20.0 上复查，上一版的检查在 0.21.5 上测过" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20checked%20on%200.19.3%2C%20partly%20re--checked%20on%200.20.0%2C%20the%20previous%20release%27s%20checks%20tested%200.21.5-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.5.4
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.5.5
 ```
 
 <p align="center">需要 Paseo 0.18.0 或更新。Clear Chat 只加回答卡片和回看界面，不重画对话。</p>
@@ -33,7 +33,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.5.4
 ## 安装
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.5.4
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.5.5
 ```
 
 1. 在 Paseo 里打开 **Settings → Plugins → Clear Chat**。第一张卡是 **回答卡片**，回答卡片默认开着。
@@ -43,7 +43,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.21.5.4
 以后升级（设置和数据都保留）：
 
 ```bash
-paseo plugin update clear-chat --ref v0.21.5.4 --yes
+paseo plugin update clear-chat --ref v0.21.5.5 --yes
 ```
 
 旧版 Paseo、回退和从 Beautiful Chat 迁移，见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#安装)。
@@ -72,7 +72,7 @@ paseo plugin update clear-chat --ref v0.13.2.2 --yes
 
 ### 回答卡片
 
-回复里问了带字母选项的题，输入框上方就出现一个按钮。点开，选一项，或者选 **自己写** 自己写，再按 **发送**。答案以一条普通消息发出去，比如 `1B 2A`，你正在写的内容留在输入框里。**不是选项** 先问一次，再关掉认错成题目的回复。
+回复里问了带字母选项的题，输入框上方就出现一个按钮。点开，选一项，或者选 **自己写** 自己写，再按 **发送**。答案以一条普通消息发出去，比如 `1B 2A`，你正在写的内容留在输入框里。**不是选项** 先问一次，再关掉认错成题目的回复。 **发送前留 5 秒撤销** 开着时，同一对话里答案文字完全相同的两张卡各发一次；倒计时期间你自己把同样的字打进对话，不在答题队列里的卡仍不再补发，从答题队列发出的卡仍会发送，**撤销** 后不发。
 
 <img width="800" alt="带字母选项和发送按钮的回答卡片" src="docs/images/readme/answer-card.png">
 
@@ -291,7 +291,7 @@ agent 已经停掉的等待卡，现在在你回答前就告诉你。`error` 会
 
 ### 我说的话
 
-从侧栏打开 **我说的话**：一张日历，按天列出你打过的字；一个搜索框，搜遍全部发言；每行都有 **复制** 和 **引用**；下面还有 **还没答的题** 清单。月历小结下面，看当前月仍是 `本月拍板 N 次`；看别的月就写出那个月，例如 `11 月拍板 3 次`。
+从侧栏打开 **我说的话**：一张日历，按天列出你打过的字；一个搜索框，搜遍全部发言；每行都有 **复制** 和 **引用**；下面还有 **还没答的题** 清单。月历小结下面，看当前月仍是 `本月拍板 N 次`；看别的月就写出那个月，例如 `11 月拍板 3 次`。 点或悬停日历上的某一天，小卡片在格子上方开；月历在星期行与第一行日期之间留一条空带，第一行的小卡片落进去，不盖住星期名，也不盖住下一行的日期；有决定的那天，决定行只显示一行。年视图里在某个月上按回车，或按 T（和点 **今天** 相同），焦点落到选中的那天并画出虚线键盘框——本月是今天，别的月是这个月能选的第一天——方向键从那一天接着走；鼠标或触摸进入不画框。
 
 <img width="800" alt="「我说的话」界面的日历和搜索框" src="docs/images/readme/what-i-said.png">
 
@@ -533,6 +533,10 @@ Mac 上按 **Command+Shift+X**、其他系统按 **Control+Shift+X**，在 Paseo
 
 ## 已知限制
 
+- **月历第一行上面留了一条空带。** 月历因此高了一截（默认字号下 38 px：36 px 空带加 2 px 间距），年视图网格高 36 px，下方图例和内容整体下移。空带跟着字号一起长。第一行的小卡片落在空带里，不再盖住星期名和下一行日期；卡片的阴影没有在真页上量。
+- **月历小卡片上的决定行只显示一行。** 字号调大时英文句尾可能出省略号；数字次数在词前面，还在。同样的短句，简体中文和日文在行宽 282 上整句放得下，字号 1.35 也放得下；更长的没有逐条量过。
+- **焦点框只从键盘进入时出现。** 年视图在月份上按回车、按 T 进入月视图时，焦点落在选中的格子上并出框；鼠标或触摸进入不出框。年视图自己的方向键聚焦路径未改，没有带上这一版给月格加的不滚动参数。焦点框和方向键续走在 Paseo 0.21.5 的网页界面上真页读过：年视图对月份按回车、按 T 都把 2 px 虚线框放到选中的那天，方向键从那天接着走，鼠标点月份不出框，390×844 下页面没有滚动。
+- **另一张卡的同文答案只认发送凭据。** 只有消息 id 带那张卡的 `clear-chat-answer:<卡片时间>:` 凭据时，才把同文行算作另一张卡发出的；没有凭据的同文行（例如自己打的，或没有 id 的迟到回声）一律算对话里已经有这句，后一张不再发送。两张登记表只在内存里，刷新、切对话或卸载时清空；刷新打断的倒计时不发任何消息。
 - 决定行会写出别的月份；窄屏 390×844 三语都不换行。
 - **发送后回焦现在每个客户端都有，手机和桌面这两条没有真机读数。** 打开卡片时焦点仍先落在选项上，和以前一样；无后续动作的发送之后（不在答题队列里），光标在每个客户端都回到输入框，插入常用回答则在每个客户端都把焦点交给输入框。在手机和桌面程序上，回焦只有自动测试。撤销窗里已移到卡外控件上时，发送不会抢回。
 - **反斜杠遮罩只认 `mysql` 和 `mariadb`。** 「这一轮」面板和复制摘要只遮认得出来的值；一行里后面的 `-p` 值仍可能连带遮住，就像普通 `mysql` 一样，只有属于端口命令自己选项的除外。仍可能露出的写法见使用指南。
@@ -648,8 +652,9 @@ Mac 上按 **Command+Shift+X**、其他系统按 **Control+Shift+X**，在 Paseo
 - **更早一版的检查。** 在 Paseo 0.21.4 的网页界面上，用不接真实模型的合成 agent：插件安装并加载；发送后光标在输入框里、草稿保留，撤销窗里移到卡外控件后没有被抢回，插入常用回答后文字保留、光标在框内；`MYSQL_PWD=…`、`export PGPASSWORD=…`、`--user.pass=…` 和转义 JSON 的 token 值在「这一轮」面板与复制摘要里都读作 `***`，`-P 3306` 参数和普通 commit 信息原样；提醒落到所指的题，旧格式提醒落到该对话第一行，所指题已答、且这条对话还有下一题在等时，在该对话当前的卡上显示「通知里的问题已经答过了」。更早一版的构建在 Paseo 0.21.4 上还读到：设置页版本行三语读过（版本行读到的是 0.21.3.1），设置页标题与答题按钮开关、成功命令步骤、失败步骤、答题队列和答题卡也在浏览器里读过；排队中答案所在对话归档或删除后队列行消失、重启后不复活。长历史发送、切标签后的阅读位置、题干引用与代码块间距，报告记在 Paseo 0.21.4 与 0.21.3 两台上、读数同形；除归档那组外，宿主版本原件没有留下。那一版构建的全量 3188/3188，tsc 0。没查：分屏关标签后的焦点；真页关闭按钮关掉带排队答案的对话；真实手机点提醒；桌面 app；真实模型 provider；带图发送。
 - **更早一版的检查。** 在 Paseo 0.21.5 的网页界面上，用不接真实模型的合成 agent：插件安装并加载；撤销窗到期后光标在输入框里、草稿保留并能续打；`m\ysql -p…`、`my\sql -p…` 的密码在「这一轮」面板与复制摘要里都读作 `***`、拼写原样，`ssh -p22 …` 端口和 `m\ysql -P3306 …` 原样；`mariadb` 命令名中间夹反斜杠的写法只有自动测试；提醒落到所指的题，没有出现已答那一行。手机和桌面程序的回焦只有自动测试：真实手机和桌面 app 没有查。两个时间一起变的那种提醒场景只有自动测试；那一场景在真页上造不出来。流式回复的两个半截中间夹了通知行或插件行时，答题卡仍按完整回复建卡，选项不缺、没有第二张卡，刷新后不变；这一路是测试提供方发进去的，真实提供方没有查。没有 Clipboard API 时，复制题目和复制摘要都走回退，复制出的文字逐行对平；非本机地址的纯 HTTP 没有查。高题时，插件自己的卡在卡内滚动、选中选项后 Send 仍钉在底部；宿主自带的卡没有查。更早一版的构建在 Paseo 0.21.4 上还读到：设置页版本行三语读过，设置页标题与答题按钮开关、成功命令步骤、失败步骤、答题队列和答题卡也在浏览器里读过；排队中答案所在对话归档或删除后队列行消失、重启后不复活。长历史发送、切标签后的阅读位置、题干引用与代码块间距，报告记在 Paseo 0.21.4 与 0.21.3 两台上、读数同形；除归档那组外，宿主版本原件没有留下。那一版构建的全量 3203/3203，tsc 0。没查：真实手机或桌面 app 上的发送回焦；真实手机点提醒；分屏关标签后的焦点；真页关闭按钮关掉带排队答案的对话；真实模型 provider；带图发送。
 - **更早一版的检查。** 在 Paseo 0.21.5 的网页界面上，用不接真实模型的合成 agent：`mysql -p*** ssh -p22 host.example.invalid` 和 `mysql -p*** | mongosh -p***` 在「这一轮」面板与复制摘要里读到的相同；十选项题的卡面按钮是 A～H 加 **Other**（中文界面 **自己写**，按钮下提示「写下你自己的回答」），复制件在 A～H 之后带着 `I) Check packaging`、`J) Check secrets`，同一条回复的第二题复制件没有这两行；5,074 字的转义 JSON 命令保留收尾记号、后面的说明文字还在，密码读作 `***`；发送后光标在输入框里、草稿保留；提醒落到它所指的题。没查：真实手机；桌面 app；真实模型 provider；带图发送。那一版构建的全量 3218/3218，tsc 0。
-- **这一版的检查。** 在 Paseo 0.21.5 的网页界面上，用不接真实模型的合成 agent，真页读到：**复制本题** 在 `H` 与 `I` 隔空行时，按回复顺序带上 `I) Check packaging`、`- check the lockfile`、`- check the bundle size`、`J) Check secrets` 和围栏 `token = 1`，接在 `A｜Check A` 到 `H｜Check H` 之后。下一题的复制件只有 `Continue with the release?`、`A｜Yes`、`B｜No`。按钮是 A–H 和 **Other**，`J` 没有按钮。题干里有 `Select all that apply.` 的题，复制前和复制后都是 **Multiple** 开着，选项仍未勾。 「这一轮」面板和 **复制摘要** 里，`sudo -u root ssh -o StrictHostKeyChecking=no -p22 host.example.invalid · exit 0` 留着 `no` 和 `22`，`sudo -u root mysql -p*** · exit 0` 把密码遮住。简体中文页面上，1440×900 的限高浮层打开 **重说这道题…** 后，**发送重说请求** 整颗露出，被裁 0，按钮下沿还有 28 px 空隙；390×844 的窄浮层和 1440×900 的侧栏停靠被裁也是 0，把题目滚走后没有被拉回。同一界面又读了上一版的三处：`curl -d '{"token":"***"}' https://api.example.invalid --note TAILTEXT · exit 0` 值已遮、备注留着；`ssh -o StrictHostKeyChecking=no -p 2222 host.example.invalid` 留着 `no` 和 `2222`，`mysql -p*** ssh -C host.example.invalid -p***` 两处 `-p` 都遮，`export StrictHostKeyChecking=***` 的值遮住；紧挨着 `H` 的题复制件带上 `I) Check packaging` 下面两行和 `J) Check secrets` 的 `rotate after the release`，下一题没有这些行。当前月读到 `Decisions this month: 0`、`本月拍板 0 次`、`今月の決定 0 件`，上个月读到 `Decisions in November: 2`、`11 月拍板 2 次`、`11月の決定 2 件`。窄屏 390×844 滚进视口后，三语都不换行。本版构建的全量 3252/3252，tsc 0。没查：真实手机；桌面 app；真实模型 provider；带图发送。
-- **上一版的检查。** 定向单测：命令遮罩文件 46/46（转义单引号与 ssh 两处改动合起来）；复制与解析 37/37；相邻的选项与队列套件 36/36、55/55。在 Paseo 0.21.5 的网页界面上，用不接真实模型的合成 agent，真页读到：**复制本题** 把 `H` 后选项下面的说明行带上（`I) Check packaging`、`- check the lockfile`、`- check the bundle size`、`J) Check secrets`、`rotate after the release`），同一条回复下一题的复制件没有这些行；`ssh -o StrictHostKeyChecking=no -p 2222 host.example.invalid` 在「这一轮」面板和 **复制摘要** 里都留着 `no`；`export StrictHostKeyChecking` 的值读作 `***`；`mysql -p*** ssh -C host.example.invalid -p***` 两处 `-p` 都读作 `***`，主机名后面的那处也遮。面板里那条遮罩命令读作 `curl -d '{"token":"***"}' https://api.example.invalid --note TAILTEXT`，值已遮、地址与备注保留；它不是转义单引号那种写法。那一页没读：单引号 JSON 里用转义单引号写的密钥，以及同一行已有数据库命令时、带值选项（如 `-L 8080:db:80`）后面仍留着的 ssh 端口。那一版构建的全量 3230/3230，tsc 0。没查：真实手机；桌面 app；真实模型 provider；带图发送。
+- **这一版的检查。** 在 Paseo 0.21.5 的网页界面上，用不接真实模型的合成 agent：在 **我说的话** 的 2026 年 12 月月历上（周一为首，第一行 Dec 1–6），在 320×844、360×844、390×844 和 1280×800 四种宽度下，悬停第一行的 Dec 3、中间行的 Dec 16 和有 1 条决定的第一行 Dec 2，小卡片都开在格子上方，与星期行和下一行都不重叠（重叠 0；卡顶距星期行底 4 px，距下一行 56 px，1280 宽为 66 px），气泡高 30 px，文字单行（16/16）；月历网格在 320、360、390 宽为 365 px，1280×800 为 425 px，空带 36 px。最大字号 1.3 下，1280×800 和 320 宽的 Dec 2 卡片高 33.5 px、空带 39.5 px，文字 `Dec 2 · 1 message · 1 decision` 单行（scrollH=clientH=20，没出省略号），重叠 0。上一版构建的月历网格在 1280×800 是 387 px、390×844 是 327 px，比这一版短 38 px。1440×900 英文年视图（今天 Dec 17）：Tab 到 December 2026 时带 2 px 虚线外框；回车进 2026-12 月视图，焦点和 2 px 虚线焦点框落在 `Dec 17 Thu`，左方向键移到 `Dec 16 Wed` 框跟着走、右方向键回到 `Dec 17 Thu`；在年视图左移到 November 2026 再按回车进 2026-11 月视图，焦点框在 `Nov 1 Sun`，右方向键到 `Nov 2 Mon`；年视图按 T 回到 2026-12，`Dec 17 Thu` 带框；鼠标点 November 2026 进 2026-11，没有任何格子带框。390×844 下把页面滚到 200 后，从年视图回车进当月和进别的月，前后滚动位置都是 200，页面没有跳。同一对话里答案文字相同的两张卡都选 A 按 **发送**：都读 `Sending in 5s` 倒计时，到点后对话里恰好两条 `1A`（宿主时间线计数 2）。已有一张卡发出的 `1A` 时，新卡答 A 的倒计时里手打 `1A` 发出：对话里 `1A` 变成 2 条，等 7.5 秒后仍是 2 条。点 **撤销** 后倒计时消失、按钮回到 `Send 1A`，6.5 秒后对话里没有 `1A`（宿主时间线 0）。同一界面又读了上一版的四项：**复制本题** 在 `H` 与 `I` 隔空行时按回复顺序带上 `I) Check packaging`、`- check the lockfile`、`- check the bundle size`、`J) Check secrets` 和围栏 `token = 1`，下一题的复制件没有这些行，`J` 没有按钮，题干带 `Select all that apply.` 的卡复制前后都是 **Multiple** 开着、选项仍未勾；决定行在当月读 `Decisions this month: 0+`、`本月拍板 0+ 次`、`今月の決定 0+ 件`，上月读 `Decisions in November: 2+`、`11 月拍板 2+ 次`、`11月の決定 2+ 件`（两次读末尾都还带 `+`，没复现收起的数，原因没查），上月按钮第一次点后到 2026-11、再点读 `aria-disabled=true`，390×844 三语都不换行；1440×900 的限高浮层、390×844 的窄浮层和 1440×900 的侧栏停靠，发送按钮被裁都是 0（余量 28、128、120 px），把题目滚走后没有被拉回（scrollTop 设 0 后 1.8 秒仍是 0）；「这一轮」面板和 **复制摘要** 里，`sudo -u root ssh -o StrictHostKeyChecking=no -p22 host.example.invalid · exit 0` 留着 `no` 和 `22`，`sudo -u root mysql -p*** · exit 0` 把密码遮住。 本版构建的全量 3266/3266，tsc 0。没查：真实手机；桌面 app；真实模型 provider；带图发送。
+- **上一版的检查。** 在 Paseo 0.21.5 的网页界面上，用不接真实模型的合成 agent，真页读到：**复制本题** 在 `H` 与 `I` 隔空行时，按回复顺序带上 `I) Check packaging`、`- check the lockfile`、`- check the bundle size`、`J) Check secrets` 和围栏 `token = 1`，接在 `A｜Check A` 到 `H｜Check H` 之后。下一题的复制件只有 `Continue with the release?`、`A｜Yes`、`B｜No`。按钮是 A–H 和 **Other**，`J` 没有按钮。题干里有 `Select all that apply.` 的题，复制前和复制后都是 **Multiple** 开着，选项仍未勾。 「这一轮」面板和 **复制摘要** 里，`sudo -u root ssh -o StrictHostKeyChecking=no -p22 host.example.invalid · exit 0` 留着 `no` 和 `22`，`sudo -u root mysql -p*** · exit 0` 把密码遮住。简体中文页面上，1440×900 的限高浮层打开 **重说这道题…** 后，**发送重说请求** 整颗露出，被裁 0，按钮下沿还有 28 px 空隙；390×844 的窄浮层和 1440×900 的侧栏停靠被裁也是 0，把题目滚走后没有被拉回。同一界面又读了更早一版的三处：`curl -d '{"token":"***"}' https://api.example.invalid --note TAILTEXT · exit 0` 值已遮、备注留着；`ssh -o StrictHostKeyChecking=no -p 2222 host.example.invalid` 留着 `no` 和 `2222`，`mysql -p*** ssh -C host.example.invalid -p***` 两处 `-p` 都遮，`export StrictHostKeyChecking=***` 的值遮住；紧挨着 `H` 的题复制件带上 `I) Check packaging` 下面两行和 `J) Check secrets` 的 `rotate after the release`，下一题没有这些行。当前月读到 `Decisions this month: 0`、`本月拍板 0 次`、`今月の決定 0 件`，上个月读到 `Decisions in November: 2`、`11 月拍板 2 次`、`11月の決定 2 件`。窄屏 390×844 滚进视口后，三语都不换行。那一版构建的全量 3252/3252，tsc 0。没查：真实手机；桌面 app；真实模型 provider；带图发送。
+- **更早一版的检查。** 定向单测：命令遮罩文件 46/46（转义单引号与 ssh 两处改动合起来）；复制与解析 37/37；相邻的选项与队列套件 36/36、55/55。在 Paseo 0.21.5 的网页界面上，用不接真实模型的合成 agent，真页读到：**复制本题** 把 `H` 后选项下面的说明行带上（`I) Check packaging`、`- check the lockfile`、`- check the bundle size`、`J) Check secrets`、`rotate after the release`），同一条回复下一题的复制件没有这些行；`ssh -o StrictHostKeyChecking=no -p 2222 host.example.invalid` 在「这一轮」面板和 **复制摘要** 里都留着 `no`；`export StrictHostKeyChecking` 的值读作 `***`；`mysql -p*** ssh -C host.example.invalid -p***` 两处 `-p` 都读作 `***`，主机名后面的那处也遮。面板里那条遮罩命令读作 `curl -d '{"token":"***"}' https://api.example.invalid --note TAILTEXT`，值已遮、地址与备注保留；它不是转义单引号那种写法。那一页没读：单引号 JSON 里用转义单引号写的密钥，以及同一行已有数据库命令时、带值选项（如 `-L 8080:db:80`）后面仍留着的 ssh 端口。那一版构建的全量 3230/3230，tsc 0。没查：真实手机；桌面 app；真实模型 provider；带图发送。
 
 更多已知限制（含这一版没有查到的范围）见[使用指南](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.zh-CN.md#已知限制)。
 
