@@ -515,6 +515,11 @@ function pointerKeyProps(
   } as unknown as Partial<ViewProps>;
 }
 
+/** Web Pressables get the cell's key handler through this cast; native props have no key events. */
+function pressKeyDownProps(onKeyDown: (event: unknown) => void): Partial<ViewProps> {
+  return { onKeyDown } as unknown as Partial<ViewProps>;
+}
+
 interface MonthViewProps {
   month: MonthKey;
   selectedDay: DayKey;
@@ -534,6 +539,12 @@ interface MonthViewProps {
   platform: "ios" | "android" | "web";
   /** One week only (the compact strip), still with the same cells and tooltip. */
   weekMode?: boolean;
+  /**
+   * A one-shot hand-off from the calendar screen: a keyboard Enter on a year month, or T
+   * in the year view, names the day that must take focus as this grid opens. The grid
+   * clears it once applied, so pointer entries and later renders never see it.
+   */
+  entryFocus?: { current: DayKey | null };
   onSelect(day: DayKey): void;
   onMonthChange(month: MonthKey): void;
   onToday(): void;
@@ -579,14 +590,15 @@ function nextSelectableMonth(
 
 export function CalendarMonthView({
   month, selectedDay, today, firstDay, days, extraDays, countsKnown, decisionDays, thresholds, palette,
-  tokens, locale, t, compact, platform, weekMode = false, onSelect, onMonthChange, onToday,
+  tokens, locale, t, compact, platform, weekMode = false, entryFocus, onSelect, onMonthChange, onToday,
 }: MonthViewProps) {
-  const [focusedDay, setFocusedDay] = React.useState<DayKey>(() => firstFocusDay(month, selectedDay, firstDay, today));
+  const entryDay = entryFocus?.current ?? null;
+  const [focusedDay, setFocusedDay] = React.useState<DayKey>(() => entryDay ?? firstFocusDay(month, selectedDay, firstDay, today));
   const focusedDayRef = React.useRef(focusedDay);
-  const [weekAnchor, setWeekAnchor] = React.useState<DayKey>(selectedDay);
+  const [weekAnchor, setWeekAnchor] = React.useState<DayKey>(() => entryDay ?? selectedDay);
   const [hoverDay, setHoverDay] = React.useState<DayKey | null>(null);
   const [focusInside, setFocusInside] = React.useState(false);
-  const [keysVisible, setKeysVisible] = React.useState(false);
+  const [keysVisible, setKeysVisible] = React.useState(() => entryDay !== null);
   const [rowWidth, setRowWidth] = React.useState<number | null>(null);
   const pointerDown = React.useRef(false);
   const cellNodes = React.useRef(new Map<DayKey, FocusTarget>());
@@ -643,6 +655,20 @@ export function CalendarMonthView({
     pendingFocus.current = null;
     node.focus?.();
   }, [focusedDay, month, weekAnchor]);
+  // A keyboard action in the year view hands over the day the screen selected for the new
+  // month. Take DOM focus, show the ring and let the arrow keys continue from that cell.
+  // The ref is cleared as it is applied, so a later render never repeats the hand-off.
+  React.useEffect(() => {
+    if (!entryFocus) return;
+    const day = entryFocus.current;
+    if (day === null) return;
+    entryFocus.current = null;
+    pointerDown.current = false;
+    commitFocusDay(day);
+    setKeysVisible(true);
+    setFocusInside(true);
+    moveFocusTo(day);
+  });
 
   const dayLine = tokens.fs(DAY_LINE);
   const grid = buildMonthGrid(Number(month.slice(0, 4)), Number(month.slice(5, 7)));
@@ -855,7 +881,7 @@ interface YearViewProps {
   t: Translate;
   compact: boolean;
   platform: "ios" | "android" | "web";
-  onEnterMonth(month: MonthKey): void;
+  onEnterMonth(month: MonthKey, keyboard?: boolean): void;
   onToday(): void;
   today: DayKey;
 }
@@ -871,6 +897,9 @@ export function CalendarYearView({
   const [keysVisible, setKeysVisible] = React.useState(false);
   const [rowWidth, setRowWidth] = React.useState<number | null>(null);
   const pointerDown = React.useRef(false);
+  // A keyboard Enter on a month cell is a press with no pointer: the pressable reports its
+  // press-in before this key handler runs, and a pointer press-in clears the flag again.
+  const keyboardPress = React.useRef(false);
   const monthNodes = React.useRef(new Map<number, FocusTarget>());
   const pendingMonthFocus = React.useRef<number | null>(null);
 
@@ -935,7 +964,7 @@ export function CalendarYearView({
       prevent?.();
       setKeysVisible(true);
       const cell = months[focusedMonthRef.current];
-      if (cell?.selectable) onEnterMonth(cell.month);
+      if (cell?.selectable) onEnterMonth(cell.month, true);
       return;
     }
     const direction: DayDirection | null = key === "ArrowLeft" ? "left" : key === "ArrowRight" ? "right"
@@ -1026,11 +1055,24 @@ export function CalendarYearView({
               focusable
               ref={node => registerMonth(index, node as unknown as FocusTarget | null)}
               tabIndex={focused && cell.selectable ? 0 : -1}
+              {...(platform === "web" ? pressKeyDownProps(event => {
+                const key = keyFromEvent(event);
+                if (key === "Enter" || key === " ") keyboardPress.current = true;
+              }) : {})}
               onPressIn={() => {
                 pointerDown.current = true;
+                keyboardPress.current = false;
                 setKeysVisible(false);
               }}
-              onPress={() => { pointerDown.current = false; onEnterMonth(cell.month); }}
+              onPress={(event: unknown) => {
+                pointerDown.current = false;
+                // A keyboard Enter reaches the press either as the keyup event or as the
+                // click that follows the flagged keydown; a pointer click carries neither.
+                const key = keyFromEvent(event);
+                const keyboard = keyboardPress.current || key === "Enter" || key === " ";
+                keyboardPress.current = false;
+                onEnterMonth(cell.month, keyboard);
+              }}
               onFocus={() => { commitFocusMonth(index); setFocusInside(true); }}
               onHoverIn={() => setHoverMonth(cell.month)}
               onHoverOut={() => setHoverMonth(null)}
