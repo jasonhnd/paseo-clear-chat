@@ -256,6 +256,7 @@ function keyEvent(key) {
 function domFocus(all, testID = "my-messages-calendar-cell") {
   const nodes = new Map();
   let focused = null;
+  let focusOptions;
   return {
     attach(tree) {
       const seen = new Set();
@@ -264,7 +265,7 @@ function domFocus(all, testID = "my-messages-calendar-cell") {
         seen.add(label);
         let fake = nodes.get(label);
         if (!fake) {
-          fake = { focus() { focused = label; }, ref: null };
+          fake = { focus(options) { focused = label; focusOptions = options; }, ref: null };
           nodes.set(label, fake);
         }
         fake.ref = node.props.ref;
@@ -278,6 +279,7 @@ function domFocus(all, testID = "my-messages-calendar-cell") {
       return focused;
     },
     get focused() { return focused; },
+    get focusOptions() { return focusOptions; },
     blur() { focused = null; },
   };
 }
@@ -502,6 +504,150 @@ test("year view arrows move focus with a bubble and Enter opens that month", asy
   await flush();
   assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "February 2026");
   assert.equal(history.calls.at(-1)[1].day, "2026-02-01");
+});
+
+test("Enter from the year view on the current month focuses today and shows the ring", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 2 }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one, cell, all, monthCell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  // Attach the cells first, as the browser does, so the hand-off focuses a mounted node.
+  const dom = domFocus(all);
+  dom.attach(draw());
+  // Start on another day of the current month so the entry has to pick today again.
+  cell(draw(), "Mar 10 Tue").props.onPress();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "2026");
+  const march = monthCell(tree, "March 2026");
+  // A keyboard Enter presses the focused cell: press-in, keydown, then the press itself.
+  march.props.onPressIn();
+  march.props.onKeyDown?.(keyEvent("Enter"));
+  march.props.onPress();
+  await flush();
+  draw();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "March 2026");
+  const today = cell(tree, "Mar 15 Sun");
+  assert.equal(today.props.tabIndex, 0);
+  assert.equal(today.props.style.outlineWidth, 2, "the selected day draws the keyboard ring");
+  assert.equal(today.props.style.outlineStyle, "dashed");
+  assert.equal(dom.focused?.startsWith("Mar 15 Sun"), true, "DOM focus lands on the selected day");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
+
+  // The arrow keys continue from the focused cell.
+  one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowLeft"));
+  await flush();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(dom.focused?.startsWith("Mar 14 Sat"), true);
+  assert.equal(cell(tree, "Mar 14 Sat").props.style.outlineWidth, 2);
+  assert.equal(cell(tree, "Mar 15 Sun").props.style.outlineWidth, 0);
+});
+
+test("Enter from the year view on another month focuses its first day and shows the ring", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, "2026-02-02": 1, [dayKey(0)]: 1 },
+    { firstDay: "2026-01-02" }), {});
+  const { draw, one, cell, all, monthCell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  const february = monthCell(tree, "February 2026");
+  february.props.onPress(keyEvent("Enter"));
+  await flush();
+  draw();
+  tree = draw();
+  const dom = domFocus(all);
+  dom.attach(tree);
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "February 2026");
+  assert.equal(history.calls.at(-1)[1].day, "2026-02-01");
+  const first = cell(tree, "Feb 1 Sun");
+  assert.equal(first.props.tabIndex, 0);
+  assert.equal(first.props.style.outlineWidth, 2, "the first day of another month draws the keyboard ring");
+  assert.equal(dom.focused?.startsWith("Feb 1 Sun"), true, "DOM focus lands on the first day");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
+
+  one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowRight"));
+  await flush();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(dom.focused?.startsWith("Feb 2 Mon"), true);
+  assert.equal(cell(tree, "Feb 2 Mon").props.style.outlineWidth, 2);
+  assert.equal(cell(tree, "Feb 1 Sun").props.style.outlineWidth, 0);
+});
+
+test("T in the year view returns to the current month with today focused and ringed", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 2 }), {
+    [dayKey(0)]: dayResult([]), "2026-01-02": dayResult([]),
+  });
+  const { draw, one, cell, all, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  cell(draw(), "Jan 2 Fri").props.onPress();
+  await flush();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "January 2026");
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  one(tree, "my-messages-calendar-year").props.onKeyDown(keyEvent("t"));
+  await flush();
+  draw();
+  tree = draw();
+  const dom = domFocus(all);
+  dom.attach(tree);
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "March 2026");
+  assert.equal(h.text(one(tree, "my-messages-screen-summary")), "Today · Mar 15 Sun");
+  const today = cell(tree, "Mar 15 Sun");
+  assert.equal(today.props.tabIndex, 0);
+  assert.equal(today.props.style.outlineWidth, 2, "today draws the keyboard ring after T");
+  assert.equal(dom.focused?.startsWith("Mar 15 Sun"), true, "DOM focus lands on today");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
+
+  one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowLeft"));
+  await flush();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(dom.focused?.startsWith("Mar 14 Sat"), true);
+  assert.equal(cell(tree, "Mar 14 Sat").props.style.outlineWidth, 2);
+});
+
+test("a pointer entry from the year view leaves no forced focus ring", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, "2026-02-02": 1, [dayKey(0)]: 1 },
+    { firstDay: "2026-01-02" }), {});
+  const { draw, one, cell, all, monthCell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  const february = monthCell(tree, "February 2026");
+  february.props.onPressIn();
+  february.props.onPress();
+  await flush();
+  draw();
+  tree = draw();
+  const dom = domFocus(all);
+  dom.attach(tree);
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "February 2026");
+  assert.equal(cell(tree, "Feb 1 Sun").props.tabIndex, 0);
+  assert.equal(cell(tree, "Feb 1 Sun").props.style.outlineWidth, 0, "a pointer entry keeps the ring off");
+  assert.equal(all(tree, "my-messages-calendar-cell").every(node => node.props.style.outlineWidth === 0), true);
+  assert.equal(dom.focused, null, "a pointer entry does not move DOM focus into the grid");
+  assert.equal(dom.focusOptions, undefined, "a pointer entry never calls focus");
+
+  // The Today button is also a pointer path.
+  one(tree, "my-messages-calendar-title").props.onPress();
+  draw();
+  one(draw(), "my-messages-calendar-today").props.onPress();
+  await flush();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "March 2026");
+  assert.equal(cell(tree, "Mar 15 Sun").props.style.outlineWidth, 0);
+  assert.equal(all(tree, "my-messages-calendar-cell").every(node => node.props.style.outlineWidth === 0), true);
 });
 
 test("month header arrows stop at the first record month and at the current month", async t => {
