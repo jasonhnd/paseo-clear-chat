@@ -276,6 +276,73 @@ test("rule 1: a reply with lettered questions that arrives after start sends one
   assert.deepEqual(paseo.reads.map(read => read.options.direction), ["tail"]);
 });
 
+test("rule 1: a prose reply after the asking reply keeps the fingerprint, identity and reminder clock", async t => {
+  const file = temporaryStateFile(t);
+  const when = clock(START + 10 * MINUTE);
+  const askedAt = START + 5 * MINUTE;
+  const entry = conversation("agent-a", {
+    updatedAt: new Date(askedAt).toISOString(),
+    lastUserMessageAt: new Date(askedAt - 2 * MINUTE).toISOString(),
+  });
+  const pages = new Map([["agent-a", tail([assistantRow(TWO, askedAt)])]]);
+  const paseo = fakePaseo([entry], pages);
+  const scan = (options = {}) => unanswered.scanUnansweredQuestions({
+    paseo, now: when.now, budgetMs: 1500, cache: false, ...options,
+  });
+
+  const first = await scan();
+  assert.equal(first.rows.length, 1);
+  const firstRow = first.rows[0];
+  assert.equal(firstRow.replyFingerprint, "92854236", "the asking reply keeps the baseline fingerprint");
+
+  // The agent adds a prose reply after the question; the directory's user message does not move.
+  pages.set("agent-a", tail([
+    assistantRow(TWO, askedAt),
+    assistantRow("Still thinking about it.", askedAt + 30_000),
+  ]));
+  const second = await scan();
+  assert.equal(second.rows.length, 1);
+  const secondRow = second.rows[0];
+  assert.equal(secondRow.askedAt, firstRow.askedAt, "the wait still starts at the asking reply");
+  assert.equal(secondRow.replyFingerprint, firstRow.replyFingerprint, "the later prose reply leaves the fingerprint unchanged");
+  assert.equal(rules.questionReplyStillWaiting({
+    replyFingerprint: firstRow.replyFingerprint,
+    askedAt: firstRow.askedAt,
+    lastUserMessageAt: firstRow.lastUserMessageAt,
+  }, secondRow), true, "the same waiting reply is still recognised as waiting");
+  const seen = new Set([rules.questionNotificationKey(firstRow)]);
+  assert.equal(rules.selectNewQuestionRows([secondRow], { seen, dismissed: [] }).length, 0,
+    "the same identity is not selected as a new notification");
+  assert.equal(rules.selectNewQuestionRows([secondRow], { seen: new Set(), dismissed: [] }).length, 1,
+    "the selector is not empty when the identity is unseen");
+  const queue = await scan({ queue: true });
+  assert.equal(queue.rows[0].replyText, TWO, "the queue row carries the asking reply's text, not the later prose");
+
+  const { instance, sent } = service(paseo, { now: when.now, startedAt: START, stateFile: file });
+  when.set(START + 10 * MINUTE);
+  pages.set("agent-a", tail([assistantRow(TWO, askedAt)]));
+  assert.equal((await instance.runOnce()).status, "sent");
+  assert.equal(sent.length, 1);
+  await instance.flushState();
+  const before = JSON.parse(fs.readFileSync(file, "utf8")).replies.find(item => item.agentId === "agent-a");
+  assert.equal(before.replyFingerprint, "92854236");
+  assert.equal(typeof before.notifiedAt, "number", "the first notification starts the reminder clock");
+
+  pages.set("agent-a", tail([
+    assistantRow(TWO, askedAt),
+    assistantRow("Still thinking about it.", askedAt + 30_000),
+  ]));
+  when.advance(MINUTE);
+  const again = await instance.runOnce({ freshDirectory: true });
+  assert.notEqual(again.status, "sent");
+  assert.equal(sent.length, 1, "the prose reply does not send a second notification");
+  await instance.flushState();
+  const after = JSON.parse(fs.readFileSync(file, "utf8")).replies.find(item => item.agentId === "agent-a");
+  assert.equal(after.replyFingerprint, before.replyFingerprint);
+  assert.equal(after.lastUserMessageAt, before.lastUserMessageAt);
+  assert.equal(after.notifiedAt, before.notifiedAt, "the reminder clock is not reset");
+});
+
 test("rule 1: a human message after the reply means the person answered", async () => {
   const when = clock(START + 10 * MINUTE);
   const pages = new Map([["agent-a", tail([

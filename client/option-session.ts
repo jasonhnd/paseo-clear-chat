@@ -1434,6 +1434,7 @@ const replyTimes = new Map<string, Set<number>>();
 const answerCardTimes = new Map<string, Set<number>>();
 const snapshots = new Map<string, Map<number, OptionSession>>();
 const listeners = new Set<() => void>();
+const answerConfirmedListeners = new Set<(agentId: string, at: number) => void>();
 let sender: { send: Sender; registerOutcome: OutcomeRegistration; agent?: (id: string) => PaseoAgentHandle } | null = null;
 const composerAgents = new Map<string, PaseoAgentHandle>();
 const composerStatuses = new Map<string, string>();
@@ -1562,12 +1563,63 @@ export function subscribeOptionSession(listener: () => void): () => void {
   return () => { listeners.delete(listener); };
 }
 
+/**
+ * Notified when a card's own send is confirmed, with the conversation and the reply time
+ * of the card. Count surfaces use it to recheck that one conversation at once.
+ */
+export function subscribeAnswerConfirmed(listener: (agentId: string, at: number) => void): () => void {
+  answerConfirmedListeners.add(listener);
+  return () => { answerConfirmedListeners.delete(listener); };
+}
+
+function notifyAnswerConfirmed(agentId: string, at: number): void {
+  for (const listener of [...answerConfirmedListeners]) {
+    try { listener(agentId, at); } catch { /* One subscriber must not block the rest. */ }
+  }
+}
+
 export function getOptionSessionAgents(): string[] { return [...snapshots.keys()]; }
 
-export function getOptionSession(agentId: string, at = replies.get(agentId)): OptionSession | null {
+/** The reply time of the newest reply that carried an answer card, or null. */
+function latestAnswerCardReplyAt(agentId: string): number | null {
+  let latest: number | null = null;
+  for (const time of answerCardTimes.get(agentId) ?? []) {
+    if (latest === null || time > latest) latest = time;
+  }
+  return latest;
+}
+
+/** A published user message after this reply means the reader has spoken since. */
+function userMessageAfter(agentId: string, at: number): boolean {
+  for (const time of messages.get(agentId)?.keys() ?? []) {
+    if (time > at) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether this reply is the one whose card the conversation is currently waiting on. The
+ * newest assistant reply always is. When one or more later replies carry no card (prose),
+ * the newest card-bearing reply stays current while the reader has not written since; once
+ * the reader writes, the walk back stops so an old card never returns.
+ */
+export function isCurrentAnswerReply(agentId: string, at: number): boolean {
+  if (at === replies.get(agentId)) return true;
+  return latestAnswerCardReplyAt(agentId) === at && !userMessageAfter(agentId, at);
+}
+
+/** The reply time a default card lookup should read: the latest reply, or the waiting card behind it. */
+function currentSessionAt(agentId: string): number | undefined {
+  const latestReply = replies.get(agentId);
+  const latestCard = latestAnswerCardReplyAt(agentId);
+  if (latestCard !== null && latestCard !== latestReply && !userMessageAfter(agentId, latestCard)) return latestCard;
+  return latestReply;
+}
+
+export function getOptionSession(agentId: string, at = currentSessionAt(agentId)): OptionSession | null {
   if (at === undefined) return null;
   const session = snapshots.get(agentId)?.get(at);
-  return session && !session.superseded && (at === replies.get(agentId) || session.readOnly || session.sendState === "queued" || session.postSend) ? session : null;
+  return session && !session.superseded && (isCurrentAnswerReply(agentId, at) || session.readOnly || session.sendState === "queued" || session.postSend) ? session : null;
 }
 
 function sessionForOperation(agentId: string, at?: number): OptionSession | null {
@@ -1823,6 +1875,7 @@ function reconcileAnswers(agentId: string): boolean {
         clearSendCheckTimer(agentId, at);
         dispatchedCardSends.delete(sendHoldKey(agentId, at));
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? echo.time, echo.time));
+        notifyAnswerConfirmed(agentId, at);
         confirmedSend = true;
         changed = true;
       }
@@ -1895,6 +1948,7 @@ function reconcileAnswers(agentId: string): boolean {
         ? undefined : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
       if (match && session.sentText !== undefined) {
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match.time, match.time));
+        notifyAnswerConfirmed(agentId, at);
         confirmedSend = true;
         changed = true;
       }
@@ -1917,6 +1971,7 @@ function reconcileAnswers(agentId: string): boolean {
         : legacy ? { time: legacy[0], text: legacy[1] } : null;
       if (match) {
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match.time, match.time));
+        notifyAnswerConfirmed(agentId, at);
         confirmedSend = true;
         changed = true;
         continue;
@@ -3011,6 +3066,8 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
   }
   const settled = sentSession(agentId, current, text, sentAt, answerAt, lateNotice);
   snapshots.get(agentId)!.set(at, settled);
+  // An echo that arrived before the send call returned already announced this card.
+  if (current.sendState !== "sent") notifyAnswerConfirmed(agentId, at);
   clearedDraftChoices.delete(answerDraftKey(agentId, at));
   editedMultiSwitches.delete(answerDraftKey(agentId, at));
   // Note edit stamps stay until the write that carries them lands: the sent record's
