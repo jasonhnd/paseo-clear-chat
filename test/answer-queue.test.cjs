@@ -172,7 +172,7 @@ function queueFocusProbe(q, document = { visibilityState: "visible", activeEleme
   const focused = [];
   const attach = (tree, title, visibility = {}) => {
     const card = q.one("option-card", tree);
-    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send|stopped-confirm-send|limit-send-anyway)$/.test(node.props.testID ?? "")).map(({ props }) => {
+    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send|stopped-confirm-send|limit-(trim|send-anyway|confirm|cancel))$/.test(node.props.testID ?? "")).map(({ props }) => {
       const id = props.testID;
       const element = {
         getAttribute: name => name === "data-testid" ? id : null,
@@ -619,7 +619,7 @@ test("an over-cap answer on a stopped agent clears both gates and keeps the same
   assert.deepEqual(q.sends, [["amber", "1A,B,C"]], "the confirmed text is exactly what the card held");
 });
 
-test("the stopped confirmation hands keyboard focus to its own Send anyway", async t => {
+test("the stopped confirmation hands keyboard focus to its own Send anyway, then to Keep only", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const q = fixture(t, { compact: false, platform: "web", agents: { amber: { status: "error" } }, reply: cappedMulti });
   q.state.rows = [{ ...amber, status: "error" }, blue];
@@ -637,10 +637,12 @@ test("the stopped confirmation hands keyboard focus to its own Send anyway", asy
   t.mock.timers.tick(0);
   assert.deepEqual(probe.focused.map(([, id]) => id), ["option-stopped-confirm-send"]);
   probe.focused.length = 0;
-  q.press("option-stopped-confirm-send");
+  const stoppedSend = q.one("option-stopped-confirm-send");
+  assert.ok(stoppedSend);
+  stoppedSend.props.onPress({ nativeEvent: { key: "Enter" } });
   probe.attach(await q.settle(), amber.title);
   t.mock.timers.tick(0);
-  assert.deepEqual(probe.focused.map(([, id]) => id), ["option-limit-send-anyway"]);
+  assert.deepEqual(probe.focused.map(([, id]) => id), ["option-limit-trim"]);
 });
 
 test("a refreshed replacement at the same timestamp gets a fresh card, not the old selections", async t => {
