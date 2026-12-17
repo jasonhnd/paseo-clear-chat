@@ -171,6 +171,51 @@ test("an unchecked conversation stays in the list after its answer is confirmed"
   assert.deepEqual(rows.map(row => row.agentId), ["a", "b"]);
 });
 
+test("an echo that confirms the card before send returns does not flash its row back", async t => {
+  const rowA = ROW("a", 1000);
+  const rowB = ROW("b", 2000);
+  let releaseRecheck;
+  const recheckGate = new Promise(resolve => { releaseRecheck = resolve; });
+  const f = await fixture(t, async input => {
+    if (input?.recheckAgentIds) return recheckGate;
+    return ANSWER([rowA, rowB]);
+  });
+  let releaseSender;
+  const senderGate = new Promise(resolve => { releaseSender = resolve; });
+  let enterSender;
+  const senderEntered = new Promise(resolve => { enterSender = resolve; });
+  let observedRows;
+  f.s.publishAssistantReply("a", { at: 1000, text: reply });
+  f.s.choose("a", 0, "A", 1000);
+  f.s.setOptionSender(async (agentId, text) => {
+    f.s.publishUserMessage(agentId, 1500, text);
+    observedRows = f.badges.countableUnansweredRows(f.badges.activeUnansweredBadgeSnapshot().rows)
+      .map(row => row.agentId);
+    enterSender();
+    await senderGate;
+  });
+  const sending = f.s.sendAnswer("a", 1000);
+  await senderEntered;
+  assert.equal(f.s.getOptionSessionAt("a", 1000).sendState, "sent",
+    "the echo has already confirmed the card before send calls return");
+  assert.deepEqual(observedRows, ["b"],
+    "the confirmed row stays hidden when the echo re-renders the surfaces");
+  assert.deepEqual(f.calls, [undefined, { recheckAgentIds: ["a"] }],
+    "the echo confirmation starts one targeted recheck at once");
+  releaseSender();
+  await sending;
+  assert.deepEqual(f.calls, [undefined, { recheckAgentIds: ["a"] }],
+    "settleSent does not recheck the same card twice");
+  assert.deepEqual(
+    f.badges.countableUnansweredRows(f.badges.activeUnansweredBadgeSnapshot().rows).map(row => row.agentId),
+    ["b"],
+    "the row does not flash back when send returns",
+  );
+  releaseRecheck(ANSWER([rowB], { checkedConversations: ["a"], listedConversations: ["a"] }));
+  await f.badges.activeUnansweredBadgeStore().idle();
+  assert.deepEqual(visible(f.badges).rows.map(row => row.agentId), ["b"]);
+});
+
 test("the block's own feed rechecks its conversation when an answer is confirmed", async t => {
   const h = createToolHarness("web", {
     locale: "en",
@@ -221,6 +266,60 @@ test("the block's own feed rechecks its conversation when an answer is confirmed
   assert.deepEqual(published.at(-1).rows.map(row => row.agentId), ["b"],
     "the feed drops the answered conversation without waiting for the next poll");
   assert.equal(published.at(-1).stale, false);
+});
+
+test("the block's own feed ignores a recheck answer older than the one it already holds", async t => {
+  const h = createToolHarness("web", {
+    locale: "en",
+    width: 1280,
+    agents: { a: { status: "idle" }, b: { status: "idle" } },
+    preferences: { showAnswerCard: true, sendHold: true },
+  });
+  const s = h.load("client/option-session.ts");
+  const feedModule = h.load("client/my-messages-unanswered-feed.ts");
+  const clock = h.load("client/my-messages-clock.ts");
+  clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
+  const rowA = ROW("a", 1000);
+  const rowB = ROW("b", 2000);
+  const calls = [];
+  const feed = feedModule.createMyMessagesUnansweredFeed(async input => {
+    calls.push(input);
+    if (input?.recheckAgentIds) {
+      return {
+        status: "ready",
+        snapshot: ANSWER([], {
+          generatedAt: 500,
+          checkedConversations: ["a"],
+          listedConversations: ["a"],
+        }),
+      };
+    }
+    return { status: "ready", snapshot: ANSWER([rowA, rowB], { generatedAt: 2000 }) };
+  });
+  const published = [];
+  const session = feed.mount({ publish: snapshot => published.push(snapshot) });
+  t.after(() => {
+    session.stop();
+    clock.setMyMessagesTimers(null);
+    s.abortSendHolds();
+    s.setOptionSender(null);
+    h.unmount();
+    h.dispose();
+  });
+  await session.ready;
+  assert.deepEqual(published.at(-1).rows.map(row => row.agentId), ["a", "b"]);
+
+  s.publishAssistantReply("a", { at: 1000, text: reply });
+  s.choose("a", 0, "A", 1000);
+  s.setOptionSender(async () => {});
+  assert.equal(s.startSendHold("a", 1000, 60_000), true);
+  await s.sendHeldAnswer("a", 1000);
+  assert.deepEqual(calls, [undefined, { recheckAgentIds: ["a"] }]);
+  await new Promise(resolve => setImmediate(resolve));
+  const last = published.at(-1);
+  assert.deepEqual(last.rows.map(row => row.agentId), ["a", "b"],
+    "a recheck answer older than the held answer must not delete the row");
+  assert.equal(last.stale, true);
 });
 
 test("an older recheck answer leaves the row visible instead of stuck hidden", async t => {

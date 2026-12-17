@@ -144,7 +144,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       }
 
       let lastReady: UnansweredSnapshot | null = null;
-      let lastRecheckAt: number | undefined;
+      let lastAnswerAt: number | undefined;
       let fullRefreshFailed = false;
       let inFlight: Promise<void> | undefined;
       let pollQueued = false;
@@ -175,12 +175,18 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
           } : undefined);
           if (recheckAgentIds && lastReady) {
             if (answer.status !== "ready" || answer.snapshot.unsupported) throw new Error("Question recheck is unavailable");
-            const merged = mergeUnansweredRecheck(lastReady, answer.snapshot, recheckAgentIds);
-            lastRecheckAt = answer.snapshot.generatedAt ?? lastRecheckAt;
-            lastReady = { ...lastReady, ...merged };
-            next = { ...lastReady, stale: fullRefreshFailed };
-          } else if (answer.status === "ready" && lastRecheckAt !== undefined
-            && answer.snapshot.generatedAt !== undefined && answer.snapshot.generatedAt < lastRecheckAt) {
+            const stamp = answer.snapshot.generatedAt;
+            if (stamp !== undefined && lastAnswerAt !== undefined && stamp < lastAnswerAt) {
+              // A late or reused recheck must not delete a row; keep the held rows and say stale.
+              next = { ...lastReady, stale: true };
+            } else {
+              const merged = mergeUnansweredRecheck(lastReady, answer.snapshot, recheckAgentIds);
+              if (stamp !== undefined) lastAnswerAt = stamp;
+              lastReady = { ...lastReady, ...merged };
+              next = { ...lastReady, stale: fullRefreshFailed };
+            }
+          } else if (answer.status === "ready" && lastAnswerAt !== undefined
+            && answer.snapshot.generatedAt !== undefined && answer.snapshot.generatedAt < lastAnswerAt) {
             // A reused full answer may predate the targeted updates this page already holds.
             schedule(Date.now() - startedAt);
             return;
@@ -198,6 +204,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
               stale: false,
             };
             lastReady = next;
+            if (answer.snapshot.generatedAt !== undefined) lastAnswerAt = answer.snapshot.generatedAt;
           } else if (answer.status === "unsupported") {
             next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
           } else {
