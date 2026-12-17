@@ -38,14 +38,17 @@ import { rememberPaseo } from "./paseo-handle";
  * host side of them. It reads the same conversation directory the history reader walks,
  * keeps the conversations whose latest activity is inside the seven-day window, and reads
  * exactly one latest timeline page per candidate. No older page is ever fetched: a question
- * is only waiting when its reply is the last thing on that page and nothing the person
- * wrote follows it, and both facts live on the latest page.
+ * is waiting when its asking reply is on that page, nothing the person wrote follows it, and
+ * later prose replies do not hide it. The waiting row's identity hashes the asking reply's
+ * own text (`at === reply.at`), never the page's last text, so a later prose reply leaves
+ * the notification identity, reminder clock and snooze identity unchanged.
  *
  * The cache keeps the last answer per conversation keyed by the page fingerprint - the last
- * row's host identity and timestamp, the page's row count and the host timeline epoch - the
- * same key the timeline search cache uses. An unchanged fingerprint reuses the answer and
- * does not parse the reply again; any other change recomputes it. The cache is bounded and
- * process-wide, like the search cache, and does not outlive the plugin.
+ * row's host identity and timestamp, the page's row count, the host timeline epoch and the
+ * hash of the page's last assistant text - the same key the timeline search cache uses. An
+ * unchanged fingerprint reuses the answer and does not parse the reply again; any other
+ * change recomputes it. The cache is bounded and process-wide, like the search cache, and
+ * does not outlive the plugin.
  */
 
 type Agents = PaseoApi["agents"];
@@ -75,7 +78,7 @@ interface Fingerprint {
   count: number;
   /** Host timeline epoch when the host provides one; a change invalidates the entry. */
   epoch: string | null;
-  /** Hash of the last agent reply's text; an in-place rewrite invalidates the entry. */
+  /** Hash of the page's last assistant text; an in-place rewrite invalidates the entry. */
   replyHash: string | null;
 }
 
@@ -194,8 +197,9 @@ let answerCache = new WeakMap<PaseoApi, { at: number; generatedAt: number; resul
 interface Loaded {
   /** The question set at the end of the page, or null when the reply is not waiting. */
   reply: ReturnType<typeof unansweredQuestionIn>;
-  /** Hash of the reply text that asked; identifies the reply with its instant. */
+  /** Hash of the asking reply's own text; identifies the reply with its instant. */
   replyFingerprint: string | null;
+  /** The asking reply's own text, for the queue row. */
   replyText?: string;
   /** The page was read and the answer is trustworthy for this poll. */
   checked: boolean;
@@ -343,9 +347,9 @@ function entryAt(entry: PageEntry): number {
 }
 
 /**
- * Hash of the reply text that asked. The notifier pairs it with the conversation and the
- * directory's last user message (rule 4); the page's own timestamps and row split are not
- * part of the identity, because an ACP replay rewrites them.
+ * Cache fingerprint of one page: the last row's host identity, timestamp, row count, epoch
+ * and the page's last assistant text hash, so an in-place rewrite of the last text is parsed
+ * again. The waiting row's own identity is hashed separately from the asking reply's text.
  */
 function pageFingerprint(page: Page, replyText: string | null): Fingerprint {
   const epoch = typeof page.epoch === "string" && page.epoch.length > 0 ? page.epoch : null;
@@ -362,13 +366,25 @@ function pageFingerprint(page: Page, replyText: string | null): Fingerprint {
   };
 }
 
-/** The last assistant text on the page, ignoring host envelopes and host error notices. */
+/**
+ * The last assistant text on the page, ignoring host envelopes and host error notices. This
+ * keys the page cache; the waiting row's identity uses the asking reply's own text below.
+ */
 function lastAssistantText(page: Page): string | null {
   for (let index = page.entries.length - 1; index >= 0; index -= 1) {
     const item = page.entries[index]!.item;
     if (item.type !== "assistant_message" || typeof item.text !== "string") continue;
     if (isHostAssistantNotice(item.text)) continue;
     return item.text;
+  }
+  return null;
+}
+
+/** The asking reply's own text: the assistant row whose instant matches `at`. */
+function askingReplyText(entries: readonly ReturnType<typeof unansweredTimelineEntry>[], at: number): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (entry.kind === "assistant" && entry.at === at && typeof entry.text === "string") return entry.text;
   }
   return null;
 }
@@ -448,7 +464,13 @@ async function loadConversation(
       // Re-insert so the bounded eviction drops the least recently used conversation.
       cache.delete(conversation.id);
       cache.set(conversation.id, cached);
-      return { reply: cached.reply, replyFingerprint: cached.fingerprint.replyHash, replyText: replyText ?? undefined, checked: true };
+      const askedText = cached.reply ? askingReplyText(entries, cached.reply.at) : replyText;
+      return {
+        reply: cached.reply,
+        replyFingerprint: askedText === null ? cached.fingerprint.replyHash : textHash(askedText),
+        replyText: askedText ?? undefined,
+        checked: true,
+      };
     }
   }
   computed += 1;
@@ -460,7 +482,13 @@ async function loadConversation(
     return unchecked;
   }
   if (useCache && !readState.abandoned) cachePut(conversation.id, { fingerprint, reply });
-  return { reply, replyFingerprint: fingerprint.replyHash, replyText: replyText ?? undefined, checked: true };
+  const askedText = reply ? askingReplyText(entries, reply.at) : replyText;
+  return {
+    reply,
+    replyFingerprint: askedText === null ? fingerprint.replyHash : textHash(askedText),
+    replyText: askedText ?? undefined,
+    checked: true,
+  };
 }
 
 /**
