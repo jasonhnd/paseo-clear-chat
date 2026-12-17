@@ -234,7 +234,7 @@
     "sendReviewPartialNoteMany": "先发已答 — {{count}} 题未答",
     "multiple": "多选",
     "multiLimit": "最多选 {{count}} 项",
-    "multiLimitHint": "最多选 {{count}} 项，先取消一个再选。",
+    "multiLimitHint": "最多选 {{count}} 项。再多选会在发送前确认。",
     "multiLimitTrimmed": "已按上限保留前 {{count}} 项。",
     "multiLimitOver": "题面说最多 {{count}} 项，现在选了 {{chosen}} 项。",
     "multiLimitTrimAction": "只保留 {{count}} 项",
