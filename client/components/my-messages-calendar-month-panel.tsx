@@ -1,5 +1,5 @@
 import React from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import type { ConversationMonthCount, MonthSummary } from "../my-messages-calendar";
 import { formatMonthDay } from "../my-messages-calendar-labels";
 import type { Translate } from "../translation";
@@ -101,8 +101,8 @@ export function MonthPanel({
     },
   ];
   const top = conversations;
-  // Larger labels need more vertical room than the compact ranking strip allows.
-  const wrapRanking = compact && tokens.textScale > 1;
+  // The compact ranking wraps at every text scale, so a narrow screen never scrolls sideways.
+  const wrapRanking = compact;
 
   const row = (entry: ConversationMonthCount) => {
     const selected = entry.agentId === filterAgentId;
@@ -129,7 +129,7 @@ export function MonthPanel({
           borderColor: selected ? tokens.accent : "transparent",
           backgroundColor: selected ? tokens.surface2 : "transparent",
           minHeight: wrapRanking ? 44 : undefined,
-          maxWidth: wrapRanking ? "100%" : compact ? 220 : undefined,
+          maxWidth: wrapRanking ? "100%" : undefined,
         }}
       >
         <Text style={{ ...body, fontSize: tokens.fs(13), flexShrink: 1 }} numberOfLines={1}>{title}</Text>
@@ -213,10 +213,6 @@ export function MonthPanel({
       {top.length > 0 ? (
         wrapRanking ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{top.map(row)}</View>
-        ) : compact ? (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 34 }}>
-            <View style={{ flexDirection: "row", gap: 6 }}>{top.map(row)}</View>
-          </ScrollView>
         ) : (
           <View style={{ gap: 1 }}>{top.map(row)}</View>
         )

@@ -433,6 +433,53 @@ test("compact: the panel sits between the month and the message list", async t =
   assert.match(h.text(all(view, "my-messages-screen-row")[0]), /alpha today/);
 });
 
+test("narrow: the ranking wraps at the normal text scale while the wide column keeps its stack", async t => {
+  const conversations = Array.from({ length: 5 }, (_, i) => monthCount(
+    `agent-${i}`, `A long conversation title for the monthly ranking ${i}`, 30 - i, 0,
+  ));
+  const directory = conversations.map((entry, i) => agent(entry.agentId, entry.title, at(0, 10 - i)));
+  const history = historyFor(daysResult({ [dayKey(0)]: 140 }, { conversationMonths: conversations }), {
+    [dayKey(0)]: dayResult(conversations.map((entry, i) => ({
+      agentId: entry.agentId, at: at(0, 9 - i), text: `${entry.title} today`,
+    }))),
+  });
+  const narrow = fixture(t, { historyRpc: history, compact: true, width: 360, directory });
+  const wide = fixture(t, { historyRpc: history, directory });
+  narrow.draw();
+  wide.draw();
+  await flush();
+  const narrowView = narrow.draw();
+  const wideView = wide.draw();
+
+  // 360 px narrow screen at the default text scale: all five wrap, nothing scrolls sideways.
+  assert.equal(narrow.h.nodes(narrowView, node => node.props.horizontal === true).length, 0,
+    "the narrow ranking has no horizontal scroller at the default text scale");
+  const narrowWrap = pathTo(narrowView, "my-messages-calendar-top-conversation").at(-2).props.style;
+  assert.equal(narrowWrap.flexDirection, "row");
+  assert.equal(narrowWrap.flexWrap, "wrap");
+  const narrowRows = narrow.all(narrowView, "my-messages-calendar-top-conversation");
+  assert.equal(narrowRows.length, 5);
+  assert.ok(narrowRows.every(node => node.props.style.maxWidth === "100%" && node.props.style.minHeight >= 44),
+    "each wrapped row takes the full width and keeps a 44 px target");
+
+  // Each wrapped row still filters the day list.
+  narrowRows[1].props.onPress();
+  const filtered = narrow.draw();
+  assert.equal(narrow.all(filtered, "my-messages-calendar-filter").length, 1);
+  assert.equal(narrow.all(filtered, "my-messages-screen-row").length, 1);
+  assert.match(narrow.h.text(narrow.one(filtered, "my-messages-screen-row")), /ranking 1 today/);
+
+  // Wide screen: the same ranking stays a vertical stack, untouched.
+  assert.equal(wide.h.nodes(wideView, node => node.props.horizontal === true).length, 0);
+  const wideStack = pathTo(wideView, "my-messages-calendar-top-conversation").at(-2).props.style;
+  assert.equal(wideStack.flexWrap, undefined);
+  assert.equal(wideStack.gap, 1);
+  const wideRows = wide.all(wideView, "my-messages-calendar-top-conversation");
+  assert.equal(wideRows.length, 5);
+  assert.ok(wideRows.every(node => node.props.style.maxWidth === undefined && node.props.style.minHeight === undefined),
+    "wide rows keep their original sizing");
+});
+
 test("the 390 px extra-large calendar keeps seven columns and wraps the monthly ranking", async t => {
   const conversations = Array.from({ length: 5 }, (_, i) => monthCount(
     `agent-${i}`, `A long conversation title for the monthly ranking ${i}`, 30 - i, 0,
@@ -447,8 +494,8 @@ test("the 390 px extra-large calendar keeps seven columns and wraps the monthly 
   const standard = normal.draw();
   assert.equal(large.h.dimensions.width, 390);
   assert.equal(large.h.nodes(view, node => node.props.horizontal === true).length, 0);
-  assert.equal(normal.h.nodes(standard, node => node.props.horizontal === true).length, 1,
-    "the default compact ranking still uses its original strip");
+  assert.equal(normal.h.nodes(standard, node => node.props.horizontal === true).length, 0,
+    "the default compact ranking wraps instead of using its old horizontal strip");
 
   const day = (fixture, tree) => fixture.h.nodes(tree, node => node.props.testID === "my-messages-calendar-cell"
     && node.props.accessibilityState?.selected)[0];
