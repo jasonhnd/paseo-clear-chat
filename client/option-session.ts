@@ -1564,10 +1564,46 @@ export function subscribeOptionSession(listener: () => void): () => void {
 
 export function getOptionSessionAgents(): string[] { return [...snapshots.keys()]; }
 
-export function getOptionSession(agentId: string, at = replies.get(agentId)): OptionSession | null {
+/** The reply time of the newest reply that carried an answer card, or null. */
+function latestAnswerCardReplyAt(agentId: string): number | null {
+  let latest: number | null = null;
+  for (const time of answerCardTimes.get(agentId) ?? []) {
+    if (latest === null || time > latest) latest = time;
+  }
+  return latest;
+}
+
+/** A published user message after this reply means the reader has spoken since. */
+function userMessageAfter(agentId: string, at: number): boolean {
+  for (const time of messages.get(agentId)?.keys() ?? []) {
+    if (time > at) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether this reply is the one whose card the conversation is currently waiting on. The
+ * newest assistant reply always is. When one or more later replies carry no card (prose),
+ * the newest card-bearing reply stays current while the reader has not written since; once
+ * the reader writes, the walk back stops so an old card never returns.
+ */
+export function isCurrentAnswerReply(agentId: string, at: number): boolean {
+  if (at === replies.get(agentId)) return true;
+  return latestAnswerCardReplyAt(agentId) === at && !userMessageAfter(agentId, at);
+}
+
+/** The reply time a default card lookup should read: the latest reply, or the waiting card behind it. */
+function currentSessionAt(agentId: string): number | undefined {
+  const latestReply = replies.get(agentId);
+  const latestCard = latestAnswerCardReplyAt(agentId);
+  if (latestCard !== null && latestCard !== latestReply && !userMessageAfter(agentId, latestCard)) return latestCard;
+  return latestReply;
+}
+
+export function getOptionSession(agentId: string, at = currentSessionAt(agentId)): OptionSession | null {
   if (at === undefined) return null;
   const session = snapshots.get(agentId)?.get(at);
-  return session && !session.superseded && (at === replies.get(agentId) || session.readOnly || session.sendState === "queued" || session.postSend) ? session : null;
+  return session && !session.superseded && (isCurrentAnswerReply(agentId, at) || session.readOnly || session.sendState === "queued" || session.postSend) ? session : null;
 }
 
 function sessionForOperation(agentId: string, at?: number): OptionSession | null {

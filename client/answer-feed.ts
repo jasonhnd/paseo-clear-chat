@@ -5,6 +5,7 @@ import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
 import { buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
 import {
   hasNewerAnswerCard,
+  isCurrentAnswerReply,
   latestAssistantReplyAt,
   listOptionSessions,
   noteTimelineWindow,
@@ -115,6 +116,9 @@ export function currentAnswerCard(agentId: string): AnswerCardSummary | null {
     // reachable: the composer button is the only way back to the card. A card that a
     // newer answer card replaced is ended and stays off the button.
     if (session.readOnly && !(session.followupStatus === "waiting" && !hasNewerAnswerCard(agentId, session.at))) continue;
+    // A card behind a newer card or after the reader has spoken is not current. Resumed
+    // cards and queued answers keep their own reachability rules.
+    if (!session.readOnly && !session.resumed && session.sendState !== "queued" && !isCurrentAnswerReply(agentId, session.at)) continue;
     // Keep a queued answer reachable for withdrawal even if another reply arrives.
     if (!best || (session.hostQueue && !best.hostQueue)
       || (!!session.hostQueue === !!best.hostQueue && session.at > best.at)) best = session;

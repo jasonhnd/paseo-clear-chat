@@ -377,7 +377,8 @@ test("the current card reports how many questions are answered while it is still
   agent.state.recent = [entry("assistant_message", "Ordinary reply", 50, "t2")];
   agent.handle.emit({ type: "turn_completed", provider: "mock" });
   await settle();
-  assert.equal(session.getOptionSession("a"), null);
+  assert.equal(session.getOptionSession("a")?.at, 10, "a prose reply leaves the waiting card current");
+  assert.equal(session.getOptionSession("a")?.readOnly, false);
   assert.equal(feed.currentAnswerCard("a").at, 10);
   assert.equal(h.text(h.draw({ type: Probe, props: {} })), "2/1");
 });
