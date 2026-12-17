@@ -4,10 +4,12 @@ import type { HistoryUnansweredState } from "./history-source";
 import { currentTimers } from "./my-messages-clock";
 import {
   activeUnansweredBadgeStore,
+  holdConfirmedSend,
   mergeUnansweredRecheck,
   uncheckedRecheckIds,
   type UnansweredBadgeSnapshot,
 } from "./unanswered-badges";
+import { subscribeAnswerConfirmed } from "./option-session";
 
 /**
  * The "Unanswered questions" block's data loop.
@@ -76,6 +78,7 @@ type Request = (input?: UnansweredQuestionsInput) => Promise<HistoryUnansweredSt
 interface Session {
   stopped: boolean;
   timer: unknown;
+  cleanup?: () => void;
 }
 
 export function createMyMessagesUnansweredFeed(request: Request | null) {
@@ -89,6 +92,8 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       currentTimers().clear(session.timer);
       session.timer = null;
     }
+    session.cleanup?.();
+    session.cleanup = undefined;
   }
 
   return {
@@ -159,7 +164,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         }, wait);
       };
 
-      const read = async (fresh: boolean, recheckAgentIds?: string[]): Promise<void> => {
+      const read = async (fresh: boolean, recheckAgentIds?: string[], releaseHold?: () => void): Promise<void> => {
         if (session.stopped) return;
         const startedAt = Date.now();
         let next: UnansweredSnapshot;
@@ -202,6 +207,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
           next = { status: "error", rows: [], unchecked: [], directoryPartial: false, stale: false };
         }
         if (session.stopped) return;
+        releaseHold?.();
         if (!recheckAgentIds) fullRefreshFailed = next.status === "error";
         // A failed refresh keeps the last good rows but marks them stale, so the block can say
         // it may not be current; the next tick retries.
@@ -213,7 +219,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         if (!recheckAgentIds) schedule(Date.now() - startedAt);
       };
 
-      const run = (fresh = false, recheckAgentIds?: string[]): Promise<void> => {
+      const run = (fresh = false, recheckAgentIds?: string[], releaseHold?: () => void): Promise<void> => {
         if (session.stopped) return Promise.resolve();
         if (inFlight) {
           freshQueued ||= fresh;
@@ -223,7 +229,7 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
           if (session.timer !== null) currentTimers().clear(session.timer);
           session.timer = null;
         }
-        const next = read(fresh, recheckAgentIds).finally(() => {
+        const next = read(fresh, recheckAgentIds, releaseHold).finally(() => {
           inFlight = undefined;
           settleReady();
           if (freshQueued || pollQueued) {
@@ -245,6 +251,41 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       };
       refreshActive = refresh;
       recheckActive = recheck;
+
+      // A confirmed answer rechecks only its own conversation, at once. Keep its row
+      // hidden until that recheck settles so the count neither waits a minute nor flashes
+      // back; a failed recheck publishes stale with the row still in place.
+      const heldReleases = new Set<() => void>();
+      const recheckConfirmed = (agentId: string, at: number): void => {
+        if (session.stopped) return;
+        const releaseHold = holdConfirmedSend(agentId, at);
+        let released = false;
+        const release = (): void => {
+          if (released) return;
+          released = true;
+          heldReleases.delete(release);
+          releaseHold();
+        };
+        heldReleases.add(release);
+        void (async () => {
+          try {
+            while (inFlight) await inFlight;
+            if (session.stopped || !lastReady) return;
+            const known = lastReady.rows.some(row => row.agentId === agentId)
+              || lastReady.unchecked.some(row => row.agentId === agentId);
+            if (!known) return;
+            await run(false, [agentId], release);
+          } finally {
+            release();
+          }
+        })();
+      };
+      const stopConfirmed = subscribeAnswerConfirmed(recheckConfirmed);
+      session.cleanup = () => {
+        stopConfirmed();
+        for (const release of [...heldReleases]) release();
+        heldReleases.clear();
+      };
 
       // The block is hidden while this empty reading snapshot is published.
       input.publish(emptyUnansweredSnapshot());
