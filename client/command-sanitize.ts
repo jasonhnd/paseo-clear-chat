@@ -155,9 +155,116 @@ const isSshCommandWord = (word: string): boolean =>
   word.slice(word.lastIndexOf("/") + 1).toLowerCase() === "ssh";
 const isSshArgumentOption = (word: string): boolean => SSH_ARGUMENT_OPTION.has(word);
 // Wrappers that do not take command position, so `sudo ssh` / `env ssh` / `time ssh` still count.
+// Their own options are skipped (case-sensitive). Unknown options end the wrapper.
+// 0 = flag, 1 = the next word is the value, 2 = `--` ends options, null = not an option.
 const COMMAND_PREFIX = new Set(["sudo", "env", "time", "command", "nohup", "nice", "exec"]);
 const isCommandPrefix = (word: string): boolean =>
   COMMAND_PREFIX.has(word.slice(word.lastIndexOf("/") + 1).toLowerCase());
+const prefixBasename = (word: string): string => word.slice(word.lastIndexOf("/") + 1).toLowerCase();
+interface PrefixOptSpec {
+  flags: string;
+  values: string;
+  longFlags: ReadonlySet<string>;
+  longValues: ReadonlySet<string>;
+  bareDash: boolean;
+  doubleDash: boolean;
+  zero: boolean;
+}
+const PREFIX_OPT: Record<string, PrefixOptSpec> = {
+  // sudo 1.9.18, sudo(8): -C -D -g -h -p -R -T -U -u take a value; -- ends options.
+  sudo: {
+    flags: "ABbEHiKklNnPSsVv",
+    values: "CDghpRTUu",
+    longFlags: new Set(["askpass", "bell", "background", "preserve-env", "edit", "set-home", "help", "login", "remove-timestamp", "reset-timestamp", "list", "no-update", "non-interactive", "preserve-groups", "stdin", "shell", "version", "validate"]),
+    longValues: new Set(["close-from", "chdir", "group", "host", "prompt", "chroot", "command-timeout", "other-user", "user"]),
+    bareDash: false,
+    doubleDash: true,
+    zero: false,
+  },
+  // GNU env (coreutils 9.12), env(1): -a -u -C -S take a value; a bare - is -i.
+  env: {
+    flags: "iv",
+    values: "auCS",
+    longFlags: new Set(["ignore-environment", "null", "debug", "list-signal-handling", "help", "version", "block-signal", "default-signal", "ignore-signal"]),
+    longValues: new Set(["argv0", "unset", "chdir", "split-string", "env0-from"]),
+    bareDash: true,
+    doubleDash: false,
+    zero: true,
+  },
+  // GNU time 1.7 as described by time(1): -f and -o take a value; -- ends options.
+  time: {
+    flags: "pavqV",
+    values: "fo",
+    longFlags: new Set(["portability", "append", "verbose", "quiet", "help", "version"]),
+    longValues: new Set(["format", "output"]),
+    bareDash: false,
+    doubleDash: true,
+    zero: false,
+  },
+  // GNU nice, nice(1): -n / --adjustment takes a value.
+  nice: {
+    flags: "",
+    values: "n",
+    longFlags: new Set(["help", "version"]),
+    longValues: new Set(["adjustment"]),
+    bareDash: false,
+    doubleDash: false,
+    zero: false,
+  },
+  // GNU nohup, nohup(1): help and version only.
+  nohup: {
+    flags: "",
+    values: "",
+    longFlags: new Set(["help", "version"]),
+    longValues: new Set([]),
+    bareDash: false,
+    doubleDash: false,
+    zero: false,
+  },
+  // bash command: -p -v -V take no value.
+  command: {
+    flags: "pvV",
+    values: "",
+    longFlags: new Set([]),
+    longValues: new Set([]),
+    bareDash: false,
+    doubleDash: false,
+    zero: false,
+  },
+  // bash exec: -a takes a name; -c and -l do not.
+  exec: {
+    flags: "cl",
+    values: "a",
+    longFlags: new Set([]),
+    longValues: new Set([]),
+    bareDash: false,
+    doubleDash: false,
+    zero: false,
+  },
+};
+function classifyPrefixOption(kind: string, word: string): 0 | 1 | 2 | null {
+  const spec = PREFIX_OPT[kind];
+  if (!spec || !word.startsWith("-")) return null;
+  if (word === "--") return spec.doubleDash ? 2 : null;
+  if (word === "-") return spec.bareDash ? 0 : null;
+  if (word === "-0") return spec.zero ? 0 : null;
+  if (word.startsWith("--")) {
+    const body = word.slice(2);
+    const eq = body.indexOf("=");
+    const name = eq === -1 ? body : body.slice(0, eq);
+    if (spec.longValues.has(name)) return eq === -1 ? 1 : 0;
+    if (spec.longFlags.has(name)) return 0;
+    return null;
+  }
+  const body = word.slice(1);
+  if (body.length === 0) return null;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]!;
+    if (spec.values.includes(ch)) return i + 1 < body.length ? 0 : 1;
+    if (!spec.flags.includes(ch)) return null;
+  }
+  return 0;
+}
 // Client keywords from OpenSSH 9.9p1 readconf.c keywords[] (portable tag
 // V_9_9_P1, 125 names, deprecated and unsupported included). Exact spelling
 // after lowercasing: host_key_alias and NotStrictHostKeyChecking do not match.
@@ -1114,6 +1221,9 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
   let oHold = false;
   let commandHeld = false;
   let databaseOptions = false;
+  let prefixName = "";
+  let prefixTake = false;
+  let prefixOptsDone = false;
   for (let index = 0; index < tokens.length; index += 1) {
     if (nestedScriptIndexes.has(index)) continue;
     let word = tokens[index]!;
@@ -1128,10 +1238,65 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
         oHold = false;
         commandHeld = false;
         databaseOptions = false;
+        prefixName = "";
+        prefixTake = false;
+        prefixOptsDone = false;
       }
       continue;
     }
-    if (isDatabaseCommandWord(word)) {
+    const assignmentWord = /^[A-Za-z_][A-Za-z0-9_]*=/u.test(word);
+    let prefixHandled = false;
+    let consumedPrefixValue = false;
+    if (prefixTake && !takeValue) {
+      prefixTake = false;
+      consumedPrefixValue = true;
+      prefixHandled = true;
+      if (isDatabaseCommandWord(word) || isPortPCommandWord(word)) {
+        prefixName = "";
+        prefixOptsDone = false;
+        if (isDatabaseCommandWord(word)) {
+          if (segmentPort) portClosed = true;
+          seenDatabase = true;
+          segmentPort = false;
+          sshSegment = false;
+          takeValue = false;
+          oHold = false;
+          databaseOptions = true;
+          if (atCommandStart && !assignmentWord) atCommandStart = false;
+        }
+        commandHeld = true;
+      }
+    } else if (prefixName && !prefixOptsDone && !takeValue && isCommandPrefix(word)) {
+      prefixName = prefixBasename(word);
+      prefixTake = false;
+      prefixOptsDone = false;
+      prefixHandled = true;
+    } else if (prefixName && !prefixOptsDone && !takeValue && assignmentWord) {
+      prefixHandled = true;
+    } else if (prefixName && !prefixOptsDone && !takeValue) {
+      const action = classifyPrefixOption(prefixName, word);
+      if (action === 0) prefixHandled = true;
+      else if (action === 1) { prefixTake = true; prefixHandled = true; }
+      else if (action === 2) { prefixOptsDone = true; prefixHandled = true; }
+      else {
+        prefixName = "";
+        prefixOptsDone = false;
+        // A no-value wrapper flag is only two characters, so the later
+        // port-word check would treat it as a bare option and skip ssh.
+        if (!atCommandStart && !commandHeld && isPortPCommandWord(word)) {
+          segmentPort = true;
+          sshSegment = isSshCommandWord(word);
+          portClosed = false;
+          takeValue = false;
+          oHold = false;
+          databaseOptions = false;
+          prefixHandled = true;
+        }
+      }
+    }
+    if (prefixHandled) {
+      // Wrapper option or its value: the command word is still ahead.
+    } else if (isDatabaseCommandWord(word)) {
       if (segmentPort) portClosed = true;
       seenDatabase = true;
       segmentPort = false;
@@ -1140,8 +1305,10 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
       oHold = false;
       databaseOptions = true;
       if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) atCommandStart = false;
-    } else if (atCommandStart && isCommandPrefix(word)) {
-      // sudo / env / time stay in front of the real command word.
+    } else if (!commandHeld && !takeValue && isCommandPrefix(word)) {
+      prefixName = prefixBasename(word);
+      prefixTake = false;
+      prefixOptsDone = false;
     } else if (atCommandStart && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word)) {
       atCommandStart = false;
       segmentPort = isPortPCommandWord(word);
@@ -1194,7 +1361,7 @@ function sanitizeCommandTextAt(text: string, depth: number, atCommandStart = tru
         continue;
       }
     }
-    if (!word.startsWith("-") && !isDatabaseCommandWord(word) && !isPortPCommandWord(word)
+    if (!consumedPrefixValue && !word.startsWith("-") && !isDatabaseCommandWord(word) && !isPortPCommandWord(word)
       && !isCommandPrefix(word) && !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word) && !keepKeyword) {
       commandHeld = true;
     }
@@ -1514,6 +1681,9 @@ function maskByCharacterScan(text: string): string {
   let oArg = false;
   let commandHeld = false;
   let awaitingCommand = true;
+  let prefixName = "";
+  let prefixTake = false;
+  let prefixOptsDone = false;
   // A port command keeps an attached -p only through its own options: until the first
   // word that does not start with "-" and is not the value of -h/-i/-l. On ssh, the
   // ssh(1) argument options keep the area open through the whole next shell word,
@@ -1569,6 +1739,9 @@ function maskByCharacterScan(text: string): string {
       commandHeld = false;
       portClosed = false;
       takeValue = false;
+      prefixName = "";
+      prefixTake = false;
+      prefixOptsDone = false;
     }
     if (mysqlCursor < mysqlEnds.length && index >= mysqlEnds[mysqlCursor]!) {
       seenDatabase = true;
@@ -1581,7 +1754,58 @@ function maskByCharacterScan(text: string): string {
     }
     if (isWordChar(head) && (index === 0 || !isWordChar(text[index - 1]!))) {
       const word = scanWord(index);
-      if (isDatabaseCommandWord(word)) {
+      const assignmentWord = /^[A-Za-z_][A-Za-z0-9_]*$/u.test(word) && text[index + word.length] === "=";
+      const assignValue = index > 0 && text[index - 1] === "=";
+      let prefixHandled = false;
+      if (prefixTake && !takeValue) {
+        prefixTake = false;
+        prefixHandled = true;
+        if (isDatabaseCommandWord(word) || isPortPCommandWord(word)) {
+          prefixName = "";
+          prefixOptsDone = false;
+          if (isDatabaseCommandWord(word)) {
+            if (portSegment) portClosed = true;
+            seenDatabase = true;
+            portSegment = false;
+            sshSegment = false;
+            sshArg = false;
+            oHold = false;
+            oArg = false;
+            takeValue = false;
+          }
+          commandHeld = true;
+          awaitingCommand = false;
+        }
+      } else if (prefixName && !prefixOptsDone && !takeValue && isCommandPrefix(word)) {
+        prefixName = prefixBasename(word);
+        prefixTake = false;
+        prefixOptsDone = false;
+        prefixHandled = true;
+      } else if (prefixName && !prefixOptsDone && !takeValue && (assignmentWord || assignValue)) {
+        prefixHandled = true;
+      } else if (prefixName && !prefixOptsDone && !takeValue) {
+        const action = classifyPrefixOption(prefixName, word);
+        if (action === 0) prefixHandled = true;
+        else if (action === 1) { prefixTake = true; prefixHandled = true; }
+        else if (action === 2) { prefixOptsDone = true; prefixHandled = true; }
+        else {
+          prefixName = "";
+          prefixOptsDone = false;
+          if (!awaitingCommand && !commandHeld && isPortPCommandWord(word)) {
+            portSegment = true;
+            sshSegment = isSshCommandWord(word);
+            sshArg = false;
+            oHold = false;
+            oArg = false;
+            portClosed = false;
+            takeValue = false;
+            prefixHandled = true;
+          }
+        }
+      }
+      if (prefixHandled) {
+        // Wrapper option or its value: the command word is still ahead.
+      } else if (isDatabaseCommandWord(word)) {
         if (portSegment) portClosed = true;
         seenDatabase = true;
         portSegment = false;
@@ -1629,8 +1853,10 @@ function maskByCharacterScan(text: string): string {
         portClosed = true;
         takeValue = false;
         if (!word.startsWith("-")) commandHeld = true;
-      } else if (awaitingCommand && isCommandPrefix(word)) {
-        // prefix stays in front of ssh
+      } else if (!commandHeld && !takeValue && isCommandPrefix(word)) {
+        prefixName = prefixBasename(word);
+        prefixTake = false;
+        prefixOptsDone = false;
       } else if (awaitingCommand) {
         const envAssign = /^[A-Za-z_][A-Za-z0-9_]*$/u.test(word) && text[index + word.length] === "=";
         const assignValue = index > 0 && text[index - 1] === "=";

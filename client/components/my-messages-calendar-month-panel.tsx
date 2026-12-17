@@ -37,6 +37,11 @@ export interface MonthPanelProps {
   decisionsKnown: boolean;
   /** The sweep still covers some of this month's days, so the number is a lower bound. */
   decisionsPending: boolean;
+  /**
+   * Month token when this panel is not the current month (`November`, `11 月`,
+   * `11月`). Null keeps the current-month sentence unchanged.
+   */
+  decisionMonthLabel: string | null;
   compact: boolean;
   locale: string;
   tokens: ExtendedThemeTokens;
@@ -62,7 +67,7 @@ function formatCount(locale: string, value: number): string {
 
 export function MonthPanel({
   title, summary, conversations, filterAgentId, onToggleFilter, incomplete, rankingState,
-  decisions, decisionsKnown, decisionsPending, compact, locale, tokens, t,
+  decisions, decisionsKnown, decisionsPending, decisionMonthLabel, compact, locale, tokens, t,
 }: MonthPanelProps) {
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
@@ -161,9 +166,13 @@ export function MonthPanel({
       </View>
       {decisionsKnown ? (
         <Text testID="my-messages-calendar-month-decisions" style={muted}>
-          {decisionsPending
-            ? t("myMessages.decisions.monthCountPending", { count: decisions })
-            : t("myMessages.decisions.monthCount", { count: decisions })}
+          {decisionMonthLabel === null
+            ? (decisionsPending
+              ? t("myMessages.decisions.monthCountPending", { count: decisions })
+              : t("myMessages.decisions.monthCount", { count: decisions }))
+            : (decisionsPending
+              ? t("myMessages.decisions.monthCountNamedPending", { count: decisions, month: decisionMonthLabel })
+              : t("myMessages.decisions.monthCountNamed", { count: decisions, month: decisionMonthLabel }))}
         </Text>
       ) : null}
       {incomplete ? (

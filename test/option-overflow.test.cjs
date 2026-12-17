@@ -197,3 +197,67 @@ test("existing reply fixtures keep their full parse and display text apart from 
     assert.equal(hash, before[sample.name], sample.name);
   }
 });
+
+test("a blank line before an after-H option still keeps that option's explanation lines", () => {
+  const reply = base
+    + "\n\nI) Check packaging\n- check the lockfile\n- check the bundle size"
+    + "\n\nJ) Check secrets\nrotate after the release"
+    + "\n\n2) Continue?\nA) Yes\nB) No" + hint;
+  const [first, second] = parseOptionQuestions(reply).questions;
+  assert.deepEqual(first.extraOptionLines, [
+    "I) Check packaging\n- check the lockfile\n- check the bundle size",
+    "J) Check secrets\nrotate after the release",
+  ]);
+  assert.deepEqual(first.options.map(option => option.text), letters.map(letter => `Check ${letter}`));
+  assert.equal(second.extraOptionLines, undefined);
+  assert.deepEqual(second.options.map(option => option.text), ["Yes", "No"]);
+});
+
+test("a fenced block under an after-H option is kept in reply order", () => {
+  const reply = [
+    base,
+    "I) Check packaging",
+    "```ts",
+    "const a = 1",
+    "```",
+    "- after fence",
+    "J) Check secrets",
+    "~~~",
+    "token = 1",
+    "~~~",
+  ].join("\n") + hint;
+  const [question] = parseOptionQuestions(reply).questions;
+  assert.deepEqual(question.extraOptionLines, [
+    "I) Check packaging\n```\nconst a = 1\n```\n- after fence",
+    "J) Check secrets\n```\ntoken = 1\n```",
+  ]);
+  assert.deepEqual(question.options.map(option => option.text), letters.map(letter => `Check ${letter}`));
+});
+
+test("an indented fence in the blank before an after-H option stays on H", () => {
+  const reply = base + "\n\n   ```\n   const a = 1\n   ```\nI) Check packaging" + hint;
+  const display = [];
+  const set = parseOptionQuestions(reply, (_question, entry) => display.push(entry));
+  assert.deepEqual(set.questions[0].extraOptionLines, ["I) Check packaging"]);
+  assert.ok(display[0].options.H.some(part => part.kind === "code" && part.text === "const a = 1"));
+});
+
+test("a multiple prompt after a blank before the extra options is not an explanation", () => {
+  const reply = base + "\n\nI) Check packaging\n- 检查锁文件\nJ) Check secrets\nSelect all that apply." + hint;
+  const [question] = parseOptionQuestions(reply).questions;
+  assert.equal(question.multi, true);
+  assert.equal(question.options[7].text, "Check H");
+  assert.deepEqual(question.extraOptionLines, [
+    "I) Check packaging\n- 检查锁文件",
+    "J) Check secrets",
+  ]);
+  assert.equal(question.extraOptionLines.join("\n").includes("Select all that apply."), false);
+});
+
+test("a choice cap after a blank before the extra options still caps the question", () => {
+  const reply = base + "\n\nI) Check packaging\n- kept\nPick up to 2 files." + hint;
+  const [question] = parseOptionQuestions(reply).questions;
+  assert.equal(question.maxChoices, 2);
+  assert.equal(question.multi, false);
+  assert.deepEqual(question.extraOptionLines, ["I) Check packaging\n- kept"]);
+});
