@@ -1948,6 +1948,34 @@ test("a first-row bubble sits in reserved clearance so it covers neither the wee
   }
 });
 
+test("a first-row decision bubble stays on one line at a large text scale so the clearance covers it", async t => {
+  const scaled = { ...BASE_PREFERENCES, textScale: 1.35 };
+  const history = historyFor(daysResult({ "2026-03-01": 1 }, {
+    firstDay: "2026-03-01",
+    decisionDays: [{ day: "2026-03-01", count: 1 }],
+  }), { "2026-03-01": dayResult([]) });
+  const { draw, cell, h } = fixture(t, {
+    historyRpc: history, compact: true, realTheme: true, themeColors: DARK_THEME, preferences: scaled,
+  });
+  draw();
+  await flush();
+  cell(draw(), "Mar 1 Sun").props.onHoverIn();
+  const placed = layoutBox(draw, h, "my-messages-calendar-row", 282);
+  const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+  const text = h.nodes(tip, node => node.type === "Text")[0];
+  const style = tip.props.style;
+  assert.match(h.text(tip), /1 decision/);
+  assert.equal(text.props.numberOfLines, 1, "a decision card is held to one line like every other card");
+  const label = h.text(tip);
+  const width = h.load("client/components/my-messages-calendar-views.tsx")
+    .bubbleTextWidth(label, text.props.style.fontSize) + 2 * (style.paddingHorizontal + style.borderWidth);
+  assert.ok(width > 282, `the fixture label (${width}px) really does not fit a 282px row on one line`);
+  const reach = text.props.style.lineHeight + style.paddingVertical * 2 + style.borderWidth * 2 + style.marginBottom;
+  const band = h.nodes(placed, node => node.props.testID === "my-messages-calendar-bubble-clearance")[0];
+  assert.ok(band.props.style.height >= reach,
+    `the ${band.props.style.height}px band fits one line ${reach}px but not a wrapped second line`);
+});
+
 test("rendered marks use the measured dot, outline, page seam and today weight", async t => {
   const zinc = {
     surface0: "#18181b", foreground: "#fafafa", foregroundMuted: "#a1a1aa",
