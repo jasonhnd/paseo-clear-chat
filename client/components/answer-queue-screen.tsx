@@ -14,7 +14,7 @@ import { historyUnansweredRpc, unansweredAgentStop, type UnansweredConversation,
 import { ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, PREVIOUS_CARD_ACTION } from "../../shared/answer-queue";
 import { coverageForFilter, coverageRecheckIds, mergeQueueRecheck, queueCoverage } from "../answer-queue-coverage";
 import { markPrerequisite, prerequisiteCandidates, prerequisiteView, queueRowKey, type PrerequisiteMark } from "../answer-queue-prerequisite";
-import { QUEUE_RECEIPT_MS, readQueueReply, type QueueReply } from "../answer-queue";
+import { QUEUE_RECEIPT_MS, queueRowsWithVerifiedReplyText, readQueueReply, type QueueReply } from "../answer-queue";
 import { markAnswerQueueScreenMounted, markAnswerQueueScreenUnmounted } from "../answer-queue-presence";
 import { publishCardContexts } from "../answer-context";
 import { AnswerNotDispatchedError } from "../answer-send-error";
@@ -468,9 +468,10 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       if (result.generatedAt !== undefined && lastScanAt.current !== undefined && result.generatedAt < lastScanAt.current) return;
       if (result.generatedAt !== undefined) lastScanAt.current = result.generatedAt;
       unchecked.current = result.unchecked.map(row => row.agentId);
+      const verified = { ...result, rows: queueRowsWithVerifiedReplyText(result.rows) };
       setList(previous => {
         const complete = !result.directoryPartial && result.unchecked.length === 0;
-        const merged = mergeUnansweredAnswer(complete ? [] : previous.rows, result);
+        const merged = mergeUnansweredAnswer(complete ? [] : previous.rows, verified);
         return { rows: merged.rows, status: merged.stale ? "partial" : "ready",
           unchecked: [...merged.unchecked], directoryPartial: merged.directoryPartial };
       });
@@ -502,7 +503,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       if (result.generatedAt !== undefined && lastScanAt.current !== undefined && result.generatedAt < lastScanAt.current) return;
       if (result.generatedAt !== undefined) lastScanAt.current = result.generatedAt;
       setList(previous => {
-        const merged = mergeQueueRecheck(previous.rows, previous.unchecked, result, ids);
+        const merged = mergeQueueRecheck(previous.rows, previous.unchecked, { ...result, rows: queueRowsWithVerifiedReplyText(result.rows) }, ids);
         return { ...previous, rows: merged.rows, unchecked: merged.unchecked };
       });
     } catch {

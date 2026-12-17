@@ -183,13 +183,16 @@ test("switching conversations never carries another conversation's card", async 
   assert.equal(f.registrations.filter(record => record.input.agentId === "b").every(record => record.removed), true);
 });
 
-test("a card that is no longer the conversation's current reply is not offered", async t => {
+test("a card waiting behind a later prose reply is still offered", async t => {
   const f = pillHarness(t, { focus: { workspaceId: "w1", agentId: "a" } });
   f.session.publishAssistantReply("a", { at: 10, text: questions });
   f.session.publishAssistantReply("a", { at: 20, text: "Still thinking about it." });
-  assert.equal(f.pill.currentPillCard("a"), null, "an older card cannot be drawn by the card body");
+  const card = f.pill.currentPillCard("a");
+  assert.equal(card?.at, 10, "the waiting card stays drawable behind a prose reply");
+  assert.equal(card?.questionCount, 2);
   await f.controller.refresh();
-  assert.equal(f.registrations.length, 0);
+  assert.equal(f.registrations.length, 1, "the composer button is offered for the waiting card");
+  assert.equal(f.label(f.live()[0]), "Answer card 0/2");
 });
 
 test("the pill body draws the card with a reachable send control and no timeline margin", async t => {

@@ -34,9 +34,9 @@ test("orders observations independently, retires stale replies and resets state"
   assert.deepEqual(s.getOptionSession("a").cursor, [0, 0]);
   assert.equal(s.getOptionSession("a").activeQuestion, 0);
   s.publishAssistantReply("a", { at: 12, text: "plain reply" });
-  assert.equal(s.getOptionSession("a"), null);
+  assert.equal(s.getOptionSession("a")?.at, 11, "a plain reply leaves the waiting card current");
   s.publishAssistantReply("a", { at: 11, text: one });
-  assert.equal(s.getOptionSession("a"), null);
+  assert.equal(s.getOptionSession("a")?.at, 11);
   s.publishUserMessage("b", 20);
   s.publishAssistantReply("b", { at: 20, text: one });
   assert.ok(s.getOptionSession("b"));

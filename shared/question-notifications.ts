@@ -10,11 +10,12 @@ import type { QuestionNudgeReplyDelay } from "./settings";
  * 1. What counts as a new question. The question set is exactly the one the "unanswered
  *    questions" rules (v2, `shared/unanswered-questions.ts`) already recognise, read from
  *    one latest timeline page per top-level or foreground child agent with activity inside
- *    the seven-day window, the agent is not `running`, its latest assistant
- *    reply is accepted by the shared option-card reader, and no human user message follows
- *    that reply. This module never re-parses a reply and never adds a second definition of
- *    a card. A conversation whose latest reply carries no lettered questions is never
- *    notified, even when an earlier reply carried some.
+ *    the seven-day window, the agent is not `running`, the newest reply that carries
+ *    lettered questions is accepted by the shared option-card reader, and no human user
+ *    message follows it (prose assistant replies after it do not hide it while the reader
+ *    has not spoken). This module never re-parses a reply and never adds a second
+ *    definition of a card. A conversation whose replies since the last human user message
+ *    carry no lettered questions is never notified.
  *
  * 2. State the server cannot see. Two answer-card states live only in the client:
  *    - "Not options" (a dismissed card). The dismissal list is written to host settings

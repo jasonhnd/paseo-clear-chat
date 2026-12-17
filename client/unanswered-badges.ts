@@ -26,8 +26,9 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  * said" block and every badge read the same number.
  *
  * 1. Source: the `history.unanswered` answer. That method
- *    decides what a waiting question is (latest reply asks lettered questions, the turn
- *    has ended, no human message after it, conversation active in the last seven days).
+ *    decides what a waiting question is (the newest reply that asks lettered questions,
+ *    with no human message after it while prose replies after it are skipped, the turn
+ *    has ended, conversation active in the last seven days).
  *    A top-level conversation counts on its own; a foreground child counts under its
  *    parent and is labelled as a sub-agent. This module adds no question detection of its
  *    own. The two client-only exclusions the "What I said" block applies - a card dismissed

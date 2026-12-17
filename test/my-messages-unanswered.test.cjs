@@ -99,7 +99,7 @@ const REPLY_CASES = [
   ["a tool row after the reply changes nothing", [assistant(TWO), other()], { count: 2 }],
   ["a latest reply without questions is not waiting", [assistant("Done. Anything else?")], null],
   ["an earlier card does not survive a later plain reply", [assistant(TWO, NOW - 2 * HOUR), human("ok", NOW - HOUR), assistant("Done", NOW - 30 * MINUTE)], null],
-  ["an empty latest reply is not a card", [assistant(TWO, NOW - 2 * HOUR), assistant("", NOW - HOUR)], null],
+  ["an empty latest reply still walks back to the earlier card", [assistant(TWO, NOW - 2 * HOUR), assistant("", NOW - HOUR)], { count: 2, at: NOW - 2 * HOUR }],
   ["a bare option list without a hint or recommendation is not recognized", [assistant(BARE)], null],
   ["a user message before the reply does not answer it", [human("please ask me", NOW - 2 * HOUR), assistant(TWO, NOW - HOUR)], { count: 2 }],
   ["a conversation with no agent reply is not waiting", [human("hello", NOW - HOUR)], null],
@@ -155,18 +155,18 @@ const HOST_ERROR_CASES = [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", HOST_COMMAND_ERROR, NOW - MINUTE),
   ], { count: 2, at: NOW - HOUR }],
-  ["an assistant reply that writes [Error] without the host space is an ordinary new reply", [
+  ["an assistant reply that writes [Error] without the host space is an ordinary reply and keeps the wait", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", "[Error]: the tool printed a failure", NOW - MINUTE),
-  ], null],
-  ["an assistant reply that writes [Errors] is an ordinary new reply", [
+  ], { count: 2, at: NOW - HOUR }],
+  ["an assistant reply that writes [Errors] is an ordinary reply and keeps the wait", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", "[Errors] were listed", NOW - MINUTE),
-  ], null],
-  ["an assistant reply that writes [System Error] without the host space is an ordinary new reply", [
+  ], { count: 2, at: NOW - HOUR }],
+  ["an assistant reply that writes [System Error] without the host space is an ordinary reply and keeps the wait", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", "[System Error]: the run stopped", NOW - MINUTE),
-  ], null],
+  ], { count: 2, at: NOW - HOUR }],
   ["a user row that opens with the long host prefix is the person speaking", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("user_message", HOST_ERROR, NOW - MINUTE),
@@ -175,11 +175,11 @@ const HOST_ERROR_CASES = [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("user_message", HOST_COMMAND_ERROR, NOW - MINUTE),
   ], null],
-  ["an ordinary new reply after a host system-error row still ends the wait", [
+  ["an ordinary new reply after a host system-error row keeps the earlier question waiting", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", HOST_ERROR, NOW - 30 * MINUTE),
     hostRow("assistant_message", "Done. Anything else?", NOW - MINUTE),
-  ], null],
+  ], { count: 2, at: NOW - HOUR }],
   ["a host system-error row does not undo the person's later message", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("user_message", "thanks", NOW - 30 * MINUTE),
