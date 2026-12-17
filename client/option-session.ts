@@ -1424,7 +1424,7 @@ const replies = new Map<string, number>();
 const messages = new Map<string, Map<number, string>>();
 /** The host row number each published user message carried, when the page supplied one. */
 const messageMeta = new Map<string, Map<number, { seq: number; epoch: string; messageId?: string }>>();
-/** The card whose own send produced each timeline message, by message time. */
+/** The card named by each credentialed timeline message, by message time. */
 const cardSendOwners = new Map<string, Map<number, number>>();
 /** Cards whose answer was handed to the host sender or queue in this client. */
 const dispatchedCardSends = new Set<string>();
@@ -1821,7 +1821,7 @@ function reconcileAnswers(agentId: string): boolean {
         : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
       if (!session.guardedSend && echo && session.sentText !== undefined && cardSendDispatched(agentId, at)) {
         clearSendCheckTimer(agentId, at);
-        recordCardSendMessage(agentId, at, echo.time);
+        dispatchedCardSends.delete(sendHoldKey(agentId, at));
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? echo.time, echo.time));
         confirmedSend = true;
         changed = true;
@@ -1839,7 +1839,6 @@ function reconcileAnswers(agentId: string): boolean {
         ? undefined : userMessages.find(([time, text]) => time > at && text === session.answeredText
           && !messageSentByOtherCard(agentId, time, at));
       if (match && session.answerAt !== match[0]) {
-        if (cardSendDispatched(agentId, at)) recordCardSendMessage(agentId, at, match[0]);
         session = { ...session, answerAt: match[0] };
         sessions.set(at, session);
         changed = true;
@@ -1895,7 +1894,6 @@ function reconcileAnswers(agentId: string): boolean {
       const match = session.sentText === undefined || session.queueRetryMessageId || !numbered
         ? undefined : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
       if (match && session.sentText !== undefined) {
-        if (cardSendDispatched(agentId, at)) recordCardSendMessage(agentId, at, match.time);
         sessions.set(at, sentSession(agentId, session, session.sentText, session.sentAt ?? match.time, match.time));
         confirmedSend = true;
         changed = true;
@@ -2147,6 +2145,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
     editedMultiSwitches.delete(key);
     editedNotes.delete(key);
     pendingDraftReads.delete(key);
+    forgetCardSend(agentId, reply.at);
     snapshots.get(agentId)?.delete(reply.at);
   }
   times.add(reply.at);
@@ -2194,6 +2193,7 @@ export function publishAssistantReply(agentId: string, reply: { at: number; text
 
 export function publishUserMessage(agentId: string, at: number, text = "", meta?: { seq?: number; epoch?: string; messageId?: string }): void {
   if (!Number.isFinite(at)) return;
+  rememberCardSendOwner(agentId, at, meta?.messageId);
   let userMessages = messages.get(agentId);
   if (!userMessages) messages.set(agentId, userMessages = new Map());
   if (meta && typeof meta.seq === "number" && Number.isFinite(meta.seq) && typeof meta.epoch === "string" && meta.epoch) {
@@ -2458,7 +2458,9 @@ export function moveCursor(agentId: string, questionIndex: number, delta: number
 }
 
 export function retireOptionSession(agentId: string, at = replies.get(agentId)): void {
-  if (at !== undefined && snapshots.get(agentId)?.delete(at)) notify();
+  if (at === undefined) return;
+  forgetCardSend(agentId, at);
+  if (snapshots.get(agentId)?.delete(at)) notify();
 }
 
 export function dismiss(agentId: string, at?: number): void {
@@ -2749,6 +2751,8 @@ export function abortSendHolds(): void {
   for (const key of queueWatches.keys()) stopQueueWatch(key);
   for (const entry of sendHolds.values()) clearTimeout(entry.timer);
   sendHolds.clear();
+  cardSendOwners.clear();
+  dispatchedCardSends.clear();
   for (const entry of sendGraceWaits.values()) entry.finish(false);
   sendGraceWaits.clear();
   for (const timer of sendCheckTimers.values()) clearTimeout(timer);
@@ -2787,19 +2791,17 @@ function snapshotSelectionHeld(session: OptionSession): boolean {
   return Object.entries(session.sentChoices).every(([index, letter]) => session.choices[Number(index)] === letter);
 }
 
-function recordCardSendMessage(agentId: string, at: number, time: number): void {
-  if (!Number.isFinite(time)) return;
+/** Remember which card a credentialed timeline message names; rows without an ID have no owner. */
+function rememberCardSendOwner(agentId: string, time: number, messageId: string | undefined): void {
+  const owner = messageId ? answerCardTime(messageId) : undefined;
+  if (owner === undefined || !Number.isFinite(time)) return;
   let owners = cardSendOwners.get(agentId);
   if (!owners) cardSendOwners.set(agentId, owners = new Map());
-  owners.set(time, at);
+  owners.set(time, owner);
 }
 
-/** Which card sent this timeline message, by registry or its answer message ID. */
 function cardSendOwner(agentId: string, time: number): number | undefined {
-  const known = cardSendOwners.get(agentId)?.get(time);
-  if (known !== undefined) return known;
-  const messageId = messageMeta.get(agentId)?.get(time)?.messageId;
-  return messageId ? answerCardTime(messageId) : undefined;
+  return cardSendOwners.get(agentId)?.get(time);
 }
 
 function messageSentByOtherCard(agentId: string, time: number, at: number): boolean {
@@ -2813,6 +2815,24 @@ function markCardSendDispatched(agentId: string, at: number): void {
 
 function cardSendDispatched(agentId: string, at: number): boolean {
   return dispatchedCardSends.has(sendHoldKey(agentId, at));
+}
+
+/** Forget both tracking rows for one card when it ends; nothing old may name it later. */
+function forgetCardSend(agentId: string, at: number): void {
+  const owners = cardSendOwners.get(agentId);
+  if (owners) {
+    for (const [time, owner] of [...owners]) if (owner === at) owners.delete(time);
+    if (!owners.size) cardSendOwners.delete(agentId);
+  }
+  dispatchedCardSends.delete(sendHoldKey(agentId, at));
+}
+
+/** Test-only: how many owner rows and dispatched markers this conversation still holds. */
+export function __cardSendTrackingForTests(agentId: string): { owners: number; dispatched: number } {
+  let dispatched = 0;
+  const prefix = `${agentId}\u0000`;
+  for (const key of dispatchedCardSends) if (key.startsWith(prefix)) dispatched += 1;
+  return { owners: cardSendOwners.get(agentId)?.size ?? 0, dispatched };
 }
 
 function findAnswerMessage(agentId: string, at: number, text: string, baseline?: { seq?: number; epoch?: string }): { time: number; text: string; delivery?: { seq: number; epoch: string } } | null {
@@ -2962,6 +2982,7 @@ export function markCardIntroSeen(): void {
 function settleSent(agentId: string, at: number, text: string, sentAt = Date.now(), answerAt: number | null = null, lateNotice = false, delivery?: { seq: number; epoch: string }): void {
   const current = getOptionSessionAt(agentId, at);
   clearSendCheckTimer(agentId, at);
+  dispatchedCardSends.delete(sendHoldKey(agentId, at));
   if (!current) return;
   if (current.postSend) {
     const { original, change } = current.postSend;
@@ -3007,6 +3028,7 @@ function settleSent(agentId: string, at: number, text: string, sentAt = Date.now
 function setSendError(agentId: string, at: number, error: unknown): void {
   const session = getOptionSessionAt(agentId, at);
   clearSendCheckTimer(agentId, at);
+  dispatchedCardSends.delete(sendHoldKey(agentId, at));
   // An echo can already have confirmed the send, or teardown may be checking it.
   if (!session?.sending) return;
   const { reason, kind } = describeSendError(error);
@@ -3120,7 +3142,6 @@ async function readQueuedAnswer(agentId: string, at: number, watch: QueueWatch, 
     if (!isCurrent()) return;
     if (echo) {
       stopQueueWatch(sendHoldKey(agentId, at));
-      if (echo.answerAt !== null) recordCardSendMessage(agentId, at, echo.answerAt);
       settleSent(agentId, at, card.sentText, echo.answerAt ?? card.sentAt, echo.answerAt, false, echo.delivery);
       return;
     }
@@ -3423,7 +3444,6 @@ function scheduleRestoredSendCheck(agentId: string, at: number): void {
     const match = session.sentText === undefined || session.queueRetryMessageId || !numbered ? null
       : findAnswerMessage(agentId, at, session.sentText, { seq: session.sendBaselineSeq, epoch: session.sendBaselineEpoch });
     if (match && session.sentText !== undefined) {
-      if (cardSendDispatched(agentId, at)) recordCardSendMessage(agentId, at, match.time);
       settleSent(agentId, at, session.sentText, session.sentAt ?? match.time, match.time, false, match.delivery);
       return;
     }
@@ -3563,7 +3583,6 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
     const local = changeId ? null : findAnswerMessage(agentId, at, text, { seq: baselineSeq, epoch: baselineEpoch });
     if (local) {
       stop();
-      if (cardSendDispatched(agentId, at)) recordCardSendMessage(agentId, at, local.time);
       settleSent(agentId, at, text, session.sentAt ?? local.time, local.time, false, local.delivery);
       return;
     }
@@ -3628,7 +3647,6 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
       }
       if (matched) {
         stop();
-        if (cardSendDispatched(agentId, at)) recordCardSendMessage(agentId, at, matched.time);
         settleSent(agentId, at, text, current.sentAt ?? matched.time, matched.time, false, matched.delivery);
         return;
       }

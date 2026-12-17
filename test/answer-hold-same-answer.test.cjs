@@ -24,9 +24,14 @@ function twoCardFixture(t, sender) {
   t.after(() => { h.unmount(); h.dispose(); });
   const s = h.load("client/option-session.ts");
   const sent = [];
+  const cardTimes = [10, 20];
   s.setOptionSender(sender ?? (async (agentId, text) => {
     sent.push([agentId, text]);
-    s.publishUserMessage(agentId, 100 + sent.length, text);
+    const cardAt = cardTimes[sent.length - 1] ?? 20;
+    const time = 100 + sent.length;
+    s.publishUserMessage(agentId, time, text, {
+      seq: time, epoch: "e1", messageId: `clear-chat-answer:${cardAt}:${sent.length}`,
+    });
   }));
   s.publishAssistantReply("a", { at: 10, text: reply });
   s.publishAssistantReply("a", { at: 20, text: reply });
@@ -51,6 +56,95 @@ test("two cards counting down with the same answer both send once", async t => {
     assert.equal(session.answeredText, "1A 2B", `card ${at} records its answer`);
     assert.equal(session.error, null, `card ${at} reports no error`);
   }
+});
+
+test("a credentialless same answer after the first send settles does not make the second card send", async t => {
+  const h = createToolHarness("web", { locale: "en", width: 1280, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true, sendHold: true } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const sent = [];
+  s.setOptionSender(async (agentId, text) => { sent.push([agentId, text]); });
+  s.publishAssistantReply("a", { at: 10, text: reply });
+  s.publishAssistantReply("a", { at: 20, text: reply });
+  for (const at of [10, 20]) {
+    s.choose("a", 0, "A", at);
+    s.choose("a", 1, "B", at);
+  }
+  assert.equal(s.startSendHold("a", 10, 20), true);
+  assert.equal(s.startSendHold("a", 20, 400), true);
+  await waitFor(() => sent.length >= 1 && s.getOptionSessionAt("a", 10).sendState === "sent", 1000);
+  assert.equal(sent.length, 1, "the first card was dispatched and settled");
+  assert.equal(s.getOptionSessionAt("a", 10).sendState, "sent");
+  const firstSettledBeforeUser = s.getOptionSessionAt("a", 10).sendState === "sent";
+  s.publishUserMessage("a", 150, "1A 2B");
+  await waitFor(() => s.getOptionSessionAt("a", 20).sendState === "sent", 1600);
+  await sleep(140);
+  assert.equal(firstSettledBeforeUser, true);
+  assert.deepEqual(sent, [["a", "1A 2B"]], "the typed answer stays the only extra message; the second card sends nothing");
+  for (const at of [10, 20]) {
+    const session = s.getOptionSessionAt("a", at);
+    assert.equal(session.readOnly, true, `card ${at} settled`);
+    assert.equal(session.answeredText, "1A 2B", `card ${at} records the typed answer`);
+  }
+});
+
+test("a credentialed echo after the first send settles still lets the second card send", async t => {
+  const h = createToolHarness("web", { locale: "en", width: 1280, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true, sendHold: true } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const sent = [];
+  s.setOptionSender(async (agentId, text) => { sent.push([agentId, text]); });
+  s.publishAssistantReply("a", { at: 10, text: reply });
+  s.publishAssistantReply("a", { at: 20, text: reply });
+  for (const at of [10, 20]) {
+    s.choose("a", 0, "A", at);
+    s.choose("a", 1, "B", at);
+  }
+  assert.equal(s.startSendHold("a", 10, 20), true);
+  assert.equal(s.startSendHold("a", 20, 400), true);
+  await waitFor(() => sent.length >= 1 && s.getOptionSessionAt("a", 10).sendState === "sent", 1000);
+  assert.equal(s.getOptionSessionAt("a", 10).sendState, "sent");
+  s.publishUserMessage("a", 150, "1A 2B", { seq: 150, epoch: "e1", messageId: "clear-chat-answer:10:probe-a" });
+  await waitFor(() => sent.length >= 2, 1600);
+  await sleep(140);
+  assert.deepEqual(sent, [["a", "1A 2B"], ["a", "1A 2B"]], "the second card sends its own copy once");
+  for (const at of [10, 20]) {
+    const session = s.getOptionSessionAt("a", at);
+    assert.equal(session.readOnly, true, `card ${at} settled`);
+    assert.equal(session.sendState, "sent", `card ${at} records a sent state`);
+  }
+});
+
+test("card end and conversation switch clear the send tracking tables", async t => {
+  const h = createToolHarness("web", { locale: "en", width: 1280, agents: { a: { status: "idle" } }, preferences: { showAnswerCard: true, sendHold: true } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const sent = [];
+  s.setOptionSender(async (agentId, text) => {
+    sent.push([agentId, text]);
+    const cardAt = sent.length === 1 ? 10 : 200;
+    const time = 100 + sent.length;
+    s.publishUserMessage(agentId, time, text, {
+      seq: time, epoch: "e1", messageId: `clear-chat-answer:${cardAt}:${sent.length}`,
+    });
+  });
+  s.publishAssistantReply("a", { at: 10, text: reply });
+  s.choose("a", 0, "A", 10);
+  s.choose("a", 1, "B", 10);
+  assert.equal(s.startSendHold("a", 10, 20), true);
+  await waitFor(() => sent.length >= 1 && s.getOptionSessionAt("a", 10).sendState === "sent");
+  assert.deepEqual(s.__cardSendTrackingForTests("a"), { owners: 1, dispatched: 0 }, "settling drops the dispatched marker but keeps the owner row while the card is open");
+  s.retireOptionSession("a", 10);
+  assert.deepEqual(s.__cardSendTrackingForTests("a"), { owners: 0, dispatched: 0 }, "ending the card forgets its tracking rows");
+
+  s.publishAssistantReply("a", { at: 200, text: reply });
+  s.choose("a", 0, "A", 200);
+  s.choose("a", 1, "B", 200);
+  assert.equal(s.startSendHold("a", 200, 20), true);
+  await waitFor(() => sent.length >= 2 && s.getOptionSessionAt("a", 200).sendState === "sent");
+  assert.deepEqual(s.__cardSendTrackingForTests("a"), { owners: 1, dispatched: 0 });
+  s.abortSendHolds();
+  assert.deepEqual(s.__cardSendTrackingForTests("a"), { owners: 0, dispatched: 0 }, "leaving the conversation clears the tracking rows");
 });
 
 test("a same answer typed by the reader during the countdown is not sent twice", async t => {
