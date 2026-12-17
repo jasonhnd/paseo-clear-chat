@@ -560,7 +560,7 @@ function firstFocusDay(month: MonthKey, selectedDay: DayKey, firstDay: DayKey | 
 
 /** The node a web Pressable forwards its ref to; only `focus` is used here. */
 interface FocusTarget {
-  focus?: () => void;
+  focus?: (options?: { preventScroll?: boolean }) => void;
 }
 
 /** The nearest selectable month, so a tab stop never sits on a grey cell. */
@@ -619,7 +619,9 @@ export function CalendarMonthView({
     cellNodes.current.set(day, node);
     if (pendingFocus.current === day) {
       pendingFocus.current = null;
-      node.focus?.();
+      // The narrow calendar lives in a scroll container; focusing a cell there must not
+      // jump the page, so the hand-off asks the browser to leave the scroll position alone.
+      node.focus?.({ preventScroll: true });
     }
   }
 
@@ -631,7 +633,7 @@ export function CalendarMonthView({
       return;
     }
     pendingFocus.current = null;
-    node.focus?.();
+    node.focus?.({ preventScroll: true });
   }
 
   React.useEffect(() => {
@@ -653,7 +655,7 @@ export function CalendarMonthView({
     const node = cellNodes.current.get(day);
     if (!node) return;
     pendingFocus.current = null;
-    node.focus?.();
+    node.focus?.({ preventScroll: true });
   }, [focusedDay, month, weekAnchor]);
   // A keyboard action in the year view hands over the day the screen selected for the new
   // month. Take DOM focus, show the ring and let the arrow keys continue from that cell.

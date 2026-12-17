@@ -242,6 +242,7 @@ function keyEvent(key) {
 function domFocus(all, testID = "my-messages-calendar-cell") {
   const nodes = new Map();
   let focused = null;
+  let focusOptions;
   return {
     attach(tree) {
       const seen = new Set();
@@ -250,7 +251,7 @@ function domFocus(all, testID = "my-messages-calendar-cell") {
         seen.add(label);
         let fake = nodes.get(label);
         if (!fake) {
-          fake = { focus() { focused = label; }, ref: null };
+          fake = { focus(options) { focused = label; focusOptions = options; }, ref: null };
           nodes.set(label, fake);
         }
         fake.ref = node.props.ref;
@@ -264,6 +265,7 @@ function domFocus(all, testID = "my-messages-calendar-cell") {
       return focused;
     },
     get focused() { return focused; },
+    get focusOptions() { return focusOptions; },
     blur() { focused = null; },
   };
 }
@@ -496,6 +498,9 @@ test("Enter from the year view on the current month focuses today and shows the 
   const { draw, one, cell, all, monthCell, h } = fixture(t, { historyRpc: history });
   draw();
   await flush();
+  // Attach the cells first, as the browser does, so the hand-off focuses a mounted node.
+  const dom = domFocus(all);
+  dom.attach(draw());
   // Start on another day of the current month so the entry has to pick today again.
   cell(draw(), "Mar 10 Tue").props.onPress();
   await flush();
@@ -510,7 +515,6 @@ test("Enter from the year view on the current month focuses today and shows the 
   await flush();
   draw();
   tree = draw();
-  const dom = domFocus(all);
   dom.attach(tree);
   assert.equal(h.text(one(tree, "my-messages-calendar-title")), "March 2026");
   const today = cell(tree, "Mar 15 Sun");
@@ -518,6 +522,7 @@ test("Enter from the year view on the current month focuses today and shows the 
   assert.equal(today.props.style.outlineWidth, 2, "the selected day draws the keyboard ring");
   assert.equal(today.props.style.outlineStyle, "dashed");
   assert.equal(dom.focused?.startsWith("Mar 15 Sun"), true, "DOM focus lands on the selected day");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
 
   // The arrow keys continue from the focused cell.
   one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowLeft"));
@@ -550,6 +555,7 @@ test("Enter from the year view on another month focuses its first day and shows 
   assert.equal(first.props.tabIndex, 0);
   assert.equal(first.props.style.outlineWidth, 2, "the first day of another month draws the keyboard ring");
   assert.equal(dom.focused?.startsWith("Feb 1 Sun"), true, "DOM focus lands on the first day");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
 
   one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowRight"));
   await flush();
@@ -586,6 +592,7 @@ test("T in the year view returns to the current month with today focused and rin
   assert.equal(today.props.tabIndex, 0);
   assert.equal(today.props.style.outlineWidth, 2, "today draws the keyboard ring after T");
   assert.equal(dom.focused?.startsWith("Mar 15 Sun"), true, "DOM focus lands on today");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
 
   one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowLeft"));
   await flush();
@@ -616,6 +623,7 @@ test("a pointer entry from the year view leaves no forced focus ring", async t =
   assert.equal(cell(tree, "Feb 1 Sun").props.style.outlineWidth, 0, "a pointer entry keeps the ring off");
   assert.equal(all(tree, "my-messages-calendar-cell").every(node => node.props.style.outlineWidth === 0), true);
   assert.equal(dom.focused, null, "a pointer entry does not move DOM focus into the grid");
+  assert.equal(dom.focusOptions, undefined, "a pointer entry never calls focus");
 
   // The Today button is also a pointer path.
   one(tree, "my-messages-calendar-title").props.onPress();
