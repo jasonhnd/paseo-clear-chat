@@ -35,6 +35,7 @@ const CELL_WIDTH = "14.2857%";
  */
 const BUBBLE_FONT = 12;
 const BUBBLE_PAD_X = 10;
+const BUBBLE_PAD_Y = 6;
 const BUBBLE_RULE = 1;
 const BUBBLE_MIN_WIDTH = 96;
 /** A guard for very large text scales only; the measured row is the real cap. */
@@ -43,6 +44,8 @@ const BUBBLE_MAX_WIDTH = 420;
 const BUBBLE_ARROW = 8;
 /** Space between the bubble and the cell it points at; the arrow hangs inside it. */
 const BUBBLE_LIFT = 6;
+/** The bubble's single text line is this much taller than its font size. */
+const BUBBLE_LINE_GAP = 4;
 
 /**
  * Ring plus the page-coloured seam, drawn inside the cell. Two pixels and a one pixel
@@ -410,17 +413,20 @@ function fittingBubbleLabel(
  * Before then, the first column sticks to the left, the last column sticks to the right,
  * and any column between them shifts by whole cells as a single percentage. The width
  * is the whole row, so the bubble cannot hang past either edge. No min, max or calc.
+ * Every card opens above its cell: the grid keeps a clear band between the weekday
+ * names and the first row (and above the year grid) for the first row's card, so no
+ * card covers a weekday name or the next row's date. The band is sized by
+ * `firstRowClearance`, which follows the same text scale the card does.
  */
 function bubbleStyle(
   column: number, columns: number, rowWidth: number | null, tokens: ExtendedThemeTokens, label: string,
-  below = false,
 ): ViewStyle {
   const base: ViewStyle = {
     position: "absolute", zIndex: 20,
-    paddingVertical: 6, paddingHorizontal: BUBBLE_PAD_X, borderRadius: 8,
+    paddingVertical: BUBBLE_PAD_Y, paddingHorizontal: BUBBLE_PAD_X, borderRadius: 8,
     backgroundColor: tokens.bubbleSurface, borderWidth: BUBBLE_RULE, borderColor: tokens.bubbleBorder,
     ...tokens.bubbleShadow,
-    ...(below ? { top: "100%" as ViewStyle["top"], marginTop: BUBBLE_LIFT } : { bottom: "100%", marginBottom: BUBBLE_LIFT }),
+    bottom: "100%", marginBottom: BUBBLE_LIFT,
   };
   const index = column < 0 ? 0 : column > columns - 1 ? columns - 1 : column;
   if (rowWidth !== null && rowWidth > 0) {
@@ -437,6 +443,21 @@ function bubbleStyle(
   return { ...base, left: `${-index * 100}%` as ViewStyle["left"], width: span };
 }
 
+/** Height of the card above its cell: its padding, border and one line of text. */
+function bubbleCardHeight(tokens: ExtendedThemeTokens): number {
+  return tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP + BUBBLE_PAD_Y * 2 + BUBBLE_RULE * 2;
+}
+
+/**
+ * Blank band kept between the weekday names and the first day row, and above the year
+ * grid, so a first-row card that opens above its cell stays inside the grid. The card
+ * grows with the text scale, so the band is computed from the card's own height and lift
+ * rather than a fixed pixel value.
+ */
+function firstRowClearance(tokens: ExtendedThemeTokens): number {
+  return bubbleCardHeight(tokens) + BUBBLE_LIFT;
+}
+
 /**
  * The point under the card. It lives in the cell wrapper rather than in the
  * card, so its centre is always the centre of the cell the pointer is on —
@@ -446,21 +467,14 @@ function bubbleStyle(
  * two edges that face the reader below the card, so the point closes on both
  * sides instead of leaving one edge open.
  */
-function bubbleArrowStyle(tokens: ExtendedThemeTokens, below = false): ViewStyle {
+function bubbleArrowStyle(tokens: ExtendedThemeTokens): ViewStyle {
   return {
     position: "absolute", left: "50%",
-    marginLeft: -BUBBLE_ARROW / 2,
-    ...(below
-      ? { top: "100%" as ViewStyle["top"], marginTop: BUBBLE_LIFT - BUBBLE_ARROW / 2 }
-      : { bottom: "100%", marginBottom: BUBBLE_LIFT - BUBBLE_ARROW / 2 }),
+    marginLeft: -BUBBLE_ARROW / 2, marginBottom: BUBBLE_LIFT - BUBBLE_ARROW / 2,
+    bottom: "100%",
     width: BUBBLE_ARROW, height: BUBBLE_ARROW,
     backgroundColor: tokens.bubbleSurface,
-    // Only the two edges that face the reader after the rotation are drawn: below a card that
-    // sits above the cell those are the right and bottom ones, above a card that sits below
-    // the cell they are the left and top ones.
-    ...(below
-      ? { borderLeftWidth: BUBBLE_RULE, borderTopWidth: BUBBLE_RULE }
-      : { borderRightWidth: BUBBLE_RULE, borderBottomWidth: BUBBLE_RULE }),
+    borderRightWidth: BUBBLE_RULE, borderBottomWidth: BUBBLE_RULE,
     borderColor: tokens.bubbleBorder,
     transform: [{ rotate: "45deg" }], zIndex: 21,
   };
@@ -515,6 +529,11 @@ function pointerKeyProps(
   } as unknown as Partial<ViewProps>;
 }
 
+/** Web Pressables get the cell's key handler through this cast; native props have no key events. */
+function pressKeyDownProps(onKeyDown: (event: unknown) => void): Partial<ViewProps> {
+  return { onKeyDown } as unknown as Partial<ViewProps>;
+}
+
 interface MonthViewProps {
   month: MonthKey;
   selectedDay: DayKey;
@@ -534,6 +553,12 @@ interface MonthViewProps {
   platform: "ios" | "android" | "web";
   /** One week only (the compact strip), still with the same cells and tooltip. */
   weekMode?: boolean;
+  /**
+   * A one-shot hand-off from the calendar screen: a keyboard Enter on a year month, or T
+   * in the year view, names the day that must take focus as this grid opens. The grid
+   * clears it once applied, so pointer entries and later renders never see it.
+   */
+  entryFocus?: { current: DayKey | null };
   onSelect(day: DayKey): void;
   onMonthChange(month: MonthKey): void;
   onToday(): void;
@@ -549,7 +574,7 @@ function firstFocusDay(month: MonthKey, selectedDay: DayKey, firstDay: DayKey | 
 
 /** The node a web Pressable forwards its ref to; only `focus` is used here. */
 interface FocusTarget {
-  focus?: () => void;
+  focus?: (options?: { preventScroll?: boolean }) => void;
 }
 
 /** The nearest selectable month, so a tab stop never sits on a grey cell. */
@@ -579,14 +604,15 @@ function nextSelectableMonth(
 
 export function CalendarMonthView({
   month, selectedDay, today, firstDay, days, extraDays, countsKnown, decisionDays, thresholds, palette,
-  tokens, locale, t, compact, platform, weekMode = false, onSelect, onMonthChange, onToday,
+  tokens, locale, t, compact, platform, weekMode = false, entryFocus, onSelect, onMonthChange, onToday,
 }: MonthViewProps) {
-  const [focusedDay, setFocusedDay] = React.useState<DayKey>(() => firstFocusDay(month, selectedDay, firstDay, today));
+  const entryDay = entryFocus?.current ?? null;
+  const [focusedDay, setFocusedDay] = React.useState<DayKey>(() => entryDay ?? firstFocusDay(month, selectedDay, firstDay, today));
   const focusedDayRef = React.useRef(focusedDay);
-  const [weekAnchor, setWeekAnchor] = React.useState<DayKey>(selectedDay);
+  const [weekAnchor, setWeekAnchor] = React.useState<DayKey>(() => entryDay ?? selectedDay);
   const [hoverDay, setHoverDay] = React.useState<DayKey | null>(null);
   const [focusInside, setFocusInside] = React.useState(false);
-  const [keysVisible, setKeysVisible] = React.useState(false);
+  const [keysVisible, setKeysVisible] = React.useState(() => entryDay !== null);
   const [rowWidth, setRowWidth] = React.useState<number | null>(null);
   const pointerDown = React.useRef(false);
   const cellNodes = React.useRef(new Map<DayKey, FocusTarget>());
@@ -607,7 +633,9 @@ export function CalendarMonthView({
     cellNodes.current.set(day, node);
     if (pendingFocus.current === day) {
       pendingFocus.current = null;
-      node.focus?.();
+      // The narrow calendar lives in a scroll container; focusing a cell there must not
+      // jump the page, so the hand-off asks the browser to leave the scroll position alone.
+      node.focus?.({ preventScroll: true });
     }
   }
 
@@ -619,7 +647,7 @@ export function CalendarMonthView({
       return;
     }
     pendingFocus.current = null;
-    node.focus?.();
+    node.focus?.({ preventScroll: true });
   }
 
   React.useEffect(() => {
@@ -641,8 +669,22 @@ export function CalendarMonthView({
     const node = cellNodes.current.get(day);
     if (!node) return;
     pendingFocus.current = null;
-    node.focus?.();
+    node.focus?.({ preventScroll: true });
   }, [focusedDay, month, weekAnchor]);
+  // A keyboard action in the year view hands over the day the screen selected for the new
+  // month. Take DOM focus, show the ring and let the arrow keys continue from that cell.
+  // The ref is cleared as it is applied, so a later render never repeats the hand-off.
+  React.useEffect(() => {
+    if (!entryFocus) return;
+    const day = entryFocus.current;
+    if (day === null) return;
+    entryFocus.current = null;
+    pointerDown.current = false;
+    commitFocusDay(day);
+    setKeysVisible(true);
+    setFocusInside(true);
+    moveFocusTo(day);
+  });
 
   const dayLine = tokens.fs(DAY_LINE);
   const grid = buildMonthGrid(Number(month.slice(0, 4)), Number(month.slice(5, 7)));
@@ -700,13 +742,16 @@ export function CalendarMonthView({
       {...keyProps}
       style={{ borderWidth: 1, borderColor: tokens.border, borderRadius: 10, padding: 6, gap: 2 }}
     >
-      <View style={{ flexDirection: "row" }}>
+      <View testID="my-messages-calendar-weekdays" style={{ flexDirection: "row" }}>
         {Array.from({ length: 7 }, (_, index) => (
           <Text key={index} style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(11), width: CELL_WIDTH, textAlign: "center" }}>
             {formatWeekday(locale, index)}
           </Text>
         ))}
       </View>
+      {/* The first row's card opens above its cell, so this band keeps the weekday
+          names clear of it instead of letting the card cover them. */}
+      <View testID="my-messages-calendar-bubble-clearance" style={{ height: firstRowClearance(tokens) }} />
       {rows.map((row, week) => (
         <View key={week} testID="my-messages-calendar-row" onLayout={event => {
           const width = event.nativeEvent.layout.width;
@@ -757,10 +802,6 @@ export function CalendarMonthView({
               tooltipAt(shortDate) + decisionSuffix,
               ...(hasDecision ? [] : [t("myMessages.calendar.dayTooltipShort", { date: shortDate, count })]),
             ], tokens, rowWidth);
-            // The first row's card would reach above the top of the bounded column, where the
-            // column clips it; it opens downward instead. Only the narrow layout has that
-            // bound, so the wide grid keeps the card above the cell.
-            const below = compact && week === 0;
             return (
               <View key={day} testID="my-messages-calendar-cell-wrap"
                 style={{ width: CELL_WIDTH, padding: 2, position: "relative", zIndex: showTooltip ? 30 : 1 }}>
@@ -827,10 +868,10 @@ export function CalendarMonthView({
                 </Pressable>
                 {showTooltip ? (
                   <>
-                    <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(column, 7, rowWidth, tokens, bubbleLabel, below)}>
-                      <Text numberOfLines={hasDecision ? undefined : 1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + 4 }}>{bubbleLabel}</Text>
+                    <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(column, 7, rowWidth, tokens, bubbleLabel)}>
+                      <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{bubbleLabel}</Text>
                     </View>
-                    <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens, below)} />
+                    <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens)} />
                   </>
                 ) : null}
               </View>
@@ -855,7 +896,7 @@ interface YearViewProps {
   t: Translate;
   compact: boolean;
   platform: "ios" | "android" | "web";
-  onEnterMonth(month: MonthKey): void;
+  onEnterMonth(month: MonthKey, keyboard?: boolean): void;
   onToday(): void;
   today: DayKey;
 }
@@ -871,6 +912,9 @@ export function CalendarYearView({
   const [keysVisible, setKeysVisible] = React.useState(false);
   const [rowWidth, setRowWidth] = React.useState<number | null>(null);
   const pointerDown = React.useRef(false);
+  // A keyboard Enter on a month cell is a press with no pointer: the pressable reports its
+  // press-in before this key handler runs, and a pointer press-in clears the flag again.
+  const keyboardPress = React.useRef(false);
   const monthNodes = React.useRef(new Map<number, FocusTarget>());
   const pendingMonthFocus = React.useRef<number | null>(null);
 
@@ -935,7 +979,7 @@ export function CalendarYearView({
       prevent?.();
       setKeysVisible(true);
       const cell = months[focusedMonthRef.current];
-      if (cell?.selectable) onEnterMonth(cell.month);
+      if (cell?.selectable) onEnterMonth(cell.month, true);
       return;
     }
     const direction: DayDirection | null = key === "ArrowLeft" ? "left" : key === "ArrowRight" ? "right"
@@ -968,7 +1012,7 @@ export function CalendarYearView({
         if (width > 0) setRowWidth(current => current === width ? current : width);
       }}
       {...keyProps}
-      style={{ flexDirection: "row", flexWrap: "wrap" }}
+      style={{ flexDirection: "row", flexWrap: "wrap", paddingTop: firstRowClearance(tokens) }}
     >
       {months.map((cell, index) => {
         const level = countLevel(cell.total, thresholds);
@@ -996,7 +1040,6 @@ export function CalendarYearView({
             : t("myMessages.calendar.yearMonthLabel", { month: monthShort, count: cell.total }),
           `${monthShort} · ${cell.total}`,
         ], tokens, rowWidth);
-        const below = compact && Math.floor(index / columns) === 0;
         const showTooltip = tooltipMonth === cell.month;
         const chosen = cell.month === visibleMonth;
         const current = monthKeyOfDay(today) === cell.month;
@@ -1026,11 +1069,24 @@ export function CalendarYearView({
               focusable
               ref={node => registerMonth(index, node as unknown as FocusTarget | null)}
               tabIndex={focused && cell.selectable ? 0 : -1}
+              {...(platform === "web" ? pressKeyDownProps(event => {
+                const key = keyFromEvent(event);
+                if (key === "Enter" || key === " ") keyboardPress.current = true;
+              }) : {})}
               onPressIn={() => {
                 pointerDown.current = true;
+                keyboardPress.current = false;
                 setKeysVisible(false);
               }}
-              onPress={() => { pointerDown.current = false; onEnterMonth(cell.month); }}
+              onPress={(event: unknown) => {
+                pointerDown.current = false;
+                // A keyboard Enter reaches the press either as the keyup event or as the
+                // click that follows the flagged keydown; a pointer click carries neither.
+                const key = keyFromEvent(event);
+                const keyboard = keyboardPress.current || key === "Enter" || key === " ";
+                keyboardPress.current = false;
+                onEnterMonth(cell.month, keyboard);
+              }}
               onFocus={() => { commitFocusMonth(index); setFocusInside(true); }}
               onHoverIn={() => setHoverMonth(cell.month)}
               onHoverOut={() => setHoverMonth(null)}
@@ -1056,10 +1112,10 @@ export function CalendarYearView({
             </Pressable>
             {showTooltip ? (
               <>
-                <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(index % columns, columns, rowWidth, tokens, yearLabel, below)}>
-                  <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + 4 }}>{yearLabel}</Text>
+                <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(index % columns, columns, rowWidth, tokens, yearLabel)}>
+                  <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{yearLabel}</Text>
                 </View>
-                <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens, below)} />
+                <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens)} />
               </>
             ) : null}
           </View>

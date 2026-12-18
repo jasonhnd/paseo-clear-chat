@@ -1,6 +1,7 @@
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import { buildCardContexts, contextEntryFromTimeline, type CardTurnContext } from "./answer-context";
-import { unansweredQuestionIn, unansweredTimelineEntry } from "../shared/unanswered-questions";
+import { unansweredQuestionIn, unansweredTimelineEntry, type UnansweredQuestionRow } from "../shared/unanswered-questions";
+import { parseOptionQuestions } from "../shared/option-questions";
 
 export const QUEUE_RECEIPT_MS = 1_500;
 
@@ -35,7 +36,7 @@ export async function readQueueReply(handle: PaseoAgentHandle, allowRunning = fa
     .map(unansweredTimelineEntry);
   const waiting = unansweredQuestionIn(entries);
   if (!waiting) return null;
-  const reply = entries.reverse().find(entry => entry.kind === "assistant");
+  const reply = entries.find((entry: ReturnType<typeof unansweredTimelineEntry>) => entry.kind === "assistant" && entry.at === waiting.at);
   if (reply?.text === undefined) return null;
   // If the snapshot knows about a newer user message that the projected tail did not
   // include, the read has not proved this question is still waiting.
@@ -53,4 +54,17 @@ export async function readQueueReply(handle: PaseoAgentHandle, allowRunning = fa
     context = undefined;
   }
   return { at: waiting.at, text: reply.text, running, ...(context ? { context } : {}) };
+}
+
+/**
+ * A queue row's `replyText` names the asking reply. When a later reply without questions
+ * sits behind it, the daemon's text for that field is the later reply's prose rather than
+ * the asking reply; drop such a text so the row binds to the page read's own question.
+ */
+export function queueRowsWithVerifiedReplyText(rows: readonly UnansweredQuestionRow[]): UnansweredQuestionRow[] {
+  return rows.map(row => {
+    if (row.replyText === undefined || parseOptionQuestions(row.replyText)) return row;
+    const { replyText: _laterReply, ...rest } = row;
+    return rest;
+  });
 }

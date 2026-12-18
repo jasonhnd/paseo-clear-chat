@@ -23,7 +23,7 @@ function page(id, entries, patch = {}) {
 }
 const turn = () => new Promise(setImmediate);
 
-const { readQueueReply } = createTsModules().load("client/answer-queue.ts");
+const { readQueueReply, queueRowsWithVerifiedReplyText } = createTsModules().load("client/answer-queue.ts");
 const machine = at => user(at, "Supervised process worker started");
 function queueReadHandle(status, lastUserAt, entries) {
   const agent = { id: "amber", status, lastUserMessageAt: new Date(lastUserAt).toISOString() };
@@ -51,6 +51,25 @@ for (const [label, entries, lastUserAt] of [
   });
 }
 
+test("queueRowsWithVerifiedReplyText keeps the asking reply text and drops a later reply's prose", () => {
+  const asked = { agentId: "amber", title: "Amber conversation", askedAt: FIRST, questionCount: 1, firstQuestionTitle: "Which plan?" };
+  assert.equal(queueRowsWithVerifiedReplyText([{ ...asked, replyText: reply }])[0].replyText, reply);
+  const dropped = queueRowsWithVerifiedReplyText([{ ...asked, replyText: "Still thinking about it." }])[0];
+  assert.equal("replyText" in dropped, false);
+  assert.equal(dropped.askedAt, FIRST);
+});
+
+test("the queue card opens and sends when the scan row names a later prose reply as its text", async t => {
+  const q = fixture(t);
+  q.state.rows = [{ ...amber, replyText: "Still thinking about it." }, blue];
+  q.state.pages.set("amber", page("amber", [assistant(FIRST), assistant(FIRST + 1, "Still thinking about it.")]));
+  await q.settle();
+  q.press("option-row-A");
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
+
 test("readQueueReply reads the question through a host system-error row", async () => {
   // The host appends a failed turn as an assistant row starting "[System Error]"; the
   // question before it is still the reply the card sends against.
@@ -61,13 +80,21 @@ test("readQueueReply reads the question through a host system-error row", async 
   assert.deepEqual(await readQueueReply(handle), { at: FIRST, text: reply, running: false });
 });
 
-test("readQueueReply does not skip an ordinary new reply before a host system-error row", async () => {
+test("readQueueReply walks back past an ordinary prose reply to the waiting question", async () => {
+  const handle = queueReadHandle("idle", FIRST, [
+    assistant(FIRST),
+    entry("assistant_message", "Still thinking about it.", FIRST + 1000),
+  ]);
+  assert.deepEqual(await readQueueReply(handle), { at: FIRST, text: reply, running: false });
+});
+
+test("readQueueReply keeps the earlier question waiting through a host system-error row and prose", async () => {
   const handle = queueReadHandle("idle", FIRST, [
     assistant(FIRST),
     entry("assistant_message", "Done. Anything else?", FIRST + 1000),
     entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", FIRST + 2000),
   ]);
-  assert.equal(await readQueueReply(handle), null, "a normal new reply still ends the wait");
+  assert.deepEqual(await readQueueReply(handle), { at: FIRST, text: reply, running: false });
 });
 
 test("readQueueReply reads the question through a host command-error row", async () => {
@@ -86,12 +113,12 @@ test("readQueueReply treats a user row with a host error prefix as the person's 
   assert.equal(await readQueueReply(handle), null, "the person spoke, so the question no longer waits");
 });
 
-test("readQueueReply lets an assistant reply that writes [Error] without the host space end the wait", async () => {
+test("readQueueReply keeps the wait after an assistant reply that writes [Error] without the host space", async () => {
   const handle = queueReadHandle("idle", FIRST, [
     assistant(FIRST),
     entry("assistant_message", "[Error]: the tool printed a failure", FIRST + 1000),
   ]);
-  assert.equal(await readQueueReply(handle), null, "the model's own reply still ends the wait");
+  assert.deepEqual(await readQueueReply(handle), { at: FIRST, text: reply, running: false });
 });
 
 function fixture(t, options = {}) {
@@ -172,7 +199,7 @@ function queueFocusProbe(q, document = { visibilityState: "visible", activeEleme
   const focused = [];
   const attach = (tree, title, visibility = {}) => {
     const card = q.one("option-card", tree);
-    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send|stopped-confirm-send|limit-send-anyway)$/.test(node.props.testID ?? "")).map(({ props }) => {
+    const nodes = new Map(q.h.nodes(card, node => /^option-(row-[A-Z]|send|stopped-confirm-send|limit-(trim|send-anyway|confirm|cancel))$/.test(node.props.testID ?? "")).map(({ props }) => {
       const id = props.testID;
       const element = {
         getAttribute: name => name === "data-testid" ? id : null,
@@ -619,7 +646,7 @@ test("an over-cap answer on a stopped agent clears both gates and keeps the same
   assert.deepEqual(q.sends, [["amber", "1A,B,C"]], "the confirmed text is exactly what the card held");
 });
 
-test("the stopped confirmation hands keyboard focus to its own Send anyway", async t => {
+test("the stopped confirmation hands keyboard focus to its own Send anyway, then to Keep only", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const q = fixture(t, { compact: false, platform: "web", agents: { amber: { status: "error" } }, reply: cappedMulti });
   q.state.rows = [{ ...amber, status: "error" }, blue];
@@ -637,10 +664,12 @@ test("the stopped confirmation hands keyboard focus to its own Send anyway", asy
   t.mock.timers.tick(0);
   assert.deepEqual(probe.focused.map(([, id]) => id), ["option-stopped-confirm-send"]);
   probe.focused.length = 0;
-  q.press("option-stopped-confirm-send");
+  const stoppedSend = q.one("option-stopped-confirm-send");
+  assert.ok(stoppedSend);
+  stoppedSend.props.onPress({ nativeEvent: { key: "Enter" } });
   probe.attach(await q.settle(), amber.title);
   t.mock.timers.tick(0);
-  assert.deepEqual(probe.focused.map(([, id]) => id), ["option-limit-send-anyway"]);
+  assert.deepEqual(probe.focused.map(([, id]) => id), ["option-limit-trim"]);
 });
 
 test("a refreshed replacement at the same timestamp gets a fresh card, not the old selections", async t => {
@@ -767,7 +796,7 @@ for (const [label, change, dispatch] of [
   ["a reply from another device during Undo", () => page("amber", [assistant(FIRST), user(FIRST + 1, "1B")]), "timer"],
   ["the same answer from another device", () => page("amber", [assistant(FIRST), user(FIRST + 1, "1A")]), "send-now"],
   ["a different question set at the same timestamp", () => page("amber", [assistant(FIRST, reply.replace("Ship", "Restart"))]), "direct"],
-  ["a newer assistant reply", () => page("amber", [assistant(FIRST), assistant(FIRST + 1, "All done.")]), "direct"],
+  ["a newer question reply", () => page("amber", [assistant(FIRST), assistant(FIRST + 1, reply)]), "direct"],
   ["a running conversation", () => page("amber", [assistant(FIRST)], { agent: { id: "amber", status: "running" } }), "direct"],
 ]) {
   test(`the queue does not send after ${label}`, async t => {
@@ -787,6 +816,16 @@ for (const [label, change, dispatch] of [
     assert.match(q.h.text(q.one("option-send")), /Blue conversation/);
   });
 }
+
+test("the queue still sends the waiting card after a newer prose reply", async t => {
+  const q = fixture(t);
+  await q.settle();
+  q.press("option-row-A");
+  q.state.pages.set("amber", page("amber", [assistant(FIRST), assistant(FIRST + 1, "All done.")]));
+  q.press("option-send");
+  await q.settle();
+  assert.deepEqual(q.sends, [["amber", "1A"]]);
+});
 
 test("an incomplete or wrong-agent timeline fails closed and preserves the answer for retry", async t => {
   const q = fixture(t);

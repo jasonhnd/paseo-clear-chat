@@ -15,13 +15,14 @@ function hasCode(parts: Part[]): boolean {
 
 const webWrap = { whiteSpace: "pre-wrap", overflowWrap: "anywhere" } as TextStyle;
 
-export function InlineCardMarkdown({ parts, style, tokens, linkHint, selectable, interactive = true }: {
+export function InlineCardMarkdown({ parts, style, tokens, linkHint, selectable, interactive = true, accessibilityRole }: {
   parts: Part[];
   style: TextStyle;
   tokens: ExtendedThemeTokens;
   linkHint: string;
   selectable?: boolean;
   interactive?: boolean;
+  accessibilityRole?: "header";
 }) {
   const web = Platform.OS === "web";
   function render(spans: Part[]): React.ReactNode[] {
@@ -44,5 +45,5 @@ export function InlineCardMarkdown({ parts, style, tokens, linkHint, selectable,
       return <Text key={i} style={{ fontWeight: emphasis.length > 1 ? "700" : undefined, fontStyle: emphasis.length % 2 ? "italic" : undefined }}>{render(part.children)}</Text>;
     });
   }
-  return <Text selectable={selectable || hasCode(parts) || undefined} style={web ? { ...style, ...webWrap } : style}>{render(parts)}</Text>;
+  return <Text selectable={selectable || hasCode(parts) || undefined} accessibilityRole={accessibilityRole} style={web ? { ...style, ...webWrap } : style}>{render(parts)}</Text>;
 }

@@ -7,7 +7,7 @@ import type {
 } from "../shared/unanswered-questions";
 import { visibleUnansweredRows, sortUnansweredRows, type UnansweredCardKey } from "../shared/unanswered-questions";
 import { mergePendingApprovals, pendingApprovalFrom, type PendingApprovalRow } from "../shared/pending-approvals";
-import { listOptionSessions, optionSessionVersion, subscribeOptionSession } from "./option-session";
+import { listOptionSessions, optionSessionVersion, subscribeAnswerConfirmed, subscribeOptionSession } from "./option-session";
 import {
   areEnhancerPreferencesReady,
   getEnhancerPreferences,
@@ -26,8 +26,9 @@ import { currentTimers, type FeedTimers } from "./my-messages-clock";
  * said" block and every badge read the same number.
  *
  * 1. Source: the `history.unanswered` answer. That method
- *    decides what a waiting question is (latest reply asks lettered questions, the turn
- *    has ended, no human message after it, conversation active in the last seven days).
+ *    decides what a waiting question is (the newest reply that asks lettered questions,
+ *    with no human message after it while prose replies after it are skipped, the turn
+ *    has ended, conversation active in the last seven days).
  *    A top-level conversation counts on its own; a foreground child counts under its
  *    parent and is labelled as a sub-agent. This module adds no question detection of its
  *    own. The two client-only exclusions the "What I said" block applies - a card dismissed
@@ -187,9 +188,32 @@ export function countUnansweredQuestions(
 }
 
 /**
+ * Cards whose answer was confirmed sent and whose targeted recheck has not settled yet.
+ * Their row stays hidden until the recheck replaces or keeps it, so the count never dips
+ * during the countdown and flashes back at confirmation.
+ */
+const confirmedSendCards = new Map<string, number>();
+const confirmedSendKey = (agentId: string, at: number) => `${agentId}\u0000${at}`;
+
+/** Keep a confirmed card's row out of both surfaces until the returned release runs. */
+export function holdConfirmedSend(agentId: string, at: number): () => void {
+  const key = confirmedSendKey(agentId, at);
+  confirmedSendCards.set(key, (confirmedSendCards.get(key) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const count = confirmedSendCards.get(key) ?? 0;
+    if (count <= 1) confirmedSendCards.delete(key);
+    else confirmedSendCards.set(key, count - 1);
+  };
+}
+
+/**
  * The rows both count surfaces show: the daemon's rows minus a card dismissed with
- * "Not options" and minus a card whose send is counting down or in flight. This is the
- * same pair of client-only states the "What I said" block removes.
+ * "Not options" and minus a card whose send is counting down, in flight, or confirmed
+ * and still waiting for its targeted recheck. This is the same pair of client-only
+ * states the "What I said" block removes.
  */
 export function countableUnansweredRows(
   rows: readonly UnansweredQuestionRow[],
@@ -197,8 +221,9 @@ export function countableUnansweredRows(
   const dismissed = getEnhancerPreferences().dismissedOptionReplies;
   const pending: UnansweredCardKey[] = [];
   for (const row of rows) {
-    if (listOptionSessions(row.agentId).some(session => session.at === row.askedAt
-      && (session.holdUntil !== null || session.sendState === "sending"))) {
+    if (confirmedSendCards.has(confirmedSendKey(row.agentId, row.askedAt))
+      || listOptionSessions(row.agentId).some(session => session.at === row.askedAt
+        && (session.holdUntil !== null || session.sendState === "sending"))) {
       pending.push({ agentId: row.agentId, at: row.askedAt });
     }
   }
@@ -389,6 +414,9 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   let pendingVisibleRefresh = false;
   let stopAgentEvents: (() => void) | null = null;
   let stopApprovalEvents: (() => void) | undefined;
+  let stopAnswerConfirmed: (() => void) | undefined;
+  /** Releases of holds this store added for confirmed sends. */
+  const confirmedHolds = new Set<() => void>();
   let directorySubscription: { release?: () => Promise<void> } | null = null;
   let stopEnabledListener: () => void = () => {};
   let stopVisibilityListener: () => void = () => {};
@@ -625,18 +653,29 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported, permissions, hasAnswer);
   }
 
-  async function runRecheck(agentIds: readonly string[]): Promise<void> {
+  async function runRecheck(agentIds: readonly string[], beforeEmit?: () => void): Promise<void> {
     try {
       const result = await request({ recheckAgentIds: [...agentIds] });
       if (stopped) return;
       if (result.unsupported) throw new Error("Question recheck is unavailable");
-      if (result.generatedAt !== undefined && result.generatedAt < lastAnswerAt) return;
+      if (result.generatedAt !== undefined && result.generatedAt < lastAnswerAt) {
+        // A late or reused answer is ignored; a confirmed send still needs its hold
+        // released and the kept row redrawn.
+        if (beforeEmit) {
+          beforeEmit();
+          emit([...snapshot.rows], [...snapshot.unchecked], snapshot.directoryPartial,
+            snapshot.workspaces, true, snapshot.unsupported);
+        }
+        return;
+      }
       const { rows, unchecked } = mergeUnansweredRecheck(snapshot, result, agentIds);
       if (result.generatedAt !== undefined) lastAnswerAt = result.generatedAt;
+      beforeEmit?.();
       emit(rows, unchecked, snapshot.directoryPartial, snapshot.workspaces,
         fullRefreshFailed || snapshot.directoryPartial || unchecked.length > 0, snapshot.unsupported);
     } catch {
       if (stopped) return;
+      beforeEmit?.();
       emit(snapshot.rows, snapshot.unchecked, snapshot.directoryPartial, snapshot.workspaces, true, snapshot.unsupported);
     }
   }
@@ -675,6 +714,37 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     if (!started || stopped || !scanning() || snapshot.unsupported) return;
     const targets = uncheckedRecheckIds(snapshot.unchecked, agentIds);
     if (targets.length > 0) await trackScan(runRecheck(targets), true);
+  }
+
+  /**
+   * A card's send was confirmed. Keep its row hidden while a targeted recheck asks the
+   * daemon about this conversation alone; only that conversation's row can change and
+   * approvals, other rows and the scan cadence are untouched. A failed or unchecked
+   * recheck leaves the row in place, so it is never deleted without proof.
+   */
+  function noteAnswerConfirmed(agentId: string, at: number): void {
+    if (stopped) return;
+    const releaseHold = holdConfirmedSend(agentId, at);
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      confirmedHolds.delete(release);
+      releaseHold();
+    };
+    confirmedHolds.add(release);
+    void (async () => {
+      try {
+        while (inFlight !== null) await inFlight;
+        if (!started || stopped || !scanning() || snapshot.unsupported) return;
+        const known = snapshot.rows.some(row => row.agentId === agentId)
+          || snapshot.unchecked.some(row => row.agentId === agentId);
+        if (!known) return;
+        await trackScan(runRecheck([agentId], release), true);
+      } finally {
+        release();
+      }
+    })();
   }
 
   function clearTimer(): void {
@@ -766,6 +836,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     // only delivers updates while its own list stream is held still needs the listing below.
     attachAgentEvents();
     stopApprovalEvents = options.subscribeApprovalChanges?.(scheduleFreshScan);
+    stopAnswerConfirmed = subscribeAnswerConfirmed((agentId, at) => noteAnswerConfirmed(agentId, at));
     const first = scanActive ? refresh() : Promise.resolve();
     arm();
     return first;
@@ -821,6 +892,10 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     stopAgentEvents?.();
     stopAgentEvents = null;
     stopApprovalEvents?.();
+    stopAnswerConfirmed?.();
+    stopAnswerConfirmed = undefined;
+    for (const release of [...confirmedHolds]) release();
+    confirmedHolds.clear();
     const subscription = directorySubscription;
     directorySubscription = null;
     if (subscription?.release) void subscription.release().catch(() => {});

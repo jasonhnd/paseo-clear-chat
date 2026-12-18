@@ -180,6 +180,20 @@ function layoutBox(draw, h, testID, width) {
   return draw();
 }
 
+/** Element children in layout order, flattening React arrays. */
+function elementChildren(node) {
+  const out = [];
+  const visit = value => {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (value && typeof value === "object" && value.props) out.push(value);
+  };
+  visit(node.props.children);
+  return out;
+}
+
 function pathTo(tree, target) {
   if (Array.isArray(tree)) {
     for (const child of tree) {
@@ -242,6 +256,7 @@ function keyEvent(key) {
 function domFocus(all, testID = "my-messages-calendar-cell") {
   const nodes = new Map();
   let focused = null;
+  let focusOptions;
   return {
     attach(tree) {
       const seen = new Set();
@@ -250,7 +265,7 @@ function domFocus(all, testID = "my-messages-calendar-cell") {
         seen.add(label);
         let fake = nodes.get(label);
         if (!fake) {
-          fake = { focus() { focused = label; }, ref: null };
+          fake = { focus(options) { focused = label; focusOptions = options; }, ref: null };
           nodes.set(label, fake);
         }
         fake.ref = node.props.ref;
@@ -264,6 +279,7 @@ function domFocus(all, testID = "my-messages-calendar-cell") {
       return focused;
     },
     get focused() { return focused; },
+    get focusOptions() { return focusOptions; },
     blur() { focused = null; },
   };
 }
@@ -488,6 +504,150 @@ test("year view arrows move focus with a bubble and Enter opens that month", asy
   await flush();
   assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "February 2026");
   assert.equal(history.calls.at(-1)[1].day, "2026-02-01");
+});
+
+test("Enter from the year view on the current month focuses today and shows the ring", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 2 }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one, cell, all, monthCell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  // Attach the cells first, as the browser does, so the hand-off focuses a mounted node.
+  const dom = domFocus(all);
+  dom.attach(draw());
+  // Start on another day of the current month so the entry has to pick today again.
+  cell(draw(), "Mar 10 Tue").props.onPress();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "2026");
+  const march = monthCell(tree, "March 2026");
+  // A keyboard Enter presses the focused cell: press-in, keydown, then the press itself.
+  march.props.onPressIn();
+  march.props.onKeyDown?.(keyEvent("Enter"));
+  march.props.onPress();
+  await flush();
+  draw();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "March 2026");
+  const today = cell(tree, "Mar 15 Sun");
+  assert.equal(today.props.tabIndex, 0);
+  assert.equal(today.props.style.outlineWidth, 2, "the selected day draws the keyboard ring");
+  assert.equal(today.props.style.outlineStyle, "dashed");
+  assert.equal(dom.focused?.startsWith("Mar 15 Sun"), true, "DOM focus lands on the selected day");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
+
+  // The arrow keys continue from the focused cell.
+  one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowLeft"));
+  await flush();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(dom.focused?.startsWith("Mar 14 Sat"), true);
+  assert.equal(cell(tree, "Mar 14 Sat").props.style.outlineWidth, 2);
+  assert.equal(cell(tree, "Mar 15 Sun").props.style.outlineWidth, 0);
+});
+
+test("Enter from the year view on another month focuses its first day and shows the ring", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, "2026-02-02": 1, [dayKey(0)]: 1 },
+    { firstDay: "2026-01-02" }), {});
+  const { draw, one, cell, all, monthCell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  const february = monthCell(tree, "February 2026");
+  february.props.onPress(keyEvent("Enter"));
+  await flush();
+  draw();
+  tree = draw();
+  const dom = domFocus(all);
+  dom.attach(tree);
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "February 2026");
+  assert.equal(history.calls.at(-1)[1].day, "2026-02-01");
+  const first = cell(tree, "Feb 1 Sun");
+  assert.equal(first.props.tabIndex, 0);
+  assert.equal(first.props.style.outlineWidth, 2, "the first day of another month draws the keyboard ring");
+  assert.equal(dom.focused?.startsWith("Feb 1 Sun"), true, "DOM focus lands on the first day");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
+
+  one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowRight"));
+  await flush();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(dom.focused?.startsWith("Feb 2 Mon"), true);
+  assert.equal(cell(tree, "Feb 2 Mon").props.style.outlineWidth, 2);
+  assert.equal(cell(tree, "Feb 1 Sun").props.style.outlineWidth, 0);
+});
+
+test("T in the year view returns to the current month with today focused and ringed", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 2 }), {
+    [dayKey(0)]: dayResult([]), "2026-01-02": dayResult([]),
+  });
+  const { draw, one, cell, all, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  one(draw(), "my-messages-calendar-prev").props.onPress();
+  cell(draw(), "Jan 2 Fri").props.onPress();
+  await flush();
+  assert.equal(h.text(one(draw(), "my-messages-calendar-title")), "January 2026");
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  one(tree, "my-messages-calendar-year").props.onKeyDown(keyEvent("t"));
+  await flush();
+  draw();
+  tree = draw();
+  const dom = domFocus(all);
+  dom.attach(tree);
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "March 2026");
+  assert.equal(h.text(one(tree, "my-messages-screen-summary")), "Today · Mar 15 Sun");
+  const today = cell(tree, "Mar 15 Sun");
+  assert.equal(today.props.tabIndex, 0);
+  assert.equal(today.props.style.outlineWidth, 2, "today draws the keyboard ring after T");
+  assert.equal(dom.focused?.startsWith("Mar 15 Sun"), true, "DOM focus lands on today");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the hand-off focus keeps the scroll position");
+
+  one(tree, "my-messages-calendar-grid").props.onKeyDown(keyEvent("ArrowLeft"));
+  await flush();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(dom.focused?.startsWith("Mar 14 Sat"), true);
+  assert.equal(cell(tree, "Mar 14 Sat").props.style.outlineWidth, 2);
+});
+
+test("a pointer entry from the year view leaves no forced focus ring", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, "2026-02-02": 1, [dayKey(0)]: 1 },
+    { firstDay: "2026-01-02" }), {});
+  const { draw, one, cell, all, monthCell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  const february = monthCell(tree, "February 2026");
+  february.props.onPressIn();
+  february.props.onPress();
+  await flush();
+  draw();
+  tree = draw();
+  const dom = domFocus(all);
+  dom.attach(tree);
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "February 2026");
+  assert.equal(cell(tree, "Feb 1 Sun").props.tabIndex, 0);
+  assert.equal(cell(tree, "Feb 1 Sun").props.style.outlineWidth, 0, "a pointer entry keeps the ring off");
+  assert.equal(all(tree, "my-messages-calendar-cell").every(node => node.props.style.outlineWidth === 0), true);
+  assert.equal(dom.focused, null, "a pointer entry does not move DOM focus into the grid");
+  assert.equal(dom.focusOptions, undefined, "a pointer entry never calls focus");
+
+  // The Today button is also a pointer path.
+  one(tree, "my-messages-calendar-title").props.onPress();
+  draw();
+  one(draw(), "my-messages-calendar-today").props.onPress();
+  await flush();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-calendar-title")), "March 2026");
+  assert.equal(cell(tree, "Mar 15 Sun").props.style.outlineWidth, 0);
+  assert.equal(all(tree, "my-messages-calendar-cell").every(node => node.props.style.outlineWidth === 0), true);
 });
 
 test("month header arrows stop at the first record month and at the current month", async t => {
@@ -1580,6 +1740,36 @@ test("the compact header arrows are at least a 44 pixel target", async t => {
   }
 });
 
+test("the compact header Today, Refresh and month title meet the 44 pixel target", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }, { firstDay: "2026-01-02" }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  for (const id of ["my-messages-calendar-today", "my-messages-screen-refresh", "my-messages-calendar-title"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.ok(style.minHeight >= 44, `${id} minHeight ${style.minHeight}`);
+    assert.ok(style.minWidth >= 44, `${id} minWidth ${style.minWidth}`);
+  }
+  // The title keeps the same target after it switches to the year view.
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  const yearStyle = one(draw(), "my-messages-calendar-title").props.style ?? {};
+  assert.ok(yearStyle.minHeight >= 44, `year title minHeight ${yearStyle.minHeight}`);
+});
+
+test("wide header Today, Refresh and month title keep their text sized target", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }, { firstDay: "2026-01-02" }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one } = fixture(t, { historyRpc: history, compact: false });
+  draw();
+  await flush();
+  for (const id of ["my-messages-calendar-today", "my-messages-screen-refresh", "my-messages-calendar-title"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.equal(style.minHeight, undefined, id);
+    assert.equal(style.minWidth, undefined, id);
+  }
+});
+
 test("all three locales define the calendar text with matching interpolation", () => {
   const keys = {
     today: [], previousMonth: [], nextMonth: [], previousYear: [], nextYear: [],
@@ -1853,47 +2043,113 @@ test("a measured narrow year row shortens the month bubble instead of clipping i
   assert.match(String(monthCell(draw(), "March 2026").props.accessibilityLabel), /March 2026 · 3 messages/);
 });
 
-test("the narrow column opens a first-row bubble downward so its own scroll cannot clip it", async t => {
+test("a first-row bubble sits in reserved clearance so it covers neither the weekday names nor the next row", async t => {
   const history = historyFor(daysResult({ [dayKey(0)]: 2 }, { firstDay: "2026-03-09" }),
     { [dayKey(0)]: dayResult([]) });
-  const narrow = fixture(t, { historyRpc: history, compact: true });
-  narrow.draw();
-  await flush();
-  const bubble = (tree) => ({
-    card: narrow.h.nodes(tree, node => node.props.testID === "my-messages-calendar-tooltip")[0],
-    arrow: narrow.h.nodes(tree, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0],
+  const cardReach = (h, tip) => {
+    const text = h.nodes(tip, node => node.type === "Text")[0];
+    const style = tip.props.style;
+    assert.equal(style.position, "absolute");
+    assert.equal(style.bottom, "100%", "the card opens above its cell");
+    assert.equal(style.top, undefined, "the card does not open below the cell");
+    assert.equal(style.marginBottom, 6);
+    const height = text.props.style.lineHeight + style.paddingVertical * 2 + style.borderWidth * 2;
+    return height + style.marginBottom;
+  };
+  const checkMonth = async (compact, label) => {
+    const { draw, cell, h } = fixture(t, { historyRpc: history, compact });
+    draw();
+    await flush();
+    // March's first row is 23 February - 1 March.
+    cell(draw(), "Mar 1 Sun").props.onHoverIn();
+    const placed = layoutBox(draw, h, "my-messages-calendar-row", 282);
+    const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    const arrow = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
+    const reach = cardReach(h, tip);
+    assert.equal(arrow.props.style.bottom, "100%", `${label}: the point still faces down from the card`);
+    assert.equal(arrow.props.style.top, undefined);
+    assert.equal(arrow.props.style.marginBottom, 2);
+    const grid = h.nodes(placed, node => node.props.testID === "my-messages-calendar-grid")[0];
+    const children = elementChildren(grid);
+    const ids = children.map(node => node.props.testID);
+    const weekdays = ids.indexOf("my-messages-calendar-weekdays");
+    const clearance = ids.indexOf("my-messages-calendar-bubble-clearance");
+    const firstRow = ids.indexOf("my-messages-calendar-row");
+    assert.ok(weekdays >= 0, `${label}: the weekday header is rendered`);
+    assert.equal(h.nodes(children[weekdays], node => node.type === "Text").length, 7);
+    assert.equal(clearance, weekdays + 1, `${label}: the reserved band sits right below the weekday header`);
+    assert.equal(firstRow, clearance + 1, `${label}: the first day row follows the reserved band`);
+    const band = children[clearance].props.style.height;
+    assert.ok(band >= reach, `${label}: the band is ${band}px but the card reaches ${reach}px above its cell`);
+
+    // A middle row keeps its card directly above its cell.
+    cell(draw(), "Mar 15 Sun").props.onHoverIn();
+    const middle = layoutBox(draw, h, "my-messages-calendar-row", 282);
+    const middleTip = h.nodes(middle, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    cardReach(h, middleTip);
+  };
+  await checkMonth(true, "narrow");
+  await checkMonth(false, "wide");
+
+  // The reserved band grows with the text scale, as the card does.
+  const scaled = { ...BASE_PREFERENCES, textScale: 1.35 };
+  const zoom = fixture(t, {
+    historyRpc: history, compact: true, realTheme: true, themeColors: DARK_THEME, preferences: scaled,
   });
-
-  // March's first row is 23 February – 1 March.
-  narrow.cell(narrow.draw(), "Mar 1 Sun").props.onHoverIn();
-  const first = bubble(layoutBox(narrow.draw, narrow.h, "my-messages-calendar-row", 282));
-  assert.ok(first.card, "the first row draws its card");
-  assert.equal(first.card.props.style.top, "100%", "the card opens below the cell");
-  assert.equal(first.card.props.style.bottom, undefined);
-  assert.equal(first.card.props.style.marginTop, 6);
-  assert.equal(first.arrow.props.style.top, "100%");
-  assert.equal(first.arrow.props.style.marginTop, 2);
-  assert.equal(first.arrow.props.style.borderLeftWidth, 1, "the point closes on the side facing the reader");
-  assert.equal(first.arrow.props.style.borderTopWidth, 1);
-  assert.equal(first.arrow.props.style.borderRightWidth, undefined);
-  assert.equal(first.arrow.props.style.bottom, undefined);
-
-  // A middle row still opens above its cell, as the page was measured.
-  narrow.cell(narrow.draw(), "Mar 15 Sun").props.onHoverIn();
-  const middle = bubble(layoutBox(narrow.draw, narrow.h, "my-messages-calendar-row", 282));
-  assert.equal(middle.card.props.style.bottom, "100%");
-  assert.equal(middle.card.props.style.top, undefined);
-  assert.equal(middle.arrow.props.style.borderRightWidth, 1);
-  assert.equal(middle.arrow.props.style.borderBottomWidth, 1);
-
-  // The wide layout has no bounded column around the grid, so its first row keeps the card above.
-  const wide = fixture(t, { historyRpc: history, compact: false });
-  wide.draw();
+  zoom.draw();
   await flush();
-  wide.cell(wide.draw(), "Mar 1 Sun").props.onHoverIn();
-  const widePlaced = layoutBox(wide.draw, wide.h, "my-messages-calendar-row", 288);
-  const wideCard = wide.h.nodes(widePlaced, node => node.props.testID === "my-messages-calendar-tooltip")[0];
-  assert.equal(wideCard.props.style.bottom, "100%", "the wide grid keeps the card above the cell");
+  zoom.cell(zoom.draw(), "Mar 1 Sun").props.onHoverIn();
+  const zoomPlaced = layoutBox(zoom.draw, zoom.h, "my-messages-calendar-row", 282);
+  const zoomTip = zoom.h.nodes(zoomPlaced, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+  const zoomReach = cardReach(zoom.h, zoomTip);
+  const zoomBand = zoom.h.nodes(zoomPlaced, node => node.props.testID === "my-messages-calendar-bubble-clearance")[0];
+  assert.ok(zoomBand && zoomBand.props.style.height >= zoomReach,
+    `scaled band ${zoomBand?.props.style.height} fits scaled card reach ${zoomReach}`);
+  assert.ok(zoomReach > 36, "the fixture really grew the card");
+
+  // The year view's first row also opens above, inside the grid's own top padding.
+  for (const compact of [true, false]) {
+    const { draw, one, monthCell, h } = fixture(t, { historyRpc: history, compact });
+    draw();
+    await flush();
+    one(draw(), "my-messages-calendar-title").props.onPress();
+    monthCell(draw(), "March 2026").props.onHoverIn();
+    const placed = layoutBox(draw, h, "my-messages-calendar-year", compact ? 320 : 900);
+    const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    const reach = cardReach(h, tip);
+    const year = h.nodes(placed, node => node.props.testID === "my-messages-calendar-year")[0];
+    const pad = year.props.style.paddingTop;
+    assert.ok(pad >= reach,
+      `${compact ? "narrow" : "wide"} year top padding ${pad} fits card reach ${reach}`);
+  }
+});
+
+test("a first-row decision bubble stays on one line at a large text scale so the clearance covers it", async t => {
+  const scaled = { ...BASE_PREFERENCES, textScale: 1.35 };
+  const history = historyFor(daysResult({ "2026-03-01": 1 }, {
+    firstDay: "2026-03-01",
+    decisionDays: [{ day: "2026-03-01", count: 1 }],
+  }), { "2026-03-01": dayResult([]) });
+  const { draw, cell, h } = fixture(t, {
+    historyRpc: history, compact: true, realTheme: true, themeColors: DARK_THEME, preferences: scaled,
+  });
+  draw();
+  await flush();
+  cell(draw(), "Mar 1 Sun").props.onHoverIn();
+  const placed = layoutBox(draw, h, "my-messages-calendar-row", 282);
+  const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+  const text = h.nodes(tip, node => node.type === "Text")[0];
+  const style = tip.props.style;
+  assert.match(h.text(tip), /1 decision/);
+  assert.equal(text.props.numberOfLines, 1, "a decision card is held to one line like every other card");
+  const label = h.text(tip);
+  const width = h.load("client/components/my-messages-calendar-views.tsx")
+    .bubbleTextWidth(label, text.props.style.fontSize) + 2 * (style.paddingHorizontal + style.borderWidth);
+  assert.ok(width > 282, `the fixture label (${width}px) really does not fit a 282px row on one line`);
+  const reach = text.props.style.lineHeight + style.paddingVertical * 2 + style.borderWidth * 2 + style.marginBottom;
+  const band = h.nodes(placed, node => node.props.testID === "my-messages-calendar-bubble-clearance")[0];
+  assert.ok(band.props.style.height >= reach,
+    `the ${band.props.style.height}px band fits one line ${reach}px but not a wrapped second line`);
 });
 
 test("rendered marks use the measured dot, outline, page seam and today weight", async t => {

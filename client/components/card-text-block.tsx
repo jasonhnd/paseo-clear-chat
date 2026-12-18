@@ -1,18 +1,81 @@
 import React from "react";
 import { Platform, ScrollView, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import { radius, type ExtendedThemeTokens } from "./theme-tokens";
+import { parseCardTable, type CardTable } from "../../shared/card-blocks";
+import { cardMarkdown, InlineCardMarkdown } from "./inline-card-markdown";
 
 const padding = 8;
 const visibleLines = 8;
 const webNoWrap = { whiteSpace: "pre", overflowWrap: "normal", wordBreak: "normal" } as TextStyle;
 
-export function CardTextBlock({ kind, text, tokens, label, interactive }: {
+function CardTableGrid({ table, tokens, label, interactive, linkHint }: {
+  table: CardTable;
+  tokens: ExtendedThemeTokens;
+  label: string;
+  interactive: boolean;
+  linkHint: string;
+}) {
+  const web = Platform.OS === "web";
+  const lineHeight = tokens.fs(18);
+  const rowHeight = lineHeight + 8;
+  const maxHeight = visibleLines * rowHeight + 2 * padding;
+  const surface = { minWidth: 0, maxWidth: "100%", flexGrow: 0, flexShrink: 0, borderRadius: radius.block,
+    backgroundColor: tokens.surfaceCode, maxHeight } satisfies ViewStyle;
+  const cellText = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(13),
+    lineHeight, includeFontPadding: false } satisfies TextStyle;
+  const widths = table.header.map((_, column) => {
+    const longest = Math.max(...[table.header[column] ?? "", ...table.rows.map(row => row[column] ?? "")]
+      .map(value => Array.from(value).length));
+    return Math.max(56, Math.min(220, longest * 8 + 16));
+  });
+  const grid = (
+    <View style={{ minWidth: 0 }}>
+      {[table.header, ...table.rows].map((cells, rowIndex) => (
+        <View key={rowIndex} style={{ flexDirection: "row" }}>
+          {cells.map((cell, column) => (
+            <View key={column} style={{ width: widths[column], minWidth: widths[column], paddingVertical: 4,
+              paddingHorizontal: 6, borderBottomWidth: 1, borderBottomColor: tokens.border,
+              ...(rowIndex === 0 ? { backgroundColor: tokens.accentBg } : {}) }}>
+              <InlineCardMarkdown parts={cardMarkdown(cell)} tokens={tokens} linkHint={linkHint}
+                interactive={interactive} selectable={interactive}
+                style={{ ...cellText, textAlign: table.alignments[column] ?? "left",
+                  fontWeight: rowIndex === 0 ? "700" : "400" }} />
+            </View>
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+  const testID = interactive ? "option-table-block" : undefined;
+
+  if (web) {
+    return <View testID={testID} role={interactive ? "region" : undefined} accessibilityLabel={interactive ? label : undefined}
+      tabIndex={interactive ? 0 : undefined} {...{ dataSet: { answerCardBlock: true } }}
+      style={{ ...surface, overflowX: "auto", overflowY: "auto" } as ViewStyle}>{grid}</View>;
+  }
+
+  const tall = 1 + table.rows.length > visibleLines;
+  const horizontal = <ScrollView horizontal nestedScrollEnabled testID={tall ? undefined : testID}
+    accessibilityLabel={tall ? undefined : (interactive ? label : undefined)}
+    style={tall ? { flexGrow: 0, flexShrink: 0 } : surface}>{grid}</ScrollView>;
+  return tall
+    ? <ScrollView testID={testID} nestedScrollEnabled accessibilityLabel={interactive ? label : undefined}
+      style={surface}>{horizontal}</ScrollView>
+    : horizontal;
+}
+
+export function CardTextBlock({ kind, text, tokens, label, interactive, linkHint = "" }: {
   kind: "code" | "table";
   text: string;
   tokens: ExtendedThemeTokens;
   label: string;
   interactive: boolean;
+  linkHint?: string;
 }) {
+  if (kind === "table") {
+    const table = parseCardTable(text);
+    if (table) return <CardTableGrid table={table} tokens={tokens} label={label} interactive={interactive} linkHint={linkHint} />;
+  }
   const web = Platform.OS === "web";
   const lines = text.split("\n");
   const lineHeight = tokens.fs(18);

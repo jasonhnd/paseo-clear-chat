@@ -34,6 +34,7 @@ import { optionShortName } from "../option-short-name";
 import { cardMarkdown, InlineCardMarkdown, plainCardMarkdown } from "./inline-card-markdown";
 import { AnswerCardPendingPermission, LiveAnswerCardPendingPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { CardTextBlock } from "./card-text-block";
+import { CardStemMarkdown } from "./card-stem-markdown";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
@@ -1350,6 +1351,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   >
     <Text style={{ ...contextLine, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.replyViewer.open")}</Text>
   </Pressable>;
+  // Web Pressable reports keyboard activation as a key event or a zero-detail click;
+  // a pointer press carries its pointer type or a non-zero click count.
+  const pressedByKeyboard = (event: unknown): boolean => {
+    if (Platform.OS !== "web") return false;
+    const input = (event as { nativeEvent?: { key?: string; detail?: number; pointerType?: string } } | undefined)?.nativeEvent;
+    return !input?.pointerType && (!!input?.key || input?.detail === 0);
+  };
   const focus = (testId: string) => {
     setTimeout(() => {
       const current = getOptionSessionAt(agentId, at);
@@ -1698,7 +1706,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const display = answerCardText(question);
     const markdownProps = { tokens, linkHint: t("answerCard.openLinkHint"), interactive: !measure };
     const renderBlock = (kind: "code" | "table", text: string, key: number) => <CardTextBlock key={key} kind={kind} text={text}
-      tokens={tokens} interactive={!measure} label={t(kind === "code" ? "answerCard.codeBlock" : "answerCard.tableBlock")} />;
+      tokens={tokens} interactive={!measure} linkHint={t("answerCard.openLinkHint")} label={t(kind === "code" ? "answerCard.codeBlock" : "answerCard.tableBlock")} />;
     const stem = answerCardStemParts(display, question);
     const rephraseChange = session.rephrase?.changed.find(change => change.number === number(index));
     const hasHeading = stem[0]?.kind === "text";
@@ -1768,12 +1776,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
           <View testID={measure ? undefined : "option-question-stem"} {...stemFocusProps("option-question-stem")} style={[focusStyle("option-question-stem"), { flexDirection: "row", alignItems: "flex-start", gap: 8 }]}>
-            <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(hasHeading ? stem[0]!.text.trim() : "")} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
+            <CardStemMarkdown {...markdownProps} text={hasHeading ? stem[0]!.text.trim() : ""} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
             {clearControl}
           </View>
           {(hasHeading ? stem.slice(1) : stem).map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i)
-            : text.trim() ? <InlineCardMarkdown key={i} {...markdownProps} parts={cardMarkdown(text.trim())} selectable style={{ ...label, fontWeight: "700" }} /> : null)}
+            : text.trim() ? <CardStemMarkdown key={i} {...markdownProps} text={text.trim()} selectable style={{ ...label, fontWeight: "700" }} /> : null)}
           {rephraseChange ? <Text testID={measure ? undefined : "option-rephrase-changed"} style={{ ...muted, fontWeight: "600" }}>
             {t("answerCard.rephraseChanged", { letters: rephraseChange.letters.join(" / ") })}
           </Text> : null}
@@ -2739,7 +2747,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         };
         // Over the cap, the first press only opens the warning; the confirmation row calls
         // `sendNow` directly, so the same press cannot both warn and send.
-        const sendPress = () => {
+        const sendPress = (event?: unknown) => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || sendDisabled || (queue && !queue.isCurrent())) return;
           // A stopped agent asks first. Every press on Send opens that one prompt; only its
@@ -2753,6 +2761,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }
           if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "send")) {
             setLimitConfirm({ key: cardKey, step: "warn", kind: "send" });
+            if (pressedByKeyboard(event)) focus("option-limit-trim");
             return;
           }
           sendNow();
@@ -2792,7 +2801,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         };
         // A partial answer can carry the same over-cap question, so it goes through the same
         // warning and remembers which action the confirmation belongs to.
-        const partialPress = () => {
+        const partialPress = (event?: unknown) => {
           const current = getOptionSessionAt(agentId, at);
           if (!current || current.at !== at || (queue && !queue.isCurrent())) return;
           if (stopped) {
@@ -2802,6 +2811,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }
           if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === "partial")) {
             setLimitConfirm({ key: cardKey, step: "warn", kind: "partial" });
+            if (pressedByKeyboard(event)) focus("option-limit-trim");
             return;
           }
           partialNow();
@@ -2818,8 +2828,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             {t("answerQueue.answerAnywayConfirm")}
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Pressable testID="option-stopped-confirm-send" accessibilityRole="button" onPress={() => {
+            <Pressable testID="option-stopped-confirm-send" accessibilityRole="button" onPress={(event: unknown) => {
               if (queue && !queue.isCurrent()) return;
+              const keyboard = pressedByKeyboard(event);
               const kind = stoppedStep.kind;
               setStoppedConfirm(null);
               const current = getOptionSessionAt(agentId, at);
@@ -2827,7 +2838,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               if (overLimit.length && !(limitStep?.step === "confirm" && limitStep.kind === kind)) {
                 setLimitConfirm({ key: cardKey, step: "warn", kind });
                 // The stopped row that held focus is gone; the cap warning replaces it.
-                focus("option-limit-send-anyway");
+                if (keyboard) focus("option-limit-trim");
                 return;
               }
               if (kind === "partial") partialNow(); else sendNow();
@@ -2857,24 +2868,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               </Text>}
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
               {confirming ? <>
-                <Pressable testID="option-limit-confirm" accessibilityRole="button" onPress={() => {
+                <Pressable {...focusProps("option-limit-confirm")} testID="option-limit-confirm" accessibilityRole="button" onPress={() => {
                   setLimitConfirm(null);
                   if (action === "partial") partialNow(); else sendNow();
                 }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.danger }, focusStyle("option-limit-confirm")]}>
                   <Text style={{ ...label, color: tokens.danger, fontWeight: "700" }}>{t("answerCard.multiLimitConfirmAction")}</Text>
                 </Pressable>
-                <Pressable testID="option-limit-cancel" accessibilityRole="button" onPress={() => setLimitConfirm(null)} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-limit-cancel")]}>
+                <Pressable {...focusProps("option-limit-cancel")} testID="option-limit-cancel" accessibilityRole="button" onPress={(event: unknown) => {
+                  setLimitConfirm(null);
+                  if (pressedByKeyboard(event)) focus(action === "partial" ? "option-send-answered" : "option-send");
+                }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-limit-cancel")]}>
                   <Text style={label}>{t("answerCard.multiLimitCancel")}</Text>
                 </Pressable>
               </> : <>
-                <Pressable testID="option-limit-trim" accessibilityRole="button" onPress={() => {
+                <Pressable {...focusProps("option-limit-trim")} testID="option-limit-trim" accessibilityRole="button" onPress={() => {
                   trimToLimit(agentId, at);
                   setLimitConfirm(null);
                   focus("option-send");
                 }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.accent }, focusStyle("option-limit-trim")]}>
                   <Text style={{ ...label, color: tokens.accent, fontWeight: "700" }}>{t("answerCard.multiLimitTrimAction", { count: first.limit })}</Text>
                 </Pressable>
-                <Pressable testID="option-limit-send-anyway" accessibilityRole="button" onPress={() => setLimitConfirm({ key: cardKey, step: "confirm", kind: action })} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-limit-send-anyway")]}>
+                <Pressable {...focusProps("option-limit-send-anyway")} testID="option-limit-send-anyway" accessibilityRole="button" onPress={(event: unknown) => {
+                  setLimitConfirm({ key: cardKey, step: "confirm", kind: action });
+                  if (pressedByKeyboard(event)) focus("option-limit-confirm");
+                }} style={[{ minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }, focusStyle("option-limit-send-anyway")]}>
                   <Text style={label}>{t("answerCard.multiLimitSendAnyway", { chosen: first.letters.length })}</Text>
                 </Pressable>
               </>}

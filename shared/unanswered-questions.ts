@@ -20,17 +20,19 @@ import { classifyUserMessage } from "./user-message-kind";
  *    change can therefore re-enter an old conversation; the activity stamp is accepted as
  *    the host reports it.
  * 2. A conversation has an unanswered question set when all of these hold:
- *    - its latest agent reply (the last assistant row on the latest timeline page; host
- *      envelopes and the host's own `[System Error] …` / `[Error] …` rows are not the
- *      model's words, so they are skipped) is recognized by the shared option-card reader
- *      (`parseOptionQuestions`), and
+ *    - walking back from the end of the latest timeline page, skipping host envelopes and
+ *      host error notices, the newest agent reply that is recognized by the shared
+ *      option-card reader (`parseOptionQuestions`) is found, and
+ *    - no human user message stands between that reply and the end of the page. Any human
+ *      user message after it counts as a response, whether or not it answers a question;
+ *      machine envelopes are not the person's messages and do not count. Assistant replies
+ *      after it that carry no lettered questions do not end the wait, and the walk stops
+ *      at the newest reply that carried questions. A reader who has spoken since a reply
+ *      does not bring an earlier card back.
  *    - that reply's turn has ended: the directory says the agent is not `running`. `error`,
- *      `closed`, `idle` and `initializing` all count as not running, and
- *    - no user message follows that reply on the page. Any user message after it counts as
- *      a response, whether or not it answers a question; machine envelopes are not the
- *      person's messages and do not count.
- *    A conversation whose latest reply carries no recognized lettered questions is not
- *    listed, even when an earlier reply carried some.
+ *      `closed`, `idle` and `initializing` all count as not running.
+ *    A conversation whose replies after its last human message carry no recognized lettered
+ *    questions is not listed.
  * 3. A question set whose card the person dismissed with "Not options" is not listed. That
  *    state lives in the client's preferences, so the client removes those rows after the
  *    answer arrives; the server never guesses it. The client also subscribes to the
@@ -141,50 +143,42 @@ export interface UnansweredReply {
 /**
  * The unanswered question set at the end of one latest-page read, or null.
  *
- * The last assistant row that is the model's own reply is the only reply considered. A host
- * notice row (a failed turn's `[System Error] …` or a failed out-of-band command's
- * `[Error] …`) is not the model's words: it is skipped and the previous assistant reply
- * still decides. Any ordinary assistant reply after a question is not skipped — a new reply
- * ends the wait, whether or not it asks anything. A human user row after the reply means the
- * person has spoken since, so the set is answered (or at least no longer waiting); a user row
- * that opens with one of those host prefixes is still the person. Only the shared option-card
- * reader decides whether the reply carries lettered questions.
+ * The newest assistant row that is the model's own reply and carries lettered questions is
+ * the reply considered, provided no human user message stands after it. A host notice row
+ * (a failed turn's `[System Error] …` or a failed out-of-band command's `[Error] …`) is not
+ * the model's words: it is skipped, and prose assistant replies after the asking reply are
+ * skipped too while the reader has not spoken. A human user row after the asking reply ends
+ * the wait, whether or not it answers a question; an earlier card behind it is never
+ * revived. A user row that opens with one of those host prefixes is still the person. Only
+ * the shared option-card reader decides whether a reply carries lettered questions.
  */
 export function unansweredQuestionIn(
   entries: readonly UnansweredTimelineEntry[],
   previewOptions?: (options: Readonly<OptionQuestion["options"]>) => readonly QuestionOptionPreview[],
 ): UnansweredReply | null {
-  let replyIndex = -1;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
+    if (entry.kind === "user" && entry.human !== false) return null;
     // A caller may hand over a row that still carries host text; the mapper above already
     // drops these, and this check keeps the rule true for direct callers too.
-    if (entry.kind === "assistant" && typeof entry.text === "string" && !isHostAssistantNotice(entry.text)) {
-      replyIndex = index;
-      break;
-    }
+    if (entry.kind !== "assistant" || typeof entry.text !== "string" || isHostAssistantNotice(entry.text)) continue;
+    const set = parseOptionQuestions(entry.text);
+    if (!set) continue;
+    if (!Number.isFinite(entry.at) || entry.at <= 0) return null;
+    const first = set.questions[0];
+    if (!first) return null;
+    // The bold `**1）…**` line an agent writes above its options is the title the person
+    // reads on the card; the ledger's own title reader decides it, with the parsed question's
+    // first sentence as the fallback.
+    const title = questionTitles(entry.text, set)[0] ?? first.title;
+    return {
+      at: entry.at,
+      questionCount: set.questions.length,
+      firstQuestionTitle: plainTitle(title),
+      ...(previewOptions ? { firstQuestionOptionPreviews: previewOptions(first.options) } : {}),
+    };
   }
-  if (replyIndex < 0) return null;
-  const reply = entries[replyIndex]!;
-  if (!Number.isFinite(reply.at) || reply.at <= 0) return null;
-  for (let index = replyIndex + 1; index < entries.length; index += 1) {
-    const entry = entries[index]!;
-    if (entry.kind === "user" && entry.human !== false) return null;
-  }
-  const set = parseOptionQuestions(reply.text ?? "");
-  if (!set) return null;
-  const first = set.questions[0];
-  if (!first) return null;
-  // The bold `**1）…**` line an agent writes above its options is the title the person
-  // reads on the card; the ledger's own title reader decides it, with the parsed question's
-  // first sentence as the fallback.
-  const title = questionTitles(reply.text ?? "", set)[0] ?? first.title;
-  return {
-    at: reply.at,
-    questionCount: set.questions.length,
-    firstQuestionTitle: plainTitle(title),
-    ...(previewOptions ? { firstQuestionOptionPreviews: previewOptions(first.options) } : {}),
-  };
+  return null;
 }
 
 /** A fallback title may still carry the caller's bold markers; the row shows plain text. */

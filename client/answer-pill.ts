@@ -38,8 +38,8 @@ export function answerCardHiddenWhileAgentRuns(
 export function currentPillCard(agentId: string, status?: string | null): AnswerCardSummary | null {
   const card = currentAnswerCard(agentId);
   if (!card) return null;
-  // The card body refuses a card whose reply is no longer the conversation's last one,
-  // except a card the reader has explicitly continued. Neither may open onto nothing.
+  // The card body refuses a card that is no longer current, except a card the reader has
+  // explicitly continued. Neither may open onto nothing.
   const session = getOptionSessionAt(agentId, card.at);
   if (!getOptionSession(agentId, card.at) && session?.resumed !== true) return null;
   if (answerCardHiddenWhileAgentRuns(session, status, status === "running" && canQueueAnswer(composerQueueAgent(agentId)))) return null;

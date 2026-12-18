@@ -89,6 +89,10 @@ export function MyMessagesCalendarScreen({
   const [visibleMonth, setVisibleMonth] = React.useState<MonthKey>(monthKeyOfDay(selectedDay));
   const [year, setYear] = React.useState(() => Number(monthKeyOfDay(selectedDay).slice(0, 4)));
   const [view, setView] = React.useState<CalendarView>("month");
+  // A one-shot hand-off for a keyboard entry into the month grid: the day that takes focus
+  // and draws the ring. The month view clears it as soon as it moves focus; pointer entries
+  // overwrite it with null so a mouse path never forces the ring.
+  const entryFocus = React.useRef<DayKey | null>(null);
   const [expanded, setExpanded] = React.useState(true);
   const [filterAgentId, setFilterAgentId] = React.useState<string | null>(null);
   const [onlyDecisions, setOnlyDecisions] = React.useState(false);
@@ -148,10 +152,14 @@ export function MyMessagesCalendarScreen({
   const small = { ...muted, fontSize: tokens.fs(11) };
   const warning = { ...muted, color: tokens.warning };
   const button = { paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: tokens.border };
-  const arrowButton = layout.compact
+  // Compact screens give every header control the same 44 pixel touch target as the arrows.
+  const touchButton = layout.compact
     ? { ...button, minWidth: 44, minHeight: 44, alignItems: "center" as const, justifyContent: "center" as const }
     : button;
-  const arrowDisabled = { ...arrowButton, opacity: 0.35 };
+  const arrowDisabled = { ...touchButton, opacity: 0.35 };
+  const titleButton = layout.compact
+    ? { minWidth: 44, minHeight: 44, alignItems: "center" as const, justifyContent: "center" as const }
+    : undefined;
   const openAgent = typeof navigation?.openAgent === "function" ? navigation.openAgent.bind(navigation) : undefined;
 
   /**
@@ -241,6 +249,7 @@ export function MyMessagesCalendarScreen({
     const day = localDateKey(at);
     clearSearch();
     if (!selectableDay(day, snapshot.firstDay, today)) return;
+    entryFocus.current = null;
     setView("month");
     setExpanded(true);
     showMonth(monthKeyOfDay(day));
@@ -384,14 +393,15 @@ export function MyMessagesCalendarScreen({
     setWeekOpen(open => !open);
   }
 
-  function goToday() {
+  function goToday(keyboard = false) {
+    entryFocus.current = keyboard ? today : null;
     showMonth(monthKeyOfDay(today));
     setView("month");
     if (weekOpen) setWeekStart(weekStartOf(today));
     actions.select(today);
   }
 
-  function enterMonth(month: MonthKey) {
+  function enterMonth(month: MonthKey, keyboard = false) {
     setView("month");
     showMonth(month);
     if (layout.compact) setExpanded(true);
@@ -400,11 +410,13 @@ export function MyMessagesCalendarScreen({
       ? snapshot.firstDay : firstOfMonth;
     const target = month === monthKeyOfDay(today) ? today
       : selectableDay(firstCandidate, snapshot.firstDay, today) ? firstCandidate : selectedDay;
+    entryFocus.current = keyboard ? target : null;
     if (target !== selectedDay) actions.select(target);
   }
 
   function toggleYearView() {
     if (view === "year") {
+      entryFocus.current = null;
       setView("month");
       return;
     }
@@ -544,7 +556,7 @@ export function MyMessagesCalendarScreen({
           compact={layout.compact}
           platform={layout.platform}
           onEnterMonth={enterMonth}
-          onToday={goToday}
+          onToday={() => goToday(true)}
           today={today}
         />
       ) : layout.compact && !expanded ? (
@@ -567,6 +579,7 @@ export function MyMessagesCalendarScreen({
             compact={layout.compact}
             platform={layout.platform}
             weekMode
+            entryFocus={entryFocus}
             onSelect={selectDay}
             onMonthChange={showMonth}
             onToday={goToday}
@@ -589,6 +602,7 @@ export function MyMessagesCalendarScreen({
           t={t}
           compact={layout.compact}
           platform={layout.platform}
+          entryFocus={entryFocus}
           onSelect={selectDay}
           onMonthChange={showMonth}
           onToday={goToday}
@@ -946,13 +960,13 @@ export function MyMessagesCalendarScreen({
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
         <Pressable testID="my-messages-calendar-prev" accessibilityRole="button"
           accessibilityState={{ disabled: prevDisabled }}
-          style={prevDisabled ? arrowDisabled : arrowButton}
+          style={prevDisabled ? arrowDisabled : touchButton}
           accessibilityLabel={view === "year" ? t("myMessages.calendar.previousYear") : t("myMessages.calendar.previousMonth")}
           disabled={prevDisabled}
           onPress={() => stepCalendar(-1)}>
           <Text style={body}>‹</Text>
         </Pressable>
-        <Pressable testID="my-messages-calendar-title" accessibilityRole="button"
+        <Pressable testID="my-messages-calendar-title" accessibilityRole="button" style={titleButton}
           accessibilityLabel={view === "year" ? t("myMessages.calendar.showMonthView") : t("myMessages.calendar.showYear")}
           onPress={toggleYearView}>
           <Text style={{ ...body, fontWeight: "600" }}>
@@ -961,17 +975,17 @@ export function MyMessagesCalendarScreen({
         </Pressable>
         <Pressable testID="my-messages-calendar-next" accessibilityRole="button"
           accessibilityState={{ disabled: nextDisabled }}
-          style={nextDisabled ? arrowDisabled : arrowButton}
+          style={nextDisabled ? arrowDisabled : touchButton}
           accessibilityLabel={view === "year" ? t("myMessages.calendar.nextYear") : t("myMessages.calendar.nextMonth")}
           disabled={nextDisabled}
           onPress={() => stepCalendar(1)}>
           <Text style={body}>›</Text>
         </Pressable>
         <View style={{ flex: 1 }} />
-        <Pressable testID="my-messages-calendar-today" accessibilityRole="button" style={button} onPress={goToday}>
+        <Pressable testID="my-messages-calendar-today" accessibilityRole="button" style={touchButton} onPress={() => goToday()}>
           <Text style={body}>{t("myMessages.calendar.today")}</Text>
         </Pressable>
-        <Pressable testID="my-messages-screen-refresh" accessibilityRole="button" style={button}
+        <Pressable testID="my-messages-screen-refresh" accessibilityRole="button" style={touchButton}
           onPress={() => { actions.refresh(); setWeekReload(value => value + 1); }}>
           <Text style={body}>{t("myMessages.screenRefresh")}</Text>
         </Pressable>

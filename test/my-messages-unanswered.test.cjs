@@ -99,7 +99,7 @@ const REPLY_CASES = [
   ["a tool row after the reply changes nothing", [assistant(TWO), other()], { count: 2 }],
   ["a latest reply without questions is not waiting", [assistant("Done. Anything else?")], null],
   ["an earlier card does not survive a later plain reply", [assistant(TWO, NOW - 2 * HOUR), human("ok", NOW - HOUR), assistant("Done", NOW - 30 * MINUTE)], null],
-  ["an empty latest reply is not a card", [assistant(TWO, NOW - 2 * HOUR), assistant("", NOW - HOUR)], null],
+  ["an empty latest reply still walks back to the earlier card", [assistant(TWO, NOW - 2 * HOUR), assistant("", NOW - HOUR)], { count: 2, at: NOW - 2 * HOUR }],
   ["a bare option list without a hint or recommendation is not recognized", [assistant(BARE)], null],
   ["a user message before the reply does not answer it", [human("please ask me", NOW - 2 * HOUR), assistant(TWO, NOW - HOUR)], { count: 2 }],
   ["a conversation with no agent reply is not waiting", [human("hello", NOW - HOUR)], null],
@@ -155,18 +155,18 @@ const HOST_ERROR_CASES = [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", HOST_COMMAND_ERROR, NOW - MINUTE),
   ], { count: 2, at: NOW - HOUR }],
-  ["an assistant reply that writes [Error] without the host space is an ordinary new reply", [
+  ["an assistant reply that writes [Error] without the host space is an ordinary reply and keeps the wait", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", "[Error]: the tool printed a failure", NOW - MINUTE),
-  ], null],
-  ["an assistant reply that writes [Errors] is an ordinary new reply", [
+  ], { count: 2, at: NOW - HOUR }],
+  ["an assistant reply that writes [Errors] is an ordinary reply and keeps the wait", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", "[Errors] were listed", NOW - MINUTE),
-  ], null],
-  ["an assistant reply that writes [System Error] without the host space is an ordinary new reply", [
+  ], { count: 2, at: NOW - HOUR }],
+  ["an assistant reply that writes [System Error] without the host space is an ordinary reply and keeps the wait", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", "[System Error]: the run stopped", NOW - MINUTE),
-  ], null],
+  ], { count: 2, at: NOW - HOUR }],
   ["a user row that opens with the long host prefix is the person speaking", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("user_message", HOST_ERROR, NOW - MINUTE),
@@ -175,11 +175,11 @@ const HOST_ERROR_CASES = [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("user_message", HOST_COMMAND_ERROR, NOW - MINUTE),
   ], null],
-  ["an ordinary new reply after a host system-error row still ends the wait", [
+  ["an ordinary new reply after a host system-error row keeps the earlier question waiting", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("assistant_message", HOST_ERROR, NOW - 30 * MINUTE),
     hostRow("assistant_message", "Done. Anything else?", NOW - MINUTE),
-  ], null],
+  ], { count: 2, at: NOW - HOUR }],
   ["a host system-error row does not undo the person's later message", [
     hostRow("assistant_message", TWO, NOW - HOUR),
     hostRow("user_message", "thanks", NOW - 30 * MINUTE),
@@ -2677,6 +2677,83 @@ test("What I said unanswered rows show question titles as plain text", async t =
     "Which cache should the storefront keep?", "Run code and read the guide?", "Which plan?",
   ]);
 });
+
+// ---------------------------------------------------------------------------
+// Rule: a waiting row carries the answer queue's stopped-agent wording.
+// ---------------------------------------------------------------------------
+
+const STOP_ROW_CASES = [
+  ["unanswered row marks an agent that stopped before the answer", "error", "Agent stopped"],
+  ["unanswered row marks a closed conversation", "closed", "Conversation closed"],
+];
+
+for (const [name, status, wording] of STOP_ROW_CASES) {
+  test(name, async t => {
+    const fixture = screenFixture(t, {
+      unanswered: async () => unansweredResult([{ ...screenRow(0), status }, screenRow(1)]),
+    });
+    const tree = await readyScreen(fixture);
+    const rows = fixture.all(tree, "my-messages-unanswered-row");
+    assert.equal(rows.length, 2);
+    const marked = fixture.one(rows[0], "my-messages-unanswered-stop");
+    assert.ok(marked, "the stopped row carries the warning");
+    assert.equal(fixture.h.text(marked), wording);
+    assert.ok(rows[0].props.accessibilityLabel.includes(wording), "the label names the stopped state");
+    const rowText = fixture.h.text(rows[0]);
+    const waitText = fixture.h.text(fixture.one(rows[0], "my-messages-unanswered-wait"));
+    assert.ok(rowText.indexOf(wording) > rowText.indexOf(waitText), "the warning sits after the wait time");
+    // The ordinary row next to it is drawn unchanged.
+    assert.equal(fixture.one(rows[1], "my-messages-unanswered-stop"), undefined);
+    assert.doesNotMatch(fixture.h.text(rows[1]), /Agent stopped|Conversation closed/);
+  });
+}
+
+test("unanswered row with no host status draws no stopped warning", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([{ ...screenRow(0) }, { ...screenRow(1), status: null }]),
+  });
+  const tree = await readyScreen(fixture);
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.equal(fixture.one(row, "my-messages-unanswered-stop"), undefined);
+    assert.doesNotMatch(fixture.h.text(row), /Agent stopped|Conversation closed/);
+    assert.ok(!row.props.accessibilityLabel.includes("Agent stopped"));
+    assert.ok(!row.props.accessibilityLabel.includes("Conversation closed"));
+  }
+});
+
+test("unanswered row for an ordinary waiting agent draws no stopped warning", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([
+      { ...screenRow(0), status: "idle" },
+      { ...screenRow(1), status: "running" },
+      { ...screenRow(2), status: "initializing" },
+    ]),
+  });
+  const tree = await readyScreen(fixture);
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(fixture.one(row, "my-messages-unanswered-stop"), undefined);
+    assert.doesNotMatch(fixture.h.text(row), /Agent stopped|Conversation closed/);
+  }
+});
+
+for (const [locale, wording] of [
+  ["zh-CN", "代理已停止"],
+  ["ja", "エージェントは停止しています"],
+]) {
+  test(`${locale}: unanswered row reuses the queue's stopped wording`, async t => {
+    const fixture = screenFixture(t, {
+      locale,
+      unanswered: async () => unansweredResult([{ ...screenRow(0), status: "error" }]),
+    });
+    const tree = await readyScreen(fixture);
+    const row = fixture.one(tree, "my-messages-unanswered-row");
+    assert.equal(fixture.h.text(fixture.one(row, "my-messages-unanswered-stop")), wording);
+  });
+}
 
 test("without navigation a row copies the full plain first-question title", async t => {
   const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] } });

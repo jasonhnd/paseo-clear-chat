@@ -119,7 +119,9 @@ test("typed answers leave a read-only frame beside a new operable frame", t => {
   assert.equal(s.getOptionSession("a", 10).choices[0], "B");
   s.publishAssistantReply("a", { at: 13, text: "Ordinary reply" });
   assert.ok(byId(h, draw(), "option-answered"));
-  assert.equal(byId(h, draw(12), "option-card"), undefined);
+  const remaining = draw(12);
+  assert.ok(byId(h, remaining, "option-card"), "the unanswered card stays drawable behind a prose reply");
+  assert.equal(byId(h, remaining, "option-send").props.disabled, true);
 });
 
 test("read-only option rows share a background while operable selection stays highlighted", t => {
