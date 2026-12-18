@@ -437,35 +437,89 @@ test("a long conversation title leaves the project label outside its truncating 
   );
 });
 
-test("the project chips stay on one sideways-scrolling row (structure; a narrow screen needs a real page)", async t => {
-  const f = fixture(t, {
-    compact: true,
-    byDay: {
-      "2026-11-30": [
-        decision({ projectRoot: CLEAR_CHAT_ROOT }),
-        decision({ at: at("2026-11-30", 10), agentId: "agent-b", title: "Design talk", projectRoot: PAYMENTS_ROOT }),
-        decision({ at: at("2026-11-30", 11), agentId: "agent-c", title: "Deploy talk", projectRoot: "/Users/dev/code/storefront" }),
-        decision({ at: at("2026-11-30", 12), agentId: "agent-d", title: "Infra talk", projectRoot: "/Users/dev/code/infra" }),
-        decision({ at: at("2026-11-30", 13), agentId: "agent-e", title: "Ops talk", projectRoot: "/Users/dev/code/ops" }),
-      ],
-    },
-  });
+function crowdedWeek() {
+  return {
+    "2026-11-30": [
+      decision({ projectRoot: CLEAR_CHAT_ROOT }),
+      decision({
+        at: at("2026-11-30", 10), agentId: "agent-b", title: "Design talk",
+        questionTitle: "Which color?", projectRoot: PAYMENTS_ROOT,
+      }),
+      decision({
+        at: at("2026-11-30", 11), agentId: "agent-c", title: "Deploy talk",
+        questionTitle: "Which region?", projectRoot: "/Users/dev/code/storefront",
+      }),
+      decision({
+        at: at("2026-11-30", 12), agentId: "agent-d", title: "Infra talk",
+        questionTitle: "Which cluster?", projectRoot: "/Users/dev/code/infra",
+      }),
+      decision({
+        at: at("2026-11-30", 13), agentId: "agent-e", title: "Ops talk",
+        questionTitle: "Which runbook?", projectRoot: "/Users/dev/code/ops",
+      }),
+    ],
+  };
+}
+
+test("narrow: the project chips wrap so every project is visible without sideways scrolling", async t => {
+  const f = fixture(t, { compact: true, byDay: crowdedWeek() });
+  let tree = await openWeek(f);
+  const week = f.one(tree, "my-messages-decision-week");
+  assert.equal(f.h.nodes(week, node => node.props.horizontal === true).length, 0,
+    "the compact week has no horizontal scroller");
+  const row = f.one(tree, "my-messages-week-project-chips");
+  assert.equal(row.type, "View");
+  assert.equal(row.props.accessibilityLabel, "Filter by project");
+  assert.equal(row.props.style.flexDirection, "row");
+  assert.equal(row.props.style.flexWrap, "wrap");
+  assert.equal(row.props.style.gap, 6);
+  const chips = f.all(tree, "my-messages-week-project-chip");
+  assert.equal(chips.length, 5, "a crowded week still draws one chip per project");
+  for (const chip of chips) {
+    assert.equal(chip.props.style.maxWidth, "100%", "a long project name stays within the row");
+    assert.ok(chip.props.style.minHeight >= 44, "each wrapped chip keeps a 44 px target");
+    assert.match(f.h.text(chip), / \d+$/, "the label and its count stay whole");
+  }
+
+  const chip = label => f.all(tree, "my-messages-week-project-chip").find(node => f.h.text(node).startsWith(label));
+  chip("payments").props.onPress();
+  tree = f.draw();
+  let body = f.h.text(f.one(tree, "my-messages-decision-week"));
+  assert.ok(body.includes("Which color?"), body);
+  assert.equal(body.includes("Which plan?"), false, "another project's row is hidden");
+  assert.equal(body.includes("Which region?"), false);
+  assert.equal(f.all(tree, "my-messages-week-project-chip").length, 5,
+    "filtering keeps every chip within reach");
+  assert.equal(chip("payments").props.accessibilityState.selected, true);
+
+  f.one(tree, "my-messages-week-project-all").props.onPress();
+  tree = f.draw();
+  body = f.h.text(f.one(tree, "my-messages-decision-week"));
+  assert.ok(body.includes("Which plan?"), body);
+  assert.ok(body.includes("Which color?"), body);
+});
+
+test("wide: the project chips stay on one sideways-scrolling row", async t => {
+  const f = fixture(t, { compact: false, byDay: crowdedWeek() });
   let tree = await openWeek(f);
   const row = f.one(tree, "my-messages-week-project-chips");
   assert.equal(row.type, "ScrollView");
-  assert.equal(row.props.horizontal, true, "the row scrolls instead of pushing the page wider");
+  assert.equal(row.props.horizontal, true, "the wide row scrolls instead of wrapping");
   assert.equal(row.props.contentContainerStyle.flexDirection, "row");
-  assert.notEqual(row.props.contentContainerStyle.flexWrap, "wrap",
-    "an explicit nowrap is fine; wrapping onto a second line is not");
+  assert.equal(row.props.contentContainerStyle.flexWrap, undefined,
+    "the wide row never wraps onto a second line");
   assert.equal(row.props.showsHorizontalScrollIndicator, false);
   assert.equal(row.props.style.flexShrink, 0);
   const chips = f.all(tree, "my-messages-week-project-chip");
   assert.equal(chips.length, 5, "a crowded week still draws one chip per project");
   for (const chip of chips) {
     assert.equal(chip.props.style.flexShrink, 0, "a chip keeps its own width and the row does the scrolling");
+    assert.equal(chip.props.style.maxWidth, undefined, "wide chips keep their original sizing");
+    assert.equal(chip.props.style.minHeight, 32, "wide chips keep their original height");
     assert.match(f.h.text(chip), / \d+$/, "the label and its count stay whole");
   }
   chips[0].props.onPress();
   tree = f.draw();
-  assert.equal(f.all(tree, "my-messages-week-project-chip").length, 5, "filtering keeps every chip within reach");
+  assert.equal(f.all(tree, "my-messages-week-project-chip").length, 5,
+    "filtering keeps every chip within reach");
 });

@@ -126,6 +126,7 @@ export function MyMessagesDecisionWeek({
         onPress={() => setProjectFilter(project)}
         style={{
           minHeight: compact ? 44 : 32,
+          maxWidth: compact ? "100%" : undefined,
           paddingHorizontal: 12,
           justifyContent: "center",
           borderRadius: 16,
@@ -146,6 +147,26 @@ export function MyMessagesDecisionWeek({
   }
 
   const nextAllowed = canGoToNextWeek(weekStart, today);
+  // The compact chip row wraps so a narrow screen shows every project without sideways
+  // scrolling; a wide screen keeps the single scrolling row.
+  const projectChips = [
+    projectChip(
+      "my-messages-week-project-all",
+      t("myMessages.decisions.projectAll", { count }),
+      null,
+      activeProject === null,
+    ),
+    ...projectCounts.map(entry => {
+      const other = entry.project === DECISION_WEEK_OTHER_PROJECT;
+      const name = other ? t("myMessages.decisions.projectOther") : entry.project;
+      return projectChip(
+        "my-messages-week-project-chip",
+        `${name} ${entry.count}`,
+        entry.project,
+        activeProject === entry.project,
+      );
+    }),
+  ];
   return (
     <View testID="my-messages-decision-week" style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
@@ -173,31 +194,26 @@ export function MyMessagesDecisionWeek({
       </View>
       <Text testID="my-messages-week-count" style={body}>{t("myMessages.decisions.weekCount", { count })}</Text>
       {count > 0 ? (
-        <ScrollView
-          horizontal
-          testID="my-messages-week-project-chips"
-          accessibilityLabel={t("myMessages.decisions.projectFilter")}
-          showsHorizontalScrollIndicator={false}
-          style={{ flexGrow: 0, flexShrink: 0 }}
-          contentContainerStyle={{ flexDirection: "row", gap: 6 }}
-        >
-          {projectChip(
-            "my-messages-week-project-all",
-            t("myMessages.decisions.projectAll", { count }),
-            null,
-            activeProject === null,
-          )}
-          {projectCounts.map(entry => {
-            const other = entry.project === DECISION_WEEK_OTHER_PROJECT;
-            const name = other ? t("myMessages.decisions.projectOther") : entry.project;
-            return projectChip(
-              "my-messages-week-project-chip",
-              `${name} ${entry.count}`,
-              entry.project,
-              activeProject === entry.project,
-            );
-          })}
-        </ScrollView>
+        compact ? (
+          <View
+            testID="my-messages-week-project-chips"
+            accessibilityLabel={t("myMessages.decisions.projectFilter")}
+            style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}
+          >
+            {projectChips}
+          </View>
+        ) : (
+          <ScrollView
+            horizontal
+            testID="my-messages-week-project-chips"
+            accessibilityLabel={t("myMessages.decisions.projectFilter")}
+            showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0, flexShrink: 0 }}
+            contentContainerStyle={{ flexDirection: "row", gap: 6 }}
+          >
+            {projectChips}
+          </ScrollView>
+        )
       ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <Pressable
