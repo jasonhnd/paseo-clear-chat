@@ -2,10 +2,11 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// The card can open the reply it came from. The question parser deliberately keeps only
-// the lines between a question and its first option, so the paragraphs before the first
-// question and after the last option never reach the card. The viewer shows the reply
-// exactly as the host delivered it: no re-parse, no trimming.
+// The card can open the reply it came from. The question parser keeps the lines between
+// a question and its first option, plus the lead-in text before a numbered question (it
+// stays in that question's stem); the paragraph after the last option never reaches the
+// card. The viewer shows the reply exactly as the host delivered it: no re-parse, no
+// trimming.
 
 const intro = "Two plans are on the table.";
 const q1 = "1) Which plan?";
@@ -147,7 +148,7 @@ test("the card offers the turn's reply inside the context block", t => {
 test("the viewer shows the whole reply, including paragraphs the card drops", t => {
   const f = fixture(t);
   const cardText = f.h.text(f.one("option-card"));
-  assert.ok(!cardText.includes(intro), "the card itself should not carry the opening paragraphs");
+  assert.ok(cardText.includes(intro), "lead-in text before a numbered question stays in its stem");
   assert.ok(!cardText.includes(outro), "the card itself should not carry the closing paragraph");
   f.press("option-reply-open");
   const modal = f.h.nodes(f.drawAt(), node => node.type === "SDK.Modal")[0];

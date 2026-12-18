@@ -21,7 +21,7 @@ export type CardTextBlock =
 const PIPE_DELIMITER = /^:?-+:?$/;
 const HEADING_LINE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/;
 const UNORDERED_LINE = /^([ \t]*)([-*+])[ \t]+(.*)$/;
-const ORDERED_LINE = /^([ \t]*)(\d{1,9})([.)])[ \t]+(.*)$/;
+const ORDERED_LINE = /^([ \t]*)(\d{1,9})(?:([.)])[ \t]+|([、])[ \t]*)(.*)$/;
 
 /**
  * Split one pipe row into trimmed cells. A pipe inside an inline code span or written as
@@ -116,7 +116,7 @@ function listItem(line: string): { ordered: boolean; depth: number; number: numb
   }
   const ordered = ORDERED_LINE.exec(line);
   if (ordered) {
-    const text = ordered[4]!.trim();
+    const text = ordered[5]!.trim();
     if (!text) return null;
     const number = Number(ordered[2]);
     if (!Number.isSafeInteger(number) || number <= 0) return null;
