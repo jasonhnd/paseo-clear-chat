@@ -339,19 +339,109 @@ export function parseOptionQuestions(text: string, display?: (question: OptionQu
     lines.push({ text: line, index });
   }
 
+  // Lightweight count of option lines (A..H, letters moving forward) in a run of lines,
+  // used only to tell a real question heading from a numbered step inside a stem.
+  function countForwardOptions(region: readonly Line[]): number {
+    let count = 0;
+    let previous = "";
+    for (const item of region) {
+      const option = readOptionLine(item.text, "H");
+      if (!option || option.letter <= previous) continue;
+      previous = option.letter;
+      count += 1;
+    }
+    return count;
+  }
+  // Whether the lines after a numbered line, up to the next numbered line or the end,
+  // carry at least two forward option lines.
+  function lookaheadHasTwoOptions(start: number): boolean {
+    const region: Line[] = [];
+    for (let index = start; index < lines.length; index++) {
+      const item = lines[index]!;
+      if (questionLine(item.text)) break;
+      region.push(item);
+    }
+    return countForwardOptions(region) >= 2;
+  }
+  // Whether the numbered lines after `start` restart at 1 and count up before two option
+  // lines close the run: the shape of a question heading followed by its own numbered
+  // steps. A plain list keeps counting from its own first line (2, 3 …) and so is not a
+  // heading; its lines stay ordinary stem text.
+  function numberedStepsAfter(start: number): boolean {
+    let expected = 1;
+    let options = 0;
+    let previous = "";
+    for (let index = start + 1; index < lines.length; index++) {
+      const item = lines[index]!;
+      const numbered = questionLine(item.text);
+      if (numbered) {
+        if (numbered.number !== expected) return false;
+        expected += 1;
+        continue;
+      }
+      const option = readOptionLine(item.text, "H");
+      if (!option || option.letter <= previous) continue;
+      previous = option.letter;
+      options += 1;
+      if (options >= 2) return expected > 1;
+    }
+    return false;
+  }
+
   const sections: Section[] = [];
   let current: Section = { number: null, lines: [] };
-  let hasNumbered = false;
-  for (const line of lines) {
-    let displayText: string | undefined;
-    const question = questionLine(line.text, display && (value => { displayText = value; }));
-    if (question) {
-      if (hasNumbered) sections.push(current);
-      hasNumbered = true;
-      current = { number: question.number, lines: [{ text: question.text, index: line.index, displayText }] };
-    } else {
+  let keptNumberedInCurrent = false;
+  // A numbered line right after a finished question that does not head the next question
+  // is a trailing note of the finished one. The baseline reply drops such a note (its
+  // section has no options of its own, so it never becomes a question); the note must
+  // neither join the next question's stem nor swallow the next question's number line.
+  let afterQuestionNote = false;
+  for (const [lineIndex, line] of lines.entries()) {
+    if (!questionLine(line.text)) {
       current.lines.push(line);
+      continue;
     }
+
+    const options = countForwardOptions(current.lines);
+    const empty = current.lines.every(item => !item.text.trim());
+
+    if (options >= 1) {
+      // A real question heading after a finished question. A section with a single option
+      // is invalid, so it is dropped instead of carried into the next question.
+      if (options >= 2) sections.push(current);
+      const startsQuestion = lookaheadHasTwoOptions(lineIndex + 1) || numberedStepsAfter(lineIndex);
+      let displayText: string | undefined;
+      const heading = questionLine(line.text, display && (value => { displayText = value; }))!;
+      current = { number: heading.number, lines: [{ text: heading.text, index: line.index, displayText }] };
+      keptNumberedInCurrent = false;
+      afterQuestionNote = !startsQuestion;
+      continue;
+    }
+
+    if (keptNumberedInCurrent) {
+      current.lines.push(line);
+      continue;
+    }
+
+    // No options yet: a numbered line with two options ahead before the next numbered
+    // line is a question heading; whatever lead-in text came before stays in its stem.
+    // A heading whose own numbered steps restart at 1 counts as one too, and those steps
+    // then stay in its stem. Any other numbered line is a step or list line: kept raw,
+    // prefix included, in the stem.
+    if (lookaheadHasTwoOptions(lineIndex + 1) || numberedStepsAfter(lineIndex)) {
+      let displayText: string | undefined;
+      const heading = questionLine(line.text, display && (value => { displayText = value; }))!;
+      const leadIn = empty || afterQuestionNote ? [] : current.lines;
+      current = { number: heading.number, lines: [...leadIn, { text: heading.text, index: line.index, displayText }] };
+      keptNumberedInCurrent = false;
+      afterQuestionNote = false;
+      continue;
+    }
+
+    // A trailing note keeps collecting as a note instead of starting a step run, so the
+    // next numbered question still starts its own section with a clean stem.
+    if (!afterQuestionNote) keptNumberedInCurrent = true;
+    current.lines.push(line);
   }
   sections.push(current);
 

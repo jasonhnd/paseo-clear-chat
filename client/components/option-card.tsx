@@ -179,6 +179,26 @@ function rowFitsScrollViewport(node: HTMLElement | null, scroller: HTMLElement |
 }
 
 /**
+ * Whether the queue card's "Options below" link is still needed for the first option row,
+ * or null when the geometry cannot be measured. The link is only needed while the row is
+ * below the reading area or not fully above the bottom 24 px fade. Unlike
+ * `rowFitsScrollViewport`, the top only has to be inside the viewport: `scrollRowToTop`
+ * leaves the row 8 px below the top edge, so a 24 px top inset would keep the link visible
+ * after the reader has already jumped to the option. A row scrolled above the viewport is
+ * already in the options area, so it does not ask for the link either.
+ */
+function optionsBelowNeeded(row: HTMLElement | null, scroller: HTMLElement | null): boolean | null {
+  if (!row || !scroller) return null;
+  if (typeof row.getBoundingClientRect !== "function" || typeof scroller.getBoundingClientRect !== "function") return null;
+  const r = row.getBoundingClientRect();
+  const v = scroller.getBoundingClientRect();
+  const fadeInset = 24;
+  if (r.bottom <= v.top) return false;
+  if (r.top < v.top) return false;
+  return r.bottom > v.bottom - fadeInset;
+}
+
+/**
  * True when the scroll area at its own top shows this row whole. The fade only matters for
  * a row it would clip, so this test uses the plain bounds: a stem that fits the area from
  * the card top keeps the card there, which is what leaves the decided lines and the
@@ -456,6 +476,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   );
 
   const root = useRef<HTMLElement | null>(null);
+  const measureOptionsBelowRef = useRef<() => void>(() => {});
   const cardMounted = useRef(true);
   useEffect(() => {
     cardMounted.current = true;
@@ -509,6 +530,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The popover panel colour behind the card, with the card's own 2% overlay baked in. The scroll
   // fade must end on this opaque colour: fading to a translucent overlay leaves a visible edge.
   const [popoverBackdrop, setPopoverBackdrop] = useState<string | null>(null);
+  const [optionsBelowVisible, setOptionsBelowVisible] = useState(true);
+  const optionsBelowVisibleRef = useRef(true);
+  // Distinguishes a hide caused by pressing the link from any other hide, so focus goes
+  // to the first option after a click and to the question stem otherwise.
+  const afterClickRef = useRef(false);
   const readOnlyNow = session?.readOnly === true || followupEnded;
   const waitsForAnswer = !!session && !postSend && !session.readOnly && session.answerAt === null && session.sendState !== "sending" && session.sendState !== "queued";
   // One slow tick keeps the waited time current while the card is unanswered. A held send
@@ -551,6 +577,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           }
         };
         revealStem();
+        measureOptionsBelowRef.current();
         // The footer takes its height after the first pass, so settle twice: a stem the
         // taller area now shows from the top puts the card back at its top, which keeps the
         // context and the decided rows visible. `ours` is the scroll this effect last set;
@@ -562,10 +589,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           if (stem && rowShownFromTop(stem, queueScroller)) queueScroller.scrollTop = 0;
           else revealStem();
           ours = queueScroller.scrollTop;
+          measureOptionsBelowRef.current();
         };
         settleTimer = setTimeout(() => {
           settle();
-          settleTimer = setTimeout(settle, 400);
+          measureOptionsBelowRef.current();
+          settleTimer = setTimeout(() => { settle(); measureOptionsBelowRef.current(); }, 400);
         }, 200);
         if (!focusOptionsOnOpen) return;
       }
@@ -584,6 +613,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         if (queueScroller && !rowFitsScrollViewport(node, queueScroller) && stem) {
           stem.focus?.({ preventScroll: true });
         } else node?.focus({ preventScroll: true });
+        measureOptionsBelowRef.current();
         return;
       }
       node?.focus({ preventScroll: true });
@@ -690,6 +720,63 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // A layout effect starts the transition before the newly selected question is painted.
   // The fallback also lets non-DOM renderers use the component without a layout hook.
   const useCommitEffect = React.useLayoutEffect ?? useEffect;
+  // Keep the "Options below" link only while the first option of the open question is not
+  // yet fully above the bottom fade of the queue card's reading area. Missing geometry (no
+  // DOM yet, non-web renderers) leaves the previous state, which starts as shown.
+  const measureOptionsBelow = () => {
+    if (Platform.OS !== "web" || !queue) { afterClickRef.current = false; return; }
+    if (readOnlyNow) {
+      afterClickRef.current = false;
+      if (optionsBelowVisibleRef.current) {
+        optionsBelowVisibleRef.current = false;
+        setOptionsBelowVisible(false);
+      }
+      return;
+    }
+    const card = root.current;
+    const first = session?.set.questions[index]?.options[0];
+    if (!card || !first) { afterClickRef.current = false; return; }
+    const scroller = card.querySelector<HTMLElement>('[data-testid="answer-queue-card-scroll"]');
+    const row = card.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`);
+    const needed = optionsBelowNeeded(row, scroller);
+    if (needed === null) { afterClickRef.current = false; return; }
+    const wasAfterClick = afterClickRef.current;
+    afterClickRef.current = false;
+    if (optionsBelowVisibleRef.current === needed) return;
+    if (!needed) {
+      // The link is going away while it may hold the keyboard. After pressing the link the
+      // reader's next control is the first option; any other hide hands focus to the
+      // question stem, where an opened card starts. preventScroll leaves the host page still.
+      const active = card.ownerDocument?.activeElement as HTMLElement | null;
+      if (active?.getAttribute?.("data-testid") === "option-options-below") {
+        const selector = wasAfterClick ? `[data-testid="option-row-${first.letter}"]` : '[data-testid="option-question-stem"]';
+        const target = card.querySelector<HTMLElement>(selector) ?? card.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`);
+        target?.focus?.({ preventScroll: true });
+      }
+    }
+    optionsBelowVisibleRef.current = needed;
+    setOptionsBelowVisible(needed);
+  };
+  measureOptionsBelowRef.current = measureOptionsBelow;
+  useCommitEffect(() => {
+    measureOptionsBelowRef.current();
+  }, [agentId, at, surface, !!queue, readOnlyNow, index, session?.set, titlesOnlyOn, revealedDetails, cardVisible, compact, width, height]);
+  useEffect(() => {
+    if (Platform.OS !== "web" || surface !== "queue" || !queue) return;
+    const card = root.current;
+    if (!card) return;
+    const scroller = card.querySelector<HTMLElement>('[data-testid="answer-queue-card-scroll"]');
+    if (typeof globalThis.ResizeObserver === "function") {
+      const observer = new globalThis.ResizeObserver(() => { measureOptionsBelowRef.current(); });
+      observer.observe(card);
+      if (scroller) observer.observe(scroller);
+      return () => { observer.disconnect(); };
+    }
+    if (typeof globalThis.addEventListener !== "function") return;
+    const onResize = () => { measureOptionsBelowRef.current(); };
+    globalThis.addEventListener("resize", onResize);
+    return () => { globalThis.removeEventListener("resize", onResize); };
+  }, [surface, !!queue, cardVisible, cardKey]);
   // A pinned card scrolls its question body between a fixed header and footer, so content
   // appended to the end of the question can land below the visible area. Reveal the
   // next-question line once, when answering the current question brings it into being, and
@@ -2453,13 +2540,22 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {t("answerCard.copyQuestion.tooLongNote", { limit: ANSWER_QUESTION_COPY_MAX_LENGTH })}
         </Text> : null}
         {queue && Platform.OS === "web" && !readOnlyNow ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+          {...(optionsBelowVisible ? {} : ({
+            accessibilityElementsHidden: true,
+            importantForAccessibility: "no-hide-descendants",
+            "aria-hidden": true,
+            tabIndex: -1,
+          } as object))}
           onPress={() => {
+            if (!optionsBelowVisible) return;
             const first = session.set.questions[session.activeQuestion]?.options[0];
             if (!first) return;
             const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
             scrollRowToTop(node, "answer-queue-card-scroll");
+            afterClickRef.current = true;
+            measureOptionsBelowRef.current();
           }}
-          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }]}>
+          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }, optionsBelowVisible ? null : ({ visibility: "hidden", pointerEvents: "none" } as ViewStyle)]}>
           <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
         </Pressable> : null}
         {pinnedBody ? null : rephraseEditor}
@@ -2636,7 +2732,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       {onDock ? <Pressable testID="option-dock" accessibilityRole="button" onPress={onDock} style={{ alignSelf: "flex-end", justifyContent: "center", minHeight: 36, paddingHorizontal: 12 }}>
         <Text style={{ ...muted, color: tokens.accent }}>{t("answerCard.dockToSide")}</Text>
       </Pressable> : null}
-      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: queue.scrollFloor && queue.scrollFloor > 0 ? queue.scrollFloor : 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
+      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: queue.scrollFloor && queue.scrollFloor > 0 ? queue.scrollFloor : 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled" onScroll={measureOptionsBelowRef.current} scrollEventThrottle={16} onLayout={measureOptionsBelowRef.current} onContentSizeChange={measureOptionsBelowRef.current}>{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
       {pinnedBody ? null : savedRepliesRow}
       {postSend?.kind === "change" && followupAvailable && !queued && !holding && !session.sending
         ? <View style={{ alignItems: "flex-start", paddingHorizontal: 12 }}>{cancelFollowup}</View> : null}
