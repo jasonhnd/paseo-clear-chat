@@ -198,6 +198,9 @@ test("a GFM stem table renders as a grid while bare pipe rows stay a literal mon
   assert.ok(text(grid).includes("Types"));
   const header = h.nodes(grid, node => node.type === "Text" && text(node) === "Check")[0];
   assert.equal(header.props.style.fontWeight, "700");
+  const stateHeader = h.nodes(grid, node => node.type === "Text" && text(node) === "State")[0];
+  assert.equal(stateHeader.props.style.fontWeight, "700");
+  assert.ok(text(grid).includes("pending"));
   assert.equal(literal.props.accessibilityLabel, "Table");
   assert.equal(literal.props.style.overflowX, "auto");
   assert.equal(text(literal), bare);

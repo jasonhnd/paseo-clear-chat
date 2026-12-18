@@ -140,7 +140,22 @@ test("draws headings and lists in the stem while copying the original markdown u
   assert.equal(text(heading[0]), "Details");
   assert.equal(heading[0].props.style.fontWeight, "700");
   assert.equal(heading[0].props.style.fontSize, tokens.fs(16));
-  assert.equal(h.nodes(body, node => node.type === "Text" && text(node) === "•").length, 2);
+  const markers = h.nodes(body, node => node.type === "Text" && text(node) === "•");
+  assert.equal(markers.length, 2);
+  for (const marker of markers) {
+    assert.equal(marker.props.style.flex, undefined, "a list marker does not stretch with flex");
+    assert.equal(marker.props.style.flexGrow, 0);
+    assert.equal(marker.props.style.flexShrink, 0);
+  }
+  const itemText = h.nodes(body, node => node.type === "Text" && text(node) === "fast")[0];
+  assert.ok(itemText, "the list item text is drawn");
+  assert.equal(itemText.props.style.flex, 1, "the list item text fills the rest of the row");
+  assert.equal(itemText.props.style.minWidth, 0);
+  assert.equal(heading[0].props.style.flex, undefined, "a heading inside the stem column does not flex");
+  assert.equal(heading[0].props.style.marginBottom, undefined, "only the outer stem container carries the bottom margin");
+  const stemContainer = h.nodes(body, node => node.props.style?.gap === 4 && node.props.style?.flex === 1
+    && node.props.style?.marginBottom === 4)[0];
+  assert.ok(stemContainer, "the outer stem container keeps the card's flex and bottom margin");
   assert.ok(!h.text(stem).includes("###"), "the heading marker is not drawn");
   assert.ok(!h.text(stem).includes("- fast"), "the list marker is not drawn");
   const tableBlock = byId("option-table-block", body);
@@ -158,7 +173,9 @@ test("draws headings and lists in the stem while copying the original markdown u
     `the copied question keeps its raw table lines: ${JSON.stringify(h.copies[0])}`);
 });
 
-test("renders ordered lists, nested list depth and heading levels", t => {
+// Component-level only: on a real card a stem line starting with "1." is split off as a
+// question number by shared/option-questions.ts, so ordered list markers are not drawn there.
+test("the stem markdown component renders ordered list markers, nested depth and heading levels when drawn directly", t => {
   const h = createToolHarness("ios", { width: 390, locale: "en" });
   t.after(() => { h.unmount(); h.dispose(); });
   const { cardTextBlocks } = h.load("shared/card-blocks.ts");
