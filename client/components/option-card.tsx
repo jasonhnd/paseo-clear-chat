@@ -724,7 +724,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // yet fully above the bottom fade of the queue card's reading area. Missing geometry (no
   // DOM yet, non-web renderers) leaves the previous state, which starts as shown.
   const measureOptionsBelow = () => {
-    if (Platform.OS !== "web" || !queue) return;
+    if (Platform.OS !== "web" || !queue) { afterClickRef.current = false; return; }
     if (readOnlyNow) {
       afterClickRef.current = false;
       if (optionsBelowVisibleRef.current) {
@@ -735,7 +735,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     }
     const card = root.current;
     const first = session?.set.questions[index]?.options[0];
-    if (!card || !first) return;
+    if (!card || !first) { afterClickRef.current = false; return; }
     const scroller = card.querySelector<HTMLElement>('[data-testid="answer-queue-card-scroll"]');
     const row = card.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`);
     const needed = optionsBelowNeeded(row, scroller);
@@ -2539,8 +2539,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {copyQuestionStatus === "tooLong" ? <Text testID="option-copy-question-note" accessibilityRole="alert" style={muted}>
           {t("answerCard.copyQuestion.tooLongNote", { limit: ANSWER_QUESTION_COPY_MAX_LENGTH })}
         </Text> : null}
-        {queue && Platform.OS === "web" && !readOnlyNow && optionsBelowVisible ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+        {queue && Platform.OS === "web" && !readOnlyNow ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+          {...(optionsBelowVisible ? {} : ({
+            accessibilityElementsHidden: true,
+            importantForAccessibility: "no-hide-descendants",
+            "aria-hidden": true,
+            tabIndex: -1,
+          } as object))}
           onPress={() => {
+            if (!optionsBelowVisible) return;
             const first = session.set.questions[session.activeQuestion]?.options[0];
             if (!first) return;
             const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
@@ -2548,7 +2555,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             afterClickRef.current = true;
             measureOptionsBelowRef.current();
           }}
-          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }]}>
+          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }, optionsBelowVisible ? null : ({ visibility: "hidden", pointerEvents: "none" } as ViewStyle)]}>
           <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
         </Pressable> : null}
         {pinnedBody ? null : rephraseEditor}
