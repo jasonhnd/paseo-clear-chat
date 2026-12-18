@@ -18,10 +18,10 @@ import {
  * What one of the person's messages decided, read from the agent reply that asked.
  *
  * A decision is a message that answers a lettered question card: the answer the card sent, or
- * the same shape typed by hand (`1A 2B`, `a`, `1a 2b`, `1A and one more thing`). The caller
- * supplies the nearest agent reply before that message; this module parses that reply with the
- * same option-card reader the card uses, so a question title, a letter and an option's own text
- * mean the same thing here as on screen.
+ * the same shape typed by hand (`1A 2B`, `a`, `1a 2b`, `1A and one more thing`, `选 B`,
+ * `go with B`). The caller supplies the nearest agent reply before that message; this module
+ * parses that reply with the same option-card reader the card uses, so a question title, a
+ * letter and an option's own text mean the same thing here as on screen.
  *
  * What counts as answering a card (rule v2):
  * 1. The message starts (leading whitespace allowed) with one or more answers. An answer is a
@@ -42,15 +42,24 @@ import {
  *    whitespace and punctuation around it (`a`, `a.`, `a！`); `a bit.`, `a, because …`, `a b.`
  *    are prose. With one question it answers that question; with several it is kept as one
  *    unmatched record that says how many questions it could have meant.
- * 6. Anything before the answer is not an answer: `选 A` and `就 B 吧` are not read. (Known
- *    limitation; the release notes must say so.)
+ * 6. A short lead-in choice is read as an unnumbered answer, and only when the whole message
+ *    is one lead-in word or phrase, one option letter, and at most a sentence-final particle
+ *    or punctuation. The fixed lists: Chinese `选`, `就` (optionally with `选`/`用`/`要`),
+ *    `用`, `要`, after an optional `我`/`那`, with an optional `吧`/`呀`/`啊`/`了`/`哦`/`呗`;
+ *    English `choose`, `pick`, `use`, `take`, `go with` after an optional
+ *    `I`/`I'll`/`let's`/`let us` (optionally followed by `option`); Japanese `Aで`,
+ *    `Aにします`, `Aでお願いします`, `Aを選びます` and the same family. A question mark, a
+ *    second letter, any other word before or after, or a card whose several questions all
+ *    offer that letter is not read (a bare letter keeps its unmatched record, rule 5).
+ *    Widening these lists is its own change.
  * 7. Pairing: the answer belongs to the card in the nearest agent reply before it. When that
  *    reply carries no questions (the agent said something else in between), up to three more
  *    replies back are tried and the nearest one that carries a card is used. The look-back
  *    stops at another of the person's own answers: a later answer never reaches past an
  *    earlier one. When no reply in reach carries a card, the message is still recorded as an
  *    unmatched answer (`answered 1A (question not matched)`) so it is never silently lost -
- *    except a bare letter, which without a card is far more likely to be ordinary chat.
+ *    except a bare letter or a short lead-in choice (rule 6), which without a card is far more
+ *    likely to be ordinary chat.
  * A letter is never guessed: a numbered answer that names no question is kept as `unmatched`
  * with the person's own words and the letter alone.
  *
@@ -66,7 +75,7 @@ export type DecisionSource = "card" | "typed";
 
 /** One answer read from a message: the number the person wrote (or null), letter and extras. */
 export interface AnswerPart {
-  /** The question number as written, or null for a bare letter. */
+  /** The question number as written, or null for a bare letter or a short lead-in choice. */
   number: number | null;
   letter: string;
   /** Every letter of a multiple answer (`1A,C`), first letter included. */
@@ -77,13 +86,16 @@ export interface AnswerPart {
   note: string | null;
   /** The body of a custom ("Other") answer, when the message used the card's block layout. */
   custom: string | null;
+  /** Read from a short lead-in phrase naming one option (rule 6), not from a bare letter. */
+  leadIn?: true;
 }
 
 export interface ParsedAnswer {
   parts: AnswerPart[];
   /** Everything after the answers, in the person's own words. */
   prose: string | null;
-  /** The whole message was one letter (rule 5), so the question is not named. */
+  /** The whole message was one letter (rule 5) or a short lead-in choice (rule 6), so the
+   * question is not named. */
   bare: boolean;
 }
 
@@ -357,6 +369,26 @@ function latinWordAfterSpace(value: string, index: number): boolean {
   return LATIN.test(value[cursor] ?? "");
 }
 
+/** A short lead-in phrase that names one option: `选 B`, `I pick B`, `B にします`. */
+type LeadChoice = { letter: string };
+
+/**
+ * Rule 6: the whole message is one conservative lead-in phrase plus one option letter and
+ * at most a sentence-final particle or punctuation. Only the fixed lists below are read; a
+ * question mark, a second letter or any other word before or after is ordinary chat.
+ */
+function parseLeadInChoice(value: string): LeadChoice | null {
+  if (/[?？]/.test(value)) return null;
+  // Compared in normal form only; the record keeps the message exactly as it was written.
+  const raw = value.normalize("NFKC").trim();
+  if (raw.length > 40) return null;
+  const zh = /^(?:我|那|那就)?[ \t]*(?:就(?:选|用|要)?|选|用|要)[ \t]*([A-Za-z])[ \t]*(?:吧|呀|啊|了|哦|呗)?[ \t]*[。.!！~～]*$/;
+  const en = /^(?:i[ \t]+|i'll[ \t]+|let's[ \t]+|let us[ \t]+)?(?:choose|pick|use|take|go[ \t]+with)[ \t]+(?:option[ \t]+)?([A-Za-z])[.!]?$/i;
+  const ja = /^([A-Za-z])[ \t]*(?:で(?:お願いします|いい)?|にします|にしよう|に決定|を選びます|を選択)[。！!]?$/;
+  const match = zh.exec(raw) ?? en.exec(raw) ?? ja.exec(raw);
+  return match ? { letter: normalizedLetter(match[1]!) } : null;
+}
+
 /**
  * Read a message as one or more answers.
  *
@@ -365,7 +397,8 @@ function latinWordAfterSpace(value: string, index: number): boolean {
  * `1A！`, `1A（预算有限）`, `1A 的话我就不去了`, `1A 2B吧` all record their answers, and the
  * words after them stay readable on the card. A message that is only a letter, with at most
  * punctuation beside it (`a`, `a.`, `a！`), is rule 5's bare letter; anything else - `a (note)`,
- * `a bit.` - is prose.
+ * `a bit.` - is prose. A message that is only a short lead-in choice (`选 B`, `I pick B`,
+ * `B にします`) is rule 6's unnumbered answer.
  */
 export function parseAnswerText(text: string, offered?: LetterOffered): ParsedAnswer | null {
   const value = text.trim();
@@ -379,9 +412,19 @@ export function parseAnswerText(text: string, offered?: LetterOffered): ParsedAn
   }
   // Rule 5: a bare letter counts only when the whole message is that letter and nothing else.
   const bare = BARE_LETTER.exec(value)?.[1];
-  if (!bare) return null;
+  if (bare) {
+    return {
+      parts: [{ number: null, letter: normalizedLetter(bare), spaced: false, note: null, custom: null }],
+      prose: null,
+      bare: true,
+    };
+  }
+  // Rule 6: a short lead-in choice names one option without a number; without a card in reach
+  // it is ordinary chat, the same as a bare letter.
+  const lead = parseLeadInChoice(value);
+  if (!lead) return null;
   return {
-    parts: [{ number: null, letter: normalizedLetter(bare), spaced: false, note: null, custom: null }],
+    parts: [{ number: null, letter: lead.letter, spaced: false, note: null, custom: null, leadIn: true }],
     prose: null,
     bare: true,
   };
@@ -508,14 +551,16 @@ function resolveParts(set: OptionQuestionSet, parsed: ParsedAnswer): ResolvedPar
   for (const part of parsed.parts) {
     let index = -1;
     if (part.number === null) {
-      // Rule 5: a bare letter belongs to the questions that actually offer that letter. One of
-      // them answers it; several cannot be told apart and are kept as one unmatched record
-      // that says how many were possible.
+      // Rule 5 and 6: a bare letter or a lead-in choice belongs to the questions that actually
+      // offer that letter. One of them answers it; several cannot be told apart, and a lead-in
+      // choice is then not recorded at all. A bare letter is kept as one unmatched record that
+      // says how many were possible.
       const offering = set.questions
         .map((question, candidate) => ({ question, candidate }))
         .filter(({ question }) => question.options.some(option => option.letter === part.letter));
       if (offering.length === 0) continue;
       if (offering.length === 1) index = offering[0]!.candidate;
+      else if (part.leadIn) continue;
       else {
         resolved.push({
           question: 0,

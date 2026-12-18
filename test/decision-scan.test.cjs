@@ -396,3 +396,42 @@ test("a scanned decision is found by a card asking for the repository root", asy
   // The worktree's own directory is not a project of its own any more.
   assert.equal(recall.findPreviousDecision(scan.decisions, query("/work/shop-api"), { now: ANSWER_AT + 1000 }), null);
 });
+
+const ONE_QUESTION_REPLY = [
+  "**1）Which plan?**",
+  "A. Basic",
+  "B. Pro",
+  "",
+  "Reply with a letter.",
+].join("\n");
+
+test("a typed choice with a lead-in is scanned as a decision", async () => {
+  const paseo = fakePaseo([agent("a")], {
+    a: [[
+      entry("assistant", ONE_QUESTION_REPLY, CARD_AT, 1, "card-1"),
+      entry("user", "选 A", ANSWER_AT, 2, "answer-1"),
+    ]],
+  });
+  const result = await scanModule.collectDecisions(paseo, { from: FROM, until: UNTIL });
+  assert.deepEqual(result.decisions.map(decision => [
+    decision.question, decision.questionTitle, decision.letter, decision.optionText, decision.source, decision.messageId,
+  ]), [[1, "Which plan?", "A", "Basic", "typed", "answer-1"]]);
+  assert.equal(result.decisions[0].unmatched, false);
+  assert.equal(result.decisions[0].text, "选 A");
+  assert.equal(new Set(result.decisions.map(decision => decision.key)).size, 1);
+
+  // A second lead-in message on the same card is its own decision with its own key.
+  const two = fakePaseo([agent("a")], {
+    a: [[
+      entry("assistant", ONE_QUESTION_REPLY, CARD_AT, 1, "card-1"),
+      entry("user", "选 A", ANSWER_AT, 2, "answer-1"),
+      entry("user", "就 B 吧", ANSWER_AT + 60_000, 3, "answer-2"),
+    ]],
+  });
+  const both = await scanModule.collectDecisions(two, { from: FROM, until: UNTIL });
+  assert.deepEqual(both.decisions.map(decision => [decision.letter, decision.optionText, decision.messageId]), [
+    ["A", "Basic", "answer-1"],
+    ["B", "Pro", "answer-2"],
+  ]);
+  assert.equal(new Set(both.decisions.map(decision => decision.key)).size, 2);
+});
