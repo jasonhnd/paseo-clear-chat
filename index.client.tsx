@@ -206,7 +206,12 @@ function registerClient(client: PluginClientContext) {
       icon: "ListChecks",
       context: "global",
       keywords: answerQueueKeywords,
-      onSelect: context => context.openScreen({ screenId: ANSWER_QUEUE_SCREEN_ID }),
+      onSelect: context => {
+        // An action's run and this row get no current-screen information either; the mounted
+        // queue screen records itself, so both entries refuse to stack a second copy.
+        if (isAnswerQueueScreenMounted()) return;
+        context.openScreen({ screenId: ANSWER_QUEUE_SCREEN_ID });
+      },
     }) : undefined;
   // The shortcut host (0.20.0) adds actions and key bindings. Every call is guarded: a host
   // without them must keep loading, and the command center row above stays the only entry.
