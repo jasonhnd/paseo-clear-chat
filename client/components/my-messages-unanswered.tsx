@@ -1,6 +1,6 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
-import { unansweredTitlePreview, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
+import { unansweredAgentStop, unansweredTitlePreview, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
 import { questionNudgeReplyDelayedUntil, questionNudgeReplySnoozed } from "../../shared/question-notifications";
 import type { PendingApprovalRow } from "../../shared/pending-approvals";
 import type { ApprovalAgents } from "../approval-actions";
@@ -449,6 +449,12 @@ export function MyMessagesUnanswered({
                 : t("myMessages.unanswered.questions", { count: question.questionCount });
               const waitText = formatWaitText(t, question.askedAt, displayNow);
               const waitLong = waitIsLong(question.askedAt, displayNow);
+              // Same status rule and wording as the answer queue: a stopped or closed agent
+              // still waits here, so the row says so instead of looking like an ordinary
+              // wait. A host that reports no status draws no warning.
+              const stop = unansweredAgentStop(question.status);
+              const stopWord = stop === "stopped" ? t("answerQueue.agentStopped")
+                : stop === "closed" ? t("answerQueue.agentClosed") : null;
               const openConversation = openAgent && (() => openAgent(question.agentId));
               // Rule 13: a reply snooze is the finer key; a workspace snooze is the older one.
               // A row without a workspace id draws no control, as before.
@@ -483,7 +489,7 @@ export function MyMessagesUnanswered({
                   key={`${question.agentId}:${question.askedAt}`}
                   testID="my-messages-unanswered-row"
                   accessibilityRole="button"
-                  accessibilityLabel={`${conversation}, ${countText}${waitText ? `, ${waitText}` : ""}`}
+                  accessibilityLabel={[conversation, countText, waitText, stopWord].filter(Boolean).join(", ")}
                   accessibilityHint={openConversation ? t("myMessages.screenOpenHint") : undefined}
                   onPress={() => {
                     if (openConversation) openConversation();
@@ -501,6 +507,15 @@ export function MyMessagesUnanswered({
                         style={waitLong ? { ...danger, fontWeight: "600" } : small}
                       >
                         {waitText}
+                      </Text>
+                    ) : null}
+                    {stopWord ? (
+                      <Text
+                        testID="my-messages-unanswered-stop"
+                        style={{ ...small, flexShrink: 0 }}
+                        numberOfLines={1}
+                      >
+                        {stopWord}
                       </Text>
                     ) : null}
                   </View>

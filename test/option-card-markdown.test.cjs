@@ -181,7 +181,7 @@ test("a tall native fence has a vertical viewport around its horizontal scroll v
   assert.equal(inner.props.children.props.accessibilityLabel, `代码块\n${code}`);
 });
 
-test("only consecutive pipe rows in the stem become a literal monospace table", t => {
+test("a GFM stem table renders as a grid while bare pipe rows stay a literal monospace block", t => {
   const table = ["| Check | State |", "| --- | --- |", "| **Types** | `pending` |"].join("\n");
   const bare = "Name | Status\n`lint | types` | Passed";
   const source = ["1) Which check?", table, "", "| Single | row |", "> A skipped quote", "| Also | single |", "", bare,
@@ -189,11 +189,23 @@ test("only consecutive pipe rows in the stem become a literal monospace table", 
   const { h, s, byId, tokens } = fixture(t, { platform: "web", source, textScale: 1 });
   const body = byId("option-question-content");
   const blocks = h.nodes(body, node => node.props.testID === "option-table-block");
-  assert.deepEqual(blocks.map(text), [table, bare]);
-  assert.equal(blocks[0].props.accessibilityLabel, "Table");
-  assert.equal(blocks[0].props.style.overflowX, "auto");
-  assert.equal(blocks[0].props.children.props.style.fontFamily, tokens.fontMono);
-  assert.equal(blocks[0].props.children.props.style.fontWeight, "400");
+  assert.equal(blocks.length, 2);
+  const [grid, literal] = blocks;
+  assert.equal(grid.props.accessibilityLabel, "Table");
+  assert.equal(grid.props.style.overflowX, "auto");
+  assert.doesNotMatch(text(grid), /\|/);
+  assert.ok(text(grid).includes("Check"));
+  assert.ok(text(grid).includes("Types"));
+  const header = h.nodes(grid, node => node.type === "Text" && text(node) === "Check")[0];
+  assert.equal(header.props.style.fontWeight, "700");
+  const stateHeader = h.nodes(grid, node => node.type === "Text" && text(node) === "State")[0];
+  assert.equal(stateHeader.props.style.fontWeight, "700");
+  assert.ok(text(grid).includes("pending"));
+  assert.equal(literal.props.accessibilityLabel, "Table");
+  assert.equal(literal.props.style.overflowX, "auto");
+  assert.equal(text(literal), bare);
+  assert.equal(literal.props.children.props.style.fontFamily, tokens.fontMono);
+  assert.equal(literal.props.children.props.style.fontWeight, "400");
   const bold = h.nodes(body, node => node.props.style?.fontWeight === "700").map(text);
   assert.ok(bold.some(value => value.includes("| Single | row |\n| Also | single |")));
   assert.ok(bold.every(value => !value.includes("| Check | State |")));

@@ -1740,6 +1740,36 @@ test("the compact header arrows are at least a 44 pixel target", async t => {
   }
 });
 
+test("the compact header Today, Refresh and month title meet the 44 pixel target", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }, { firstDay: "2026-01-02" }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  for (const id of ["my-messages-calendar-today", "my-messages-screen-refresh", "my-messages-calendar-title"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.ok(style.minHeight >= 44, `${id} minHeight ${style.minHeight}`);
+    assert.ok(style.minWidth >= 44, `${id} minWidth ${style.minWidth}`);
+  }
+  // The title keeps the same target after it switches to the year view.
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  const yearStyle = one(draw(), "my-messages-calendar-title").props.style ?? {};
+  assert.ok(yearStyle.minHeight >= 44, `year title minHeight ${yearStyle.minHeight}`);
+});
+
+test("wide header Today, Refresh and month title keep their text sized target", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }, { firstDay: "2026-01-02" }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one } = fixture(t, { historyRpc: history, compact: false });
+  draw();
+  await flush();
+  for (const id of ["my-messages-calendar-today", "my-messages-screen-refresh", "my-messages-calendar-title"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.equal(style.minHeight, undefined, id);
+    assert.equal(style.minWidth, undefined, id);
+  }
+});
+
 test("all three locales define the calendar text with matching interpolation", () => {
   const keys = {
     today: [], previousMonth: [], nextMonth: [], previousYear: [], nextYear: [],

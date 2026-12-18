@@ -13,7 +13,13 @@ export interface MyMessagesComposerHost {
   composers?: (selector: { agentId: string }) => readonly QuoteComposer[];
 }
 
-type Feedback = "myMessages.noText" | "myMessages.copied" | "myMessages.quoteCopied" | "myMessages.copyFailed" | "myMessages.quoteNoText";
+type Feedback =
+  | "myMessages.noText"
+  | "myMessages.copied"
+  | "myMessages.quotePasteHint"
+  | "myMessages.quoteDraftFallback"
+  | "myMessages.copyFailed"
+  | "myMessages.quoteNoText";
 
 /**
  * The message as a Markdown quote: blank lines around it are dropped, every line starts with
@@ -69,10 +75,10 @@ export function useMyMessageActions(t: (key: Feedback) => string, host?: MyMessa
   const toastRef = useRef(toast);
   toastRef.current = toast;
 
-  async function copyWithFeedback(text: string, feedback: "myMessages.copied" | "myMessages.quoteCopied") {
+  async function copyWithFeedback(text: string) {
     try {
       await copyText(text);
-      toastRef.current.show(t(feedback), { variant: "success" });
+      toastRef.current.show(t("myMessages.copied"), { variant: "success" });
     } catch {
       toastRef.current.error(t("myMessages.copyFailed"));
     }
@@ -83,7 +89,49 @@ export function useMyMessageActions(t: (key: Feedback) => string, host?: MyMessa
       toastRef.current.show(t("myMessages.noText"), { variant: "info" });
       return;
     }
-    return copyWithFeedback(text, "myMessages.copied");
+    return copyWithFeedback(text);
+  }
+
+  /**
+   * Appends the quote at the end of the target conversation's draft. Returns whether the
+   * draft was written, so the caller knows whether the clipboard fallback landed.
+   */
+  async function appendQuoteToDraft(quoted: string, agentId: string): Promise<boolean> {
+    try {
+      const composer = typeof host?.composers === "function" ? host.composers({ agentId })[0] : undefined;
+      if (typeof composer?.focus !== "function") return false;
+      await composer.focus();
+      // Resolve the same agent again after navigation. Never write a stale draft snapshot.
+      const live = host?.composers?.({ agentId })[0];
+      if (typeof live?.prompt === "string" && typeof live.setPrompt === "function") {
+        // Replace the draft with its exact current text plus the quote. Inserting at the
+        // cursor would split the draft or put the quote before it after navigation.
+        live.setPrompt(quoteOnto(live.prompt, quoted));
+        return true;
+      }
+      if (typeof live?.insertText === "function" && !live.prompt) {
+        live.insertText(quoted);
+        return true;
+      }
+    } catch {
+      // A missing or failed composer leaves the outcome to the caller.
+    }
+    return false;
+  }
+
+  /** Opens the conversation and puts the cursor in its composer without changing the draft. */
+  async function openAndFocus(agentId: string, openConversation?: () => void) {
+    try {
+      openConversation?.();
+    } catch {
+      // A navigation failure must not undo the copied quote.
+    }
+    try {
+      const composer = typeof host?.composers === "function" ? host.composers({ agentId })[0] : undefined;
+      if (typeof composer?.focus === "function") await composer.focus();
+    } catch {
+      // The conversation still opens without focus; the quote is already copied.
+    }
   }
 
   async function quote(text: string, agentId: string, openConversation?: () => void) {
@@ -92,32 +140,29 @@ export function useMyMessageActions(t: (key: Feedback) => string, host?: MyMessa
       return;
     }
     const quoted = quoteLines(text);
+    let copied = false;
     try {
-      const composer = typeof host?.composers === "function" ? host.composers({ agentId })[0] : undefined;
-      if (typeof composer?.focus === "function") {
-        await composer.focus();
-        // Resolve the same agent again after navigation. Never write a stale draft snapshot.
-        const live = host?.composers?.({ agentId })[0];
-        if (typeof live?.prompt === "string" && typeof live.setPrompt === "function") {
-          // Replace the draft with its exact current text plus the quote. Inserting at the
-          // cursor would split the draft or put the quote before it after navigation.
-          live.setPrompt(quoteOnto(live.prompt, quoted));
-          return;
-        }
-        if (typeof live?.insertText === "function" && !live.prompt) {
-          live.insertText(quoted);
-          return;
-        }
-      }
+      await copyText(quoted);
+      copied = true;
     } catch {
-      // An unavailable composer still leaves a quote the reader can paste.
+      copied = false;
+    }
+    if (copied) {
+      toastRef.current.show(t("myMessages.quotePasteHint"), { variant: "success", durationMs: 4000 });
+      await openAndFocus(agentId, openConversation);
+      return;
+    }
+    // A failed clipboard write falls back to the end of the draft, never a silent no-op.
+    if (await appendQuoteToDraft(quoted, agentId)) {
+      toastRef.current.show(t("myMessages.quoteDraftFallback"), { variant: "info" });
+      return;
     }
     try {
       openConversation?.();
     } catch {
-      // A navigation failure must not prevent copying the quote.
+      // A navigation failure must not hide the clipboard error.
     }
-    await copyWithFeedback(quoted, "myMessages.quoteCopied");
+    toastRef.current.error(t("myMessages.copyFailed"));
   }
 
   return { copy, quote };

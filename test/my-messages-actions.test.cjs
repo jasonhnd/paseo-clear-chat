@@ -5,7 +5,9 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const at = new Date(2026, 2, 15, 9).getTime();
 const exactText = "  first line\r\n\r\nlast line  \r\n";
 const quotedText = ">   first line\n>\n> last line  \n\n";
-const copiedQuoteToast = "Can't insert into this conversation — quote copied";
+const en = require("../client/locales/en.json").myMessages;
+const pasteHintToast = en.quotePasteHint;
+const draftFallbackToast = en.quoteDraftFallback;
 const destination = { agentId: "target", serverId: "screen-host" };
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
@@ -130,8 +132,9 @@ test("screen row copies and toasts when navigation or openAgent is missing", asy
 for (const platform of ["web", "ios", "android"]) {
   test(`screen Copy and Quote buttons do not trigger the row press on ${platform} at 390 px`, async t => {
     const inserts = [];
+    const focuses = [];
     const f = await fixture(t, { platform, composers: () => [{
-      async focus() {},
+      async focus() { focuses.push("focus"); },
       insertText: value => inserts.push(value),
     }] });
     pressButton(f.tree, f.copy, f.row);
@@ -140,29 +143,62 @@ for (const platform of ["web", "ios", "android"]) {
     assert.deepEqual(f.h.toasts, ["Copied"]);
     pressButton(f.tree, f.quote, f.row);
     await settle();
-    assert.deepEqual(f.events, [["clipboard", exactText], ["composers", { agentId: "target" }], ["composers", { agentId: "target" }]]);
-    assert.deepEqual(f.h.toasts, ["Copied"], "inserting a quote does not copy or toast");
-    assert.equal(inserts.length, 1);
+    assert.deepEqual(f.events, [
+      ["clipboard", exactText],
+      ["clipboard", quotedText],
+      ["open", destination],
+      ["composers", { agentId: "target" }],
+    ]);
+    assert.deepEqual(f.h.toasts, ["Copied", pasteHintToast]);
+    assert.deepEqual(focuses, ["focus"]);
+    assert.deepEqual(inserts, [], "quoting copies the text instead of writing the draft");
   });
 }
 
-test("screen Quote waits for the selected composer's focus before inserting at the cursor", async t => {
+test("screen Quote copies the quote, opens and focuses the conversation, and leaves the draft alone", async t => {
+  const written = [];
+  const calls = [];
+  const { h, events, quote } = await fixture(t, {
+    text: "note",
+    composers: ({ agentId }) => [{
+      prompt: "DRAFT-KEEP\n\n",
+      async focus() { calls.push(["focus", agentId]); },
+      setPrompt(value) { written.push(["set", value]); },
+      insertText(value) { written.push(["insert", value]); },
+    }],
+  });
+  quote.props.onPress();
+  await settle();
+  assert.deepEqual(h.copies, ["> note\n\n"]);
+  assert.deepEqual(h.toasts, [pasteHintToast]);
+  assert.deepEqual(written, [], "the success path must not change the draft");
+  assert.deepEqual(calls, [["focus", "target"]]);
+  assert.deepEqual(events, [
+    ["clipboard", "> note\n\n"],
+    ["open", destination],
+    ["composers", { agentId: "target" }],
+  ]);
+});
+
+test("screen Quote waits for focus before finishing without inserting while focus is pending", async t => {
   let resolveFocus;
   const focus = new Promise(resolve => { resolveFocus = resolve; });
   const calls = [];
   const { h, events, quote } = await fixture(t, { composers: ({ agentId }) => [{
+    prompt: "DRAFT-KEEP",
     focus() { calls.push(["focus", agentId]); return focus; },
+    setPrompt(value) { calls.push(["set", agentId, value]); },
     insertText(value) { calls.push(["insert", agentId, value]); },
   }] });
   quote.props.onPress();
   await settle();
-  assert.deepEqual(events, [["composers", { agentId: "target" }]]);
-  assert.deepEqual(calls, [["focus", "target"]], "must not insert while focus is pending");
+  assert.deepEqual(events, [["clipboard", quotedText], ["open", destination], ["composers", { agentId: "target" }]]);
+  assert.deepEqual(calls, [["focus", "target"]]);
+  assert.deepEqual(h.toasts, [pasteHintToast]);
   resolveFocus();
   await settle();
-  assert.deepEqual(calls, [["focus", "target"], ["insert", "target", quotedText]]);
-  assert.deepEqual(h.copies, []);
-  assert.deepEqual(h.toasts, []);
+  assert.deepEqual(calls, [["focus", "target"]], "no draft write arrives when focus resolves");
+  assert.deepEqual(h.copies, [quotedText]);
 });
 
 test("Quote prefixes every line and adds one blank line after the quote", async t => {
@@ -177,44 +213,74 @@ test("Quote prefixes every line and adds one blank line after the quote", async 
     quote.props.onPress();
     await settle();
     assert.deepEqual(h.copies, [expected]);
-    assert.deepEqual(h.toasts, [copiedQuoteToast]);
+    assert.deepEqual(h.toasts, [pasteHintToast]);
   }
 });
 
-test("screen Quote opens an archived conversation before copying when no composer resolves", async t => {
+test("screen Quote copies and opens an archived conversation when no composer resolves", async t => {
   const { h, events, quote } = await fixture(t, { archived: true, composers: () => [] });
   quote.props.onPress();
   await settle();
-  assert.deepEqual(events, [["composers", { agentId: "target" }], ["open", destination], ["clipboard", quotedText]]);
-  assert.deepEqual(h.toasts, [copiedQuoteToast]);
+  assert.deepEqual(events, [
+    ["clipboard", quotedText],
+    ["open", destination],
+    ["composers", { agentId: "target" }],
+  ]);
+  assert.deepEqual(h.toasts, [pasteHintToast]);
 });
 
-test("screen Quote opens the conversation and copies when focus rejects", async t => {
+test("screen Quote keeps the copied quote when focus rejects", async t => {
   const calls = [];
+  const written = [];
   const { h, events, quote } = await fixture(t, { composers: () => [{
+    prompt: "DRAFT-KEEP",
     async focus() { calls.push("focus"); throw new Error("Focus unavailable"); },
-    insertText() { calls.push("insert"); },
+    setPrompt(value) { written.push(value); },
+    insertText(value) { written.push(value); },
   }] });
   quote.props.onPress();
   await settle();
   assert.deepEqual(calls, ["focus"]);
-  assert.deepEqual(events, [["composers", { agentId: "target" }], ["open", destination], ["clipboard", quotedText]]);
-  assert.deepEqual(h.toasts, [copiedQuoteToast]);
+  assert.deepEqual(written, []);
+  assert.deepEqual(events, [
+    ["clipboard", quotedText],
+    ["open", destination],
+    ["composers", { agentId: "target" }],
+  ]);
+  assert.deepEqual(h.toasts, [pasteHintToast]);
 });
 
 test("screen Quote copies on an older host and still copies if navigation throws", async t => {
   let navigationAttempts = 0;
   for (const navigation of [undefined, { openAgent() { navigationAttempts++; throw new Error("Cannot open"); } }]) {
-    const { h, events, quote } = await fixture(t, { navigation });
+    const { h, quote } = await fixture(t, { navigation });
     quote.props.onPress();
     await settle();
-    assert.deepEqual(events, [["clipboard", quotedText]]);
-    assert.deepEqual(h.toasts, [copiedQuoteToast]);
+    assert.deepEqual(h.copies, [quotedText]);
+    assert.deepEqual(h.toasts, [pasteHintToast]);
   }
   assert.equal(navigationAttempts, 1);
 });
 
-test("Quote keeps a blank line between an existing draft and the inserted quote", async t => {
+test("Quote focuses the composer when the host has no navigation", async t => {
+  const focuses = [];
+  const { h, events, quote } = await fixture(t, {
+    navigation: undefined,
+    composers: ({ agentId }) => [{
+      prompt: "DRAFT-KEEP",
+      async focus() { focuses.push(agentId); },
+      setPrompt(value) { focuses.push(["set", value]); },
+    }],
+  });
+  quote.props.onPress();
+  await settle();
+  assert.deepEqual(focuses, ["target"]);
+  assert.deepEqual(events, [["clipboard", quotedText], ["composers", { agentId: "target" }]]);
+  assert.deepEqual(h.copies, [quotedText]);
+  assert.deepEqual(h.toasts, [pasteHintToast]);
+});
+
+test("Quote appends to the end of the draft with a blank line when the clipboard fails", async t => {
   const note = "> note\n\n";
   const cases = [
     ["", note],
@@ -228,8 +294,9 @@ test("Quote keeps a blank line between an existing draft and the inserted quote"
   ];
   for (const [prompt, expected] of cases) {
     const written = [];
-    const { quote } = await fixture(t, {
+    const { h, quote } = await fixture(t, {
       text: "note",
+      copyFails: true,
       composers: () => [{
         prompt,
         async focus() {},
@@ -241,17 +308,18 @@ test("Quote keeps a blank line between an existing draft and the inserted quote"
     await settle();
     assert.equal(written.at(-1), expected, `draft ${JSON.stringify(prompt)}`);
     assert.equal(written.length, 1, "the draft is replaced once, not inserted again");
+    assert.deepEqual(h.toasts, [draftFallbackToast]);
   }
 });
 
-test("Quote appends after the draft even when the cursor is in the middle", async t => {
+test("Quote appends to the end of the draft when the clipboard fails with an existing draft", async t => {
   const note = "> note\n\n";
   const written = [];
-  const { quote } = await fixture(t, {
+  const { h, quote } = await fixture(t, {
     text: "note",
+    copyFails: true,
     composers: () => [{
       prompt: "DRAFT-KEEP\n\n",
-      selection: { start: 5, end: 5 },
       async focus() {},
       setPrompt(value) { written.push(value); },
       insertText() { written.push("inserted"); },
@@ -260,14 +328,16 @@ test("Quote appends after the draft even when the cursor is in the middle", asyn
   quote.props.onPress();
   await settle();
   assert.deepEqual(written, [`DRAFT-KEEP\n\n${note}`]);
+  assert.deepEqual(h.toasts, [draftFallbackToast]);
 });
 
-test("Quote reads the composer returned after focus, not the one from before", async t => {
+test("Quote reads the composer returned after focus during the clipboard fallback", async t => {
   const note = "> note\n\n";
   const written = [];
   let focused = false;
   const { quote } = await fixture(t, {
     text: "note",
+    copyFails: true,
     composers: () => focused
       ? [{
         prompt: "DRAFT-KEEP",
@@ -301,20 +371,20 @@ test("Copy uses the existing no-text and clipboard-failed feedback", async t => 
   assert.deepEqual(failed.h.toasts, ["Could not copy this message"]);
 });
 
-test("Quote fallback reports a clipboard failure without claiming the quote was copied", async t => {
+test("Quote reports a clipboard failure that cannot fall back to the draft", async t => {
   const { h, events, quote } = await fixture(t, { copyFails: true });
   quote.props.onPress();
   await settle();
-  assert.deepEqual(events, [["open", destination], ["clipboard", quotedText]]);
+  assert.deepEqual(events, [["clipboard", quotedText], ["open", destination]]);
   assert.deepEqual(h.toasts, ["Could not copy this message"]);
 });
 
-test("all three locales define action labels, accessibility text and the quote fallback toast", async t => {
+test("all three locales define action labels, accessibility text and the quote toasts", async t => {
   for (const [locale, [copyLabel, quoteLabel]] of Object.entries({
     en: ["Copy", "Quote"], "zh-CN": ["复制", "引用"], ja: ["コピー", "引用"],
   })) {
     const { myMessages } = require(`../client/locales/${locale}.json`);
-    for (const key of ["copy", "quote", "screenOpenHint", "quoteCopied"]) {
+    for (const key of ["copy", "quote", "screenOpenHint", "quotePasteHint", "quoteDraftFallback"]) {
       assert.ok(myMessages[key]?.trim(), `${locale} is missing myMessages.${key}`);
     }
     const { h, row, copy, quote } = await fixture(t, { locale });
@@ -325,7 +395,16 @@ test("all three locales define action labels, accessibility text and the quote f
     assert.equal(row.props.accessibilityHint, myMessages.screenOpenHint);
     quote.props.onPress();
     await settle();
-    assert.deepEqual(h.toasts, [myMessages.quoteCopied]);
+    assert.deepEqual(h.toasts, [myMessages.quotePasteHint]);
+
+    const fallback = await fixture(t, {
+      locale,
+      copyFails: true,
+      composers: () => [{ prompt: "draft", async focus() {}, setPrompt() {} }],
+    });
+    fallback.quote.props.onPress();
+    await settle();
+    assert.deepEqual(fallback.h.toasts, [myMessages.quoteDraftFallback]);
   }
 });
 
@@ -343,20 +422,23 @@ test("Quote on a message without text says so and inserts or copies nothing", as
   assert.deepEqual(h.toasts, ["This message has no text to quote"]);
 });
 
-test("Quote inserts into the composer the host reports after focus", async t => {
+test("Quote inserts into the composer the host reports after focus during the clipboard fallback", async t => {
   const calls = [];
   let generation = 0;
-  const { h, quote } = await fixture(t, { composers: ({ agentId }) => {
-    const handle = ++generation;
-    return [{
-      async focus() { calls.push(["focus", agentId, handle]); },
-      insertText(value) { calls.push(["insert", agentId, handle, value]); },
-    }];
-  } });
+  const { h, quote } = await fixture(t, {
+    copyFails: true,
+    composers: ({ agentId }) => {
+      const handle = ++generation;
+      return [{
+        async focus() { calls.push(["focus", agentId, handle]); },
+        insertText(value) { calls.push(["insert", agentId, handle, value]); },
+      }];
+    },
+  });
   quote.props.onPress();
   await settle();
   assert.deepEqual(calls, [["focus", "target", 1], ["insert", "target", 2, quotedText]]);
-  assert.deepEqual(h.copies, []);
+  assert.deepEqual(h.toasts, [draftFallbackToast]);
 });
 
 test("Quote stays fast for a message with many CRLF line breaks", async t => {
@@ -372,17 +454,26 @@ test("Quote stays fast for a message with many CRLF line breaks", async t => {
   assert.ok(elapsed < 1000, `quoting must not backtrack on repeated line breaks (${elapsed} ms)`);
 });
 
-test("Quote copies instead of changing a stale composer when the target disappears after focus", async t => {
+test("Quote does not write a stale composer when the target disappears during the clipboard fallback", async t => {
   const calls = [];
   let asked = 0;
-  const { h, quote } = await fixture(t, { composers: ({ agentId }) => (++asked === 1 ? [{
-    prompt: "draft",
-    async focus() { calls.push(["focus", agentId]); },
-    setPrompt(value) { calls.push(["set", agentId, value]); },
-    insertText(value) { calls.push(["insert", agentId, value]); },
-  }] : []) });
+  const { h, events, quote } = await fixture(t, {
+    copyFails: true,
+    composers: ({ agentId }) => (++asked === 1 ? [{
+      prompt: "draft",
+      async focus() { calls.push(["focus", agentId]); },
+      setPrompt(value) { calls.push(["set", agentId, value]); },
+      insertText(value) { calls.push(["insert", agentId, value]); },
+    }] : []),
+  });
   quote.props.onPress();
   await settle();
   assert.deepEqual(calls, [["focus", "target"]]);
-  assert.deepEqual(h.copies, [quotedText]);
+  assert.deepEqual(events, [
+    ["clipboard", quotedText],
+    ["composers", { agentId: "target" }],
+    ["composers", { agentId: "target" }],
+    ["open", destination],
+  ]);
+  assert.deepEqual(h.toasts, ["Could not copy this message"]);
 });

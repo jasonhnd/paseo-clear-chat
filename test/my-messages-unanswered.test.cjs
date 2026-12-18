@@ -2678,6 +2678,83 @@ test("What I said unanswered rows show question titles as plain text", async t =
   ]);
 });
 
+// ---------------------------------------------------------------------------
+// Rule: a waiting row carries the answer queue's stopped-agent wording.
+// ---------------------------------------------------------------------------
+
+const STOP_ROW_CASES = [
+  ["unanswered row marks an agent that stopped before the answer", "error", "Agent stopped"],
+  ["unanswered row marks a closed conversation", "closed", "Conversation closed"],
+];
+
+for (const [name, status, wording] of STOP_ROW_CASES) {
+  test(name, async t => {
+    const fixture = screenFixture(t, {
+      unanswered: async () => unansweredResult([{ ...screenRow(0), status }, screenRow(1)]),
+    });
+    const tree = await readyScreen(fixture);
+    const rows = fixture.all(tree, "my-messages-unanswered-row");
+    assert.equal(rows.length, 2);
+    const marked = fixture.one(rows[0], "my-messages-unanswered-stop");
+    assert.ok(marked, "the stopped row carries the warning");
+    assert.equal(fixture.h.text(marked), wording);
+    assert.ok(rows[0].props.accessibilityLabel.includes(wording), "the label names the stopped state");
+    const rowText = fixture.h.text(rows[0]);
+    const waitText = fixture.h.text(fixture.one(rows[0], "my-messages-unanswered-wait"));
+    assert.ok(rowText.indexOf(wording) > rowText.indexOf(waitText), "the warning sits after the wait time");
+    // The ordinary row next to it is drawn unchanged.
+    assert.equal(fixture.one(rows[1], "my-messages-unanswered-stop"), undefined);
+    assert.doesNotMatch(fixture.h.text(rows[1]), /Agent stopped|Conversation closed/);
+  });
+}
+
+test("unanswered row with no host status draws no stopped warning", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([{ ...screenRow(0) }, { ...screenRow(1), status: null }]),
+  });
+  const tree = await readyScreen(fixture);
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.equal(fixture.one(row, "my-messages-unanswered-stop"), undefined);
+    assert.doesNotMatch(fixture.h.text(row), /Agent stopped|Conversation closed/);
+    assert.ok(!row.props.accessibilityLabel.includes("Agent stopped"));
+    assert.ok(!row.props.accessibilityLabel.includes("Conversation closed"));
+  }
+});
+
+test("unanswered row for an ordinary waiting agent draws no stopped warning", async t => {
+  const fixture = screenFixture(t, {
+    unanswered: async () => unansweredResult([
+      { ...screenRow(0), status: "idle" },
+      { ...screenRow(1), status: "running" },
+      { ...screenRow(2), status: "initializing" },
+    ]),
+  });
+  const tree = await readyScreen(fixture);
+  const rows = fixture.all(tree, "my-messages-unanswered-row");
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(fixture.one(row, "my-messages-unanswered-stop"), undefined);
+    assert.doesNotMatch(fixture.h.text(row), /Agent stopped|Conversation closed/);
+  }
+});
+
+for (const [locale, wording] of [
+  ["zh-CN", "代理已停止"],
+  ["ja", "エージェントは停止しています"],
+]) {
+  test(`${locale}: unanswered row reuses the queue's stopped wording`, async t => {
+    const fixture = screenFixture(t, {
+      locale,
+      unanswered: async () => unansweredResult([{ ...screenRow(0), status: "error" }]),
+    });
+    const tree = await readyScreen(fixture);
+    const row = fixture.one(tree, "my-messages-unanswered-row");
+    assert.equal(fixture.h.text(fixture.one(row, "my-messages-unanswered-stop")), wording);
+  });
+}
+
 test("without navigation a row copies the full plain first-question title", async t => {
   const h = createToolHarness("web", { preferences: { dismissedOptionReplies: [] } });
   const clock = h.load("client/my-messages-clock.ts");
