@@ -34,6 +34,7 @@ import { optionShortName } from "../option-short-name";
 import { cardMarkdown, InlineCardMarkdown, plainCardMarkdown } from "./inline-card-markdown";
 import { AnswerCardPendingPermission, LiveAnswerCardPendingPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { CardTextBlock } from "./card-text-block";
+import { CardStemMarkdown } from "./card-stem-markdown";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
@@ -1705,7 +1706,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const display = answerCardText(question);
     const markdownProps = { tokens, linkHint: t("answerCard.openLinkHint"), interactive: !measure };
     const renderBlock = (kind: "code" | "table", text: string, key: number) => <CardTextBlock key={key} kind={kind} text={text}
-      tokens={tokens} interactive={!measure} label={t(kind === "code" ? "answerCard.codeBlock" : "answerCard.tableBlock")} />;
+      tokens={tokens} interactive={!measure} linkHint={t("answerCard.openLinkHint")} label={t(kind === "code" ? "answerCard.codeBlock" : "answerCard.tableBlock")} />;
     const stem = answerCardStemParts(display, question);
     const rephraseChange = session.rephrase?.changed.find(change => change.number === number(index));
     const hasHeading = stem[0]?.kind === "text";
@@ -1775,12 +1776,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     return (
         <Animated.View key={index} testID={measure ? undefined : "option-question-content"} style={{ opacity: Platform.OS !== "web" ? fade : 1, gap: 8 }}>
           <View testID={measure ? undefined : "option-question-stem"} {...stemFocusProps("option-question-stem")} style={[focusStyle("option-question-stem"), { flexDirection: "row", alignItems: "flex-start", gap: 8 }]}>
-            <InlineCardMarkdown {...markdownProps} parts={cardMarkdown(hasHeading ? stem[0]!.text.trim() : "")} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
+            <CardStemMarkdown {...markdownProps} text={hasHeading ? stem[0]!.text.trim() : ""} selectable style={{ ...label, fontWeight: "700", marginBottom: 4, flex: 1, minWidth: 0 }} />
             {multiToggle}
             {clearControl}
           </View>
           {(hasHeading ? stem.slice(1) : stem).map(({ kind, text }, i) => kind !== "text" ? renderBlock(kind, text, i)
-            : text.trim() ? <InlineCardMarkdown key={i} {...markdownProps} parts={cardMarkdown(text.trim())} selectable style={{ ...label, fontWeight: "700" }} /> : null)}
+            : text.trim() ? <CardStemMarkdown key={i} {...markdownProps} text={text.trim()} selectable style={{ ...label, fontWeight: "700" }} /> : null)}
           {rephraseChange ? <Text testID={measure ? undefined : "option-rephrase-changed"} style={{ ...muted, fontWeight: "600" }}>
             {t("answerCard.rephraseChanged", { letters: rephraseChange.letters.join(" / ") })}
           </Text> : null}
