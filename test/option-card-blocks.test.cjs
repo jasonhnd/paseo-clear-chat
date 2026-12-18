@@ -173,8 +173,8 @@ test("draws headings and lists in the stem while copying the original markdown u
     `the copied question keeps its raw table lines: ${JSON.stringify(h.copies[0])}`);
 });
 
-// Component-level only: on a real card a stem line starting with "1." is split off as a
-// question number by shared/option-questions.ts, so ordered list markers are not drawn there.
+// Component-level: a real card with numbered steps in the stem reaches the same ordered
+// list drawing (see "numbered steps in a real card stem draw as an ordered list..." below).
 test("the stem markdown component renders ordered list markers, nested depth and heading levels when drawn directly", t => {
   const h = createToolHarness("ios", { width: 390, locale: "en" });
   t.after(() => { h.unmount(); h.dispose(); });
@@ -222,4 +222,65 @@ test("a native table scrolls inside its own horizontal viewport without widening
   assert.equal(block.props.accessibilityLabel, "Table");
   assert.equal(block.props.style.maxWidth, "100%");
   assert.ok(byId("option-row-A", body));
+});
+
+test("numbered steps in a real card stem draw as an ordered list and copy the original markdown", async t => {
+  const source = [
+    "迁移前要先做两步：",
+    "1. 停写",
+    "2. 切库",
+    "用哪套？",
+    "A 内存",
+    "B 磁盘",
+    "",
+    "回复 1A 或 1B",
+  ].join("\n");
+  const { h, s, draw, byId } = fixture(t, { source });
+  let tree = draw();
+  assert.equal(h.text(byId("option-question-0", tree)), "Q1");
+  const body = byId("option-question-content", tree);
+  const stem = byId("option-question-stem", body);
+  assert.ok(stem, "the stem draws through the stem block");
+  assert.equal(h.nodes(stem, node => node.type === "Text" && text(node) === "1.").length, 1);
+  assert.equal(h.nodes(stem, node => node.type === "Text" && text(node) === "2.").length, 1);
+  assert.ok(h.text(stem).includes("停写"));
+  assert.ok(h.text(stem).includes("切库"));
+  assert.ok(!h.text(stem).includes("1. 停写"));
+  assert.ok(!h.text(stem).includes("2. 切库"));
+
+  byId("option-copy-question", tree).props.onPress();
+  await settle();
+  assert.equal(h.copies.length, 1);
+  assert.ok(h.copies[0].includes("1. 停写\n2. 切库"), JSON.stringify(h.copies[0]));
+
+  const sent = [];
+  s.setOptionSender(async (_agent, answer) => sent.push(answer));
+  tree = draw();
+  byId("option-row-A", tree).props.onPress();
+  tree = draw();
+  byId("option-send", tree).props.onPress();
+  await settle();
+  assert.deepEqual(sent, ["1A"]);
+});
+
+test("ordered list markers for the ideographic enumeration comma", t => {
+  const source = ["1、停写", "2、切库", "用哪套？", "A 内存", "B 磁盘", "", "回复 1A 或 1B"].join("\n");
+  const { h, draw, byId } = fixture(t, { source });
+  const tree = draw();
+  const body = byId("option-question-content", tree);
+  const stem = byId("option-question-stem", body);
+  assert.equal(h.nodes(stem, node => node.type === "Text" && text(node) === "1.").length, 1);
+  assert.equal(h.nodes(stem, node => node.type === "Text" && text(node) === "2.").length, 1);
+  assert.ok(h.text(stem).includes("停写"));
+  assert.ok(h.text(stem).includes("切库"));
+  assert.ok(!h.text(stem).includes("1、"));
+  assert.ok(!h.text(stem).includes("2、"));
+});
+
+test("a dot without trailing whitespace stays ordinary stem text", t => {
+  const h = createToolHarness("web", { width: 390, locale: "en" });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const { cardTextBlocks } = h.load("shared/card-blocks.ts");
+  assert.deepEqual(cardTextBlocks("1.停写\n2.0 倍"), [{ kind: "text", text: "1.停写\n2.0 倍" }]);
+  assert.equal(cardTextBlocks("1、停写")[0].kind, "list-item");
 });

@@ -223,6 +223,32 @@ test("a question over the clipboard budget is reported, not silently cut", async
   assert.ok(byId(f.h, tree, "option-copy-question-note"), "the card must say why nothing was copied");
 });
 
+test("copying a question with numbered steps keeps the original list lines", async t => {
+  const source = [
+    "迁移前要先做两步：",
+    "1. 停写",
+    "2. 切库",
+    "用哪套？",
+    "A 内存",
+    "B 磁盘",
+    "",
+    "回复 1A 或 1B",
+  ].join("\n");
+  const h = createToolHarness("web", { width: 1440, locale: "en", agents: { a: { status: "idle" } } });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const s = h.load("client/option-session.ts");
+  const Card = h.load("client/components/option-card.tsx").OptionCard;
+  s.publishAssistantReply("a", { at: 10, text: source });
+  const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, compact: false } });
+  const control = byId(h, tree, "option-copy-question");
+  assert.ok(control, "option-copy-question is missing on the answer card");
+  control.props.onPress();
+  await settle();
+  assert.equal(h.copies.length, 1);
+  assert.ok(h.copies[0].includes("1. 停写\n2. 切库"), JSON.stringify(h.copies[0]));
+  assert.ok(h.copies[0].includes("Question 1"), JSON.stringify(h.copies[0]));
+});
+
 test("the action speaks each UI language", async t => {
   const cases = [
     ["en", "Copy this question", "Question copied"],
