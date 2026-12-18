@@ -126,7 +126,7 @@ const ANSWER_TABLE = [
   { card: "two", text: "a 2B", answers: [] },
   { card: "eight", text: "i", answers: [] },
   { card: "eight", text: "I", answers: [] },
-  // Rule 6: words before the answer are not an answer.
+  // Rule 6: a lead-in choice that several questions could answer is not recorded.
   { card: "two", text: "选 A", answers: [] },
   { card: "two", text: "就 B 吧", answers: [] },
   // Things that look like answers and are not.
@@ -412,4 +412,96 @@ test("a bare letter belongs to the only question that offers it", () => {
   const both = exchange(mixed, "b");
   assert.deepEqual(both.map(decision => [decision.question, decision.letter, decision.unmatched, decision.ambiguousQuestions ?? null]),
     [[0, "B", true, 2]]);
+});
+
+const MIXED_QUESTIONS = [
+  "**1）Which plan?**",
+  "A. Basic",
+  "B. Pro",
+  "**2）Which date?**",
+  "B. Monday",
+  "C. Tuesday",
+  "",
+  "Reply with 1A 2B.",
+].join("\n");
+
+// A hint on its own line after a blank line: the last option keeps its own text alone.
+const CLEAN_ONE_QUESTION = [
+  "**1）Which plan?**",
+  "A. Basic",
+  "B. Pro",
+  "",
+  "Reply with a letter.",
+].join("\n");
+
+test("a short lead-in naming one option is a typed decision", () => {
+  for (const text of ["选 B", "就 B 吧", "我选 B", "用 B", "要 B", "选B", "选 B。"]) {
+    const decisions = exchange(CLEAN_ONE_QUESTION, text);
+    assert.deepEqual(
+      decisions.map(decision => [
+        decision.question, decision.questionTitle, decision.letter, decision.optionText, decision.source, decision.unmatched,
+      ]),
+      [[1, "Which plan?", "B", "Pro", "typed", false]],
+      text,
+    );
+    assert.equal(decisions[0].note, null, text);
+    assert.equal(decisions[0].text, text);
+  }
+});
+
+test("a short lead-in with extra words or a question mark is ordinary chat", () => {
+  for (const text of [
+    "选 A 还是 B？", "选 A？", "选A?", "选 A 因为便宜", "选 A 方案", "我觉得选 A", "选 A、B", "选 A 或 B", "选 A 吧，谢谢",
+    "我选 A 了，就这样", "还是选 A", "我选 A 是对的", "选项 A 是什么", "A 吧", "选 Z",
+  ]) {
+    assert.deepEqual(exchange(CLEAN_ONE_QUESTION, text), [], text);
+  }
+});
+
+test("lead-in choices in English and Japanese are read on a single card", () => {
+  for (const text of ["choose B", "I pick B", "go with B", "choose option B", "B にします", "Bで", "B でお願いします"]) {
+    assert.deepEqual(
+      exchange(CLEAN_ONE_QUESTION, text).map(decision => [decision.question, decision.letter, decision.optionText, decision.source]),
+      [[1, "B", "Pro", "typed"]],
+      text,
+    );
+  }
+  for (const text of ["choose A or B", "use A for now", "pick A and B", "I pick A. But maybe B", "B にします？", "A で B", "B にしますが"]) {
+    assert.deepEqual(exchange(CLEAN_ONE_QUESTION, text), [], text);
+  }
+});
+
+test("a short lead-in on a several-question card that cannot be told apart is not recorded", () => {
+  for (const text of ["选 A", "就 B 吧", "choose A", "A にします"]) {
+    assert.deepEqual(exchange(TWO_QUESTIONS, text), [], text);
+  }
+  // The same letter typed alone still leaves the unmatched record that names the ambiguity.
+  const bare = exchange(TWO_QUESTIONS, "a");
+  assert.deepEqual(bare.map(decision => [decision.question, decision.letter, decision.unmatched, decision.ambiguousQuestions ?? null]),
+    [[0, "A", true, 2]]);
+
+  // One question offers the letter: the lead-in answers that one; both offering it is not read.
+  assert.deepEqual(
+    exchange(MIXED_QUESTIONS, "选 A").map(decision => [
+      decision.question, decision.questionTitle, decision.letter, decision.optionText, decision.source, decision.unmatched,
+    ]),
+    [[1, "Which plan?", "A", "Basic", "typed", false]],
+  );
+  assert.deepEqual(exchange(MIXED_QUESTIONS, "选 B"), [], "both questions offer B");
+});
+
+test("a short lead-in with no card in reach is ordinary chat", () => {
+  assert.deepEqual(exchange(null, "选 A"), []);
+  assert.deepEqual(exchange("just chatting", "选 A"), []);
+  assert.deepEqual(exchange(null, "选 B"), []);
+  assert.deepEqual(exchange("just chatting", "choose B"), []);
+});
+
+test("parseAnswerText reads a lead-in as a bare answer part", () => {
+  assert.deepEqual(ledger.parseAnswerText("选 A"), {
+    parts: [{ number: null, letter: "A", spaced: false, note: null, custom: null, leadIn: true }],
+    prose: null,
+    bare: true,
+  });
+  assert.equal(ledger.parseAnswerText("I pick B").parts[0].letter, "B");
 });
