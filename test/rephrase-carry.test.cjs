@@ -614,6 +614,9 @@ const stemSamples = {
       ["不时发布更新吗？", "发布更新吗？"],
       ["今天晚上发布？", "今天晚上发布吗？"],
       ["这个方案非常确定可以发布吗？", "这个方案确定可以发布吗？"],
+      ["只保存配置吗？", "仅保存配置吗？"],
+      ["这两个方案有什么区别吗？", "这两个方案有什么差别吗？"],
+      ["现在发布到生产环境吗？", "发布到生产环境吗？"],
     ],
     block: [
       ["过滤这些日志吗？", "不过滤这些日志吗？"],
@@ -624,6 +627,7 @@ const stemSamples = {
       ["旧版本可以发布吗？", "新版本可以发布吗？"],
       ["只保存配置？", "保存配置？"],
       ["部署到生产环境吗？", "明天部署到生产环境吗？"],
+      ["别保存这个配置吗？", "保存这个配置吗？"],
     ],
   },
   en: {
@@ -651,6 +655,8 @@ const stemSamples = {
       ["データベースに保存しますか", "データベースに必ず保存しますか"],
       ["来ますか", "くる？"],
       ["行く？", "行きますか"],
+      ["いずれの設定を保存しますか", "どの設定を保存しますか"],
+      ["どのバージョン？", "どの版？"],
     ],
     block: [
       ["保存する？", "保存するな"],
@@ -681,7 +687,7 @@ for (const [language, groups] of Object.entries(stemSamples)) {
 test("the fixed reask corpus matches every labeled pair", () => {
   const corpus = JSON.parse(readFileSync(join(root, "test/fixtures/reask-corpus.json"), "utf8"));
   const counts = { "应带": 0, "不应带": 0, "已知会误配": 0 };
-  assert.ok(corpus.pairs.length >= 96);
+  assert.equal(corpus.pairs.length, 197);
   for (const row of corpus.pairs) {
     assert.ok(row.reason, row.id);
     const got = rephrase.rephraseStemsMatch(row.left, row.right);
@@ -689,8 +695,5 @@ test("the fixed reask corpus matches every labeled pair", () => {
     if (row.label === "不应带") assert.equal(got, false, row.id);
     else assert.equal(got, true, `${row.id} (${row.label})`);
   }
-  assert.equal(counts["应带"] + counts["不应带"] + counts["已知会误配"], corpus.pairs.length);
-  assert.ok(counts["应带"] >= 5);
-  assert.ok(counts["不应带"] >= 5);
-  assert.ok(counts["已知会误配"] >= 1);
+  assert.deepEqual(counts, { "应带": 78, "不应带": 116, "已知会误配": 3 });
 });
