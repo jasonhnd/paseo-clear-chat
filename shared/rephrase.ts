@@ -188,9 +188,9 @@ export function rephraseStemSimilarity(left: string, right: string): number {
 const ENGLISH_PLEASE = /\bplease\b/g;
 const ENGLISH_WHICH_ONE = /\bwhich ones?\b/g;
 const CHINESE_SMALL_WORDS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/哪一个/g, "哪个"],
-  [/这一个/g, "这个"],
-  [/那一个/g, "那个"],
+  [/哪一个/g, "哪个"], [/哪一個/g, "哪个"],
+  [/这一个/g, "这个"], [/這一個/g, "这个"],
+  [/那一个/g, "那个"], [/那一個/g, "那个"],
 ];
 const JAPANESE_POLITE_ENDINGS = ["しますか", "します", "ますか", "ます", "でしょうか", "ですか", "です"];
 const JAPANESE_PLAIN_VERB = "する";
@@ -236,11 +236,12 @@ interface StemForm {
 function rephraseStemForms(text: string): StemForm[] {
   const folded = text.normalize("NFKC").toLowerCase()
     .replace(ENGLISH_PLEASE, " ")
-    .replace(ENGLISH_WHICH_ONE, "which");
+    .replace(ENGLISH_WHICH_ONE, "which")
+    .replace(/\bversions?\b/g, "版");
   let normalized = normalizeRephraseText(folded);
   for (const [pattern, replacement] of CHINESE_SMALL_WORDS) normalized = normalized.replace(pattern, replacement);
-  // バージョン and 版本 are the same word as 版. Old versus new is rejected earlier.
-  normalized = normalized.replace(/バージョン/g, "版").replace(/版本/g, "版");
+  // バージョン / ヴァージョン / 版本 / version are the same word as 版. Old versus new is rejected earlier.
+  normalized = normalized.replace(/ヴァージョン/g, "版").replace(/バージョン/g, "版").replace(/版本/g, "版");
   const forms: StemForm[] = [{ kind: "raw", text: normalized }];
   const add = (kind: StemFormKind, form: string) => {
     if (!form) return;
@@ -308,7 +309,7 @@ function rephraseDigits(text: string): string {
   return (text.normalize("NFKC").toLowerCase().match(/\d+/g) ?? []).join(",");
 }
 
-const VERSION_WORD = /バージョン|(?<!出)版/;
+const VERSION_WORD = /ヴァージョン|バージョン|(?<!出)版/;
 
 function rephraseVersionInfo(text: string): { present: boolean; flavor: string } {
   const lowered = text.normalize("NFKC").toLowerCase();
@@ -404,9 +405,12 @@ const BIEDE_LIMITER = /(?<![特区类分性个区差识辨鉴级系告派甄])�
 
 function rephraseLimiterKey(text: string): string {
   let normalized = normalizeRephraseText(text);
-  normalized = normalized.replace(/仅仅/g, "只").replace(/只是/g, "只").replace(/仅/g, "只");
-  // 其他 is the same limiter as 别的. 特别的 / 类别的 keep the noun 别, so they are not 别的.
-  const otherFolded = normalized.replace(/其他/g, "别的");
+  normalized = normalized
+    .replace(/僅僅/g, "只").replace(/仅仅/g, "只")
+    .replace(/只是/g, "只")
+    .replace(/僅/g, "只").replace(/仅/g, "只");
+  // 其他 / 其它 / 其余 are the same limiter as 别的. 特别的 / 类别的 keep the noun 别.
+  const otherFolded = normalized.replace(/其他|其它|其余|其餘/g, "别的");
   const keys: string[] = [];
   if (normalized.includes("不只")) keys.push("不只");
   if (normalized.replace(/不只/g, "").includes("只")) keys.push("只");

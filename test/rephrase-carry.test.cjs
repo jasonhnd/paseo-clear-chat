@@ -620,6 +620,8 @@ const stemSamples = {
       ["这个特别的功能可以关闭吗？", "这个特殊的功能可以关闭吗？"],
       ["这个类别的配置可以删除吗？", "这个类型的配置可以删除吗？"],
       ["别的方式可以保存配置吗？", "其他方式可以保存配置吗？"],
+      ["其他方式可以保存配置吗？", "其它方式可以保存配置吗？"],
+      ["其他方式可以保存配置吗？", "其余方式可以保存配置吗？"],
     ],
     block: [
       ["过滤这些日志吗？", "不过滤这些日志吗？"],
@@ -690,7 +692,7 @@ for (const [language, groups] of Object.entries(stemSamples)) {
 test("the fixed reask corpus matches every labeled pair", () => {
   const corpus = JSON.parse(readFileSync(join(root, "test/fixtures/reask-corpus.json"), "utf8"));
   const counts = { "应带": 0, "不应带": 0, "已知会误配": 0 };
-  assert.equal(corpus.pairs.length, 201);
+  assert.equal(corpus.pairs.length, 205);
   for (const row of corpus.pairs) {
     assert.ok(row.reason, row.id);
     const got = rephrase.rephraseStemsMatch(row.left, row.right);
@@ -698,5 +700,5 @@ test("the fixed reask corpus matches every labeled pair", () => {
     if (row.label === "不应带") assert.equal(got, false, row.id);
     else assert.equal(got, true, `${row.id} (${row.label})`);
   }
-  assert.deepEqual(counts, { "应带": 82, "不应带": 116, "已知会误配": 3 });
+  assert.deepEqual(counts, { "应带": 86, "不应带": 116, "已知会误配": 3 });
 });

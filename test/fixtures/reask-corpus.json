@@ -2417,6 +2417,54 @@
         "review4:rv5-biede-qita"
       ],
       "baselineCarries": true
+    },
+    {
+      "id": "rv6-qita-qita2",
+      "left": "其他方式可以保存配置吗？",
+      "right": "其它方式可以保存配置吗？",
+      "label": "应带",
+      "reason": "其它与其他是同一写法，和别的同一类。基线能带。",
+      "source": "review5",
+      "sources": [
+        "review5:rv6-qita-qita2"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv6-qita-qiyu",
+      "left": "其他方式可以保存配置吗？",
+      "right": "其余方式可以保存配置吗？",
+      "label": "应带",
+      "reason": "其余与其他是同一限定。基线能带。",
+      "source": "review5",
+      "sources": [
+        "review5:rv6-qita-qiyu"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv6-db",
+      "left": "用其他数据库保存配置吗？",
+      "right": "用其它数据库保存配置吗？",
+      "label": "应带",
+      "reason": "其它与其他是同一写法。基线能带。",
+      "source": "review5",
+      "sources": [
+        "review5:rv6-db"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv6-biede-qita2",
+      "left": "别的办法可以保存配置吗？",
+      "right": "其它办法可以保存配置吗？",
+      "label": "应带",
+      "reason": "其它与别的是同一限定。基线能带。",
+      "source": "review5",
+      "sources": [
+        "review5:rv6-biede-qita2"
+      ],
+      "baselineCarries": true
     }
   ]
 }
