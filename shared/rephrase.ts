@@ -28,10 +28,12 @@ import { containsAnswerShape } from "./answer-text";
  *    does. Answers are carried only when the stem also matches: a negation on one side only,
  *    different digits, a version word on one side only, old versus new on a version word, a
  *    real time word on one side only or a different time word, or a limiter (只 / 别的 / 不只 /
- *    无偿) on one side only never match. English "now" is a filler, not a real time word, so
- *    "Which storage?" still matches "Which storage now?". Otherwise the stems fold small words
- *    that add no meaning (Chinese 哪一个 / 这一个 / 那一个, English please and which one,
- *    Japanese polite endings and する, including 来ます → くる), keeping copula and verb stems
+ *    无偿) on one side only never match. 只 / 仅 / 只是 / 仅仅 are one limiter, and 不只 / 不仅
+ *    are another: only a class present on one side and absent on the other differs. English
+ *    "now" and Chinese 现在 / 現在 are fillers, not real time words, so "Which storage?" still
+ *    matches "Which storage now?" and "现在发布吗？" still matches "发布吗？". Otherwise the stems
+ *    fold small words that add no meaning (Chinese 哪一个 / 这一个 / 那一个, 版本 / バージョン → 版,
+ *    English please and which one, Japanese polite endings and する, including 来ます → くる), keeping copula and verb stems
  *    apart; equal folded forms match, a single inserted, deleted or replaced Latin letter
  *    matches at `REPHRASE_STEM_SIMILARITY_MIN`, and the base character-bigram similarity at
  *    `REPHRASE_STEM_SIMILARITY_MIN` still carries an ordinary small reword. A question whose option texts are equal but whose stem is not is not
@@ -200,10 +202,12 @@ const GODAN_PLAIN_ENDINGS: Readonly<Record<string, string>> = {
 const NEGATION_ENGLISH = /\b(?:not|no(?!\.)|never|none|nothing|nobody|nowhere|neither|nor|without|cannot|hardly|seldom|dont|doesnt|didnt|isnt|arent|wasnt|werent|wont|wouldnt|cant|couldnt|shouldnt|mustnt|havent|hasnt|hadnt|aint|shant|neednt|mightnt|oughtnt|darent)\b/;
 // 不过滤 / 禁止 / 严禁 / 无意 are negations. 不过 (however), 不时 (occasionally) and 不禁 are not.
 // 无 still skips 无论 / 无线 / 无限 / 无数 / 无偿; 无偿 is a limiter, handled separately.
-const NEGATION_CHINESE = /禁止|嚴禁|严禁|没有|沒用|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿)|無(?!論|線|限|數|償)|沒|没|未(?!来|來)|(?<![特区类分性个])别(?![的人处样])|(?<![特區類分性個])別(?![的人處樣])|勿|毋|莫|甭|不(?!错|錯|少|久|断|仅|过(?!滤)|管|论|同|只|光|止|如|但|料|幸|妨|时|時|禁)/;
+// 别 is the imperative "don't" only (别保存 / 别删 / 别用). Inside 区别 / 差别 / 识别 / 类别 /
+// 特别 / 级别 / 告别 / 辨别 / 鉴别 and after 别的 / 别人 it is not a negation.
+const NEGATION_CHINESE = /禁止|嚴禁|严禁|没有|沒用|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿)|無(?!論|線|限|數|償)|沒|没|未(?!来|來)|(?<![特区类分性个区差识辨鉴级系告派])别(?![的人处样墅名针扭致称号字])|(?<![特區類分性個區差識辨鑑級系告派])別(?![的人處樣墅名針扭致稱號字])|勿|毋|莫|甭|不(?!错|錯|少|久|断|仅|过(?!滤)|管|论|同|只|光|止|如|但|料|幸|妨|时|時|禁)/;
 // Sentence-final な is the prohibition only after a verb dictionary ending (するな), never かな or a
-// na-adjective (必要な). 必ず / ずっと / まず / はず / ずつ are not the negative ず. 少なくとも is not なく.
-const NEGATION_JAPANESE = /(?<!少)なく|ない(?!し)|ません|ないで|なかった|無い|(?<![まは必])ず(?![つっ])|(?<!死)ぬ|まい(?:$|か|と|ぞ|よ)|(?<=[るうくぐすつぬぶむ])な$/;
+// na-adjective (必要な). 必ず / ずっと / まず / はず / ずつ / いずれ / わずか are not the negative ず.
+const NEGATION_JAPANESE = /(?<!少)なく|ない(?!し)|ません|ないで|なかった|無い|(?<![まは必い])ず(?![つっか])|(?<!死)ぬ|まい(?:$|か|と|ぞ|よ)|(?<=[るうくぐすつぬぶむ])な$/;
 
 /** True when the stem carries a negation word; a stem without one is a different question. */
 function hasRephraseNegation(text: string): boolean {
@@ -235,6 +239,8 @@ function rephraseStemForms(text: string): StemForm[] {
     .replace(ENGLISH_WHICH_ONE, "which");
   let normalized = normalizeRephraseText(folded);
   for (const [pattern, replacement] of CHINESE_SMALL_WORDS) normalized = normalized.replace(pattern, replacement);
+  // バージョン and 版本 are the same word as 版. Old versus new is rejected earlier.
+  normalized = normalized.replace(/バージョン/g, "版").replace(/版本/g, "版");
   const forms: StemForm[] = [{ kind: "raw", text: normalized }];
   const add = (kind: StemFormKind, form: string) => {
     if (!form) return;
@@ -322,8 +328,8 @@ function versionDiffers(left: string, right: string): boolean {
   return a.present !== b.present || (a.present && a.flavor !== b.flavor);
 }
 
-// Longest phrase first. English "now" is intentionally absent: it is a filler
-// ("Which storage now?"), not a time that changes the question.
+// Longest phrase first. English "now" and Chinese 现在 / 現在 are fillers, not real time
+// words ("Which storage now?", "现在发布吗？"). A real time word on one side still differs.
 const TIME_WORDS_CJK: ReadonlyArray<readonly [string, string]> = [
   ["今天晚上", "tonight"], ["明天晚上", "tomorrow"], ["昨天晚上", "yesterday"],
   ["下周五", "next-friday"], ["上周五", "last-friday"], ["下週五", "next-friday"], ["上週五", "last-friday"],
@@ -337,7 +343,6 @@ const TIME_WORDS_CJK: ReadonlyArray<readonly [string, string]> = [
   ["今週", "this-week"], ["来週", "next-week"], ["来周", "next-week"], ["先週", "last-week"],
   ["上周", "last-week"], ["上週", "last-week"], ["下周", "next-week"], ["下週", "next-week"],
   ["刚才", "just-now"], ["剛才", "just-now"], ["稍后", "later"], ["稍後", "later"],
-  ["现在", "present"], ["現在", "present"],
   ["きょう", "today"], ["あした", "tomorrow"], ["あす", "tomorrow"], ["こんや", "tonight"],
   ["こんしゅう", "this-week"], ["らいしゅう", "next-week"], ["せんしゅう", "last-week"],
 ];
@@ -394,13 +399,13 @@ function timeGroupsDiffer(left: string, right: string): boolean {
   return false;
 }
 
-/** 只 / 别的 / 不只 / 无偿 change the question. 只是 ("just") does not. */
+/** 只/仅/只是/仅仅 are one class; 不只/不仅/不只是 are another. A class on one side only differs. */
 function rephraseLimiterKey(text: string): string {
-  const normalized = normalizeRephraseText(text);
+  let normalized = normalizeRephraseText(text);
+  normalized = normalized.replace(/仅仅/g, "只").replace(/只是/g, "只").replace(/仅/g, "只");
   const keys: string[] = [];
-  const withoutZhiShi = normalized.replace(/只是/g, "");
-  if (withoutZhiShi.includes("不只")) keys.push("不只");
-  if (withoutZhiShi.includes("只")) keys.push("只");
+  if (normalized.includes("不只")) keys.push("不只");
+  if (normalized.replace(/不只/g, "").includes("只")) keys.push("只");
   if (normalized.includes("别的") || normalized.includes("別的")) keys.push("别的");
   if (normalized.includes("无偿") || normalized.includes("無償")) keys.push("无偿");
   return keys.sort().join(",");
@@ -409,7 +414,8 @@ function rephraseLimiterKey(text: string): string {
 /**
  * A version word on one side only, old versus new on a version word, a real time word on
  * one side only or a different time on the two sides, or a limiter on one side only, is a
- * different question. English "now" is not a real time word.
+ * different question. English "now" and Chinese 现在 / 現在 are not real time words.
+ * バージョン / 版本 fold to 版 only after this check, so old versus new still differs.
  */
 function rephraseQualifiersDiffer(left: string, right: string): boolean {
   if (versionDiffers(left, right)) return true;
