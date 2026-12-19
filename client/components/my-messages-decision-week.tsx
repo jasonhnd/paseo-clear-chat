@@ -5,6 +5,7 @@ import type { HistoryDecisionBackfill } from "../../shared/history-rpc";
 import {
   canGoToNextWeek,
   countDecisionWeekProjects,
+  DECISION_WEEK_NO_PROJECT,
   DECISION_WEEK_OTHER_PROJECT,
   decisionWeekGroupProject,
   filterDecisionWeek,
@@ -158,7 +159,11 @@ export function MyMessagesDecisionWeek({
     ),
     ...projectCounts.map(entry => {
       const other = entry.project === DECISION_WEEK_OTHER_PROJECT;
-      const name = other ? t("myMessages.decisions.projectOther") : entry.project;
+      const name = other
+        ? t("myMessages.decisions.projectOther")
+        : entry.project === DECISION_WEEK_NO_PROJECT
+          ? t("myMessages.decisions.projectNone")
+          : entry.project;
       return projectChip(
         "my-messages-week-project-chip",
         `${name} ${entry.count}`,
@@ -259,7 +264,7 @@ export function MyMessagesDecisionWeek({
                     <Text
                       testID="my-messages-week-conversation-project"
                       style={{ ...muted, flexShrink: 0 }}
-                    >{` · ${project}`}</Text>
+                    >{` · ${project === DECISION_WEEK_NO_PROJECT ? t("myMessages.decisions.projectNone") : project}`}</Text>
                   ) : null}
                 </View>
                 {conversation.decisions.map((decision, index) => (

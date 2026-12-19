@@ -30,6 +30,12 @@ import {
 } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
 import { rememberPaseo } from "./paseo-handle";
+import {
+  normalizeProjectlessAgents,
+  projectlessReportKey,
+  type ProjectlessReportAgent,
+} from "../shared/projectless-report";
+import { rememberProjectlessAgents } from "./projectless-report-cache";
 
 /**
  * The `history.unanswered` method.
@@ -58,6 +64,8 @@ type PageEntry = Page["entries"][number];
 
 export interface UnansweredQuestionsOptions {
   agentPlacements?: ReadonlyMap<string, UnansweredAgentPlacement>;
+  /** Paseo home for the project-less report cache; injected by tests. */
+  home?: string;
   /** Injected by tests so the seven-day window and the read budget can be driven. */
   now?: () => number;
   /** Milliseconds the whole answer may spend on directory and agent reads. */
@@ -177,7 +185,9 @@ function acquireLane(
  */
 const DIRECTORY_REUSE_MS = 5_000;
 let directoryEpoch = 0;
-let directoryCache = new WeakMap<PaseoApi, { epoch: number; at: number; list: UnansweredDirectory }>();
+let directoryCache = new WeakMap<PaseoApi, {
+  epoch: number; at: number; list: UnansweredDirectory; projectlessKey: string | null;
+}>();
 let approvalRevisions = new WeakMap<PaseoApi, number>();
 
 /**
@@ -192,7 +202,9 @@ let approvalRevisions = new WeakMap<PaseoApi, number>();
  * started, so an older scan that finishes later never overwrites a newer answer.
  */
 export const UNANSWERED_ANSWER_REUSE_MS = 30_000;
-let answerCache = new WeakMap<PaseoApi, { at: number; generatedAt: number; result: UnansweredQuestionsResult }>();
+let answerCache = new WeakMap<PaseoApi, {
+  at: number; generatedAt: number; result: UnansweredQuestionsResult; projectlessKey: string | null;
+}>();
 
 interface Loaded {
   /** The question set at the end of the page, or null when the reply is not waiting. */
@@ -217,6 +229,8 @@ export interface UnansweredScanOptions {
   budgetMs: number;
   cache: boolean;
   agentPlacements?: ReadonlyMap<string, UnansweredAgentPlacement>;
+  /** Project-less agents the client reported (or the cached report); hidden on 0.22 otherwise. */
+  projectlessAgents?: readonly ProjectlessReportAgent[];
   /**
    * Read at most this many of the most recently active candidates. A background caller
    * bounds its cost this way; the screen leaves it unset.
@@ -571,12 +585,14 @@ async function listUnansweredDirectory(
   approvals?: { knownApprovalIds?: readonly string[] },
   queue?: boolean,
   recheckIds?: ReadonlySet<string>,
+  projectlessAgents?: readonly ProjectlessReportAgent[],
 ): Promise<UnansweredDirectory | null> {
   const options = {
     includeArchived: false,
     // The queue reads the whole live directory; the recent window is for ordinary polls.
     notBefore: queue ? undefined : started - UNANSWERED_ACTIVE_WINDOW_MS,
     unansweredAgents: agentPlacements,
+    projectlessAgents,
   };
   // The approvals listing keeps the full directory shape its own callers were reviewed
   // with: archived rows are out of scope, the activity window is not applied, and every
@@ -590,6 +606,7 @@ async function listUnansweredDirectory(
       includeArchived: false,
       includeApprovals: true,
       unansweredAgents: agentPlacements,
+      projectlessAgents,
       async readPage(load, page) {
         // After the first page, reserve half the remaining time for recent timelines and
         // direct approval checks. Older pages must not use up that part of the budget.
@@ -829,9 +846,11 @@ export async function scanUnansweredQuestions(
   // instant is part of the reply identity (see `DIRECTORY_REUSE_MS`). The screen's RPC asks
   // for neither and keeps the reuse.
   const turnJustEnded = options.freshDirectory === true || options.requireAgentId !== undefined;
+  const projectlessKey = projectlessReportKey(options.projectlessAgents);
   const reusable = !options.queue && !turnJustEnded
     && cachedDirectory !== undefined
     && cachedDirectory.epoch === directoryEpoch
+    && cachedDirectory.projectlessKey === projectlessKey
     && (!options.includeApprovals || cachedDirectory.list.approvals !== undefined)
     && now() - cachedDirectory.at <= DIRECTORY_REUSE_MS;
   let listed: UnansweredDirectory | null;
@@ -847,7 +866,7 @@ export async function scanUnansweredQuestions(
     listed = await listUnansweredDirectory(
       paseo, started, deadline, now, timers, options.agentPlacements,
       options.includeApprovals ? { knownApprovalIds: options.knownApprovalIds } : undefined,
-      options.queue, recheckIds,
+      options.queue, recheckIds, options.projectlessAgents,
     );
     if (listed !== null && (!listed.approvals || listed.approvals.checked.length > 0 || !listed.directoryPartial)) {
       listedAt = started;
@@ -855,7 +874,7 @@ export async function scanUnansweredQuestions(
         const current = directoryCache.get(paseo);
         // Do not replace a concurrent full directory with a question-only listing.
         if (!current?.list.approvals || listed.approvals || cachedDirectory === current) {
-          directoryCache.set(paseo, { epoch: directoryEpoch, at: listedAt, list: listed });
+          directoryCache.set(paseo, { epoch: directoryEpoch, at: listedAt, list: listed, projectlessKey });
         }
       }
     }
@@ -1051,6 +1070,7 @@ export async function relistLastUserMessages(
     timers?: DeadlineTimers;
     budgetMs: number;
     agentPlacements?: ReadonlyMap<string, UnansweredAgentPlacement>;
+    projectlessAgents?: readonly ProjectlessReportAgent[];
   },
 ): Promise<Map<string, number | null> | null> {
   const timers = options.timers ?? processTimers;
@@ -1059,6 +1079,7 @@ export async function relistLastUserMessages(
   try {
     listed = await listUnansweredDirectory(
       paseo, started, started + options.budgetMs, options.now, timers, options.agentPlacements,
+      undefined, undefined, undefined, options.projectlessAgents,
     );
   } catch {
     return null;
@@ -1089,6 +1110,13 @@ export function registerUnansweredQuestions(
   try {
     server.handle(historyUnansweredRpc, async (input, context): Promise<UnansweredQuestionsResult> => {
       rememberPaseo(context.paseo);
+      // The report is validated and cached before the reuse check: a changed report must
+      // scan again, and the background pass reads the cache this call leaves behind.
+      const projectlessAgents = await rememberProjectlessAgents(
+        normalizeProjectlessAgents(input?.projectlessAgents),
+        { home: options.home, now },
+      );
+      const projectlessKey = projectlessReportKey(projectlessAgents);
       // The instant this answer's scan starts is its freshness stamp. A caller receives the
       // stamp and a cache hit keeps the stamp of the scan it reuses.
       const startedAt = now();
@@ -1103,7 +1131,8 @@ export function registerUnansweredQuestions(
       const queue = !rechecking && (input?.queue === true || queueRechecking);
       if (useCache && !fresh && !queue && !rechecking) {
         const cached = answerCache.get(context.paseo);
-        if (cached && now() - cached.at <= UNANSWERED_ANSWER_REUSE_MS) return cached.result;
+        if (cached && cached.projectlessKey === projectlessKey
+          && now() - cached.at <= UNANSWERED_ANSWER_REUSE_MS) return cached.result;
       }
       const scan = await scanUnansweredQuestions({
         paseo: context.paseo,
@@ -1118,6 +1147,7 @@ export function registerUnansweredQuestions(
         queue,
         queueUnchecked: input?.queueUnchecked,
         recheckAgentIds: queueRechecking ? queueRecheckIds : recheckAgentIds,
+        projectlessAgents,
       });
       // The older notification hash remains internal; the queue checks exact reply text.
       const result: UnansweredQuestionsResult = {
@@ -1161,7 +1191,7 @@ export function registerUnansweredQuestions(
       } else if (useCache && !rechecking && !queue && !result.directoryPartial && approvalRevision === approvalRevisions.get(context.paseo)) {
         const previous = answerCache.get(context.paseo);
         if (!previous || previous.generatedAt <= startedAt) {
-          answerCache.set(context.paseo, { at: now(), generatedAt: startedAt, result });
+          answerCache.set(context.paseo, { at: now(), generatedAt: startedAt, result, projectlessKey });
         }
       }
       return result;

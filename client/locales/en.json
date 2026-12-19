@@ -572,6 +572,7 @@
       "weekCount": "Decisions this week: {{count}}",
       "projectAll": "All {{count}}",
       "projectOther": "Other",
+      "projectNone": "No project",
       "projectFilter": "Filter by project",
       "weekEmpty": "Nothing has been decided this week yet",
       "weekLoading": "Reading this week…",

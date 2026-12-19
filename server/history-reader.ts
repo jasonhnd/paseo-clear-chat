@@ -80,6 +80,8 @@ export interface HistoryConversation {
   projectRoot?: string | null;
   /** The workspace the conversation belongs to; a snooze is keyed by it (rule 13). */
   workspaceId?: string | null;
+  /** True when the conversation came from a project-less workspace (Paseo 0.22). */
+  projectless?: true;
 }
 
 export interface HistoryReaderOptions {

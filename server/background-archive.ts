@@ -7,6 +7,7 @@ import type { HistoryArchive } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
 import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
 import { readWorkspaceRoots } from "./workspace-roots";
+import type { ProjectlessReportAgent } from "../shared/projectless-report";
 
 /**
  * One background pass: yesterday's and today's messages, and the decisions those conversations
@@ -34,6 +35,11 @@ export interface BackgroundArchiveOptions {
   timeZone?: string | null;
   /** Conversations one sweep may read; injected small by tests. */
   backfillBatchSize?: number;
+  /**
+   * The latest project-less agent report (the cache the history RPCs leave behind). Absent or
+   * expired means the pass sees only the server directory, as before Paseo 0.22.
+   */
+  projectless?: () => Promise<readonly ProjectlessReportAgent[] | undefined>;
   log?: (message: string, error?: unknown) => void;
 }
 
@@ -59,7 +65,13 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   const from = zoneDayBounds(yesterday, timeZone).from;
   const until = zoneDayBounds(today, timeZone).until;
 
-  const { conversations, directoryPartial } = await listHistoryConversations(paseo);
+  let projectlessAgents: readonly ProjectlessReportAgent[] | undefined;
+  try {
+    projectlessAgents = await options.projectless?.();
+  } catch (error) {
+    log("could not read the cached project-less agent report", error);
+  }
+  const { conversations, directoryPartial } = await listHistoryConversations(paseo, { projectlessAgents });
   // One workspace list serves both the recent pass and the sweep: every decision this pass
   // writes records the repository root of its conversation's workspace, so a worktree and its
   // checkout are one project. A host without the list writes each conversation's cwd instead.

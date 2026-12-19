@@ -1,0 +1,166 @@
+import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  normalizeProjectlessAgents,
+  type ProjectlessReportAgent,
+} from "../shared/projectless-report";
+
+/**
+ * The latest project-less agent report the server has seen, kept in memory and on disk.
+ *
+ * Background work (`archiveRecent`, question notifications) runs without a screen open and
+ * without any RPC input, so it reads the most recent report a client sent. The report is
+ * advisory and short-lived: after `PROJECTLESS_REPORT_TTL_MS` a stored report is treated as
+ * absent (the surfaces fall back to the server directory alone, as they did before), because
+ * nothing proves those project-less agents are still the ones the host has.
+ *
+ * File: `<Paseo home>/plugin-data/clear-chat/projectless-agents.json`, beside the question
+ * notification state and the history archive:
+ *
+ *   { "version": 1, "savedAt": 1700000000000, "agents": [ ...projectlessAgentSchema rows ] }
+ *
+ * Written through a same-directory temporary file, fsynced and renamed into place; a write
+ * failure is swallowed (memory stays authoritative) so a read-only data directory cannot fail
+ * the history RPC that carried the report. A missing, unreadable or malformed file is the
+ * same as no report. One module-level memory entry keyed by the resolved file path lets a
+ * second call skip the disk read; a different path or an expired entry reads the file again.
+ */
+
+export const PROJECTLESS_REPORT_FILE = "projectless-agents.json";
+export const PROJECTLESS_REPORT_VERSION = 1;
+/** A stored report older than this is ignored until a fresh one arrives. */
+export const PROJECTLESS_REPORT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** `<Paseo home>/plugin-data/clear-chat/projectless-agents.json`, resolved when called. */
+export function projectlessReportFile(home?: string): string {
+  const root = home || process.env.PASEO_HOME || join(homedir(), ".paseo");
+  return join(root, "plugin-data", "clear-chat", PROJECTLESS_REPORT_FILE);
+}
+
+export interface ProjectlessReportCacheOptions {
+  /** Paseo home; defaults to `PASEO_HOME` or `<home>/.paseo` when called. */
+  home?: string;
+  /** The exact file, overriding `home`. */
+  file?: string;
+  now?: () => number;
+  log?: (message: string, error?: unknown) => void;
+}
+
+interface MemoryEntry {
+  file: string;
+  agents: ProjectlessReportAgent[];
+  savedAt: number;
+}
+
+let memory: MemoryEntry | null = null;
+
+function resolveFile(options: ProjectlessReportCacheOptions): string {
+  return options.file ?? projectlessReportFile(options.home);
+}
+
+function fresh(entry: MemoryEntry, nowMs: number): boolean {
+  return nowMs - entry.savedAt >= 0 && nowMs - entry.savedAt <= PROJECTLESS_REPORT_TTL_MS;
+}
+
+/**
+ * Remember one report and persist it. `raw === undefined` (the RPC input omitted the field)
+ * leaves the cache untouched; an explicit array replaces it (an empty array clears it, which
+ * is the truthful answer when the client sees no project-less agents any more).
+ */
+export async function rememberProjectlessAgents(
+  raw: unknown,
+  options: ProjectlessReportCacheOptions = {},
+): Promise<ProjectlessReportAgent[] | undefined> {
+  const agents = normalizeProjectlessAgents(raw);
+  if (agents === undefined) return undefined;
+  const nowMs = (options.now ?? Date.now)();
+  const file = resolveFile(options);
+  memory = { file, agents, savedAt: nowMs };
+  try {
+    await writeReportFile(file, { version: PROJECTLESS_REPORT_VERSION, savedAt: nowMs, agents });
+  } catch (error) {
+    // A read-only or missing data directory must not fail the history call. Memory stays
+    // authoritative for this process; the next start simply has no report.
+    try {
+      options.log?.("could not write the project-less agent report cache", error);
+    } catch {
+      // Logging must never take the call down.
+    }
+  }
+  return agents;
+}
+
+/** The last report within its expiry, or undefined when there is none. */
+export async function cachedProjectlessAgents(
+  options: ProjectlessReportCacheOptions = {},
+): Promise<ProjectlessReportAgent[] | undefined> {
+  const nowMs = (options.now ?? Date.now)();
+  const file = resolveFile(options);
+  if (memory && memory.file === file) {
+    if (fresh(memory, nowMs)) return memory.agents;
+    memory = null;
+    return undefined;
+  }
+  let raw: string;
+  try {
+    raw = await readFile(file, "utf8");
+  } catch {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const value = parsed as { version?: unknown; savedAt?: unknown; agents?: unknown };
+  if (value.version !== PROJECTLESS_REPORT_VERSION) return undefined;
+  if (typeof value.savedAt !== "number" || !Number.isFinite(value.savedAt) || value.savedAt <= 0) {
+    return undefined;
+  }
+  const agents = normalizeProjectlessAgents(value.agents);
+  if (agents === undefined) return undefined;
+  const entry: MemoryEntry = { file, agents, savedAt: value.savedAt };
+  if (!fresh(entry, nowMs)) return undefined;
+  memory = entry;
+  return agents;
+}
+
+/** Test hook / plugin stop: drop the in-memory copy; the file is left alone. */
+export function forgetProjectlessReportCache(): void {
+  memory = null;
+}
+
+async function writeReportFile(
+  file: string,
+  body: { version: number; savedAt: number; agents: ProjectlessReportAgent[] },
+): Promise<void> {
+  const directory = join(file, "..");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  try {
+    await chmod(directory, 0o700);
+  } catch {
+    // A filesystem that refuses chmod keeps the directory as created.
+  }
+  const temporary = join(directory, `.${PROJECTLESS_REPORT_FILE}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    const handle = await open(temporary, "wx", 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(body), "utf8");
+      try {
+        await handle.sync();
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "EINVAL" && code !== "ENOTSUP" && code !== "EPERM") throw error;
+      }
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, file);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}

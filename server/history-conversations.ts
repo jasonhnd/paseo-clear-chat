@@ -1,5 +1,6 @@
 import type { PaseoAgent, PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
 import { approvalAgentFrom, pendingApprovalFrom, PARENT_AGENT_ID_LABEL, type ApprovalAgent, type PendingApprovalRow } from "../shared/pending-approvals";
+import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import type { HistoryConversation } from "./history-reader";
 
 /**
@@ -55,6 +56,12 @@ export interface HistoryConversationOptions {
   unansweredAgents?: ReadonlyMap<string, UnansweredAgentPlacement>;
   /** Also look in hidden workspaces, but return only known children, including detached ones. */
   childrenInAnyWorkspace?: boolean;
+  /**
+   * Project-less agents a client reported from its app connection. The server connection on
+   * Paseo 0.22 hides them; the report is merged after the directory walk. A server entry with
+   * the same id always wins, and the same filtering rules apply to a reported agent.
+   */
+  projectlessAgents?: readonly ProjectlessReportAgent[];
 }
 
 export interface UnansweredAgentPlacement {
@@ -165,7 +172,38 @@ export async function listHistoryConversations(
     seenCursors.add(next);
     cursor = next;
   }
+  for (const entry of options.projectlessAgents ?? []) {
+    // The server directory wins for an id it already listed.
+    if (found.has(entry.id)) continue;
+    const conversation = historyConversationFromAgent(reportAgent(entry), options);
+    if (!conversation) continue;
+    if (!includeArchived && conversation.archivedAt !== null) continue;
+    found.set(entry.id, { ...conversation, projectless: true });
+  }
   return { conversations: [...found.values()], directoryPartial, approvals };
+}
+
+/**
+ * Build the agent shape `historyConversationFromAgent` reads from one reported entry. Only
+ * the validated fields travel; `sessionId` is `runtimeInfo.sessionId`, and the child label is
+ * the same label the host puts on a directory entry.
+ */
+function reportAgent(entry: ProjectlessReportAgent): PaseoAgent {
+  return {
+    id: entry.id,
+    title: entry.title ?? null,
+    cwd: entry.cwd ?? null,
+    workspaceId: entry.workspaceId ?? null,
+    createdAt: entry.createdAt ?? undefined,
+    updatedAt: entry.updatedAt ?? undefined,
+    lastUserMessageAt: entry.lastUserMessageAt ?? null,
+    archivedAt: entry.archivedAt ?? undefined,
+    status: entry.status ?? null,
+    background: entry.background,
+    internal: entry.internal,
+    runtimeInfo: entry.sessionId === undefined ? undefined : { sessionId: entry.sessionId },
+    labels: entry.parentAgentId ? { [PARENT_AGENT_ID_LABEL]: entry.parentAgentId } : {},
+  } as unknown as PaseoAgent;
 }
 
 /**

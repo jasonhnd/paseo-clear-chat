@@ -26,6 +26,7 @@ import { z } from "zod";
 import type { DecisionRecord } from "./decision-ledger";
 import { historyUtteranceKey, indexPlainCardAnswers } from "./history-card-answer";
 import { historyDecisionSchema, type HistoryDecision } from "./history-rpc";
+import { projectlessAgentsInputSchema } from "./projectless-report";
 
 /**
  * The search contract for the "What I said" screen.
@@ -56,6 +57,8 @@ export const historySearchInputSchema = z.object({
   query: z.string().min(1).max(200),
   /** The reader's zone, used for the decision-backfill hint's day boundaries. */
   timeZone: z.string().min(1).max(64),
+  /** Project-less agents the client's app connection sees; omitted by older clients. */
+  projectlessAgents: projectlessAgentsInputSchema,
 });
 
 /** One hit: a message, or a decision whose question title or chosen option matched. */
@@ -564,6 +567,7 @@ function toHistoryDecision(record: DecisionRecord): HistoryDecision {
     optionText: record.optionText,
     note: record.note,
     source: record.source,
+    ...(record.projectless ? { projectless: true as const } : {}),
     unmatched: record.unmatched,
     text: record.text,
   };

@@ -260,18 +260,29 @@ export function projectNameFromPath(path: string | null | undefined): string | n
 export const DECISION_WEEK_OTHER_PROJECT = "\u0000other";
 
 /**
+ * The bucket for a decision of a project-less workspace (Paseo 0.22): it has no project path
+ * worth showing (its cwd is an anonymous workspace folder), so the week view names it "No
+ * project" in the interface language instead of the folder's last segment. NUL cannot appear
+ * in a directory name, so this key never collides with a real project.
+ */
+export const DECISION_WEEK_NO_PROJECT = "\u0000no-project";
+
+/**
  * A decision's project key: the last folder of its repository root, then of its working
  * directory, then Other. The key is the display name: two repositories whose roots end in the
  * same folder name share one chip, which the design accepts as a known limit.
  */
-export function decisionWeekProject(decision: Pick<HistoryDecision, "projectRoot" | "project">): string {
+export function decisionWeekProject(
+  decision: Pick<HistoryDecision, "projectRoot" | "project" | "projectless">,
+): string {
+  if (decision.projectless === true) return DECISION_WEEK_NO_PROJECT;
   return projectNameFromPath(decision.projectRoot)
     ?? projectNameFromPath(decision.project)
     ?? DECISION_WEEK_OTHER_PROJECT;
 }
 
 export interface WeekProjectCount {
-  /** A project name, or `DECISION_WEEK_OTHER_PROJECT`. */
+  /** A project name, `DECISION_WEEK_NO_PROJECT` or `DECISION_WEEK_OTHER_PROJECT`. */
   project: string;
   count: number;
 }
