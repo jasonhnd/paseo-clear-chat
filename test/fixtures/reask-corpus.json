@@ -2369,6 +2369,54 @@
         "review3:rv4-bie-save"
       ],
       "baselineCarries": true
+    },
+    {
+      "id": "rv5-tebie",
+      "left": "这个特别的功能可以关闭吗？",
+      "right": "这个特殊的功能可以关闭吗？",
+      "label": "应带",
+      "reason": "特别的里的别不是限定词「别的」。基线能带。",
+      "source": "review4",
+      "sources": [
+        "review4:rv5-tebie"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv5-leibie",
+      "left": "这个类别的配置可以删除吗？",
+      "right": "这个类型的配置可以删除吗？",
+      "label": "应带",
+      "reason": "类别的里的别不是限定词「别的」。基线能带。",
+      "source": "review4",
+      "sources": [
+        "review4:rv5-leibie"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv5-tebie-trad",
+      "left": "這個特別的功能可以關閉嗎？",
+      "right": "這個特殊的功能可以關閉嗎？",
+      "label": "应带",
+      "reason": "繁体特別的同样不是限定词「別的」。基线能带。",
+      "source": "review4",
+      "sources": [
+        "review4:rv5-tebie-trad"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv5-biede-qita",
+      "left": "别的方式可以保存配置吗？",
+      "right": "其他方式可以保存配置吗？",
+      "label": "应带",
+      "reason": "其他与别的是同一限定。基线能带。",
+      "source": "review4",
+      "sources": [
+        "review4:rv5-biede-qita"
+      ],
+      "baselineCarries": true
     }
   ]
 }

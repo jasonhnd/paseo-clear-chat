@@ -203,8 +203,8 @@ const NEGATION_ENGLISH = /\b(?:not|no(?!\.)|never|none|nothing|nobody|nowhere|ne
 // 不过滤 / 禁止 / 严禁 / 无意 are negations. 不过 (however), 不时 (occasionally) and 不禁 are not.
 // 无 still skips 无论 / 无线 / 无限 / 无数 / 无偿; 无偿 is a limiter, handled separately.
 // 别 is the imperative "don't" only (别保存 / 别删 / 别用). Inside 区别 / 差别 / 识别 / 类别 /
-// 特别 / 级别 / 告别 / 辨别 / 鉴别 and after 别的 / 别人 it is not a negation.
-const NEGATION_CHINESE = /禁止|嚴禁|严禁|没有|沒用|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿)|無(?!論|線|限|數|償)|沒|没|未(?!来|來)|(?<![特区类分性个区差识辨鉴级系告派])别(?![的人处样墅名针扭致称号字])|(?<![特區類分性個區差識辨鑑級系告派])別(?![的人處樣墅名針扭致稱號字])|勿|毋|莫|甭|不(?!错|錯|少|久|断|仅|过(?!滤)|管|论|同|只|光|止|如|但|料|幸|妨|时|時|禁)/;
+// 特别 / 级别 / 告别 / 辨别 / 鉴别 / 甄别 and after 别的 / 别人 it is not a negation.
+const NEGATION_CHINESE = /禁止|嚴禁|严禁|没有|沒用|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿)|無(?!論|線|限|數|償)|沒|没|未(?!来|來)|(?<![特区类分性个区差识辨鉴级系告派甄])别(?![的人处样墅名针扭致称号字])|(?<![特區類分性個區差識辨鑑級系告派甄])別(?![的人處樣墅名針扭致稱號字])|勿|毋|莫|甭|不(?!错|錯|少|久|断|仅|过(?!滤)|管|论|同|只|光|止|如|但|料|幸|妨|时|時|禁)/;
 // Sentence-final な is the prohibition only after a verb dictionary ending (するな), never かな or a
 // na-adjective (必要な). 必ず / ずっと / まず / はず / ずつ / いずれ / わずか are not the negative ず.
 const NEGATION_JAPANESE = /(?<!少)なく|ない(?!し)|ません|ないで|なかった|無い|(?<![まは必い])ず(?![つっか])|(?<!死)ぬ|まい(?:$|か|と|ぞ|よ)|(?<=[るうくぐすつぬぶむ])な$/;
@@ -400,13 +400,17 @@ function timeGroupsDiffer(left: string, right: string): boolean {
 }
 
 /** 只/仅/只是/仅仅 are one class; 不只/不仅/不只是 are another. A class on one side only differs. */
+const BIEDE_LIMITER = /(?<![特区类分性个区差识辨鉴级系告派甄])别的|(?<![特區類分性個區差識辨鑑級系告派甄])別的/;
+
 function rephraseLimiterKey(text: string): string {
   let normalized = normalizeRephraseText(text);
   normalized = normalized.replace(/仅仅/g, "只").replace(/只是/g, "只").replace(/仅/g, "只");
+  // 其他 is the same limiter as 别的. 特别的 / 类别的 keep the noun 别, so they are not 别的.
+  const otherFolded = normalized.replace(/其他/g, "别的");
   const keys: string[] = [];
   if (normalized.includes("不只")) keys.push("不只");
   if (normalized.replace(/不只/g, "").includes("只")) keys.push("只");
-  if (normalized.includes("别的") || normalized.includes("別的")) keys.push("别的");
+  if (BIEDE_LIMITER.test(otherFolded)) keys.push("别的");
   if (normalized.includes("无偿") || normalized.includes("無償")) keys.push("无偿");
   return keys.sort().join(",");
 }
