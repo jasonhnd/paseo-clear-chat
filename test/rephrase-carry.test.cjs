@@ -130,6 +130,40 @@ const pairs = [
   ["Japanese changed day", question(1, "今夜保存？", ["サーバー", "ファイル"]), question(1, "明朝保存？", ["サーバー", "ファイル"]), "uncarried"],
   ["Japanese added negation", question(1, "データベースに保存しますか", ["はい", "いいえ"]), question(1, "データベースに保存しませんか", ["はい", "いいえ"]), "uncarried"],
 
+  // carry: ordinary small rewords that the 0.8 similarity fallback carried before the fold.
+  ["old 0.8 typo English", question(1, "Which storage?", ["Server", "File"]), question(1, "Which storagr?", ["Server", "File"]), "carry"],
+  ["old 0.8 typo English middle", question(1, "Which storage?", ["Server", "File"]), question(1, "Which stotage?", ["Server", "File"]), "carry"],
+  ["old 0.8 English word order", question(1, "Which storage should I use?", ["Server", "File"]), question(1, "Which storage I should use?", ["Server", "File"]), "carry"],
+  ["old 0.8 English added word", question(1, "Which storage?", ["Server", "File"]), question(1, "Which storage now?", ["Server", "File"]), "carry"],
+  ["old 0.8 typo Chinese", question(1, "数据库用哪个？", ["内存", "SQLite"]), question(1, "数据库用哪各？", ["内存", "SQLite"]), "carry"],
+  ["old 0.8 Chinese added word", question(1, "数据库用哪个？", ["内存", "SQLite"]), question(1, "数据库用哪个好？", ["内存", "SQLite"]), "carry"],
+  ["old 0.8 Chinese 哪 and 哪里", question(1, "数据库放哪？", ["内存", "SQLite"]), question(1, "数据库放哪里？", ["内存", "SQLite"]), "carry"],
+  ["old 0.8 typo Japanese", question(1, "どこに保存しますか", ["サーバー", "ファイル"]), question(1, "どこに保存しまか", ["サーバー", "ファイル"]), "carry"],
+  ["old 0.8 Japanese word order", question(1, "データベースに今日保存しますか", ["サーバー", "ファイル"]), question(1, "今日データベースに保存しますか", ["サーバー", "ファイル"]), "carry"],
+  ["old 0.8 Japanese trailing particle", question(1, "どこに保存しますか", ["サーバー", "ファイル"]), question(1, "どこに保存しますかね", ["サーバー", "ファイル"]), "carry"],
+  ["English which ones", question(1, "Which ones?", ["Server", "File"]), question(1, "Which?", ["Server", "File"]), "carry"],
+
+  // carry: words that look like negations but are not (非常 / 特别 / 无论 / 未来 / 不错).
+  ["Chinese 非常 is not a negation", question(1, "这个方案非常确定可以发布吗？", ["是", "否"]), question(1, "这个方案确定可以发布吗？", ["是", "否"]), "carry"],
+  ["Chinese 特别 is not a negation", question(1, "特别重要的配置需要保存吗？", ["是", "否"]), question(1, "重要的配置需要保存吗？", ["是", "否"]), "carry"],
+  ["Chinese 无论 is not a negation", question(1, "无论什么时候发布都可以吗？", ["是", "否"]), question(1, "什么时候发布都可以吗？", ["是", "否"]), "carry"],
+  ["Chinese 未来 is not a negation", question(1, "未来的计划现在可以保存吗？", ["是", "否"]), question(1, "计划现在可以保存吗？", ["是", "否"]), "carry"],
+  ["Chinese 不错 is not a negation", question(1, "不错的方案可以发布吗？", ["是", "否"]), question(1, "方案可以发布吗？", ["是", "否"]), "carry"],
+
+  // uncarried: negations added with other spellings, changed digits, and Japanese prohibitions.
+  ["English added negation shan't", question(1, "Should we deploy to production now?", ["Yes", "No"]), question(1, "Shan't we deploy to production now?", ["Yes", "No"]), "uncarried"],
+  ["English added negation needn't", question(1, "We need to deploy the release now?", ["Yes", "No"]), question(1, "We needn't deploy the release now?", ["Yes", "No"]), "uncarried"],
+  ["English added negation mightn't", question(1, "We might deploy now?", ["Yes", "No"]), question(1, "We mightn't deploy now?", ["Yes", "No"]), "uncarried"],
+  ["Chinese digits changed", question(1, "端口用 8080？", ["是", "否"]), question(1, "端口用 8081？", ["是", "否"]), "uncarried"],
+  ["English digits changed", question(1, "Port 80?", ["Yes", "No"]), question(1, "Port 81?", ["Yes", "No"]), "uncarried"],
+  ["Japanese digits changed", question(1, "ポート8080？", ["はい", "いいえ"]), question(1, "ポート8081？", ["はい", "いいえ"]), "uncarried"],
+  ["English time digit changed", question(1, "Deploy at 9?", ["Yes", "No"]), question(1, "Deploy at 8?", ["Yes", "No"]), "uncarried"],
+  ["Japanese prohibition na", question(1, "保存する？", ["はい", "いいえ"]), question(1, "保存するな", ["はい", "いいえ"]), "uncarried"],
+  ["Japanese negative zu", question(1, "データベースに保存する？", ["はい", "いいえ"]), question(1, "データベースに保存せず？", ["はい", "いいえ"]), "uncarried"],
+  ["Japanese negative mai", question(1, "明日データベースに保存する？", ["はい", "いいえ"]), question(1, "明日データベースに保存するまい？", ["はい", "いいえ"]), "uncarried"],
+  ["Japanese negative nu", question(1, "この設定のことを知る？", ["はい", "いいえ"]), question(1, "この設定のことを知らぬ？", ["はい", "いいえ"]), "uncarried"],
+  ["Chinese traditional negation", question(1, "這個檔案有沒有保存的問題？", ["是", "否"]), question(1, "這個檔案有保存的問題？", ["是", "否"]), "uncarried"],
+
   // changed: the stem is the same, the option texts are not. No letter is guessed.
   ["one option reworded", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "Disk"]), "changed"],
   ["option added", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "File", "Cache"]), "changed"],
@@ -180,6 +214,15 @@ test("the stem rule accepts equality and a small reword, not a different questio
   assert.equal(rephrase.rephraseStemsMatch("", "Storage?"), false);
   assert.ok(rephrase.rephraseStemSimilarity("Which storage?", "Which storages?") >= rephrase.REPHRASE_STEM_SIMILARITY_MIN);
   assert.ok(rephrase.rephraseStemSimilarity("Storage?", "Region?") < rephrase.REPHRASE_STEM_SIMILARITY_MIN);
+});
+
+test("copula and polite verb endings never fold to the same stem", () => {
+  for (const noun of ["本番", "保存", "削除", "公開", "設定", "確認", "送信", "更新"]) {
+    assert.equal(rephrase.rephraseStemsMatch(`${noun}ですか`, `${noun}しますか`), false, `${noun}ですか / ${noun}しますか`);
+    assert.equal(rephrase.rephraseStemsMatch(`${noun}ですか`, `${noun}する？`), false, `${noun}ですか / ${noun}する？`);
+  }
+  assert.equal(rephrase.rephraseStemsMatch("どこですか", "どこ"), true, "a bare stem still matches a copula");
+  assert.equal(rephrase.rephraseStemsMatch("保存？", "保存しますか"), true, "a bare stem still matches a verb stem");
 });
 
 test("small-word matching still requires every option letter to match", () => {
