@@ -25,13 +25,17 @@ import { containsAnswerShape } from "./answer-text";
  *    (`questionNumber`: the parsed number when every question has a unique one, otherwise the
  *    1-based position). Text is compared after NFKC, lower-casing, and removing Unicode
  *    punctuation and whitespace; option order does not matter, but the letter-to-text map
- *    does. Answers are carried only when the stem also matches: equal after normalization,
- *    or at least `REPHRASE_STEM_SIMILARITY_MIN` character-bigram similarity. A question whose
- *    option texts are equal but whose stem is not is not carried: the card says the earlier
- *    answers were not carried over and still offers the earlier wording. A number with
- *    neither the stem nor the option texts matching is a different question: nothing is
- *    carried and nothing is shown for it. Carrying by option text alone is what let an
- *    unrelated card with the same letters pick up the previous answers.
+ *    does. Answers are carried only when the stem also matches: the two stems fold small
+ *    words that add no meaning (Chinese 哪一个 / 这一个 / 那一个, English please and which one,
+ *    Japanese polite endings and する) and match when the folded forms are equal, or differ by
+ *    one inserted or deleted Latin letter while the base character-bigram similarity still
+ *    reaches `REPHRASE_STEM_SIMILARITY_MIN`. A negation on one side only never matches, and a
+ *    changed qualifier is not guessed at. A question whose option texts are equal but whose
+ *    stem is not is not carried: the card says the earlier answers were not carried over and
+ *    still offers the earlier wording. A number with neither the stem nor the option texts
+ *    matching is a different question: nothing is carried and nothing is shown for it.
+ *    Carrying by option text alone is what let an unrelated card with the same letters pick
+ *    up the previous answers.
  * 6. What is carried. When the stem and the option texts both match the question is carried:
  *    the chosen letters and their note move to the same question on the new card. A comma run
  *    also turns Multiple on, exactly as if it had been typed. An unconfirmed "Other" text
@@ -140,7 +144,7 @@ export function normalizeRephraseText(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\s]+/gu, "");
 }
 
-/** How similar two stems must be before an answer may move: Dice over character bigrams. */
+/** How similar two stems must be before one inserted or deleted Latin letter may carry. */
 export const REPHRASE_STEM_SIMILARITY_MIN = 0.8;
 
 /**
@@ -172,10 +176,94 @@ export function rephraseStemSimilarity(left: string, right: string): number {
   return total === 0 ? 0 : (2 * overlap) / total;
 }
 
-/** The stem rule: the same text, allowing for a small reword. */
+/** Politeness and placeholder words that do not change which question is asked. */
+const ENGLISH_PLEASE = /\bplease\b/g;
+const ENGLISH_WHICH_ONE = /\bwhich ones?\b/g;
+const CHINESE_SMALL_WORDS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/哪一个/g, "哪个"],
+  [/这一个/g, "这个"],
+  [/那一个/g, "那个"],
+];
+const JAPANESE_POLITE_ENDINGS = ["しますか", "します", "ますか", "ます", "でしょうか", "ですか", "です"];
+const JAPANESE_PLAIN_VERB = "する";
+const GODAN_PLAIN_ENDINGS: Readonly<Record<string, string>> = {
+  い: "う", き: "く", ぎ: "ぐ", し: "す", じ: "ず", ち: "つ", ぢ: "づ",
+  に: "ぬ", ひ: "ふ", び: "ぶ", ぴ: "ぷ", み: "む", り: "る",
+};
+const NEGATION_ENGLISH = /\b(?:not|no|never|none|nothing|nobody|neither|nor|without|cannot|dont|doesnt|didnt|isnt|arent|wasnt|werent|wont|wouldnt|cant|couldnt|shouldnt|mustnt|havent|hasnt|hadnt|aint)\b/;
+const NEGATION_CJK = /[不没别勿非无未莫甭]|ない|ません|なく|ないで|なかった/;
+
+/** True when the stem carries a negation word; a stem without one is a different question. */
+function hasRephraseNegation(text: string): boolean {
+  const lowered = text.normalize("NFKC").toLowerCase();
+  if (NEGATION_ENGLISH.test(lowered.replace(/['’]/g, ""))) return true;
+  return NEGATION_CJK.test(normalizeRephraseText(lowered));
+}
+
+/**
+ * The stem with small words that add no meaning folded away: Chinese 哪一个 / 这一个 / 那一个,
+ * English please and which one, Japanese polite endings and the plain する. A Japanese ます
+ * stem also lists the plain forms it may come from (行き -> 行く, 食べ -> 食べる); single-character
+ * stems take only る so 着ます never turns into 着く. Other irregular or ambiguous conjugations
+ * may still miss, which is preferred over a wrong carry.
+ */
+function rephraseStemForms(text: string): string[] {
+  const folded = text.normalize("NFKC").toLowerCase()
+    .replace(ENGLISH_PLEASE, " ")
+    .replace(ENGLISH_WHICH_ONE, "which");
+  let normalized = normalizeRephraseText(folded);
+  for (const [pattern, replacement] of CHINESE_SMALL_WORDS) normalized = normalized.replace(pattern, replacement);
+  const forms = new Set<string>([normalized]);
+  for (const ending of JAPANESE_POLITE_ENDINGS) {
+    if (!normalized.endsWith(ending)) continue;
+    const base = normalized.slice(0, -ending.length);
+    if (!base) break;
+    forms.add(base);
+    if (ending === "しますか" || ending === "します") forms.add(`${base}${JAPANESE_PLAIN_VERB}`);
+    if (ending === "ますか" || ending === "ます") {
+      if (base.length >= 2) {
+        const plain = GODAN_PLAIN_ENDINGS[base.slice(-1)];
+        if (plain) forms.add(`${base.slice(0, -1)}${plain}`);
+      }
+      forms.add(`${base}る`);
+    }
+    break;
+  }
+  for (const form of [...forms]) {
+    if (form.endsWith(JAPANESE_PLAIN_VERB) && form.length > JAPANESE_PLAIN_VERB.length) {
+      forms.add(form.slice(0, -JAPANESE_PLAIN_VERB.length));
+    }
+  }
+  return [...forms];
+}
+
+/** True when the folded forms differ by one inserted or deleted Latin letter. */
+function oneLatinLetterApart(left: string, right: string): boolean {
+  if (Math.abs(left.length - right.length) !== 1) return false;
+  const [shorter, longer] = left.length < right.length ? [left, right] : [right, left];
+  let index = 0;
+  while (index < shorter.length && shorter[index] === longer[index]) index += 1;
+  if (!/[a-z]/.test(longer[index]!)) return false;
+  return shorter.slice(index) === longer.slice(index + 1);
+}
+
+/**
+ * The stem rule. A negation on one side only is a different question. Otherwise the stems
+ * match when their folded forms are equal, or differ by one inserted or deleted Latin letter
+ * with the base bigram similarity still at the threshold (Which storage? / Which storages?).
+ * Changed qualifiers and added negations are not guessed at.
+ */
 export function rephraseStemsMatch(left: string, right: string): boolean {
-  return normalizeRephraseText(left) === normalizeRephraseText(right)
-    || rephraseStemSimilarity(left, right) >= REPHRASE_STEM_SIMILARITY_MIN;
+  if (hasRephraseNegation(left) !== hasRephraseNegation(right)) return false;
+  const leftForms = rephraseStemForms(left);
+  const rightForms = rephraseStemForms(right);
+  for (const a of leftForms) {
+    for (const b of rightForms) {
+      if (a === b) return true;
+      if (oneLatinLetterApart(a, b) && rephraseStemSimilarity(a, b) >= REPHRASE_STEM_SIMILARITY_MIN) return true;
+    }
+  }
+  return false;
 }
 
 /** Snapshot every question of a card. */
