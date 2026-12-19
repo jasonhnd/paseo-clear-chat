@@ -22,6 +22,7 @@ const unansweredServer = tsModules.load(join(repositoryRoot, "server/unanswered-
 const scanModule = tsModules.load(join(repositoryRoot, "server/decision-scan.ts"));
 const background = tsModules.load(join(repositoryRoot, "server/background-archive.ts"));
 const cacheModule = tsModules.load(join(repositoryRoot, "server/projectless-report-cache.ts"));
+const verifyModule = tsModules.load(join(repositoryRoot, "server/projectless-verify.ts"));
 const archiveModule = tsModules.load(join(repositoryRoot, "server/history-archive.ts"));
 const week = tsModules.load(join(repositoryRoot, "shared/decision-week.ts"));
 const clientReport = tsModules.load(join(repositoryRoot, "client/projectless-report.ts"));
@@ -731,4 +732,235 @@ test("the history source attaches the report to every call and omits it without 
   }, "UTC");
   assert.equal((await failed.days()).status, "ready");
   assert.equal("projectlessAgents" in failedCalls[0], false, "an unreadable directory omits the field");
+});
+
+// ---------------------------------------------------------------------------
+// Review round 2: verify budget, and hidden agents must not be adopted
+// ---------------------------------------------------------------------------
+
+test("a reported hidden agent is dropped and its Hermes body is never read", async t => {
+  const home = createHome(t);
+  const root = createHermes(t, [
+    ["s-bg", [["BG-BODY", ANSWER_AT]]],
+    ["s-int", [["INT-BODY", ANSWER_AT]]],
+    ["s-np", [["np real text", ANSWER_AT]]],
+  ]);
+  const bg = projectlessEntry({
+    id: "bg-1", title: "Helper", background: true, runtimeInfo: { sessionId: "s-bg" },
+  });
+  const internal = projectlessEntry({
+    id: "int-1", title: "Internal", internal: true, runtimeInfo: { sessionId: "s-int" },
+  });
+  const kept = projectlessEntry();
+  const paseo = serverPaseo([bg, internal, kept]);
+  const handlers = registerHistory({ home, root, now: () => NOW });
+  cacheModule.forgetProjectlessReportCache();
+  await handlers.get("history.day")({
+    day: DAY, timeZone: "UTC", projectlessAgents: [reportRow(kept.agent)],
+  }, { paseo });
+  const answer = await handlers.get("history.day")({
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: [
+      { id: "bg-1", sessionId: "s-secret", title: "Forged" },
+      { id: "int-1", sessionId: "s-secret", title: "Forged" },
+    ],
+  }, { paseo });
+  assert.deepEqual(answer.rows, []);
+  const body = JSON.stringify(answer);
+  assert.equal(body.includes("BG-BODY"), false);
+  assert.equal(body.includes("INT-BODY"), false);
+  const listed = await conversationsModule.listHistoryConversations(paseo, {
+    projectlessAgents: [{ id: "bg-1" }, { id: "int-1" }],
+  });
+  assert.deepEqual(listed.conversations, []);
+  assert.deepEqual(listed.verifiedProjectless, []);
+  const cached = await cacheModule.cachedProjectlessAgents({ home, now: () => NOW }) ?? [];
+  assert.deepEqual(cached.map(row => row.id), ["np-1"], "hidden rejects must not wipe a good cached id");
+  cacheModule.forgetProjectlessReportCache();
+});
+
+test("one history call verifies at most the cap, one row at a time, and stays bounded", { timeout: 20_000 }, async t => {
+  cacheModule.forgetProjectlessReportCache();
+  const home = createHome(t);
+  const root = createHermes(t, []);
+  const reads = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const paseo = {
+    agents: {
+      async list() {
+        return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch(options) {
+              inFlight += 1;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              reads.push({ id, options });
+              await new Promise(resolve => setTimeout(resolve, 30));
+              inFlight -= 1;
+              return { entries: [], error: `Unknown agent '${id}'`, agent: null };
+            },
+          },
+        };
+      },
+    },
+  };
+  const handlers = registerHistory({ home, root, now: () => NOW });
+  const started = Date.now();
+  const answer = await handlers.get("history.day")({
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: Array.from({ length: 500 }, (_, index) => ({ id: `bulk-${index}` })),
+  }, { paseo });
+  const elapsed = Date.now() - started;
+  assert.equal(answer.rows.length, 0);
+  assert.equal(verifyModule.PROJECTLESS_VERIFY_LIMIT, 50);
+  assert.ok(reads.length > 1);
+  assert.ok(reads.length <= verifyModule.PROJECTLESS_VERIFY_LIMIT, `reads ${reads.length}`);
+  assert.ok(reads.length < 500);
+  for (const read of reads) assert.equal(read.options && read.options.limit, 1);
+  assert.ok(maxInFlight > 1, "verification has to run more than one read at a time");
+  assert.ok(maxInFlight <= verifyModule.PROJECTLESS_VERIFY_CONCURRENCY);
+  assert.ok(elapsed < 8_000, `elapsed ${elapsed}ms`);
+  cacheModule.forgetProjectlessReportCache();
+});
+
+test("unanswered verifies each reported id once even though it lists two directories", async t => {
+  const home = createHome(t);
+  const hidden = projectlessEntry({
+    lastUserMessageAt: iso(NOW - 2 * 3600_000),
+    updatedAt: iso(NOW - 3600_000),
+  });
+  const paseo = serverPaseo([hidden], {
+    "np-1": timelinePage([assistantRow(REPLY, NOW - 3600_000, 1)]),
+  });
+  const handler = unansweredHandler({
+    now: () => NOW,
+    cache: false,
+    home,
+    agentPlacements: new Map(),
+  });
+  cacheModule.forgetProjectlessReportCache();
+  const answer = await handler({ projectlessAgents: [reportRow(hidden.agent)] }, { paseo });
+  assert.deepEqual(answer.rows.map(row => row.agentId), ["np-1"]);
+  const verifyReads = paseo.timelineReads.filter(read => read.options && read.options.limit === 1);
+  assert.equal(verifyReads.length, 1);
+  cacheModule.forgetProjectlessReportCache();
+});
+
+test("a verified id is not refetched again inside the short cache window", async () => {
+  const hidden = projectlessEntry();
+  const paseo = serverPaseo([hidden]);
+  await conversationsModule.listHistoryConversations(paseo, {
+    projectlessAgents: [reportRow(hidden.agent)],
+  });
+  const first = paseo.timelineReads.length;
+  assert.equal(first, 1);
+  await conversationsModule.listHistoryConversations(paseo, {
+    projectlessAgents: [reportRow(hidden.agent)],
+  });
+  assert.equal(paseo.timelineReads.length, first);
+});
+
+test("a failed re-check drops that cached id and does not wipe the others", async t => {
+  const home = createHome(t);
+  const root = createHermes(t, [["s-np", [["np real text", ANSWER_AT]]]]);
+  const kept = projectlessEntry();
+  const gone = projectlessEntry({
+    id: "np-gone", title: "Gone", runtimeInfo: { sessionId: "s-gone" },
+  });
+  const handlers = registerHistory({ home, root, now: () => NOW });
+  cacheModule.forgetProjectlessReportCache();
+  await handlers.get("history.day")({
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: [reportRow(kept.agent), reportRow(gone.agent)],
+  }, { paseo: serverPaseo([kept, gone]) });
+  assert.deepEqual(
+    (await cacheModule.cachedProjectlessAgents({ home, now: () => NOW })).map(row => row.id).sort(),
+    ["np-1", "np-gone"],
+  );
+  // The host has deleted np-gone. This call reports only that id, so a full replace
+  // would not run; the rejection itself has to take the stale row out.
+  await handlers.get("history.day")({
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: [{ id: "np-gone" }],
+  }, { paseo: serverPaseo([kept]) });
+  assert.deepEqual(
+    (await cacheModule.cachedProjectlessAgents({ home, now: () => NOW })).map(row => row.id),
+    ["np-1"],
+  );
+  cacheModule.forgetProjectlessReportCache();
+});
+
+test("verification snapshots are reused for a minute and then read again", async () => {
+  let clock = 5_000_000;
+  const reads = [];
+  const paseo = {
+    agents: {
+      ref(id) {
+        return {
+          timeline: {
+            async refetch(options) {
+              reads.push(options);
+              return {
+                error: null,
+                agent: { id, title: "T", labels: {}, runtimeInfo: { sessionId: "s" } },
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+  const now = () => clock;
+  const report = [{ id: "ttl-agent" }];
+  const first = await verifyModule.verifyProjectlessAgents(paseo, report, { now });
+  assert.equal(first.rows.length, 1);
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].limit, 1);
+  clock += 1_000;
+  await verifyModule.verifyProjectlessAgents(paseo, report, { now });
+  assert.equal(reads.length, 1, "inside the minute the same id is not read again");
+  clock += verifyModule.PROJECTLESS_VERIFY_CACHE_MS;
+  await verifyModule.verifyProjectlessAgents(paseo, report, { now });
+  assert.equal(reads.length, 2);
+});
+
+test("one hung host read times out and a late snapshot is not cached", { timeout: 8_000 }, async () => {
+  const pending = [];
+  const reads = [];
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          timeline: {
+            refetch(options) {
+              reads.push(options);
+              return new Promise(resolve => pending.push(resolve));
+            },
+          },
+        };
+      },
+    },
+  };
+  const started = Date.now();
+  const row = await verifyModule.verifyProjectlessAgent(paseo, "hang");
+  const elapsed = Date.now() - started;
+  assert.equal(row, null);
+  assert.ok(elapsed < verifyModule.PROJECTLESS_VERIFY_TIMEOUT_MS + 1_500, `elapsed ${elapsed}ms`);
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].limit, 1);
+  pending[0]({
+    error: null,
+    agent: { id: "hang", title: "Late", labels: {}, runtimeInfo: { sessionId: "s-late" } },
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const again = await verifyModule.verifyProjectlessAgent(paseo, "hang");
+  assert.equal(again, null);
+  assert.equal(reads.length, 2, "a snapshot that arrives after the timeout must not satisfy the next check");
 });

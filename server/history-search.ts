@@ -70,11 +70,11 @@ export function registerHistorySearch(
         return emptyAnswer(0);
       }
       const rawReport = input?.projectlessAgents;
-      const { conversations, directoryPartial, verifiedProjectless } = await listHistoryConversations(context.paseo, {
+      const { conversations, directoryPartial, verifiedProjectless, rejectedProjectlessIds } = await listHistoryConversations(context.paseo, {
         projectlessAgents: normalizeProjectlessAgents(rawReport),
       });
       await rememberProjectlessAgents(rawReport, {
-        home: options.home, now, verified: verifiedProjectless ?? [],
+        home: options.home, now, verified: verifiedProjectless ?? [], rejectedIds: rejectedProjectlessIds,
       });
       const fast = readHistoryData({ conversations, root: options.root, timeZone: input.timeZone });
       const titles = new Map<string, string | null>(

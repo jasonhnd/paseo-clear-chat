@@ -5,6 +5,7 @@ import { collectDecisions } from "./decision-scan";
 import type { DecisionTurns } from "./decision-turns";
 import type { HistoryArchive } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
+import { dropRejectedProjectlessAgents } from "./projectless-report-cache";
 import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
 import { readWorkspaceRoots } from "./workspace-roots";
 import type { ProjectlessReportAgent } from "../shared/projectless-report";
@@ -71,7 +72,11 @@ export async function archiveRecent(options: BackgroundArchiveOptions): Promise<
   } catch (error) {
     log("could not read the cached project-less agent report", error);
   }
-  const { conversations, directoryPartial } = await listHistoryConversations(paseo, { projectlessAgents });
+  const listed = await listHistoryConversations(paseo, { projectlessAgents });
+  if (listed.rejectedProjectlessIds?.length) {
+    await dropRejectedProjectlessAgents(listed.rejectedProjectlessIds);
+  }
+  const { conversations, directoryPartial } = listed;
   // One workspace list serves both the recent pass and the sweep: every decision this pass
   // writes records the repository root of its conversation's workspace, so a worktree and its
   // checkout are one project. A host without the list writes each conversation's cwd instead.
