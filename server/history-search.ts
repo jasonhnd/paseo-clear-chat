@@ -69,11 +69,12 @@ export function registerHistorySearch(
       if (searchQueryLength(input.query) < SEARCH_MIN_CHARS) {
         return emptyAnswer(0);
       }
-      const report = await rememberProjectlessAgents(normalizeProjectlessAgents(input?.projectlessAgents), {
-        home: options.home, now,
+      const rawReport = input?.projectlessAgents;
+      const { conversations, directoryPartial, verifiedProjectless } = await listHistoryConversations(context.paseo, {
+        projectlessAgents: normalizeProjectlessAgents(rawReport),
       });
-      const { conversations, directoryPartial } = await listHistoryConversations(context.paseo, {
-        projectlessAgents: report,
+      await rememberProjectlessAgents(rawReport, {
+        home: options.home, now, verified: verifiedProjectless ?? [],
       });
       const fast = readHistoryData({ conversations, root: options.root, timeZone: input.timeZone });
       const titles = new Map<string, string | null>(

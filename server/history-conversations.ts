@@ -2,6 +2,7 @@ import type { PaseoAgent, PaseoAgentListResult, PaseoApi } from "@getpaseo/clien
 import { approvalAgentFrom, pendingApprovalFrom, PARENT_AGENT_ID_LABEL, type ApprovalAgent, type PendingApprovalRow } from "../shared/pending-approvals";
 import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import type { HistoryConversation } from "./history-reader";
+import { verifyProjectlessAgent } from "./projectless-verify";
 
 /**
  * The conversation list the history reader works from.
@@ -31,6 +32,12 @@ export interface HistoryConversationList {
   /** True when the walk stopped at its page or time limit. */
   directoryPartial: boolean;
   approvals?: ListedApprovals;
+  /**
+   * The reported project-less agents the host verified and this call accepted into the
+   * directory (never a server-listed id, never a filtered child). The only rows a caller
+   * may put in the report cache.
+   */
+  verifiedProjectless?: ProjectlessReportAgent[];
 }
 
 export interface ListedApprovals {
@@ -130,6 +137,9 @@ export async function listHistoryConversations(
 ): Promise<HistoryConversationList> {
   const includeArchived = options.includeArchived !== false;
   const found = new Map<string, HistoryConversation>();
+  // Every id the server's own directory answered, whether or not it became a row: a child,
+  // a helper or an internal agent the server listed must never come back through a report.
+  const seenIds = new Set<string>();
   const approvals: ListedApprovals | undefined = options.includeApprovals ? { rows: [], checked: [], agents: new Map() } : undefined;
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
@@ -146,6 +156,7 @@ export async function listHistoryConversations(
       break;
     }
     for (const { agent } of result.entries) {
+      if (agent?.id) seenIds.add(agent.id);
       if (approvals && agent?.id && !approvals.agents.has(agent.id)) {
         const placement = approvalDirectoryAgent(agent, options.unansweredAgents);
         approvals.agents.set(agent.id, placement);
@@ -172,15 +183,27 @@ export async function listHistoryConversations(
     seenCursors.add(next);
     cursor = next;
   }
+  const verifiedProjectless: ProjectlessReportAgent[] = [];
   for (const entry of options.projectlessAgents ?? []) {
-    // The server directory wins for an id it already listed.
-    if (found.has(entry.id)) continue;
-    const conversation = historyConversationFromAgent(reportAgent(entry), options);
+    // A report may only add an agent the server directory never listed: an id the server
+    // answered (even one it filtered out, such as a child agent) is never adopted from it.
+    if (seenIds.has(entry.id) || found.has(entry.id)) continue;
+    // The client's fields are hints only. The host's exact-id timeline read proves the
+    // agent exists and supplies the sessionId/cwd/title/labels used from here on.
+    const verified = await verifyProjectlessAgent(paseo, entry.id);
+    if (!verified) continue;
+    const conversation = historyConversationFromAgent(reportAgent(verified), options);
     if (!conversation) continue;
     if (!includeArchived && conversation.archivedAt !== null) continue;
-    found.set(entry.id, { ...conversation, projectless: true });
+    found.set(verified.id, { ...conversation, projectless: true });
+    verifiedProjectless.push(verified);
   }
-  return { conversations: [...found.values()], directoryPartial, approvals };
+  return {
+    conversations: [...found.values()],
+    directoryPartial,
+    approvals,
+    ...(options.projectlessAgents !== undefined ? { verifiedProjectless } : {}),
+  };
 }
 
 /**

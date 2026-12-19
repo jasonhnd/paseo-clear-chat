@@ -104,13 +104,15 @@ export function registerHistoryHandlers(
     server.handle(historyDaysRpc, async (input, context) => {
       requireCompleteRegistration(registration);
       rememberPaseo(context.paseo);
-      // A client on Paseo 0.22 reports the project-less agents its app connection sees; the
-      // report is validated, cached for the background pass, and merged into the directory.
-      const report = await rememberProjectlessAgents(normalizeProjectlessAgents(input?.projectlessAgents), {
-        home: options.home, now,
+      // A client on Paseo 0.22 reports the project-less agents its app connection sees. The
+      // report is only a list of ids: the directory read verifies each with the host's
+      // exact-id timeline read, and only the accepted rows are cached for the background pass.
+      const rawReport = input?.projectlessAgents;
+      const { conversations, directoryPartial, verifiedProjectless } = await listHistoryConversations(context.paseo, {
+        projectlessAgents: normalizeProjectlessAgents(rawReport),
       });
-      const { conversations, directoryPartial } = await listHistoryConversations(context.paseo, {
-        projectlessAgents: report,
+      await rememberProjectlessAgents(rawReport, {
+        home: options.home, now, verified: verifiedProjectless ?? [],
       });
       const fast = readHistoryData({ conversations, root: options.root, timeZone: input.timeZone });
       // A partial directory has not seen every conversation; the sessions it did not see
@@ -157,11 +159,12 @@ export function registerHistoryHandlers(
     server.handle(historyDayRpc, async (input, context) => {
       requireCompleteRegistration(registration);
       rememberPaseo(context.paseo);
-      const report = await rememberProjectlessAgents(normalizeProjectlessAgents(input?.projectlessAgents), {
-        home: options.home, now,
+      const rawReport = input?.projectlessAgents;
+      const { conversations, directoryPartial, verifiedProjectless } = await listHistoryConversations(context.paseo, {
+        projectlessAgents: normalizeProjectlessAgents(rawReport),
       });
-      const { conversations, directoryPartial } = await listHistoryConversations(context.paseo, {
-        projectlessAgents: report,
+      await rememberProjectlessAgents(rawReport, {
+        home: options.home, now, verified: verifiedProjectless ?? [],
       });
       const fast = readHistoryData(
         { conversations, root: options.root, timeZone: input.timeZone },
