@@ -108,9 +108,27 @@ const pairs = [
   ["four options same order", question(1, "Storage?", ["Server", "File", "Cache", "Other"]), question(1, "Storage?", ["Server", "File", "Cache", "Other"]), "carry"],
   ["four options reordered", question(1, "Storage?", ["Server", "File", "Cache", "Other"]), question(1, "Storage?", ["Other", "Cache", "File", "Server"]), "changed"],
   ["two-digit number", question(10, "Storage?", ["Server", "File"]), question(10, "Where?", ["Server", "File"]), "uncarried"],
-  ["Japanese stem", question(1, "どこに保存？", ["サーバー", "ファイル"]), question(1, "どこに保存しますか", ["サーバー", "ファイル"]), "uncarried"],
+  ["Japanese stem", question(1, "どこに保存？", ["サーバー", "ファイル"]), question(1, "どこに保存しますか", ["サーバー", "ファイル"]), "carry"],
   ["empty stem", question(1, "", ["Server", "File"]), question(1, "", ["Server", "File"]), "carry"],
   ["numbers 1 and 3", question(3, "Ship?", ["Today", "Later"]), question(3, "When?", ["Today", "Later"]), "uncarried"],
+
+  // carry: small words that add no new meaning (Chinese, English, Japanese).
+  ["Chinese one small word", question(1, "数据库用哪个？", ["内存", "SQLite"]), question(1, "数据库用哪一个？", ["内存", "SQLite"]), "carry"],
+  ["English politeness word", question(1, "Which storage?", ["Server", "File"]), question(1, "Which storage, please?", ["Server", "File"]), "carry"],
+  ["English which one", question(1, "Which should I pick?", ["Server", "File"]), question(1, "Which one should I pick?", ["Server", "File"]), "carry"],
+  ["Japanese plain verb", question(1, "どこに保存する？", ["サーバー", "ファイル"]), question(1, "どこに保存しますか", ["サーバー", "ファイル"]), "carry"],
+  ["Japanese masu stem", question(1, "行く？", ["はい", "いいえ"]), question(1, "行きますか", ["はい", "いいえ"]), "carry"],
+  ["Japanese ichidan stem", question(1, "食べる？", ["はい", "いいえ"]), question(1, "食べますか", ["はい", "いいえ"]), "carry"],
+
+  // uncarried: a changed qualifier or an added negation is a different question.
+  ["Chinese changed qualifier", question(1, "数据库用哪个？", ["内存", "SQLite"]), question(1, "数据库用哪个版本？", ["内存", "SQLite"]), "uncarried"],
+  ["Chinese added negation", question(1, "生产环境数据库用哪一个？", ["内存", "SQLite"]), question(1, "生产环境数据库不用哪一个？", ["内存", "SQLite"]), "uncarried"],
+  ["Chinese changed day", question(1, "今天晚上发布？", ["是", "否"]), question(1, "明天晚上发布？", ["是", "否"]), "uncarried"],
+  ["English changed qualifier", question(1, "Deploy now?", ["Yes", "No"]), question(1, "Deploy later?", ["Yes", "No"]), "uncarried"],
+  ["English added negation", question(1, "Deploy now?", ["Yes", "No"]), question(1, "Don't deploy now?", ["Yes", "No"]), "uncarried"],
+  ["Japanese changed question", question(1, "どこに保存？", ["サーバー", "ファイル"]), question(1, "何を保存？", ["サーバー", "ファイル"]), "uncarried"],
+  ["Japanese changed day", question(1, "今夜保存？", ["サーバー", "ファイル"]), question(1, "明朝保存？", ["サーバー", "ファイル"]), "uncarried"],
+  ["Japanese added negation", question(1, "データベースに保存しますか", ["はい", "いいえ"]), question(1, "データベースに保存しませんか", ["はい", "いいえ"]), "uncarried"],
 
   // changed: the stem is the same, the option texts are not. No letter is guessed.
   ["one option reworded", question(1, "Storage?", ["Server", "File"]), question(1, "Storage?", ["Server", "Disk"]), "changed"],
@@ -163,6 +181,51 @@ test("the stem rule accepts equality and a small reword, not a different questio
   assert.ok(rephrase.rephraseStemSimilarity("Which storage?", "Which storages?") >= rephrase.REPHRASE_STEM_SIMILARITY_MIN);
   assert.ok(rephrase.rephraseStemSimilarity("Storage?", "Region?") < rephrase.REPHRASE_STEM_SIMILARITY_MIN);
 });
+
+test("small-word matching still requires every option letter to match", () => {
+  const draft = { ...emptyDraft(), choices: { 0: "B" }, notes: { 0: "keep" } };
+  const result = rephrase.carryRephraseAnswers(
+    [question(1, "数据库用哪个？", ["内存", "SQLite"])],
+    draft,
+    optionSet(question(1, "数据库用哪一个？", ["内存", "MySQL"])),
+  );
+  assert.equal(result.carried.length, 0);
+  assert.deepEqual(result.changed.map(entry => entry.number), [1]);
+  assert.deepEqual(result.choices, {});
+  assert.deepEqual(result.notes, {});
+});
+
+const smallWordPairs = [
+  ["Chinese", question(1, "数据库用哪个？", ["内存", "SQLite"]), question(1, "数据库用哪一个？", ["内存", "SQLite"])],
+  ["English", question(1, "Which storage?", ["Server", "File"]), question(1, "Which storage, please?", ["Server", "File"])],
+  ["Japanese", question(1, "どこに保存？", ["サーバー", "ファイル"]), question(1, "どこに保存しますか", ["サーバー", "ファイル"])],
+];
+
+for (const [language, oldQuestion, newQuestion] of smallWordPairs) {
+  test(`${language}: a small-word restatement carries the answer and the note`, () => {
+    const draft = { ...emptyDraft(), choices: { 0: "B" }, notes: { 0: "keep this note" } };
+    const result = rephrase.carryRephraseAnswers([oldQuestion], draft, optionSet(newQuestion));
+    assert.deepEqual(result.choices, { 0: "B" });
+    assert.deepEqual(result.notes, { 0: "keep this note" });
+    assert.deepEqual(result.carried.map(entry => [entry.number, entry.letters, entry.applied]), [[1, ["B"], true]]);
+  });
+
+  test(`${language}: a small-word restatement carries the Other draft open and unconfirmed`, () => {
+    const draft = { ...emptyDraft(), customDrafts: { 0: "my own words" } };
+    const result = rephrase.carryRephraseAnswers([oldQuestion], draft, optionSet(newQuestion));
+    assert.deepEqual(result.customDrafts, { 0: "my own words" });
+    assert.deepEqual(result.customOpen, { 0: true });
+    assert.deepEqual(result.choices, {});
+  });
+
+  test(`${language}: a small-word restatement carries a confirmed written answer as open text`, () => {
+    const draft = { ...emptyDraft(), customConfirmed: { 0: "written and confirmed" } };
+    const result = rephrase.carryRephraseAnswers([oldQuestion], draft, optionSet(newQuestion));
+    assert.deepEqual(result.customDrafts, { 0: "written and confirmed" });
+    assert.deepEqual(result.customOpen, { 0: true });
+    assert.deepEqual(result.choices, {});
+  });
+}
 
 test("a question that changed with nothing answered is not reported as lost", () => {
   const result = rephrase.carryRephraseAnswers(
@@ -446,6 +509,48 @@ test("a failed send leaves no request and keeps the card editable", async t => {
   assert.equal(card.readOnly, false);
   s.publishAssistantReply("a", { at: 20, text: RESTATED });
   assert.deepEqual(s.getOptionSessionAt("a", 20).choices, {});
+});
+
+const ZH_OLD_CARD = `1) 数据库用哪个？
+A 内存
+B SQLite
+
+2) 端口用哪个？
+A 8080
+B 9090
+
+Reply with a letter for each.`;
+
+const ZH_SMALL_WORD_CARD = `1) 数据库用哪一个？
+A 内存
+B SQLite
+
+2) 端口用哪一个？
+A 8080
+B 9090
+
+Reply with a letter for each.`;
+
+test("a Chinese small-word restatement brings answers, notes and written text onto the new card", async t => {
+  const { s, sent } = fixture(t);
+  s.publishAssistantReply("a", { at: 10, text: ZH_OLD_CARD });
+  s.choose("a", 0, "B");
+  s.setNote("a", 0, "内存太小");
+  s.openCustom("a", 1, 10);
+  s.setCustomDraft("a", 1, "自定义端口", 10);
+  assert.equal(s.confirmCustom("a", 1, 10), "confirmed");
+  const result = await s.sendRephraseRequest("a", 10, "", "zh-CN");
+  assert.equal(result.ok, true, JSON.stringify(result));
+  s.publishAssistantReply("a", { at: 20, text: ZH_SMALL_WORD_CARD });
+  const next = s.getOptionSessionAt("a", 20);
+  assert.equal(next.choices[0], "B");
+  assert.equal(next.notes[0], "内存太小");
+  assert.equal(next.customDrafts[1], "自定义端口");
+  assert.equal(next.customOpen[1], true);
+  assert.equal(next.customConfirmed[1], undefined, "the written answer is not auto-confirmed");
+  assert.deepEqual(next.rephrase.carried.map(entry => entry.number).sort(), [1, 2]);
+  assert.deepEqual(next.rephrase.uncarried, []);
+  assert.equal(sent.length, 1, "carrying never sends anything");
 });
 
 test("no request means no carry, and a reload has no request to replay", async t => {
