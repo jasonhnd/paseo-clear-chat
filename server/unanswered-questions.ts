@@ -271,6 +271,7 @@ export interface UnansweredScanRow extends UnansweredQuestionRow {
 
 interface UnansweredDirectory extends HistoryConversationList {
   children: ReadonlyMap<string, Pick<UnansweredQuestionRow, "parent" | "conversationWorkspaceId">>;
+  verifiedProjectless: ProjectlessReportAgent[];
 }
 
 export interface UnansweredScanResult {
@@ -296,6 +297,8 @@ export interface UnansweredScanResult {
    * snapshot; a notifier re-stamps such a reply from a later listing (rule 4).
    */
   listedAt: number | null;
+  /** Host-verified project-less agents this scan accepted; the only rows a caller may cache. */
+  verifiedProjectless: ProjectlessReportAgent[];
 }
 
 /**
@@ -715,10 +718,18 @@ async function listUnansweredDirectory(
     });
     conversations.push({ ...agent, workspaceId });
   }
+  const verifiedProjectless: ProjectlessReportAgent[] = [];
+  const verifiedIds = new Set<string>();
+  for (const row of [...(visible.verifiedProjectless ?? []), ...(children?.verifiedProjectless ?? [])]) {
+    if (verifiedIds.has(row.id)) continue;
+    verifiedIds.add(row.id);
+    verifiedProjectless.push(row);
+  }
   return {
     conversations,
     children: grouped,
     directoryPartial,
+    verifiedProjectless,
     ...(visible.approvals ? { approvals: visible.approvals } : {}),
   };
 }
@@ -830,6 +841,7 @@ export async function scanUnansweredQuestions(
     return {
       rows: [], unchecked: [], checkedConversations: [], listedConversations: [],
       directoryPartial: false, unsupported, readMs: 0, listedAt: null,
+      verifiedProjectless: [],
     };
   }
   const timers = options.timers ?? processTimers;
@@ -890,6 +902,7 @@ export async function scanUnansweredQuestions(
       unsupported: !hasTimeline,
       readMs: Math.max(0, now() - started),
       listedAt: null,
+      verifiedProjectless: [],
     };
   }
   const { conversations, directoryPartial, children } = listed;
@@ -1048,6 +1061,7 @@ export async function scanUnansweredQuestions(
     unsupported: !hasTimeline,
     readMs: Math.max(0, now() - started),
     listedAt,
+    verifiedProjectless: listed.verifiedProjectless ?? [],
   };
 }
 
@@ -1110,12 +1124,11 @@ export function registerUnansweredQuestions(
   try {
     server.handle(historyUnansweredRpc, async (input, context): Promise<UnansweredQuestionsResult> => {
       rememberPaseo(context.paseo);
-      // The report is validated and cached before the reuse check: a changed report must
-      // scan again, and the background pass reads the cache this call leaves behind.
-      const projectlessAgents = await rememberProjectlessAgents(
-        normalizeProjectlessAgents(input?.projectlessAgents),
-        { home: options.home, now },
-      );
+      // The report is validated before the reuse check: a changed report must scan again.
+      // It is only a list of ids; the scan verifies each with the host's exact-id read and
+      // caches nothing the host did not confirm (see the remember call after the scan).
+      const rawProjectless = input?.projectlessAgents;
+      const projectlessAgents = normalizeProjectlessAgents(rawProjectless);
       const projectlessKey = projectlessReportKey(projectlessAgents);
       // The instant this answer's scan starts is its freshness stamp. A caller receives the
       // stamp and a cache hit keeps the stamp of the scan it reuses.
@@ -1148,6 +1161,10 @@ export function registerUnansweredQuestions(
         queueUnchecked: input?.queueUnchecked,
         recheckAgentIds: queueRechecking ? queueRecheckIds : recheckAgentIds,
         projectlessAgents,
+      });
+      // Only the host-verified rows this scan accepted enter the 7-day cache.
+      await rememberProjectlessAgents(rawProjectless, {
+        home: options.home, now, verified: scan.verifiedProjectless ?? [],
       });
       // The older notification hash remains internal; the queue checks exact reply text.
       const result: UnansweredQuestionsResult = {

@@ -148,10 +148,15 @@ function userRow(text, at, seq) {
   return { timestamp: iso(at), seqStart: seq, item: { type: "user_message", text } };
 }
 
-/** A daemon connection that filters project-less entries out, exactly like 0.22's server side. */
+/**
+ * A daemon connection that filters project-less entries out of `agents.list`, exactly like
+ * 0.22's server side. Its exact-id timeline read (`agents.ref(id).timeline.refetch`) has no
+ * such gate and carries the daemon's own agent snapshot as `agent`, like the real host.
+ */
 function serverPaseo(entries, timelines = {}) {
   const listCalls = [];
   const timelineReads = [];
+  const byId = new Map(entries.map(entry => [entry.agent.id, entry]));
   return {
     listCalls,
     timelineReads,
@@ -168,9 +173,14 @@ function serverPaseo(entries, timelines = {}) {
           timeline: {
             async refetch(options) {
               timelineReads.push({ id, options });
+              const entry = byId.get(id);
+              if (!entry) {
+                return { ...timelinePage([]), agent: null, error: `Unknown agent '${id}'` };
+              }
               const pages = timelines[id];
               const page = typeof pages === "function" ? pages(options) : pages;
-              return page ?? timelinePage([]);
+              const base = page ?? timelinePage([]);
+              return base.agent !== undefined ? base : { ...base, agent: entry.agent };
             },
           },
         };
@@ -422,6 +432,9 @@ test("the latest report is cached in memory and on disk, survives a restart and 
   assert.deepEqual(saved.map(row => row.id), ["np-1"]);
   const file = cacheModule.projectlessReportFile(home);
   assert.equal(file, join(home, "plugin-data", "clear-chat", "projectless-agents.json"));
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600, "the report cache file is private");
+  assert.equal(fs.statSync(join(home, "plugin-data", "clear-chat")).mode & 0o777, 0o700,
+    "the plugin data directory is private");
   const body = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.deepEqual({ version: body.version, savedAt: body.savedAt, ids: body.agents.map(row => row.id) }, {
     version: 1, savedAt: NOW, ids: ["np-1"],
@@ -446,6 +459,137 @@ test("the latest report is cached in memory and on disk, survives a restart and 
   assert.deepEqual((await cacheModule.cachedProjectlessAgents({ home, now: () => NOW + 20 })).map(row => row.id), ["np-1"]);
   await cacheModule.rememberProjectlessAgents([], { home, now: () => NOW + 30 });
   assert.deepEqual(await cacheModule.cachedProjectlessAgents({ home, now: () => NOW + 40 }), []);
+
+  // A broken array whose every row is rejected must not wipe the last good report.
+  await cacheModule.rememberProjectlessAgents([agent], { home, now: () => NOW + 50 });
+  assert.equal(await cacheModule.rememberProjectlessAgents([{ title: "missing id" }, { id: 7 }], { home, now: () => NOW + 60 }), undefined);
+  assert.deepEqual((await cacheModule.cachedProjectlessAgents({ home, now: () => NOW + 70 })).map(row => row.id), ["np-1"]);
+  // A non-array value is not a report either.
+  assert.equal(await cacheModule.rememberProjectlessAgents("bad", { home, now: () => NOW + 80 }), undefined);
+  assert.deepEqual((await cacheModule.cachedProjectlessAgents({ home, now: () => NOW + 90 })).map(row => row.id), ["np-1"]);
+  cacheModule.forgetProjectlessReportCache();
+
+  // A future savedAt or an unknown version is treated as no report.
+  fs.writeFileSync(file, JSON.stringify({ version: 1, savedAt: NOW + 1000, agents: [agent] }));
+  assert.equal(await cacheModule.cachedProjectlessAgents({ home, now: () => NOW }), undefined);
+  fs.writeFileSync(file, JSON.stringify({ version: 2, savedAt: NOW, agents: [agent] }));
+  assert.equal(await cacheModule.cachedProjectlessAgents({ home, now: () => NOW }), undefined);
+});
+
+// ---------------------------------------------------------------------------
+// Security: a report is only an id hint; the host verifies it
+// ---------------------------------------------------------------------------
+
+test("a report cannot bring back an agent the server listed and filtered out", async t => {
+  const home = createHome(t);
+  const root = createHermes(t, [["s-child", [["child body", ANSWER_AT]]]]);
+  const child = agentEntry("child-1", {
+    title: "Real child",
+    labels: { [conversationsModule.PARENT_AGENT_ID_LABEL]: "parent-1" },
+    runtimeInfo: { sessionId: "s-child" },
+  });
+  const paseo = serverPaseo([child]);
+  const handlers = registerHistory({ home, root, now: () => NOW });
+  const before = await handlers.get("history.day")({ day: DAY, timeZone: "UTC" }, { paseo });
+  assert.deepEqual(before.rows, []);
+  const report = {
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: [{ id: "child-1", sessionId: "s-child", title: "Smuggled", cwd: "/etc/passwd" }],
+  };
+  const after = await handlers.get("history.day")(report, { paseo });
+  assert.deepEqual(after.rows, [], "a server-listed child is never adopted from a report");
+  const listed = await conversationsModule.listHistoryConversations(paseo, {
+    projectlessAgents: [{ id: "child-1", sessionId: "s-child", title: "Smuggled" }],
+  });
+  assert.deepEqual(listed.conversations, []);
+  assert.equal(paseo.timelineReads.some(read => read.id === "child-1"), false,
+    "a server-listed id is rejected before any host read");
+  cacheModule.forgetProjectlessReportCache();
+  assert.equal(await cacheModule.cachedProjectlessAgents({ home, now: () => NOW }), undefined);
+});
+
+test("a project-less child reported by the client is filtered by the host's own labels", async t => {
+  const home = createHome(t);
+  const root = createHermes(t, []);
+  const child = projectlessEntry({
+    id: "np-child",
+    title: "Hidden child",
+    labels: { [conversationsModule.PARENT_AGENT_ID_LABEL]: "np-1" },
+  });
+  const paseo = serverPaseo([child]);
+  const handlers = registerHistory({ home, root, now: () => NOW });
+  const answer = await handlers.get("history.day")({
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: [{ id: "np-child", parentAgentId: null }],
+  }, { paseo });
+  assert.deepEqual(answer.rows, []);
+  const listed = await conversationsModule.listHistoryConversations(paseo, {
+    projectlessAgents: [{ id: "np-child", parentAgentId: null }],
+  });
+  assert.deepEqual(listed.conversations, []);
+  assert.deepEqual(listed.verifiedProjectless, []);
+  cacheModule.forgetProjectlessReportCache();
+  assert.equal(await cacheModule.cachedProjectlessAgents({ home, now: () => NOW }), undefined);
+});
+
+test("a forged report id cannot read an arbitrary Hermes session or enter the cache", async t => {
+  const home = createHome(t);
+  const root = createHermes(t, [["s-secret", [["SECRET-BODY", ANSWER_AT]]]]);
+  const paseo = serverPaseo([agentEntry("agent-1")]);
+  const handlers = registerHistory({ home, root, now: () => NOW });
+  const answer = await handlers.get("history.day")({
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: [{ id: "not-a-real-agent", sessionId: "s-secret", cwd: "/etc", title: "Forged" }],
+  }, { paseo });
+  assert.deepEqual(answer.rows, []);
+  assert.equal(JSON.stringify(answer).includes("SECRET-BODY"), false);
+  assert.equal(paseo.timelineReads.some(read => read.id === "not-a-real-agent"), true,
+    "the host exact-id read is what rejects the forged id");
+  cacheModule.forgetProjectlessReportCache();
+  assert.equal(await cacheModule.cachedProjectlessAgents({ home, now: () => NOW }), undefined);
+});
+
+test("a verified project-less agent uses the host's sessionId, cwd and title, not the report's", async t => {
+  const home = createHome(t);
+  const root = createHermes(t, [
+    ["s-secret", [["SECRET-BODY", ANSWER_AT]]],
+    ["s-np", [["np real text", ANSWER_AT]]],
+  ]);
+  const hidden = projectlessEntry();
+  const paseo = serverPaseo([hidden]);
+  const handlers = registerHistory({ home, root, now: () => NOW });
+  const answer = await handlers.get("history.day")({
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: [{ id: "np-1", sessionId: "s-secret", cwd: "/etc/passwd", title: "Forged title" }],
+  }, { paseo });
+  assert.deepEqual(answer.rows.map(row => [row.agentId, row.text]), [["np-1", "np real text"]]);
+  assert.equal(JSON.stringify(answer).includes("SECRET-BODY"), false);
+  const cached = await cacheModule.cachedProjectlessAgents({ home, now: () => NOW });
+  assert.deepEqual(cached.map(row => [row.id, row.sessionId, row.cwd, row.title]), [
+    ["np-1", "s-np", hidden.agent.cwd, "NP talk"],
+  ]);
+  cacheModule.forgetProjectlessReportCache();
+});
+
+test("without a host sessionId the verified agent never falls back to a reported one", async t => {
+  const home = createHome(t);
+  const root = createHermes(t, [["s-secret", [["SECRET-BODY", ANSWER_AT]]]]);
+  const hidden = projectlessEntry({ runtimeInfo: {} });
+  const paseo = serverPaseo([hidden]);
+  const handlers = registerHistory({ home, root, now: () => NOW });
+  const answer = await handlers.get("history.day")({
+    day: DAY,
+    timeZone: "UTC",
+    projectlessAgents: [{ id: "np-1", sessionId: "s-secret" }],
+  }, { paseo });
+  assert.deepEqual(answer.rows, []);
+  assert.equal(JSON.stringify(answer).includes("SECRET-BODY"), false);
+  const cached = await cacheModule.cachedProjectlessAgents({ home, now: () => NOW });
+  assert.deepEqual(cached.map(row => [row.id, row.sessionId]), [["np-1", null]]);
   cacheModule.forgetProjectlessReportCache();
 });
 

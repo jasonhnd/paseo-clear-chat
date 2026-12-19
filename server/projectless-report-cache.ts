@@ -63,17 +63,32 @@ function fresh(entry: MemoryEntry, nowMs: number): boolean {
   return nowMs - entry.savedAt >= 0 && nowMs - entry.savedAt <= PROJECTLESS_REPORT_TTL_MS;
 }
 
+export interface RememberProjectlessOptions extends ProjectlessReportCacheOptions {
+  /**
+   * Host-verified rows this call accepted into the directory. When present only these rows
+   * are stored: the client's own fields are never written to the cache.
+   */
+  verified?: readonly ProjectlessReportAgent[];
+}
+
 /**
- * Remember one report and persist it. `raw === undefined` (the RPC input omitted the field)
- * leaves the cache untouched; an explicit array replaces it (an empty array clears it, which
- * is the truthful answer when the client sees no project-less agents any more).
+ * Remember one report and persist it.
+ *
+ * Only an explicit array touches the cache. An omitted field, null or a non-array leaves it
+ * untouched; so does an array whose every entry was rejected (or failed host verification) —
+ * a broken report must not wipe the last good one. An explicit empty array clears the cache,
+ * which is the truthful answer when the client sees no project-less agents any more. With
+ * `verified` given, only those host-verified rows are stored.
  */
 export async function rememberProjectlessAgents(
   raw: unknown,
-  options: ProjectlessReportCacheOptions = {},
+  options: RememberProjectlessOptions = {},
 ): Promise<ProjectlessReportAgent[] | undefined> {
-  const agents = normalizeProjectlessAgents(raw);
-  if (agents === undefined) return undefined;
+  if (!Array.isArray(raw)) return undefined;
+  const agents = options.verified !== undefined
+    ? normalizeProjectlessAgents(options.verified) ?? []
+    : normalizeProjectlessAgents(raw) ?? [];
+  if (raw.length > 0 && agents.length === 0) return undefined;
   const nowMs = (options.now ?? Date.now)();
   const file = resolveFile(options);
   memory = { file, agents, savedAt: nowMs };
