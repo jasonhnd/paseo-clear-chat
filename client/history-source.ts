@@ -14,6 +14,7 @@ import {
   type HistorySearchResult,
 } from "../shared/history-search";
 import { decisionExclusionsSetRpc } from "../shared/decision-exclusions";
+import type { ProjectlessReportAgent } from "../shared/projectless-report";
 
 /**
  * The client's side of the history RPCs.
@@ -52,6 +53,12 @@ export interface HistoryCalls {
   unanswered?: (input: UnansweredQuestionsInput) => Promise<unknown>;
   /** `decisions.exclusions.set`: exclude one recorded decision, or put it back. */
   exclusions?: (input: { key: string; excluded: boolean }) => Promise<unknown>;
+  /**
+   * The project-less agents the app connection sees (`client/projectless-report.ts`). Called
+   * before each history read and attached as `projectlessAgents`; `undefined` (an older host,
+   * an unreadable directory) means the field is left out and the call is exactly as before.
+   */
+  projectless?: () => Promise<readonly ProjectlessReportAgent[] | undefined>;
 }
 
 export interface HistorySource {
@@ -92,6 +99,27 @@ export function createHistorySource(
   const invokeUnanswered = both && typeof calls?.unanswered === "function" ? calls.unanswered : undefined;
   // "Not a decision" is a write, and only meaningful on a host that also reads the calendar.
   const invokeExclusions = both && typeof calls?.exclusions === "function" ? calls.exclusions : undefined;
+  const reporter = typeof calls?.projectless === "function" ? calls.projectless : null;
+  /** Attach the current project-less report unless the caller already supplied one. */
+  function withReport<T extends object>(input: T): T | Promise<T> {
+    if (!reporter) return input;
+    if ("projectlessAgents" in (input as Record<string, unknown>)) return input;
+    return reporter().then(
+      report => report === undefined ? input : { ...input, projectlessAgents: report } as T,
+      () => input,
+    );
+  }
+  /** No reporter keeps the exact synchronous call path every existing surface had. */
+  function read<Snapshot, T extends object>(
+    invoke: ((input: never) => Promise<unknown>) | undefined,
+    schema: ParsedSchema<Snapshot>,
+    input: T,
+  ): Promise<HistoryStatus<Snapshot>> {
+    const attached = withReport(input);
+    return attached instanceof Promise
+      ? attached.then(value => request(invoke, schema, value))
+      : request(invoke, schema, attached);
+  }
   return {
     available: both,
     searchAvailable: invokeSearch !== undefined,
@@ -99,16 +127,16 @@ export function createHistorySource(
     exclusionsAvailable: invokeExclusions !== undefined,
     timeZone: zone,
     days() {
-      return request(invokeDays, historyDaysRpc.output, { timeZone: zone });
+      return read(invokeDays, historyDaysRpc.output, { timeZone: zone });
     },
     day(day) {
-      return request(invokeDay, historyDayRpc.output, { day, timeZone: zone });
+      return read(invokeDay, historyDayRpc.output, { day, timeZone: zone });
     },
     search(query) {
-      return request(invokeSearch, historySearchRpc.output, { query, timeZone: zone });
+      return read(invokeSearch, historySearchRpc.output, { query, timeZone: zone });
     },
     unanswered(input = {}) {
-      return request(invokeUnanswered, historyUnansweredRpc.output, input);
+      return read(invokeUnanswered, historyUnansweredRpc.output, input);
     },
     /**
      * The write behind "not a decision". True means this call proved the new state: the server

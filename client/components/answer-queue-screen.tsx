@@ -11,6 +11,7 @@ import {
 } from "../../shared/answer-queue-triage";
 import { localDateKey } from "../../shared/local-day";
 import { historyUnansweredRpc, unansweredAgentStop, type UnansweredConversation, type UnansweredQuestionRow } from "../../shared/unanswered-questions";
+import { createProjectlessReporter, type ProjectlessAgentDirectory } from "../projectless-report";
 import { ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, PREVIOUS_CARD_ACTION } from "../../shared/answer-queue";
 import { coverageForFilter, coverageRecheckIds, mergeQueueRecheck, queueCoverage } from "../answer-queue-coverage";
 import { markPrerequisite, prerequisiteCandidates, prerequisiteView, queueRowKey, type PrerequisiteMark } from "../answer-queue-prerequisite";
@@ -270,7 +271,18 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const { t } = useTranslation(messages);
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();
   const { agents } = usePaseo();
-  const request = useRpc(historyUnansweredRpc);
+  const requestRpc = useRpc(historyUnansweredRpc);
+  // Project-less agents (Paseo 0.22) are only on the app connection; attach their report to
+  // each queue call so the server scans them too.
+  const projectless = React.useMemo(
+    () => createProjectlessReporter(agents as unknown as ProjectlessAgentDirectory),
+    [agents],
+  );
+  const request = React.useCallback(async (input: Parameters<typeof requestRpc>[0]) => {
+    if (input.projectlessAgents !== undefined) return requestRpc(input);
+    const report = await projectless();
+    return requestRpc(report === undefined ? input : { ...input, projectlessAgents: report });
+  }, [requestRpc, projectless]);
   const preferences = useEnhancerPreferences();
   const tokens = buildThemeTokens(theme.colors, preferences);
   const [list, setList] = React.useState<QueueList>({ rows: [], status: "loading", unchecked: [], directoryPartial: false });

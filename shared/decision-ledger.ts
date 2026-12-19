@@ -130,6 +130,8 @@ export interface DecisionRow {
    * written before this field existed; such a record matches only through its `project`.
    */
   projectRoot?: string | null;
+  /** The conversation's workspace has no project (Paseo 0.22 project-less workspace). */
+  projectless?: true;
   title: string | null;
   /** The host's message identity when the timeline carried one. */
   messageId: string | null;
@@ -207,6 +209,8 @@ export interface ExchangeInput {
   project?: string | null;
   /** The repository root of the agent's workspace; worktrees of one repository share it. */
   projectRoot?: string | null;
+  /** The conversation's workspace has no project (Paseo 0.22 project-less workspace). */
+  projectless?: boolean;
   title: string | null;
   messageId: string | null;
 }
@@ -441,6 +445,7 @@ function unmatchedWithoutCard(parsed: ParsedAnswer, input: ExchangeInput): Decis
       agentId: input.agentId,
       project: input.project ?? null,
       ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+      ...(input.projectless ? { projectless: true as const } : {}),
       title: input.title,
       messageId: input.messageId,
       question: part.number,
@@ -714,6 +719,7 @@ export function decisionsFromExchange(input: ExchangeInput): DecisionRow[] {
     agentId: input.agentId,
     project: input.project ?? null,
     ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+    ...(input.projectless ? { projectless: true as const } : {}),
     title: input.title,
     messageId: input.messageId,
     question: part.question,

@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { projectlessAgentsInputSchema } from "./projectless-report";
 import { questionTitles } from "./decision-ledger";
 import { parseOptionQuestions, type OptionQuestion } from "./option-questions";
 import { pendingApprovalRowSchema } from "./pending-approvals";
@@ -337,6 +338,8 @@ export const unansweredQuestionsInputSchema = z.object({
   /** Recheck only these conversations while keeping the queue's whole-live-directory scope.
    *  The queue uses this instead of `recheckAgentIds`, which turns queue mode off. */
   queueRecheckAgentIds: z.array(z.string()).max(10_000).optional(),
+  /** Project-less agents the client's app connection sees; omitted by older clients. */
+  projectlessAgents: projectlessAgentsInputSchema,
 });
 
 export type UnansweredQuestionsInput = z.input<typeof unansweredQuestionsInputSchema>;

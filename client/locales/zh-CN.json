@@ -572,6 +572,7 @@
       "weekCount": "这周定了 {{count}} 件",
       "projectAll": "全部 {{count}}",
       "projectOther": "其它",
+      "projectNone": "无项目",
       "projectFilter": "按项目筛选",
       "weekEmpty": "这周还没有定过的事",
       "weekLoading": "正在读这一周……",

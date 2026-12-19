@@ -572,6 +572,7 @@
       "weekCount": "今週決めたこと {{count}} 件",
       "projectAll": "すべて {{count}}",
       "projectOther": "その他",
+      "projectNone": "プロジェクトなし",
       "projectFilter": "プロジェクトで絞り込む",
       "weekEmpty": "今週はまだ何も決めていません",
       "weekLoading": "今週を読み込んでいます…",
