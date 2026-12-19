@@ -1,3 +1,4 @@
+const { readFileSync } = require("node:fs");
 const assert = require("node:assert/strict");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
@@ -603,4 +604,93 @@ test("no request means no carry, and a reload has no request to replay", async t
   s.publishAssistantReply("a", { at: 20, text: RESTATED });
   assert.deepEqual(s.getOptionSessionAt("a", 20).choices, {});
   assert.equal(s.getOptionSessionAt("a", 20).rephrase, undefined);
+});
+
+const stemSamples = {
+  zh: {
+    carry: [
+      ["数据库用哪个？", "数据库用哪一个？"],
+      ["数据库用哪个？", "数据库用哪个好？"],
+      ["不时发布更新吗？", "发布更新吗？"],
+      ["今天晚上发布？", "今天晚上发布吗？"],
+      ["这个方案非常确定可以发布吗？", "这个方案确定可以发布吗？"],
+    ],
+    block: [
+      ["过滤这些日志吗？", "不过滤这些日志吗？"],
+      ["发布这个版本？", "禁止发布这个版本？"],
+      ["发布这个版本吗？", "无意发布这个版本吗？"],
+      ["上午发布到生产环境？", "下午发布到生产环境？"],
+      ["数据库用哪个？", "数据库用哪个版？"],
+      ["旧版本可以发布吗？", "新版本可以发布吗？"],
+      ["只保存配置？", "保存配置？"],
+      ["部署到生产环境吗？", "明天部署到生产环境吗？"],
+    ],
+  },
+  en: {
+    carry: [
+      ["Which storage?", "Which storage, please?"],
+      ["Which storage?", "Which storage now?"],
+      ["Which storage?", "Which storagr?"],
+      ["Deploy to production?", "Deploy to production now?"],
+      ["Which should I pick?", "Which one should I pick?"],
+    ],
+    block: [
+      ["Deploy now?", "Don't deploy now?"],
+      ["Deploy to production?", "Deploy to production tomorrow?"],
+      ["Deploy the release next week?", "Deploy the release last week?"],
+      ["Should we deploy to production now?", "Shan't we deploy to production now?"],
+      ["Ship version 2?", "Ship version 3?"],
+      ["Deploy next Friday?", "Deploy this Friday?"],
+    ],
+  },
+  ja: {
+    carry: [
+      ["どこに保存？", "どこに保存しますか"],
+      ["保存しますか", "保存しますかな"],
+      ["この設定は必要？", "この設定は必要な？"],
+      ["データベースに保存しますか", "データベースに必ず保存しますか"],
+      ["来ますか", "くる？"],
+      ["行く？", "行きますか"],
+    ],
+    block: [
+      ["保存する？", "保存するな"],
+      ["保存しますか", "今夜保存しますか"],
+      ["来週このビルドをリリースしますか", "先週このビルドをリリースしますか"],
+      ["午前にこの設定を保存しますか", "午後にこの設定を保存しますか"],
+      ["データベースに保存しますか", "データベースに保存しませんか"],
+      ["本番ですか", "本番しますか"],
+    ],
+  },
+};
+
+for (const [language, groups] of Object.entries(stemSamples)) {
+  test(`${language}: representative restatements still carry`, () => {
+    assert.ok(groups.carry.length >= 5);
+    for (const [left, right] of groups.carry) {
+      assert.equal(rephrase.rephraseStemsMatch(left, right), true, `${left} / ${right}`);
+    }
+  });
+  test(`${language}: representative meaning changes do not carry`, () => {
+    assert.ok(groups.block.length >= 5);
+    for (const [left, right] of groups.block) {
+      assert.equal(rephrase.rephraseStemsMatch(left, right), false, `${left} / ${right}`);
+    }
+  });
+}
+
+test("the fixed reask corpus matches every labeled pair", () => {
+  const corpus = JSON.parse(readFileSync(join(root, "test/fixtures/reask-corpus.json"), "utf8"));
+  const counts = { "应带": 0, "不应带": 0, "已知会误配": 0 };
+  assert.ok(corpus.pairs.length >= 96);
+  for (const row of corpus.pairs) {
+    assert.ok(row.reason, row.id);
+    const got = rephrase.rephraseStemsMatch(row.left, row.right);
+    counts[row.label] += 1;
+    if (row.label === "不应带") assert.equal(got, false, row.id);
+    else assert.equal(got, true, `${row.id} (${row.label})`);
+  }
+  assert.equal(counts["应带"] + counts["不应带"] + counts["已知会误配"], corpus.pairs.length);
+  assert.ok(counts["应带"] >= 5);
+  assert.ok(counts["不应带"] >= 5);
+  assert.ok(counts["已知会误配"] >= 1);
 });

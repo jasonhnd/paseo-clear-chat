@@ -1,0 +1,2254 @@
+{
+  "baseline": "69b8f444",
+  "note": "两次审查的 compare 96 组、probe、probe2。同一对左右文字只留一条。label 为应带、不应带或已知会误配。",
+  "pairs": [
+    {
+      "id": "typo-en-sub-last",
+      "left": "Which storage?",
+      "right": "Which storagr?",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-en-sub-last"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-en-sub-mid",
+      "left": "Which storage?",
+      "right": "Which stotage?",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-en-sub-mid"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-en-2del",
+      "left": "Which storage?",
+      "right": "Which storg?",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-en-2del"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-en-2ins",
+      "left": "Which storage?",
+      "right": "Which storagess?",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-en-2ins"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-en-del-1",
+      "left": "Which storage?",
+      "right": "Which storag?",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-en-del-1"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-en-ins-1",
+      "left": "Which storage?",
+      "right": "Which storages?",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-en-ins-1"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-en-long-sub",
+      "left": "Which database should I use?",
+      "right": "Which databese should I use?",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-en-long-sub"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-zh-1",
+      "left": "数据库用哪个？",
+      "right": "数据库用哪各？",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-zh-1"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-zh-2",
+      "left": "数据库用哪个？",
+      "right": "数库库用哪个？",
+      "label": "不应带",
+      "reason": "字面相似度低于 0.8，基线也不带。不放宽整句门槛，避免把不同题配上。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-zh-2"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "typo-ja-1",
+      "left": "どこに保存しますか",
+      "right": "どこに保存しまか",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-ja-1"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "typo-ja-2",
+      "left": "データベースに保存しますか",
+      "right": "データベースに保存しまますか",
+      "label": "应带",
+      "reason": "错别字或漏字，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:typo-ja-2"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "punct-en",
+      "left": "Which storage?",
+      "right": "Which storage!",
+      "label": "应带",
+      "reason": "只换标点，归一化后相同。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:punct-en"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "punct-zh",
+      "left": "数据库用哪个？",
+      "right": "数据库用哪个。",
+      "label": "应带",
+      "reason": "只换标点，归一化后相同。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:punct-zh"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "punct-quote",
+      "left": "「保存？」",
+      "right": "“保存?”",
+      "label": "应带",
+      "reason": "只换标点，归一化后相同。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:punct-quote"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "punct-ellipsis",
+      "left": "Which storage?",
+      "right": "Which storage...?",
+      "label": "应带",
+      "reason": "只换标点，归一化后相同。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:punct-ellipsis"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "order-en-1",
+      "left": "Which storage should I use?",
+      "right": "Which storage should I use?",
+      "label": "应带",
+      "reason": "语序或人称微调，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:order-en-1"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "order-en-2",
+      "left": "Which storage should I use?",
+      "right": "Which storage I should use?",
+      "label": "应带",
+      "reason": "语序或人称微调，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:order-en-2"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "order-en-3",
+      "left": "Where should I save the data?",
+      "right": "Where should the data be saved?",
+      "label": "应带",
+      "reason": "语序或人称微调，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:order-en-3"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "order-en-4",
+      "left": "Should I deploy to production now?",
+      "right": "Should I deploy now to production?",
+      "label": "应带",
+      "reason": "语序或人称微调，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:order-en-4"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "order-en-5",
+      "left": "Which storage do we use?",
+      "right": "Which storage do we use?",
+      "label": "应带",
+      "reason": "语序或人称微调，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:order-en-5"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "order-en-6",
+      "left": "Which storage should we use?",
+      "right": "Which storage should I use?",
+      "label": "应带",
+      "reason": "语序或人称微调，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:order-en-6"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "order-zh-1",
+      "left": "数据库放哪里？",
+      "right": "哪里放数据库？",
+      "label": "不应带",
+      "reason": "字面相似度低于 0.8，基线也不带。不放宽整句门槛，避免把不同题配上。",
+      "source": "compare",
+      "sources": [
+        "compare:order-zh-1"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "order-zh-2",
+      "left": "今天晚上发布？",
+      "right": "今晚发布？",
+      "label": "不应带",
+      "reason": "字面相似度低于 0.8，基线也不带。不放宽整句门槛，避免把不同题配上。",
+      "source": "compare",
+      "sources": [
+        "compare:order-zh-2"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "order-ja-1",
+      "left": "データベースに今日保存しますか",
+      "right": "今日データベースに保存しますか",
+      "label": "应带",
+      "reason": "语序或人称微调，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:order-ja-1"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-en-the",
+      "left": "Deploy to production now?",
+      "right": "Deploy to the production now?",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-en-the"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-en-the2",
+      "left": "Which is the right storage?",
+      "right": "Which is right storage?",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-en-the2"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-en-then",
+      "left": "Which storage should I use?",
+      "right": "Which storage should I use then?",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-en-then"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-en-now",
+      "left": "Which storage?",
+      "right": "Which storage now?",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-en-now",
+        "probe:OK-storage-now"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-en-fordb",
+      "left": "Which storage?",
+      "right": "Which storage for DB?",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-en-fordb"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-en-short-word",
+      "left": "Which storage?",
+      "right": "Which storage exactly?",
+      "label": "不应带",
+      "reason": "字面相似度低于 0.8，基线也不带。不放宽整句门槛，避免把不同题配上。",
+      "source": "compare",
+      "sources": [
+        "compare:add-en-short-word"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "add-en-pls",
+      "left": "Which storage?",
+      "right": "Which storage please?",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-en-pls"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "add-zh-hao",
+      "left": "数据库用哪个？",
+      "right": "数据库用哪个好？",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-zh-hao"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-zh-ne",
+      "left": "数据库用哪个？",
+      "right": "数据库用哪个呢？",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-zh-ne"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-zh-laicun",
+      "left": "数据库用哪个？",
+      "right": "数据库用哪个来存？",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-zh-laicun"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-zh-de",
+      "left": "数据库的端口？",
+      "right": "数据库端口？",
+      "label": "不应带",
+      "reason": "字面相似度低于 0.8，基线也不带。不放宽整句门槛，避免把不同题配上。",
+      "source": "compare",
+      "sources": [
+        "compare:add-zh-de"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "add-zh-nali",
+      "left": "数据库放哪？",
+      "right": "数据库放哪里？",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-zh-nali"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-zh-ma",
+      "left": "今天晚上发布？",
+      "right": "今天晚上发布吗？",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-zh-ma"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-ja-ne",
+      "left": "どこに保存しますか",
+      "right": "どこに保存しますかね",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-ja-ne"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-ja-ka",
+      "left": "どこに保存する？",
+      "right": "どこに保存するか？",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-ja-ka"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "add-ja-yo",
+      "left": "どこに保存しますか",
+      "right": "どこに保存しますかよ",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:add-ja-yo"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "small-zh-1",
+      "left": "数据库用哪个？",
+      "right": "数据库用哪一个？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-zh-1"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "small-zh-2",
+      "left": "用这个？",
+      "right": "用这一个？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-zh-2"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "small-zh-3",
+      "left": "用那个？",
+      "right": "用那一个？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-zh-3"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "small-en-please",
+      "left": "Which storage?",
+      "right": "Which storage, please?",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-en-please"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "small-en-whichone",
+      "left": "Which should I pick?",
+      "right": "Which one should I pick?",
+      "label": "应带",
+      "reason": "正常重说，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-en-whichone"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "small-ja-masu",
+      "left": "どこに保存？",
+      "right": "どこに保存しますか",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-ja-masu",
+        "probe:OK-small"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "small-ja-suru",
+      "left": "どこに保存する？",
+      "right": "どこに保存しますか",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-ja-suru"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "small-ja-desu",
+      "left": "どこですか",
+      "right": "どこ",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-ja-desu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "small-ja-godan",
+      "left": "行く？",
+      "right": "行きますか",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-ja-godan"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "small-ja-ichidan",
+      "left": "食べる？",
+      "right": "食べますか",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:small-ja-ichidan"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fix-en-neg",
+      "left": "Deploy now?",
+      "right": "Don't deploy now?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fix-en-neg",
+        "probe:SANITY-neg"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "fix-en-qual",
+      "left": "Deploy now?",
+      "right": "Deploy later?",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fix-en-qual"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fix-zh-neg",
+      "left": "生产环境数据库用哪一个？",
+      "right": "生产环境数据库不用哪一个？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fix-zh-neg"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "fix-zh-qual",
+      "left": "数据库用哪个？",
+      "right": "数据库用哪个版本？",
+      "label": "不应带",
+      "reason": "版本词或限定词不同（含「版」、旧／新）。基线会误带，新版不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fix-zh-qual"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "fix-zh-day",
+      "left": "今天晚上发布？",
+      "right": "明天晚上发布？",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fix-zh-day"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "fix-ja-day",
+      "left": "今夜保存？",
+      "right": "明朝保存？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fix-ja-day"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fix-ja-neg",
+      "left": "データベースに保存しますか",
+      "right": "データベースに保存しませんか",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fix-ja-neg"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "neg-en-shant",
+      "left": "Deploy now?",
+      "right": "Shan't deploy now?",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-en-shant"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-en-neednt",
+      "left": "I need to deploy?",
+      "right": "Needn't I deploy?",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-en-neednt"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-en-cant-ok",
+      "left": "Can I deploy?",
+      "right": "Can't I deploy?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-en-cant-ok"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "neg-en-do-not",
+      "left": "Do not deploy?",
+      "right": "Don't deploy?",
+      "label": "应带",
+      "reason": "正常重说，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-en-do-not"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "neg-ja-zu",
+      "left": "保存する？",
+      "right": "保存せず？",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-ja-zu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-ja-nu",
+      "left": "知る？",
+      "right": "知らぬ？",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-ja-nu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-ja-na",
+      "left": "保存する？",
+      "right": "保存するな",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-ja-na",
+        "probe:TEST-na"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "neg-ja-mai",
+      "left": "保存する？",
+      "right": "保存するまい",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-ja-mai"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-ja-nai-kanji",
+      "left": "問題ある？",
+      "right": "問題無い？",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-ja-nai-kanji"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-zh-trad-mei",
+      "left": "有沒有問題？",
+      "right": "有問題？",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-zh-trad-mei"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-zh-trad-wu",
+      "left": "無法保存？",
+      "right": "可以保存？",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-zh-trad-wu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-zh-bu-word",
+      "left": "未来？",
+      "right": "将来？",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-zh-bu-word"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "neg-en-incidental",
+      "left": "Which note?",
+      "right": "Which not?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "compare",
+      "sources": [
+        "compare:neg-en-incidental"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "fold-ja-desu-vs-masu",
+      "left": "保存ですか",
+      "right": "保存しますか",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-desu-vs-masu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-honban",
+      "left": "本番ですか",
+      "right": "本番しますか",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-honban"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-masu-vs-kiku",
+      "left": "聞きますか",
+      "right": "聞く？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-masu-vs-kiku"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-kimasu",
+      "left": "きますか",
+      "right": "きる？",
+      "label": "已知会误配",
+      "reason": "平假名きます的普通形候选是きる（着る，也可能读成切る），和来る的くる不同。去掉单字加る会漏掉見ます↔見る。基线不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-kimasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-kuru",
+      "left": "来ますか",
+      "right": "くる？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-kuru"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-dekimasu",
+      "left": "できますか",
+      "right": "できる？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-dekimasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-orimasu",
+      "left": "降りますか",
+      "right": "降る？",
+      "label": "已知会误配",
+      "reason": "降ります同时是降る（下雨）和降りる（下车）的礼貌形。这一读法本身没错，但和另一读法拆不开，拦住会伤正常重说。基线不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-orimasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-orimasu2",
+      "left": "降りますか",
+      "right": "降りる？",
+      "label": "已知会误配",
+      "reason": "降ります的另一合法普通形（下车）。降る和降りる彼此不配。拦住会伤这一读法的正常重说。基线不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-orimasu2"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-karimasu",
+      "left": "借りますか",
+      "right": "借りる？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-karimasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-karimasu2",
+      "left": "借りますか",
+      "right": "借る？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-karimasu2"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-arimasu",
+      "left": "ありますか",
+      "right": "ある？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-arimasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-imasu",
+      "left": "いますか",
+      "right": "いる？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-imasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-mimasu",
+      "left": "見ますか",
+      "right": "見る？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-mimasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-shimasu",
+      "left": "何をしますか",
+      "right": "何する？",
+      "label": "不应带",
+      "reason": "折叠对不上，或说法差过大。基线也不带。不放宽整句门槛。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-shimasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-shimasu2",
+      "left": "何をしますか",
+      "right": "何？",
+      "label": "不应带",
+      "reason": "折叠对不上，或说法差过大。基线也不带。不放宽整句门槛。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-shimasu2"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-shimasu3",
+      "left": "何をしますか",
+      "right": "何をする？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-shimasu3"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-gozaimasu",
+      "left": "どこですか",
+      "right": "どこでございますか",
+      "label": "不应带",
+      "reason": "折叠对不上，或说法差过大。基线也不带。不放宽整句门槛。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-gozaimasu"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-masenka",
+      "left": "保存しませんか",
+      "right": "保存しますか",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-masenka"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-mashita",
+      "left": "保存しましたか",
+      "right": "保存？",
+      "label": "不应带",
+      "reason": "折叠对不上，或说法差过大。基线也不带。不放宽整句门槛。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-mashita"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-mashita2",
+      "left": "保存しましたか",
+      "right": "保存しましたか",
+      "label": "应带",
+      "reason": "正常重说，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-mashita2"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "fold-ja-desuka",
+      "left": "保存ですか",
+      "right": "保存？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-desuka"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-ja-aride",
+      "left": "どこですか",
+      "right": "どこです",
+      "label": "应带",
+      "reason": "正常重说，意思没变。基线能带，新版仍带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-ja-aride"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "fold-en-whichones",
+      "left": "Which ones?",
+      "right": "Which?",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-en-whichones"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-zh-yige",
+      "left": "用哪个？",
+      "right": "用一个？",
+      "label": "不应带",
+      "reason": "折叠对不上，或说法差过大。基线也不带。不放宽整句门槛。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-zh-yige"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-zh-zhege",
+      "left": "这个？",
+      "right": "这一个？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-zh-zhege"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "fold-zh-nage",
+      "left": "那个？",
+      "right": "那一个？",
+      "label": "应带",
+      "reason": "只多小词，或同一动词的礼貌形／普通形／裸形，意思没变。基线因没有折叠而不带。",
+      "source": "compare",
+      "sources": [
+        "compare:fold-zh-nage"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-zh-readonly",
+      "left": "只读打开这个文件？",
+      "right": "读写打开这个文件？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-readonly"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-zh-primary",
+      "left": "用主库？",
+      "right": "用从库？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-primary"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-zh-all-part",
+      "left": "全部发布到生产环境吗？",
+      "right": "部分发布到生产环境吗？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-all-part"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-zh-different",
+      "left": "用不同的数据库？",
+      "right": "用数据库？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-different"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-zh-other-port",
+      "left": "用别的端口？",
+      "right": "用这个端口？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-other-port"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-zh-old-new-ver",
+      "left": "旧版本可以发布吗？",
+      "right": "新版本可以发布吗？",
+      "label": "不应带",
+      "reason": "版本词或限定词不同（含「版」、旧／新）。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-old-new-ver"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "Q-zh-beta-stable",
+      "left": "测试版要部署吗？",
+      "right": "正式版要部署吗？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-beta-stable"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-zh-only-save",
+      "left": "只保存配置？",
+      "right": "保存配置？",
+      "label": "不应带",
+      "reason": "版本词或限定词不同（含「版」、旧／新）。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-only-save"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "Q-zh-prev-next",
+      "left": "用前一个配置？",
+      "right": "用后一个配置？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-prev-next"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-en-staging-prod",
+      "left": "Deploy to staging now?",
+      "right": "Deploy to production now?",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-en-staging-prod"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "Q-zh-internal",
+      "left": "走内网访问？",
+      "right": "走外网访问？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:Q-zh-internal"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "O-zh-db-cache",
+      "left": "保存到数据库？",
+      "right": "保存到缓存？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:O-zh-db-cache"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "O-zh-prod-test",
+      "left": "部署到生产环境？",
+      "right": "部署到测试环境？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:O-zh-prod-test"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "O-zh-user-file",
+      "left": "删除这个用户？",
+      "right": "删除这个文件？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:O-zh-user-file"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "O-en-storage-region",
+      "left": "Which storage should I use?",
+      "right": "Which region should I use?",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:O-en-storage-region"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "O-zh-user-sys",
+      "left": "读取用户的配置？",
+      "right": "读取系统的配置？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:O-zh-user-sys"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "O-zh-local-remote",
+      "left": "备份到本地磁盘？",
+      "right": "备份到远程磁盘？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:O-zh-local-remote"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "O-zh-name-pass",
+      "left": "用户名填什么？",
+      "right": "密码填什么？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:O-zh-name-pass"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "O-en-file-dir",
+      "left": "Save the file?",
+      "right": "Save the directory?",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:O-en-file-dir"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "V-zh-save-del",
+      "left": "保存这个配置？",
+      "right": "删除这个配置？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:V-zh-save-del"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "V-zh-read-write",
+      "left": "读取日志吗？",
+      "right": "写入日志吗？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:V-zh-read-write"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "V-zh-on-off",
+      "left": "开启缓存？",
+      "right": "关闭缓存？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:V-zh-on-off"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "V-en-deploy-rollback",
+      "left": "Deploy the release now?",
+      "right": "Roll back the release now?",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:V-en-deploy-rollback"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "V-zh-create-wipe",
+      "left": "创建这张表？",
+      "right": "清空这张表？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:V-zh-create-wipe"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "V-zh-open-close",
+      "left": "打开这个端口？",
+      "right": "关掉这个端口？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:V-zh-open-close"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "V-zh-add-cut",
+      "left": "增加超时时间？",
+      "right": "减少超时时间？",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:V-zh-add-cut"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "V-ja-save-del",
+      "left": "この設定を保存しますか",
+      "right": "この設定を削除しますか",
+      "label": "不应带",
+      "reason": "换了对象或动词，是不同题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:V-ja-save-del"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "N-zh-buguolv",
+      "left": "过滤这些日志吗？",
+      "right": "不过滤这些日志吗？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-zh-buguolv"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-zh-jinzhi",
+      "left": "发布这个版本？",
+      "right": "禁止发布这个版本？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-zh-jinzhi"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-zh-wuyi",
+      "left": "发布这个版本吗？",
+      "right": "无意发布这个版本吗？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-zh-wuyi"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-zh-buzhi",
+      "left": "保存数据库吗？",
+      "right": "不只保存数据库吗？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-zh-buzhi"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-zh-buyong",
+      "left": "要保存吗？",
+      "right": "不要保存吗？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-zh-buyong"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-en-do-not",
+      "left": "Deploy the service?",
+      "right": "Do not deploy the service?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-en-do-not"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-zh-yanjin",
+      "left": "严禁发布到生产？",
+      "right": "发布到生产？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-zh-yanjin"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-zh-wuchang",
+      "left": "无偿使用这个功能吗？",
+      "right": "使用这个功能吗？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-zh-wuchang"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-zh-bie-de",
+      "left": "别的数据库用哪个？",
+      "right": "数据库用哪个？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-zh-bie-de"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "N-ja-ikenai",
+      "left": "保存する？",
+      "right": "保存してはいけない？",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-ja-ikenai"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "N-en-port-no",
+      "left": "Use port no. 80?",
+      "right": "Use port 80?",
+      "label": "不应带",
+      "reason": "否定不同，或です与します不是同一题。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:N-en-port-no"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "D-zh-di-yi-er",
+      "left": "用第一台服务器？",
+      "right": "用第二台服务器？",
+      "label": "不应带",
+      "reason": "数字不同，或字面不够近。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:D-zh-di-yi-er"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "D-zh-liang-san",
+      "left": "留两份备份？",
+      "right": "留三份备份？",
+      "label": "不应带",
+      "reason": "数字不同，或字面不够近。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:D-zh-liang-san"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "D-en-eighty",
+      "left": "Port eighty?",
+      "right": "Port ninety?",
+      "label": "不应带",
+      "reason": "数字不同，或字面不够近。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:D-en-eighty"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "D-zh-digit-ctrl",
+      "left": "用第1个？",
+      "right": "用第2个？",
+      "label": "不应带",
+      "reason": "数字不同，或字面不够近。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:D-zh-digit-ctrl"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "D-zh-80-90",
+      "left": "八十个连接？",
+      "right": "九十个连接？",
+      "label": "不应带",
+      "reason": "数字不同，或字面不够近。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:D-zh-80-90"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "D-zh-one-two-word",
+      "left": "留一份备份？",
+      "right": "留两份备份？",
+      "label": "不应带",
+      "reason": "数字不同，或字面不够近。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:D-zh-one-two-word"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "D-en-one-two",
+      "left": "Keep one copy?",
+      "right": "Keep two copies?",
+      "label": "不应带",
+      "reason": "数字不同，或字面不够近。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:D-en-one-two"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "T-zh-am-pm",
+      "left": "上午发布到生产环境？",
+      "right": "下午发布到生产环境？",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-zh-am-pm"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-ja-next-last-week",
+      "left": "来週このビルドをリリースしますか",
+      "right": "先週このビルドをリリースしますか",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-ja-next-last-week"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-en-next-last-week",
+      "left": "Deploy the release next week?",
+      "right": "Deploy the release last week?",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-en-next-last-week"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-zh-now-tomorrow",
+      "left": "现在发布到生产环境吗？",
+      "right": "明天发布到生产环境吗？",
+      "label": "不应带",
+      "reason": "时间不同。字面低于 0.8 或被时间守卫拦住。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-zh-now-tomorrow"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "T-zh-add-tomorrow",
+      "left": "部署到生产环境吗？",
+      "right": "明天部署到生产环境吗？",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-zh-add-tomorrow"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-en-add-tomorrow",
+      "left": "Deploy to production?",
+      "right": "Deploy to production tomorrow?",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-en-add-tomorrow"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-ja-add-tonight",
+      "left": "保存しますか",
+      "right": "今夜保存しますか",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-ja-add-tonight"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-zh-morning-night",
+      "left": "早上备份数据库吗？",
+      "right": "晚上备份数据库吗？",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-zh-morning-night"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-ja-am-pm",
+      "left": "午前にこの設定を保存しますか",
+      "right": "午後にこの設定を保存しますか",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-ja-am-pm"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-en-today-tomorrow",
+      "left": "Release the build today?",
+      "right": "Release the build tomorrow?",
+      "label": "不应带",
+      "reason": "时间不同。字面低于 0.8 或被时间守卫拦住。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-en-today-tomorrow"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "T-zh-fri",
+      "left": "下周五发布到生产环境吗？",
+      "right": "上周五发布到生产环境吗？",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-zh-fri"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "T-en-friday",
+      "left": "Deploy next Friday?",
+      "right": "Deploy this Friday?",
+      "label": "不应带",
+      "reason": "时间不同。字面低于 0.8 或被时间守卫拦住。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-en-friday"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "T-zh-just-later",
+      "left": "刚才保存了吗？",
+      "right": "稍后保存吗？",
+      "label": "不应带",
+      "reason": "时间不同。字面低于 0.8 或被时间守卫拦住。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-zh-just-later"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "T-ja-week",
+      "left": "今週リリースしますか",
+      "right": "来週リリースしますか",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:T-ja-week"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "R-zh-ban",
+      "left": "数据库用哪个？",
+      "right": "数据库用哪个版？",
+      "label": "不应带",
+      "reason": "版本词或限定词不同（含「版」、旧／新）。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:R-zh-ban"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "R-en-digit",
+      "left": "Ship version 2?",
+      "right": "Ship version 3?",
+      "label": "不应带",
+      "reason": "版本词或限定词不同（含「版」、旧／新）。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:R-en-digit"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "R-zh-old-new-ban",
+      "left": "用旧版配置？",
+      "right": "用新版配置？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:R-zh-old-new-ban"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "R-en-beta",
+      "left": "Ship the beta?",
+      "right": "Ship the stable build?",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:R-en-beta"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "R-ja-ban",
+      "left": "どのバージョン？",
+      "right": "どの版？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe",
+      "sources": [
+        "probe:R-ja-ban"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "TEST-shant",
+      "left": "Should we deploy to production now?",
+      "right": "Shan't we deploy to production now?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-shant"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-neednt",
+      "left": "We need to deploy the release now?",
+      "right": "We needn't deploy the release now?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-neednt"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-mightnt",
+      "left": "We might deploy now?",
+      "right": "We mightn't deploy now?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-mightnt"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-zh-digit",
+      "left": "端口用 8080？",
+      "right": "端口用 8081？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-zh-digit"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-en-digit",
+      "left": "Port 80?",
+      "right": "Port 81?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-en-digit"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-ja-digit",
+      "left": "ポート8080？",
+      "right": "ポート8081？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-ja-digit"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-at",
+      "left": "Deploy at 9?",
+      "right": "Deploy at 8?",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-at"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-zu",
+      "left": "データベースに保存する？",
+      "right": "データベースに保存せず？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-zu"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-mai",
+      "left": "明日データベースに保存する？",
+      "right": "明日データベースに保存するまい？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-mai"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-nu",
+      "left": "この設定のことを知る？",
+      "right": "この設定のことを知らぬ？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-nu"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "TEST-trad",
+      "left": "這個檔案有沒有保存的問題？",
+      "right": "這個檔案有保存的問題？",
+      "label": "不应带",
+      "reason": "加了否定或否定写法不同，是不同题。基线会误带，新版不带。",
+      "source": "probe",
+      "sources": [
+        "probe:TEST-trad"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "OK-kanarazu",
+      "left": "データベースに保存しますか",
+      "right": "データベースに必ず保存しますか",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "probe",
+      "sources": [
+        "probe:OK-kanarazu"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "OK-kana",
+      "left": "データベースに保存しますか",
+      "right": "データベースに保存しますかな",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "probe",
+      "sources": [
+        "probe:OK-kana"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "OK-hitsuyou",
+      "left": "この設定は必要？",
+      "right": "この設定は必要な？",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "probe",
+      "sources": [
+        "probe:OK-hitsuyou"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "OK-zutto",
+      "left": "この設定を保存しますか",
+      "right": "この設定をずっと保存しますか",
+      "label": "不应带",
+      "reason": "短句相似度低于 0.8，基线也不带。对应的长句或真正的小词重说仍然会带。不放宽整句门槛。",
+      "source": "probe",
+      "sources": [
+        "probe:OK-zutto"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "OK-sukunaku",
+      "left": "保存しますか",
+      "right": "少なくとも保存しますか",
+      "label": "不应带",
+      "reason": "短句相似度低于 0.8，基线也不带。对应的长句或真正的小词重说仍然会带。不放宽整句门槛。",
+      "source": "probe",
+      "sources": [
+        "probe:OK-sukunaku"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "OK-bushi",
+      "left": "不时发布更新吗？",
+      "right": "发布更新吗？",
+      "label": "应带",
+      "reason": "只多语气词或说明小词，意思没变。基线能带，新版仍带。",
+      "source": "probe",
+      "sources": [
+        "probe:OK-bushi"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "OK-bujin",
+      "left": "不禁想发布吗？",
+      "right": "想发布吗？",
+      "label": "不应带",
+      "reason": "短句相似度低于 0.8，基线也不带。对应的长句或真正的小词重说仍然会带。不放宽整句门槛。",
+      "source": "probe",
+      "sources": [
+        "probe:OK-bujin"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "OK-mashita",
+      "left": "保存しましたか",
+      "right": "保存しますか",
+      "label": "不应带",
+      "reason": "短句相似度低于 0.8，基线也不带。对应的长句或真正的小词重说仍然会带。不放宽整句门槛。",
+      "source": "probe",
+      "sources": [
+        "probe:OK-mashita"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "both-today-tom",
+      "left": "Should we release this build to production today?",
+      "right": "Should we release this build to production tomorrow?",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe2",
+      "sources": [
+        "probe2:both-today-tom"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "both-zh",
+      "left": "今天把这个版本发布到生产环境吗？",
+      "right": "明天把这个版本发布到生产环境吗？",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe2",
+      "sources": [
+        "probe2:both-zh"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "both-ja",
+      "left": "今日このビルドを本番に出しますか",
+      "right": "明日このビルドを本番に出しますか",
+      "label": "不应带",
+      "reason": "时间词不同，或只在一边出现实义时间词。基线会误带，新版不带。",
+      "source": "probe2",
+      "sources": [
+        "probe2:both-ja"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "one-now-long",
+      "left": "Deploy this build to production?",
+      "right": "Deploy this build to production now?",
+      "label": "应带",
+      "reason": "now／かな／必要／ずっと不是否定或实义时间，意思没变。基线能带，新版仍带。",
+      "source": "probe2",
+      "sources": [
+        "probe2:one-now-long"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "zutto-long",
+      "left": "このデータベースの設定を保存しますか",
+      "right": "このデータベースの設定をずっと保存しますか",
+      "label": "应带",
+      "reason": "now／かな／必要／ずっと不是否定或实义时间，意思没变。基线能带，新版仍带。",
+      "source": "probe2",
+      "sources": [
+        "probe2:zutto-long"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "kana-short",
+      "left": "保存しますか",
+      "right": "保存しますかな",
+      "label": "应带",
+      "reason": "now／かな／必要／ずっと不是否定或实义时间，意思没变。基线能带，新版仍带。",
+      "source": "probe2",
+      "sources": [
+        "probe2:kana-short"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "na-adj-short",
+      "left": "必要？",
+      "right": "必要な？",
+      "label": "不应带",
+      "reason": "短句相似度低于 0.8，基线也不带。对应的长句或真正的小词重说仍然会带。不放宽整句门槛。",
+      "source": "probe2",
+      "sources": [
+        "probe2:na-adj-short"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "hoshii",
+      "left": "この設定が欲しい？",
+      "right": "この設定が欲しくない？",
+      "label": "不应带",
+      "reason": "意思变了，或字面相似度低于 0.8。基线也不带。",
+      "source": "probe2",
+      "sources": [
+        "probe2:hoshii"
+      ],
+      "baselineCarries": false
+    }
+  ]
+}

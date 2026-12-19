@@ -26,13 +26,15 @@ import { containsAnswerShape } from "./answer-text";
  *    1-based position). Text is compared after NFKC, lower-casing, and removing Unicode
  *    punctuation and whitespace; option order does not matter, but the letter-to-text map
  *    does. Answers are carried only when the stem also matches: a negation on one side only,
- *    different digits, a version word on one side only or a different time word on both sides
- *    never match. Otherwise the stems fold small words that add no meaning (Chinese 哪一个 /
- *    这一个 / 那一个, English please and which one, Japanese polite endings and する), keeping
- *    copula and verb stems apart; equal folded forms match, a single inserted, deleted or
- *    replaced Latin letter matches at `REPHRASE_STEM_SIMILARITY_MIN`, and the base
- *    character-bigram similarity at `REPHRASE_STEM_SIMILARITY_MIN` still carries an ordinary
- *    small reword. A question whose option texts are equal but whose stem is not is not
+ *    different digits, a version word on one side only, old versus new on a version word, a
+ *    real time word on one side only or a different time word, or a limiter (只 / 别的 / 不只 /
+ *    无偿) on one side only never match. English "now" is a filler, not a real time word, so
+ *    "Which storage?" still matches "Which storage now?". Otherwise the stems fold small words
+ *    that add no meaning (Chinese 哪一个 / 这一个 / 那一个, English please and which one,
+ *    Japanese polite endings and する, including 来ます → くる), keeping copula and verb stems
+ *    apart; equal folded forms match, a single inserted, deleted or replaced Latin letter
+ *    matches at `REPHRASE_STEM_SIMILARITY_MIN`, and the base character-bigram similarity at
+ *    `REPHRASE_STEM_SIMILARITY_MIN` still carries an ordinary small reword. A question whose option texts are equal but whose stem is not is not
  *    carried: the card says the earlier answers were not carried over and still offers the
  *    earlier wording. A number with neither the stem nor the option texts matching is a
  *    different question: nothing is carried and nothing is shown for it. Carrying by option
@@ -65,6 +67,8 @@ import { containsAnswerShape } from "./answer-text";
  * Known limits, on purpose:
  * - Matching is text, not meaning: a reworded stem together with reworded options does not
  *   carry, and a wrong carry is treated as worse than a miss.
+ * - きます ↔ きる and 降ります ↔ 降る / 降りる stay paired: the polite form is ambiguous and
+ *   dropping the plain-form candidate would miss 見ます ↔ 見る. Which ones? folds to Which.
  * - The request and the old question snapshot live in memory only; a plugin reload or page
  *   refresh loses the banner and the old wording. The carried answers themselves are saved as
  *   an ordinary draft, so they survive a reload.
@@ -192,9 +196,14 @@ const GODAN_PLAIN_ENDINGS: Readonly<Record<string, string>> = {
   い: "う", き: "く", ぎ: "ぐ", し: "す", じ: "ず", ち: "つ", ぢ: "づ",
   に: "ぬ", ひ: "ふ", び: "ぶ", ぴ: "ぷ", み: "む", り: "る",
 };
-const NEGATION_ENGLISH = /\b(?:not|no|never|none|nothing|nobody|nowhere|neither|nor|without|cannot|hardly|seldom|dont|doesnt|didnt|isnt|arent|wasnt|werent|wont|wouldnt|cant|couldnt|shouldnt|mustnt|havent|hasnt|hadnt|aint|shant|neednt|mightnt|oughtnt|darent)\b/;
-const NEGATION_CHINESE = /没有|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿|意)|無(?!論|線|限|數|償|意)|沒|没|未(?!来|來)|(?<![特区类分性个])别(?![的人处样])|(?<![特區類分性個])別(?![的人處樣])|勿|毋|莫|甭|不(?!错|錯|少|久|断|仅|过|管|论|同|只|光|止|如|但|料|幸|妨)/;
-const NEGATION_JAPANESE = /ない|ません|なく|ないで|なかった|無い|(?<![まは])ず(?!つ)|(?<!死)ぬ|まい(?:$|か|と|ぞ|よ)|な$/;
+// "no." is the abbreviation for number (port no. 80), not a negation. Other "no" words stay.
+const NEGATION_ENGLISH = /\b(?:not|no(?!\.)|never|none|nothing|nobody|nowhere|neither|nor|without|cannot|hardly|seldom|dont|doesnt|didnt|isnt|arent|wasnt|werent|wont|wouldnt|cant|couldnt|shouldnt|mustnt|havent|hasnt|hadnt|aint|shant|neednt|mightnt|oughtnt|darent)\b/;
+// 不过滤 / 禁止 / 严禁 / 无意 are negations. 不过 (however), 不时 (occasionally) and 不禁 are not.
+// 无 still skips 无论 / 无线 / 无限 / 无数 / 无偿; 无偿 is a limiter, handled separately.
+const NEGATION_CHINESE = /禁止|嚴禁|严禁|没有|沒用|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿)|無(?!論|線|限|數|償)|沒|没|未(?!来|來)|(?<![特区类分性个])别(?![的人处样])|(?<![特區類分性個])別(?![的人處樣])|勿|毋|莫|甭|不(?!错|錯|少|久|断|仅|过(?!滤)|管|论|同|只|光|止|如|但|料|幸|妨|时|時|禁)/;
+// Sentence-final な is the prohibition only after a verb dictionary ending (するな), never かな or a
+// na-adjective (必要な). 必ず / ずっと / まず / はず / ずつ are not the negative ず. 少なくとも is not なく.
+const NEGATION_JAPANESE = /(?<!少)なく|ない(?!し)|ません|ないで|なかった|無い|(?<![まは必])ず(?![つっ])|(?<!死)ぬ|まい(?:$|か|と|ぞ|よ)|(?<=[るうくぐすつぬぶむ])な$/;
 
 /** True when the stem carries a negation word; a stem without one is a different question. */
 function hasRephraseNegation(text: string): boolean {
@@ -245,6 +254,11 @@ function rephraseStemForms(text: string): StemForm[] {
         if (plain) add("verb", `${base.slice(0, -1)}${plain}`);
       }
       add("verb", `${base}る`);
+      // 来ます is くる, not the one-character る fallback (that one pairs きます with きる).
+      if (base === "来" || base === "來") {
+        add("verb", "く");
+        add("verb", "くる");
+      }
     } else {
       add("copula", base);
     }
@@ -288,35 +302,75 @@ function rephraseDigits(text: string): string {
   return (text.normalize("NFKC").toLowerCase().match(/\d+/g) ?? []).join(",");
 }
 
-const VERSION_WORD = /版本|バージョン/;
+const VERSION_WORD = /バージョン|(?<!出)版/;
 
-function hasVersionWord(text: string): boolean {
+function rephraseVersionInfo(text: string): { present: boolean; flavor: string } {
   const lowered = text.normalize("NFKC").toLowerCase();
-  if (VERSION_WORD.test(normalizeRephraseText(lowered))) return true;
-  return lowered.split(/[^a-z0-9]+/).some(token => token === "version" || token === "versions");
+  const normalized = normalizeRephraseText(lowered);
+  const present = VERSION_WORD.test(normalized)
+    || lowered.split(/[^a-z0-9]+/).some(token => token === "version" || token === "versions");
+  if (!present) return { present: false, flavor: "" };
+  const flavors = new Set<string>();
+  if (/[旧舊老](?=バージョン|版)/.test(normalized) || /\bold(?=\s+versions?\b)/.test(lowered)) flavors.add("old");
+  if (/新(?=バージョン|版)/.test(normalized) || /\bnew(?=\s+versions?\b)/.test(lowered)) flavors.add("new");
+  return { present: true, flavor: [...flavors].sort().join(",") };
 }
 
+function versionDiffers(left: string, right: string): boolean {
+  const a = rephraseVersionInfo(left);
+  const b = rephraseVersionInfo(right);
+  return a.present !== b.present || (a.present && a.flavor !== b.flavor);
+}
+
+// Longest phrase first. English "now" is intentionally absent: it is a filler
+// ("Which storage now?"), not a time that changes the question.
 const TIME_WORDS_CJK: ReadonlyArray<readonly [string, string]> = [
   ["今天晚上", "tonight"], ["明天晚上", "tomorrow"], ["昨天晚上", "yesterday"],
+  ["下周五", "next-friday"], ["上周五", "last-friday"], ["下週五", "next-friday"], ["上週五", "last-friday"],
   ["今天", "today"], ["今日", "today"], ["本日", "today"],
   ["明天", "tomorrow"], ["明日", "tomorrow"], ["翌日", "tomorrow"],
   ["昨天", "yesterday"], ["昨日", "yesterday"],
   ["今晚", "tonight"], ["今夜", "tonight"], ["今晩", "tonight"],
   ["明晚", "tomorrow"], ["明朝", "tomorrow"],
+  ["上午", "am"], ["下午", "pm"], ["午前", "am"], ["午後", "pm"],
+  ["早上", "morning"], ["早晨", "morning"], ["晚上", "evening"],
+  ["今週", "this-week"], ["来週", "next-week"], ["来周", "next-week"], ["先週", "last-week"],
+  ["上周", "last-week"], ["上週", "last-week"], ["下周", "next-week"], ["下週", "next-week"],
+  ["刚才", "just-now"], ["剛才", "just-now"], ["稍后", "later"], ["稍後", "later"],
+  ["现在", "present"], ["現在", "present"],
   ["きょう", "today"], ["あした", "tomorrow"], ["あす", "tomorrow"], ["こんや", "tonight"],
+  ["こんしゅう", "this-week"], ["らいしゅう", "next-week"], ["せんしゅう", "last-week"],
 ];
-const TIME_WORDS_ENGLISH = new Set([
-  "now", "later", "today", "tonight", "tomorrow", "yesterday",
-  "morning", "evening", "night", "daily", "nightly", "weekly", "monthly", "weekend",
-]);
+const TIME_WORDS_CJK_SORTED = [...TIME_WORDS_CJK].sort((a, b) => b[0].length - a[0].length);
+const ENGLISH_TIME_PHRASES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\bnext\s+friday\b/g, "next-friday"],
+  [/\blast\s+friday\b/g, "last-friday"],
+  [/\bthis\s+friday\b/g, "this-friday"],
+  [/\bnext\s+week\b/g, "next-week"],
+  [/\blast\s+week\b/g, "last-week"],
+  [/\bthis\s+week\b/g, "this-week"],
+];
+const ENGLISH_TIME_TOKENS: Readonly<Record<string, string>> = {
+  today: "today", tonight: "tonight", tomorrow: "tomorrow", yesterday: "yesterday",
+  morning: "morning", evening: "evening", night: "night", later: "later",
+  daily: "daily", nightly: "nightly", weekly: "weekly", monthly: "monthly", weekend: "weekend",
+};
 
 function rephraseTimeGroups(text: string): Set<string> {
   const lowered = text.normalize("NFKC").toLowerCase();
   const groups = new Set<string>();
+  let english = lowered;
+  for (const [pattern, group] of ENGLISH_TIME_PHRASES) {
+    pattern.lastIndex = 0;
+    english = english.replace(pattern, () => {
+      groups.add(group);
+      return " ";
+    });
+  }
   const normalized = normalizeRephraseText(lowered);
   for (let index = 0; index < normalized.length;) {
     let matched = false;
-    for (const [word, group] of TIME_WORDS_CJK) {
+    for (const [word, group] of TIME_WORDS_CJK_SORTED) {
       if (!normalized.startsWith(word, index)) continue;
       groups.add(group);
       index += word.length;
@@ -325,25 +379,42 @@ function rephraseTimeGroups(text: string): Set<string> {
     }
     if (!matched) index += 1;
   }
-  for (const token of lowered.split(/[^a-z0-9]+/)) {
-    if (TIME_WORDS_ENGLISH.has(token)) groups.add(token);
+  for (const token of english.split(/[^a-z0-9]+/)) {
+    const group = ENGLISH_TIME_TOKENS[token];
+    if (group) groups.add(group);
   }
   return groups;
 }
 
+function timeGroupsDiffer(left: string, right: string): boolean {
+  const a = rephraseTimeGroups(left);
+  const b = rephraseTimeGroups(right);
+  if (a.size !== b.size) return true;
+  for (const group of a) if (!b.has(group)) return true;
+  return false;
+}
+
+/** 只 / 别的 / 不只 / 无偿 change the question. 只是 ("just") does not. */
+function rephraseLimiterKey(text: string): string {
+  const normalized = normalizeRephraseText(text);
+  const keys: string[] = [];
+  const withoutZhiShi = normalized.replace(/只是/g, "");
+  if (withoutZhiShi.includes("不只")) keys.push("不只");
+  if (withoutZhiShi.includes("只")) keys.push("只");
+  if (normalized.includes("别的") || normalized.includes("別的")) keys.push("别的");
+  if (normalized.includes("无偿") || normalized.includes("無償")) keys.push("无偿");
+  return keys.sort().join(",");
+}
+
 /**
- * A version word on one side only, or a different time word on both sides, changes what the
- * question asks. A time word added to a question that had none is left to the similarity
- * fallback (Which storage? / Which storage now?).
+ * A version word on one side only, old versus new on a version word, a real time word on
+ * one side only or a different time on the two sides, or a limiter on one side only, is a
+ * different question. English "now" is not a real time word.
  */
 function rephraseQualifiersDiffer(left: string, right: string): boolean {
-  if (hasVersionWord(left) !== hasVersionWord(right)) return true;
-  const leftTimes = rephraseTimeGroups(left);
-  const rightTimes = rephraseTimeGroups(right);
-  if (!leftTimes.size || !rightTimes.size) return false;
-  for (const group of leftTimes) if (!rightTimes.has(group)) return true;
-  for (const group of rightTimes) if (!leftTimes.has(group)) return true;
-  return false;
+  if (versionDiffers(left, right)) return true;
+  if (timeGroupsDiffer(left, right)) return true;
+  return rephraseLimiterKey(left) !== rephraseLimiterKey(right);
 }
 
 /**
