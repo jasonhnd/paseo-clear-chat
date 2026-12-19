@@ -108,11 +108,11 @@ export function registerHistoryHandlers(
       // report is only a list of ids: the directory read verifies each with the host's
       // exact-id timeline read, and only the accepted rows are cached for the background pass.
       const rawReport = input?.projectlessAgents;
-      const { conversations, directoryPartial, verifiedProjectless } = await listHistoryConversations(context.paseo, {
+      const { conversations, directoryPartial, verifiedProjectless, rejectedProjectlessIds } = await listHistoryConversations(context.paseo, {
         projectlessAgents: normalizeProjectlessAgents(rawReport),
       });
       await rememberProjectlessAgents(rawReport, {
-        home: options.home, now, verified: verifiedProjectless ?? [],
+        home: options.home, now, verified: verifiedProjectless ?? [], rejectedIds: rejectedProjectlessIds,
       });
       const fast = readHistoryData({ conversations, root: options.root, timeZone: input.timeZone });
       // A partial directory has not seen every conversation; the sessions it did not see
@@ -160,11 +160,11 @@ export function registerHistoryHandlers(
       requireCompleteRegistration(registration);
       rememberPaseo(context.paseo);
       const rawReport = input?.projectlessAgents;
-      const { conversations, directoryPartial, verifiedProjectless } = await listHistoryConversations(context.paseo, {
+      const { conversations, directoryPartial, verifiedProjectless, rejectedProjectlessIds } = await listHistoryConversations(context.paseo, {
         projectlessAgents: normalizeProjectlessAgents(rawReport),
       });
       await rememberProjectlessAgents(rawReport, {
-        home: options.home, now, verified: verifiedProjectless ?? [],
+        home: options.home, now, verified: verifiedProjectless ?? [], rejectedIds: rejectedProjectlessIds,
       });
       const fast = readHistoryData(
         { conversations, root: options.root, timeZone: input.timeZone },

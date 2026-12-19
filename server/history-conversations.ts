@@ -2,7 +2,7 @@ import type { PaseoAgent, PaseoAgentListResult, PaseoApi } from "@getpaseo/clien
 import { approvalAgentFrom, pendingApprovalFrom, PARENT_AGENT_ID_LABEL, type ApprovalAgent, type PendingApprovalRow } from "../shared/pending-approvals";
 import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import type { HistoryConversation } from "./history-reader";
-import { verifyProjectlessAgent } from "./projectless-verify";
+import { verifyProjectlessAgents } from "./projectless-verify";
 
 /**
  * The conversation list the history reader works from.
@@ -38,6 +38,12 @@ export interface HistoryConversationList {
    * may put in the report cache.
    */
   verifiedProjectless?: ProjectlessReportAgent[];
+  /**
+   * Ids the host refused, or whose snapshot is hidden. Present only when the caller passed
+   * `projectlessAgents`. A caller may remove these from the stored report; ids past the
+   * verify cap are not included.
+   */
+  rejectedProjectlessIds?: string[];
 }
 
 export interface ListedApprovals {
@@ -183,15 +189,12 @@ export async function listHistoryConversations(
     seenCursors.add(next);
     cursor = next;
   }
+  const batch = await verifyProjectlessAgents(paseo, options.projectlessAgents, { skip: seenIds });
   const verifiedProjectless: ProjectlessReportAgent[] = [];
-  for (const entry of options.projectlessAgents ?? []) {
-    // A report may only add an agent the server directory never listed: an id the server
-    // answered (even one it filtered out, such as a child agent) is never adopted from it.
-    if (seenIds.has(entry.id) || found.has(entry.id)) continue;
-    // The client's fields are hints only. The host's exact-id timeline read proves the
-    // agent exists and supplies the sessionId/cwd/title/labels used from here on.
-    const verified = await verifyProjectlessAgent(paseo, entry.id);
-    if (!verified) continue;
+  for (const verified of batch.rows) {
+    // The client's fields are hints only. `verified` is the host snapshot. A hidden agent
+    // (internal / background, which the server directory already refuses to list) never
+    // becomes a row and is named in `failedIds` so the stored report drops it too.
     const conversation = historyConversationFromAgent(reportAgent(verified), options);
     if (!conversation) continue;
     if (!includeArchived && conversation.archivedAt !== null) continue;
@@ -202,7 +205,10 @@ export async function listHistoryConversations(
     conversations: [...found.values()],
     directoryPartial,
     approvals,
-    ...(options.projectlessAgents !== undefined ? { verifiedProjectless } : {}),
+    ...(options.projectlessAgents !== undefined ? {
+      verifiedProjectless,
+      rejectedProjectlessIds: batch.failedIds,
+    } : {}),
   };
 }
 

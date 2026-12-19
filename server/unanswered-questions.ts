@@ -35,7 +35,7 @@ import {
   projectlessReportKey,
   type ProjectlessReportAgent,
 } from "../shared/projectless-report";
-import { rememberProjectlessAgents } from "./projectless-report-cache";
+import { rememberProjectlessAgents, dropRejectedProjectlessAgents } from "./projectless-report-cache";
 
 /**
  * The `history.unanswered` method.
@@ -299,6 +299,8 @@ export interface UnansweredScanResult {
   listedAt: number | null;
   /** Host-verified project-less agents this scan accepted; the only rows a caller may cache. */
   verifiedProjectless: ProjectlessReportAgent[];
+  /** Ids the host refused or that were hidden. Empty when this scan did not verify a report. */
+  rejectedProjectlessIds: string[];
 }
 
 /**
@@ -725,11 +727,19 @@ async function listUnansweredDirectory(
     verifiedIds.add(row.id);
     verifiedProjectless.push(row);
   }
+  const rejectedProjectlessIds: string[] = [];
+  const rejectedIds = new Set<string>();
+  for (const id of [...(visible.rejectedProjectlessIds ?? []), ...(children?.rejectedProjectlessIds ?? [])]) {
+    if (rejectedIds.has(id) || verifiedIds.has(id)) continue;
+    rejectedIds.add(id);
+    rejectedProjectlessIds.push(id);
+  }
   return {
     conversations,
     children: grouped,
     directoryPartial,
     verifiedProjectless,
+    rejectedProjectlessIds,
     ...(visible.approvals ? { approvals: visible.approvals } : {}),
   };
 }
@@ -842,6 +852,7 @@ export async function scanUnansweredQuestions(
       rows: [], unchecked: [], checkedConversations: [], listedConversations: [],
       directoryPartial: false, unsupported, readMs: 0, listedAt: null,
       verifiedProjectless: [],
+      rejectedProjectlessIds: [],
     };
   }
   const timers = options.timers ?? processTimers;
@@ -903,7 +914,14 @@ export async function scanUnansweredQuestions(
       readMs: Math.max(0, now() - started),
       listedAt: null,
       verifiedProjectless: [],
+      rejectedProjectlessIds: [],
     };
+  }
+  if (listed.rejectedProjectlessIds?.length) {
+    // One drop after both directory walks, so a notification scan (no RPC remember) still
+    // forgets an id the host refused. The walks themselves run together and must not write
+    // the cache from two sides at once.
+    await dropRejectedProjectlessAgents(listed.rejectedProjectlessIds);
   }
   const { conversations, directoryPartial, children } = listed;
   const approvalChecks = (async () => {
@@ -1062,6 +1080,7 @@ export async function scanUnansweredQuestions(
     readMs: Math.max(0, now() - started),
     listedAt,
     verifiedProjectless: listed.verifiedProjectless ?? [],
+    rejectedProjectlessIds: listed.rejectedProjectlessIds ?? [],
   };
 }
 
@@ -1165,6 +1184,7 @@ export function registerUnansweredQuestions(
       // Only the host-verified rows this scan accepted enter the 7-day cache.
       await rememberProjectlessAgents(rawProjectless, {
         home: options.home, now, verified: scan.verifiedProjectless ?? [],
+        rejectedIds: scan.rejectedProjectlessIds,
       });
       // The older notification hash remains internal; the queue checks exact reply text.
       const result: UnansweredQuestionsResult = {

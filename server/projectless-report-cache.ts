@@ -69,6 +69,12 @@ export interface RememberProjectlessOptions extends ProjectlessReportCacheOption
    * are stored: the client's own fields are never written to the cache.
    */
   verified?: readonly ProjectlessReportAgent[];
+  /**
+   * Ids the host refused or that were hidden. Removed from the stored report even when this
+   * call accepted nothing else, so a deleted agent is not refetched on every later pass.
+   * Ids that were not checked are not listed and are left untouched.
+   */
+  rejectedIds?: readonly string[];
 }
 
 /**
@@ -88,9 +94,15 @@ export async function rememberProjectlessAgents(
   const agents = options.verified !== undefined
     ? normalizeProjectlessAgents(options.verified) ?? []
     : normalizeProjectlessAgents(raw) ?? [];
-  if (raw.length > 0 && agents.length === 0) return undefined;
+  const rejected = [...new Set((options.rejectedIds ?? []).filter((id): id is string => typeof id === "string" && id.length > 0))];
+  // A broken array (every row fails the shape check, and nothing was host-rejected) must not
+  // wipe the last good report. An explicit empty array still clears it below.
+  if (raw.length > 0 && agents.length === 0 && rejected.length === 0) return undefined;
   const nowMs = (options.now ?? Date.now)();
   const file = resolveFile(options);
+  if (agents.length === 0 && rejected.length > 0) {
+    return dropRejectedFromFile(file, rejected, nowMs, options);
+  }
   memory = { file, agents, savedAt: nowMs };
   try {
     await writeReportFile(file, { version: PROJECTLESS_REPORT_VERSION, savedAt: nowMs, agents });
@@ -146,6 +158,52 @@ export async function cachedProjectlessAgents(
 /** Test hook / plugin stop: drop the in-memory copy; the file is left alone. */
 export function forgetProjectlessReportCache(): void {
   memory = null;
+}
+
+/**
+ * Remove host-rejected ids from the in-memory report, if one is loaded, and rewrite its file.
+ * The saved time is kept: dropping a dead id must not extend the remaining rows' lifetime.
+ * No-op when nothing is loaded or none of the ids are present. Callers that may be the first
+ * read in this process should use `rememberProjectlessAgents` so a file-only cache is loaded.
+ */
+export async function dropRejectedProjectlessAgents(ids: readonly string[]): Promise<void> {
+  if (!memory || ids.length === 0) return;
+  const file = memory.file;
+  const savedAt = memory.savedAt;
+  const rejected = new Set(ids);
+  const next = memory.agents.filter(row => !rejected.has(row.id));
+  if (next.length === memory.agents.length) return;
+  memory = { file, agents: next, savedAt };
+  try {
+    await writeReportFile(file, { version: PROJECTLESS_REPORT_VERSION, savedAt, agents: next });
+  } catch {
+    // Memory stays authoritative; the next read of a cold process may still see the old file.
+  }
+}
+
+async function dropRejectedFromFile(
+  file: string,
+  rejected: readonly string[],
+  nowMs: number,
+  options: ProjectlessReportCacheOptions,
+): Promise<ProjectlessReportAgent[] | undefined> {
+  const loaded = await cachedProjectlessAgents({ ...options, file, now: () => nowMs });
+  if (!loaded || loaded.length === 0) return loaded;
+  const rejectedSet = new Set(rejected);
+  const next = loaded.filter(row => !rejectedSet.has(row.id));
+  if (next.length === loaded.length) return loaded;
+  const savedAt = memory && memory.file === file ? memory.savedAt : nowMs;
+  memory = { file, agents: next, savedAt };
+  try {
+    await writeReportFile(file, { version: PROJECTLESS_REPORT_VERSION, savedAt, agents: next });
+  } catch (error) {
+    try {
+      options.log?.("could not write the project-less agent report cache", error);
+    } catch {
+      // Logging must never take the call down.
+    }
+  }
+  return next;
 }
 
 async function writeReportFile(

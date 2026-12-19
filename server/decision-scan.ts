@@ -9,6 +9,7 @@ import { summarizeAnswerTurn } from "./answer-outcomes";
 import type { DecisionTurns } from "./decision-turns";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
+import { dropRejectedProjectlessAgents } from "./projectless-report-cache";
 import type { HistoryConversation } from "./history-reader";
 import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import { readWorkspaceRoots, workspaceProjectRoot, canonicalProjectPath, type WorkspaceRoots } from "./workspace-roots";
@@ -461,9 +462,13 @@ export async function collectDecisions(
     conversations = options.conversations;
   } else {
     try {
-      conversations = (await listHistoryConversations(paseo!, {
+      const listed = await listHistoryConversations(paseo!, {
         projectlessAgents: options.projectlessAgents,
-      })).conversations;
+      });
+      conversations = listed.conversations;
+      if (listed.rejectedProjectlessIds?.length) {
+        await dropRejectedProjectlessAgents(listed.rejectedProjectlessIds);
+      }
     } catch (error) {
       log("could not read the conversation directory for decisions", error);
       return { decisions: [], skipped: 0, partial: 0, deferred: 0, scanned: 0, directoryError: true };
