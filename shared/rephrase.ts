@@ -25,17 +25,19 @@ import { containsAnswerShape } from "./answer-text";
  *    (`questionNumber`: the parsed number when every question has a unique one, otherwise the
  *    1-based position). Text is compared after NFKC, lower-casing, and removing Unicode
  *    punctuation and whitespace; option order does not matter, but the letter-to-text map
- *    does. Answers are carried only when the stem also matches: the two stems fold small
- *    words that add no meaning (Chinese 哪一个 / 这一个 / 那一个, English please and which one,
- *    Japanese polite endings and する) and match when the folded forms are equal, or differ by
- *    one inserted or deleted Latin letter while the base character-bigram similarity still
- *    reaches `REPHRASE_STEM_SIMILARITY_MIN`. A negation on one side only never matches, and a
- *    changed qualifier is not guessed at. A question whose option texts are equal but whose
- *    stem is not is not carried: the card says the earlier answers were not carried over and
- *    still offers the earlier wording. A number with neither the stem nor the option texts
- *    matching is a different question: nothing is carried and nothing is shown for it.
- *    Carrying by option text alone is what let an unrelated card with the same letters pick
- *    up the previous answers.
+ *    does. Answers are carried only when the stem also matches: a negation on one side only,
+ *    different digits, a version word on one side only or a different time word on both sides
+ *    never match. Otherwise the stems fold small words that add no meaning (Chinese 哪一个 /
+ *    这一个 / 那一个, English please and which one, Japanese polite endings and する), keeping
+ *    copula and verb stems apart; equal folded forms match, a single inserted, deleted or
+ *    replaced Latin letter matches at `REPHRASE_STEM_SIMILARITY_MIN`, and the base
+ *    character-bigram similarity at `REPHRASE_STEM_SIMILARITY_MIN` still carries an ordinary
+ *    small reword. A question whose option texts are equal but whose stem is not is not
+ *    carried: the card says the earlier answers were not carried over and still offers the
+ *    earlier wording. A number with neither the stem nor the option texts matching is a
+ *    different question: nothing is carried and nothing is shown for it. Carrying by option
+ *    text alone is what let an unrelated card with the same letters pick up the previous
+ *    answers.
  * 6. What is carried. When the stem and the option texts both match the question is carried:
  *    the chosen letters and their note move to the same question on the new card. A comma run
  *    also turns Multiple on, exactly as if it had been typed. An unconfirmed "Other" text
@@ -144,7 +146,7 @@ export function normalizeRephraseText(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\s]+/gu, "");
 }
 
-/** How similar two stems must be before one inserted or deleted Latin letter may carry. */
+/** How similar two stems must be before a small reword may carry: Dice over character bigrams. */
 export const REPHRASE_STEM_SIMILARITY_MIN = 0.8;
 
 /**
@@ -190,56 +192,90 @@ const GODAN_PLAIN_ENDINGS: Readonly<Record<string, string>> = {
   い: "う", き: "く", ぎ: "ぐ", し: "す", じ: "ず", ち: "つ", ぢ: "づ",
   に: "ぬ", ひ: "ふ", び: "ぶ", ぴ: "ぷ", み: "む", り: "る",
 };
-const NEGATION_ENGLISH = /\b(?:not|no|never|none|nothing|nobody|neither|nor|without|cannot|dont|doesnt|didnt|isnt|arent|wasnt|werent|wont|wouldnt|cant|couldnt|shouldnt|mustnt|havent|hasnt|hadnt|aint)\b/;
-const NEGATION_CJK = /[不没别勿非无未莫甭]|ない|ません|なく|ないで|なかった/;
+const NEGATION_ENGLISH = /\b(?:not|no|never|none|nothing|nobody|nowhere|neither|nor|without|cannot|hardly|seldom|dont|doesnt|didnt|isnt|arent|wasnt|werent|wont|wouldnt|cant|couldnt|shouldnt|mustnt|havent|hasnt|hadnt|aint|shant|neednt|mightnt|oughtnt|darent)\b/;
+const NEGATION_CHINESE = /没有|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿|意)|無(?!論|線|限|數|償|意)|沒|没|未(?!来|來)|(?<![特区类分性个])别(?![的人处样])|(?<![特區類分性個])別(?![的人處樣])|勿|毋|莫|甭|不(?!错|錯|少|久|断|仅|过|管|论|同|只|光|止|如|但|料|幸|妨)/;
+const NEGATION_JAPANESE = /ない|ません|なく|ないで|なかった|無い|(?<![まは])ず(?!つ)|(?<!死)ぬ|まい(?:$|か|と|ぞ|よ)|な$/;
 
 /** True when the stem carries a negation word; a stem without one is a different question. */
 function hasRephraseNegation(text: string): boolean {
   const lowered = text.normalize("NFKC").toLowerCase();
   if (NEGATION_ENGLISH.test(lowered.replace(/['’]/g, ""))) return true;
-  return NEGATION_CJK.test(normalizeRephraseText(lowered));
+  const normalized = normalizeRephraseText(lowered);
+  return NEGATION_CHINESE.test(normalized) || NEGATION_JAPANESE.test(normalized);
+}
+
+type StemFormKind = "raw" | "copula" | "verb";
+
+interface StemForm {
+  kind: StemFormKind;
+  text: string;
 }
 
 /**
  * The stem with small words that add no meaning folded away: Chinese 哪一个 / 这一个 / 那一个,
  * English please and which one, Japanese polite endings and the plain する. A Japanese ます
  * stem also lists the plain forms it may come from (行き -> 行く, 食べ -> 食べる); single-character
- * stems take only る so 着ます never turns into 着く. Other irregular or ambiguous conjugations
- * may still miss, which is preferred over a wrong carry.
+ * stems take only る so 着ます never turns into 着く. A copula (です / ですか / でしょうか) stays
+ * a copula and a verb stem stays a verb stem, so 本番ですか and 本番しますか never fold to the
+ * same form; a bare form matches either. Other irregular or ambiguous conjugations may still
+ * miss, which is preferred over a wrong carry.
  */
-function rephraseStemForms(text: string): string[] {
+function rephraseStemForms(text: string): StemForm[] {
   const folded = text.normalize("NFKC").toLowerCase()
     .replace(ENGLISH_PLEASE, " ")
     .replace(ENGLISH_WHICH_ONE, "which");
   let normalized = normalizeRephraseText(folded);
   for (const [pattern, replacement] of CHINESE_SMALL_WORDS) normalized = normalized.replace(pattern, replacement);
-  const forms = new Set<string>([normalized]);
+  const forms: StemForm[] = [{ kind: "raw", text: normalized }];
+  const add = (kind: StemFormKind, form: string) => {
+    if (!form) return;
+    if (!forms.some(entry => entry.kind === kind && entry.text === form)) forms.push({ kind, text: form });
+  };
   for (const ending of JAPANESE_POLITE_ENDINGS) {
     if (!normalized.endsWith(ending)) continue;
     const base = normalized.slice(0, -ending.length);
     if (!base) break;
-    forms.add(base);
-    if (ending === "しますか" || ending === "します") forms.add(`${base}${JAPANESE_PLAIN_VERB}`);
-    if (ending === "ますか" || ending === "ます") {
+    if (ending === "しますか" || ending === "します") {
+      add("verb", base);
+      add("verb", `${base}${JAPANESE_PLAIN_VERB}`);
+    } else if (ending === "ますか" || ending === "ます") {
+      add("verb", base);
       if (base.length >= 2) {
         const plain = GODAN_PLAIN_ENDINGS[base.slice(-1)];
-        if (plain) forms.add(`${base.slice(0, -1)}${plain}`);
+        if (plain) add("verb", `${base.slice(0, -1)}${plain}`);
       }
-      forms.add(`${base}る`);
+      add("verb", `${base}る`);
+    } else {
+      add("copula", base);
     }
     break;
   }
   for (const form of [...forms]) {
-    if (form.endsWith(JAPANESE_PLAIN_VERB) && form.length > JAPANESE_PLAIN_VERB.length) {
-      forms.add(form.slice(0, -JAPANESE_PLAIN_VERB.length));
+    if (form.kind !== "copula" && form.text.endsWith(JAPANESE_PLAIN_VERB) && form.text.length > JAPANESE_PLAIN_VERB.length) {
+      add("verb", form.text.slice(0, -JAPANESE_PLAIN_VERB.length));
     }
   }
-  return [...forms];
+  return forms;
 }
 
-/** True when the folded forms differ by one inserted or deleted Latin letter. */
+function formsCompatible(left: StemForm, right: StemForm): boolean {
+  return left.kind === "raw" || right.kind === "raw" || left.kind === right.kind;
+}
+
+/** True when the folded forms differ by one inserted, deleted or replaced Latin letter. */
 function oneLatinLetterApart(left: string, right: string): boolean {
-  if (Math.abs(left.length - right.length) !== 1) return false;
+  if (Math.abs(left.length - right.length) > 1) return false;
+  if (left === right) return false;
+  if (left.length === right.length) {
+    let differing = 0;
+    let latin = true;
+    for (let index = 0; index < left.length; index += 1) {
+      if (left[index] === right[index]) continue;
+      differing += 1;
+      if (!/[a-z]/.test(left[index]!) || !/[a-z]/.test(right[index]!)) latin = false;
+    }
+    return differing === 1 && latin;
+  }
   const [shorter, longer] = left.length < right.length ? [left, right] : [right, left];
   let index = 0;
   while (index < shorter.length && shorter[index] === longer[index]) index += 1;
@@ -247,23 +283,91 @@ function oneLatinLetterApart(left: string, right: string): boolean {
   return shorter.slice(index) === longer.slice(index + 1);
 }
 
+/** The digits a stem mentions, in order and joined: a changed number is a different question. */
+function rephraseDigits(text: string): string {
+  return (text.normalize("NFKC").toLowerCase().match(/\d+/g) ?? []).join(",");
+}
+
+const VERSION_WORD = /版本|バージョン/;
+
+function hasVersionWord(text: string): boolean {
+  const lowered = text.normalize("NFKC").toLowerCase();
+  if (VERSION_WORD.test(normalizeRephraseText(lowered))) return true;
+  return lowered.split(/[^a-z0-9]+/).some(token => token === "version" || token === "versions");
+}
+
+const TIME_WORDS_CJK: ReadonlyArray<readonly [string, string]> = [
+  ["今天晚上", "tonight"], ["明天晚上", "tomorrow"], ["昨天晚上", "yesterday"],
+  ["今天", "today"], ["今日", "today"], ["本日", "today"],
+  ["明天", "tomorrow"], ["明日", "tomorrow"], ["翌日", "tomorrow"],
+  ["昨天", "yesterday"], ["昨日", "yesterday"],
+  ["今晚", "tonight"], ["今夜", "tonight"], ["今晩", "tonight"],
+  ["明晚", "tomorrow"], ["明朝", "tomorrow"],
+  ["きょう", "today"], ["あした", "tomorrow"], ["あす", "tomorrow"], ["こんや", "tonight"],
+];
+const TIME_WORDS_ENGLISH = new Set([
+  "now", "later", "today", "tonight", "tomorrow", "yesterday",
+  "morning", "evening", "night", "daily", "nightly", "weekly", "monthly", "weekend",
+]);
+
+function rephraseTimeGroups(text: string): Set<string> {
+  const lowered = text.normalize("NFKC").toLowerCase();
+  const groups = new Set<string>();
+  const normalized = normalizeRephraseText(lowered);
+  for (let index = 0; index < normalized.length;) {
+    let matched = false;
+    for (const [word, group] of TIME_WORDS_CJK) {
+      if (!normalized.startsWith(word, index)) continue;
+      groups.add(group);
+      index += word.length;
+      matched = true;
+      break;
+    }
+    if (!matched) index += 1;
+  }
+  for (const token of lowered.split(/[^a-z0-9]+/)) {
+    if (TIME_WORDS_ENGLISH.has(token)) groups.add(token);
+  }
+  return groups;
+}
+
 /**
- * The stem rule. A negation on one side only is a different question. Otherwise the stems
- * match when their folded forms are equal, or differ by one inserted or deleted Latin letter
- * with the base bigram similarity still at the threshold (Which storage? / Which storages?).
- * Changed qualifiers and added negations are not guessed at.
+ * A version word on one side only, or a different time word on both sides, changes what the
+ * question asks. A time word added to a question that had none is left to the similarity
+ * fallback (Which storage? / Which storage now?).
+ */
+function rephraseQualifiersDiffer(left: string, right: string): boolean {
+  if (hasVersionWord(left) !== hasVersionWord(right)) return true;
+  const leftTimes = rephraseTimeGroups(left);
+  const rightTimes = rephraseTimeGroups(right);
+  if (!leftTimes.size || !rightTimes.size) return false;
+  for (const group of leftTimes) if (!rightTimes.has(group)) return true;
+  for (const group of rightTimes) if (!leftTimes.has(group)) return true;
+  return false;
+}
+
+/**
+ * The stem rule. A negation on one side only, different digits, or a changed version/time
+ * qualifier is a different question. Otherwise the stems match when a folded form is equal
+ * (copula and verb stems stay apart; a bare form matches either), when they differ by one
+ * inserted, deleted or replaced Latin letter at the threshold, or when the base bigram
+ * similarity reaches the threshold, which keeps ordinary small rewords paired.
  */
 export function rephraseStemsMatch(left: string, right: string): boolean {
   if (hasRephraseNegation(left) !== hasRephraseNegation(right)) return false;
+  if (rephraseDigits(left) !== rephraseDigits(right)) return false;
+  if (rephraseQualifiersDiffer(left, right)) return false;
   const leftForms = rephraseStemForms(left);
   const rightForms = rephraseStemForms(right);
   for (const a of leftForms) {
     for (const b of rightForms) {
-      if (a === b) return true;
-      if (oneLatinLetterApart(a, b) && rephraseStemSimilarity(a, b) >= REPHRASE_STEM_SIMILARITY_MIN) return true;
+      if (!formsCompatible(a, b)) continue;
+      if (a.text === b.text) return true;
+      if (oneLatinLetterApart(a.text, b.text)
+        && rephraseStemSimilarity(a.text, b.text) >= REPHRASE_STEM_SIMILARITY_MIN) return true;
     }
   }
-  return false;
+  return rephraseStemSimilarity(left, right) >= REPHRASE_STEM_SIMILARITY_MIN;
 }
 
 /** Snapshot every question of a card. */
