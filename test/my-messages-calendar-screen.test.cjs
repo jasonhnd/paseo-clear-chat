@@ -1770,6 +1770,49 @@ test("wide header Today, Refresh and month title keep their text sized target", 
   }
 });
 
+test("the compact decision and week toggles meet the 44 pixel header target in day and week views", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }, { firstDay: dayKey(0) }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  const header = one(draw(), "my-messages-calendar-today").props.style;
+  for (const id of ["my-messages-decisions-toggle", "my-messages-week-toggle"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.ok(style.minHeight >= 44, `${id} minHeight ${style.minHeight}`);
+    assert.ok(style.minWidth >= 44, `${id} minWidth ${style.minWidth}`);
+    // The switches keep the shared button shape: same padding and radius as the header controls.
+    assert.equal(style.paddingVertical, header.paddingVertical, `${id} paddingVertical`);
+    assert.equal(style.paddingHorizontal, header.paddingHorizontal, `${id} paddingHorizontal`);
+    assert.equal(style.borderRadius, header.borderRadius, `${id} borderRadius`);
+    assert.equal(style.borderWidth, header.borderWidth, `${id} borderWidth`);
+  }
+  // Opening the week renders the same control row above the week panel; both stay 44 px.
+  one(draw(), "my-messages-week-toggle").props.onPress();
+  await flush();
+  for (const id of ["my-messages-decisions-toggle", "my-messages-week-toggle"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.ok(style.minHeight >= 44, `week view ${id} minHeight ${style.minHeight}`);
+    assert.ok(style.minWidth >= 44, `week view ${id} minWidth ${style.minWidth}`);
+  }
+});
+
+test("wide decision and week toggles keep their original 32 pixel target", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }, { firstDay: dayKey(0) }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one } = fixture(t, { historyRpc: history, compact: false });
+  draw();
+  await flush();
+  for (const id of ["my-messages-decisions-toggle", "my-messages-week-toggle"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.equal(style.minHeight, 32, `${id} minHeight ${style.minHeight}`);
+    assert.equal(style.minWidth, undefined, `${id} minWidth ${style.minWidth}`);
+    assert.equal(style.paddingVertical, 6, id);
+    assert.equal(style.paddingHorizontal, 10, id);
+    assert.equal(style.borderRadius, 8, id);
+  }
+});
+
 test("all three locales define the calendar text with matching interpolation", () => {
   const keys = {
     today: [], previousMonth: [], nextMonth: [], previousYear: [], nextYear: [],

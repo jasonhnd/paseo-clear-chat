@@ -697,6 +697,7 @@ export function MyMessagesCalendarScreen({
 
   const decisionControls = (
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+      {/* Both switches follow the header's compact 44 px target and keep the 32 px desktop height. */}
       <Pressable
         testID="my-messages-decisions-toggle"
         accessibilityRole="switch"
@@ -704,10 +705,10 @@ export function MyMessagesCalendarScreen({
         accessibilityLabel={t("myMessages.decisions.only")}
         onPress={() => setOnlyDecisions(value => !value)}
         style={{
-          ...button,
+          ...touchButton,
           borderColor: onlyDecisions ? tokens.accent : tokens.border,
           backgroundColor: onlyDecisions ? tokens.accentBg : "transparent",
-          minHeight: 32,
+          minHeight: layout.compact ? 44 : 32,
           justifyContent: "center",
         }}
       >
@@ -721,10 +722,10 @@ export function MyMessagesCalendarScreen({
         accessibilityLabel={t("myMessages.decisions.week")}
         onPress={toggleWeek}
         style={{
-          ...button,
+          ...touchButton,
           borderColor: weekOpen ? tokens.accent : tokens.border,
           backgroundColor: weekOpen ? tokens.accentBg : "transparent",
-          minHeight: 32,
+          minHeight: layout.compact ? 44 : 32,
           justifyContent: "center",
         }}
       >
