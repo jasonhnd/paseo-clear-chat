@@ -499,27 +499,80 @@ test("narrow: the project chips wrap so every project is visible without sideway
   assert.ok(body.includes("Which color?"), body);
 });
 
-test("wide: the project chips stay on one sideways-scrolling row", async t => {
+test("wide: the project chips wrap so every project is visible without sideways scrolling", async t => {
   const f = fixture(t, { compact: false, byDay: crowdedWeek() });
   let tree = await openWeek(f);
+  const week = f.one(tree, "my-messages-decision-week");
+  assert.equal(f.h.nodes(week, node => node.props.horizontal === true).length, 0,
+    "the wide week has no horizontal scroller");
   const row = f.one(tree, "my-messages-week-project-chips");
-  assert.equal(row.type, "ScrollView");
-  assert.equal(row.props.horizontal, true, "the wide row scrolls instead of wrapping");
-  assert.equal(row.props.contentContainerStyle.flexDirection, "row");
-  assert.equal(row.props.contentContainerStyle.flexWrap, undefined,
-    "the wide row never wraps onto a second line");
-  assert.equal(row.props.showsHorizontalScrollIndicator, false);
-  assert.equal(row.props.style.flexShrink, 0);
+  assert.equal(row.type, "View");
+  assert.equal(row.props.accessibilityLabel, "Filter by project");
+  assert.equal(row.props.style.flexDirection, "row");
+  assert.equal(row.props.style.flexWrap, "wrap");
+  assert.equal(row.props.style.gap, 6);
   const chips = f.all(tree, "my-messages-week-project-chip");
   assert.equal(chips.length, 5, "a crowded week still draws one chip per project");
   for (const chip of chips) {
-    assert.equal(chip.props.style.flexShrink, 0, "a chip keeps its own width and the row does the scrolling");
-    assert.equal(chip.props.style.maxWidth, undefined, "wide chips keep their original sizing");
+    assert.equal(chip.props.style.maxWidth, "100%", "a long project name stays within the row");
     assert.equal(chip.props.style.minHeight, 32, "wide chips keep their original height");
+    assert.equal(chip.props.style.flexShrink, 0, "a chip keeps its own width and the row wraps");
     assert.match(f.h.text(chip), / \d+$/, "the label and its count stay whole");
+    const label = f.h.nodes(chip, node => node.type === "Text")[0];
+    assert.equal(label.props.numberOfLines, 1, "an overlong project name ends in an ellipsis");
   }
-  chips[0].props.onPress();
+
+  f.one(tree, "my-messages-week-copy-markdown").props.onPress();
+  await flush();
+  const markdownBefore = f.h.copies.at(-1);
+  f.one(tree, "my-messages-week-copy-csv").props.onPress();
+  await flush();
+  const csvBefore = f.h.copies.at(-1);
+  assert.match(markdownBefore, /Which plan\?/);
+  assert.match(markdownBefore, /Which color\?/);
+
+  const chip = label => f.all(tree, "my-messages-week-project-chip").find(node => f.h.text(node).startsWith(label));
+  chip("payments").props.onPress();
   tree = f.draw();
+  let body = f.h.text(f.one(tree, "my-messages-decision-week"));
+  assert.ok(body.includes("Which color?"), body);
+  assert.equal(body.includes("Which plan?"), false, "another project's row is hidden");
+  assert.equal(body.includes("Which region?"), false);
   assert.equal(f.all(tree, "my-messages-week-project-chip").length, 5,
     "filtering keeps every chip within reach");
+  assert.equal(chip("payments").props.accessibilityState.selected, true);
+  assert.equal(f.h.text(f.one(tree, "my-messages-week-count")), "Decisions this week: 5",
+    "the count is the unfiltered week");
+
+  f.one(tree, "my-messages-week-copy-markdown").props.onPress();
+  await flush();
+  assert.equal(f.h.copies.at(-1), markdownBefore, "Markdown keeps every decision while the screen is filtered");
+  f.one(tree, "my-messages-week-copy-csv").props.onPress();
+  await flush();
+  assert.equal(f.h.copies.at(-1), csvBefore, "CSV keeps every decision while the screen is filtered");
+
+  f.one(tree, "my-messages-week-project-all").props.onPress();
+  tree = f.draw();
+  body = f.h.text(f.one(tree, "my-messages-decision-week"));
+  assert.ok(body.includes("Which plan?"), body);
+  assert.ok(body.includes("Which color?"), body);
+});
+
+test("wide: a long project name is capped at the full row and ends in an ellipsis", async t => {
+  const longProject = "an-extraordinarily-long-repository-name-for-the-weekly-project-chips";
+  const f = fixture(t, {
+    compact: false,
+    byDay: {
+      "2026-11-30": [
+        decision({ at: at("2026-11-30", 9), agentId: "agent-a", projectRoot: `/Users/dev/code/${longProject}` }),
+      ],
+    },
+  });
+  const tree = await openWeek(f);
+  const chip = f.all(tree, "my-messages-week-project-chip").find(node => f.h.text(node).startsWith(longProject));
+  assert.ok(chip, "the chip shows the project name");
+  assert.equal(f.h.text(chip), `${longProject} 1`, "the label and its count stay whole");
+  assert.equal(chip.props.style.maxWidth, "100%", "the chip cannot grow past the row");
+  const label = f.h.nodes(chip, node => node.type === "Text")[0];
+  assert.equal(label.props.numberOfLines, 1, "the long name is cut to one line with an ellipsis");
 });
