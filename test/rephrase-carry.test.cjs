@@ -622,6 +622,9 @@ const stemSamples = {
       ["别的方式可以保存配置吗？", "其他方式可以保存配置吗？"],
       ["其他方式可以保存配置吗？", "其它方式可以保存配置吗？"],
       ["其他方式可以保存配置吗？", "其余方式可以保存配置吗？"],
+      ["其他方式怎么选？", "其它方式怎么选？"],
+      ["其他方式怎么选？", "其余方式怎么选？"],
+      ["僅保存配置嗎？", "只保存配置嗎？"],
     ],
     block: [
       ["过滤这些日志吗？", "不过滤这些日志吗？"],
@@ -662,6 +665,7 @@ const stemSamples = {
       ["行く？", "行きますか"],
       ["いずれの設定を保存しますか", "どの設定を保存しますか"],
       ["どのバージョン？", "どの版？"],
+      ["ヴァージョンは？", "版は？"],
     ],
     block: [
       ["保存する？", "保存するな"],
@@ -692,7 +696,7 @@ for (const [language, groups] of Object.entries(stemSamples)) {
 test("the fixed reask corpus matches every labeled pair", () => {
   const corpus = JSON.parse(readFileSync(join(root, "test/fixtures/reask-corpus.json"), "utf8"));
   const counts = { "应带": 0, "不应带": 0, "已知会误配": 0 };
-  assert.equal(corpus.pairs.length, 205);
+  assert.equal(corpus.pairs.length, 217);
   for (const row of corpus.pairs) {
     assert.ok(row.reason, row.id);
     const got = rephrase.rephraseStemsMatch(row.left, row.right);
@@ -700,5 +704,24 @@ test("the fixed reask corpus matches every labeled pair", () => {
     if (row.label === "不应带") assert.equal(got, false, row.id);
     else assert.equal(got, true, `${row.id} (${row.label})`);
   }
-  assert.deepEqual(counts, { "应带": 86, "不应带": 116, "已知会误配": 3 });
+  assert.deepEqual(counts, { "应带": 95, "不应带": 119, "已知会误配": 3 });
+});
+
+test("short synonym stems carry on the folded form and on the similarity path", () => {
+  for (const [left, right] of [
+    ["其他方式怎么选？", "其它方式怎么选？"],
+    ["其他方式怎么选？", "其余方式怎么选？"],
+    ["只保存配置吗？", "仅保存配置吗？"],
+    ["僅保存配置嗎？", "只保存配置嗎？"],
+    ["どのバージョン？", "どの版？"],
+    ["ヴァージョンは？", "版は？"],
+  ]) {
+    assert.equal(rephrase.rephraseStemsMatch(left, right), true, `${left} / ${right}`);
+  }
+  assert.ok(rephrase.rephraseStemSimilarity("其他方式怎么选？", "其它方式怎么选？") >= rephrase.REPHRASE_STEM_SIMILARITY_MIN);
+  assert.ok(rephrase.rephraseStemSimilarity("ヴァージョンは？", "版は？") >= rephrase.REPHRASE_STEM_SIMILARITY_MIN);
+  // The old-versus-new, negation and time guards still run before any folding.
+  assert.equal(rephrase.rephraseStemsMatch("旧版本可以发布吗？", "新版本可以发布吗？"), false);
+  assert.equal(rephrase.rephraseStemsMatch("其他方式怎么选？", "其他方式不要怎么选？"), false);
+  assert.equal(rephrase.rephraseStemsMatch("其他方式怎么选？", "明天其他方式怎么选？"), false);
 });

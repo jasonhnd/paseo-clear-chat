@@ -32,11 +32,13 @@ import { containsAnswerShape } from "./answer-text";
  *    are another: only a class present on one side and absent on the other differs. English
  *    "now" and Chinese 现在 / 現在 are fillers, not real time words, so "Which storage?" still
  *    matches "Which storage now?" and "现在发布吗？" still matches "发布吗？". Otherwise the stems
- *    fold small words that add no meaning (Chinese 哪一个 / 这一个 / 那一个, 版本 / バージョン → 版,
- *    English please and which one, Japanese polite endings and する, including 来ます → くる), keeping copula and verb stems
- *    apart; equal folded forms match, a single inserted, deleted or replaced Latin letter
- *    matches at `REPHRASE_STEM_SIMILARITY_MIN`, and the base character-bigram similarity at
- *    `REPHRASE_STEM_SIMILARITY_MIN` still carries an ordinary small reword. A question whose option texts are equal but whose stem is not is not
+ *    fold small words that add no meaning (Chinese 哪一个 / 这一个 / 那一个, 其他 / 其它 / 其余 →
+ *    别的, 只 / 仅 / 只是, 版本 / バージョン / version → 版, English please and which one,
+ *    Japanese polite endings and する, including 来ます → くる), keeping copula and verb stems
+ *    apart; the same fold is applied before the similarity score; equal folded forms match, a
+ *    single inserted, deleted or replaced Latin letter matches at `REPHRASE_STEM_SIMILARITY_MIN`,
+ *    and the base character-bigram similarity at `REPHRASE_STEM_SIMILARITY_MIN` still carries
+ *    an ordinary small reword. A question whose option texts are equal but whose stem is not is not
  *    carried: the card says the earlier answers were not carried over and still offers the
  *    earlier wording. A number with neither the stem nor the option texts matching is a
  *    different question: nothing is carried and nothing is shown for it. Carrying by option
@@ -157,40 +159,45 @@ export const REPHRASE_STEM_SIMILARITY_MIN = 0.8;
 
 /**
  * Character-bigram Dice coefficient of the normalized texts, 0..1. It needs no tokenizer, so
- * it behaves the same for languages written without spaces.
+ * it behaves the same for languages written without spaces. Both sides pass through the same
+ * synonym fold as the equal-form rule; the higher of the plain and the folded score counts,
+ * so folding a synonym class can never make two ordinary rewords score lower.
  */
 export function rephraseStemSimilarity(left: string, right: string): number {
-  const a = normalizeRephraseText(left);
-  const b = normalizeRephraseText(right);
-  if (a === b) return 1;
-  if (a.length < 2 || b.length < 2) return 0;
-  const bigrams = (text: string) => {
-    const counts = new Map<string, number>();
-    for (let index = 0; index + 1 < text.length; index += 1) {
-      const gram = text.slice(index, index + 2);
-      counts.set(gram, (counts.get(gram) ?? 0) + 1);
+  const dice = (a: string, b: string): number => {
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return 0;
+    const bigrams = (text: string) => {
+      const counts = new Map<string, number>();
+      for (let index = 0; index + 1 < text.length; index += 1) {
+        const gram = text.slice(index, index + 2);
+        counts.set(gram, (counts.get(gram) ?? 0) + 1);
+      }
+      return counts;
+    };
+    const leftGrams = bigrams(a);
+    const rightGrams = bigrams(b);
+    let overlap = 0;
+    let total = 0;
+    for (const [gram, count] of leftGrams) {
+      overlap += Math.min(count, rightGrams.get(gram) ?? 0);
+      total += count;
     }
-    return counts;
+    for (const count of rightGrams.values()) total += count;
+    return total === 0 ? 0 : (2 * overlap) / total;
   };
-  const leftGrams = bigrams(a);
-  const rightGrams = bigrams(b);
-  let overlap = 0;
-  let total = 0;
-  for (const [gram, count] of leftGrams) {
-    overlap += Math.min(count, rightGrams.get(gram) ?? 0);
-    total += count;
-  }
-  for (const count of rightGrams.values()) total += count;
-  return total === 0 ? 0 : (2 * overlap) / total;
+  const plain = dice(normalizeRephraseText(left), normalizeRephraseText(right));
+  const folded = dice(rephraseFoldSynonyms(left), rephraseFoldSynonyms(right));
+  return Math.max(plain, folded);
 }
 
 /** Politeness and placeholder words that do not change which question is asked. */
 const ENGLISH_PLEASE = /\bplease\b/g;
 const ENGLISH_WHICH_ONE = /\bwhich ones?\b/g;
 const CHINESE_SMALL_WORDS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/哪一个/g, "哪个"], [/哪一個/g, "哪个"],
-  [/这一个/g, "这个"], [/這一個/g, "这个"],
-  [/那一个/g, "那个"], [/那一個/g, "那个"],
+  [/哪一个/g, "哪个"], [/哪一個/g, "哪个"], [/哪個/g, "哪个"],
+  [/这一个/g, "这个"], [/這一個/g, "这个"], [/這個/g, "这个"],
+  [/那一个/g, "那个"], [/那一個/g, "那个"], [/那個/g, "那个"],
 ];
 const JAPANESE_POLITE_ENDINGS = ["しますか", "します", "ますか", "ます", "でしょうか", "ですか", "です"];
 const JAPANESE_PLAIN_VERB = "する";
@@ -204,7 +211,7 @@ const NEGATION_ENGLISH = /\b(?:not|no(?!\.)|never|none|nothing|nobody|nowhere|ne
 // 无 still skips 无论 / 无线 / 无限 / 无数 / 无偿; 无偿 is a limiter, handled separately.
 // 别 is the imperative "don't" only (别保存 / 别删 / 别用). Inside 区别 / 差别 / 识别 / 类别 /
 // 特别 / 级别 / 告别 / 辨别 / 鉴别 / 甄别 and after 别的 / 别人 it is not a negation.
-const NEGATION_CHINESE = /禁止|嚴禁|严禁|没有|沒用|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿)|無(?!論|線|限|數|償)|沒|没|未(?!来|來)|(?<![特区类分性个区差识辨鉴级系告派甄])别(?![的人处样墅名针扭致称号字])|(?<![特區類分性個區差識辨鑑級系告派甄])別(?![的人處樣墅名針扭致稱號字])|勿|毋|莫|甭|不(?!错|錯|少|久|断|仅|过(?!滤)|管|论|同|只|光|止|如|但|料|幸|妨|时|時|禁)/;
+const NEGATION_CHINESE = /禁止|嚴禁|严禁|没有|沒用|没用|不用|不要|不能|不会|不是|不可|不可以|不配|不需|不必|不许|不让|不给|不选|不做|不发|不保存|不删|不改|並非|并非|無法|无法|无(?!论|线|限|数|偿)|無(?!論|線|限|數|償)|沒|没|未(?!来|來)|(?<![特区类分性个区差识辨鉴级系告派甄])别(?![的人处样墅名针扭致称号字])|(?<![特區類分性個區差識辨鑑級系告派甄])別(?![的人處樣墅名針扭致稱號字])|勿|毋|莫|甭|不(?!错|錯|少|久|断|斷|仅|僅|过(?!滤)|過(?!濾)|管|论|論|同|只|光|止|如|但|料|幸|妨|时|時|禁)/;
 // Sentence-final な is the prohibition only after a verb dictionary ending (するな), never かな or a
 // na-adjective (必要な). 必ず / ずっと / まず / はず / ずつ / いずれ / わずか are not the negative ず.
 const NEGATION_JAPANESE = /(?<!少)なく|ない(?!し)|ません|ないで|なかった|無い|(?<![まは必い])ず(?![つっか])|(?<!死)ぬ|まい(?:$|か|と|ぞ|よ)|(?<=[るうくぐすつぬぶむ])な$/;
@@ -225,6 +232,28 @@ interface StemForm {
 }
 
 /**
+ * The synonym fold shared by the equal-form rule and the similarity rule: Chinese 哪一个 /
+ * 这一个 / 那一个 (also traditional) and 其他 / 其它 / 其余 / 另外 → 别的, 只 / 仅 / 僅 / 只是 / 仅仅 /
+ * 僅僅 (so 不只 / 不仅 / 不僅 fold together), バージョン / ヴァージョン / 版本 → 版, English
+ * please, which one and version(s) → 版. It is idempotent, so folded forms may be folded again.
+ */
+function rephraseFoldSynonyms(text: string): string {
+  const folded = text.normalize("NFKC").toLowerCase()
+    .replace(ENGLISH_PLEASE, " ")
+    .replace(ENGLISH_WHICH_ONE, "which")
+    .replace(/\bversions?\b/g, "版");
+  let normalized = normalizeRephraseText(folded);
+  for (const [pattern, replacement] of CHINESE_SMALL_WORDS) normalized = normalized.replace(pattern, replacement);
+  normalized = normalized
+    .replace(/其他|其它|其余|其餘|另外/g, "别的")
+    .replace(/僅僅/g, "只").replace(/仅仅/g, "只")
+    .replace(/只是/g, "只")
+    .replace(/僅/g, "只").replace(/仅/g, "只");
+  // ヴァージョン / バージョン / 版本 are the same word as 版. Old versus new is rejected earlier.
+  return normalized.replace(/ヴァージョン/g, "版").replace(/バージョン/g, "版").replace(/版本/g, "版");
+}
+
+/**
  * The stem with small words that add no meaning folded away: Chinese 哪一个 / 这一个 / 那一个,
  * English please and which one, Japanese polite endings and the plain する. A Japanese ます
  * stem also lists the plain forms it may come from (行き -> 行く, 食べ -> 食べる); single-character
@@ -234,14 +263,7 @@ interface StemForm {
  * miss, which is preferred over a wrong carry.
  */
 function rephraseStemForms(text: string): StemForm[] {
-  const folded = text.normalize("NFKC").toLowerCase()
-    .replace(ENGLISH_PLEASE, " ")
-    .replace(ENGLISH_WHICH_ONE, "which")
-    .replace(/\bversions?\b/g, "版");
-  let normalized = normalizeRephraseText(folded);
-  for (const [pattern, replacement] of CHINESE_SMALL_WORDS) normalized = normalized.replace(pattern, replacement);
-  // バージョン / ヴァージョン / 版本 / version are the same word as 版. Old versus new is rejected earlier.
-  normalized = normalized.replace(/ヴァージョン/g, "版").replace(/バージョン/g, "版").replace(/版本/g, "版");
+  const normalized = rephraseFoldSynonyms(text);
   const forms: StemForm[] = [{ kind: "raw", text: normalized }];
   const add = (kind: StemFormKind, form: string) => {
     if (!form) return;
@@ -318,8 +340,13 @@ function rephraseVersionInfo(text: string): { present: boolean; flavor: string }
     || lowered.split(/[^a-z0-9]+/).some(token => token === "version" || token === "versions");
   if (!present) return { present: false, flavor: "" };
   const flavors = new Set<string>();
-  if (/[旧舊老](?=バージョン|版)/.test(normalized) || /\bold(?=\s+versions?\b)/.test(lowered)) flavors.add("old");
-  if (/新(?=バージョン|版)/.test(normalized) || /\bnew(?=\s+versions?\b)/.test(lowered)) flavors.add("new");
+  const version = "(?:バージョン|ヴァージョン|版)";
+  if (new RegExp(`[旧舊老](?=${version})`).test(normalized)
+    || /(?:^|[^a-z])old\s+versions?\b/.test(lowered)
+    || /[旧舊老]\s*versions?\b/.test(lowered)) flavors.add("old");
+  if (new RegExp(`新(?=${version})`).test(normalized)
+    || /(?:^|[^a-z])new\s+versions?\b/.test(lowered)
+    || /新\s*versions?\b/.test(lowered)) flavors.add("new");
   return { present: true, flavor: [...flavors].sort().join(",") };
 }
 
@@ -409,8 +436,8 @@ function rephraseLimiterKey(text: string): string {
     .replace(/僅僅/g, "只").replace(/仅仅/g, "只")
     .replace(/只是/g, "只")
     .replace(/僅/g, "只").replace(/仅/g, "只");
-  // 其他 / 其它 / 其余 are the same limiter as 别的. 特别的 / 类别的 keep the noun 别.
-  const otherFolded = normalized.replace(/其他|其它|其余|其餘/g, "别的");
+  // 其他 / 其它 / 其余 / 另外 are the same limiter as 别的. 特别的 / 类别的 keep the noun 别.
+  const otherFolded = normalized.replace(/其他|其它|其余|其餘|另外/g, "别的");
   const keys: string[] = [];
   if (normalized.includes("不只")) keys.push("不只");
   if (normalized.replace(/不只/g, "").includes("只")) keys.push("只");

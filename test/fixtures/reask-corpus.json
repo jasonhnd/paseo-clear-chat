@@ -2465,6 +2465,150 @@
         "review5:rv6-biede-qita2"
       ],
       "baselineCarries": true
+    },
+    {
+      "id": "rv7-qita-duan",
+      "left": "其他方式怎么选？",
+      "right": "其它方式怎么选？",
+      "label": "应带",
+      "reason": "短句：其它与其他是同一限定，折后题干相等。基线 0.667 不带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-qita-duan"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "rv7-qiyu-duan",
+      "left": "其他方式怎么选？",
+      "right": "其余方式怎么选？",
+      "label": "应带",
+      "reason": "短句：其余与其他是同一限定。基线不带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-qiyu-duan"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "rv7-zhi-trad",
+      "left": "僅保存配置嗎？",
+      "right": "只保存配置嗎？",
+      "label": "应带",
+      "reason": "繁体僅与只同一限定。基线能带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-zhi-trad"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv7-vajon",
+      "left": "ヴァージョンは？",
+      "right": "版は？",
+      "label": "应带",
+      "reason": "ヴァージョン与版／バージョン是同一词。基线不带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-vajon"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "rv7-ver-ban",
+      "left": "Which version?",
+      "right": "Which 版？",
+      "label": "应带",
+      "reason": "英文 version 与版是同一词。基线不带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-ver-ban"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "rv7-lingwai",
+      "left": "其他方式可以保存配置吗？",
+      "right": "另外的方式可以保存配置吗？",
+      "label": "应带",
+      "reason": "另外与其他／别的同一限定。基线 0.762 不带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-lingwai"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "rv7-nage",
+      "left": "用哪一個？",
+      "right": "用哪個？",
+      "label": "应带",
+      "reason": "繁体哪個与哪一个同一词。基线不带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-nage"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "rv7-zhege",
+      "left": "用這個？",
+      "right": "用這一個？",
+      "label": "应带",
+      "reason": "繁体這個与這一個同一词。基线不带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-zhege"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "rv7-version1",
+      "left": "version 1?",
+      "right": "版1？",
+      "label": "应带",
+      "reason": "version 折成版，数字 1 相同。基线不带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-version1"
+      ],
+      "baselineCarries": false
+    },
+    {
+      "id": "rv7-old-vajon",
+      "left": "旧ヴァージョンを保存しますか",
+      "right": "新ヴァージョンを保存しますか",
+      "label": "不应带",
+      "reason": "旧与新的ヴァージョン是不同版本。基线会误带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-old-vajon"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv7-old-vajon2",
+      "left": "旧ヴァージョンを保存しますか",
+      "right": "バージョンを保存しますか",
+      "label": "不应带",
+      "reason": "旧ヴァージョン与バージョン：旧与未指定不同。基线会误带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-old-vajon2"
+      ],
+      "baselineCarries": true
+    },
+    {
+      "id": "rv7-bujin-no",
+      "left": "不僅保存配置到数据库吗？",
+      "right": "保存配置到数据库吗？",
+      "label": "不应带",
+      "reason": "不僅是不只类限定，一边有一边没有不配。基线会误带。",
+      "source": "real-page",
+      "sources": [
+        "real-page:rv7-bujin-no"
+      ],
+      "baselineCarries": true
     }
   ]
 }
