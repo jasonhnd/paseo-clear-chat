@@ -350,7 +350,8 @@
       "exitUnknown": "終了コード不明",
       "copy": "概要をコピー",
       "notCopied": "コピーできませんでした",
-      "noDetails": "このターンに表示できるファイルやコマンドはありません。"
+      "noDetails": "このターンに表示できるファイルやコマンドはありません。",
+      "tps": "このターン {{tokens}} token · 約 {{tps}} token/秒"
     },
     "receiptSent": "送信済み",
     "receiptPickedUp": "受け取りました · {{time}}",

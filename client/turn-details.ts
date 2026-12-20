@@ -1,4 +1,5 @@
 import type { CardTurnContext, TurnFileDetail } from "./answer-context";
+import type { TurnTps } from "./turn-tps";
 import { sanitizeCommandText } from "./command-sanitize";
 
 export { sanitizeCommandText };
@@ -96,11 +97,13 @@ export interface TurnSummaryCopy {
   moreCommands: string;
   exit: (code: number | null) => string;
   plan: (text: string) => string;
+  tps?: (reading: TurnTps) => string;
 }
 
 /** The exact lines the panel shows, with no diff body and no command output. */
 export function turnDetailsSummary(context: CardTurnContext, copy: TurnSummaryCopy): string {
   const lines: string[] = [copy.title];
+  if (context.tps && copy.tps) lines.push(copy.tps(context.tps));
   if (context.fileDetails.length > 0) {
     lines.push(copy.filesHeading);
     for (const file of context.fileDetails) {

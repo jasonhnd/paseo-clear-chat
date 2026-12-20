@@ -15,6 +15,7 @@ import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLanguageFor, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { turnDetailsSummary, turnFileCounts } from "../turn-details";
+import { formatTokenCount } from "../turn-tps";
 import { useLastDecisions } from "../last-decision";
 import { useProjectRoot } from "../project-root";
 import { mapRecalledLetters, normalizeRecallText } from "../../shared/decision-recall";
@@ -1406,6 +1407,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     : t("answerCard.turnDetails.moreFiles", { count: context.moreFiles });
   const turnMoreCommandsLine = context === null || context.moreCommands === 0 ? null
     : t("answerCard.turnDetails.moreCommands", { count: context.moreCommands });
+  // Per-turn true tokens and speed, once the turn ended; absent when the numbers could not
+  // prove a speed.
+  const turnTpsLine = context?.tps
+    ? t("answerCard.turnDetails.tps", { tokens: formatTokenCount(context.tps.tokens), tps: context.tps.tokensPerSecond })
+    : null;
   const copyTurnSummary = () => {
     if (!context) return;
     const summary = turnDetailsSummary(context, {
@@ -1417,6 +1423,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       moreCommands: turnMoreCommandsLine ?? "",
       exit: turnExitLabel,
       plan: text => t("answerCard.context.plan", { text }),
+      tps: reading => t("answerCard.turnDetails.tps", { tokens: formatTokenCount(reading.tokens), tps: reading.tokensPerSecond }),
     });
     void copyText(summary).then(() => setTurnCopyFailed(false)).catch(() => setTurnCopyFailed(true));
   };
@@ -2489,6 +2496,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           >
             <Text style={contextLine} numberOfLines={compact ? 1 : 2} ellipsizeMode="tail">{compact ? compactTurnLine : turnLine}</Text>
           </Pressable>}
+          {turnTpsLine ? <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text> : null}
           {replyAvailable ? replyButton : null}
           {decisionLines}
         </View> : null}
@@ -2621,6 +2629,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             <View testID="option-turn-details" style={{ gap: 8, width: "100%", alignSelf: "center", ...(replyMaxWidth ? { maxWidth: replyMaxWidth } : {}) }}>
               <ScrollView testID="option-turn-scroll" nestedScrollEnabled style={{ maxHeight: Math.max(160, Math.round(height * 0.5)) }}>
                 <View style={{ gap: 4 }}>
+                  {turnTpsLine ? <Text testID="option-turn-tps" style={label}>{turnTpsLine}</Text> : null}
                   {context.fileDetails.length > 0 ? <Text testID="option-turn-files-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.filesHeading")}</Text> : null}
                   {context.fileDetails.map((file, index) => {
                     const counts = turnFileCounts(file);
