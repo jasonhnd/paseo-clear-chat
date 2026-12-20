@@ -1,3 +1,21 @@
+## [0.22.1.4] - {{date}}
+
+### Changed
+
+- **After a reply ends, the conversation itself now shows the turn's token count and approximate speed line under that reply.** Under each finished reply in the Paseo conversation, Clear Chat now draws the same line the answer card already shows, as a small muted line of its own: `1,234 tokens this turn · ~38 tokens/s` in English, `本轮 1,234 token · 约 38 token/秒` in Simplified Chinese and `このターン 1,234 token · 約 38 token/秒` in Japanese, with the count grouped by thousands and the speed rounded to a whole number. The line is stored as a timeline item of its own, so it stays with the conversation: it is still there after a page reload, and a finished turn keeps exactly one line — a retry, a replay or two requests arriving together do not add a second. The answer card, the **This turn** panel and **Copy summary** are unchanged. The plugin server adds one internal call used only to append this line: it accepts only two positive whole numbers for a real reply already in that conversation (the turn must match an assistant message in that agent's timeline, the agent must not be archived, internal or background, and its workspace must be listed), and the server fixes the item's kind, version and id; a call that does not match a real reply is refused, and each turn gets at most one line. ({{pr}})
+
+- **The version is 0.22.1.4.** The minimum host is unchanged at Paseo 0.18.0. **What this release's checks covered.** In the web interface of Paseo 0.22.1, with a synthetic agent that did not call a real model (usage values simulated by the synthetic provider, not a real model): on the earlier build none of two completed turns with usage showed a line in the conversation, in the Simplified Chinese, English or Japanese interface; on this release's build each finished reply showed one line under the reply — Simplified Chinese read `本轮 1,600 token · 约 433 token/秒`, English read `1,600 tokens this turn · ~433 tokens/s` and Japanese read `このターン 1,600 token · 約 433 token/秒` — the line sat below its reply and outside the answer card, and after a page reload each of the six conversations still showed exactly one line for its turn; a first turn with no earlier baseline and a reply with no usage showed no line; the answer card's own line matched the earlier build word for word and read the same `433` tokens/s on the same conversation. Readings on the final build: 【待r34真页：对话流TPS行】. The full suite on the final merged build passed 【待r34全量：测试总数】 automated tests. Not checked in these runs: a real phone; the desktop app; a real model provider; a real screen reader; Safari.
+
+### Known limitations
+
+- **The line in the conversation is reported from the answer-card feed, only when the turn's count and streaming time are known, and it covers the main reply only.** The reading is sent from the same feed the answer card uses, so the line is not added to a turn that ends while the answer-card preference is off, while the conversation is not the focused one (including a turn you switch away from halfway), or on a layout where the composer has no answer button attached. It is not shown when the turn has no usage; for a Hermes agent the first turn after a page refresh or a new subscription has no earlier baseline and is not shown. The count covers the main reply only and leaves out sub-agents; the speed is approximate — the count divided by the time the model was actually streaming text, leaving out time waiting for tools and pauses longer than two seconds — which is why it reads `~` / `约`. A turn whose streaming time is under 50 ms or whose count is zero is not shown, and the server only checks the newest page of a conversation, so a turn that is no longer on it is not labelled.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.22.1.4 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.22.1.4`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host. This release changes the plugin server: after the update the plugin's server process runs the new version, which is where the new internal call lives.
+- Clear Chat 0.22.1.4 declares a Paseo 0.18.0 minimum, the same floor as the release before it. Host checks for this release: checked on Paseo 0.22.1 in the web interface with a synthetic agent (readings under "What this release's checks covered" above); the settings page version line, an older host and the native apps were not rechecked this round.
+- This release changes no settings and adds no data file. Existing settings, saved drafts and the decision ledger can still be read. A full rollback and re-upgrade was not tested.
+
 ## [0.22.1.3] - 2026-12-20
 
 ### Added
@@ -2041,6 +2059,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.22.1.4]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.1.3...v0.22.1.4
 [0.22.1.3]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.1.2...v0.22.1.3
 [0.22.1.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.1.1...v0.22.1.2
 [0.22.1.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.21.6.1...v0.22.1.1
