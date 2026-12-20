@@ -121,7 +121,7 @@ function fixture(t, options = {}) {
   const h = createToolHarness("web", { paseo, ui: { SidebarRow: "Host.SidebarRow" }, historyRpc, locale, preferences: { ...BASE_PREFERENCES } });
   const clock = h.load("client/my-messages-clock.ts");
   clock.setMyMessagesClock(() => FROZEN);
-  clock.setMyMessagesTimers({ set() { throw new Error("Calendar reads must not schedule timers"); }, clear() {} });
+  clock.setMyMessagesTimers({ set: () => 1, clear() {} });
   t.after(() => { h.unmount(); h.dispose(); clock.setMyMessagesClock(null); clock.setMyMessagesTimers(null); });
   const screens = new Map();
   const stop = h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen({

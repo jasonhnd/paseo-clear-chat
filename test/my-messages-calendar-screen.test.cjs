@@ -99,6 +99,7 @@ function fixture(t, options = {}) {
   const {
     historyRpc, locale = "en", compact = false, directory = [], histories = new Map(),
     realTheme = false, themeColors = {}, preferences, immediateTimers = false, directoryError = false,
+    clock: clockNow = () => FROZEN,
   } = options;
   const paseo = fakePaseo(directory, histories);
   paseo.directoryFails = directoryError;
@@ -106,12 +107,25 @@ function fixture(t, options = {}) {
   if (realTheme) harnessOptions.themeTokens = true;
   if (preferences) harnessOptions.preferences = preferences;
   const h = createToolHarness("web", harnessOptions);
-  const clock = h.load("client/my-messages-clock.ts");
-  clock.setMyMessagesClock(() => FROZEN);
-  clock.setMyMessagesTimers(immediateTimers
-    ? { set(callback) { callback(); return 1; }, clear() {} }
-    : { set() { throw new Error("Calendar reads must not schedule timers"); }, clear() {} });
-  t.after(() => { h.unmount(); h.dispose(); clock.setMyMessagesClock(null); clock.setMyMessagesTimers(null); });
+  const clockModule = h.load("client/my-messages-clock.ts");
+  clockModule.setMyMessagesClock(clockNow);
+  // The screen arms one timer at the next local midnight; reads arm none. A fixture that
+  // wants an immediate retry only fires timers under a second, so that midnight timer is
+  // recorded in the table instead of running inside the draw.
+  const pending = new Map();
+  let nextTimerId = 0;
+  const timers = {
+    pending,
+    set(callback, ms) {
+      if (immediateTimers && ms < 1_000) { callback(); return 0; }
+      const id = ++nextTimerId;
+      pending.set(id, { callback, ms });
+      return id;
+    },
+    clear(id) { pending.delete(id); },
+  };
+  clockModule.setMyMessagesTimers(timers);
+  t.after(() => { h.unmount(); h.dispose(); clockModule.setMyMessagesClock(null); clockModule.setMyMessagesTimers(null); });
   const screens = new Map();
   const stop = h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen({
     addScreen(screen) { screens.set(screen.id, screen); return () => {}; },
@@ -129,7 +143,22 @@ function fixture(t, options = {}) {
     .find(node => String(node.props.accessibilityLabel).startsWith(prefix));
   const monthCell = (tree, prefix) => all(tree, "my-messages-calendar-year-month")
     .find(node => String(node.props.accessibilityLabel).startsWith(prefix));
-  return { h, draw, all, one, cell, monthCell, paseo };
+  return { h, draw, all, one, cell, monthCell, paseo, timers };
+}
+
+/** Fire the one armed timer, the way a real timer would once its delay is up. */
+function fireNextTimer(timers) {
+  const entries = [...timers.pending.entries()];
+  assert.ok(entries.length > 0, "a timer is armed");
+  const [id, entry] = entries[0];
+  timers.pending.delete(id);
+  entry.callback();
+  return entry.ms;
+}
+
+function dotsAt(h, cell, tree, prefix) {
+  const target = cell(tree, prefix);
+  return target ? h.nodes(target, node => node.props?.testID === "my-messages-calendar-today-dot").length : 0;
 }
 
 /** Read the bubble's position. A percentage is one cell; numbers are pixels from a measured row. */
@@ -2819,4 +2848,162 @@ test("the bubble's point stays on its own cell after the card is clamped at an e
   const yearFrame = tooltipFrame(yearTip.props.style, 2, 4, 320);
   const yearCentre = 2.5 * (320 / 4);
   assert.ok(yearFrame.rowLeft <= yearCentre + 0.51 && yearCentre <= yearFrame.rowLeft + yearFrame.width + 0.51);
+});
+
+test("crossing local midnight moves today, the today dot and the Today button", async t => {
+  let now = new Date(2026, 11, 19, 23, 50).getTime();
+  const history = historyFor(daysResult({ "2026-12-19": 1, "2026-12-20": 2 }), {});
+  const { draw, one, cell, h, timers } = fixture(t, { historyRpc: history, clock: () => now });
+  draw();
+  await flush();
+  let tree = draw();
+  assert.equal(dotsAt(h, cell, tree, "Dec 19 Sat"), 1, "the today dot starts on the 19th");
+  assert.equal(dotsAt(h, cell, tree, "Dec 20 Sun"), 0);
+
+  now = new Date(2026, 11, 20, 0, 10).getTime();
+  fireNextTimer(timers);
+  await flush();
+  tree = draw();
+  assert.equal(dotsAt(h, cell, tree, "Dec 19 Sat"), 0, "the old day loses its today dot");
+  assert.equal(dotsAt(h, cell, tree, "Dec 20 Sun"), 1, "the new day wears the today dot");
+
+  one(tree, "my-messages-calendar-today").props.onPress();
+  await flush();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-screen-summary")), "Today · Dec 20 Sun");
+  const dayCalls = history.calls.filter(([kind]) => kind === "day");
+  assert.equal(dayCalls.at(-1)[1].day, "2026-12-20", "the Today button lands on the new day");
+});
+
+test("the calendar arms one midnight timer and its reads arm none", async t => {
+  const now = new Date(2026, 11, 19, 23, 50).getTime();
+  const history = historyFor(daysResult({ "2026-12-01": 1, "2026-12-19": 2, "2026-12-20": 1 }), {});
+  const { draw, one, cell, h, timers } = fixture(t, { historyRpc: history, clock: () => now });
+  const { startOfNextLocalDay } = h.load("shared/local-day.ts");
+  draw();
+  await flush();
+  const tree = draw();
+  assert.equal(timers.pending.size, 1, "mounting arms exactly one timer");
+  const [armed] = [...timers.pending.values()];
+  assert.equal(armed.ms, startOfNextLocalDay(now) - now + 50);
+
+  one(tree, "my-messages-calendar-prev").props.onPress();
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-next").props.onPress();
+  draw();
+  await flush();
+  cell(draw(), "Dec 10 Thu").props.onPress();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  draw();
+  await flush();
+
+  assert.equal(timers.pending.size, 1, "navigation and reads arm no extra timer");
+  assert.equal([...timers.pending.values()][0].ms, armed.ms, "the midnight timer is the same one");
+});
+
+test("an open week follows the new day across midnight only while it is the current week", async t => {
+  let now = new Date(2026, 11, 19, 23, 50).getTime();
+  const history = historyFor(daysResult({
+    "2026-12-14": 1, "2026-12-19": 2, "2026-12-20": 1, "2026-12-21": 1, "2026-12-22": 1,
+  }), {});
+  const { draw, one, cell, h, timers } = fixture(t, { historyRpc: history, clock: () => now });
+  draw();
+  await flush();
+  one(draw(), "my-messages-week-toggle").props.onPress();
+  await flush();
+  let tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-week-range")), "Dec 14–20");
+
+  // Saturday into Sunday is still the same week: the dot moves, the week label does not.
+  now = new Date(2026, 11, 20, 0, 10).getTime();
+  fireNextTimer(timers);
+  await flush();
+  draw();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-week-range")), "Dec 14–20");
+  assert.equal(dotsAt(h, cell, tree, "Dec 20 Sun"), 1);
+  assert.equal(dotsAt(h, cell, tree, "Dec 19 Sat"), 0);
+
+  // Sunday into Monday is a new week while the reader is on the current week.
+  now = new Date(2026, 11, 21, 0, 10).getTime();
+  fireNextTimer(timers);
+  await flush();
+  draw();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-week-range")), "Dec 21–27");
+
+  // A week the reader stepped back to is theirs: the next midnight leaves it alone.
+  one(tree, "my-messages-week-prev").props.onPress();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-week-range")), "Dec 14–20");
+  now = new Date(2026, 11, 22, 0, 10).getTime();
+  fireNextTimer(timers);
+  await flush();
+  tree = draw();
+  assert.equal(h.text(one(tree, "my-messages-week-range")), "Dec 14–20");
+});
+
+test("waking after a long sleep lands on the new day and re-arms for the next midnight", async t => {
+  let now = new Date(2026, 11, 19, 23, 50).getTime();
+  const history = historyFor(daysResult({ "2026-12-19": 1 }), {});
+  const { draw, cell, h, timers } = fixture(t, { historyRpc: history, clock: () => now });
+  draw();
+  await flush();
+  const { startOfNextLocalDay } = h.load("shared/local-day.ts");
+
+  now = new Date(2026, 11, 21, 9, 0).getTime();
+  fireNextTimer(timers);
+  await flush();
+  assert.equal(dotsAt(h, cell, draw(), "Dec 21 Mon"), 1, "a late timer still lands on the new day");
+  assert.equal(dotsAt(h, cell, draw(), "Dec 19 Sat"), 0);
+  assert.equal(timers.pending.size, 1, "it re-arms for the following midnight");
+  const armed = [...timers.pending.values()][0].ms;
+  assert.ok(armed > 0 && armed <= 24 * 60 * 60 * 1000, `the next wake is within a day: ${armed}`);
+  assert.equal(armed, startOfNextLocalDay(now) - now + 50);
+});
+
+test("becoming visible after midnight recomputes today", async t => {
+  let now = new Date(2026, 11, 19, 23, 50).getTime();
+  const listeners = new Map();
+  const doc = {
+    visibilityState: "hidden",
+    addEventListener(type, handler) { listeners.set(type, handler); },
+    removeEventListener(type, handler) { if (listeners.get(type) === handler) listeners.delete(type); },
+  };
+  const prior = globalThis.document;
+  globalThis.document = doc;
+  t.after(() => {
+    if (prior === undefined) delete globalThis.document;
+    else globalThis.document = prior;
+  });
+  const history = historyFor(daysResult({ "2026-12-19": 1, "2026-12-20": 2 }), {});
+  const { draw, cell, h, timers } = fixture(t, { historyRpc: history, clock: () => now });
+  const { startOfNextLocalDay } = h.load("shared/local-day.ts");
+  draw();
+  await flush();
+  assert.equal(dotsAt(h, cell, draw(), "Dec 19 Sat"), 1);
+  assert.ok(listeners.has("visibilitychange"), "the screen listens for visibility changes");
+  const first = [...timers.pending.entries()][0];
+  const firstDelay = first[1].ms;
+
+  now = new Date(2026, 11, 20, 0, 10).getTime();
+  doc.visibilityState = "hidden";
+  listeners.get("visibilitychange")();
+  assert.equal(timers.pending.size, 1);
+  assert.ok(timers.pending.has(first[0]), "a hidden page leaves the armed timer in place");
+  assert.equal([...timers.pending.values()][0].ms, firstDelay, "a hidden page does not re-arm");
+
+  doc.visibilityState = "visible";
+  listeners.get("visibilitychange")();
+  await flush();
+  assert.equal(timers.pending.size, 1, "the old timer is replaced, not doubled");
+  assert.equal(timers.pending.has(first[0]), false, "becoming visible clears the old timer");
+  assert.equal([...timers.pending.values()][0].ms, startOfNextLocalDay(now) - now + 50);
+  assert.equal(dotsAt(h, cell, draw(), "Dec 20 Sun"), 1, "becoming visible recomputes today");
+  assert.equal(dotsAt(h, cell, draw(), "Dec 19 Sat"), 0);
 });

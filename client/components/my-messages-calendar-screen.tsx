@@ -1,7 +1,7 @@
 import React from "react";
 import { FlatList, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { formatClock, localDateKey } from "../../shared/local-day";
+import { formatClock, localDateKey, startOfNextLocalDay } from "../../shared/local-day";
 import { formatDecisionCopy } from "../../shared/decision-ledger";
 import { historyUtteranceKey, indexPlainCardAnswers } from "../../shared/history-card-answer";
 import { weekStartOf } from "../../shared/decision-week";
@@ -32,7 +32,7 @@ import { displayedDayCount, type MyMessagesCalendarSnapshot } from "../my-messag
 import { loadDecisionWeek, type DecisionWeekLoad } from "../my-messages-decision-week";
 import { resetLastDecisionCache } from "../last-decision";
 import { formatDayLabel, formatDecisionMonthLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
-import { nowMs } from "../my-messages-clock";
+import { currentTimers, nowMs } from "../my-messages-clock";
 import type { MyMessagesSearch } from "../my-messages-search";
 import { updateEnhancerPreferences, useEnhancerPreferences } from "../preferences";
 import { isEmptyMessageText } from "../../shared/user-message-kind";
@@ -85,6 +85,46 @@ export function MyMessagesCalendarScreen({
   const emptyFill = React.useMemo(() => emptyCellFill(tokens, palette), [tokens, palette]);
 
   const today = localDateKey(nowMs());
+  // "Today" is recomputed on every render, so a page left open overnight needs one
+  // redraw when the local day turns. A single timer at the next local midnight does
+  // that; it re-arms from the current time, so a late wake (a sleeping laptop) still
+  // lands on the new day. Becoming visible re-checks the day and re-arms as well. No
+  // read is scheduled here: day reads still follow the selected day.
+  const [, setDayTick] = React.useState(0);
+  React.useEffect(() => {
+    let stopped = false;
+    let timer: unknown = null;
+    const arm = () => {
+      const now = nowMs();
+      const delay = Math.max(0, startOfNextLocalDay(now) - now) + 50;
+      timer = currentTimers().set(() => {
+        timer = null;
+        if (stopped) return;
+        setDayTick(value => value + 1);
+        arm();
+      }, delay);
+    };
+    const onVisible = () => {
+      const doc = (globalThis as { document?: { visibilityState?: string } }).document;
+      if (doc && doc.visibilityState === "hidden") return;
+      setDayTick(value => value + 1);
+      if (timer !== null) currentTimers().clear(timer);
+      arm();
+    };
+    arm();
+    const doc = (globalThis as {
+      document?: {
+        addEventListener?: (type: string, handler: () => void) => void;
+        removeEventListener?: (type: string, handler: () => void) => void;
+      };
+    }).document;
+    doc?.addEventListener?.("visibilitychange", onVisible);
+    return () => {
+      stopped = true;
+      if (timer !== null) currentTimers().clear(timer);
+      doc?.removeEventListener?.("visibilitychange", onVisible);
+    };
+  }, []);
   const selectedDay = snapshot.selectedDay;
   const [visibleMonth, setVisibleMonth] = React.useState<MonthKey>(monthKeyOfDay(selectedDay));
   const [year, setYear] = React.useState(() => Number(monthKeyOfDay(selectedDay).slice(0, 4)));
@@ -100,6 +140,16 @@ export function MyMessagesCalendarScreen({
   // the current week every time, and its own arrows move between weeks.
   const [weekOpen, setWeekOpen] = React.useState(false);
   const [weekStart, setWeekStart] = React.useState(() => weekStartOf(today));
+  // When the day turns while the reader is looking at the current week, the week view
+  // follows to the new week (a Sunday-to-Monday crossing). A week the reader stepped to
+  // with the arrows is theirs and stays where it is.
+  const previousToday = React.useRef(today);
+  React.useEffect(() => {
+    if (previousToday.current === today) return;
+    const before = previousToday.current;
+    previousToday.current = today;
+    if (weekOpen && weekStart === weekStartOf(before)) setWeekStart(weekStartOf(today));
+  }, [today, weekOpen, weekStart]);
   const [weekReload, setWeekReload] = React.useState(0);
   const [weekState, setWeekState] = React.useState<{ today: string; load: DecisionWeekLoad } | null>(null);
   // The draft is what the field shows; the controller's state is what the daemon answered.
