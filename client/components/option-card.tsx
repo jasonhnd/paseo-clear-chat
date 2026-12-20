@@ -2388,6 +2388,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             </Pressable>
           </View>
         </View> : null;
+  // The queue and the compact sheet wrap the whole card body in their scroll area. The
+  // docked card and the wide popover scroll only the question body, so the link belongs
+  // inside that scroll too: it moves and hides with the question instead of staying pinned
+  // above it. Its hidden slot keeps the same 24/44 px height on every surface.
+  const linkInQuestionScroll = pinnedBody && !compactSheet;
+  const optionsBelowLink = optionsBelowSurface ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+    {...(optionsBelowVisible ? {} : ({
+      accessibilityElementsHidden: true,
+      importantForAccessibility: "no-hide-descendants",
+      "aria-hidden": true,
+      tabIndex: -1,
+    } as object))}
+    onPress={() => {
+      if (!optionsBelowVisible || !optionsScrollId) return;
+      const first = session.set.questions[session.activeQuestion]?.options[0];
+      if (!first) return;
+      const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
+      scrollRowToTop(node, optionsScrollId);
+      afterClickRef.current = true;
+      measureOptionsBelowRef.current();
+    }}
+    style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }, optionsBelowVisible ? null : ({ visibility: "hidden", pointerEvents: "none" } as ViewStyle)]}>
+    <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
+  </Pressable> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
     <ScrollView testID="option-question-scroll" {...questionScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }} contentContainerStyle={cappedPopover && !compactSheet && rephraseEditorOpen ? restatementSendClearanceStyle : undefined}>
       {body}
@@ -2569,25 +2593,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {copyQuestionStatus === "tooLong" ? <Text testID="option-copy-question-note" accessibilityRole="alert" style={muted}>
           {t("answerCard.copyQuestion.tooLongNote", { limit: ANSWER_QUESTION_COPY_MAX_LENGTH })}
         </Text> : null}
-        {optionsBelowSurface ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
-          {...(optionsBelowVisible ? {} : ({
-            accessibilityElementsHidden: true,
-            importantForAccessibility: "no-hide-descendants",
-            "aria-hidden": true,
-            tabIndex: -1,
-          } as object))}
-          onPress={() => {
-            if (!optionsBelowVisible || !optionsScrollId) return;
-            const first = session.set.questions[session.activeQuestion]?.options[0];
-            if (!first) return;
-            const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
-            scrollRowToTop(node, optionsScrollId);
-            afterClickRef.current = true;
-            measureOptionsBelowRef.current();
-          }}
-          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }, optionsBelowVisible ? null : ({ visibility: "hidden", pointerEvents: "none" } as ViewStyle)]}>
-          <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
-        </Pressable> : null}
+        {linkInQuestionScroll ? null : optionsBelowLink}
         {pinnedBody ? null : rephraseEditor}
         {newerQuestion}
         {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -2736,7 +2742,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           if (!pinnedBody) return <>{body}{tail}</>;
           if (compactSheet) return <>{body}{rephraseEditor}{customOpen && customConfirmed === undefined
             ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight }}>{t("answerCard.hintCustom")}</Text> : null}{savedRepliesRow}{tail}</>;
-          return scrollQuestionBody(<>{body}{rephraseEditor}{savedRepliesRow}{tail}</>);
+          return scrollQuestionBody(<>{linkInQuestionScroll ? optionsBelowLink : null}{body}{rephraseEditor}{savedRepliesRow}{tail}</>);
         })()}
         {/* Keep the full preview in the narrow sheet without expanding its footer. */}
         {compactSheet ? preview : null}
