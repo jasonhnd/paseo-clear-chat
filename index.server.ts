@@ -5,6 +5,7 @@ import { archiveRecent } from "./server/background-archive";
 import { startArchiveScheduler } from "./server/archive-scheduler";
 import { HistoryArchive } from "./server/history-archive";
 import { registerHistoryHandlers } from "./server/history-rpc";
+import { registerTurnTpsTimeline } from "./server/turn-tps-timeline";
 import { registerDecisionExclusions } from "./server/decision-exclusions";
 import { createDecisionLedger } from "./server/decision-recall";
 import {
@@ -71,6 +72,7 @@ function registerServer(server: PluginServerContext) {
   // tells a child from a helper without reading a page for every agent on every scan.
   const agentPlacements = new Map<string, UnansweredAgentPlacement>();
   registerHistoryHandlers(server, { archive, ledger: decisions, unansweredAgents: agentPlacements, decisionTurns });
+  registerTurnTpsTimeline(server);
   // "Not a decision": the one write over the same archive. Additive, like the reads; a host
   // that refuses the method keeps every other surface and the card simply offers no action.
   registerDecisionExclusions(server, archive);
