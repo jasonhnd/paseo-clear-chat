@@ -1,6 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { decisionOutcomeSchema } from "./answer-outcome";
+import { projectlessAgentsInputSchema } from "./projectless-report";
 
 /**
  * Contracts for the read-only history reader.
@@ -18,6 +19,8 @@ const monthSchema = z.string().regex(/^\d{4}-\d{2}$/);
 
 export const historyDaysInputSchema = z.object({
   timeZone: z.string().min(1).max(64),
+  /** Project-less agents the client's app connection sees; omitted by older clients. */
+  projectlessAgents: projectlessAgentsInputSchema,
 });
 
 export const historyDayCountSchema = z.object({
@@ -90,6 +93,8 @@ export const historyDaysResultSchema = z.object({
 export const historyDayInputSchema = z.object({
   day: daySchema,
   timeZone: z.string().min(1).max(64),
+  /** Project-less agents the client's app connection sees; omitted by older clients. */
+  projectlessAgents: projectlessAgentsInputSchema,
 });
 
 export const historyDayRowSchema = z.object({
@@ -149,6 +154,8 @@ export const historyDecisionSchema = z.object({
   optionText: z.string().nullable(),
   note: z.string().nullable(),
   source: z.enum(["card", "typed"]),
+  /** The conversation's workspace belongs to no project (Paseo 0.22 project-less workspace). */
+  projectless: z.literal(true).optional(),
   /**
    * The ledger keyed this record by a host message id, not only by its instant. The first
    * version offers "not a decision" only for such a record; absent on an older daemon's answer.

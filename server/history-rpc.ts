@@ -22,6 +22,8 @@ import type { DecisionLedger } from "./decision-recall";
 import { registerDecisionsForAgent } from "./decisions-for-agent";
 import { rememberPaseo } from "./paseo-handle";
 import { listHistoryConversations } from "./history-conversations";
+import { normalizeProjectlessAgents } from "../shared/projectless-report";
+import { rememberProjectlessAgents } from "./projectless-report-cache";
 import { countDaysAndConversationMonths } from "./history-conversation-months";
 import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
 
@@ -102,7 +104,16 @@ export function registerHistoryHandlers(
     server.handle(historyDaysRpc, async (input, context) => {
       requireCompleteRegistration(registration);
       rememberPaseo(context.paseo);
-      const { conversations, directoryPartial } = await listHistoryConversations(context.paseo);
+      // A client on Paseo 0.22 reports the project-less agents its app connection sees. The
+      // report is only a list of ids: the directory read verifies each with the host's
+      // exact-id timeline read, and only the accepted rows are cached for the background pass.
+      const rawReport = input?.projectlessAgents;
+      const { conversations, directoryPartial, verifiedProjectless, rejectedProjectlessIds } = await listHistoryConversations(context.paseo, {
+        projectlessAgents: normalizeProjectlessAgents(rawReport),
+      });
+      await rememberProjectlessAgents(rawReport, {
+        home: options.home, now, verified: verifiedProjectless ?? [], rejectedIds: rejectedProjectlessIds,
+      });
       const fast = readHistoryData({ conversations, root: options.root, timeZone: input.timeZone });
       // A partial directory has not seen every conversation; the sessions it did not see
       // are not proof that Hermes dropped them, so only the read set is authoritative.
@@ -148,7 +159,13 @@ export function registerHistoryHandlers(
     server.handle(historyDayRpc, async (input, context) => {
       requireCompleteRegistration(registration);
       rememberPaseo(context.paseo);
-      const { conversations, directoryPartial } = await listHistoryConversations(context.paseo);
+      const rawReport = input?.projectlessAgents;
+      const { conversations, directoryPartial, verifiedProjectless, rejectedProjectlessIds } = await listHistoryConversations(context.paseo, {
+        projectlessAgents: normalizeProjectlessAgents(rawReport),
+      });
+      await rememberProjectlessAgents(rawReport, {
+        home: options.home, now, verified: verifiedProjectless ?? [], rejectedIds: rejectedProjectlessIds,
+      });
       const fast = readHistoryData(
         { conversations, root: options.root, timeZone: input.timeZone },
         input.day,
@@ -232,6 +249,7 @@ export function registerHistoryHandlers(
   registerUnansweredQuestions(server, {
     now: options.now,
     agentPlacements: options.unansweredAgents,
+    home: options.home,
     log,
   });
   // The "last time" hint is another additive read over the same decision archive. A host that
@@ -343,6 +361,7 @@ function decisionsOnDay(
         optionText: record.optionText,
         note: record.note,
         source: record.source,
+        ...(record.projectless ? { projectless: true as const } : {}),
         // A host message id is the stable identity the first version requires before it offers
         // "not a decision"; a record keyed only by its instant stays view-only.
         ...(typeof record.messageId === "string" && record.messageId.trim().length > 0

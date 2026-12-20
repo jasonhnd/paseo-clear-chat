@@ -13,6 +13,8 @@ import { backfillStatus } from "./decision-backfill";
 import { listHistoryConversations } from "./history-conversations";
 import { readHistoryData, zoneDayKey } from "./history-reader";
 import { rememberPaseo } from "./paseo-handle";
+import { normalizeProjectlessAgents } from "../shared/projectless-report";
+import { rememberProjectlessAgents } from "./projectless-report-cache";
 import { collectTimelineSearchMessages, type TimelinePartialConversation } from "./search-timeline";
 import { localDateKey } from "../shared/local-day";
 
@@ -67,7 +69,13 @@ export function registerHistorySearch(
       if (searchQueryLength(input.query) < SEARCH_MIN_CHARS) {
         return emptyAnswer(0);
       }
-      const { conversations, directoryPartial } = await listHistoryConversations(context.paseo);
+      const rawReport = input?.projectlessAgents;
+      const { conversations, directoryPartial, verifiedProjectless, rejectedProjectlessIds } = await listHistoryConversations(context.paseo, {
+        projectlessAgents: normalizeProjectlessAgents(rawReport),
+      });
+      await rememberProjectlessAgents(rawReport, {
+        home: options.home, now, verified: verifiedProjectless ?? [], rejectedIds: rejectedProjectlessIds,
+      });
       const fast = readHistoryData({ conversations, root: options.root, timeZone: input.timeZone });
       const titles = new Map<string, string | null>(
         conversations.map(conversation => [conversation.id, conversation.title ?? null]),

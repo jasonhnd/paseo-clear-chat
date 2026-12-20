@@ -1,10 +1,11 @@
 import React from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { formatClock } from "../../shared/local-day";
 import type { HistoryDecisionBackfill } from "../../shared/history-rpc";
 import {
   canGoToNextWeek,
   countDecisionWeekProjects,
+  DECISION_WEEK_NO_PROJECT,
   DECISION_WEEK_OTHER_PROJECT,
   decisionWeekGroupProject,
   filterDecisionWeek,
@@ -126,7 +127,7 @@ export function MyMessagesDecisionWeek({
         onPress={() => setProjectFilter(project)}
         style={{
           minHeight: compact ? 44 : 32,
-          maxWidth: compact ? "100%" : undefined,
+          maxWidth: "100%",
           paddingHorizontal: 12,
           justifyContent: "center",
           borderRadius: 16,
@@ -147,8 +148,8 @@ export function MyMessagesDecisionWeek({
   }
 
   const nextAllowed = canGoToNextWeek(weekStart, today);
-  // The compact chip row wraps so a narrow screen shows every project without sideways
-  // scrolling; a wide screen keeps the single scrolling row.
+  // The chip row wraps at every width so every project is visible without sideways
+  // scrolling; an overlong name is capped at the full row and shortened with an ellipsis.
   const projectChips = [
     projectChip(
       "my-messages-week-project-all",
@@ -158,7 +159,11 @@ export function MyMessagesDecisionWeek({
     ),
     ...projectCounts.map(entry => {
       const other = entry.project === DECISION_WEEK_OTHER_PROJECT;
-      const name = other ? t("myMessages.decisions.projectOther") : entry.project;
+      const name = other
+        ? t("myMessages.decisions.projectOther")
+        : entry.project === DECISION_WEEK_NO_PROJECT
+          ? t("myMessages.decisions.projectNone")
+          : entry.project;
       return projectChip(
         "my-messages-week-project-chip",
         `${name} ${entry.count}`,
@@ -194,26 +199,13 @@ export function MyMessagesDecisionWeek({
       </View>
       <Text testID="my-messages-week-count" style={body}>{t("myMessages.decisions.weekCount", { count })}</Text>
       {count > 0 ? (
-        compact ? (
-          <View
-            testID="my-messages-week-project-chips"
-            accessibilityLabel={t("myMessages.decisions.projectFilter")}
-            style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}
-          >
-            {projectChips}
-          </View>
-        ) : (
-          <ScrollView
-            horizontal
-            testID="my-messages-week-project-chips"
-            accessibilityLabel={t("myMessages.decisions.projectFilter")}
-            showsHorizontalScrollIndicator={false}
-            style={{ flexGrow: 0, flexShrink: 0 }}
-            contentContainerStyle={{ flexDirection: "row", gap: 6 }}
-          >
-            {projectChips}
-          </ScrollView>
-        )
+        <View
+          testID="my-messages-week-project-chips"
+          accessibilityLabel={t("myMessages.decisions.projectFilter")}
+          style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}
+        >
+          {projectChips}
+        </View>
       ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <Pressable
@@ -272,7 +264,7 @@ export function MyMessagesDecisionWeek({
                     <Text
                       testID="my-messages-week-conversation-project"
                       style={{ ...muted, flexShrink: 0 }}
-                    >{` · ${project}`}</Text>
+                    >{` · ${project === DECISION_WEEK_NO_PROJECT ? t("myMessages.decisions.projectNone") : project}`}</Text>
                   ) : null}
                 </View>
                 {conversation.decisions.map((decision, index) => (

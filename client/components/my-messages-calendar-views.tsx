@@ -413,20 +413,21 @@ function fittingBubbleLabel(
  * Before then, the first column sticks to the left, the last column sticks to the right,
  * and any column between them shifts by whole cells as a single percentage. The width
  * is the whole row, so the bubble cannot hang past either edge. No min, max or calc.
- * Every card opens above its cell: the grid keeps a clear band between the weekday
- * names and the first row (and above the year grid) for the first row's card, so no
- * card covers a weekday name or the next row's date. The band is sized by
- * `firstRowClearance`, which follows the same text scale the card does.
+ * Every card opens above its cell, except a first-row card: the grid keeps no blank band
+ * above the first row, so that card opens inside its own row, where the row is taller
+ * than the card and its point. It covers neither the weekday names above the row nor
+ * the next row's dates below it.
  */
 function bubbleStyle(
   column: number, columns: number, rowWidth: number | null, tokens: ExtendedThemeTokens, label: string,
+  inFirstRow = false,
 ): ViewStyle {
   const base: ViewStyle = {
     position: "absolute", zIndex: 20,
     paddingVertical: BUBBLE_PAD_Y, paddingHorizontal: BUBBLE_PAD_X, borderRadius: 8,
     backgroundColor: tokens.bubbleSurface, borderWidth: BUBBLE_RULE, borderColor: tokens.bubbleBorder,
     ...tokens.bubbleShadow,
-    bottom: "100%", marginBottom: BUBBLE_LIFT,
+    ...(inFirstRow ? { top: 0 } : { bottom: "100%" as ViewStyle["bottom"], marginBottom: BUBBLE_LIFT }),
   };
   const index = column < 0 ? 0 : column > columns - 1 ? columns - 1 : column;
   if (rowWidth !== null && rowWidth > 0) {
@@ -449,35 +450,27 @@ function bubbleCardHeight(tokens: ExtendedThemeTokens): number {
 }
 
 /**
- * Blank band kept between the weekday names and the first day row, and above the year
- * grid, so a first-row card that opens above its cell stays inside the grid. The card
- * grows with the text scale, so the band is computed from the card's own height and lift
- * rather than a fixed pixel value.
- */
-function firstRowClearance(tokens: ExtendedThemeTokens): number {
-  return bubbleCardHeight(tokens) + BUBBLE_LIFT;
-}
-
-/**
  * The point under the card. It lives in the cell wrapper rather than in the
  * card, so its centre is always the centre of the cell the pointer is on —
  * even when the card itself had to slide inward at the grid edge. The square is
  * rotated 45 degrees; the card covers its upper half, leaving a short triangle.
  * Only the right and bottom borders are drawn: after the rotation those are the
  * two edges that face the reader below the card, so the point closes on both
- * sides instead of leaving one edge open.
+ * sides instead of leaving one edge open. A first-row card sits inside its row, so
+ * its point hangs from the card's lower edge instead of the row's top edge.
  */
-function bubbleArrowStyle(tokens: ExtendedThemeTokens): ViewStyle {
-  return {
+function bubbleArrowStyle(tokens: ExtendedThemeTokens, inFirstRow = false): ViewStyle {
+  const base: ViewStyle = {
     position: "absolute", left: "50%",
-    marginLeft: -BUBBLE_ARROW / 2, marginBottom: BUBBLE_LIFT - BUBBLE_ARROW / 2,
-    bottom: "100%",
+    marginLeft: -BUBBLE_ARROW / 2,
     width: BUBBLE_ARROW, height: BUBBLE_ARROW,
     backgroundColor: tokens.bubbleSurface,
     borderRightWidth: BUBBLE_RULE, borderBottomWidth: BUBBLE_RULE,
     borderColor: tokens.bubbleBorder,
     transform: [{ rotate: "45deg" }], zIndex: 21,
   };
+  if (inFirstRow) return { ...base, top: bubbleCardHeight(tokens) - BUBBLE_ARROW / 2 };
+  return { ...base, bottom: "100%", marginBottom: BUBBLE_LIFT - BUBBLE_ARROW / 2 };
 }
 
 function LevelWash({ opacity, color, radius }: { opacity: number; color: string; radius: number }) {
@@ -749,9 +742,6 @@ export function CalendarMonthView({
           </Text>
         ))}
       </View>
-      {/* The first row's card opens above its cell, so this band keeps the weekday
-          names clear of it instead of letting the card cover them. */}
-      <View testID="my-messages-calendar-bubble-clearance" style={{ height: firstRowClearance(tokens) }} />
       {rows.map((row, week) => (
         <View key={week} testID="my-messages-calendar-row" onLayout={event => {
           const width = event.nativeEvent.layout.width;
@@ -868,10 +858,10 @@ export function CalendarMonthView({
                 </Pressable>
                 {showTooltip ? (
                   <>
-                    <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(column, 7, rowWidth, tokens, bubbleLabel)}>
+                    <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(column, 7, rowWidth, tokens, bubbleLabel, week === 0)}>
                       <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{bubbleLabel}</Text>
                     </View>
-                    <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens)} />
+                    <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens, week === 0)} />
                   </>
                 ) : null}
               </View>
@@ -1012,7 +1002,7 @@ export function CalendarYearView({
         if (width > 0) setRowWidth(current => current === width ? current : width);
       }}
       {...keyProps}
-      style={{ flexDirection: "row", flexWrap: "wrap", paddingTop: firstRowClearance(tokens) }}
+      style={{ flexDirection: "row", flexWrap: "wrap" }}
     >
       {months.map((cell, index) => {
         const level = countLevel(cell.total, thresholds);
@@ -1112,10 +1102,10 @@ export function CalendarYearView({
             </Pressable>
             {showTooltip ? (
               <>
-                <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(index % columns, columns, rowWidth, tokens, yearLabel)}>
+                <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(index % columns, columns, rowWidth, tokens, yearLabel, index < columns)}>
                   <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{yearLabel}</Text>
                 </View>
-                <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens)} />
+                <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens, index < columns)} />
               </>
             ) : null}
           </View>

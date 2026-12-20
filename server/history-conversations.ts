@@ -1,6 +1,8 @@
 import type { PaseoAgent, PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
 import { approvalAgentFrom, pendingApprovalFrom, PARENT_AGENT_ID_LABEL, type ApprovalAgent, type PendingApprovalRow } from "../shared/pending-approvals";
+import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import type { HistoryConversation } from "./history-reader";
+import { verifyProjectlessAgents } from "./projectless-verify";
 
 /**
  * The conversation list the history reader works from.
@@ -30,6 +32,18 @@ export interface HistoryConversationList {
   /** True when the walk stopped at its page or time limit. */
   directoryPartial: boolean;
   approvals?: ListedApprovals;
+  /**
+   * The reported project-less agents the host verified and this call accepted into the
+   * directory (never a server-listed id, never a filtered child). The only rows a caller
+   * may put in the report cache.
+   */
+  verifiedProjectless?: ProjectlessReportAgent[];
+  /**
+   * Ids the host refused, or whose snapshot is hidden. Present only when the caller passed
+   * `projectlessAgents`. A caller may remove these from the stored report; ids past the
+   * verify cap are not included.
+   */
+  rejectedProjectlessIds?: string[];
 }
 
 export interface ListedApprovals {
@@ -55,6 +69,12 @@ export interface HistoryConversationOptions {
   unansweredAgents?: ReadonlyMap<string, UnansweredAgentPlacement>;
   /** Also look in hidden workspaces, but return only known children, including detached ones. */
   childrenInAnyWorkspace?: boolean;
+  /**
+   * Project-less agents a client reported from its app connection. The server connection on
+   * Paseo 0.22 hides them; the report is merged after the directory walk. A server entry with
+   * the same id always wins, and the same filtering rules apply to a reported agent.
+   */
+  projectlessAgents?: readonly ProjectlessReportAgent[];
 }
 
 export interface UnansweredAgentPlacement {
@@ -123,6 +143,9 @@ export async function listHistoryConversations(
 ): Promise<HistoryConversationList> {
   const includeArchived = options.includeArchived !== false;
   const found = new Map<string, HistoryConversation>();
+  // Every id the server's own directory answered, whether or not it became a row: a child,
+  // a helper or an internal agent the server listed must never come back through a report.
+  const seenIds = new Set<string>();
   const approvals: ListedApprovals | undefined = options.includeApprovals ? { rows: [], checked: [], agents: new Map() } : undefined;
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
@@ -139,6 +162,7 @@ export async function listHistoryConversations(
       break;
     }
     for (const { agent } of result.entries) {
+      if (agent?.id) seenIds.add(agent.id);
       if (approvals && agent?.id && !approvals.agents.has(agent.id)) {
         const placement = approvalDirectoryAgent(agent, options.unansweredAgents);
         approvals.agents.set(agent.id, placement);
@@ -165,7 +189,50 @@ export async function listHistoryConversations(
     seenCursors.add(next);
     cursor = next;
   }
-  return { conversations: [...found.values()], directoryPartial, approvals };
+  const batch = await verifyProjectlessAgents(paseo, options.projectlessAgents, { skip: seenIds });
+  const verifiedProjectless: ProjectlessReportAgent[] = [];
+  for (const verified of batch.rows) {
+    // The client's fields are hints only. `verified` is the host snapshot. A hidden agent
+    // (internal / background, which the server directory already refuses to list) never
+    // becomes a row and is named in `failedIds` so the stored report drops it too.
+    const conversation = historyConversationFromAgent(reportAgent(verified), options);
+    if (!conversation) continue;
+    if (!includeArchived && conversation.archivedAt !== null) continue;
+    found.set(verified.id, { ...conversation, projectless: true });
+    verifiedProjectless.push(verified);
+  }
+  return {
+    conversations: [...found.values()],
+    directoryPartial,
+    approvals,
+    ...(options.projectlessAgents !== undefined ? {
+      verifiedProjectless,
+      rejectedProjectlessIds: batch.failedIds,
+    } : {}),
+  };
+}
+
+/**
+ * Build the agent shape `historyConversationFromAgent` reads from one reported entry. Only
+ * the validated fields travel; `sessionId` is `runtimeInfo.sessionId`, and the child label is
+ * the same label the host puts on a directory entry.
+ */
+function reportAgent(entry: ProjectlessReportAgent): PaseoAgent {
+  return {
+    id: entry.id,
+    title: entry.title ?? null,
+    cwd: entry.cwd ?? null,
+    workspaceId: entry.workspaceId ?? null,
+    createdAt: entry.createdAt ?? undefined,
+    updatedAt: entry.updatedAt ?? undefined,
+    lastUserMessageAt: entry.lastUserMessageAt ?? null,
+    archivedAt: entry.archivedAt ?? undefined,
+    status: entry.status ?? null,
+    background: entry.background,
+    internal: entry.internal,
+    runtimeInfo: entry.sessionId === undefined ? undefined : { sessionId: entry.sessionId },
+    labels: entry.parentAgentId ? { [PARENT_AGENT_ID_LABEL]: entry.parentAgentId } : {},
+  } as unknown as PaseoAgent;
 }
 
 /**

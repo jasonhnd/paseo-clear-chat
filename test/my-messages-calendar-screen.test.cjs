@@ -1770,6 +1770,49 @@ test("wide header Today, Refresh and month title keep their text sized target", 
   }
 });
 
+test("the compact decision and week toggles meet the 44 pixel header target in day and week views", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }, { firstDay: dayKey(0) }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  const header = one(draw(), "my-messages-calendar-today").props.style;
+  for (const id of ["my-messages-decisions-toggle", "my-messages-week-toggle"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.ok(style.minHeight >= 44, `${id} minHeight ${style.minHeight}`);
+    assert.ok(style.minWidth >= 44, `${id} minWidth ${style.minWidth}`);
+    // The switches keep the shared button shape: same padding and radius as the header controls.
+    assert.equal(style.paddingVertical, header.paddingVertical, `${id} paddingVertical`);
+    assert.equal(style.paddingHorizontal, header.paddingHorizontal, `${id} paddingHorizontal`);
+    assert.equal(style.borderRadius, header.borderRadius, `${id} borderRadius`);
+    assert.equal(style.borderWidth, header.borderWidth, `${id} borderWidth`);
+  }
+  // Opening the week renders the same control row above the week panel; both stay 44 px.
+  one(draw(), "my-messages-week-toggle").props.onPress();
+  await flush();
+  for (const id of ["my-messages-decisions-toggle", "my-messages-week-toggle"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.ok(style.minHeight >= 44, `week view ${id} minHeight ${style.minHeight}`);
+    assert.ok(style.minWidth >= 44, `week view ${id} minWidth ${style.minWidth}`);
+  }
+});
+
+test("wide decision and week toggles keep their original 32 pixel target", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }, { firstDay: dayKey(0) }),
+    { [dayKey(0)]: dayResult([]) });
+  const { draw, one } = fixture(t, { historyRpc: history, compact: false });
+  draw();
+  await flush();
+  for (const id of ["my-messages-decisions-toggle", "my-messages-week-toggle"]) {
+    const style = one(draw(), id).props.style ?? {};
+    assert.equal(style.minHeight, 32, `${id} minHeight ${style.minHeight}`);
+    assert.equal(style.minWidth, undefined, `${id} minWidth ${style.minWidth}`);
+    assert.equal(style.paddingVertical, 6, id);
+    assert.equal(style.paddingHorizontal, 10, id);
+    assert.equal(style.borderRadius, 8, id);
+  }
+});
+
 test("all three locales define the calendar text with matching interpolation", () => {
   const keys = {
     today: [], previousMonth: [], nextMonth: [], previousYear: [], nextYear: [],
@@ -2043,55 +2086,73 @@ test("a measured narrow year row shortens the month bubble instead of clipping i
   assert.match(String(monthCell(draw(), "March 2026").props.accessibilityLabel), /March 2026 · 3 messages/);
 });
 
-test("a first-row bubble sits in reserved clearance so it covers neither the weekday names nor the next row", async t => {
+test("the month grid keeps no reserved band and a first-row bubble stays inside its own row", async t => {
   const history = historyFor(daysResult({ [dayKey(0)]: 2 }, { firstDay: "2026-03-09" }),
     { [dayKey(0)]: dayResult([]) });
-  const cardReach = (h, tip) => {
+  const cardHeight = (h, tip) => {
     const text = h.nodes(tip, node => node.type === "Text")[0];
     const style = tip.props.style;
-    assert.equal(style.position, "absolute");
-    assert.equal(style.bottom, "100%", "the card opens above its cell");
-    assert.equal(style.top, undefined, "the card does not open below the cell");
-    assert.equal(style.marginBottom, 6);
-    const height = text.props.style.lineHeight + style.paddingVertical * 2 + style.borderWidth * 2;
-    return height + style.marginBottom;
+    return text.props.style.lineHeight + style.paddingVertical * 2 + style.borderWidth * 2;
+  };
+  const rowHeight = (h, placed, label, cell) => {
+    const node = cell(placed, label);
+    const style = node.props.style;
+    const line = h.nodes(node, item => item.props?.testID === "my-messages-calendar-day-number")[0].props.style.height;
+    const gap = h.nodes(node, item => item.props?.testID === "my-messages-calendar-day-body")[0].props.style.gap;
+    const content = line * 2 + gap * 2 + 4
+      + (style.paddingVertical ?? 0) * 2 + (style.borderWidth ?? 0) * 2;
+    const wrap = pathTo(placed, node).find(item => item.props?.testID === "my-messages-calendar-cell-wrap");
+    return Math.max(style.minHeight ?? 0, content) + (wrap.props.style.padding ?? 0) * 2;
   };
   const checkMonth = async (compact, label) => {
-    const { draw, cell, h } = fixture(t, { historyRpc: history, compact });
+    const { draw, cell, one, h } = fixture(t, { historyRpc: history, compact });
     draw();
     await flush();
+    assert.equal(h.nodes(draw(), node => node.props?.testID === "my-messages-calendar-bubble-clearance").length, 0,
+      `${label}: the month grid keeps no permanent band`);
     // March's first row is 23 February - 1 March.
     cell(draw(), "Mar 1 Sun").props.onHoverIn();
     const placed = layoutBox(draw, h, "my-messages-calendar-row", 282);
-    const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
-    const arrow = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
-    const reach = cardReach(h, tip);
-    assert.equal(arrow.props.style.bottom, "100%", `${label}: the point still faces down from the card`);
-    assert.equal(arrow.props.style.top, undefined);
-    assert.equal(arrow.props.style.marginBottom, 2);
-    const grid = h.nodes(placed, node => node.props.testID === "my-messages-calendar-grid")[0];
+    const grid = one(placed, "my-messages-calendar-grid");
     const children = elementChildren(grid);
     const ids = children.map(node => node.props.testID);
     const weekdays = ids.indexOf("my-messages-calendar-weekdays");
-    const clearance = ids.indexOf("my-messages-calendar-bubble-clearance");
-    const firstRow = ids.indexOf("my-messages-calendar-row");
     assert.ok(weekdays >= 0, `${label}: the weekday header is rendered`);
     assert.equal(h.nodes(children[weekdays], node => node.type === "Text").length, 7);
-    assert.equal(clearance, weekdays + 1, `${label}: the reserved band sits right below the weekday header`);
-    assert.equal(firstRow, clearance + 1, `${label}: the first day row follows the reserved band`);
-    const band = children[clearance].props.style.height;
-    assert.ok(band >= reach, `${label}: the band is ${band}px but the card reaches ${reach}px above its cell`);
+    assert.equal(ids[weekdays + 1], "my-messages-calendar-row",
+      `${label}: the first day row follows the weekday header with no band between them`);
+    const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    const arrow = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
+    assert.ok(tip, `${label}: a first-row bubble still appears`);
+    assert.equal(tip.props.style.position, "absolute");
+    assert.equal(tip.props.style.top, 0, `${label}: the card starts at the top of its own cell row`);
+    assert.equal(tip.props.style.bottom, undefined,
+      `${label}: the card no longer hangs above its row over the weekday names`);
+    assert.equal(tip.props.style.marginBottom, undefined);
+    const height = cardHeight(h, tip);
+    assert.equal(arrow.props.style.top, height - 4, `${label}: the point hangs from the card's lower edge`);
+    assert.equal(arrow.props.style.bottom, undefined);
+    const reach = arrow.props.style.top + arrow.props.style.height;
+    const row = rowHeight(h, placed, "Mar 1 Sun", cell);
+    assert.ok(reach <= row,
+      `${label}: card and point (${reach}px) stay inside the first row (${row}px), clear of the weekday names and the next row`);
 
     // A middle row keeps its card directly above its cell.
     cell(draw(), "Mar 15 Sun").props.onHoverIn();
     const middle = layoutBox(draw, h, "my-messages-calendar-row", 282);
     const middleTip = h.nodes(middle, node => node.props.testID === "my-messages-calendar-tooltip")[0];
-    cardReach(h, middleTip);
+    const middleArrow = h.nodes(middle, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
+    assert.equal(middleTip.props.style.bottom, "100%", `${label}: a middle-row card opens above its cell`);
+    assert.equal(middleTip.props.style.top, undefined);
+    assert.equal(middleTip.props.style.marginBottom, 6);
+    assert.equal(middleArrow.props.style.bottom, "100%", `${label}: its point faces down from the card`);
+    assert.equal(middleArrow.props.style.top, undefined);
+    assert.equal(middleArrow.props.style.marginBottom, 2);
   };
   await checkMonth(true, "narrow");
   await checkMonth(false, "wide");
 
-  // The reserved band grows with the text scale, as the card does.
+  // The first-row card still fits its row at a larger text scale, and the grid still has no band.
   const scaled = { ...BASE_PREFERENCES, textScale: 1.35 };
   const zoom = fixture(t, {
     historyRpc: history, compact: true, realTheme: true, themeColors: DARK_THEME, preferences: scaled,
@@ -2100,31 +2161,48 @@ test("a first-row bubble sits in reserved clearance so it covers neither the wee
   await flush();
   zoom.cell(zoom.draw(), "Mar 1 Sun").props.onHoverIn();
   const zoomPlaced = layoutBox(zoom.draw, zoom.h, "my-messages-calendar-row", 282);
+  assert.equal(zoom.h.nodes(zoomPlaced, node => node.props?.testID === "my-messages-calendar-bubble-clearance").length, 0);
   const zoomTip = zoom.h.nodes(zoomPlaced, node => node.props.testID === "my-messages-calendar-tooltip")[0];
-  const zoomReach = cardReach(zoom.h, zoomTip);
-  const zoomBand = zoom.h.nodes(zoomPlaced, node => node.props.testID === "my-messages-calendar-bubble-clearance")[0];
-  assert.ok(zoomBand && zoomBand.props.style.height >= zoomReach,
-    `scaled band ${zoomBand?.props.style.height} fits scaled card reach ${zoomReach}`);
-  assert.ok(zoomReach > 36, "the fixture really grew the card");
+  const zoomArrow = zoom.h.nodes(zoomPlaced, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
+  const zoomHeight = cardHeight(zoom.h, zoomTip);
+  assert.ok(zoomHeight > 30, "the fixture really grew the card");
+  assert.equal(zoomTip.props.style.top, 0);
+  assert.equal(zoomArrow.props.style.top, zoomHeight - 4);
+  const zoomRow = rowHeight(zoom.h, zoomPlaced, "Mar 1 Sun", zoom.cell);
+  assert.ok(zoomArrow.props.style.top + zoomArrow.props.style.height <= zoomRow,
+    `scaled card and point (${zoomArrow.props.style.top + zoomArrow.props.style.height}px) fit the scaled row (${zoomRow}px)`);
 
-  // The year view's first row also opens above, inside the grid's own top padding.
+  // The year view keeps no top band either: its first-row month cards open inside their own cells.
   for (const compact of [true, false]) {
     const { draw, one, monthCell, h } = fixture(t, { historyRpc: history, compact });
     draw();
     await flush();
     one(draw(), "my-messages-calendar-title").props.onPress();
-    monthCell(draw(), "March 2026").props.onHoverIn();
+    assert.equal(one(draw(), "my-messages-calendar-year").props.style.paddingTop, undefined,
+      `${compact ? "narrow" : "wide"} year grid keeps no top band`);
+    monthCell(draw(), "January 2026").props.onHoverIn();
     const placed = layoutBox(draw, h, "my-messages-calendar-year", compact ? 320 : 900);
     const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
-    const reach = cardReach(h, tip);
-    const year = h.nodes(placed, node => node.props.testID === "my-messages-calendar-year")[0];
-    const pad = year.props.style.paddingTop;
-    assert.ok(pad >= reach,
-      `${compact ? "narrow" : "wide"} year top padding ${pad} fits card reach ${reach}`);
+    const arrow = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
+    assert.equal(tip.props.style.top, 0, `${compact ? "narrow" : "wide"} year first-row card starts at the top of its cell`);
+    assert.equal(tip.props.style.bottom, undefined);
+    assert.equal(tip.props.style.marginBottom, undefined);
+    const height = cardHeight(h, tip);
+    assert.equal(arrow.props.style.top, height - 4);
+    assert.equal(arrow.props.style.bottom, undefined);
+    const cellNode = monthCell(placed, "January 2026");
+    assert.ok(height + 4 <= cellNode.props.style.minHeight,
+      `the first-row month card and point (${height + 4}px) fit a ${cellNode.props.style.minHeight}px month cell`);
+
+    // A later month row still opens above its cell.
+    monthCell(placed, "May 2026").props.onHoverIn();
+    const nextTip = h.nodes(draw(), node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    assert.equal(nextTip.props.style.bottom, "100%");
+    assert.equal(nextTip.props.style.top, undefined);
   }
 });
 
-test("a first-row decision bubble stays on one line at a large text scale so the clearance covers it", async t => {
+test("a first-row decision bubble stays on one line at a large text scale and still fits its row", async t => {
   const scaled = { ...BASE_PREFERENCES, textScale: 1.35 };
   const history = historyFor(daysResult({ "2026-03-01": 1 }, {
     firstDay: "2026-03-01",
@@ -2138,6 +2216,7 @@ test("a first-row decision bubble stays on one line at a large text scale so the
   cell(draw(), "Mar 1 Sun").props.onHoverIn();
   const placed = layoutBox(draw, h, "my-messages-calendar-row", 282);
   const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+  const arrow = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
   const text = h.nodes(tip, node => node.type === "Text")[0];
   const style = tip.props.style;
   assert.match(h.text(tip), /1 decision/);
@@ -2146,10 +2225,21 @@ test("a first-row decision bubble stays on one line at a large text scale so the
   const width = h.load("client/components/my-messages-calendar-views.tsx")
     .bubbleTextWidth(label, text.props.style.fontSize) + 2 * (style.paddingHorizontal + style.borderWidth);
   assert.ok(width > 282, `the fixture label (${width}px) really does not fit a 282px row on one line`);
-  const reach = text.props.style.lineHeight + style.paddingVertical * 2 + style.borderWidth * 2 + style.marginBottom;
-  const band = h.nodes(placed, node => node.props.testID === "my-messages-calendar-bubble-clearance")[0];
-  assert.ok(band.props.style.height >= reach,
-    `the ${band.props.style.height}px band fits one line ${reach}px but not a wrapped second line`);
+  assert.equal(h.nodes(placed, node => node.props?.testID === "my-messages-calendar-bubble-clearance").length, 0,
+    "no permanent band is kept above the first row");
+  assert.equal(style.top, 0);
+  assert.equal(style.bottom, undefined);
+  const height = text.props.style.lineHeight + style.paddingVertical * 2 + style.borderWidth * 2;
+  // The day line sets the row height at this scale; the one-line card and its point must fit it.
+  const cellNode = cell(placed, "Mar 1 Sun");
+  const cellStyle = cellNode.props.style;
+  const line = h.nodes(cellNode, node => node.props?.testID === "my-messages-calendar-day-number")[0].props.style.height;
+  const gap = h.nodes(cellNode, node => node.props?.testID === "my-messages-calendar-day-body")[0].props.style.gap;
+  const rowHeight = Math.max(cellStyle.minHeight, line * 2 + gap * 2 + 4
+    + (cellStyle.paddingVertical ?? 0) * 2 + (cellStyle.borderWidth ?? 0) * 2) + 4;
+  assert.equal(arrow.props.style.top, height - 4);
+  assert.ok(arrow.props.style.top + arrow.props.style.height <= rowHeight,
+    `the one-line card and point (${arrow.props.style.top + arrow.props.style.height}px) fit the row (${rowHeight}px)`);
 });
 
 test("rendered marks use the measured dot, outline, page seam and today weight", async t => {

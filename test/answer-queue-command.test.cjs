@@ -53,6 +53,32 @@ test("the global Answer queue command has a localized title and opens the regist
   assert.equal(h.nodes(tree, node => node.props.testID === "answer-queue").length, 1);
 });
 
+test("the command center row leaves an already-open answer queue alone", async t => {
+  const { h, contribute, screens, commands, client, addCommandCenterItem } = fixture(t);
+  const stop = contribute({ ...client, addCommandCenterItem });
+  t.after(async () => {
+    await stop();
+    assert.equal(commands.size, 0);
+    assert.equal(screens.size, 0);
+  });
+  const item = commands.get("answer-queue");
+  const openScreen = t.mock.fn();
+  await item.onSelect({ context: "global", openScreen });
+  assert.equal(openScreen.mock.callCount(), 1, "the first click opens the queue");
+  assert.deepEqual(openScreen.mock.calls[0].arguments, [{ screenId: "answer-queue" }]);
+  const screen = screens.get("answer-queue");
+  h.draw({ type: screen.Component, props: {
+    host: { id: "host" }, theme: { colors: {} }, layout: { compact: true, platform: "web" }, params: {},
+  } });
+  assert.equal(h.nodes(h.currentTree(), node => node.props.testID === "answer-queue").length, 1);
+  await item.onSelect({ context: "global", openScreen });
+  assert.equal(openScreen.mock.callCount(), 1, "a click while the queue is open does not stack a second one");
+  h.unmount();
+  await item.onSelect({ context: "global", openScreen });
+  assert.equal(openScreen.mock.callCount(), 2, "closing the queue gives the command center row back");
+  assert.deepEqual(openScreen.mock.calls[1].arguments, [{ screenId: "answer-queue" }]);
+});
+
 test("a host without the command center API still registers the Answer queue screen", async t => {
   const { contribute, screens, commands, client } = fixture(t);
   const stop = contribute(client);

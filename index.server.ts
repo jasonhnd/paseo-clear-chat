@@ -21,6 +21,11 @@ import { forgetArchivedAgentPlacement, noteAgentPlacement } from "./server/agent
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { questionNotificationStateFile } from "./server/question-notification-state";
+import {
+  cachedProjectlessAgents,
+  forgetProjectlessReportCache,
+  projectlessReportFile,
+} from "./server/projectless-report-cache";
 import { registerPendingApprovalHooks } from "./server/pending-approvals";
 import { createAnswerOutcomes } from "./server/answer-outcomes";
 import { createDecisionTurns } from "./server/decision-turns";
@@ -86,6 +91,9 @@ function registerServer(server: PluginServerContext) {
     // Rule 4: the identity set survives a daemon restart in the plugin data directory, next
     // to the history archive; it is never written into the person's settings.
     stateFile: questionNotificationStateFile(),
+    // The latest project-less agent report a client's history call left in the same
+    // directory; absent or expired means the scan sees only the server directory.
+    projectlessFile: projectlessReportFile(),
   });
   // A turn is the other place the host hands the plugin its API. Remembering it lets the
   // background run archive without a screen having been opened; a host without lifecycle
@@ -156,7 +164,12 @@ function registerServer(server: PluginServerContext) {
   // Scheduling only: nothing is read while the plugin is still starting, and a failure inside
   // a run is logged by the scheduler rather than thrown into the host.
   const scheduler = startArchiveScheduler({
-    run: () => archiveRecent({ archive, paseo: currentPaseo(), decisionTurns }).then(() => undefined),
+    run: () => archiveRecent({
+      archive,
+      paseo: currentPaseo(),
+      decisionTurns,
+      projectless: () => cachedProjectlessAgents(),
+    }).then(() => undefined),
   });
   notifications.start();
   // The host calls this when it stops the plugin: the pending timer must not survive it, the
@@ -176,6 +189,7 @@ function registerServer(server: PluginServerContext) {
       }
     }
     forgetPaseo();
+    forgetProjectlessReportCache();
     agentPlacements.clear();
   };
 }

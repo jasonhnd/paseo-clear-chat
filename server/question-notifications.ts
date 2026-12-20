@@ -33,6 +33,8 @@ import { questionNudgeReplyDelaysSchema, type QuestionNudgeReplyDelay } from "..
 import { localDateKey } from "../shared/local-day";
 import type { UnansweredAgentPlacement } from "./history-conversations";
 import { QuestionNotificationState } from "./question-notification-state";
+import { cachedProjectlessAgents } from "./projectless-report-cache";
+import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import {
   relistLastUserMessages,
   scanUnansweredQuestions,
@@ -200,6 +202,12 @@ export interface QuestionNotificationsOptions {
   stateWriteDebounceMs?: number;
   /** Test hook: the state file's byte writer, so a test can fail a write. */
   stateWriteFile?: (path: string, contents: string) => Promise<void>;
+  /**
+   * The project-less agent report cache file the history RPCs write; null (the default)
+   * means this process has no report to read, which keeps every unit test off the real Paseo
+   * home and matches a host whose screen was never opened.
+   */
+  projectlessFile?: string | null;
   log?: (message: string, error?: unknown) => void;
 }
 
@@ -479,6 +487,7 @@ export function createQuestionNotifications(
     paseo: PaseoApi,
     rows: readonly UnansweredScanRow[],
     listedAt: number | null,
+    projectlessAgents?: readonly ProjectlessReportAgent[],
   ): Promise<{ rows: UnansweredScanRow[]; deferred: ReadonlySet<string> }> => {
     const deferred = new Set<string>();
     if (listedAt === null) return { rows: [...rows], deferred };
@@ -491,6 +500,7 @@ export function createQuestionNotifications(
         timers,
         budgetMs,
         agentPlacements: options.agentPlacements,
+        projectlessAgents,
       });
     } catch (error) {
       log("could not list the conversation directory again for question notifications", error);
@@ -717,12 +727,23 @@ export function createQuestionNotifications(
     // Rule 14: the project-name read shares the scan's read budget instead of adding its own
     // wait on top of it.
     const scanStartedAt = now();
+    // The latest report a client left in the plugin data directory; absent or expired means
+    // the scan sees only the server directory (the state before Paseo 0.22 support).
+    let projectlessAgents: readonly ProjectlessReportAgent[] | undefined;
+    if (options.projectlessFile) {
+      try {
+        projectlessAgents = await cachedProjectlessAgents({ file: options.projectlessFile, now });
+      } catch (error) {
+        log("could not read the cached project-less agent report", error);
+      }
+    }
     const result = await scanUnansweredQuestions({
       paseo,
       now,
       budgetMs,
       cache: true,
       agentPlacements: options.agentPlacements,
+      projectlessAgents,
       // Rule 10: every scan reads at most the 40 most recently active conversations. Rule 3
       // no longer needs a first scan that reads every candidate: a waiting reply is judged
       // by identity (state file) or by `lastUserMessageAt` when its conversation is read.
@@ -746,7 +767,7 @@ export function createQuestionNotifications(
     // listing before it is remembered or sent, so its identity never carries a message from
     // before its own turn. A reply that cannot be re-stamped waits for the next scan.
     const waiting = result.rows.length;
-    const { rows, deferred } = await restampAfterListing(paseo, result.rows, result.listedAt);
+    const { rows, deferred } = await restampAfterListing(paseo, result.rows, result.listedAt, projectlessAgents);
     // Rule 4: a conversation whose latest page was read successfully and whose latest reply is
     // no longer the waiting reply we stored releases its old identities, so the same words
     // asked again later are a new question. A failed or unchecked read releases nothing; a

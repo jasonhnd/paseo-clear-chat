@@ -9,7 +9,9 @@ import { summarizeAnswerTurn } from "./answer-outcomes";
 import type { DecisionTurns } from "./decision-turns";
 import { decisionKey } from "./history-archive";
 import { listHistoryConversations } from "./history-conversations";
+import { dropRejectedProjectlessAgents } from "./projectless-report-cache";
 import type { HistoryConversation } from "./history-reader";
+import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import { readWorkspaceRoots, workspaceProjectRoot, canonicalProjectPath, type WorkspaceRoots } from "./workspace-roots";
 
 /**
@@ -33,6 +35,8 @@ export interface DecisionScanOptions {
   from: number;
   /** A directory the caller already read, so one page open walks it once. */
   conversations?: readonly HistoryConversation[];
+  /** Project-less agents the client reported, when this scan reads the directory itself. */
+  projectlessAgents?: readonly ProjectlessReportAgent[];
   /**
    * `workspaceId -> repository root` for this scan. The caller that already listed the
    * workspaces passes its map; otherwise the scan reads it once, before the conversations.
@@ -297,7 +301,7 @@ function answerBefore(decision: DecisionRecord) {
 }
 
 export function decisionsOfConversation(
-  conversation: { id: string; title?: string | null; cwd?: string | null; projectRoot?: string | null },
+  conversation: { id: string; title?: string | null; cwd?: string | null; projectRoot?: string | null; projectless?: boolean },
   turns: readonly Turn[],
   from: number,
   until: number,
@@ -328,6 +332,7 @@ export function decisionsOfConversation(
       agentId: conversation.id,
       project: conversation.cwd ?? null,
       projectRoot: conversation.projectRoot ?? null,
+      ...(conversation.projectless ? { projectless: true } : {}),
       title: conversation.title ?? null,
       messageId: turn.messageId,
     }).map(row => ({
@@ -457,7 +462,13 @@ export async function collectDecisions(
     conversations = options.conversations;
   } else {
     try {
-      conversations = (await listHistoryConversations(paseo!)).conversations;
+      const listed = await listHistoryConversations(paseo!, {
+        projectlessAgents: options.projectlessAgents,
+      });
+      conversations = listed.conversations;
+      if (listed.rejectedProjectlessIds?.length) {
+        await dropRejectedProjectlessAgents(listed.rejectedProjectlessIds);
+      }
     } catch (error) {
       log("could not read the conversation directory for decisions", error);
       return { decisions: [], skipped: 0, partial: 0, deferred: 0, scanned: 0, directoryError: true };

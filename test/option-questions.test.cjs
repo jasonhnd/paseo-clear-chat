@@ -269,6 +269,158 @@ test("handles a long reply in linear time", () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+test("keeps numbered steps in one stem and sends 1A", () => {
+  const { questionNumber } = h.load("client/option-questions.ts");
+  const set = parse("迁移前要先做两步：\n1. 停写\n2. 切库\n用哪套？\nA 内存\nB 磁盘\n\n回复 1A 或 1B");
+  assert.equal(set.questions.length, 1);
+  const question = set.questions[0];
+  assert.equal(question.number, null);
+  assert.equal(questionNumber(set, 0), 1);
+  assert.ok(question.text.includes("迁移前要先做两步："));
+  assert.ok(question.text.includes("1. 停写"));
+  assert.ok(question.text.includes("2. 切库"));
+  assert.ok(question.text.includes("用哪套？"));
+  assert.deepEqual(question.options.map(option => [option.letter, option.text]), [["A", "内存"], ["B", "磁盘"]]);
+  assert.equal(format(set, { 0: { letter: "A" } }), "1A");
+});
+
+test("keeps numbered steps at the start of a reply in the stem", () => {
+  for (const steps of ["1. 停写\n2. 切库", "1、停写\n2、切库"]) {
+    const set = parse(`${steps}\n用哪套？\nA 内存\nB 磁盘\n\n回复 1A 或 1B`);
+    assert.equal(set.questions.length, 1, steps);
+    const question = set.questions[0];
+    assert.equal(question.number, null, steps);
+    assert.ok(question.text.includes(steps), `${steps}: ${question.text}`);
+    assert.deepEqual(question.options.map(option => [option.letter, option.text]), [["A", "内存"], ["B", "磁盘"]], steps);
+    assert.equal(format(set, { 0: { letter: "A" } }), "1A", steps);
+  }
+});
+
+test("keeps ordered steps before options as text when they sit in the second question", () => {
+  const set = parse("1) 第一题？\nA 甲\nB 乙\n2) 第二题？\n1. 先备份\n2. 再升级\nA 立即\nB 稍后\n\n回复 1A 2A");
+  assert.equal(set.questions.length, 2);
+  assert.equal(set.questions[1].number, 2);
+  assert.ok(set.questions[1].text.includes("1. 先备份"));
+  assert.ok(set.questions[1].text.includes("2. 再升级"));
+  assert.equal(format(set, { 0: { letter: "A" }, 1: { letter: "A" } }), "1A 2A");
+});
+
+test("a preamble before a numbered question stays in its stem", () => {
+  const { questionNumber } = h.load("client/option-questions.ts");
+  const set = parse("先看说明。\n1) 选哪套？\nA 甲\nB 乙\n\n回复 1A");
+  assert.equal(set.questions.length, 1);
+  assert.equal(questionNumber(set, 0), 1);
+  assert.ok(set.questions[0].text.startsWith("先看说明。"));
+  assert.ok(!set.questions[0].text.includes("1) "));
+  assert.equal(format(set, { 0: { letter: "A" } }), "1A");
+});
+
+test("keeps the existing multi-question split when each question carries options", () => {
+  const set = parse("1) 第一题？\nA 甲\nB 乙\n2) 第二题？\nA 丙\nB 丁\n\n回复 1A 2B");
+  assert.equal(set.questions.length, 2);
+  assert.deepEqual(set.questions.map(question => question.number), [1, 2]);
+  assert.equal(format(set, { 0: { letter: "A" }, 1: { letter: "B" } }), "1A 2B");
+});
+
+test("a numbered line with one option does not leak into the next question", () => {
+  const set = parse("1) 旧题？\nA 唯一\n2) 新题？\nA 甲\nB 乙\n\n回复 2A");
+  assert.equal(set.questions.length, 1);
+  assert.equal(set.questions[0].number, 2);
+  assert.deepEqual(set.questions[0].options.map(option => [option.letter, option.text]), [["A", "甲"], ["B", "乙"]]);
+  assert.ok(!set.questions[0].text.includes("唯一"));
+  assert.equal(format(set, { 0: { letter: "A" } }), "2A");
+});
+
+const copyWords = (key, vars) => {
+  if (key === "answerCard.copyQuestion.heading") return `For checking · Question ${vars.number} · Question text, not an answer`;
+  if (key === "answerCard.copyQuestion.recommended") return "(recommended in the original)";
+  throw new Error(key);
+};
+
+function copiedQuestion(set, display, index) {
+  const { answerQuestionCopyText } = h.load("client/answer-question-copy.ts");
+  return answerQuestionCopyText(set.questions[index], display, index + 1, copyWords).text;
+}
+
+function ledgerRows(reply, message) {
+  const { decisionsFromExchange } = h.load("shared/decision-ledger.ts");
+  return decisionsFromExchange({
+    replyText: reply,
+    messageText: message,
+    at: Date.UTC(2026, 11, 1, 3, 30),
+    agentId: "agent-a",
+    title: "Plan talk",
+    messageId: "msg-1",
+  }).map(row => [row.question, row.letter, row.optionText, row.unmatched]);
+}
+
+test("a numbered note after a finished question stays out of the next question", () => {
+  const reply = "1) 第一题？\nA 甲\nB 乙\n1. 说明一\n2) 第二题？\nA 丙\nB 丁\n\n回复 1A 2B";
+  const shown = [];
+  const set = parse(reply, (_question, display) => shown.push(display));
+  assert.equal(set.questions.length, 2);
+  assert.deepEqual(set.questions.map(question => question.number), [1, 2]);
+  assert.equal(set.questions[1].text, "第二题？");
+  assert.equal(format(set, { 0: { letter: "A" }, 1: { letter: "B" } }), "1A 2B");
+  const copy = copiedQuestion(set, shown[1], 1);
+  assert.ok(copy.includes("第二题？"), copy);
+  assert.ok(!copy.includes("说明一"), copy);
+  assert.deepEqual(ledgerRows(reply, "1A 2B"), [[1, "A", "甲", false], [2, "B", "丁", false]]);
+});
+
+test("a numbered note run keeps the original question numbers", () => {
+  const cases = [
+    {
+      reply: "1) 第一题？\nA 甲\nB 乙\n1. 备注一\n2. 备注二\n3) 第三题？\nA 丙\nB 丁\n\n回复 1A 3B",
+      numbers: [1, 3],
+      stem: "第三题？",
+      letters: ["A", "B"],
+      answer: "1A 3B",
+      ledger: [[1, "A", "甲", false], [3, "B", "丁", false]],
+    },
+    {
+      reply: "1) 第一题？\nA 甲\nB 乙\n1. 备注一\n2. 备注二\n3) 第三题？\nA 丙\nB 丁\n1. 备注一\n2. 备注二\n5) 第五题？\nA 庚\nB 辛\n\n回复 1A 3A 5A",
+      numbers: [1, 3, 5],
+      stem: "第五题？",
+      letters: ["A", "A", "A"],
+      answer: "1A 3A 5A",
+      ledger: [[1, "A", "甲", false], [3, "A", "丙", false], [5, "A", "庚", false]],
+    },
+  ];
+  for (const item of cases) {
+    const shown = [];
+    const set = parse(item.reply, (_question, display) => shown.push(display));
+    assert.equal(set.questions.length, item.numbers.length, item.reply);
+    assert.deepEqual(set.questions.map(question => question.number), item.numbers, item.reply);
+    const last = set.questions.length - 1;
+    assert.equal(set.questions[last].text, item.stem, item.reply);
+    const choices = Object.fromEntries(item.letters.map((letter, index) => [index, { letter }]));
+    assert.equal(format(set, choices), item.answer, item.reply);
+    const copy = copiedQuestion(set, shown[last], last);
+    assert.ok(copy.includes(item.stem), copy);
+    assert.ok(!copy.includes("备注"), copy);
+    assert.deepEqual(ledgerRows(item.reply, item.answer), item.ledger, item.reply);
+  }
+});
+
+test("a question heading followed by its own steps keeps its original number", () => {
+  const reply = "2) 第一题？\n1. 先备份\n2. 再升级\nA 立即\nB 稍后\n3) 第二题？\nA 丙\nB 丁\n\n回复 2A 3A";
+  const set = parse(reply);
+  assert.equal(set.questions.length, 2);
+  assert.deepEqual(set.questions.map(question => question.number), [2, 3]);
+  assert.equal(set.questions[0].text, "第一题？\n1. 先备份\n2. 再升级");
+  assert.equal(format(set, { 0: { letter: "A" }, 1: { letter: "A" } }), "2A 3A");
+  assert.deepEqual(ledgerRows(reply, "2A 3A"), [[2, "A", "立即", false], [3, "A", "丙", false]]);
+});
+
+test("numbered steps written without a space after the dot stay in the stem", () => {
+  const set = parse("1.停写\n2.切库\n用哪套？\nA 内存\nB 磁盘\n\n回复 1A 或 1B");
+  assert.equal(set.questions.length, 1);
+  assert.equal(set.questions[0].number, null);
+  assert.equal(set.questions[0].text, "1.停写\n2.切库\n用哪套？");
+  assert.equal(format(set, { 0: { letter: "A" } }), "1A");
+});
+
 test("formats only valid chosen answers as a composer prefix", () => {
   const partial = h.load("client/option-questions.ts").formatPartialOptionAnswer;
   const set = parse("1) First?\nA One\nB Two\n\n2) Second?\nA One\nB Two\n\nReply: A");

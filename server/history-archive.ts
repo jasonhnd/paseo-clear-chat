@@ -1310,6 +1310,7 @@ function sameDecision(left: DecisionRecord, right: DecisionRecord): boolean {
     && JSON.stringify(left.cardQuestion ?? null) === JSON.stringify(right.cardQuestion ?? null)
     && left.note === right.note
     && left.source === right.source
+    && (left.projectless === true) === (right.projectless === true)
     && left.unmatched === right.unmatched
     && left.text === right.text;
 }
@@ -1432,6 +1433,7 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
         && record.letters[0] === record.letter))
     && nullableString(record.optionText)
     && (record.project === undefined || nullableString(record.project))
+    && (record.projectless === undefined || record.projectless === true)
     && (record.cardQuestion === undefined || record.cardQuestion === null
       || isDecisionQuestion(record.cardQuestion))
     && (record.supersedes === undefined

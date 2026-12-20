@@ -17,6 +17,7 @@ import {
 } from "../unanswered-badges";
 import { refreshEnhancerPreferences } from "../preferences";
 import { historyUnansweredRpc } from "../../shared/unanswered-questions";
+import { createProjectlessReporter, type ProjectlessAgentDirectory } from "../projectless-report";
 import { pendingApprovalsChanged } from "../../shared/pending-approvals";
 
 /**
@@ -80,8 +81,16 @@ export function registerUnansweredBadges(client: PluginClientContext): () => voi
   // sidebar total as well) registers neither rather than polling for a count nobody draws.
   if (typeof client.addWorkspaceRowBadgeItem !== "function") return () => {};
   const agents = (client.paseo as unknown as { agents?: UnansweredBadgeAgentDirectory }).agents ?? null;
+  // The app connection sees project-less agents the server connection hides on Paseo 0.22;
+  // the report rides on every unanswered call so the count includes them too.
+  const projectless = createProjectlessReporter(agents as unknown as ProjectlessAgentDirectory);
   const stopStore = startUnansweredBadges({
-    request: options => client.rpc(historyUnansweredRpc, options ?? {}),
+    request: async options => {
+      const body = options ?? {};
+      if (body.projectlessAgents !== undefined) return client.rpc(historyUnansweredRpc, body);
+      const report = await projectless();
+      return client.rpc(historyUnansweredRpc, report === undefined ? body : { ...body, projectlessAgents: report });
+    },
     agents,
     subscribeApprovalChanges: listener => {
       try {
