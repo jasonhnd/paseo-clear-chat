@@ -458,6 +458,34 @@ function rephraseQualifiersDiffer(left: string, right: string): boolean {
   return rephraseLimiterKey(left) !== rephraseLimiterKey(right);
 }
 
+/** Filler words that do not change which question is asked: English "now", Chinese 现在 / 現在. */
+const ENGLISH_FILLER_NOW = /\bnow\b/g;
+
+/**
+ * The equal-form key: the synonym fold with the filler words English "now" and Chinese
+ * 现在 / 現在 removed. Those two are fillers for the qualifier guard as well, so a filler
+ * never turns the same question into a different one.
+ */
+function rephraseEqualFormKey(text: string): string {
+  const lowered = text.normalize("NFKC").toLowerCase().replace(ENGLISH_FILLER_NOW, " ");
+  return rephraseFoldSynonyms(lowered).replace(/现在|現在/g, "");
+}
+
+/**
+ * Same question up to small words and synonyms: the rephrase guard rules (negation, digits,
+ * version/time/limiter) plus equal forms after the small-word fold. No one-letter and no
+ * similarity carry, so `Deploy where?` and `Deploy when?` stay two questions.
+ */
+export function rephraseQuestionsEqual(left: string, right: string): boolean {
+  if (hasRephraseNegation(left) !== hasRephraseNegation(right)) return false;
+  if (rephraseDigits(left) !== rephraseDigits(right)) return false;
+  if (rephraseQualifiersDiffer(left, right)) return false;
+  if (rephraseEqualFormKey(left) === rephraseEqualFormKey(right)) return true;
+  const leftForms = rephraseStemForms(left);
+  const rightForms = rephraseStemForms(right);
+  return leftForms.some(a => rightForms.some(b => formsCompatible(a, b) && a.text === b.text));
+}
+
 /**
  * The stem rule. A negation on one side only, different digits, or a changed version/time
  * qualifier is a different question. Otherwise the stems match when a folded form is equal
@@ -469,12 +497,12 @@ export function rephraseStemsMatch(left: string, right: string): boolean {
   if (hasRephraseNegation(left) !== hasRephraseNegation(right)) return false;
   if (rephraseDigits(left) !== rephraseDigits(right)) return false;
   if (rephraseQualifiersDiffer(left, right)) return false;
+  if (rephraseQuestionsEqual(left, right)) return true;
   const leftForms = rephraseStemForms(left);
   const rightForms = rephraseStemForms(right);
   for (const a of leftForms) {
     for (const b of rightForms) {
       if (!formsCompatible(a, b)) continue;
-      if (a.text === b.text) return true;
       if (oneLatinLetterApart(a.text, b.text)
         && rephraseStemSimilarity(a.text, b.text) >= REPHRASE_STEM_SIMILARITY_MIN) return true;
     }

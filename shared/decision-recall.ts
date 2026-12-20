@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { decisionLetters, type DecisionQuestion } from "./decision-ledger";
 import { belongsToProject } from "./project-root";
+import { rephraseQuestionsEqual } from "./rephrase";
 
 /**
  * "Last time you answered this" for the answer card.
@@ -21,7 +22,13 @@ import { belongsToProject } from "./project-root";
  *    letters and punctuation become half-width), one leading answer-number prefix is removed
  *    (`1)`, `2.`, `A1：`, `#3 `, a bullet in front allowed), Latin letters are lower-cased,
  *    then every Unicode punctuation character and every whitespace character is removed. The
- *    remaining strings must be equal. `1) Which plan?` and `２、which  PLAN！` are one question.
+ *    remaining strings must be equal, or the two texts must be the same question after the
+ *    rephrase small-word fold (Chinese 哪一个 / 这一个 / 那一个, English please / which one,
+ *    Japanese polite endings and する, version and limiter synonyms) with the rephrase guards:
+ *    a negation on one side only, different digits, a version word on one side only or old
+ *    versus new, a real time word on one side only or a different time, or a limiter on one
+ *    side only never matches. No one-letter or similarity carry. `1) Which plan?` and
+ *    `２、which  PLAN！` are one question; `Deploy where?` and `Deploy when?` stay two.
  * 3. Options. Every option's own text is normalized with the same function and de-duplicated;
  *    the two sets must share at least half of the larger set (`overlap * 2 >= max(sizeA,
  *    sizeB)`), and each side must offer at least two options. This is what keeps a question
@@ -121,11 +128,17 @@ export function optionsOverlapEnough(previous: RecallQuestionView, current: Reca
   return common * 2 >= Math.max(left.size, right.size);
 }
 
-/** Rules 2 and 3: the same question text and enough of the same options. */
+/** The text compared for small words: NFKC, one leading answer number removed, no case or punctuation fold yet. */
+function recallComparable(text: string): string {
+  return text.normalize("NFKC").replace(LEADING_NUMBER, "");
+}
+
+/** Rules 2 and 3: the same question text (allowing small words) and enough of the same options. */
 export function isSameQuestion(previous: RecallQuestionView, current: RecallQuestionView): boolean {
   const left = normalizeRecallText(previous.text);
   const right = normalizeRecallText(current.text);
-  if (!left || left !== right) return false;
+  if (!left || !right) return false;
+  if (left !== right && !rephraseQuestionsEqual(recallComparable(previous.text), recallComparable(current.text))) return false;
   return optionsOverlapEnough(previous, current);
 }
 
@@ -185,10 +198,11 @@ export function findPreviousDecision(
  * 2. Another conversation. `row.agentId` must differ from the card's `agentId`: a decision in
  *    this conversation belongs to "Decided here", not here.
  * 3. Different question. A row whose normalized question text equals one of the card's
- *    questions is skipped: the same question belongs to "Last time", even when its options
- *    changed enough for that hint to stay silent. Showing the same question in two blocks
- *    would be a duplicate, and showing a same-titled question with other options as
- *    "related" would read as a contradiction.
+ *    questions, or is the same question after the rephrase small-word fold, is skipped: the
+ *    same question belongs to "Last time", even when its options changed enough for that hint
+ *    to stay silent. Showing the same question in two blocks would be a duplicate, and
+ *    showing a same-titled question with other options as "related" would read as a
+ *    contradiction.
  * 4. Related by strong overlap. Both sides are reduced to strong terms, and a row needs at
  *    least two different terms in common. Terms are words or phrases, not overlapping
  *    windows of one phrase: `用户设置` counts once even though it yields two windows.
@@ -373,7 +387,7 @@ export function findRelatedProjectDecisions(
   }
   // No term means no relationship this version can prove; ask nothing.
   if (cardTerms.size === 0) return NO_RELATED;
-  const cardTexts = new Set(query.questions.map(question => normalizeRecallText(question.text)));
+  const comparableCardTexts = query.questions.map(question => recallComparable(question.text));
   const candidates: RecallDecisionRow[] = [];
   for (const row of rows) {
     if (!belongsToProject(row, query.project)) continue;
@@ -382,7 +396,10 @@ export function findRelatedProjectDecisions(
     if (!row.cardQuestion || !row.optionText) continue;
     if (!Number.isFinite(row.at) || row.at > window.now || row.at < oldest) continue;
     const text = normalizeRecallText(row.cardQuestion.text);
-    if (!text || cardTexts.has(text)) continue;
+    if (!text) continue;
+    const rowComparable = recallComparable(row.cardQuestion.text);
+    const sameAsCard = comparableCardTexts.some(cardText => rephraseQuestionsEqual(cardText, rowComparable));
+    if (sameAsCard) continue;
     // Count shared words and phrases, not windows: one shared phrase is one term.
     const shared = new Set<string>();
     for (const questionText of [row.cardQuestion.text, ...row.cardQuestion.options.map(option => option.text)]) {

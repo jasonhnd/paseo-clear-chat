@@ -455,3 +455,105 @@ test("a related decision from another worktree of the same repository is offered
   assert.equal(recall.findRelatedProjectDecisions([other], related({ project: REPO }), { now: NOW }).total, 0);
 });
 
+// --- Small words: wording that adds no meaning still names the same question ---
+
+test("small words that do not change the question still match", () => {
+  assert.equal(recall.isSameQuestion(
+    question("数据库用哪个？", ["内存", "SQLite"]),
+    question("数据库用哪一个？", ["内存", "SQLite"]),
+  ), true);
+  assert.equal(recall.isSameQuestion(
+    question("Deploy where?", ["A", "B"]),
+    question("Deploy where, please?", ["A", "B"]),
+  ), true);
+  assert.equal(recall.isSameQuestion(
+    question("Which?", ["A", "B"]),
+    question("Which one?", ["A", "B"]),
+  ), true);
+  assert.equal(recall.isSameQuestion(
+    question("どこに保存？", ["A", "B"]),
+    question("どこに保存しますか？", ["A", "B"]),
+  ), true);
+  assert.equal(recall.isSameQuestion(
+    question("1) 数据库用哪个？", ["A", "B"]),
+    question("数据库用哪一个？", ["A", "B"]),
+  ), true);
+});
+
+test("a word that changes the meaning is still another question", () => {
+  const pairs = [
+    ["Deploy where?", "Deploy when?"],
+    ["Which plan?", "Which plane?"],
+    ["数据库不用哪个？", "数据库用哪个？"],
+    ["用 2 个还是 3 个？", "用 2 个还是 4 个？"],
+    ["今天部署吗？", "明天部署吗？"],
+    ["旧版本吗？", "新版本吗？"],
+    ["只保存 A 吗？", "保存 A 吗？"],
+  ];
+  for (const [left, right] of pairs) {
+    assert.equal(
+      recall.isSameQuestion(question(left, ["A", "B"]), question(right, ["A", "B"])),
+      false,
+      `${left} / ${right}`,
+    );
+  }
+  assert.equal(recall.isSameQuestion(
+    question("现在发布吗？", ["A", "B"]),
+    question("发布吗？", ["A", "B"]),
+  ), true);
+});
+
+test("options still need at least half in common after a small-word match", () => {
+  assert.equal(recall.isSameQuestion(
+    question("数据库用哪个？", ["内存", "SQLite"]),
+    question("数据库用哪一个？", ["MySQL", "Postgres"]),
+  ), false);
+  assert.equal(recall.isSameQuestion(
+    question("数据库用哪个？", ["内存", "SQLite"]),
+    question("数据库用哪一个？", ["内存", "Postgres"]),
+  ), true);
+});
+
+test("findPreviousDecision finds an earlier answer through a small word", () => {
+  const earlier = row({
+    cardQuestion: question("数据库用哪个？", ["内存", "SQLite"]),
+    letter: "B",
+    optionText: "SQLite",
+  });
+  const found = recall.findPreviousDecision([earlier], query({
+    question: question("数据库用哪一个？", ["内存", "SQLite"]),
+  }), { now: NOW });
+  assert.equal(found, earlier);
+});
+
+test("a related row that is the same question after the fold is not offered twice", () => {
+  const card = question("数据库用哪个？", ["MySQL", "Postgres", "SQLite"]);
+  const foldedSame = row({
+    agentId: "talk-api",
+    cardQuestion: question("数据库用哪一个？", ["MySQL", "Postgres", "SQLite"]),
+    letter: "B",
+    optionText: "Postgres",
+  });
+  assert.equal(recall.findRelatedProjectDecisions([foldedSame], related({ questions: [card] }), { now: NOW }).total, 0);
+  const genuinelyRelated = row({
+    agentId: "talk-api",
+    cardQuestion: question("数据库什么时候迁移到 Postgres？", ["今天", "明天"]),
+    letter: "A",
+    optionText: "今天",
+  });
+  const found = recall.findRelatedProjectDecisions([foldedSame, genuinelyRelated], related({ questions: [card] }), { now: NOW });
+  assert.equal(found.total, 1);
+  assert.deepEqual(found.items, [genuinelyRelated]);
+});
+
+test("a polite Japanese stem matches its plain form but a copula does not match a verb", () => {
+  assert.equal(recall.isSameQuestion(
+    question("本番ですか", ["はい", "いいえ"]),
+    question("本番", ["はい", "いいえ"]),
+  ), true);
+  assert.equal(recall.isSameQuestion(
+    question("本番ですか", ["はい", "いいえ"]),
+    question("本番しますか", ["はい", "いいえ"]),
+  ), false);
+});
+
