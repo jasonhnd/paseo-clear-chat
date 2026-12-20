@@ -41,6 +41,8 @@ import { ANSWER_QUEUE_SCREEN_ID, ANSWER_QUEUE_SCOPE, NEXT_CARD_ACTION, OPEN_ANSW
 import { isAnswerQueueScreenMounted } from "./client/answer-queue-presence";
 import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
+import { TurnTpsLine } from "./client/components/turn-tps-line";
+import { TURN_TPS_KIND, TURN_TPS_VERSION, turnTpsAppendRpc, turnTpsDataSchema } from "./shared/turn-tps";
 
 /**
  * How often the plugin looks for the conversation in front of the user.
@@ -191,6 +193,15 @@ function registerClient(client: PluginClientContext) {
     Component: ClearChatSettingsPage,
   });
 
+  const stopTurnTpsRenderer = typeof client.addTimelineRenderer === "function"
+    ? client.addTimelineRenderer({
+      kind: TURN_TPS_KIND,
+      version: TURN_TPS_VERSION,
+      schema: turnTpsDataSchema,
+      Component: TurnTpsLine,
+    })
+    : undefined;
+
   const stopUnansweredBadges = registerUnansweredBadges(client);
   const answerPill = registerAnswerPill(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client, answerPill.focusedWorkspace);
@@ -244,6 +255,7 @@ function registerClient(client: PluginClientContext) {
 
   return async () => {
     stopped = true;
+    try { stopTurnTpsRenderer?.(); } catch { /* A host that already dropped the renderer has nothing to remove. */ }
     outcomeStream.stop();
     stopNotificationLanguage();
     discardPendingNotificationLanguage();
@@ -558,7 +570,10 @@ function registerAnswerPill(client: PluginClientContext): { stop(): void; focuse
   const retainFeed = (agentId: string) => {
     let feed = feeds.get(agentId);
     if (!feed) {
-      feed = { refs: 0, stop: startAnswerFeed({ serverId: "", agentId, client: client.paseo, history: "tail" }).stop };
+      feed = { refs: 0, stop: startAnswerFeed({
+        serverId: "", agentId, client: client.paseo, history: "tail",
+        reportTurnTps: typeof client.rpc === "function" ? input => client.rpc(turnTpsAppendRpc, input) : undefined,
+      }).stop };
       feeds.set(agentId, feed);
     }
     feed.refs += 1;

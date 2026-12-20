@@ -3,7 +3,8 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
 import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
-import { computeTurnTps, streamingDurationMs } from "./turn-tps";
+import { computeTurnTps, streamingDurationMs, type TurnTps } from "./turn-tps";
+import { TURN_TPS_ITEM_ID_PREFIX, TURN_TPS_KIND, TURN_TPS_PLUGIN_ID, type TurnTpsAppendInput } from "../shared/turn-tps";
 import {
   hasNewerAnswerCard,
   isCurrentAnswerReply,
@@ -55,6 +56,17 @@ const READ_RETRY_DELAYS_MS = [10, 20, 40];
 const cardSnapshots = new Map<string, AnswerCardSummary | null>();
 // Feeds that share one agent: one surface stopping must not clear another surface's context.
 const liveFeeds = new Map<string, number>();
+// Turn readings already sent (or already present in the timeline) for one agent and turn.
+const reportedTurnTps = new Set<string>();
+const MAX_REPORTED_TURN_TPS = 2000;
+function rememberReportedTurnTps(key: string): void {
+  reportedTurnTps.add(key);
+  while (reportedTurnTps.size > MAX_REPORTED_TURN_TPS) {
+    const oldest = reportedTurnTps.values().next().value;
+    if (oldest === undefined) break;
+    reportedTurnTps.delete(oldest);
+  }
+}
 const RESUBSCRIBE_DELAYS_MS = [10, 20, 40];
 // A read that started before a replacement, a restore, a rewind, an error or a new
 // subscription cannot publish or confirm anything: the timeline it sampled is no longer
@@ -235,7 +247,7 @@ export async function readLatestAnswerReply(input: {
   return { at: pageLatest, generation };
 }
 
-export function startAnswerFeed(input: { serverId: string; agentId: string; client?: PaseoApi; history?: "tail" | "full"; onSync?: (ok: boolean, latest: number | null) => void }): AnswerFeed {
+export function startAnswerFeed(input: { serverId: string; agentId: string; client?: PaseoApi; history?: "tail" | "full"; onSync?: (ok: boolean, latest: number | null) => void; reportTurnTps?: (input: TurnTpsAppendInput) => unknown }): AnswerFeed {
   // A surface that only needs the newest reply reads the tail page first; `full` (the default)
   // walks every older page up front for surfaces that list earlier cards.
   const historyFull = (input.history ?? "full") !== "tail";
@@ -269,6 +281,35 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // Set when a turn ends and consumed by the first refresh requested after it.
   let pendingTurnEnd: { completed: boolean; usageTokens: number | null; durationMs: number } | null = null;
   let tpsEndStamp = 0;
+  const reportTurnTpsReading = (turnKey: string, reading: TurnTps, entries: readonly TimelineEntry[]): void => {
+    const report = input.reportTurnTps;
+    if (!report) return;
+    const key = `${input.agentId}\0${turnKey}`;
+    if (reportedTurnTps.has(key)) return;
+    const itemId = TURN_TPS_ITEM_ID_PREFIX + turnKey;
+    const alreadyInTimeline = entries.some(entry => entry?.item?.type === "plugin"
+      && entry.item.pluginId === TURN_TPS_PLUGIN_ID
+      && entry.item.kind === TURN_TPS_KIND && entry.item.id === itemId);
+    if (alreadyInTimeline) {
+      rememberReportedTurnTps(key);
+      return;
+    }
+    rememberReportedTurnTps(key);
+    try {
+      Promise.resolve(report({
+        agentId: input.agentId,
+        turnKey,
+        tokens: reading.tokens,
+        tps: reading.tokensPerSecond,
+      })).catch(error => {
+        reportedTurnTps.delete(key);
+        warnFeed("could not record the turn reading", error);
+      });
+    } catch (error) {
+      reportedTurnTps.delete(key);
+      warnFeed("could not record the turn reading", error);
+    }
+  };
   const resetTurnTps = () => {
     prevOutputTokens = null;
     streamStamps = [];
@@ -342,7 +383,10 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         if (outputTokens !== null) prevOutputTokens = outputTokens;
         const reading = computeTurnTps({ tokens, durationMs: ended.durationMs });
         const at = reading ? latestAssistantEntryAt(entries, pageTurnId) : null;
-        if (reading && at !== null) attachTurnTps(input.agentId, at, reading);
+        if (reading && at !== null) {
+          attachTurnTps(input.agentId, at, reading);
+          reportTurnTpsReading(String(at), reading, entries);
+        }
       } else if (outputTokens !== null) {
         // A failed or canceled turn can still have spent tokens; move the baseline to its end.
         prevOutputTokens = outputTokens;
