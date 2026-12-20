@@ -568,6 +568,52 @@ test("a short docked card hides Options below in place", async t => {
   assert.equal(minHeight(link), 24, "the hidden link still reserves its desktop height");
 });
 
+test("docked and popover cards put Options below inside the question scroll", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  for (const surface of ["dock", "popover"]) {
+    const tree = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface } });
+    const scroller = byId(h, tree, "option-question-scroll");
+    assert.ok(scroller, `${surface}: the card scrolls its own question area`);
+    const links = h.nodes(scroller, node => node.props.testID === "option-options-below");
+    assert.equal(links.length, 1, `${surface}: Options below renders once, inside the question scroll`);
+    assert.equal(h.nodes(tree, node => node.props.testID === "option-options-below").length, 1,
+      `${surface}: the link is not drawn a second time above the scroll area`);
+    const order = h.nodes(scroller, node => node.props.testID === "option-options-below"
+      || node.props.testID === "option-question-stem");
+    assert.deepEqual(order.map(node => node.props.testID), ["option-options-below", "option-question-stem"],
+      `${surface}: the link sits above the stem, like the queue and the compact sheet`);
+  }
+
+  const queueTree = h.draw({ type: Card, props: queueProps(h) });
+  const queueScroll = byId(h, queueTree, "answer-queue-card-scroll");
+  assert.equal(h.nodes(queueScroll, node => node.props.testID === "option-options-below").length, 1,
+    "the queue card keeps Options below inside its own scroll area");
+
+  const narrow = fixture(t, sixOptions, { width: 390 });
+  const compactTree = narrow.h.draw({ type: narrow.Card, props: {
+    agentId: "a", at: 10, tokens: narrow.h.tokens, surface: "popover", compact: true,
+  } });
+  const compactScroll = byId(narrow.h, compactTree, "option-question-scroll");
+  assert.equal(narrow.h.nodes(compactScroll, node => node.props.testID === "option-options-below").length, 1,
+    "the compact sheet keeps Options below inside its scroll area");
+});
+
+test("a short docked card hides its Options below slot inside the question scroll", async t => {
+  const { h, Card } = fixture(t, twoOptions);
+  const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
+  let tree = h.draw({ type: Card, props });
+  const view = viewportCard({ scrollerTestId: "option-question-scroll", rows: { A: [40, 90], B: [100, 150] } });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  byId(h, tree, "option-question-scroll").props.onLayout({ nativeEvent: { layout: { height: 200 } } });
+  tree = h.draw({ type: Card, props });
+  const scroller = byId(h, tree, "option-question-scroll");
+  const link = h.nodes(scroller, node => node.props.testID === "option-options-below")[0];
+  assert.ok(link, "the hidden slot scrolls with the question instead of sitting above the scroll area");
+  assert.equal(hidden(link), true, "an option already fully above the bottom fade needs no link");
+  assert.equal(minHeight(link), 24, "the hidden slot keeps its desktop height inside the scroll");
+});
+
 test("a non-scrolling question area never counts the bottom fade", async t => {
   const { h, Card } = fixture(t, twoOptions);
   const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
