@@ -922,7 +922,9 @@ export function CalendarYearView({
     monthNodes.current.set(index, node);
     if (pendingMonthFocus.current === index) {
       pendingMonthFocus.current = null;
-      node.focus?.();
+      // Focusing a month cell must not drag the page to it; ask the browser to keep its
+      // scroll position, the way the day grid does.
+      node.focus?.({ preventScroll: true });
     }
   }
 
@@ -933,7 +935,7 @@ export function CalendarYearView({
       return;
     }
     pendingMonthFocus.current = null;
-    node.focus?.();
+    node.focus?.({ preventScroll: true });
   }
 
   React.useEffect(() => {
@@ -948,7 +950,7 @@ export function CalendarYearView({
     const node = monthNodes.current.get(index);
     if (!node) return;
     pendingMonthFocus.current = null;
-    node.focus?.();
+    node.focus?.({ preventScroll: true });
   }, [focusedMonth, months]);
   const tooltipMonth = hoverMonth ?? (focusInside ? months[focusedMonth]?.month ?? null : null);
   const emptyFill = emptyCellFill(tokens, palette);
