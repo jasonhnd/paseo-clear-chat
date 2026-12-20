@@ -350,7 +350,8 @@
       "exitUnknown": "exit —",
       "copy": "Copy summary",
       "notCopied": "Could not copy",
-      "noDetails": "No file or command details for this turn."
+      "noDetails": "No file or command details for this turn.",
+      "tps": "{{tokens}} tokens this turn · ~{{tps}} tokens/s"
     },
     "receiptSent": "Sent",
     "receiptPickedUp": "Picked up at {{time}}",
