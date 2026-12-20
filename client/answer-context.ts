@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
 import { countDiffLines, displayTurnPath, truncateCommandLine } from "./turn-details";
+import type { TurnTps } from "./turn-tps";
 
 /**
  * What led to an answer card, read from the same timeline page as the reply.
@@ -71,6 +72,8 @@ export interface CardTurnContext {
   commands: TurnCommandDetail[];
   /** Shell commands beyond the 8 kept above. */
   moreCommands: number;
+  /** True output tokens and speed of this turn, once the feed recorded its turn end. */
+  tps?: TurnTps;
 }
 
 /** One row the scan needs; the feed maps timeline entries onto this shape. */
@@ -281,10 +284,15 @@ function sameCommands(left: readonly TurnCommandDetail[], right: readonly TurnCo
     command.command === right[index]!.command && command.exitCode === right[index]!.exitCode);
 }
 
+function sameTps(a: TurnTps | undefined, b: TurnTps | undefined): boolean {
+  return (a?.tokens ?? null) === (b?.tokens ?? null)
+    && (a?.tokensPerSecond ?? null) === (b?.tokensPerSecond ?? null);
+}
+
 function sameContext(a: CardTurnContext, b: CardTurnContext): boolean {
   return a.asked === b.asked && a.toolCalls === b.toolCalls && a.files === b.files && a.plan === b.plan
     && a.moreFiles === b.moreFiles && a.readFiles === b.readFiles && a.moreCommands === b.moreCommands
-    && sameFiles(a.fileDetails, b.fileDetails) && sameCommands(a.commands, b.commands);
+    && sameFiles(a.fileDetails, b.fileDetails) && sameCommands(a.commands, b.commands) && sameTps(a.tps, b.tps);
 }
 
 /**
@@ -297,8 +305,10 @@ export function publishCardContexts(agentId: string, incoming: ReadonlyMap<numbe
   let stored = contexts.get(agentId);
   if (!stored) contexts.set(agentId, stored = new Map());
   let changed = false;
-  for (const [at, context] of incoming) {
+  for (const [at, incomingContext] of incoming) {
     const previous = stored.get(at);
+    // A page scan cannot know a turn's speed: keep a reading the feed already proved.
+    const context = previous?.tps && !incomingContext.tps ? { ...incomingContext, tps: previous.tps } : incomingContext;
     if (previous && sameContext(previous, context)) continue;
     stored.set(at, context);
     changed = true;
@@ -328,6 +338,18 @@ function pruneContexts(): void {
     const stored = contexts.get(entry.agentId);
     stored?.delete(entry.at);
     if (stored && stored.size === 0) contexts.delete(entry.agentId);
+  }
+}
+
+/** Records one turn's token/speed reading on the reply row it belongs to. */
+export function attachTurnTps(agentId: string, at: number, tps: TurnTps): void {
+  const stored = contexts.get(agentId);
+  const previous = stored?.get(at);
+  if (!stored || !previous) return;
+  if (sameTps(previous.tps, tps)) return;
+  stored.set(at, { ...previous, tps });
+  for (const listener of listeners) {
+    try { listener(); } catch { /* One subscriber must not block the rest. */ }
   }
 }
 

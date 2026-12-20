@@ -15,6 +15,7 @@ import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLanguageFor, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
 import { previewAsked, useCardContext } from "../answer-context";
 import { turnDetailsSummary, turnFileCounts } from "../turn-details";
+import { formatTokenCount } from "../turn-tps";
 import { useLastDecisions } from "../last-decision";
 import { useProjectRoot } from "../project-root";
 import { mapRecalledLetters, normalizeRecallText } from "../../shared/decision-recall";
@@ -338,9 +339,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
 
   // A copy receipt belongs to the reader's action, not to the pointer. The click itself
   // blurs the button and the pointer usually leaves it; neither may erase the message.
-  // Keep the receipt for a bounded window, and let the next press replace it.
+  // Keep the receipt for a bounded window, and let the next press replace it. "Question
+  // too long to copy" is a receipt too: it clears itself so the action comes back.
   useEffect(() => {
-    if (!questionCopy || (questionCopy.status !== "copied" && questionCopy.status !== "failed")) return;
+    if (!questionCopy) return;
     const { key, status } = questionCopy;
     const timer = setTimeout(() => {
       setQuestionCopy(current => current?.key === key && current.status === status ? null : current);
@@ -1405,6 +1407,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     : t("answerCard.turnDetails.moreFiles", { count: context.moreFiles });
   const turnMoreCommandsLine = context === null || context.moreCommands === 0 ? null
     : t("answerCard.turnDetails.moreCommands", { count: context.moreCommands });
+  // Per-turn true tokens and speed, once the turn ended; absent when the numbers could not
+  // prove a speed.
+  const turnTpsLine = context?.tps
+    ? t("answerCard.turnDetails.tps", { tokens: formatTokenCount(context.tps.tokens), tps: context.tps.tokensPerSecond })
+    : null;
   const copyTurnSummary = () => {
     if (!context) return;
     const summary = turnDetailsSummary(context, {
@@ -1416,6 +1423,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       moreCommands: turnMoreCommandsLine ?? "",
       exit: turnExitLabel,
       plan: text => t("answerCard.context.plan", { text }),
+      tps: reading => t("answerCard.turnDetails.tps", { tokens: formatTokenCount(reading.tokens), tps: reading.tokensPerSecond }),
     });
     void copyText(summary).then(() => setTurnCopyFailed(false)).catch(() => setTurnCopyFailed(true));
   };
@@ -2388,6 +2396,30 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             </Pressable>
           </View>
         </View> : null;
+  // The queue and the compact sheet wrap the whole card body in their scroll area. The
+  // docked card and the wide popover scroll only the question body, so the link belongs
+  // inside that scroll too: it moves and hides with the question instead of staying pinned
+  // above it. Its hidden slot keeps the same 24/44 px height on every surface.
+  const linkInQuestionScroll = pinnedBody && !compactSheet;
+  const optionsBelowLink = optionsBelowSurface ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+    {...(optionsBelowVisible ? {} : ({
+      accessibilityElementsHidden: true,
+      importantForAccessibility: "no-hide-descendants",
+      "aria-hidden": true,
+      tabIndex: -1,
+    } as object))}
+    onPress={() => {
+      if (!optionsBelowVisible || !optionsScrollId) return;
+      const first = session.set.questions[session.activeQuestion]?.options[0];
+      if (!first) return;
+      const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
+      scrollRowToTop(node, optionsScrollId);
+      afterClickRef.current = true;
+      measureOptionsBelowRef.current();
+    }}
+    style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }, optionsBelowVisible ? null : ({ visibility: "hidden", pointerEvents: "none" } as ViewStyle)]}>
+    <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
+  </Pressable> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
     <ScrollView testID="option-question-scroll" {...questionScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }} contentContainerStyle={cappedPopover && !compactSheet && rephraseEditorOpen ? restatementSendClearanceStyle : undefined}>
       {body}
@@ -2464,6 +2496,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           >
             <Text style={contextLine} numberOfLines={compact ? 1 : 2} ellipsizeMode="tail">{compact ? compactTurnLine : turnLine}</Text>
           </Pressable>}
+          {turnTpsLine ? <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text> : null}
           {replyAvailable ? replyButton : null}
           {decisionLines}
         </View> : null}
@@ -2569,25 +2602,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {copyQuestionStatus === "tooLong" ? <Text testID="option-copy-question-note" accessibilityRole="alert" style={muted}>
           {t("answerCard.copyQuestion.tooLongNote", { limit: ANSWER_QUESTION_COPY_MAX_LENGTH })}
         </Text> : null}
-        {optionsBelowSurface ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
-          {...(optionsBelowVisible ? {} : ({
-            accessibilityElementsHidden: true,
-            importantForAccessibility: "no-hide-descendants",
-            "aria-hidden": true,
-            tabIndex: -1,
-          } as object))}
-          onPress={() => {
-            if (!optionsBelowVisible || !optionsScrollId) return;
-            const first = session.set.questions[session.activeQuestion]?.options[0];
-            if (!first) return;
-            const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
-            scrollRowToTop(node, optionsScrollId);
-            afterClickRef.current = true;
-            measureOptionsBelowRef.current();
-          }}
-          style={[focusStyle("option-options-below"), { alignSelf: "flex-start", justifyContent: "center", minHeight: width < 480 || compact ? 44 : 24, paddingVertical: 2 }, optionsBelowVisible ? null : ({ visibility: "hidden", pointerEvents: "none" } as ViewStyle)]}>
-          <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{t("answerCard.optionsBelow")}</Text>
-        </Pressable> : null}
+        {linkInQuestionScroll ? null : optionsBelowLink}
         {pinnedBody ? null : rephraseEditor}
         {newerQuestion}
         {showIntro ? <View testID="option-card-intro" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -2614,6 +2629,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             <View testID="option-turn-details" style={{ gap: 8, width: "100%", alignSelf: "center", ...(replyMaxWidth ? { maxWidth: replyMaxWidth } : {}) }}>
               <ScrollView testID="option-turn-scroll" nestedScrollEnabled style={{ maxHeight: Math.max(160, Math.round(height * 0.5)) }}>
                 <View style={{ gap: 4 }}>
+                  {turnTpsLine ? <Text testID="option-turn-tps" style={label}>{turnTpsLine}</Text> : null}
                   {context.fileDetails.length > 0 ? <Text testID="option-turn-files-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.filesHeading")}</Text> : null}
                   {context.fileDetails.map((file, index) => {
                     const counts = turnFileCounts(file);
@@ -2736,7 +2752,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           if (!pinnedBody) return <>{body}{tail}</>;
           if (compactSheet) return <>{body}{rephraseEditor}{customOpen && customConfirmed === undefined
             ? <Text testID="option-hint" style={{ ...muted, lineHeight: hintHeight }}>{t("answerCard.hintCustom")}</Text> : null}{savedRepliesRow}{tail}</>;
-          return scrollQuestionBody(<>{body}{rephraseEditor}{savedRepliesRow}{tail}</>);
+          return scrollQuestionBody(<>{linkInQuestionScroll ? optionsBelowLink : null}{body}{rephraseEditor}{savedRepliesRow}{tail}</>);
         })()}
         {/* Keep the full preview in the narrow sheet without expanding its footer. */}
         {compactSheet ? preview : null}

@@ -350,7 +350,8 @@
       "exitUnknown": "退出码未知",
       "copy": "复制摘要",
       "notCopied": "复制失败",
-      "noDetails": "这一轮没有可展开的文件或命令。"
+      "noDetails": "这一轮没有可展开的文件或命令。",
+      "tps": "本轮 {{tokens}} token · 约 {{tps}} token/秒"
     },
     "receiptSent": "已发送",
     "receiptPickedUp": "已接上 · {{time}}",

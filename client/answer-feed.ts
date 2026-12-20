@@ -2,7 +2,8 @@ import { useCallback, useSyncExternalStore } from "react";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
-import { buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
+import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
+import { computeTurnTps, streamingDurationMs } from "./turn-tps";
 import {
   hasNewerAnswerCard,
   isCurrentAnswerReply,
@@ -258,6 +259,22 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // snapshot's "active turn" for that same id. Remember which id ended and when.
   let turnEndStamp = 0;
   let lastEndedTurnId: string | null = null;
+  // Per-turn token/speed (see turn-tps.ts). `prevOutputTokens` is the session total at the
+  // previous turn's end: a Hermes counter is cumulative, so this turn = end − previous end.
+  // It stays null after a fresh feed or a resubscription until one turn ends, so the first
+  // turn is shown only when `turn_completed` carries per-turn usage (Claude/Codex).
+  let prevOutputTokens: number | null = null;
+  // Arrival times of the current turn's streaming deltas; cleared at every turn start.
+  let streamStamps: number[] = [];
+  // Set when a turn ends and consumed by the first refresh requested after it.
+  let pendingTurnEnd: { completed: boolean; usageTokens: number | null; durationMs: number } | null = null;
+  let tpsEndStamp = 0;
+  const resetTurnTps = () => {
+    prevOutputTokens = null;
+    streamStamps = [];
+    pendingTurnEnd = null;
+    tpsEndStamp += 1;
+  };
   let chain: Promise<void> = Promise.resolve();
   let resubscribeAttempt = 0;
   let resubscribeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -281,8 +298,11 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     // matching completion delivered during the request also outranks the snapshot for its id.
     const startStampAtRequest = turnStartStamp;
     const endStampAtRequest = turnEndStamp;
+    const tpsStampAtRequest = tpsEndStamp;
     const refreshed = await handle.refresh();
     const activeTurnId = refreshed?.agent.activeTurn?.turnId ?? null;
+    const refreshedOutput = refreshed?.agent?.lastUsage?.outputTokens;
+    const outputTokens = typeof refreshedOutput === "number" && Number.isFinite(refreshedOutput) ? refreshedOutput : null;
     // Record the turn the host names before the page is awaited: a completion that arrives
     // while this read is in flight then belongs to that turn and can queue its own read.
     // The binding is checked first, so a superseded read cannot adopt the live timeline.
@@ -310,6 +330,24 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     if (!bindingIsCurrent(at)) return VOID;
     publishEntries(input.agentId, entries, pageTurnId, pageEpoch);
     noteTimelineWindow(input.agentId, pageEpoch, maxSeq);
+    if (pendingTurnEnd !== null && tpsStampAtRequest === tpsEndStamp) {
+      const ended = pendingTurnEnd;
+      pendingTurnEnd = null;
+      if (ended.completed) {
+        let tokens: number | null = ended.usageTokens;
+        if (tokens === null && outputTokens !== null) {
+          // A lower counter means the agent was rebuilt: reset the baseline, show nothing.
+          tokens = prevOutputTokens !== null && outputTokens >= prevOutputTokens ? outputTokens - prevOutputTokens : null;
+        }
+        if (outputTokens !== null) prevOutputTokens = outputTokens;
+        const reading = computeTurnTps({ tokens, durationMs: ended.durationMs });
+        const at = reading ? latestAssistantEntryAt(entries, pageTurnId) : null;
+        if (reading && at !== null) attachTurnTps(input.agentId, at, reading);
+      } else if (outputTokens !== null) {
+        // A failed or canceled turn can still have spent tokens; move the baseline to its end.
+        prevOutputTokens = outputTokens;
+      }
+    }
     return latestAssistantEntryAt(entries, pageTurnId);
   };
 
@@ -380,6 +418,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     dataEpoch += 1;
     accepting = false;
     queued.length = 0;
+    resetTurnTps();
     noteAgentTimelineInvalidation(input.agentId);
     retireCurrent();
     input.onSync?.(false, null);
@@ -394,6 +433,10 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         streamingTurnId = event.turnId;
         streamingTurnEnded = false;
         turnStartStamp += 1;
+        // A new turn starts: drop anything the previous turn left in the streaming clock.
+        streamStamps = [];
+        pendingTurnEnd = null;
+        tpsEndStamp += 1;
       }
       return;
     }
@@ -406,12 +449,28 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         lastEndedTurnId = streamingTurnId;
         turnEndStamp += 1;
       }
+      const completedUsage = event.type === "turn_completed" ? event.usage?.outputTokens : undefined;
+      pendingTurnEnd = {
+        completed: event.type === "turn_completed",
+        usageTokens: typeof completedUsage === "number" && Number.isFinite(completedUsage) ? completedUsage : null,
+        durationMs: streamingDurationMs(streamStamps),
+      };
+      streamStamps = [];
+      tpsEndStamp += 1;
       enqueue(false, binding());
       return;
     }
     if (event.type === "timeline") {
-      if (event.item.type === "user_message") enqueue(false, binding());
-      else if (event.item.type === "assistant_message" && streamingTurnId === null) enqueue(false, binding());
+      const item = event.item;
+      // Only a live turn's text deltas are generation time; each carries its arrival stamp.
+      if (streamingTurnId !== null && !streamingTurnEnded && (item.type === "assistant_message" || item.type === "reasoning")
+        && typeof item.text === "string" && item.text.length > 0) {
+        const raw = (message as { timestamp?: unknown }).timestamp;
+        const at = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
+        if (Number.isFinite(at)) streamStamps.push(at);
+      }
+      if (item.type === "user_message") enqueue(false, binding());
+      else if (item.type === "assistant_message" && streamingTurnId === null) enqueue(false, binding());
     }
   };
 
@@ -432,6 +491,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       // reads that sampled the old timeline, whatever their page numbers say.
       dataEpoch += 1;
       queued.length = 0;
+      resetTurnTps();
       noteAgentTimelineInvalidation(input.agentId);
       if (accepting) enqueue(event.type === "subscription_restored" ? false : historyFull, binding());
       return;
@@ -484,6 +544,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       const subscription = subscriptionId + 1;
       dataEpoch += 1;
       queued.length = 0;
+      resetTurnTps();
       retireCurrent();
       let next: Unsubscribe;
       try {
