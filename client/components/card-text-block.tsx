@@ -24,18 +24,19 @@ function CardTableGrid({ table, tokens, label, interactive, linkHint }: {
   const fontSize = tokens.fs(13);
   const cellText = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize,
     lineHeight, includeFontPadding: false } satisfies TextStyle;
-  // CJK, kana, Hangul, full-width forms and emoji take roughly one font size each; Latin,
-  // digits and half-width punctuation about 0.6 of it. Count in tenths of a font size so
-  // the width does not drift with floating-point sums.
+  // CJK, kana, Hangul, full-width forms and emoji occupy one font size (13 units); Latin,
+  // digits and half-width punctuation 8/13 of a font size — the 8 px the earlier fixed-width
+  // formula gave at 13 px, scaling with the text. Count in thirteenths of a font size so the
+  // width does not drift with floating-point sums.
   const charUnits = (value: string) => {
     let units = 0;
-    for (const ch of value) units += (ch.codePointAt(0) ?? 0) >= 0x1100 ? 10 : 6;
+    for (const ch of value) units += (ch.codePointAt(0) ?? 0) >= 0x1100 ? 13 : 8;
     return units;
   };
   const widths = table.header.map((_, column) => {
     const longest = Math.max(...[table.header[column] ?? "", ...table.rows.map(row => row[column] ?? "")]
       .map(charUnits));
-    return Math.max(56, Math.min(220, Math.ceil((longest * fontSize) / 10) + 16));
+    return Math.max(56, Math.min(220, Math.ceil((longest * fontSize) / 13) + 16));
   });
   const grid = (
     <View style={{ minWidth: 0 }}>

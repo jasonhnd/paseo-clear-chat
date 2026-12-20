@@ -73,7 +73,7 @@ test("renders a three-column GFM table as aligned header and body cells before t
   const widths = rows.map(row => row.props.children.map(cell => cell.props.style.width));
   assert.deepEqual(widths[1], widths[0], "body columns line up with the header");
   assert.deepEqual(widths[2], widths[0]);
-  assert.deepEqual(widths[0], [56, 87, 79],
+  assert.deepEqual(widths[0], [56, 88, 80],
     "Check, State and Notes are five narrow characters; the backticked pending and all good cells set the longer columns");
   assert.equal(tokens.fs(13), 13);
 
@@ -132,7 +132,40 @@ test("an English table keeps its earlier widths", t => {
   ].join("\n");
   const source = ["1) Which check?", table, "A) Types", "B) Lint", "", "Reply with A or B."].join("\n");
   const f = fixture(t, { source });
-  assert.deepEqual(columnWidths(f), [56, 71, 79]);
+  assert.deepEqual(columnWidths(f), [56, 72, 80]);
+});
+
+test("the r29 English table keeps every column at least as wide as the old fixed 8 px rule", t => {
+  const cells = [["Plan", "Monthly", "Overage"], ["Free", "0", "5"], ["Pro", "12", "2"]];
+  const table = [
+    `| ${cells[0].join(" | ")} |`,
+    "| :--- | :---: | ---: |",
+    ...cells.slice(1).map(row => `| ${row.join(" | ")} |`),
+  ].join("\n");
+  const source = [
+    "1) Which plan should the pricing page lead with?",
+    "",
+    "### Recommendation",
+    "",
+    "- fast to render",
+    "- cheap to host",
+    "",
+    table,
+    "",
+    "A) Free plan",
+    "B) Pro plan",
+    "",
+    "Reply with the letter.",
+  ].join("\n");
+  const f = fixture(t, { source });
+  const widths = columnWidths(f);
+  assert.deepEqual(widths, [56, 72, 72], "the default widths match the old 8 px rule, so Monthly and Overage still fit one line");
+  const oldWidths = cells[0].map((_, column) => {
+    const longest = Math.max(...cells.map(row => Array.from(row[column]).length));
+    return Math.max(56, Math.min(220, longest * 8 + 16));
+  });
+  widths.forEach((width, column) => assert.ok(width >= oldWidths[column],
+    `column ${column} width ${width} is at least the old ${oldWidths[column]} px`));
 });
 
 test("an option line starting with a dash is still recognized and sent as a choice", async t => {
