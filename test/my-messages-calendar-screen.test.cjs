@@ -535,6 +535,36 @@ test("year view arrows move focus with a bubble and Enter opens that month", asy
   assert.equal(history.calls.at(-1)[1].day, "2026-02-01");
 });
 
+test("year view arrows move focus without scrolling the page", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 1 }, { firstDay: "2026-01-02" }),
+    { "2026-02-01": dayResult([]), "2026-01-02": dayResult([]) });
+  const { draw, one, all, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  let tree = draw();
+  const dom = domFocus(all, "my-messages-calendar-year-month");
+  dom.attach(tree);
+  one(tree, "my-messages-calendar-year").props.onFocus();
+  one(tree, "my-messages-calendar-year").props.onKeyDown(keyEvent("ArrowLeft"));
+  await flush();
+  tree = draw();
+  dom.attach(tree);
+  assert.equal(dom.focused.startsWith("February 2026"), true, "the arrow key moves DOM focus to the previous month");
+  assert.equal(dom.focusOptions?.preventScroll, true, "the month focus hand-off keeps the scroll position");
+
+  // A cell that mounts after the key still asks the browser to leave the scroll alone.
+  for (const node of all(tree, "my-messages-calendar-year-month")) node.props.ref?.(null);
+  const mounting = domFocus(all, "my-messages-calendar-year-month");
+  one(tree, "my-messages-calendar-year").props.onKeyDown(keyEvent("ArrowLeft"));
+  await flush();
+  tree = draw();
+  mounting.attach(tree);
+  await flush();
+  assert.equal(mounting.focused.startsWith("January 2026"), true, "the pending hand-off focuses the previous month");
+  assert.equal(mounting.focusOptions?.preventScroll, true, "the mounting hand-off keeps the scroll position");
+});
+
 test("Enter from the year view on the current month focuses today and shows the ring", async t => {
   const history = historyFor(daysResult({ "2026-01-02": 1, [dayKey(0)]: 2 }),
     { [dayKey(0)]: dayResult([]) });
