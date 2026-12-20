@@ -503,6 +503,28 @@ test("a word that changes the meaning is still another question", () => {
   ), true);
 });
 
+test("a compound word ending in 现 keeps its 现在 rather than losing it as a filler", () => {
+  const pairs = [
+    ["发现在哪里？", "发在哪里？"],
+    ["发现在哪里？", "发哪里？"],
+    ["表现在哪里？", "表在哪里？"],
+    ["出现在哪里？", "出在哪里？"],
+    ["实现在哪里？", "实在哪里？"],
+    ["体现在哪里？", "体在哪里？"],
+  ];
+  for (const [left, right] of pairs) {
+    assert.equal(
+      recall.isSameQuestion(question(left, ["A", "B"]), question(right, ["A", "B"])),
+      false,
+      `${left} / ${right}`,
+    );
+  }
+  assert.equal(recall.isSameQuestion(
+    question("现在发布吗？", ["A", "B"]),
+    question("发布吗？", ["A", "B"]),
+  ), true);
+});
+
 test("options still need at least half in common after a small-word match", () => {
   assert.equal(recall.isSameQuestion(
     question("数据库用哪个？", ["内存", "SQLite"]),

@@ -460,15 +460,19 @@ function rephraseQualifiersDiffer(left: string, right: string): boolean {
 
 /** Filler words that do not change which question is asked: English "now", Chinese 现在 / 現在. */
 const ENGLISH_FILLER_NOW = /\bnow\b/g;
+// 现在 / 現在 is a filler only as its own word. Inside 发现 / 表现 / 出现 / 实现 / 体现 / 展现 /
+// 显现 / 呈现 / 浮现 / 涌现 / 再现 / 兑现 / 变现 (and the traditional forms) the 现 belongs to
+// the compound, so a preceding character from this set keeps the pair.
+const CHINESE_FILLER_NOW = /(?<![发發表出实實体體展显顯呈浮涌湧再兑兌变變])现在|(?<![发發表出实實体體展显顯呈浮涌湧再兑兌变變])現在/g;
 
 /**
- * The equal-form key: the synonym fold with the filler words English "now" and Chinese
- * 现在 / 現在 removed. Those two are fillers for the qualifier guard as well, so a filler
- * never turns the same question into a different one.
+ * The equal-form key: the synonym fold with the standalone filler words English "now" and
+ * Chinese 现在 / 現在 removed. Those two are fillers for the qualifier guard as well, so a
+ * filler never turns the same question into a different one.
  */
 function rephraseEqualFormKey(text: string): string {
   const lowered = text.normalize("NFKC").toLowerCase().replace(ENGLISH_FILLER_NOW, " ");
-  return rephraseFoldSynonyms(lowered).replace(/现在|現在/g, "");
+  return rephraseFoldSynonyms(lowered).replace(CHINESE_FILLER_NOW, "");
 }
 
 /**
