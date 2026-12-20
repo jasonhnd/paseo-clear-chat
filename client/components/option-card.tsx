@@ -338,9 +338,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
 
   // A copy receipt belongs to the reader's action, not to the pointer. The click itself
   // blurs the button and the pointer usually leaves it; neither may erase the message.
-  // Keep the receipt for a bounded window, and let the next press replace it.
+  // Keep the receipt for a bounded window, and let the next press replace it. "Question
+  // too long to copy" is a receipt too: it clears itself so the action comes back.
   useEffect(() => {
-    if (!questionCopy || (questionCopy.status !== "copied" && questionCopy.status !== "failed")) return;
+    if (!questionCopy) return;
     const { key, status } = questionCopy;
     const timer = setTimeout(() => {
       setQuestionCopy(current => current?.key === key && current.status === status ? null : current);

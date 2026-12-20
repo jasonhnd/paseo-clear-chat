@@ -223,6 +223,27 @@ test("a question over the clipboard budget is reported, not silently cut", async
   assert.ok(byId(f.h, tree, "option-copy-question-note"), "the card must say why nothing was copied");
 });
 
+test("the too-long notice keeps the full status window and then clears itself", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const long = "x".repeat(20050);
+  const f = fixture(t);
+  f.s.publishAssistantReply("b", { at: 20, text: `1) 超长题？\nA ${long}\nB 短选项\n\nReply with a letter.` });
+  let tree = f.draw("b", 20);
+  copyControl(f.h, tree).props.onPress();
+  await settle();
+  tree = f.draw("b", 20);
+  assert.equal(copyControl(f.h, tree).props.accessibilityLabel, "Question too long to copy");
+  assert.ok(byId(f.h, tree, "option-copy-question-note"), "the card must say why nothing was copied");
+  t.mock.timers.tick(7999);
+  tree = f.draw("b", 20);
+  assert.equal(copyControl(f.h, tree).props.accessibilityLabel, "Question too long to copy", "the notice must last the full status window");
+  assert.ok(byId(f.h, tree, "option-copy-question-note"), "the notice must last the full status window");
+  t.mock.timers.tick(1);
+  tree = f.draw("b", 20);
+  assert.equal(copyControl(f.h, tree).props.accessibilityLabel, "Copy this question", "the too-long notice must yield to the action after the status window");
+  assert.equal(byId(f.h, tree, "option-copy-question-note"), undefined, "the too-long note must clear after the status window");
+});
+
 test("copying a question with numbered steps keeps the original list lines", async t => {
   const source = [
     "迁移前要先做两步：",
