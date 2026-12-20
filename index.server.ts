@@ -20,6 +20,8 @@ import type { UnansweredAgentPlacement } from "./server/history-conversations";
 import { forgetArchivedAgentPlacement, noteAgentPlacement } from "./server/agent-placements";
 import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
+import { questionNotificationLanguage } from "./shared/question-notifications";
+import { workspaceArchiveWarnings } from "./server/archive-warning";
 import { questionNotificationStateFile } from "./server/question-notification-state";
 import {
   cachedProjectlessAgents,
@@ -153,6 +155,33 @@ function registerServer(server: PluginServerContext) {
     }));
   } catch {
     // Turn hooks and directory labels still identify children when creation hooks are absent.
+  }
+  try {
+    removeHooks.push(server.addHook("workspace.archive.before", async (payload, context) => {
+      try {
+        const workspace = (payload as { workspace?: { id?: unknown } } | null | undefined)?.workspace;
+        const workspaceId = typeof workspace?.id === "string" ? workspace.id : "";
+        if (!workspaceId) return { warnings: [] };
+        rememberPaseo(context.paseo);
+        const state = await settings.read();
+        const preferences = state.status === "ready" ? state.values.preferences : null;
+        return {
+          warnings: await workspaceArchiveWarnings({
+            paseo: context.paseo,
+            workspaceId,
+            language: questionNotificationLanguage(preferences?.notificationLanguage),
+            agentPlacements,
+            projectlessAgents: await cachedProjectlessAgents(),
+          }),
+        };
+      } catch {
+        // A failing check must not block archiving (the host turns a throw into a check_failed
+        // warning, which blocks until the user forces it).
+        return { warnings: [] };
+      }
+    }));
+  } catch {
+    // No archive checks on this host; archiving behaves as before.
   }
   const stopApprovalHooks = registerPendingApprovalHooks(server, async () => {
     const state = await settings.read();

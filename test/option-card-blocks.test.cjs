@@ -10,8 +10,9 @@ function text(node) {
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { platform = "web", locale = "en", width = 390, source } = {}) {
-  const h = createToolHarness(platform, { width, locale, agents: { a: { status: "idle" } } });
+function fixture(t, { platform = "web", locale = "en", width = 390, source, preferences } = {}) {
+  const h = createToolHarness(platform, { width, locale, agents: { a: { status: "idle" } },
+    ...(preferences ? { preferences } : {}) });
   const s = h.load("client/option-session.ts");
   const Card = h.load("client/components/option-card.tsx").OptionCard;
   s.publishAssistantReply("a", { at: 10, text: source });
@@ -19,6 +20,14 @@ function fixture(t, { platform = "web", locale = "en", width = 390, source } = {
   const draw = () => h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, compact: true } });
   const byId = (id, tree = draw()) => h.nodes(tree, node => node.props.testID === id)[0];
   return { h, s, draw, byId, tokens: h.tokens };
+}
+
+function columnWidths({ h, draw, byId }) {
+  const body = byId("option-question-content", draw());
+  const block = byId("option-table-block", body);
+  assert.ok(block, "the GFM table is drawn as a table block");
+  const rows = h.nodes(block, node => node.props.style?.flexDirection === "row" && Array.isArray(node.props.children));
+  return rows[0].props.children.map(cell => cell.props.style.width);
 }
 
 test("renders a three-column GFM table as aligned header and body cells before the options", t => {
@@ -64,7 +73,8 @@ test("renders a three-column GFM table as aligned header and body cells before t
   const widths = rows.map(row => row.props.children.map(cell => cell.props.style.width));
   assert.deepEqual(widths[1], widths[0], "body columns line up with the header");
   assert.deepEqual(widths[2], widths[0]);
-  assert.ok(widths[0].every(width => typeof width === "number" && width > 0));
+  assert.deepEqual(widths[0], [56, 88, 80],
+    "Check, State and Notes are five narrow characters; the backticked pending and all good cells set the longer columns");
   assert.equal(tokens.fs(13), 13);
 
   assert.ok(byId("option-row-A", body), "the option after the table keeps its button");
@@ -73,6 +83,89 @@ test("renders a three-column GFM table as aligned header and body cells before t
   assert.deepEqual(s.getOptionSession("a").set, parsed);
   assert.deepEqual(parsed.questions[0].options.map(option => [option.letter, option.text]),
     [["A", "Types"], ["B", "Lint"]]);
+});
+
+test("a Chinese table sizes its columns from the characters, not a fixed 8 px", t => {
+  const table = [
+    "| 配置项 | 保存位置 | 是否必填 |",
+    "| --- | --- | --- |",
+    "| 数据库 | 数据目录 | 是 |",
+  ].join("\n");
+  const source = ["1) Which store?", table, "A) 内存", "B) SQLite", "", "Reply with A or B."].join("\n");
+  const f = fixture(t, { source });
+  const widths = columnWidths(f);
+  assert.deepEqual(widths, [56, 68, 68]);
+  [3, 4, 4].forEach((characters, column) => {
+    assert.ok(widths[column] - 12 >= characters * 13,
+      `column ${column} inner width ${widths[column] - 12} fits ${characters} characters at 13 px`);
+  });
+});
+
+test("a larger text scale widens the columns with the text", t => {
+  const table = [
+    "| 配置项 | 保存位置 | 是否必填 |",
+    "| --- | --- | --- |",
+    "| 数据库 | 数据目录 | 是 |",
+  ].join("\n");
+  const source = ["1) Which store?", table, "A) 内存", "B) SQLite", "", "Reply with A or B."].join("\n");
+  const f = fixture(t, { source, preferences: { textScale: 1.3 } });
+  assert.equal(f.tokens.fs(13), 17);
+  assert.deepEqual(columnWidths(f), [67, 84, 84]);
+});
+
+test("a long cell is capped at 220 px and a short one at 56 px", t => {
+  const table = [
+    "| 名称 | 长句 | 两字 |",
+    "| --- | --- | --- |",
+    `| 甲 | ${"汉字".repeat(20)} | 一 |`,
+  ].join("\n");
+  const source = ["1) Which?", table, "A) 甲", "B) 乙", "", "Reply: A"].join("\n");
+  const f = fixture(t, { source });
+  assert.deepEqual(columnWidths(f), [56, 220, 56]);
+});
+
+test("an English table keeps its earlier widths", t => {
+  const table = [
+    "| Check | State | Notes |",
+    "| --- | --- | --- |",
+    "| Types | pending | all good |",
+  ].join("\n");
+  const source = ["1) Which check?", table, "A) Types", "B) Lint", "", "Reply with A or B."].join("\n");
+  const f = fixture(t, { source });
+  assert.deepEqual(columnWidths(f), [56, 72, 80]);
+});
+
+test("the r29 English table keeps every column at least as wide as the old fixed 8 px rule", t => {
+  const cells = [["Plan", "Monthly", "Overage"], ["Free", "0", "5"], ["Pro", "12", "2"]];
+  const table = [
+    `| ${cells[0].join(" | ")} |`,
+    "| :--- | :---: | ---: |",
+    ...cells.slice(1).map(row => `| ${row.join(" | ")} |`),
+  ].join("\n");
+  const source = [
+    "1) Which plan should the pricing page lead with?",
+    "",
+    "### Recommendation",
+    "",
+    "- fast to render",
+    "- cheap to host",
+    "",
+    table,
+    "",
+    "A) Free plan",
+    "B) Pro plan",
+    "",
+    "Reply with the letter.",
+  ].join("\n");
+  const f = fixture(t, { source });
+  const widths = columnWidths(f);
+  assert.deepEqual(widths, [56, 72, 72], "the default widths match the old 8 px rule, so Monthly and Overage still fit one line");
+  const oldWidths = cells[0].map((_, column) => {
+    const longest = Math.max(...cells.map(row => Array.from(row[column]).length));
+    return Math.max(56, Math.min(220, longest * 8 + 16));
+  });
+  widths.forEach((width, column) => assert.ok(width >= oldWidths[column],
+    `column ${column} width ${width} is at least the old ${oldWidths[column]} px`));
 });
 
 test("an option line starting with a dash is still recognized and sent as a choice", async t => {

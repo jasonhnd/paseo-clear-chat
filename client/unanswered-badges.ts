@@ -406,6 +406,11 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   let stopped = false;
   let timer: unknown = null;
   let turnEndTimer: unknown = null;
+  /** Whether the directory listing has succeeded once; before that there is no baseline. */
+  let listedOnce = false;
+  /** First-seen unarchived agents waiting for the shared delay to be rechecked together. */
+  const returnedIds = new Set<string>();
+  let returnedTimer: unknown = null;
   let inFlight: Promise<void> | null = null;
   let recheckInFlight = false;
   let queued = false;
@@ -478,6 +483,31 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     }, UNANSWERED_BADGE_TURN_END_DELAY_MS);
   }
 
+  /**
+   * A reloaded page has no baseline for an archived conversation: the listing left it out,
+   * so its return arrives as the first sight of an unarchived agent. Recheck just that
+   * conversation (with a fresh directory, because the daemon's cached one predates the
+   * unarchive) instead of waiting for the minute scan. A burst shares one request.
+   */
+  function queueReturned(agentId: string): void {
+    if (stopped) return;
+    returnedIds.add(agentId);
+    if (returnedTimer !== null) return;
+    returnedTimer = timers.set(() => {
+      returnedTimer = null;
+      if (stopped || returnedIds.size === 0) return;
+      const ids = [...returnedIds];
+      returnedIds.clear();
+      if (!visible()) { pendingVisibleRefresh = true; return; }
+      if (!started || !scanning() || snapshot.unsupported) return;
+      void (async () => {
+        while (inFlight !== null) await inFlight;
+        if (!started || stopped || !scanning()) return;
+        await trackScan(runRecheck(ids, undefined, true), true);
+      })();
+    }, UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  }
+
   function noteStatus(agentId: string, status: string, fromStream: boolean): void {
     const previous = statuses.get(agentId);
     statuses.set(agentId, status);
@@ -504,6 +534,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
 
   function noteAgent(agent: UnansweredBadgeAgentEntry): void {
     if (!agent.id) return;
+    const firstSight = !statuses.has(agent.id) && !archivedStates.has(agent.id) && !removedAgents.has(agent.id);
     if (agent.workspaceId && snapshot.workspaces.get(agent.id) !== agent.workspaceId) {
       const next = new Map(snapshot.workspaces);
       next.set(agent.id, agent.workspaceId);
@@ -526,6 +557,10 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     if (removedAgents.delete(agent.id)) scheduleFreshScan();
     if (noteArchived(agent)) scheduleFreshScan();
     if (typeof agent.status === "string") noteStatus(agent.id, agent.status, true);
+    // A page that reloaded has no baseline for an archived conversation: the directory
+    // listing left it out, so its return arrives as the first sight of an unarchived agent.
+    // Recheck just that conversation instead of waiting for the minute scan.
+    if (firstSight && listedOnce && "archivedAt" in agent && agent.archivedAt === null) queueReturned(agent.id);
   }
 
   function canTrackTurn(agent: UnansweredBadgeAgentEntry): boolean {
@@ -583,6 +618,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
           archivedStates.set(agent.id, agent.archivedAt !== null);
         }
       }
+      listedOnce = true;
       return found;
     } catch {
       return null;
@@ -653,9 +689,9 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported, permissions, hasAnswer);
   }
 
-  async function runRecheck(agentIds: readonly string[], beforeEmit?: () => void): Promise<void> {
+  async function runRecheck(agentIds: readonly string[], beforeEmit?: () => void, freshDirectory = false): Promise<void> {
     try {
-      const result = await request({ recheckAgentIds: [...agentIds] });
+      const result = await request({ recheckAgentIds: [...agentIds], ...(freshDirectory ? { fresh: true } : {}) });
       if (stopped) return;
       if (result.unsupported) throw new Error("Question recheck is unavailable");
       if (result.generatedAt !== undefined && result.generatedAt < lastAnswerAt) {
@@ -885,6 +921,11 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       timers.clear(turnEndTimer);
       turnEndTimer = null;
     }
+    if (returnedTimer !== null) {
+      timers.clear(returnedTimer);
+      returnedTimer = null;
+    }
+    returnedIds.clear();
     stopEnabledListener();
     stopVisibilityListener();
     stopEnabledListener = () => {};

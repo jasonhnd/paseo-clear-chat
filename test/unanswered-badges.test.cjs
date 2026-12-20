@@ -938,7 +938,7 @@ test("the host reports an archive as a removal, and the return rescans once", as
   store.stop();
 });
 
-test("an agent first seen after a removal it never had spends no rescan", async () => {
+test("an unarchived agent first seen after the baseline spends one targeted recheck", async () => {
   let handler = null;
   const seen = [];
   const { store, timers } = createStore({
@@ -957,13 +957,15 @@ test("an agent first seen after a removal it never had spends no rescan", async 
   await store.start();
   assert.equal(seen.length, 1);
 
-  // A removal for an agent this store never listed: its later appearance is a
-  // first sight, not a return, so it must not spend a scan.
+  // A removal for an agent this store never listed, then an unarchived first
+  // sight: a reloaded page has no baseline for it, so it asks about that one
+  // conversation only.
   handler({ kind: "remove", agentId: "ghost" });
   handler({ kind: "upsert", agent: { id: "ghost", workspaceId: "w1", status: "idle", archivedAt: null } });
   timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
   await store.idle();
-  assert.equal(seen.length, 1, "a never-listed removal spends no scan on appearance");
+  assert.equal(seen.length, 2, "the first unarchived sight spends one targeted recheck");
+  assert.deepEqual(seen[1], { recheckAgentIds: ["ghost"], fresh: true });
   store.stop();
 });
 
@@ -996,7 +998,7 @@ test("a background agent returning from a removal spends no rescan", async () =>
   store.stop();
 });
 
-test("an archive flip first seen on the stream is the baseline, not a change", async () => {
+test("the first unarchived sight spends one targeted recheck, and later flips still rescan", async () => {
   let rows = [];
   let handler = null;
   const seen = [];
@@ -1016,17 +1018,21 @@ test("an archive flip first seen on the stream is the baseline, not a change", a
   await store.start();
   assert.equal(seen.length, 1);
 
-  // First sight of an already unarchived agent: no flip has happened on this page.
+  // First sight of an unarchived agent on a reloaded page: the listing had no
+  // baseline for it, so ask about this conversation alone.
   handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
   timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
   await store.idle();
-  assert.equal(seen.length, 1, "first sight is not a flip");
+  assert.equal(seen.length, 2, "the first unarchived sight spends one targeted recheck");
+  assert.deepEqual(seen[1], { recheckAgentIds: ["a"], fresh: true });
 
   rows = [ROW("a")];
   handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" } });
   timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
   await store.idle();
-  assert.equal(seen.length, 2, "the flip after first sight does rescan");
+  assert.equal(seen.length, 3, "the flip after first sight does rescan");
+  assert.equal(seen[2].fresh, true);
+  assert.equal(seen[2].recheckAgentIds, undefined);
   store.stop();
 });
 
@@ -1142,5 +1148,189 @@ test("a directory read that lagged a flip does not resurrect it on the next upda
   timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
   await store.idle();
   assert.equal(seen.length, 2, "a lagging directory read spends no second scan");
+  store.stop();
+});
+
+test("a reload then unarchive rechecks only that conversation at once", async () => {
+  let rows = [];
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT(rows);
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  // A reloaded page never listed the archived conversation: it comes back as
+  // the first sight of an unarchived agent and asks about it alone.
+  rows = [ROW("a")];
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  assert.equal(seen.length, 1, "the recheck shares the turn-end delay");
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[1], { recheckAgentIds: ["a"], fresh: true });
+  assert.ok(store.getSnapshot().rows.some(row => row.agentId === "a"));
+  store.stop();
+});
+
+test("a burst of first-seen unarchived agents makes one targeted recheck", async () => {
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([ROW("a"), ROW("b"), ROW("c")]);
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  for (const id of ["a", "b", "c"]) {
+    handler({ kind: "upsert", agent: { id, workspaceId: "w1", status: "idle", archivedAt: null } });
+  }
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 2, "one burst makes one request");
+  assert.deepEqual(seen[1], { recheckAgentIds: ["a", "b", "c"], fresh: true });
+  assert.ok(seen.slice(1).every(options => Array.isArray(options?.recheckAgentIds)),
+    "the burst must not fall back to a full scan");
+  store.stop();
+});
+
+test("an agent the baseline listing already has spends no recheck", async () => {
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } }],
+      }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "the baseline listing already established this conversation");
+  store.stop();
+});
+
+test("an upsert without an archivedAt stamp spends no recheck", async () => {
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  handler({ kind: "upsert", agent: { id: "ghost", workspaceId: "w1", status: "idle" } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "a payload with no archive stamp says nothing about an unarchive");
+  store.stop();
+});
+
+test("a background helper first seen unarchived spends no recheck", async () => {
+  let handler = null;
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  handler({ kind: "upsert", agent: { id: "bg", workspaceId: "w1", status: "idle", background: true, archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "a helper's first sight never spends a recheck");
+  store.stop();
+});
+
+test("an unarchive on a hidden page waits for the next visible scan", async () => {
+  let visible = false;
+  let handler = null;
+  const visibility = new Set();
+  const seen = [];
+  const { store, timers } = createStore({
+    request: async options => {
+      seen.push(options);
+      return RESULT([]);
+    },
+    agents: {
+      list: async () => ({ entries: [] }),
+      subscribe(listener) {
+        handler = listener;
+        return () => {};
+      },
+    },
+    isDocumentVisible: () => visible,
+    subscribeVisibility(listener) {
+      visibility.add(listener);
+      return () => visibility.delete(listener);
+    },
+  });
+  await store.start();
+  assert.equal(seen.length, 1);
+
+  handler({ kind: "upsert", agent: { id: "a", workspaceId: "w1", status: "idle", archivedAt: null } });
+  timers.advance(badges.UNANSWERED_BADGE_TURN_END_DELAY_MS);
+  await store.idle();
+  assert.equal(seen.length, 1, "a hidden page must not recheck");
+
+  visible = true;
+  for (const listener of visibility) listener();
+  await store.idle();
+  assert.equal(seen.length, 2, "the deferred scan runs once when the page is visible");
+  assert.equal(seen[1].fresh, true);
+  assert.equal(seen[1].recheckAgentIds, undefined, "the visible catch-up is the ordinary full scan");
   store.stop();
 });
