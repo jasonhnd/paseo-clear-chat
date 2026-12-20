@@ -4,6 +4,7 @@ import {
   ARCHIVE_WARNING_CODE,
   archiveWarningMessage,
   countUnansweredInWorkspace,
+  countUncheckedInWorkspace,
 } from "../shared/archive-warning";
 import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import type { UnansweredAgentPlacement } from "./history-conversations";
@@ -15,7 +16,10 @@ import {
 /**
  * The checks the host runs before archiving a workspace. It reads the same scan as the
  * unanswered block and the question notifications, so the count can never disagree with the
- * sidebar. A partial scan reports only the rows it found; it never claims more than it saw.
+ * sidebar. A scan that did not finish never claims an exact count: with conversations left
+ * unchecked in this workspace, or with a partial directory, it reports "at least" the rows it
+ * found and names what was not checked; a workspace with no found row but unchecked
+ * conversations still warns that questions may remain.
  */
 
 export interface WorkspaceArchiveWarningsOptions {
@@ -44,7 +48,11 @@ export async function workspaceArchiveWarnings(
   });
   if (result.unsupported) return [];
   const count = countUnansweredInWorkspace(result.rows, options.workspaceId);
-  return count > 0
-    ? [{ code: ARCHIVE_WARNING_CODE, message: archiveWarningMessage(options.language, count) }]
-    : [];
+  const unchecked = countUncheckedInWorkspace(result.unchecked, options.workspaceId);
+  const directoryPartial = result.directoryPartial === true;
+  if (count === 0 && unchecked === 0 && !directoryPartial) return [];
+  return [{
+    code: ARCHIVE_WARNING_CODE,
+    message: archiveWarningMessage(options.language, count, { unchecked, directoryPartial }),
+  }];
 }
