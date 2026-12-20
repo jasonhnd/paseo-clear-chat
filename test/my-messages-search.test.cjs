@@ -31,11 +31,16 @@ function fakeTimers() {
       const ready = queue.splice(0);
       for (const handle of ready) {
         const entry = handles.get(handle);
-        if (entry && !entry.cancelled) entry.callback();
+        // The calendar screen arms one midnight timer in the same table; only the
+        // search pause (a few hundred milliseconds) is what a test run should fire.
+        if (entry && !entry.cancelled && entry.ms < 1_000) entry.callback();
       }
     },
     pending() {
-      return queue.filter(handle => !handles.get(handle)?.cancelled).length;
+      return queue.filter(handle => {
+        const entry = handles.get(handle);
+        return !entry?.cancelled && entry.ms < 1_000;
+      }).length;
     },
   };
 }
