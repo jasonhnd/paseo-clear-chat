@@ -30,11 +30,13 @@ function queueProps(h, overrides = {}) {
 // The card's own reading area: 200 px tall, 600 px of content. Rows are placed by
 // their rectangle in that viewport, so "below the fold" is the same measurement the
 // product uses (`rowFitsScrollViewport`).
-function viewportCard({ scrollTop = 0, rows = {}, stem = true, reflow = null } = {}) {
+function viewportCard({ scrollTop = 0, rows = {}, stem = true, reflow = null,
+  scrollerTestId = "answer-queue-card-scroll", scrollHeight = 600, clientHeight = 200 } = {}) {
   const scroller = {
-    scrollTop, clientHeight: 200, scrollHeight: 600,
+    scrollTop, clientHeight, scrollHeight,
     getBoundingClientRect: () => ({ top: 0, bottom: scroller.clientHeight, left: 0, right: 320 }),
   };
+  const onScroller = selector => selector === `[data-testid="${scrollerTestId}"]`;
   const focused = [];
   const elements = new Map();
   const rowRects = new Map();
@@ -48,7 +50,7 @@ function viewportCard({ scrollTop = 0, rows = {}, stem = true, reflow = null } =
     rowRects.set(letter, [top, bottom]);
     elements.set(`[data-testid="option-row-${letter}"]`, {
       focus: options => focused.push([`option-row-${letter}`, options]),
-      closest: selector => selector === '[data-testid="answer-queue-card-scroll"]' ? scroller : null,
+      closest: selector => onScroller(selector) ? scroller : null,
       getBoundingClientRect: () => {
         const [rowTop, rowBottom] = rowAt(letter);
         return { top: rowTop, bottom: rowBottom, left: 0, right: 100 };
@@ -61,14 +63,14 @@ function viewportCard({ scrollTop = 0, rows = {}, stem = true, reflow = null } =
     const [top, bottom] = Array.isArray(stem) ? stem : [40, 84];
     elements.set('[data-testid="option-question-stem"]', {
       focus: options => focused.push(["option-question-stem", options]),
-      closest: selector => selector === '[data-testid="answer-queue-card-scroll"]' ? scroller : null,
+      closest: selector => onScroller(selector) ? scroller : null,
       getBoundingClientRect: () => ({ top, bottom, left: 0, right: 300 }),
       scrollIntoView: () => { throw new Error("the host page must not scroll"); },
     });
   }
   const card = {
     ownerDocument: { visibilityState: "visible", activeElement: null },
-    querySelector: selector => selector === '[data-testid="answer-queue-card-scroll"]' ? scroller : elements.get(selector) ?? null,
+    querySelector: selector => onScroller(selector) ? scroller : elements.get(selector) ?? null,
   };
   return {
     card, scroller, focused,
@@ -494,13 +496,162 @@ test("Options below takes a keyboard focus ring and a 44 px target on a narrow s
     "a narrow web queue must reach the 44 px touch target");
 });
 
-test("only the queue surface offers Options below", async t => {
+test("every scrolling web surface offers Options below and the timeline does not", async t => {
   const { h, Card } = fixture(t, sixOptions);
-  for (const surface of ["popover", "timeline"]) {
+  for (const surface of ["popover", "dock"]) {
     const props = { agentId: "a", at: 10, tokens: h.tokens, surface };
     const tree = h.draw({ type: Card, props });
-    assert.equal(byId(h, tree, "option-options-below"), undefined, surface);
+    const link = byId(h, tree, "option-options-below");
+    assert.ok(link, `${surface} draws Options below`);
+    assert.equal(hidden(link), false, `${surface} keeps the link shown until the geometry says otherwise`);
   }
+  const timeline = h.draw({ type: Card, props: { agentId: "a", at: 10, tokens: h.tokens, surface: "timeline" } });
+  assert.equal(byId(h, timeline, "option-options-below"), undefined,
+    "a timeline card has no question scroll area of its own");
+});
+
+test("a docked card offers Options below and scrolls its own question area", async t => {
+  const { h, s, Card } = fixture(t, sixOptions);
+  const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
+  let tree = h.draw({ type: Card, props });
+  const view = viewportCard({ scrollerTestId: "option-question-scroll", rows: { A: [250, 300] } });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  tree = h.draw({ type: Card, props });
+  const link = byId(h, tree, "option-options-below");
+  assert.ok(link, "the docked card offers the jump because the first option is below its question area");
+  assert.equal(hidden(link), false, "the first option starts below the question area");
+  link.props.onPress();
+  assert.equal(view.scroller.scrollTop, 242, "the first option moves to the top of the question area");
+  assert.deepEqual(s.getOptionSessionAt("a", 10).choices, {});
+  assert.deepEqual(s.getOptionSessionAt("a", 10).dismissed, false);
+});
+
+test("a popover card offers Options below when the first option is below its fold", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "popover" };
+  let tree = h.draw({ type: Card, props });
+  const view = viewportCard({ scrollerTestId: "option-question-scroll", rows: { A: [250, 300] } });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  tree = h.draw({ type: Card, props });
+  const link = byId(h, tree, "option-options-below");
+  assert.ok(link, "the popover card offers the jump because the first option is below its question scroll");
+  assert.equal(hidden(link), false, "the first option starts below the popover's fold");
+  link.props.onPress();
+  assert.equal(view.scroller.scrollTop, 242, "the first option moves to the top of the question scroll");
+
+  const narrow = fixture(t, sixOptions, { width: 390 });
+  const compactTree = narrow.h.draw({ type: narrow.Card, props: {
+    agentId: "a", at: 10, tokens: narrow.h.tokens, surface: "popover", compact: true,
+  } });
+  const compactLink = byId(narrow.h, compactTree, "option-options-below");
+  assert.ok(compactLink, "the compact popover sheet also draws the link");
+  assert.equal(minHeight(compactLink), 44, "the compact sheet keeps the 44 px touch target");
+});
+
+test("a short docked card hides Options below in place", async t => {
+  const { h, Card } = fixture(t, twoOptions);
+  const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
+  let tree = h.draw({ type: Card, props });
+  const view = viewportCard({ scrollerTestId: "option-question-scroll", rows: { A: [40, 90], B: [100, 150] } });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  // The browser lays the question scroll out after mount; the docked card has no open timer.
+  byId(h, tree, "option-question-scroll").props.onLayout({ nativeEvent: { layout: { height: 200 } } });
+  tree = h.draw({ type: Card, props });
+  const link = byId(h, tree, "option-options-below");
+  assert.ok(link, "the hidden link keeps its fixed-height slot so the card does not reflow");
+  assert.equal(hidden(link), true, "an option already fully above the bottom fade needs no link");
+  assert.equal(link.props["aria-hidden"], true, "a hidden link leaves the accessibility tree");
+  assert.equal(link.props.tabIndex, -1, "a hidden link leaves the tab order");
+  assert.equal(minHeight(link), 24, "the hidden link still reserves its desktop height");
+});
+
+test("a non-scrolling question area never counts the bottom fade", async t => {
+  const { h, Card } = fixture(t, twoOptions);
+  const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
+  let tree = h.draw({ type: Card, props });
+  const view = viewportCard({ scrollerTestId: "option-question-scroll", rows: { A: [150, 190] },
+    scrollHeight: 200, clientHeight: 200 });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  byId(h, tree, "option-question-scroll").props.onLayout({ nativeEvent: { layout: { height: 200 } } });
+  tree = h.draw({ type: Card, props });
+  assert.equal(hidden(byId(h, tree, "option-options-below")), true,
+    "with no scroll range the row's bottom at the area edge is visible");
+  view.scroller.scrollHeight = 600;
+  byId(h, tree, "option-question-scroll").props.onScroll({ nativeEvent: {
+    contentOffset: { y: 0 }, contentSize: { height: 600 }, layoutMeasurement: { height: 200 },
+  } });
+  tree = h.draw({ type: Card, props });
+  assert.equal(hidden(byId(h, tree, "option-options-below")), false,
+    "once the area can scroll the bottom fade applies");
+});
+
+test("the docked card rechecks Options below as its question area scrolls or resizes", async t => {
+  const { h, Card } = fixture(t, twoOptions);
+  const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
+  let tree = h.draw({ type: Card, props });
+  const view = viewportCard({ scrollerTestId: "option-question-scroll", rows: { A: [250, 300] } });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  tree = h.draw({ type: Card, props });
+  assert.equal(hidden(byId(h, tree, "option-options-below")), false, "the first option starts below the area");
+  view.setRow("A", 40, 90);
+  byId(h, tree, "option-question-scroll").props.onScroll({ nativeEvent: {
+    contentOffset: { y: 0 }, contentSize: { height: 600 }, layoutMeasurement: { height: 200 },
+  } });
+  tree = h.draw({ type: Card, props });
+  assert.equal(hidden(byId(h, tree, "option-options-below")), true, "the link hides once the option is in view");
+  view.setRow("A", 250, 300);
+  byId(h, tree, "option-question-scroll").props.onLayout({ nativeEvent: { layout: { height: 200 } } });
+  tree = h.draw({ type: Card, props });
+  assert.equal(hidden(byId(h, tree, "option-options-below")), false, "a layout event brings the link back");
+  byId(h, tree, "option-question-scroll").props.onContentSizeChange(320, 600);
+  tree = h.draw({ type: Card, props });
+  assert.equal(hidden(byId(h, tree, "option-options-below")), false,
+    "a content size change rechecks without throwing");
+});
+
+test("clicking Options below in a docked card hands focus to the first option", async t => {
+  const { h, Card } = fixture(t, sixOptions);
+  const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
+  let tree = h.draw({ type: Card, props });
+  const scroller = {
+    scrollTop: 0, clientHeight: 200, scrollHeight: 600,
+    getBoundingClientRect: () => ({ top: 0, bottom: 200, left: 0, right: 320 }),
+  };
+  const focused = [];
+  const row = {
+    focus: options => focused.push(["option-row-A", options]),
+    closest: selector => selector === '[data-testid="option-question-scroll"]' ? scroller : null,
+    getBoundingClientRect: () => ({ top: 250 - scroller.scrollTop, bottom: 300 - scroller.scrollTop, left: 0, right: 100 }),
+  };
+  const stem = {
+    focus: options => focused.push(["option-question-stem", options]),
+    closest: selector => selector === '[data-testid="option-question-scroll"]' ? scroller : null,
+    getBoundingClientRect: () => ({ top: 40, bottom: 84, left: 0, right: 300 }),
+  };
+  const link = { getAttribute: name => name === "data-testid" ? "option-options-below" : null };
+  const card = {
+    ownerDocument: { visibilityState: "visible", activeElement: link },
+    querySelector: selector => selector === '[data-testid="option-question-scroll"]' ? scroller
+      : selector === '[data-testid="option-question-stem"]' ? stem
+      : selector === '[data-testid="option-row-A"]' ? row : null,
+  };
+  byId(h, tree, "option-card").props.ref(card);
+  await afterFocus();
+  tree = h.draw({ type: Card, props });
+  focused.length = 0;
+  byId(h, tree, "option-options-below").props.onPress();
+  assert.equal(scroller.scrollTop, 242);
+  assert.deepEqual(focused, [["option-row-A", { preventScroll: true }]],
+    "focus lands on the first option without scrolling the host page");
+  tree = h.draw({ type: Card, props });
+  const hiddenLink = byId(h, tree, "option-options-below");
+  assert.ok(hiddenLink, "the link stays in the DOM as a placeholder");
+  assert.equal(hidden(hiddenLink), true, "the link hides once the option is in view");
 });
 
 test("the popover still scrolls the recommended row into view", async t => {

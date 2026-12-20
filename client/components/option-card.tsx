@@ -179,13 +179,14 @@ function rowFitsScrollViewport(node: HTMLElement | null, scroller: HTMLElement |
 }
 
 /**
- * Whether the queue card's "Options below" link is still needed for the first option row,
+ * Whether the card's "Options below" link is still needed for the first option row,
  * or null when the geometry cannot be measured. The link is only needed while the row is
  * below the reading area or not fully above the bottom 24 px fade. Unlike
  * `rowFitsScrollViewport`, the top only has to be inside the viewport: `scrollRowToTop`
  * leaves the row 8 px below the top edge, so a 24 px top inset would keep the link visible
  * after the reader has already jumped to the option. A row scrolled above the viewport is
- * already in the options area, so it does not ask for the link either.
+ * already in the options area, so it does not ask for the link either. A question area
+ * with no scroll range paints no fade, so its last row at the bottom edge is visible.
  */
 function optionsBelowNeeded(row: HTMLElement | null, scroller: HTMLElement | null): boolean | null {
   if (!row || !scroller) return null;
@@ -195,7 +196,9 @@ function optionsBelowNeeded(row: HTMLElement | null, scroller: HTMLElement | nul
   const fadeInset = 24;
   if (r.bottom <= v.top) return false;
   if (r.top < v.top) return false;
-  return r.bottom > v.bottom - fadeInset;
+  const canScroll = typeof scroller.scrollHeight === "number" && typeof scroller.clientHeight === "number"
+    ? scroller.scrollHeight > scroller.clientHeight + 1 : true;
+  return r.bottom > v.bottom - (canScroll ? fadeInset : 0);
 }
 
 /**
@@ -627,6 +630,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const docked = surface === "dock";
   const compactSheet = cappedPopover && compact;
   const pinnedBody = docked || cappedPopover;
+  // Every web surface that scrolls its own question area: the queue card, the docked card
+  // and the popover (compact sheet included). A timeline card has no such area of its own.
+  const optionsScrollId = queue ? "answer-queue-card-scroll" : pinnedBody ? "option-question-scroll" : null;
+  const optionsBelowSurface = Platform.OS === "web" && !readOnlyNow && optionsScrollId !== null && surface !== "timeline";
   useEffect(() => {
     if (!cappedPopover) { setPopoverBackdrop(null); return; }
     const card = root.current as unknown as HTMLElement | null;
@@ -721,11 +728,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The fallback also lets non-DOM renderers use the component without a layout hook.
   const useCommitEffect = React.useLayoutEffect ?? useEffect;
   // Keep the "Options below" link only while the first option of the open question is not
-  // yet fully above the bottom fade of the queue card's reading area. Missing geometry (no
-  // DOM yet, non-web renderers) leaves the previous state, which starts as shown.
+  // yet fully above the bottom fade of the card's reading area. Missing geometry (no DOM
+  // yet, non-web renderers) leaves the previous state, which starts as shown. A read-only
+  // card or a surface without its own scroll area hides the link.
   const measureOptionsBelow = () => {
-    if (Platform.OS !== "web" || !queue) { afterClickRef.current = false; return; }
-    if (readOnlyNow) {
+    if (Platform.OS !== "web" || !optionsBelowSurface || optionsScrollId === null) {
       afterClickRef.current = false;
       if (optionsBelowVisibleRef.current) {
         optionsBelowVisibleRef.current = false;
@@ -736,7 +743,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const card = root.current;
     const first = session?.set.questions[index]?.options[0];
     if (!card || !first) { afterClickRef.current = false; return; }
-    const scroller = card.querySelector<HTMLElement>('[data-testid="answer-queue-card-scroll"]');
+    const scroller = card.querySelector<HTMLElement>(`[data-testid="${optionsScrollId}"]`);
     const row = card.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`);
     const needed = optionsBelowNeeded(row, scroller);
     if (needed === null) { afterClickRef.current = false; return; }
@@ -760,12 +767,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   measureOptionsBelowRef.current = measureOptionsBelow;
   useCommitEffect(() => {
     measureOptionsBelowRef.current();
-  }, [agentId, at, surface, !!queue, readOnlyNow, index, session?.set, titlesOnlyOn, revealedDetails, cardVisible, compact, width, height]);
+  }, [agentId, at, surface, !!queue, !!pinnedBody, readOnlyNow, index, session?.set, titlesOnlyOn, revealedDetails, cardVisible, compact, width, height]);
   useEffect(() => {
-    if (Platform.OS !== "web" || surface !== "queue" || !queue) return;
+    if (!optionsBelowSurface || optionsScrollId === null) return;
     const card = root.current;
     if (!card) return;
-    const scroller = card.querySelector<HTMLElement>('[data-testid="answer-queue-card-scroll"]');
+    const scroller = card.querySelector<HTMLElement>(`[data-testid="${optionsScrollId}"]`);
     if (typeof globalThis.ResizeObserver === "function") {
       const observer = new globalThis.ResizeObserver(() => { measureOptionsBelowRef.current(); });
       observer.observe(card);
@@ -776,7 +783,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const onResize = () => { measureOptionsBelowRef.current(); };
     globalThis.addEventListener("resize", onResize);
     return () => { globalThis.removeEventListener("resize", onResize); };
-  }, [surface, !!queue, cardVisible, cardKey]);
+  }, [surface, optionsBelowSurface, optionsScrollId, cardVisible, cardKey]);
   // A pinned card scrolls its question body between a fixed header and footer, so content
   // appended to the end of the question can land below the visible area. Reveal the
   // next-question line once, when answering the current question brings it into being, and
@@ -1183,6 +1190,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     scrollRowIntoView(node);
     const scroller = node.closest?.('[data-testid="option-question-scroll"]') as HTMLElement | null;
     if (scroller) updatePopoverScrollCue(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
+    measureOptionsBelowRef.current();
   };
   const resetPopoverScroll = () => {
     if (!pinnedBody) return;
@@ -1191,19 +1199,41 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     scroller.scrollTop = 0;
     popoverScrollMetrics.current.offset = 0;
     updatePopoverScrollCue(0, scroller.clientHeight, scroller.scrollHeight);
+    measureOptionsBelowRef.current();
+  };
+  const popoverOnScroll = (event: { nativeEvent: { contentOffset: { y: number }; contentSize: { height: number }; layoutMeasurement: { height: number } } }) => {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    updatePopoverScrollCue(contentOffset.y, layoutMeasurement.height, contentSize.height);
+  };
+  const popoverOnLayout = (event: { nativeEvent: { layout: { height: number } } }) => {
+    updatePopoverScrollCue(popoverScrollMetrics.current.offset, event.nativeEvent.layout.height, popoverScrollMetrics.current.content);
+  };
+  const popoverOnContentSizeChange = (_width: number, height: number) => {
+    updatePopoverScrollCue(popoverScrollMetrics.current.offset, popoverScrollMetrics.current.viewport, height);
   };
   const popoverScrollProps = pinnedBody ? {
-    onScroll: (event: { nativeEvent: { contentOffset: { y: number }; contentSize: { height: number }; layoutMeasurement: { height: number } } }) => {
-      const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
-      updatePopoverScrollCue(contentOffset.y, layoutMeasurement.height, contentSize.height);
-    },
-    onLayout: (event: { nativeEvent: { layout: { height: number } } }) => {
-      updatePopoverScrollCue(popoverScrollMetrics.current.offset, event.nativeEvent.layout.height, popoverScrollMetrics.current.content);
-    },
-    onContentSizeChange: (_width: number, height: number) => {
-      updatePopoverScrollCue(popoverScrollMetrics.current.offset, popoverScrollMetrics.current.viewport, height);
-    },
+    onScroll: popoverOnScroll,
+    onLayout: popoverOnLayout,
+    onContentSizeChange: popoverOnContentSizeChange,
     scrollEventThrottle: 16,
+  } : {};
+  // The question scroll of a pinned card rechecks Options below on every scroll, layout and
+  // content size change before it updates the scroll cue, so a short card hides the link
+  // and a longer question brings it back without waiting for a redraw.
+  const questionScrollProps = pinnedBody ? {
+    ...popoverScrollProps,
+    onScroll: (event: Parameters<typeof popoverOnScroll>[0]) => {
+      popoverOnScroll(event);
+      measureOptionsBelowRef.current();
+    },
+    onLayout: (event: Parameters<typeof popoverOnLayout>[0]) => {
+      popoverOnLayout(event);
+      measureOptionsBelowRef.current();
+    },
+    onContentSizeChange: (widthPx: number, heightPx: number) => {
+      popoverOnContentSizeChange(widthPx, heightPx);
+      measureOptionsBelowRef.current();
+    },
   } : {};
   // The card background is a 2% overlay; fading to it leaves a visible edge. Fade to the opaque
   // panel colour behind the card instead, so the lower end disappears into the background.
@@ -2359,7 +2389,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </View>
         </View> : null;
   const scrollQuestionBody = (body: React.ReactNode) => <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
-    <ScrollView testID="option-question-scroll" {...popoverScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }} contentContainerStyle={cappedPopover && !compactSheet && rephraseEditorOpen ? restatementSendClearanceStyle : undefined}>
+    <ScrollView testID="option-question-scroll" {...questionScrollProps} nestedScrollEnabled keyboardShouldPersistTaps={docked || compactSheet ? "handled" : undefined} style={{ flexShrink: 1, minHeight: 0, ...(compactSheet ? { flexGrow: 0 } : {}) }} contentContainerStyle={cappedPopover && !compactSheet && rephraseEditorOpen ? restatementSendClearanceStyle : undefined}>
       {body}
     </ScrollView>
     {cappedPopover && popoverScrollCue.top ? <View testID="option-scroll-fade-top" pointerEvents="none" style={scrollFade("top")} /> : null}
@@ -2539,7 +2569,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         {copyQuestionStatus === "tooLong" ? <Text testID="option-copy-question-note" accessibilityRole="alert" style={muted}>
           {t("answerCard.copyQuestion.tooLongNote", { limit: ANSWER_QUESTION_COPY_MAX_LENGTH })}
         </Text> : null}
-        {queue && Platform.OS === "web" && !readOnlyNow ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+        {optionsBelowSurface ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
           {...(optionsBelowVisible ? {} : ({
             accessibilityElementsHidden: true,
             importantForAccessibility: "no-hide-descendants",
@@ -2547,11 +2577,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             tabIndex: -1,
           } as object))}
           onPress={() => {
-            if (!optionsBelowVisible) return;
+            if (!optionsBelowVisible || !optionsScrollId) return;
             const first = session.set.questions[session.activeQuestion]?.options[0];
             if (!first) return;
             const node = root.current?.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`) ?? null;
-            scrollRowToTop(node, "answer-queue-card-scroll");
+            scrollRowToTop(node, optionsScrollId);
             afterClickRef.current = true;
             measureOptionsBelowRef.current();
           }}
