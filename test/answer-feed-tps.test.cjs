@@ -202,11 +202,12 @@ test("每轮用自己的整轮时长，不把两轮拼成一段", async t => {
   assert.deepEqual(agent.contexts.getCardContext("a", BASE + 4100).tps, { tokens: 200, tokensPerSecond: 182 });
 });
 
-test("真实形状：10909 token／166.2 秒整轮≈66 token/s，1600 token／约 3.8 秒≈421 token/s", async t => {
+test("whole-turn math: 10,909 tokens over 166.2 s ~= 66 tokens/s, 1,600 over ~3.8 s ~= 421 tokens/s", async t => {
   const agent = await fixture(t);
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
-  // Hermes-style turn: 7 API calls over 166.2 s; only the visible answer arrives as 12 text
-  // deltas in the last 2.927 s. The cumulative counter moved by 10,909.
+  // Per-turn math on the historical 10,909 reading: that number was later proved to be the
+  // session total (the turn itself produced 3,585 tokens, ~22 tokens/s), so only its shape
+  // is exercised here. The turn spans 166.2 s; its 12 text deltas arrive in the last 2.927 s.
   const burst = [];
   for (let i = 0; i < 12; i += 1) burst.push({ text: "x", at: 163273 + i * 266 });
   await runTurn(agent, { turnId: "t2", startAt: 2000, replyAt: 168199, outputTokens: 11009, deltas: burst });

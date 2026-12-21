@@ -3,12 +3,13 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 
-// 0.22.1.5 retires the per-turn timeline row:
+// 0.22.1 retires the per-turn timeline row:
 // - the feed no longer reports a reading to the plugin server (and keeps the card reading);
 // - the server's `turn-tps.append` RPC is a validated no-op that never touches the timeline;
 // - the `turn-tps/1` renderer stays registered but returns null, while old rows still parse;
-// - a Hermes-shaped turn (10,909 output tokens over a 166 s turn with only a 2.9 s trailing
-//   burst of text deltas) reads the whole-turn average (~66 tokens/s), not a burst speed.
+// - a long-turn shape (166 s turn with only a 2.9 s trailing burst of text deltas) reads the
+//   whole-turn average, not a burst speed. The 10,909 figure exercised here was actually a
+//   session total; that turn itself produced 3,585 tokens (~22 tokens/s).
 
 const AGENT = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
@@ -127,7 +128,7 @@ test("① 对话流不再挂字速行：不上报、不写时间线，答题卡�
   assert.deepEqual(agent.contexts.getCardContext(AGENT, BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 1199 });
 });
 
-test("② 10909 那条真实形状：166 秒的轮只在末尾 2.927 秒吐 12 段文字，整轮平均≈66 token/s", async t => {
+test("② long-turn shape: a 166 s turn with 12 text deltas in the last 2.927 s reads the whole-turn average, not a burst speed", async t => {
   const agent = await feedFixture(t);
   await runTurn(agent, { turnId: "t1", startAt: 0, deltas: [{ text: "a", at: 0 }, { text: "b", at: 500 }, { text: "c", at: 1000 }], replyAt: 1500, outputTokens: 100 });
   const deltas = [];

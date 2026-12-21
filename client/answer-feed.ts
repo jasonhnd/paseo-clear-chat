@@ -3,7 +3,7 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
 import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
-import { computeTurnTps } from "./turn-tps";
+import { computeTurnTps, reportsCumulativeUsage } from "./turn-tps";
 import {
   hasNewerAnswerCard,
   isCurrentAnswerReply,
@@ -190,6 +190,31 @@ async function readPages(handle: AgentHandle, full: boolean): Promise<{ entries:
   return { entries: collected, epoch, maxSeq };
 }
 
+/**
+ * Whether the read pages prove this is the agent's first completed turn: only a feed that
+ * read the full timeline can prove no earlier assistant reply exists. The current turn's own
+ * reply does not count; a reply without a turn id is placed by its timestamp.
+ */
+function isFirstCompletedTurn(input: {
+  entries: readonly TimelineEntry[];
+  turnId: string | null;
+  startedAt: number | null;
+  historyFull: boolean;
+}): boolean {
+  if (!input.historyFull) return false;
+  for (const entry of input.entries) {
+    if (entry.item.type !== "assistant_message") continue;
+    if (isHostAssistantNotice(entry.item.text)) continue;
+    if (input.turnId !== null && entry.turnId === input.turnId) continue;
+    if (!entry.turnId && input.startedAt !== null) {
+      const at = Date.parse(entry.timestamp);
+      if (Number.isFinite(at) && at >= input.startedAt) continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 /** Newest finished assistant reply in this page set; null when the page names none. */
 function latestAssistantEntryAt(entries: readonly TimelineEntry[], streamingTurnId: string | null): number | null {
   let latest: number | null = null;
@@ -262,8 +287,11 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // Per-turn token/speed (see turn-tps.ts). `prevOutputTokens` is the session total at the
   // previous turn's end: a Hermes counter is cumulative, so this turn = end − previous end.
   // It stays null after a fresh feed or a resubscription until one turn ends, so the first
-  // turn is shown only when `turn_completed` carries per-turn usage (Claude/Codex).
+  // turn is shown only when `turn_completed` carries per-turn usage (Claude/Codex), or for a
+  // cumulative provider when the full timeline proves this is the agent's first turn.
   let prevOutputTokens: number | null = null;
+  // Provider of the tracked turn, from its stream event; the snapshot's provider is the fallback.
+  let currentTurnProvider: string | null = null;
   // Wall-clock start of the tracked turn (its `turn_started` timestamp); the whole-turn
   // average uses the span from here to the terminal event as its denominator.
   let turnStartedAt: number | null = null;
@@ -272,6 +300,9 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     completed: boolean;
     usageTokens: number | null;
     turnDurationMs: number | null;
+    provider: string | null;
+    turnId: string | null;
+    startedAt: number | null;
   } | null = null;
   let tpsEndStamp = 0;
   const timestampOf = (message: PaseoAgentTimelineEvent): number | null => {
@@ -279,8 +310,13 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     const at = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
     return Number.isFinite(at) ? at : null;
   };
+  const eventProvider = (event: PaseoAgentTimelineEvent["event"]): string | null => {
+    const raw = (event as { provider?: unknown }).provider;
+    return typeof raw === "string" && raw ? raw : null;
+  };
   const resetTurnTps = () => {
     prevOutputTokens = null;
+    currentTurnProvider = null;
     turnStartedAt = null;
     pendingTurnEnd = null;
     tpsEndStamp += 1;
@@ -343,13 +379,31 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     if (pendingTurnEnd !== null && tpsStampAtRequest === tpsEndStamp) {
       const ended = pendingTurnEnd;
       pendingTurnEnd = null;
+      const snapshotProvider = typeof refreshed?.agent?.provider === "string" ? refreshed.agent.provider : null;
+      const provider = ended.provider ?? snapshotProvider;
       if (ended.completed) {
-        let tokens: number | null = ended.usageTokens;
-        if (tokens === null && outputTokens !== null) {
-          // A lower counter means the agent was rebuilt: reset the baseline, show nothing.
-          tokens = prevOutputTokens !== null && outputTokens >= prevOutputTokens ? outputTokens - prevOutputTokens : null;
+        let tokens: number | null;
+        if (reportsCumulativeUsage(provider)) {
+          // Cumulative provider (Hermes): this turn = this session total − the previous
+          // turn's total. A total that did not grow means the session was rebuilt: reset the
+          // baseline and show nothing for that turn.
+          const cumulative = ended.usageTokens ?? outputTokens;
+          if (cumulative !== null) {
+            if (prevOutputTokens !== null) tokens = cumulative > prevOutputTokens ? cumulative - prevOutputTokens : null;
+            else if (isFirstCompletedTurn({ entries, turnId: ended.turnId, startedAt: ended.startedAt, historyFull })) tokens = cumulative;
+            else tokens = null;
+            prevOutputTokens = cumulative;
+          } else {
+            tokens = null;
+          }
+        } else {
+          tokens = ended.usageTokens;
+          if (tokens === null && outputTokens !== null) {
+            // A lower counter means the agent was rebuilt: reset the baseline, show nothing.
+            tokens = prevOutputTokens !== null && outputTokens >= prevOutputTokens ? outputTokens - prevOutputTokens : null;
+          }
+          if (outputTokens !== null) prevOutputTokens = outputTokens;
         }
-        if (outputTokens !== null) prevOutputTokens = outputTokens;
         const reading = computeTurnTps({
           tokens,
           turnDurationMs: ended.turnDurationMs,
@@ -448,6 +502,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         turnStartStamp += 1;
         // A new turn starts: remember its wall-clock start and drop the previous turn's end.
         turnStartedAt = timestampOf(message);
+        currentTurnProvider = eventProvider(event);
         pendingTurnEnd = null;
         tpsEndStamp += 1;
       }
@@ -469,7 +524,11 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         completed: event.type === "turn_completed",
         usageTokens: typeof completedUsage === "number" && Number.isFinite(completedUsage) ? completedUsage : null,
         turnDurationMs,
+        provider: eventProvider(event) ?? currentTurnProvider,
+        turnId: streamingTurnId,
+        startedAt: turnStartedAt,
       };
+      currentTurnProvider = null;
       turnStartedAt = null;
       tpsEndStamp += 1;
       enqueue(false, binding());
