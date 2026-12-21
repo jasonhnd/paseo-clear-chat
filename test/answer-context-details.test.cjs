@@ -5,7 +5,7 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 // The "This turn" panel is only as good as the facts the scan keeps. These tests pin
 // the detail rules: diff counts exclude file headers, a truncated diff gives no counts,
 // write never invents them, command text is one truncated line, and the stored context
-// stays inside the 12-file / 8-command caps without keeping a diff body or an output.
+// stays inside the 200-file / 100-command caps without keeping a diff body or an output.
 
 const questions = "1) Pick?\nA One\nB Two\n\nReply: A";
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -263,18 +263,32 @@ test("a command is masked before it enters the stored context", () => {
   assert.ok(!JSON.stringify(context).includes("sk-abc"));
 });
 
-test("at most 12 files and 8 commands are kept, with counts for the rest", () => {
-  const entries = [user("Do a lot", 1)];
-  for (let i = 0; i < 14; i += 1) entries.push(tool({ type: "edit", filePath: `src/file-${i}.ts` }, 10 + i));
-  for (let i = 0; i < 10; i += 1) entries.push(tool({ type: "shell", command: `echo ${i}`, exitCode: 0 }, 40 + i));
-  entries.push(reply(100));
-  const context = scan(entries).get(100);
-  assert.equal(context.fileDetails.length, 12);
-  assert.equal(context.moreFiles, 2);
-  assert.equal(context.commands.length, 8);
-  assert.equal(context.moreCommands, 2);
-  assert.equal(context.commands[0].command, "echo 0");
-  assert.equal(context.commands[7].command, "echo 7", "the first commands are kept");
+test("a turn with 20 files and 15 commands keeps every row, and only rows beyond 200/100 become a count", () => {
+  const twenty = [user("Do a lot", 1)];
+  for (let i = 0; i < 20; i += 1) twenty.push(tool({ type: "edit", filePath: `src/file-${i}.ts` }, 10 + i));
+  for (let i = 0; i < 15; i += 1) twenty.push(tool({ type: "shell", command: `echo ${i}`, exitCode: 0 }, 40 + i));
+  twenty.push(reply(100));
+  const context = scan(twenty).get(100);
+  assert.equal(context.fileDetails.length, 20);
+  assert.equal(context.moreFiles, 0);
+  assert.equal(context.commands.length, 15);
+  assert.equal(context.moreCommands, 0);
+  assert.equal(context.fileDetails[19].path, "src/file-19.ts");
+  assert.equal(context.commands[14].command, "echo 14");
+
+  const many = [user("Do even more", 1)];
+  for (let i = 0; i < 203; i += 1) many.push(tool({ type: "edit", filePath: `src/many-${i}.ts` }, 10 + i));
+  for (let i = 0; i < 104; i += 1) many.push(tool({ type: "shell", command: `echo ${i}`, exitCode: 0 }, 300 + i));
+  many.push(reply(500));
+  const capped = scan(many).get(500);
+  assert.equal(capped.fileDetails.length, 200);
+  assert.equal(capped.moreFiles, 3);
+  assert.equal(capped.commands.length, 100);
+  assert.equal(capped.moreCommands, 4);
+  assert.equal(capped.fileDetails[0].path, "src/many-0.ts");
+  assert.equal(capped.fileDetails[199].path, "src/many-199.ts");
+  assert.equal(capped.commands[0].command, "echo 0");
+  assert.equal(capped.commands[99].command, "echo 99");
 });
 
 test("an unchanged scan keeps its context object, a changed command makes a new one", () => {

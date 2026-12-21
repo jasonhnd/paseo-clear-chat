@@ -13,7 +13,7 @@ import { answerFollowupNotes, resumeAnswerDraft, initializeAnswerState, answered
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLanguageFor, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
-import { previewAsked, useCardContext } from "../answer-context";
+import { previewAsked, TURN_COMMAND_PREVIEW, TURN_FILE_PREVIEW, useCardContext } from "../answer-context";
 import { turnDetailsSummary, turnFileCounts } from "../turn-details";
 import { formatTokenCount } from "../turn-tps";
 import { useLastDecisions } from "../last-decision";
@@ -333,6 +333,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [openProjectDecisionsCard, setOpenProjectDecisionsCard] = useState<string | null>(null);
   const [openReplyCard, setOpenReplyCard] = useState<ReplyViewerState | null>(null);
   const [openTurnDetails, setOpenTurnDetails] = useState<string | null>(null);
+  const [turnFilesExpanded, setTurnFilesExpanded] = useState(false);
+  const [turnCommandsExpanded, setTurnCommandsExpanded] = useState(false);
   const [turnCopyFailed, setTurnCopyFailed] = useState(false);
   // "Copy this question" belongs to one card and one question; a switch starts it clean.
   const [questionCopy, setQuestionCopy] = useState<{ key: string; status: "copied" | "failed" | "tooLong" } | null>(null);
@@ -438,6 +440,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const turnOpen = cardVisible && openTurnDetails === cardKey && turnLineAvailable;
   if (openTurnDetails !== null && !turnOpen) {
     setOpenTurnDetails(null);
+    setTurnFilesExpanded(false);
+    setTurnCommandsExpanded(false);
     if (turnCopyFailed) setTurnCopyFailed(false);
     if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
   }
@@ -1403,10 +1407,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const turnReadFilesLine = context === null || context.readFiles === 0 ? null
     : context.readFiles === 1 ? t("answerCard.turnDetails.readFilesOne")
     : t("answerCard.turnDetails.readFiles", { count: context.readFiles });
-  const turnMoreFilesLine = context === null || context.moreFiles === 0 ? null
-    : t("answerCard.turnDetails.moreFiles", { count: context.moreFiles });
-  const turnMoreCommandsLine = context === null || context.moreCommands === 0 ? null
-    : t("answerCard.turnDetails.moreCommands", { count: context.moreCommands });
+  const turnHiddenFiles = context === null ? 0 : Math.max(0, context.fileDetails.length - TURN_FILE_PREVIEW);
+  const turnHiddenCommands = context === null ? 0 : Math.max(0, context.commands.length - TURN_COMMAND_PREVIEW);
+  const turnMoreFilesLine = context === null || turnHiddenFiles === 0
+    ? null : t("answerCard.turnDetails.moreFiles", { count: turnHiddenFiles });
+  const turnMoreCommandsLine = context === null || turnHiddenCommands === 0
+    ? null : t("answerCard.turnDetails.moreCommands", { count: turnHiddenCommands });
+  const turnTruncatedFilesLine = context === null || context.moreFiles === 0
+    ? null : t("answerCard.turnDetails.truncatedFiles", { count: context.moreFiles });
+  const turnTruncatedCommandsLine = context === null || context.moreCommands === 0
+    ? null : t("answerCard.turnDetails.truncatedCommands", { count: context.moreCommands });
   // Per-turn true tokens and speed, once the turn ended; absent when the numbers could not
   // prove a speed.
   const turnTpsLine = context?.tps
@@ -1418,9 +1428,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       title: t("answerCard.turnDetails.title"),
       filesHeading: t("answerCard.turnDetails.filesHeading"),
       readFiles: turnReadFilesLine ?? "",
-      moreFiles: turnMoreFilesLine ?? "",
+      moreFiles: turnTruncatedFilesLine ?? "",
       commandsHeading: t("answerCard.turnDetails.commandsHeading"),
-      moreCommands: turnMoreCommandsLine ?? "",
+      moreCommands: turnTruncatedCommandsLine ?? "",
       exit: turnExitLabel,
       plan: text => t("answerCard.context.plan", { text }),
       tps: reading => t("answerCard.turnDetails.tps", { tokens: formatTokenCount(reading.tokens), tps: reading.tokensPerSecond }),
@@ -2200,6 +2210,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const closedKey = cardKey;
     if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
     setOpenTurnDetails(null);
+    setTurnFilesExpanded(false);
+    setTurnCommandsExpanded(false);
     setTurnCopyFailed(false);
     if (Platform.OS !== "web") return;
     turnFocusTimer.current = setTimeout(() => {
@@ -2490,6 +2502,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
               if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
               setOpenQuestionPicker(null);
               setTurnCopyFailed(false);
+              setTurnFilesExpanded(false);
+              setTurnCommandsExpanded(false);
               setOpenTurnDetails(cardKey);
             }}
             style={[{ alignSelf: "flex-start" }, focusStyle("option-context-turn")]}
@@ -2631,21 +2645,37 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                 <View style={{ gap: 4 }}>
                   {turnTpsLine ? <Text testID="option-turn-tps" style={label}>{turnTpsLine}</Text> : null}
                   {context.fileDetails.length > 0 ? <Text testID="option-turn-files-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.filesHeading")}</Text> : null}
-                  {context.fileDetails.map((file, index) => {
+                  {context.fileDetails.slice(0, turnFilesExpanded ? context.fileDetails.length : TURN_FILE_PREVIEW).map((file, index) => {
                     const counts = turnFileCounts(file);
                     return <Text key={`${index}:${file.path}`} testID={`option-turn-file-${index}`} style={label} numberOfLines={1} ellipsizeMode="tail">
                       {counts ? `${file.path} ${counts}` : file.path}
                     </Text>;
                   })}
-                  {turnMoreFilesLine ? <Text testID="option-turn-more-files" style={muted}>{turnMoreFilesLine}</Text> : null}
+                  {turnMoreFilesLine && !turnFilesExpanded ? <Pressable
+                    testID="option-turn-more-files"
+                    accessibilityRole="button"
+                    onPress={() => setTurnFilesExpanded(true)}
+                    style={{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}
+                  >
+                    <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{turnMoreFilesLine}</Text>
+                  </Pressable> : null}
+                  {turnTruncatedFilesLine ? <Text testID="option-turn-truncated-files" style={muted}>{turnTruncatedFilesLine}</Text> : null}
                   {turnReadFilesLine ? <Text testID="option-turn-read-files" style={muted}>{turnReadFilesLine}</Text> : null}
                   {context.commands.length > 0 ? <Text testID="option-turn-commands-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.commandsHeading")}</Text> : null}
-                  {context.commands.map((command, index) => <Text key={`${index}:${command.command}`} testID={`option-turn-command-${index}`}
+                  {context.commands.slice(0, turnCommandsExpanded ? context.commands.length : TURN_COMMAND_PREVIEW).map((command, index) => <Text key={`${index}:${command.command}`} testID={`option-turn-command-${index}`}
                     style={{ ...label, color: command.exitCode !== null && command.exitCode !== 0 ? tokens.danger : tokens.foreground }}
                     numberOfLines={2} ellipsizeMode="tail">
                     {`${command.command} · ${turnExitLabel(command.exitCode)}`}
                   </Text>)}
-                  {turnMoreCommandsLine ? <Text testID="option-turn-more-commands" style={muted}>{turnMoreCommandsLine}</Text> : null}
+                  {turnMoreCommandsLine && !turnCommandsExpanded ? <Pressable
+                    testID="option-turn-more-commands"
+                    accessibilityRole="button"
+                    onPress={() => setTurnCommandsExpanded(true)}
+                    style={{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center" }}
+                  >
+                    <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{turnMoreCommandsLine}</Text>
+                  </Pressable> : null}
+                  {turnTruncatedCommandsLine ? <Text testID="option-turn-truncated-commands" style={muted}>{turnTruncatedCommandsLine}</Text> : null}
                   {context.plan ? <Text testID="option-turn-plan" style={label}>{t("answerCard.context.plan", { text: context.plan })}</Text> : null}
                   {context.fileDetails.length === 0 && context.readFiles === 0 && context.commands.length === 0 && !context.plan
                     ? <Text testID="option-turn-empty" style={muted}>{t("answerCard.turnDetails.noDetails")}</Text> : null}

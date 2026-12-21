@@ -346,6 +346,8 @@
       "commands": "{{count}} 条命令",
       "commandsOne": "1 条命令",
       "moreCommands": "还有 {{count}} 条命令",
+      "truncatedFiles": "另有 {{count}} 个未保存",
+      "truncatedCommands": "另有 {{count}} 条命令未保存",
       "exit": "退出码 {{code}}",
       "exitUnknown": "退出码未知",
       "copy": "复制摘要",
