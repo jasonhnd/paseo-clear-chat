@@ -185,7 +185,7 @@ test("readings loaded from storage are trimmed to the per-agent and total caps",
 
 test("a machine-envelope turn with no context block still shows its reading on the card, panel, copy and pill", async t => {
   const agent = await fixture(t, {
-    recent: [user("【HAF】排队消息：继续", 100, "t0")],
+    recent: [user("【通知】请继续", 100, "t0")],
   });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 1600, usage: { outputTokens: 1600 } });
   const at = BASE + 2000;
