@@ -2,36 +2,33 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// 口径 A：每轮结束显示「本轮真输出 token · 约 N token/秒」。
-// token 取 lastUsage 的差分，时长取流式增量事件的首末差（>2 秒的等工具间隙剔除、各段累加）。
+// 口径 A：每轮结束显示「本轮真输出 token · 约 N token/秒」，速度是整轮平均：
+// 整轮输出 token ÷ 整轮时长（turn_started → 结束事件，工具等待计入）。只在缺数据时不出数。
 
 const questions = "1) Pick?\nA One\nB Two\n\nReply: A";
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-test("streamingDurationMs 累加各段跨度，超过 2 秒的间隙不计", () => {
+test("computeTurnTps 用整轮时长作分母：10909 token／166.2 秒≈66，1600 token／3.8 秒≈421", () => {
   const h = createToolHarness("ios", {});
   const tps = h.load("client/turn-tps.ts");
-  assert.equal(tps.streamingDurationMs([]), 0);
-  assert.equal(tps.streamingDurationMs([1000]), 0, "a single delta has no span");
-  assert.equal(tps.streamingDurationMs([1000, 1500, 2000]), 1000);
-  assert.equal(tps.streamingDurationMs([0, 2000]), 2000, "exactly 2 s is not a large gap");
-  assert.equal(tps.streamingDurationMs([0, 400, 3000, 3400]), 800, "a 2.6 s tool wait is dropped");
-  assert.equal(tps.streamingDurationMs([0, 400, 3000, 3400, 3900]), 1300);
-  assert.equal(tps.streamingDurationMs([0, 100, Number.NaN, 200]), 200);
+  // The real Hermes reading stored by the previous release: 10,909 output tokens over a 166.2 s turn.
+  assert.deepEqual(tps.computeTurnTps({ tokens: 10909, turnDurationMs: 166200 }), { tokens: 10909, tokensPerSecond: 66 });
+  // A synthetic short turn: 1,600 tokens over about 3.8 s reads about 421 tokens/s.
+  assert.deepEqual(tps.computeTurnTps({ tokens: 1600, turnDurationMs: 3800 }), { tokens: 1600, tokensPerSecond: 421 });
+  assert.deepEqual(tps.computeTurnTps({ tokens: 1200, turnDurationMs: 30000 }), { tokens: 1200, tokensPerSecond: 40 });
+  assert.deepEqual(tps.computeTurnTps({ tokens: 350, turnDurationMs: 6001 }), { tokens: 350, tokensPerSecond: 58 }, "tool waits count toward the whole turn");
   h.unmount(); h.dispose();
 });
 
-test("computeTurnTps 不足 0.05 秒、没有 usage 或没有 token 时返回 null", () => {
+test("computeTurnTps 只在缺数据时返回 null：没有 token、没有整轮时长、时长为 0", () => {
   const h = createToolHarness("ios", {});
   const tps = h.load("client/turn-tps.ts");
-  assert.deepEqual(tps.computeTurnTps({ tokens: 1234, durationMs: 1000 }), { tokens: 1234, tokensPerSecond: 1234 });
-  assert.deepEqual(tps.computeTurnTps({ tokens: 1200, durationMs: 600 }), { tokens: 1200, tokensPerSecond: 2000 });
-  assert.equal(tps.computeTurnTps({ tokens: 500, durationMs: 49 }), null, "under 0.05 s is not a speed");
-  assert.ok(tps.computeTurnTps({ tokens: 500, durationMs: 50 }), "0.05 s is enough");
-  assert.equal(tps.computeTurnTps({ tokens: null, durationMs: 1000 }), null);
-  assert.equal(tps.computeTurnTps({ tokens: 0, durationMs: 1000 }), null);
-  assert.equal(tps.computeTurnTps({ tokens: 500, durationMs: 0 }), null);
+  assert.equal(tps.computeTurnTps({ tokens: null, turnDurationMs: 1000 }), null);
+  assert.equal(tps.computeTurnTps({ tokens: 0, turnDurationMs: 1000 }), null);
+  assert.equal(tps.computeTurnTps({ tokens: 500, turnDurationMs: null }), null);
+  assert.equal(tps.computeTurnTps({ tokens: 500, turnDurationMs: 0 }), null, "a zero duration is not a speed");
+  assert.equal(tps.computeTurnTps({ tokens: 500, turnDurationMs: Number.NaN }), null);
   h.unmount(); h.dispose();
 });
 

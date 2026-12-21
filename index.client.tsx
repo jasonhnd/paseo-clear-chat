@@ -42,7 +42,7 @@ import { isAnswerQueueScreenMounted } from "./client/answer-queue-presence";
 import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 import { TurnTpsLine } from "./client/components/turn-tps-line";
-import { TURN_TPS_KIND, TURN_TPS_VERSION, turnTpsAppendRpc, turnTpsDataSchema } from "./shared/turn-tps";
+import { TURN_TPS_KIND, TURN_TPS_VERSION, turnTpsDataSchema } from "./shared/turn-tps";
 
 /**
  * How often the plugin looks for the conversation in front of the user.
@@ -193,6 +193,9 @@ function registerClient(client: PluginClientContext) {
     Component: ClearChatSettingsPage,
   });
 
+  // Keep the old `turn-tps/1` renderer registered, drawing nothing: rows the previous release wrote stay
+  // in conversations, and removing the renderer would show "Plugin timeline item unavailable."
+  // on each of them.
   const stopTurnTpsRenderer = typeof client.addTimelineRenderer === "function"
     ? client.addTimelineRenderer({
       kind: TURN_TPS_KIND,
@@ -572,7 +575,6 @@ function registerAnswerPill(client: PluginClientContext): { stop(): void; focuse
     if (!feed) {
       feed = { refs: 0, stop: startAnswerFeed({
         serverId: "", agentId, client: client.paseo, history: "tail",
-        reportTurnTps: typeof client.rpc === "function" ? input => client.rpc(turnTpsAppendRpc, input) : undefined,
       }).stop };
       feeds.set(agentId, feed);
     }

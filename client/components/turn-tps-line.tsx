@@ -1,29 +1,16 @@
-import React from "react";
-import { Text, View } from "react-native";
-import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { messages } from "../messages";
-import { getEnhancerPreferences } from "../preferences";
-import { formatTokenCount } from "../turn-tps";
-import { buildThemeTokens } from "./theme-tokens";
-import type { turnTpsDataSchema } from "../../shared/turn-tps";
 import type { z } from "zod";
+import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { turnTpsDataSchema } from "../../shared/turn-tps";
 
 type TurnTpsData = z.output<typeof turnTpsDataSchema>;
 
 /**
- * One quiet line under a finished answer: the turn's tokens and approximate speed.
- * The reading is stored as a plugin timeline row, so it stays with the conversation.
+ * The previous release drew one line under each finished answer from a `turn-tps` timeline row.
+ * 0.22.1.5 no longer writes those rows, but rows already stored in a conversation remain.
+ * The renderer stays registered and draws nothing, so the host does not fall back to
+ * "Plugin timeline item unavailable." for the old rows. Per-turn tokens stay on the answer
+ * card and the "this turn" panel, as in earlier releases.
  */
-export function TurnTpsLine({ item, theme }: PluginTimelineItemProps<TurnTpsData>) {
-  const { t } = useTranslation(messages);
-  const data = item?.data;
-  if (!data || typeof data.tokens !== "number" || typeof data.tps !== "number") return null;
-  const tokens = buildThemeTokens(theme?.colors, getEnhancerPreferences());
-  return (
-    <View testID="turn-tps-line" style={{ paddingHorizontal: 4, paddingVertical: 2 }}>
-      <Text testID="turn-tps-text" style={{ color: tokens.foregroundMuted, fontSize: tokens.fs(12), lineHeight: tokens.fs(16) }}>
-        {t("answerCard.turnDetails.tps", { tokens: formatTokenCount(data.tokens), tps: data.tps })}
-      </Text>
-    </View>
-  );
+export function TurnTpsLine(_props: PluginTimelineItemProps<TurnTpsData>): null {
+  return null;
 }
