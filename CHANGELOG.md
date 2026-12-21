@@ -1,3 +1,26 @@
+## [0.22.1.5] - {{date}}
+
+### Changed
+
+- **The token count and speed line is back on the answer card only, and Clear Chat no longer writes anything into the conversation.** In the previous release, Clear Chat added a line under each finished reply in the conversation by appending a plugin timeline item of its own after the reply. That item became the last item of the turn; plugins that redraw the conversation timeline, such as better-paseo, read the last item of a turn to find where the turn ends, so the extra item could make their per-turn footer show a longer duration and a different spacing. This release removes the line from the conversation and stops appending the item. The line stays on the answer card, in the **This turn** panel and in **Copy summary**, as in earlier releases, such as `1,234 tokens this turn · ~38 tokens/s`. The plugin server no longer appends anything to the conversation. Items that the previous release already wrote are hidden and draw no text: Clear Chat still registers a renderer for them that shows nothing, so Paseo does not show `Plugin timeline item unavailable.` for them. ({{pr}})
+
+- **The version is 0.22.1.5.** The minimum host is unchanged at Paseo 0.18.0. **What this release's checks covered.** On Paseo 0.22.1 with better-paseo 1.9.0, in the web interface with a synthetic agent that did not call a real model (usage values simulated by the synthetic provider), in the Simplified Chinese interface: on the previous release, one turn with usage wrote one Clear Chat timeline item; the line sat between better-paseo's footer bar and Paseo's turn footer, the gap between the two grew from 4 px (five turns without the line on the same machine, and the two turns before it in the same conversation) to 40 px. Readings on this release's build: the old item showed no text in the conversation, and Paseo did not show `Plugin timeline item unavailable.` for it; two new conversations of three turns each (the third turn of each with usage) wrote no new timeline item, and every turn kept the 4 px gap between better-paseo's footer bar and Paseo's turn footer, the same as with only better-paseo; the answer card read `本轮 1,600 token · 约 425 token/秒` (about 3.8 seconds for the turn); the browser console had no error and the daemon log had no error-level line. The full suite on the final merged build passed 3506/3506 automated tests with tsc 0. Not checked in these runs: a real phone; the desktop app; a real model provider; a real screen reader; Safari.
+
+### Fixed
+
+- **The token count and approximate speed now show the right numbers.** In the previous release, the count it used covered the output tokens of every model call in the turn, including hidden reasoning and tool calls, while the time it was divided by covered only the streaming of the visible reply at the end of the turn, so a turn with several calls could read a speed many times too high. The speed is now the turn's whole output token count — including reasoning and tool calls — divided by the turn's own duration: a turn that output about 10,900 tokens over about 166 seconds reads `~66 tokens/s` in English (`约 66 token/秒` in Simplified Chinese, `約 66 token/秒` in Japanese), where the previous release read `~3,700 tokens/s` for that turn. ({{pr}})
+
+### Known limitations
+
+- **The token and speed line appears only when the turn's count and duration are known, and it covers the main reply only.** For Hermes agents it is not shown on the first turn, and it is not shown when no usage is available; the count leaves out sub-agents; and the turn after a page refresh may not show the line. On Paseo 0.22.1 in the web interface with a synthetic agent that did not call a real model (usage values simulated by the synthetic provider), in the Simplified Chinese interface the answer card read `本轮 1,600 token · 约 425 token/秒` for a 1,600-token turn with one tool call that took about 3.8 seconds.
+- **Timeline items that the previous release wrote are hidden by this update and show no text.** Paseo does not show its unavailable placeholder for them.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.22.1.5 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.22.1.5`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host. This release changes the plugin server: after the update the plugin's server process runs the new version.
+- Clear Chat 0.22.1.5 declares a Paseo 0.18.0 minimum, the same floor as the release before it. Host checks for this release: checked on Paseo 0.22.1 in the web interface with a synthetic agent (readings under "What this release's checks covered" above); the settings page version line, an older host and the native apps were not rechecked this round.
+- This release changes no settings and adds no data file. Existing settings, saved drafts and the decision ledger can still be read. A full rollback and re-upgrade was not tested.
+
 ## [0.22.1.4] - 2026-12-21
 
 ### Changed
@@ -2059,6 +2082,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.22.1.5]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.1.4...v0.22.1.5
 [0.22.1.4]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.1.3...v0.22.1.4
 [0.22.1.3]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.1.2...v0.22.1.3
 [0.22.1.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.1.1...v0.22.1.2

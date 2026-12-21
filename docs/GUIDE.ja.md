@@ -81,7 +81,7 @@
 
 ### このターンの token と速度
 
-質問のある返信が終わると、回答カードと **このターン** パネルに灰色の行が 1 行増えます（例：`このターン 1,234 token · 約 38 token/秒`）。**概要をコピー** の見出しの下にも同じ行が入ります。token 数はモデル提供元が報告する実際の値で、Hermes はターンごとの使用量スナップショットの差、Claude と Codex は各ターンの報告値を使います。毎秒の値は、その token 数をモデルが実際に文字を出していた時間で割ります。ツール待ちや 2 秒を超える間隔は除くので、速度は近似値になり、`約` を付けます。Hermes では最初のターンは表示されず、使用量が取れないときも表示されません。数えるのは主回答だけでサブエージェントは含みません。ページを読み込み直したあとのターンは表示されないことがあります。回答カード上の表示はクライアント側だけです。会話の各回答の下に出る同じ行は、プラグインのサーバー側が代わりに追加します。
+質問のある返信が終わると、回答カードと **このターン** パネルに灰色の行が 1 行増えます（例：`このターン 1,234 token · 約 38 token/秒`）。**概要をコピー** の見出しの下にも同じ行が入ります。token 数はモデル提供元が報告する実際の値で、Hermes はターンごとの使用量スナップショットの差、Claude と Codex は各ターンの報告値を使います。毎秒の値は、そのターンの出力 token 全体（推論とツール呼び出しを含む）をターンの所要時間（ツール待ちを含む）で割った平均で、近似値なので `約` を付けます（例：あるターンが約 10,900 token を約 166 秒で出力すると、`約 66 token/秒`）。Hermes では最初のターンは表示されず、使用量が取れないときも表示されません。数えるのは主回答だけでサブエージェントは含みません。ページを読み込み直したあとのターンは表示されないことがあります。回答カード上の表示はクライアント側だけです。Clear Chat は会話には何も追加しません（以前の版が書き込んだ行は何も表示しません）。
 
 ### 答えたあとの受領表示
 
@@ -349,10 +349,10 @@ Mac では **Command+Shift+X**、それ以外では **Control+Shift+X** で、Pa
 
 ## インストール
 
-Clear Chat 0.22.1.4 には Paseo 0.18.0 以降が必要です。Paseo 0.16 または 0.17 の daemon はこの版を拒否するので、Clear Chat 0.18.2.1 のまま使ってください。Paseo 0.15.x ではどちらの版も通常どおり動かないため、Clear Chat 0.15.4.x のままにしてください。
+Clear Chat 0.22.1.5 には Paseo 0.18.0 以降が必要です。Paseo 0.16 または 0.17 の daemon はこの版を拒否するので、Clear Chat 0.18.2.1 のまま使ってください。Paseo 0.15.x ではどちらの版も通常どおり動かないため、Clear Chat 0.15.4.x のままにしてください。
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.22.1.4
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.22.1.5
 ```
 
 インストールは daemon のホストで `npm ci --include=dev --ignore-scripts` を実行します。そのマシンに Node.js と npm があり、npm レジストリへ届く必要があります。
@@ -360,7 +360,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.22.1.4
 すでに入っている Clear Chat をこの版へ更新するには:
 
 ```bash
-paseo plugin update clear-chat --ref v0.22.1.4 --yes
+paseo plugin update clear-chat --ref v0.22.1.5 --yes
 ```
 
 **Settings → Plugins → Clear Chat** を開き、**回答カード** カード内のバージョン行を見てください。ディレクトリからのインストールでは、そのディレクトリにあるバージョン情報がそのまま使われるため、古いリリースが表示されることがあります。使えるバージョン情報がないときは **不明** と出ます。
@@ -404,7 +404,7 @@ Clear Chat のバージョンは、対応する Paseo のバージョンに、�
 ## アップグレードとロールバック
 
 ```bash
-paseo plugin update clear-chat --ref v0.22.1.4 --yes
+paseo plugin update clear-chat --ref v0.22.1.5 --yes
 ```
 
 この版に更新しても、対応する形式で保存された既存の設定と回答の下書きは読み込めます。以前の版はデータファイルを 1 つ増やしました。プラグインのデータディレクトリの `decision-exclusions.json` は、除外した各記録の決定キーと除外した時刻だけを持ち、メッセージの本文は持ちません。決定の記録もメッセージも書き換えません。帳簿にすでにある記録は書き換えませんが、昨日と今日の走査と、直近 31 日に動きのあった会話のゆっくりした補記は、古いメッセージも新しい規則で読むため、この版に更新する前に送った `选 B` のような短い選択も決定として記録されることがあります。この版はプラグインのデータディレクトリにデータファイルを 1 つ増やし、Clear Chat のページが最後に知らせたプロジェクトなしの agent を覚えていて、7 日間更新がないと使わなくなります。
@@ -646,7 +646,7 @@ Clear Chat 自身の文字は Paseo のアプリの言語（英語、簡体字�
 | 症状 | 対処 |
 |---|---|
 | Cafe プラグインからのインストールに失敗する。 | [インストール](#インストール) の Paseo CLI のコマンドで、同じリポジトリとリリースの ref を指定してやり直してください。Clear Chat は `npm ci --include=dev --ignore-scripts` で依存パッケージを入れるので、daemon のホストに Node.js と npm があり、npm レジストリへ届く必要があります。チェックアウトを自分で管理している場合は、先にそこで `npm ci --include=dev --ignore-scripts` を実行してからやり直してください。 |
-| プラグインに新しい Paseo が必要なため、インストールが止まる。 | Clear Chat 0.22.1.4 には、daemon のホストで Paseo 0.18.0 以降が必要です。Paseo 0.17.6 の daemon は `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` と返します。Paseo 0.16 または 0.17 では Clear Chat 0.18.2.1 のまま、Paseo 0.15.x では Clear Chat 0.15.4.x のままにしてください。古いホストは[インストール](#インストール)を見てください。 |
+| プラグインに新しい Paseo が必要なため、インストールが止まる。 | Clear Chat 0.22.1.5 には、daemon のホストで Paseo 0.18.0 以降が必要です。Paseo 0.17.6 の daemon は `Plugin "clear-chat" requires Paseo >=0.18.0. Your daemon is 0.17.6. Use a compatible plugin version or update the daemon.` と返します。Paseo 0.16 または 0.17 では Clear Chat 0.18.2.1 のまま、Paseo 0.15.x では Clear Chat 0.15.4.x のままにしてください。古いホストは[インストール](#インストール)を見てください。 |
 | 質問のある返信で通知が出ない。 | 設定ページのスイッチを確認し、質問のある返信のあとにあなたが発言していないこと（あとから質問のない返信が続いても隠れません）、会話が直近 7 日に動いていることを確認してください。その会話を表示中のウィンドウがフォーカスしているとバナーは抑止されます。Paseo が動いていて、通知が許可されている必要もあります。直近に動いた 40 会話の外にある会話は、次に動いたときに確認します。 |
 | 質問のある返信 1 つで通知が 2 つ出る。 | Paseo 自身の **Agent finished** の通知もオンです。Clear Chat は Paseo の通知設定を読むことも変えることもできません。 |
 | Clear Chat が、プラグイン RPC、設定画面、設定の登録、リクエスト処理が必要だと表示する。 | daemon のホストと、つないでいるすべてのアプリの Paseo を更新してから、Clear Chat を再読み込みしてください。必要なバージョンは `paseo-plugin.json` に書いてあります。 |
@@ -683,7 +683,7 @@ cp -a "${PASEO_HOME:-$HOME/.paseo}/plugin-settings/beautiful-chat" "$legacy_back
 **2. インストール**
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.22.1.4
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.22.1.5
 ```
 
 **3. 確認してから古いプラグインを削除**
