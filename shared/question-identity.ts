@@ -7,7 +7,7 @@ import {
   type OptionQuestionDisplayText,
 } from "./option-questions";
 import { cardMarkdownWithImageSites, cardMarkdownWithOrigins, type DrawnImage, type Part, type TokenPart } from "./card-markdown";
-import { rephraseQuestionKey, rephraseQuestionsEqual, rephraseVocabularyFold } from "./rephrase";
+import { rephraseOptionVocabularyFold, rephraseQuestionKey, rephraseQuestionsEqual } from "./rephrase";
 
 /**
  * When two answer-queue rows are asking the same question.
@@ -305,7 +305,7 @@ function optionTokens(
       tokens.push([kind, text]);
       continue;
     }
-    const folded = rephraseVocabularyFold(text);
+    const folded = rephraseOptionVocabularyFold(text);
     if (folded) tokens.push([kind, folded]);
   }
   return tokens;

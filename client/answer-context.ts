@@ -337,6 +337,8 @@ function loadPersistedTps(): void {
       if (!stored) persistedTps.set(agentId, stored = new Map());
       stored.set(at, { tokens, tokensPerSecond });
     }
+    // Old data or another writer may exceed the caps: trim on load as well as on write.
+    prunePersistedTps();
   } catch {
     // A corrupt snapshot is ignored; the page simply shows no restored line.
   }

@@ -527,9 +527,39 @@ function foldJapanesePoliteStem(text: string): string {
  * while punctuation and spacing stay as written. This is the vocabulary fold of
  * `rephraseQuestionsEqual` without its punctuation/whitespace removal, so an option that
  * differs by one visible character (`Alpha!` / `Alpha`, extra spaces inside code) still
- * reads as different content. Used for options and for the canonical question key.
+ * reads as different content. Used for the canonical question key.
  */
 export function rephraseVocabularyFold(text: string): string {
+  return foldJapanesePoliteStem(foldVocabulary(text));
+}
+
+/**
+ * The vocabulary fold for options: it never folds a Japanese copula (`ですか`) onto the
+ * same stem as a polite verb (`しますか`), which can change what an option asks
+ * (`本番ですか` is not `本番しますか`). Polite verb endings still fold, so a plain verb
+ * and its polite form stay one option.
+ */
+export function rephraseOptionVocabularyFold(text: string): string {
+  return foldJapanesePoliteVerbStem(foldVocabulary(text));
+}
+
+function foldJapanesePoliteVerbStem(text: string): string {
+  const trailing = /[^\p{L}\p{N}]*$/u.exec(text)?.[0] ?? "";
+  const core = text.slice(0, text.length - trailing.length);
+  if (!core) return text;
+  for (const ending of ["しますか", "します", "ますか", "ます"]) {
+    if (!core.endsWith(ending)) continue;
+    const base = core.slice(0, -ending.length);
+    if (!base) return text;
+    if (ending === "しますか" || ending === "します") return `${base}${trailing}`;
+    const last = base.slice(-1);
+    const plain = GODAN_PLAIN_ENDINGS[last];
+    return `${plain ? `${base.slice(0, -1)}${plain}` : `${base}る`}${trailing}`;
+  }
+  return text;
+}
+
+function foldVocabulary(text: string): string {
   let folded = text.normalize("NFKC").toLowerCase()
     .replace(/(?:[ \t]*,)?[ \t]*\bplease\b/g, "")
     .replace(ENGLISH_WHICH_ONE, "which")
@@ -547,7 +577,7 @@ export function rephraseVocabularyFold(text: string): string {
     .replace(/\s+([,.;:!?])/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
-  return foldJapanesePoliteStem(folded);
+  return folded;
 }
 
 /**

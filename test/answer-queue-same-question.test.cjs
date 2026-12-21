@@ -421,6 +421,24 @@ test("option comparison uses the vocabulary fold item by item, never half overla
   assert.ok(same.lines(same.rowById("alpha"))[2].endsWith(" · Same question ×1"));
   assert.ok(same.lines(same.rowById("beta"))[2].endsWith(" · Same question ×1"));
 
+  // Options keep a polite Japanese copula apart from a polite verb: only the verb ending
+  // folds, so 本番ですか and 本番しますか are different options.
+  const politeVerbLeft = questionCard("どれ？", ["本番ですか", "いいえ"]);
+  const politeVerbRight = questionCard("どれ？", ["本番しますか", "いいえ"]);
+  assert.notEqual(questionIdentity(politeVerbLeft), questionIdentity(politeVerbRight),
+    "a polite copula and a polite verb in an option do not fold to the same option");
+  const politeVerb = fixture(t, [row("alpha", FIRST, politeVerbLeft), row("beta", SECOND, politeVerbRight)]);
+  await politeVerb.settle();
+  assert.equal(politeVerb.one("answer-queue-same-question"), undefined,
+    "copula and verb options are not the same question in the queue");
+  for (const agentId of ["alpha", "beta"]) {
+    assert.ok(!politeVerb.lines(politeVerb.rowById(agentId))[2].includes("Same question"), `${agentId} carries no mark`);
+  }
+  const politeSameLeft = questionCard("どれ？", ["どこに保存？", "いいえ"]);
+  const politeSameRight = questionCard("どれ？", ["どこに保存しますか？", "いいえ"]);
+  assert.equal(questionIdentity(politeSameLeft), questionIdentity(politeSameRight),
+    "a plain verb and its polite form still fold to the same option");
+
   const halfLeft = questionCard("数据库用哪个？", ["内存", "SQLite"]);
   const halfRight = questionCard("数据库用哪一个？", ["内存", "Postgres"]);
   assert.notEqual(questionIdentity(halfLeft), questionIdentity(halfRight),

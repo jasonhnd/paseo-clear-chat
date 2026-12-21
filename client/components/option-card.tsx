@@ -2428,7 +2428,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The queue and the compact sheet wrap the whole card body in their scroll area. The
   // docked card and the wide popover scroll only the question body, so the link belongs
   // inside that scroll too: it moves and hides with the question instead of staying pinned
-  // above it. Its hidden slot keeps the same 24/44 px height on every surface.
+  // above it. A short question omits the link and its slot entirely; a long question keeps
+  // the hidden slot at the same 24/44 px height on every surface.
   const linkInQuestionScroll = pinnedBody && !compactSheet;
   const currentOptionsBelow = optionsBelow && optionsBelow.key === optionsBelowKey && session && optionsBelow.set === session.set
     ? optionsBelow : null;

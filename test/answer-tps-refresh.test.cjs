@@ -157,6 +157,32 @@ test("a reload restores the saved reading on the card, the panel and the copy su
   assert.ok(reloaded.h.copies[0].split("\n").includes(line), "copy summary lacks the restored reading");
 });
 
+test("readings loaded from storage are trimmed to the per-agent and total caps", async t => {
+  const storage = memoryStorage();
+  const readings = [];
+  for (let i = 1; i <= 60; i += 1) {
+    readings.push({ agentId: "a", at: BASE + i * 1000, tokens: 100 + i, tokensPerSecond: 10 + i });
+  }
+  for (let i = 0; i < 460; i += 1) {
+    readings.push({ agentId: `b${i}`, at: BASE + 100000 + i, tokens: 5, tokensPerSecond: 1 });
+  }
+  storage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, readings }));
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(20000, "t1"), reply(21000, "t2"), reply(60000, "t3"), reply(90000, "t4")],
+  });
+  // Per-agent cap: 60 -> 50 (oldest 10 dropped), then total cap 510 -> 500 (next 10 oldest dropped).
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 60000).tps, { tokens: 160, tokensPerSecond: 70 });
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 21000).tps, { tokens: 121, tokensPerSecond: 31 });
+  assert.equal(agent.contexts.getCardContext("a", BASE + 20000).tps ?? null, null,
+    "readings beyond the caps are dropped on load, not only on write");
+  agent.contexts.attachTurnTps("a", BASE + 90000, { tokens: 7, tokensPerSecond: 3 });
+  const saved = JSON.parse(storage.getItem(STORAGE_KEY));
+  assert.equal(saved.readings.length, 500, "a write after an over-cap load stays within the total cap");
+  assert.ok(!saved.readings.some(reading => reading.at === BASE + 21000), "the oldest kept reading is trimmed first");
+  assert.ok(saved.readings.some(reading => reading.at === BASE + 90000), "the new reading is saved");
+});
+
 test("a corrupt saved snapshot is ignored without breaking the page scan", async t => {
   for (const raw of ["not json", JSON.stringify({ readings: [{ agentId: "a", at: BASE + 20, tokens: -1, tokensPerSecond: 5 }] })]) {
     const storage = memoryStorage();
