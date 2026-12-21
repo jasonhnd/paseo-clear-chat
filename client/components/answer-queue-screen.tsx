@@ -34,7 +34,9 @@ import {
 import type { Translate } from "../translation";
 import { mergeUnansweredAnswer, documentIsVisible, subscribeDocumentVisibility } from "../unanswered-badges";
 import { cachedOptionPreviewText, retainOptionPreviewKeys } from "../../shared/option-preview";
-import { cachedQuestionIdentity, retainQuestionIdentityKeys } from "../../shared/question-identity";
+import {
+  cachedQuestionSignature, retainQuestionIdentityKeys, sameQuestionSignature, type QuestionSignature,
+} from "../../shared/question-identity";
 import { questionNotificationKey } from "../../shared/question-notifications";
 import { plainCardText } from "./inline-card-markdown";
 import { pendingCardPermission, type PendingCardPermission } from "./answer-card-pending-permission";
@@ -599,30 +601,50 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   const coverageShown = coverageRows.length > 0 || coverage.unknown.length > 0 || list.directoryPartial;
   const next = waiting[0];
   // Rows that ask the same first question. Only the rows this list shows take part, so a
-  // name in the hint is always a row the reader can select. The signature is cached by row
-  // key, so a redraw compares strings instead of parsing the replies again, and a row
-  // without reply text has no identity and never takes part. A row's mark counts the other
-  // rows in its group — the same number the hint above the card names.
+  // name in the hint is always a row the reader can select. Each row's parsed signature is
+  // cached by row key, so a redraw reads stored data instead of parsing and tokenizing the
+  // replies again, and a row without reply text has no signature and never takes part.
+  // Options must match item by item (same letter, same folded display tokens, same order);
+  // the stem then uses the last-time small-word rule. The canonical identity buckets most
+  // pairs in O(1); the candidate pair is still confirmed by `sameQuestionSignature` so a
+  // Japanese copula and verb that share a canonical key stay apart. A row's mark counts the
+  // other rows in its group — the same number the hint above the card names.
   const sameQuestion = React.useMemo(() => {
-    const groups = new Map<string, UnansweredQuestionRow[]>();
+    type Group = { signature: QuestionSignature; rows: UnansweredQuestionRow[] };
+    const buckets = new Map<string, { groups: Group[]; byIdentity: Map<string, Group[]> }>();
     const keys: string[] = [];
     for (const row of rows) {
       const key = rowKey(row);
       keys.push(key);
-      const identity = cachedQuestionIdentity(key, row.replyText);
-      if (identity === null) continue;
-      const group = groups.get(identity);
-      if (group) group.push(row); else groups.set(identity, [row]);
+      const signature = cachedQuestionSignature(key, row.replyText);
+      if (signature === null) continue;
+      let bucket = buckets.get(signature.optionsKey);
+      if (!bucket) {
+        bucket = { groups: [], byIdentity: new Map() };
+        buckets.set(signature.optionsKey, bucket);
+      }
+      const byIdentity = bucket.byIdentity.get(signature.identity);
+      let group = byIdentity?.find(item => sameQuestionSignature(item.signature, signature))
+        ?? bucket.groups.find(item => sameQuestionSignature(item.signature, signature));
+      if (!group) {
+        group = { signature, rows: [] };
+        bucket.groups.push(group);
+        if (byIdentity) byIdentity.push(group);
+        else bucket.byIdentity.set(signature.identity, [group]);
+      }
+      group.rows.push(row);
     }
     retainQuestionIdentityKeys(keys);
     const counts: Record<string, number> = {};
     const others: Record<string, UnansweredQuestionRow[]> = {};
-    for (const group of groups.values()) {
-      if (group.length < 2) continue;
-      for (const row of group) {
-        const key = rowKey(row);
-        counts[key] = group.length - 1;
-        others[key] = group.filter(item => item !== row);
+    for (const bucket of buckets.values()) {
+      for (const group of bucket.groups) {
+        if (group.rows.length < 2) continue;
+        for (const row of group.rows) {
+          const key = rowKey(row);
+          counts[key] = group.rows.length - 1;
+          others[key] = group.rows.filter(item => item !== row);
+        }
       }
     }
     return { counts, others };
