@@ -409,24 +409,87 @@ export function listTurnTps(agentId: string): LatestTurnTps[] {
  */
 const assistantMessageTimes = new Map<string, Map<string, number>>();
 const MESSAGE_TIMES_PER_AGENT = 200;
+const MESSAGE_TIMES_TOTAL = 1000;
+const MESSAGE_TIMES_STORAGE_KEY = "paseo/clear-chat/reply-tps-map/v1";
+let assistantMessageTimesLoaded = false;
+
+function loadAssistantMessageTimes(): void {
+  if (assistantMessageTimesLoaded) return;
+  assistantMessageTimesLoaded = true;
+  let raw: string | null = null;
+  try { raw = tpsStorage()?.getItem(MESSAGE_TIMES_STORAGE_KEY) ?? null; } catch { return; }
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as { entries?: unknown } | null;
+    if (!parsed || !Array.isArray(parsed.entries)) return;
+    for (const entry of parsed.entries) {
+      if (!entry || typeof entry !== "object") continue;
+      const record = entry as Record<string, unknown>;
+      if (typeof record.agentId !== "string" || !record.agentId) continue;
+      if (typeof record.messageId !== "string" || !record.messageId) continue;
+      if (typeof record.at !== "number" || !Number.isFinite(record.at)) continue;
+      let stored = assistantMessageTimes.get(record.agentId);
+      if (!stored) assistantMessageTimes.set(record.agentId, stored = new Map());
+      stored.set(record.messageId, record.at);
+    }
+    pruneAssistantMessageTimes();
+  } catch { /* A corrupt bridge is ignored; live timeline entries record it again. */ }
+}
+
+function writeAssistantMessageTimes(): void {
+  const storage = tpsStorage();
+  if (!storage) return;
+  const entries: { agentId: string; messageId: string; at: number }[] = [];
+  for (const [agentId, stored] of assistantMessageTimes) {
+    for (const [messageId, at] of stored) entries.push({ agentId, messageId, at });
+  }
+  try { storage.setItem(MESSAGE_TIMES_STORAGE_KEY, JSON.stringify({ version: 1, entries })); } catch { /* storage full */ }
+}
+
+function pruneAssistantMessageTimes(): void {
+  for (const [agentId, stored] of assistantMessageTimes) {
+    if (stored.size > MESSAGE_TIMES_PER_AGENT) {
+      for (const messageId of [...stored.keys()].slice(0, stored.size - MESSAGE_TIMES_PER_AGENT)) stored.delete(messageId);
+    }
+    if (stored.size === 0) assistantMessageTimes.delete(agentId);
+  }
+  let total = 0;
+  for (const stored of assistantMessageTimes.values()) total += stored.size;
+  if (total <= MESSAGE_TIMES_TOTAL) return;
+  const entries: { agentId: string; messageId: string; at: number }[] = [];
+  for (const [agentId, stored] of assistantMessageTimes) {
+    for (const [messageId, at] of stored) entries.push({ agentId, messageId, at });
+  }
+  entries.sort((left, right) => left.at - right.at);
+  for (const entry of entries.slice(0, total - MESSAGE_TIMES_TOTAL)) {
+    const stored = assistantMessageTimes.get(entry.agentId);
+    stored?.delete(entry.messageId);
+    if (stored && stored.size === 0) assistantMessageTimes.delete(entry.agentId);
+  }
+}
 
 /** Records the reply instant for assistant reply message ids of one conversation. */
 export function noteAssistantMessageTimes(agentId: string, times: readonly { messageId: string; at: number }[]): void {
   if (!times.length) return;
+  loadAssistantMessageTimes();
   let stored = assistantMessageTimes.get(agentId);
   if (!stored) assistantMessageTimes.set(agentId, stored = new Map());
+  let changed = false;
   for (const { messageId, at } of times) {
     if (!messageId || !Number.isFinite(at)) continue;
+    if (stored.get(messageId) === at) continue;
     stored.set(messageId, at);
+    changed = true;
   }
-  if (stored.size > MESSAGE_TIMES_PER_AGENT) {
-    for (const key of [...stored.keys()].slice(0, stored.size - MESSAGE_TIMES_PER_AGENT)) stored.delete(key);
-  }
+  if (!changed) return;
+  pruneAssistantMessageTimes();
+  writeAssistantMessageTimes();
 }
 
 /** The conversation that owns one assistant reply message id, or null when unknown. */
 export function agentIdForAssistantMessage(messageId: string): string | null {
   if (!messageId) return null;
+  loadAssistantMessageTimes();
   for (const [agentId, stored] of assistantMessageTimes) {
     if (stored.has(messageId)) return agentId;
   }
@@ -440,6 +503,7 @@ export function agentIdForAssistantMessage(messageId: string): string | null {
  */
 export function getReplyTps(agentId: string, messageId: string): LatestTurnTps | null {
   if (!messageId) return null;
+  loadAssistantMessageTimes();
   const at = assistantMessageTimes.get(agentId)?.get(messageId);
   if (at === undefined) return null;
   const reading = getTurnTps(agentId, at);
