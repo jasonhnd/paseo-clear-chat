@@ -535,8 +535,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The popover panel colour behind the card, with the card's own 2% overlay baked in. The scroll
   // fade must end on this opaque colour: fading to a translucent overlay leaves a visible edge.
   const [popoverBackdrop, setPopoverBackdrop] = useState<string | null>(null);
-  const [optionsBelowVisible, setOptionsBelowVisible] = useState(true);
-  const optionsBelowVisibleRef = useRef(true);
+  // The link's state belongs to the open question. `slot` stays false until the first
+  // option was actually below the fold: a short question never renders the link or its
+  // height, so the stem starts at the top of the card. Once a long question has shown
+  // the link, hiding it keeps the slot so the stem does not jump. Null means this
+  // question has not been measured yet and draws the link as shown.
+  const [optionsBelow, setOptionsBelow] = useState<{ key: string; set: unknown; visible: boolean; slot: boolean } | null>(null);
+  const optionsBelowRef = useRef<{ key: string; set: unknown; visible: boolean; slot: boolean } | null>(null);
   // Distinguishes a hide caused by pressing the link from any other hide, so focus goes
   // to the first option after a click and to the question stem otherwise.
   const afterClickRef = useRef(false);
@@ -695,6 +700,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const index = session?.readOnly && viewed?.agentId === agentId && viewed.at === at
     ? viewed.index : session?.activeQuestion ?? 0;
+  const optionsBelowKey = `${cardKey}|${surface}|${queue ? "queue" : "panel"}|${index}`;
   // The receipt is per card and question: leaving the question starts the action clean,
   // and coming back must not resurrect a message from the previous visit.
   useEffect(() => { setQuestionCopy(null); }, [cardKey, index]);
@@ -734,11 +740,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // yet, non-web renderers) leaves the previous state, which starts as shown. A read-only
   // card or a surface without its own scroll area hides the link.
   const measureOptionsBelow = () => {
+    const key = optionsBelowKey;
+    const set = session?.set ?? null;
     if (Platform.OS !== "web" || !optionsBelowSurface || optionsScrollId === null) {
       afterClickRef.current = false;
-      if (optionsBelowVisibleRef.current) {
-        optionsBelowVisibleRef.current = false;
-        setOptionsBelowVisible(false);
+      const current = optionsBelowRef.current;
+      if (!current || current.key !== key || current.set !== set || current.visible || current.slot) {
+        const next = { key, set, visible: false, slot: false };
+        optionsBelowRef.current = next;
+        setOptionsBelow(next);
       }
       return;
     }
@@ -749,9 +759,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const row = card.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`);
     const needed = optionsBelowNeeded(row, scroller);
     if (needed === null) { afterClickRef.current = false; return; }
+    const previous = optionsBelowRef.current;
+    const sameQuestion = !!previous && previous.key === key && previous.set === set;
+    const wasVisible = sameQuestion ? previous.visible : true;
+    const wasSlot = sameQuestion ? previous.slot : false;
     const wasAfterClick = afterClickRef.current;
+    const nextVisible = needed;
+    const nextSlot = wasSlot || needed || wasAfterClick;
     afterClickRef.current = false;
-    if (optionsBelowVisibleRef.current === needed) return;
+    if (sameQuestion && wasVisible === nextVisible && wasSlot === nextSlot) return;
     if (!needed) {
       // The link is going away while it may hold the keyboard. After pressing the link the
       // reader's next control is the first option; any other hide hands focus to the
@@ -763,8 +779,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         target?.focus?.({ preventScroll: true });
       }
     }
-    optionsBelowVisibleRef.current = needed;
-    setOptionsBelowVisible(needed);
+    const next = { key, set, visible: nextVisible, slot: nextSlot };
+    optionsBelowRef.current = next;
+    setOptionsBelow(next);
   };
   measureOptionsBelowRef.current = measureOptionsBelow;
   useCommitEffect(() => {
@@ -2401,7 +2418,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // inside that scroll too: it moves and hides with the question instead of staying pinned
   // above it. Its hidden slot keeps the same 24/44 px height on every surface.
   const linkInQuestionScroll = pinnedBody && !compactSheet;
-  const optionsBelowLink = optionsBelowSurface ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+  const currentOptionsBelow = optionsBelow && optionsBelow.key === optionsBelowKey && session && optionsBelow.set === session.set
+    ? optionsBelow : null;
+  const optionsBelowVisible = currentOptionsBelow ? currentOptionsBelow.visible : true;
+  const optionsBelowSlot = currentOptionsBelow ? currentOptionsBelow.slot : false;
+  const optionsBelowLink = optionsBelowSurface && (optionsBelowVisible || optionsBelowSlot)
+    ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
     {...(optionsBelowVisible ? {} : ({
       accessibilityElementsHidden: true,
       importantForAccessibility: "no-hide-descendants",
