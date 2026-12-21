@@ -55,6 +55,7 @@ type Request = "refresh" | "retry";
 interface ConversationRead {
   rows: readonly Message[];
   partial: boolean;
+  failed: boolean;
   unavailable: boolean;
 }
 
@@ -133,6 +134,14 @@ export function listAllConversations(agents: Agents, isOpen: () => boolean) {
   return listDirectory(agents, undefined, isOpen);
 }
 
+/**
+ * Read one conversation's timeline for a local day, newest page first.
+ *
+ * A page that cannot be read stops the walk and keeps the rows earlier pages already proved:
+ * the result is marked `failed` so callers still count those rows, mark the day as possibly
+ * incomplete and read the conversation again next time. The unread pages are never treated
+ * as empty, and a partial result is never called unavailable.
+ */
 export async function readConversation(
   agents: Agents, agent: Conversation, from: number, until: number, budget: number, isOpen: () => boolean,
 ): Promise<ConversationRead | null> {
@@ -140,11 +149,19 @@ export async function readConversation(
   const rows = new Map<number, Message>();
   let sawUserMessage = false;
   let cursor: Cursor | undefined;
+  const stopped = (): ConversationRead => ({
+    rows: [...rows.values()], partial: false, failed: true, unavailable: false,
+  });
   for (let pages = 1; isOpen(); pages += 1) {
-    const page = await timeline.refetch(cursor
-      ? { direction: "before", cursor, projection: "projected" }
-      : { direction: "tail", projection: "projected" });
-    if (page.error || page.gap || page.staleCursor) throw new Error(page.error || "Timeline page is incomplete");
+    let page;
+    try {
+      page = await timeline.refetch(cursor
+        ? { direction: "before", cursor, projection: "projected" }
+        : { direction: "tail", projection: "projected" });
+    } catch {
+      return stopped();
+    }
+    if (page.error || page.gap || page.staleCursor) return stopped();
     let crossedMidnight = false;
     for (const { item, timestamp, seqStart } of page.entries) {
       const at = Date.parse(timestamp);
@@ -158,11 +175,11 @@ export async function readConversation(
     if (!partial || pages >= budget) {
       // Machine prompts also confirm that the host could read today's history.
       const unavailable = !partial && !sawUserMessage && agent.lastAt >= from && agent.lastAt < until;
-      return { rows: [...rows.values()], partial, unavailable };
+      return { rows: [...rows.values()], partial, failed: false, unavailable };
     }
     const next = page.startCursor;
     if (!next || (cursor && next.epoch === cursor.epoch && next.seq >= cursor.seq)) {
-      throw new Error("Timeline page did not advance its cursor");
+      return stopped();
     }
     cursor = next;
   }
@@ -172,15 +189,23 @@ export async function readConversation(
 export async function readWithRetries(
   read: () => ReturnType<typeof readConversation>, isOpen: () => boolean, waitToRetry: () => Promise<void>,
 ) {
+  let best: ConversationRead | null = null;
   for (let attempt = 0; attempt <= READ_RETRIES && isOpen(); attempt += 1) {
     try {
-      return await read();
+      const result = await read();
+      if (result && result.failed) {
+        // Keep the attempt that read the most rows, and retry from the tail while attempts remain.
+        if (!best || result.rows.length >= best.rows.length) best = result;
+        if (attempt < READ_RETRIES && isOpen()) await waitToRetry();
+        continue;
+      }
+      return result;
     } catch {
       // Restart at the tail so a stale cursor never carries over to the next attempt.
       if (attempt < READ_RETRIES && isOpen()) await waitToRetry();
     }
   }
-  return null;
+  return best;
 }
 
 /** The plugin owns the cache and queue, even when the screen unmounts and remounts. */
@@ -254,7 +279,7 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
         : mode === "retry" ? Math.min(previousBudget * 2, MAX_PAGES) : previousBudget;
       const cached = cache.get(agent.id);
       let entry: CacheEntry | null;
-      if (cached && !cached.partial && cached.lastUserMessageAt === agent.lastUserMessageAt) {
+      if (cached && !cached.partial && !cached.failed && cached.lastUserMessageAt === agent.lastUserMessageAt) {
         entry = cached;
       } else {
         const result = await readWithRetries(
@@ -266,10 +291,10 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
         entry = result && { ...result, day, lastUserMessageAt: agent.lastUserMessageAt };
         // Insertion order tracks actual reads, so a cache hit does not postpone eviction.
         cache.delete(agent.id);
-        if (entry && !entry.unavailable) cache.set(agent.id, entry);
+        if (entry && !entry.unavailable && !entry.failed) cache.set(agent.id, entry);
         if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
       }
-      if (!entry || entry.partial) session.incompleteBudgets.set(agent.id, budget);
+      if (!entry || entry.partial || entry.failed) session.incompleteBudgets.set(agent.id, budget);
       const rows = entry?.rows.length
         ? [...state.rows, ...entry.rows.map(row => ({ ...row, agentId: agent.id, title: agent.title }))]
           .sort((a, b) => b.at - a.at || b.seq - a.seq || compareIds(a.agentId, b.agentId))
@@ -280,7 +305,7 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
         conversations: state.conversations + (entry?.rows.length ? 1 : 0),
         progress: { done: index + 1, total },
         partial: entry?.partial ? [...state.partial, agent.id] : state.partial,
-        failed: entry ? state.failed : [...state.failed, agent.id],
+        failed: !entry || entry.failed ? [...state.failed, agent.id] : state.failed,
         unavailable: entry?.unavailable ? [...state.unavailable, agent.id] : state.unavailable,
       };
       session.publish(state);
