@@ -159,6 +159,21 @@ test("the message bridge keeps at most 500 entries across conversations", () => 
   h.unmount(); h.dispose();
 });
 
+test("a host removal of our span schedules a pass, while our own appends are skipped", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  // Host removed our span: added is empty, so it must schedule a pass to put the line back.
+  assert.equal(mod.shouldSkipOwnMutation({ targetOwn: false, addedOwn: [] }), false);
+  // Our append: added nodes are all ours, skip.
+  assert.equal(mod.shouldSkipOwnMutation({ targetOwn: false, addedOwn: [true] }), true);
+  // Host append: an added node is not ours, schedule.
+  assert.equal(mod.shouldSkipOwnMutation({ targetOwn: false, addedOwn: [false] }), false);
+  assert.equal(mod.shouldSkipOwnMutation({ targetOwn: false, addedOwn: [true, false] }), false);
+  // Edits inside our own span: skip.
+  assert.equal(mod.shouldSkipOwnMutation({ targetOwn: true, addedOwn: [] }), true);
+  h.unmount(); h.dispose();
+});
+
 test("the line copy reads like the card wording in each language", () => {
   const h = createToolHarness("ios", {});
   const mod = h.load("client/web-reply-tps.ts");

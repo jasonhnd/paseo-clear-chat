@@ -71,6 +71,16 @@ export function replyRowSignature(input: { messageId: string; testid: string; pl
   return `${input.messageId}|${input.testid}|${input.pluginRow}|${input.knownAgent ?? ""}`;
 }
 
+/**
+ * Whether a DOM mutation record should be ignored as our own edit. Our own appends (added
+ * nodes all ours) and edits inside our span are ignored; a record that only removed nodes is
+ * never ignored, because the host may have removed our span and it must be re-added.
+ */
+export function shouldSkipOwnMutation(check: { targetOwn: boolean; addedOwn: readonly boolean[] }): boolean {
+  if (check.targetOwn) return true;
+  return check.addedOwn.length > 0 && check.addedOwn.every(Boolean);
+}
+
 /** All reply rows of each turn, in order. A turn is the rows after a user message up to
  * the next user message (or the end of the mounted rows). */
 export function turnReplyRows(rows: readonly ReplyRowInfo[]): ReplyRowInfo[][] {
@@ -151,12 +161,15 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     return !!element && typeof element.closest === "function" && !!element.closest(`[${LINE_ATTRIBUTE}]`);
   };
 
-  // Our own appends and removals of the speed span must not schedule another pass.
+  // Our own appends must not schedule another pass. A removal is different: the host may
+  // have dropped our span while redrawing a row, and the line then has to be put back, so
+  // removals (ours or the host's) always schedule one pass.
   const isOwnMutation = (record: MutationRecord): boolean => {
-    if (isOwnNode(record.target)) return true;
-    if (record.type !== "childList") return false;
-    const touched = [...record.addedNodes, ...record.removedNodes];
-    return touched.length > 0 && touched.every(node => isOwnNode(node));
+    if (record.type !== "childList") return isOwnNode(record.target);
+    return shouldSkipOwnMutation({
+      targetOwn: isOwnNode(record.target),
+      addedOwn: [...record.addedNodes].map(node => isOwnNode(node)),
+    });
   };
 
   const touchesChatRoot = (node: Node): boolean => {
