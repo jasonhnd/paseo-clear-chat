@@ -50,7 +50,9 @@ export function classifyReplyRow(element: Element, id: string): ReplyRowInfo {
   // better-paseo transforms assistant_message into plugin rows; those lose the host testid.
   if (element.getAttribute("data-plugin-row") === "true") {
     const text = (element as HTMLElement).innerText?.trim() ?? "";
-    const toolish = element.querySelector('[data-testid*="tool"], [data-testid*="reasoning"], [data-testid*="todo"], [data-testid*="notice"], [data-testid*="step"], [data-testid*="permission"]');
+    // Its tool / reasoning / todo rows carry their own testids; the reply footer
+    // (footer-toolbar) is part of the reply row and must not count as a tool row.
+    const toolish = element.querySelector('[data-testid^="tool-call"], [data-testid^="tool-"], [data-testid*="reasoning"], [data-testid^="todo"], [data-testid*="notice"], [data-testid*="permission"]');
     if (text && !toolish) return { id, user: false, reply: true };
   }
   return { id, user: false, reply: false };
@@ -161,19 +163,17 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         const text = replyTpsLineText(reading, options.locale);
         let line = lines.get(id);
         if (!line) {
-          const element = doc!.createElement("div");
+          const element = doc!.createElement("span");
           element.setAttribute("data-testid", WEB_REPLY_TPS_TESTID);
           element.setAttribute(LINE_ATTRIBUTE, id);
-          element.style.position = "absolute";
-          element.style.top = "0";
-          element.style.left = "0";
+          element.setAttribute("aria-hidden", "true");
+          element.setAttribute("data-paseo-markdown-ignore", "true");
           element.style.pointerEvents = "none";
           element.style.fontSize = "11px";
-          element.style.lineHeight = "14px";
+          element.style.lineHeight = "16px";
           element.style.color = "#8a8a8f";
           element.style.whiteSpace = "nowrap";
           element.style.userSelect = "none";
-          element.style.zIndex = "1";
           line = { element, row, text: "" };
           lines.set(id, line);
         }
@@ -182,9 +182,28 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
           line.element.textContent = text;
           line.text = text;
         }
+        // Preferred mount: the reply footer better-paseo already draws under the reply
+        // (footer-toolbar). One inline span on the same line adds no row and no height.
+        const footer = row.querySelector('[data-testid="footer-toolbar"]');
+        if (footer) {
+          if (line.element.parentElement !== footer) footer.appendChild(line.element);
+          line.element.style.position = "static";
+          line.element.style.display = "inline";
+          line.element.style.marginLeft = "8px";
+          line.element.style.transform = "";
+          line.element.style.zIndex = "";
+          continue;
+        }
+        // Fallback without better-paseo: a zero-flow absolute overlay just below the row.
         const parent = row.parentElement;
         if (!parent) continue;
         if (line.element.parentElement !== parent) parent.appendChild(line.element);
+        line.element.style.position = "absolute";
+        line.element.style.display = "block";
+        line.element.style.marginLeft = "";
+        line.element.style.top = "0";
+        line.element.style.left = "0";
+        line.element.style.zIndex = "1";
         const offsetParent = (line.element.offsetParent as HTMLElement | null) ?? parent;
         const box = row.getBoundingClientRect();
         const origin = offsetParent.getBoundingClientRect();

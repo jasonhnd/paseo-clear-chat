@@ -63,8 +63,10 @@ test("row classification recognizes host testids and better-paseo plugin reply r
   assert.equal(mod.classifyReplyRow(fake({ "data-testid": "user-message" }), "x").user, true);
   const pluginReply = fake({ "data-plugin-row": "true", innerText: "Answer A recorded." });
   assert.equal(mod.classifyReplyRow(pluginReply, "x").reply, true);
-  const pluginTool = fake({ "data-plugin-row": "true", innerText: "Ran echo hi" }, { '[data-testid*="tool"]': {} });
+  const pluginTool = fake({ "data-plugin-row": "true", innerText: "Ran echo hi" }, { '[data-testid^="tool-call"]': {} });
   assert.equal(mod.classifyReplyRow(pluginTool, "x").reply, false);
+  const pluginReplyWithFooter = fake({ "data-plugin-row": "true", innerText: "Answer A recorded. 15:50" });
+  assert.equal(mod.classifyReplyRow(pluginReplyWithFooter, "x").reply, true);
   h.unmount(); h.dispose();
 });
 
