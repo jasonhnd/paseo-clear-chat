@@ -193,7 +193,7 @@ function registerClient(client: PluginClientContext) {
     Component: ClearChatSettingsPage,
   });
 
-  // Keep the old `turn-tps/1` renderer registered, drawing nothing: rows 0.22.1.4 wrote stay
+  // Keep the old `turn-tps/1` renderer registered, drawing nothing: rows the previous release wrote stay
   // in conversations, and removing the renderer would show "Plugin timeline item unavailable."
   // on each of them.
   const stopTurnTpsRenderer = typeof client.addTimelineRenderer === "function"

@@ -88,7 +88,7 @@ async function feedFixture(t, opts = {}) {
   };
   const watched = feed.startAnswerFeed({
     serverId: "srv", agentId: AGENT, client: { agents: { ref: () => handle } }, history: "tail",
-    // A 0.22.1.4 caller still passing the old option must never be called again.
+    // A caller from the previous release still passing the old option must never be called again.
     reportTurnTps: input => { reports.push(input); },
   });
   t.after(() => watched.stop());

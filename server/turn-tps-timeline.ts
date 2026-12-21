@@ -4,7 +4,7 @@ import { turnTpsAppendInputSchema, turnTpsAppendRpc } from "../shared/turn-tps";
 /**
  * Retired timeline writer.
  *
- * 0.22.1.4 appended one `turn-tps` row to the agent timeline at the end of a turn. Plugins
+ * The previous release appended one `turn-tps` row to the agent timeline at the end of a turn. Plugins
  * that read the raw timeline (better-paseo 1.9.0) treat the last row of a turn as that turn's
  * end, so the appended row shifted their duration and footer layout. 0.22.1.5 never writes a
  * timeline row. The RPC stays registered as a validated no-op so a still-loaded older client

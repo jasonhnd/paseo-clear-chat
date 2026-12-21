@@ -5,11 +5,11 @@ import type { turnTpsDataSchema } from "../../shared/turn-tps";
 type TurnTpsData = z.output<typeof turnTpsDataSchema>;
 
 /**
- * 0.22.1.4 drew one line under each finished answer from a `turn-tps` timeline row.
+ * The previous release drew one line under each finished answer from a `turn-tps` timeline row.
  * 0.22.1.5 no longer writes those rows, but rows already stored in a conversation remain.
  * The renderer stays registered and draws nothing, so the host does not fall back to
  * "Plugin timeline item unavailable." for the old rows. Per-turn tokens stay on the answer
- * card and the "this turn" panel, as in 0.22.1.3.
+ * card and the "this turn" panel, as in earlier releases.
  */
 export function TurnTpsLine(_props: PluginTimelineItemProps<TurnTpsData>): null {
   return null;

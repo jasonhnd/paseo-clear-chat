@@ -1,7 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-/** The timeline item kind and version 0.22.1.4 appended; the renderer still hides old rows. */
+/** The timeline item kind and version the previous release appended; the renderer still hides old rows. */
 export const TURN_TPS_KIND = "turn-tps";
 export const TURN_TPS_VERSION = 1;
 
@@ -33,7 +33,7 @@ export const turnTpsAppendInputSchema = z.object({
 export type TurnTpsAppendInput = z.output<typeof turnTpsAppendInputSchema>;
 
 /**
- * Retired write path. 0.22.1.4 appended one `turn-tps` row per finished turn so the line
+ * Retired write path. The previous release appended one `turn-tps` row per finished turn so the line
  * would stay in the conversation; plugins that read the raw timeline (such as better-paseo
  * 1.9.0) treat the last row of a turn as the turn boundary. 0.22.1.5 writes no timeline row:
  * the RPC stays registered as a validated no-op, so a still-loaded older client gets a clean
