@@ -39,8 +39,8 @@ async function fixture(t, opts = {}) {
   const contexts = h.load("client/answer-context.ts");
   const state = {
     provider: opts.provider ?? "mock",
-    outputTokens: null,
-    activeTurn: null,
+    outputTokens: opts.outputTokens ?? null,
+    activeTurn: opts.activeTurn ?? null,
     recent: opts.recent ?? [entry("user_message", "Go", 100, "t0")],
     subscribeCount: 0,
   };
@@ -174,6 +174,43 @@ test("real Hermes shape: cumulative 7324 -> 10909 over 166.2 s yields 3,585 toke
   await runTurn(agent, { turnId: "t2", startAt: 2000, replyAt: 168199, outputTokens: 10909, usage: { outputTokens: 10909 } });
   // 10,909 - 7,324 = 3,585 tokens over 166.2 s -> 3,585 / 166.2 ~= 21.6 -> 22 tokens/s.
   assert.deepEqual(agent.contexts.getCardContext("a", BASE + 168199).tps, { tokens: 3585, tokensPerSecond: 22 });
+});
+
+test("refresh snapshot baseline: Hermes first turn after a reload differs against lastUsage", async t => {
+  const agent = await fixture(t, {
+    provider: "hermes-test",
+    outputTokens: 1600,
+    recent: [entry("user_message", "Earlier", 50, "t0"), entry("assistant_message", one, 60, "t0"), entry("user_message", "Go", 100, "t1")],
+  });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1900, usage: { outputTokens: 1900 } });
+  // The reload snapshot's 1600 is the baseline; 1900 - 1600 = 300 tokens over 1000 ms.
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 1999).tps, { tokens: 300, tokensPerSecond: 300 });
+});
+
+test("refresh snapshot baseline: a lower later total shows nothing and resets the baseline", async t => {
+  const agent = await fixture(t, {
+    provider: "hermes-test",
+    outputTokens: 5000,
+    recent: [entry("user_message", "Earlier", 50, "t0"), entry("assistant_message", one, 60, "t0"), entry("user_message", "Go", 100, "t1")],
+  });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 800, usage: { outputTokens: 800 } });
+  assert.equal(agent.contexts.getCardContext("a", BASE + 1999).tps ?? null, null, "a lower total than the snapshot is a rebuilt session");
+  await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 1000, usage: { outputTokens: 1000 } });
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3999).tps, { tokens: 200, tokensPerSecond: 200 });
+});
+
+test("a turn already running at the refresh gives no reading, even as a proven first turn", async t => {
+  const agent = await fixture(t, {
+    provider: "hermes-test",
+    outputTokens: 5000,
+    activeTurn: "t1",
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 5300, usage: { outputTokens: 5300 } });
+  assert.equal(agent.contexts.getCardContext("a", BASE + 1999).tps ?? null, null,
+    "the snapshot was taken while this turn was running, so it is not a baseline");
+  await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 5600, usage: { outputTokens: 5600 } });
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3999).tps, { tokens: 300, tokensPerSecond: 300 });
 });
 
 test("reportsCumulativeUsage matches Hermes provider ids only", t => {

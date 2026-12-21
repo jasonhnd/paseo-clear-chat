@@ -273,6 +273,114 @@ export function buildCardContexts(entries: readonly ContextEntry[]): Map<number,
 
 const contexts = new Map<string, Map<number, CardTurnContext>>();
 const listeners = new Set<() => void>();
+const latestTpsSnapshots = new Map<string, LatestTurnTps | null>();
+
+/**
+ * The last-turn readings survive a page reload in the browser's own storage, keyed by the
+ * conversation and the reply instant. The conversation timeline carries no token or speed
+ * data, so without this a fresh page scan rebuilt every context with the line missing.
+ * Nothing here touches the conversation: a missing or unreadable storage just means no
+ * restore, and a browser without localStorage keeps the in-memory copy only.
+ */
+const TPS_STORAGE_KEY = "paseo/clear-chat/turn-tps/v1";
+const PERSISTED_TPS_PER_AGENT = 50;
+const PERSISTED_TPS_TOTAL = CONTEXT_TOTAL_LIMIT;
+const persistedTps = new Map<string, Map<number, TurnTps>>();
+let persistedTpsLoaded = false;
+
+function tpsStorage(): Storage | undefined {
+  try {
+    const candidate = globalThis as typeof globalThis & { localStorage?: Storage };
+    return candidate.localStorage ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function loadPersistedTps(): void {
+  if (persistedTpsLoaded) return;
+  persistedTpsLoaded = true;
+  const storage = tpsStorage();
+  if (!storage) return;
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(TPS_STORAGE_KEY);
+  } catch {
+    return;
+  }
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as { readings?: unknown } | null;
+    if (!parsed || !Array.isArray(parsed.readings)) return;
+    for (const entry of parsed.readings) {
+      if (!entry || typeof entry !== "object") continue;
+      const record = entry as Record<string, unknown>;
+      const agentId = record.agentId;
+      const at = record.at;
+      const tokens = record.tokens;
+      const tokensPerSecond = record.tokensPerSecond;
+      if (typeof agentId !== "string" || !agentId) continue;
+      if (typeof at !== "number" || !Number.isFinite(at)) continue;
+      if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) continue;
+      if (typeof tokensPerSecond !== "number" || !Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) continue;
+      let stored = persistedTps.get(agentId);
+      if (!stored) persistedTps.set(agentId, stored = new Map());
+      stored.set(at, { tokens, tokensPerSecond });
+    }
+  } catch {
+    // A corrupt snapshot is ignored; the page simply shows no restored line.
+  }
+}
+
+function prunePersistedTps(): void {
+  for (const [agentId, stored] of persistedTps) {
+    if (stored.size > PERSISTED_TPS_PER_AGENT) {
+      const times = [...stored.keys()].sort((a, b) => a - b);
+      for (const at of times.slice(0, stored.size - PERSISTED_TPS_PER_AGENT)) stored.delete(at);
+    }
+    if (stored.size === 0) persistedTps.delete(agentId);
+  }
+  let total = 0;
+  for (const stored of persistedTps.values()) total += stored.size;
+  if (total <= PERSISTED_TPS_TOTAL) return;
+  const entries: { agentId: string; at: number }[] = [];
+  for (const [agentId, stored] of persistedTps) {
+    for (const at of stored.keys()) entries.push({ agentId, at });
+  }
+  entries.sort((left, right) => left.at - right.at);
+  for (const entry of entries.slice(0, total - PERSISTED_TPS_TOTAL)) {
+    const stored = persistedTps.get(entry.agentId);
+    stored?.delete(entry.at);
+    if (stored && stored.size === 0) persistedTps.delete(entry.agentId);
+  }
+}
+
+function rememberTurnTps(agentId: string, at: number, tps: TurnTps): void {
+  loadPersistedTps();
+  let stored = persistedTps.get(agentId);
+  if (!stored) persistedTps.set(agentId, stored = new Map());
+  stored.set(at, { tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond });
+  prunePersistedTps();
+  const storage = tpsStorage();
+  if (!storage) return;
+  const readings: { agentId: string; at: number; tokens: number; tokensPerSecond: number }[] = [];
+  for (const [id, entries] of persistedTps) {
+    for (const [time, reading] of entries) {
+      readings.push({ agentId: id, at: time, tokens: reading.tokens, tokensPerSecond: reading.tokensPerSecond });
+    }
+  }
+  try {
+    storage.setItem(TPS_STORAGE_KEY, JSON.stringify({ version: 1, readings }));
+  } catch {
+    // Storage full or unavailable: the in-memory reading still serves this page.
+  }
+}
+
+function persistedTurnTps(agentId: string, at: number): TurnTps | null {
+  loadPersistedTps();
+  const reading = persistedTps.get(agentId)?.get(at);
+  return reading ? { tokens: reading.tokens, tokensPerSecond: reading.tokensPerSecond } : null;
+}
 
 function sameFiles(left: readonly TurnFileDetail[], right: readonly TurnFileDetail[]): boolean {
   return left.length === right.length && left.every((file, index) =>
@@ -307,8 +415,11 @@ export function publishCardContexts(agentId: string, incoming: ReadonlyMap<numbe
   let changed = false;
   for (const [at, incomingContext] of incoming) {
     const previous = stored.get(at);
-    // A page scan cannot know a turn's speed: keep a reading the feed already proved.
-    const context = previous?.tps && !incomingContext.tps ? { ...incomingContext, tps: previous.tps } : incomingContext;
+    // A page scan cannot know a turn's speed: keep a reading the feed already proved, or one
+    // this page saved before a reload. Both are keyed by the reply instant, so the same
+    // finished turn reads back in the card, the "This turn" panel and the copy summary.
+    const savedTps = incomingContext.tps ?? previous?.tps ?? persistedTurnTps(agentId, at) ?? undefined;
+    const context = savedTps === incomingContext.tps ? incomingContext : { ...incomingContext, tps: savedTps };
     if (previous && sameContext(previous, context)) continue;
     stored.set(at, context);
     changed = true;
@@ -348,6 +459,7 @@ export function attachTurnTps(agentId: string, at: number, tps: TurnTps): void {
   if (!stored || !previous) return;
   if (sameTps(previous.tps, tps)) return;
   stored.set(at, { ...previous, tps });
+  rememberTurnTps(agentId, at, tps);
   for (const listener of listeners) {
     try { listener(); } catch { /* One subscriber must not block the rest. */ }
   }
@@ -355,6 +467,7 @@ export function attachTurnTps(agentId: string, at: number, tps: TurnTps): void {
 
 /** A conversation is no longer on screen: its context text is not kept in memory. */
 export function clearCardContexts(agentId: string): void {
+  latestTpsSnapshots.delete(agentId);
   if (contexts.delete(agentId)) {
     for (const listener of listeners) {
       try { listener(); } catch { /* One subscriber must not block the rest. */ }
@@ -364,6 +477,48 @@ export function clearCardContexts(agentId: string): void {
 
 export function getCardContext(agentId: string, at: number): CardTurnContext | null {
   return contexts.get(agentId)?.get(at) ?? null;
+}
+
+export interface LatestTurnTps extends TurnTps {
+  /** Reply instant the reading belongs to. */
+  at: number;
+}
+
+/**
+ * Newest turn reading for one conversation: the chat footer's "last turn" line and any
+ * other per-agent surface read this same value. The in-memory contexts win; a saved
+ * reading covers a page that has not scanned its timeline yet. Returns a stable object
+ * while the reading is unchanged, so `useSyncExternalStore` does not rerender forever.
+ */
+export function latestTurnTps(agentId: string): LatestTurnTps | null {
+  let best: LatestTurnTps | null = null;
+  const stored = contexts.get(agentId);
+  if (stored) {
+    for (const [at, context] of stored) {
+      if (!context.tps) continue;
+      if (!best || at > best.at) best = { at, tokens: context.tps.tokens, tokensPerSecond: context.tps.tokensPerSecond };
+    }
+  }
+  loadPersistedTps();
+  const persisted = persistedTps.get(agentId);
+  if (persisted) {
+    for (const [at, tps] of persisted) {
+      if (!best || at > best.at) best = { at, tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond };
+    }
+  }
+  const cached = latestTpsSnapshots.get(agentId) ?? null;
+  if (cached && best) {
+    if (cached.at === best.at && cached.tokens === best.tokens && cached.tokensPerSecond === best.tokensPerSecond) return cached;
+  } else if (!cached && !best) {
+    return null;
+  }
+  latestTpsSnapshots.set(agentId, best);
+  return best;
+}
+
+export function useLatestTurnTps(agentId: string | null | undefined): LatestTurnTps | null {
+  const read = useCallback(() => agentId ? latestTurnTps(agentId) : null, [agentId]);
+  return useSyncExternalStore(subscribeCardContexts, read, read);
 }
 
 export function subscribeCardContexts(listener: () => void): () => void {

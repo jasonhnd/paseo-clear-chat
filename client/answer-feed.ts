@@ -286,10 +286,14 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   let lastEndedTurnId: string | null = null;
   // Per-turn token/speed (see turn-tps.ts). `prevOutputTokens` is the session total at the
   // previous turn's end: a Hermes counter is cumulative, so this turn = end − previous end.
-  // It stays null after a fresh feed or a resubscription until one turn ends, so the first
-  // turn is shown only when `turn_completed` carries per-turn usage (Claude/Codex), or for a
-  // cumulative provider when the full timeline proves this is the agent's first turn.
+  // A fresh feed or a resubscription takes the refresh snapshot's `lastUsage.outputTokens`
+  // as the baseline when the host is idle, so the next turn shows at once. It stays null
+  // when that snapshot is missing or a turn was still running at the refresh: that turn
+  // is not shown (a cumulative provider only falls back to the proven-first-turn rule).
   let prevOutputTokens: number | null = null;
+  // The turn the refresh snapshot saw still running. Its end total cannot be differenced
+  // from that snapshot, so even a proven first turn is not shown; cleared when it ends.
+  let refreshRunningTurnId: string | null = null;
   // Provider of the tracked turn, from its stream event; the snapshot's provider is the fallback.
   let currentTurnProvider: string | null = null;
   // Wall-clock start of the tracked turn (its `turn_started` timestamp); the whole-turn
@@ -316,6 +320,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   };
   const resetTurnTps = () => {
     prevOutputTokens = null;
+    refreshRunningTurnId = null;
     currentTurnProvider = null;
     turnStartedAt = null;
     pendingTurnEnd = null;
@@ -390,7 +395,8 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
           const cumulative = ended.usageTokens ?? outputTokens;
           if (cumulative !== null) {
             if (prevOutputTokens !== null) tokens = cumulative > prevOutputTokens ? cumulative - prevOutputTokens : null;
-            else if (isFirstCompletedTurn({ entries, turnId: ended.turnId, startedAt: ended.startedAt, historyFull })) tokens = cumulative;
+            else if (isFirstCompletedTurn({ entries, turnId: ended.turnId, startedAt: ended.startedAt, historyFull })
+              && ended.turnId !== refreshRunningTurnId) tokens = cumulative;
             else tokens = null;
             prevOutputTokens = cumulative;
           } else {
@@ -413,6 +419,18 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       } else if (outputTokens !== null) {
         // A failed or canceled turn can still have spent tokens; move the baseline to its end.
         prevOutputTokens = outputTokens;
+      }
+      if (ended.turnId !== null && ended.turnId === refreshRunningTurnId) refreshRunningTurnId = null;
+    } else if (pendingTurnEnd === null && tpsStampAtRequest === tpsEndStamp) {
+      // The idle host's snapshot total becomes the baseline for the next turn. A turn that
+      // was running at the refresh (or started while the snapshot was in flight) yields no
+      // baseline, so its end cannot be mistaken for a whole turn's output.
+      if (prevOutputTokens === null) {
+        if (activeTurnId !== null) {
+          refreshRunningTurnId = activeTurnId;
+        } else if (streamingTurnId === null && outputTokens !== null) {
+          prevOutputTokens = outputTokens;
+        }
       }
     }
     return latestAssistantEntryAt(entries, pageTurnId);
