@@ -538,13 +538,14 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The link's state belongs to the open question. `slot` stays false until the first
   // option was actually below the fold: a short question never renders the link or its
   // height, so the stem starts at the top of the card. Once a long question has shown
-  // the link, hiding it keeps the slot so the stem does not jump. The dock opens inside
-  // a resizing host panel, so a hide that follows a later layout measurement there
-  // (without a reader scroll or click) drops the slot: the panel's first read can catch
-  // it still growing and wrongly mark a short question as needing the link. Null means
-  // this question has not been measured yet and draws the link as shown.
-  const [optionsBelow, setOptionsBelow] = useState<{ key: string; set: unknown; visible: boolean; slot: boolean } | null>(null);
-  const optionsBelowRef = useRef<{ key: string; set: unknown; visible: boolean; slot: boolean } | null>(null);
+  // the link, hiding it keeps the slot so the stem does not jump. `pinned` remembers a
+  // hide caused by a reader scroll or click for this question; the dock opens inside a
+  // resizing host panel, so only an unpinned hide from a later layout measurement drops
+  // its slot: the panel's first read can catch it still growing and wrongly mark a short
+  // question as needing the link. A new question resets the pin. Null means this
+  // question has not been measured yet and draws the link as shown.
+  const [optionsBelow, setOptionsBelow] = useState<{ key: string; set: unknown; visible: boolean; slot: boolean; pinned: boolean } | null>(null);
+  const optionsBelowRef = useRef<{ key: string; set: unknown; visible: boolean; slot: boolean; pinned: boolean } | null>(null);
   // Distinguishes a hide caused by pressing the link from any other hide, so focus goes
   // to the first option after a click and to the question stem otherwise.
   const afterClickRef = useRef(false);
@@ -748,8 +749,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     if (Platform.OS !== "web" || !optionsBelowSurface || optionsScrollId === null) {
       afterClickRef.current = false;
       const current = optionsBelowRef.current;
-      if (!current || current.key !== key || current.set !== set || current.visible || current.slot) {
-        const next = { key, set, visible: false, slot: false };
+      if (!current || current.key !== key || current.set !== set || current.visible || current.slot || current.pinned) {
+        const next = { key, set, visible: false, slot: false, pinned: false };
         optionsBelowRef.current = next;
         setOptionsBelow(next);
       }
@@ -766,12 +767,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const sameQuestion = !!previous && previous.key === key && previous.set === set;
     const wasVisible = sameQuestion ? previous.visible : true;
     const wasSlot = sameQuestion ? previous.slot : false;
+    const wasPinned = sameQuestion ? previous.pinned : false;
     const wasAfterClick = afterClickRef.current;
     const nextVisible = needed;
-    const collapseDockLayout = surface === "dock" && !needed && !wasAfterClick && !scrolled;
+    const hiddenByReader = !needed && wasVisible && (scrolled || wasAfterClick);
+    const nextPinned = wasPinned || hiddenByReader;
+    const collapseDockLayout = surface === "dock" && !needed && !nextPinned;
     const nextSlot = collapseDockLayout ? false : wasSlot || needed || wasAfterClick;
     afterClickRef.current = false;
-    if (sameQuestion && wasVisible === nextVisible && wasSlot === nextSlot) return;
+    if (sameQuestion && wasVisible === nextVisible && wasSlot === nextSlot && wasPinned === nextPinned) return;
     if (!needed) {
       // The link is going away while it may hold the keyboard. After pressing the link the
       // reader's next control is the first option; any other hide hands focus to the
@@ -783,7 +787,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         target?.focus?.({ preventScroll: true });
       }
     }
-    const next = { key, set, visible: nextVisible, slot: nextSlot };
+    const next = { key, set, visible: nextVisible, slot: nextSlot, pinned: nextPinned };
     optionsBelowRef.current = next;
     setOptionsBelow(next);
   };

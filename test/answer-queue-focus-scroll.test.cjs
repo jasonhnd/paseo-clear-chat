@@ -586,6 +586,39 @@ test("a docked short card drops the Options below slot after its opening layout 
     "the question scroll starts with the stem, not a placeholder");
 });
 
+test("a docked long card keeps its hidden Options below slot across later layout measurements", async t => {
+  for (const mode of ["scroll", "click"]) {
+    const { h, Card } = fixture(t, sixOptions);
+    const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
+    let tree = h.draw({ type: Card, props });
+    const view = viewportCard({ scrollerTestId: "option-question-scroll", rows: { A: [250, 300] }, reflow: { linkHeight: 24 } });
+    byId(h, tree, "option-card").props.ref(view.card);
+    await afterFocus();
+    byId(h, tree, "option-question-scroll").props.onLayout({ nativeEvent: { layout: { height: 200 } } });
+    tree = h.draw({ type: Card, props });
+    if (mode === "scroll") {
+      view.setRow("A", 40, 90);
+      byId(h, tree, "option-question-scroll").props.onScroll({ nativeEvent: {
+        contentOffset: { y: 210 }, contentSize: { height: 600 }, layoutMeasurement: { height: 200 },
+      } });
+    } else {
+      byId(h, tree, "option-options-below").props.onPress();
+    }
+    tree = h.draw({ type: Card, props });
+    const hiddenLink = byId(h, tree, "option-options-below");
+    assert.ok(hiddenLink, `${mode}: the hidden link stays in place`);
+    assert.equal(hidden(hiddenLink), true, `${mode}: a reader hide keeps the link hidden`);
+    assert.equal(minHeight(hiddenLink), 24, `${mode}: the hidden link keeps its desktop height`);
+    byId(h, tree, "option-question-scroll").props.onLayout({ nativeEvent: { layout: { height: 200 } } });
+    byId(h, tree, "option-question-scroll").props.onContentSizeChange(320, 600);
+    tree = h.draw({ type: Card, props });
+    const after = byId(h, tree, "option-options-below");
+    assert.ok(after, `${mode}: a later layout measurement must not drop the reader-pinned slot`);
+    assert.equal(hidden(after), true, `${mode}: the slot stays hidden after layout measurements`);
+    assert.equal(minHeight(after), 24, `${mode}: the slot height stays 24 px after layout measurements`);
+  }
+});
+
 test("docked and popover cards put Options below inside the question scroll", async t => {
   const { h, Card } = fixture(t, sixOptions);
   for (const surface of ["dock", "popover"]) {
