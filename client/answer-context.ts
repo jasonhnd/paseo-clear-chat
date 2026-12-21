@@ -484,6 +484,9 @@ export function noteAssistantMessageTimes(agentId: string, times: readonly { mes
   if (!changed) return;
   pruneAssistantMessageTimes();
   writeAssistantMessageTimes();
+  for (const listener of listeners) {
+    try { listener(); } catch { /* One subscriber must not block the rest. */ }
+  }
 }
 
 /** The conversation that owns one assistant reply message id, or null when unknown. */
