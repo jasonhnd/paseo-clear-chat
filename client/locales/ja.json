@@ -354,7 +354,8 @@
       "notCopied": "コピーできませんでした",
       "noDetails": "このターンに表示できるファイルやコマンドはありません。",
       "tps": "このターン {{tokens}} token · 約 {{tps}} token/秒",
-      "lastTurnTps": "前のターン {{tokens}} token · 約 {{tps}} token/秒"
+      "lastTurnTps": "前のターン {{tokens}} token · 約 {{tps}} token/秒",
+      "lastTurnTpsTitle": "前のターンの速度"
     },
     "receiptSent": "送信済み",
     "receiptPickedUp": "受け取りました · {{time}}",
