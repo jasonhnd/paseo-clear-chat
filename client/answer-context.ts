@@ -389,6 +389,19 @@ export function getTurnTps(agentId: string, at: number): TurnTps | null {
   return turnTpsByAgent.get(agentId)?.get(at) ?? null;
 }
 
+/**
+ * Every stored reading for one conversation, oldest first. Read-only: the web reply-line
+ * prototype pairs these with the mounted conversation rows; nothing here writes a reading.
+ */
+export function listTurnTps(agentId: string): LatestTurnTps[] {
+  loadTurnTps();
+  const stored = turnTpsByAgent.get(agentId);
+  if (!stored) return [];
+  return [...stored.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([at, tps]) => ({ at, tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond }));
+}
+
 function sameFiles(left: readonly TurnFileDetail[], right: readonly TurnFileDetail[]): boolean {
   return left.length === right.length && left.every((file, index) =>
     file.path === right[index]!.path && file.added === right[index]!.added && file.deleted === right[index]!.deleted);
