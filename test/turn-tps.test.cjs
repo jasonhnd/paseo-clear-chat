@@ -35,6 +35,20 @@ test("computeTurnTps 不足 0.05 秒、没有 usage 或没有 token 时返回 nu
   h.unmount(); h.dispose();
 });
 
+test("computeTurnTps 拒绝太稀或比整轮短一大截的流式样本（10909／2927 ms 那条）", () => {
+  const h = createToolHarness("ios", {});
+  const tps = h.load("client/turn-tps.ts");
+  // The real reading stored by 0.22.1.4: 10,909 output tokens over a 2.927 s trailing burst
+  // inside a 166.2 s seven-call Hermes turn.
+  assert.equal(tps.computeTurnTps({ tokens: 10909, durationMs: 2927, stampCount: 12, turnDurationMs: 166200 }), null);
+  assert.equal(tps.computeTurnTps({ tokens: 10909, durationMs: 2927, stampCount: 2 }), null, "two delta timestamps cannot prove a span");
+  assert.equal(tps.computeTurnTps({ tokens: 1200, durationMs: 1000, stampCount: 10, turnDurationMs: 20000 }), null, "under 10% of the turn is a burst");
+  assert.deepEqual(tps.computeTurnTps({ tokens: 1200, durationMs: 30000, stampCount: 16, turnDurationMs: 30500 }), { tokens: 1200, tokensPerSecond: 40 });
+  assert.deepEqual(tps.computeTurnTps({ tokens: 1200, durationMs: 1000, stampCount: 10, turnDurationMs: 2000 }), { tokens: 1200, tokensPerSecond: 1200 });
+  assert.deepEqual(tps.computeTurnTps({ tokens: 1200, durationMs: 700, stampCount: 4, turnDurationMs: 6000 }), { tokens: 1200, tokensPerSecond: 1714 }, "a tool-wait turn above the ratio still reports");
+  h.unmount(); h.dispose();
+});
+
 test("formatTokenCount 用千分位", () => {
   const h = createToolHarness("ios", {});
   const tps = h.load("client/turn-tps.ts");
