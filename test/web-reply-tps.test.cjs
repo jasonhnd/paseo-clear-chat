@@ -6,21 +6,38 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 // data-message-id resolves to its reply instant, and only that instant's reading is used.
 // A running turn, a failed turn or any reply without its own reading shows nothing.
 
-test("each turn's last assistant row is the only anchor", () => {
+const rowInfo = (id, kind, messageId = id) => ({ id, messageId, user: kind === "user", reply: kind === "reply" });
+
+test("a turn anchors on its last reply row that has a reading", () => {
   const h = createToolHarness("ios", {});
   const mod = h.load("client/web-reply-tps.ts");
-  const row = (id, kind, messageId = id) => ({ id, messageId, user: kind === "user", reply: kind === "reply" });
   const rows = [
-    row("r0", "other"),
-    row("r1", "reply", "m1a"),
-    row("r2", "reply", "m1b"), // last assistant block of turn 1
-    row("r3", "user", "u1"),
-    row("r4", "reply", "m2"),
-    row("r5", "other"),
+    rowInfo("r0", "other"),
+    rowInfo("r1", "reply", "m1a"),
+    rowInfo("r2", "reply", "m1b"),
+    rowInfo("r3", "user", "u1"),
+    rowInfo("r4", "reply", "m2"),
+    rowInfo("r5", "other"),
   ];
-  const anchors = mod.turnAnchorRows(rows);
-  assert.deepEqual(anchors.map(a => a.id), ["r2", "r4"]);
-  assert.equal(anchors[0].messageId, "m1b");
+  const turns = mod.turnReplyRows(rows);
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns[0].map(r => r.id), ["r1", "r2"]);
+  assert.deepEqual(turns[1].map(r => r.id), ["r4"]);
+  const reading = { at: 1, tokens: 1800, tokensPerSecond: 478 };
+  const picked = mod.chooseTurnAnchor(turns[0], row => row.messageId === "m1b" ? reading : null);
+  assert.equal(picked.row.id, "r2");
+  assert.deepEqual(picked.reading, reading);
+  h.unmount(); h.dispose();
+});
+
+test("a trailing reply row without a reading (notice or empty) does not hide the reply above it", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const turn = [rowInfo("r1", "reply", "m1"), rowInfo("r2", "reply", "notice-only")];
+  const reading = { at: 1, tokens: 1600, tokensPerSecond: 425 };
+  const picked = mod.chooseTurnAnchor(turn, row => row.messageId === "m1" ? reading : null);
+  assert.equal(picked.row.id, "r1");
+  assert.equal(mod.chooseTurnAnchor(turn, () => null), null);
   h.unmount(); h.dispose();
 });
 
@@ -80,16 +97,65 @@ test("row classification recognizes host testids and known assistant message ids
   assert.equal(native.reply, true);
   assert.equal(native.messageId, "why-1");
   assert.equal(mod.classifyReplyRow(fake({ "data-testid": "user-message" }), "x").user, true);
-  // better-paseo plugin row whose message id is a known assistant reply.
   const pluginReply = fake({ "data-plugin-row": "true", "data-message-id": "why-2" });
   const classified = mod.classifyReplyRow(pluginReply, "x");
   assert.equal(classified.reply, true);
   assert.equal(classified.messageId, "why-2");
-  // Tool, reasoning, subagent or other plugin rows have their own ids: never a reply.
   const pluginTool = fake({ "data-plugin-row": "true", "data-message-id": "tool-9" });
   assert.equal(mod.classifyReplyRow(pluginTool, "x").reply, false);
   const subagentText = fake({ "data-plugin-row": "true", "data-message-id": "subagent-reply-1" });
   assert.equal(mod.classifyReplyRow(subagentText, "x").reply, false);
+  h.unmount(); h.dispose();
+});
+
+test("a plugin row classified before the bridge learns its id is reclassified when the id arrives", () => {
+  const h = createToolHarness("ios", {});
+  const contexts = h.load("client/answer-context.ts");
+  const mod = h.load("client/web-reply-tps.ts");
+  const pluginRow = {
+    getAttribute: key => (key === "data-plugin-row" ? "true" : key === "data-message-id" ? "late-1" : null),
+    querySelector: () => null,
+  };
+  // First classification happens before the feed has recorded the message id.
+  assert.equal(mod.classifyReplyRow(pluginRow, "row-late").reply, false);
+  const signatureBefore = mod.replyRowSignature({ messageId: "late-1", testid: "", pluginRow: "true", knownAgent: null });
+  contexts.noteAssistantMessageTimes("agent-late", [{ messageId: "late-1", at: 2000 }]);
+  contexts.attachTurnTps("agent-late", 2000, { tokens: 1800, tokensPerSecond: 478 });
+  // Once the bridge knows the id, the classifier and the cache signature both change.
+  assert.equal(mod.classifyReplyRow(pluginRow, "row-late").reply, true);
+  const signatureAfter = mod.replyRowSignature({ messageId: "late-1", testid: "", pluginRow: "true", knownAgent: "agent-late" });
+  assert.notEqual(signatureBefore, signatureAfter);
+  assert.equal(contexts.getReplyTps("agent-late", "late-1").tokens, 1800);
+  h.unmount(); h.dispose();
+});
+
+test("the message bridge keeps the same 50/500 caps as the reading table and evicts by instant", () => {
+  const h = createToolHarness("ios", {});
+  const contexts = h.load("client/answer-context.ts");
+  // 60 ids for one agent, inserted newest-first: the oldest instants must be dropped,
+  // not the first inserted.
+  const entries = [];
+  for (let i = 59; i >= 0; i -= 1) entries.push({ messageId: `m-${i}`, at: 10_000 + i });
+  contexts.noteAssistantMessageTimes("agent-cap", entries);
+  assert.equal(contexts.agentIdForAssistantMessage("m-0"), null);
+  assert.equal(contexts.agentIdForAssistantMessage("m-59"), "agent-cap");
+  assert.equal(contexts.agentIdForAssistantMessage("m-10"), "agent-cap");
+  assert.equal(contexts.agentIdForAssistantMessage("m-9"), null);
+  h.unmount(); h.dispose();
+});
+
+test("the message bridge keeps at most 500 entries across conversations", () => {
+  const h = createToolHarness("ios", {});
+  const contexts = h.load("client/answer-context.ts");
+  // 11 conversations x 50 = 550: the 50 oldest instants (all of agent-0) are evicted.
+  for (let a = 0; a < 11; a += 1) {
+    const entries = [];
+    for (let i = 0; i < 50; i += 1) entries.push({ messageId: `a${a}-m${i}`, at: a * 1000 + i });
+    contexts.noteAssistantMessageTimes(`agent-${a}`, entries);
+  }
+  assert.equal(contexts.agentIdForAssistantMessage("a0-m49"), null);
+  assert.equal(contexts.agentIdForAssistantMessage("a1-m0"), "agent-1");
+  assert.equal(contexts.agentIdForAssistantMessage("a10-m49"), "agent-10");
   h.unmount(); h.dispose();
 });
 

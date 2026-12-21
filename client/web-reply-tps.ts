@@ -3,9 +3,11 @@
  *
  * The plugin client API has no per-reply slot in the chat timeline, so this file mounts
  * only on the web (`Platform.OS === "web"`) and follows each conversation's DOM with a
- * MutationObserver. For every turn it finds the turn's last assistant row and draws a
- * read-only line on that reply's footer row: "本轮 1,800 token · 约 478 token/秒", inside
- * the reply footer better-paseo already draws when one exists, else as a zero-flow overlay.
+ * MutationObserver. For every turn it finds the turn's last assistant row that has a
+ * reading and draws a read-only line on that reply's footer row: "本轮 1,800 token · 约
+ * 478 token/秒", inside the reply footer better-paseo already draws when one exists; without
+ * that footer it adds one in-flow block inside the reply row so the virtual list re-measures
+ * the row height.
  *
  * Readings come from the same per-turn table the answer card, the "This turn" panel and
  * the composer pill read. That table is keyed by the conversation and the reply instant;
@@ -61,23 +63,47 @@ export function classifyReplyRow(element: Element, id: string): ReplyRowInfo {
 }
 
 /**
- * One anchor per turn: the turn's last assistant row. A turn is the rows after a user
- * message up to the next user message (or the end of the mounted rows). Only the anchor
- * carries the line, so a reply split into several blocks gets one line under its last block.
+ * The row cache key. The bridge-owned agent is part of the signature: when a reply message
+ * id is learned after the row was first classified, the signature changes and the cached
+ * `reply: false` is replaced instead of hiding the line for the rest of the row's life.
  */
-export function turnAnchorRows(rows: readonly ReplyRowInfo[]): ReplyRowInfo[] {
-  const anchors: ReplyRowInfo[] = [];
-  let lastReply: ReplyRowInfo | null = null;
+export function replyRowSignature(input: { messageId: string; testid: string; pluginRow: string; knownAgent: string | null }): string {
+  return `${input.messageId}|${input.testid}|${input.pluginRow}|${input.knownAgent ?? ""}`;
+}
+
+/** All reply rows of each turn, in order. A turn is the rows after a user message up to
+ * the next user message (or the end of the mounted rows). */
+export function turnReplyRows(rows: readonly ReplyRowInfo[]): ReplyRowInfo[][] {
+  const turns: ReplyRowInfo[][] = [];
+  let current: ReplyRowInfo[] = [];
   for (const row of rows) {
     if (row.user) {
-      if (lastReply !== null) anchors.push(lastReply);
-      lastReply = null;
+      if (current.length) turns.push(current);
+      current = [];
     } else if (row.reply) {
-      lastReply = row;
+      current.push(row);
     }
   }
-  if (lastReply !== null) anchors.push(lastReply);
-  return anchors;
+  if (current.length) turns.push(current);
+  return turns;
+}
+
+/**
+ * The reply row of one turn that carries the line: the last reply row with a reading, so a
+ * trailing notice or empty row without a reading does not take the turn's reading away
+ * from the reply above it.
+ */
+export function chooseTurnAnchor(
+  turn: readonly ReplyRowInfo[],
+  resolve: (row: ReplyRowInfo) => LatestTurnTps | null,
+): { row: ReplyRowInfo; reading: LatestTurnTps } | null {
+  for (let index = turn.length - 1; index >= 0; index -= 1) {
+    const row = turn[index];
+    if (!row) continue;
+    const reading = resolve(row);
+    if (reading) return { row, reading };
+  }
+  return null;
 }
 
 interface MountedLine {
@@ -125,11 +151,26 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     return !!element && typeof element.closest === "function" && !!element.closest(`[${LINE_ATTRIBUTE}]`);
   };
 
+  // Our own appends and removals of the speed span must not schedule another pass.
+  const isOwnMutation = (record: MutationRecord): boolean => {
+    if (isOwnNode(record.target)) return true;
+    if (record.type !== "childList") return false;
+    const touched = [...record.addedNodes, ...record.removedNodes];
+    return touched.length > 0 && touched.every(node => isOwnNode(node));
+  };
+
+  const touchesChatRoot = (node: Node): boolean => {
+    if (node.nodeType !== 1) return false;
+    const element = node as Element;
+    if (typeof element.matches !== "function") return false;
+    return element.matches(CHAT_SELECTOR) || !!element.querySelector(CHAT_SELECTOR);
+  };
+
   const watchRoot = (root: Element): void => {
     if (rootObservers.has(root)) return;
     const observer = new MutationObserverCtor((records) => {
       for (const record of records) {
-        if (isOwnNode(record.target)) continue;
+        if (isOwnMutation(record)) continue;
         schedule();
         return;
       }
@@ -146,6 +187,11 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
 
   function render(): void {
     const roots = [...doc!.querySelectorAll(CHAT_SELECTOR)];
+    for (const [root, observer] of [...rootObservers]) {
+      if (roots.includes(root)) continue;
+      try { observer.disconnect(); } catch { /* already gone */ }
+      rootObservers.delete(root);
+    }
     if (!roots.length) {
       clearLines();
       return;
@@ -161,7 +207,13 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
           const id = element.getAttribute("data-history-row-id") ?? "";
           if (!id) return [];
           const messageId = element.getAttribute("data-message-id") ?? "";
-          const signature = `${messageId}|${element.getAttribute("data-testid") ?? ""}|${element.getAttribute("data-plugin-row") ?? ""}`;
+          const knownAgent = agentIdForAssistantMessage(messageId);
+          const signature = replyRowSignature({
+            messageId,
+            testid: element.getAttribute("data-testid") ?? "",
+            pluginRow: element.getAttribute("data-plugin-row") ?? "",
+            knownAgent,
+          });
           let cached = rowCache.get(id);
           if (!cached || cached.signature !== signature) {
             cached = { signature, info: classifyReplyRow(element, id) };
@@ -180,13 +232,14 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       }
       if (!agentId) continue;
       const byId = new Map(rows.map(row => [row.info.id, row.element]));
-      for (const anchor of turnAnchorRows(rows.map(row => row.info))) {
-        const element = byId.get(anchor.id);
+      for (const turn of turnReplyRows(rows.map(row => row.info))) {
+        const picked = chooseTurnAnchor(turn, row => (
+          agentIdForAssistantMessage(row.messageId) === agentId ? getReplyTps(agentId, row.messageId) : null
+        ));
+        if (!picked) continue;
+        const element = byId.get(picked.row.id);
         if (!element) continue;
-        if (agentIdForAssistantMessage(anchor.messageId) !== agentId) continue;
-        const reading = getReplyTps(agentId, anchor.messageId);
-        if (!reading) continue;
-        wanted.set(anchor.id, { row: element, footer: element.querySelector('[data-testid="footer-toolbar"]'), reading });
+        wanted.set(picked.row.id, { row: element, footer: element.querySelector('[data-testid="footer-toolbar"]'), reading: picked.reading });
       }
     }
     // Drop cache entries for rows no longer on screen.
@@ -209,11 +262,6 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         element.setAttribute(LINE_ATTRIBUTE, id);
         element.setAttribute("aria-hidden", "true");
         element.setAttribute("data-paseo-markdown-ignore", "true");
-        // Out of flow in both mounts: never changes the row or footer height at any width.
-        element.style.position = "absolute";
-        element.style.top = "0";
-        element.style.left = "0";
-        element.style.display = "block";
         element.style.pointerEvents = "none";
         element.style.fontSize = "11px";
         element.style.lineHeight = "16px";
@@ -222,7 +270,6 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         element.style.overflow = "hidden";
         element.style.textOverflow = "ellipsis";
         element.style.userSelect = "none";
-        element.style.zIndex = "1";
         line = { element, row, text: "" };
         lines.set(id, line);
       }
@@ -233,39 +280,64 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       }
       if (footer) {
         // Preferred mount: the reply footer better-paseo already draws under the reply.
-        // The span is absolute inside it, so the footer keeps one line at every width.
+        // The span stays out of the footer's flex flow so the footer keeps one 24px line at
+        // every width; it is placed after the existing content and given only the space
+        // that is left, so it never covers a clock or a button.
         if (line.element.parentElement !== footer) footer.appendChild(line.element);
+        line.element.style.position = "absolute";
+        line.element.style.top = "0";
+        line.element.style.left = "0";
+        line.element.style.display = "block";
+        line.element.style.marginTop = "";
+        line.element.style.marginLeft = "";
+        line.element.style.zIndex = "1";
         const box = footer.getBoundingClientRect();
+        let contentRight = box.left;
+        for (const child of [...footer.children]) {
+          if (child === line.element) continue;
+          const childBox = child.getBoundingClientRect();
+          if (childBox.width > 0 && childBox.height > 0 && childBox.right > contentRight) contentRight = childBox.right;
+        }
+        const available = Math.round(box.right - Math.max(box.left + 8, contentRight + 8) - 8);
+        if (available < 30) {
+          line.element.style.display = "none";
+          continue;
+        }
+        line.element.style.maxWidth = `${available}px`;
         const offsetParent = (line.element.offsetParent as HTMLElement | null) ?? footer.parentElement ?? row;
         const origin = offsetParent.getBoundingClientRect();
-        const maxWidth = Math.max(60, Math.round(box.width * 0.62));
-        line.element.style.maxWidth = `${maxWidth}px`;
-        const width = Math.min(line.element.getBoundingClientRect().width || maxWidth, maxWidth);
+        const width = Math.min(line.element.getBoundingClientRect().width || available, available);
         const left = Math.round(box.right - origin.left - width - 8);
         const top = Math.round(box.top - origin.top + (box.height - 16) / 2);
         line.element.style.transform = `translate(${left}px, ${top}px)`;
         continue;
       }
-      // Fallback without better-paseo: a zero-flow overlay just below the row.
-      const parent = row.parentElement;
-      if (!parent) continue;
-      if (line.element.parentElement !== parent) parent.appendChild(line.element);
-      const box = row.getBoundingClientRect();
-      const offsetParent = (line.element.offsetParent as HTMLElement | null) ?? parent;
-      const origin = offsetParent.getBoundingClientRect();
-      line.element.style.maxWidth = `${Math.max(60, Math.round(box.width - 24))}px`;
-      const left = Math.round(box.left - origin.left + 12);
-      const top = Math.round(box.bottom - origin.top + 2);
-      line.element.style.transform = `translate(${left}px, ${top}px)`;
+      // Fallback without better-paseo: a normal block inside the reply row, so the host's
+      // virtual list re-measures the row height and the next message moves down instead of
+      // being covered.
+      if (line.element.parentElement !== row) row.appendChild(line.element);
+      line.element.style.position = "static";
+      line.element.style.top = "";
+      line.element.style.left = "";
+      line.element.style.display = "block";
+      line.element.style.marginTop = "2px";
+      line.element.style.marginLeft = "0";
+      line.element.style.maxWidth = "100%";
+      line.element.style.transform = "";
+      line.element.style.zIndex = "";
     }
   }
 
-  // A new pane can bring a new chat root; structural mutations on the document find it.
+  // A new pane can bring a new chat root; only a structural change that touches a chat
+  // root schedules a pass.
   const discovery = new MutationObserverCtor((records) => {
     for (const record of records) {
-      if (isOwnNode(record.target)) continue;
-      schedule();
-      return;
+      if (isOwnMutation(record) || record.type !== "childList") continue;
+      for (const node of [...record.addedNodes, ...record.removedNodes]) {
+        if (!touchesChatRoot(node)) continue;
+        schedule();
+        return;
+      }
     }
   });
   discovery.observe(doc.documentElement ?? doc.body, { childList: true, subtree: true });

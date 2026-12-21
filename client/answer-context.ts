@@ -408,8 +408,10 @@ export function listTurnTps(agentId: string): LatestTurnTps[] {
  * the reply instant, so the feed records this bridge as it publishes timeline entries.
  */
 const assistantMessageTimes = new Map<string, Map<string, number>>();
-const MESSAGE_TIMES_PER_AGENT = 200;
-const MESSAGE_TIMES_TOTAL = 1000;
+// Same caps as the reading table: the bridge is persisted beside it, so it must not take
+// more room than the readings it serves.
+const MESSAGE_TIMES_PER_AGENT = 50;
+const MESSAGE_TIMES_TOTAL = 500;
 const MESSAGE_TIMES_STORAGE_KEY = "paseo/clear-chat/reply-tps-map/v1";
 let assistantMessageTimesLoaded = false;
 
@@ -449,7 +451,8 @@ function writeAssistantMessageTimes(): void {
 function pruneAssistantMessageTimes(): void {
   for (const [agentId, stored] of assistantMessageTimes) {
     if (stored.size > MESSAGE_TIMES_PER_AGENT) {
-      for (const messageId of [...stored.keys()].slice(0, stored.size - MESSAGE_TIMES_PER_AGENT)) stored.delete(messageId);
+      const byAt = [...stored.entries()].sort((left, right) => left[1] - right[1]);
+      for (const [messageId] of byAt.slice(0, stored.size - MESSAGE_TIMES_PER_AGENT)) stored.delete(messageId);
     }
     if (stored.size === 0) assistantMessageTimes.delete(agentId);
   }
