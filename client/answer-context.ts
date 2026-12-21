@@ -17,10 +17,12 @@ import type { TurnTps } from "./turn-tps";
  *    a non-empty `filePath`; nothing else counts), and the first non-empty line of a
  *    `plan` detail. A turn with no tool calls has no second line.
  *
- * The same scan feeds the read-only "This turn" panel: up to 12 changed files with
+ * The same scan feeds the read-only "This turn" panel: up to 200 changed files with
  * `+n −m` only when an edit's `unifiedDiff` proves both counts, the distinct `read` file
- * count, up to 8 shell commands (first line only, with the host's exit code), and the plan
- * line. A diff body and a command output are never kept.
+ * count, up to 100 shell commands (first line only, with the host's exit code), and the plan
+ * line. The panel lists the first 12 files and 8 commands, expands the rest on demand, and
+ * marks anything beyond the per-context caps as a remainder. A diff body and a command
+ * output are never kept.
  *
  * A turn starts at a human user message. Entries before the first human user message in the
  * page belong to a turn whose start the page does not carry (the pill reads only the tail
@@ -62,15 +64,15 @@ export interface CardTurnContext {
   files: number | null;
   /** First non-empty line of a plan detail in this turn, or null. */
   plan: string | null;
-  /** Up to 12 changed files, in the order they first appeared. */
+  /** Up to 200 changed files, in the order they first appeared. */
   fileDetails: TurnFileDetail[];
-  /** Changed files beyond the 12 kept above. */
+  /** Changed files beyond the 200 kept above. */
   moreFiles: number;
   /** Distinct files a `read` detail named; kept out of the changed-file list. */
   readFiles: number;
-  /** Up to 8 shell commands, first line only, with the host's exit code. */
+  /** Up to 100 shell commands, first line only, with the host's exit code. */
   commands: TurnCommandDetail[];
-  /** Shell commands beyond the 8 kept above. */
+  /** Shell commands beyond the 100 kept above. */
   moreCommands: number;
   /** True output tokens and speed of this turn, once the feed recorded its turn end. */
   tps?: TurnTps;
@@ -131,10 +133,18 @@ export function contextEntryFromTimeline(entry: TimelineContextEntry): ContextEn
 export const ASKED_PREVIEW_CHARS = 120;
 /** Longest asked text kept for the expandable line, in code points. */
 export const ASKED_MAX_CHARS = 4_000;
-/** Changed-file rows one context keeps; the rest become a count. */
-export const TURN_FILE_LIMIT = 12;
-/** Command rows one context keeps; the rest become a count. */
-export const TURN_COMMAND_LIMIT = 8;
+/** Changed-file rows the panel lists before the reader expands the rest. */
+export const TURN_FILE_PREVIEW = 12;
+/** Command rows the panel lists before the reader expands the rest. */
+export const TURN_COMMAND_PREVIEW = 8;
+/**
+ * Changed-file rows one context keeps; the rest become a remainder count. With the store's
+ * 50-context per-agent cap and 500-context total cap, the larger list stays bounded (worst
+ * case 500 × 200 paths and 100 command lines, never a diff body or a command output).
+ */
+export const TURN_FILE_LIMIT = 200;
+/** Command rows one context keeps; the rest become a remainder count. */
+export const TURN_COMMAND_LIMIT = 100;
 const CONTEXTS_PER_AGENT = 50;
 /** Entries kept across every conversation; the oldest are dropped first. */
 export const CONTEXT_TOTAL_LIMIT = 500;

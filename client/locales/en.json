@@ -346,6 +346,8 @@
       "commands": "{{count}} commands",
       "commandsOne": "1 command",
       "moreCommands": "{{count}} more commands",
+      "truncatedFiles": "{{count}} more not saved",
+      "truncatedCommands": "{{count}} more commands not saved",
       "exit": "exit {{code}}",
       "exitUnknown": "exit —",
       "copy": "Copy summary",

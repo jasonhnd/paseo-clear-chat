@@ -100,7 +100,7 @@ export interface TurnSummaryCopy {
   tps?: (reading: TurnTps) => string;
 }
 
-/** The exact lines the panel shows, with no diff body and no command output. */
+/** The lines of the expanded panel, with no diff body and no command output. */
 export function turnDetailsSummary(context: CardTurnContext, copy: TurnSummaryCopy): string {
   const lines: string[] = [copy.title];
   if (context.tps && copy.tps) lines.push(copy.tps(context.tps));
