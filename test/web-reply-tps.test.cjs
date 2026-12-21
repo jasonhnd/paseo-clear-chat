@@ -2,49 +2,65 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
-// The web reply-line prototype is DOM-only and web-only. These tests pin the matching rule
-// (each turn's last assistant row pairs with one stored reading, from the newest end) and the
-// native no-op promise, without a browser.
+// The web reply-line prototype is DOM-only and web-only. Matching is exact: a row's
+// data-message-id resolves to its reply instant, and only that instant's reading is used.
+// A running turn, a failed turn or any reply without its own reading shows nothing.
 
-test("each turn's last assistant row pairs with one reading from the newest end", () => {
+test("each turn's last assistant row is the only anchor", () => {
   const h = createToolHarness("ios", {});
   const mod = h.load("client/web-reply-tps.ts");
-  const row = (id, kind) => ({ id, user: kind === "user", reply: kind === "reply" });
+  const row = (id, kind, messageId = id) => ({ id, messageId, user: kind === "user", reply: kind === "reply" });
   const rows = [
     row("r0", "other"),
-    row("r1", "reply"),
-    row("r2", "reply"), // last assistant block of turn 1
-    row("r3", "user"),
-    row("r4", "reply"),
+    row("r1", "reply", "m1a"),
+    row("r2", "reply", "m1b"), // last assistant block of turn 1
+    row("r3", "user", "u1"),
+    row("r4", "reply", "m2"),
     row("r5", "other"),
   ];
-  const readings = [
-    { at: 100, tokens: 1800, tokensPerSecond: 478 },
-    { at: 200, tokens: 1600, tokensPerSecond: 425 },
-  ];
-  const paired = mod.pairTurnRowsWithReadings(rows, readings);
-  assert.equal(paired.size, 2);
-  assert.equal(paired.get("r2").tokens, 1800);
-  assert.equal(paired.get("r4").tokens, 1600);
-  assert.equal(paired.has("r1"), false);
+  const anchors = mod.turnAnchorRows(rows);
+  assert.deepEqual(anchors.map(a => a.id), ["r2", "r4"]);
+  assert.equal(anchors[0].messageId, "m1b");
   h.unmount(); h.dispose();
 });
 
-test("a mounted tail with fewer turns keeps the newest readings", () => {
+test("a running turn with no reading shows nothing and older turns keep their own numbers", () => {
   const h = createToolHarness("ios", {});
-  const mod = h.load("client/web-reply-tps.ts");
-  const rows = [
-    { id: "a", user: true, reply: false },
-    { id: "b", user: false, reply: true },
-  ];
-  const readings = [
-    { at: 1, tokens: 100, tokensPerSecond: 10 },
-    { at: 2, tokens: 200, tokensPerSecond: 20 },
-    { at: 3, tokens: 300, tokensPerSecond: 30 },
-  ];
-  const paired = mod.pairTurnRowsWithReadings(rows, readings);
-  assert.equal(paired.size, 1);
-  assert.deepEqual(paired.get("b"), { at: 3, tokens: 300, tokensPerSecond: 30 });
+  const contexts = h.load("client/answer-context.ts");
+  contexts.noteAssistantMessageTimes("agent-a", [
+    { messageId: "why-1", at: 1000 },
+    { messageId: "why-2", at: 4000 }, // latest reply is still running: no reading yet
+  ]);
+  contexts.attachTurnTps("agent-a", 1000, { tokens: 1800, tokensPerSecond: 478 });
+  assert.deepEqual(contexts.getReplyTps("agent-a", "why-1"), { at: 1000, tokens: 1800, tokensPerSecond: 478 });
+  assert.equal(contexts.getReplyTps("agent-a", "why-2"), null);
+  h.unmount(); h.dispose();
+});
+
+test("a missing reading in the middle (failed turn) never borrows a neighbour's reading", () => {
+  const h = createToolHarness("ios", {});
+  const contexts = h.load("client/answer-context.ts");
+  contexts.noteAssistantMessageTimes("agent-b", [
+    { messageId: "m1", at: 1000 },
+    { messageId: "m2-failed", at: 2000 },
+    { messageId: "m3", at: 3000 },
+  ]);
+  contexts.attachTurnTps("agent-b", 1000, { tokens: 1800, tokensPerSecond: 478 });
+  contexts.attachTurnTps("agent-b", 3000, { tokens: 1600, tokensPerSecond: 425 });
+  assert.equal(contexts.getReplyTps("agent-b", "m2-failed"), null);
+  assert.equal(contexts.getReplyTps("agent-b", "m1").tokens, 1800);
+  assert.equal(contexts.getReplyTps("agent-b", "m3").tokens, 1600);
+  h.unmount(); h.dispose();
+});
+
+test("a reply whose instant has no reading, or whose message id is unknown, shows nothing", () => {
+  const h = createToolHarness("ios", {});
+  const contexts = h.load("client/answer-context.ts");
+  contexts.noteAssistantMessageTimes("agent-c", [{ messageId: "m1", at: 1000 }]);
+  contexts.attachTurnTps("agent-c", 9999, { tokens: 1800, tokensPerSecond: 478 }); // different instant
+  assert.equal(contexts.getReplyTps("agent-c", "m1"), null);
+  assert.equal(contexts.getReplyTps("agent-c", "never-seen"), null);
+  assert.equal(contexts.getReplyTps("agent-c", ""), null);
   h.unmount(); h.dispose();
 });
 
@@ -59,10 +75,14 @@ test("row classification recognizes host testids and better-paseo plugin reply r
     },
     innerText: attrs.innerText ?? "",
   });
-  assert.equal(mod.classifyReplyRow(fake({ "data-testid": "assistant-message" }), "x").reply, true);
+  const native = mod.classifyReplyRow(fake({ "data-testid": "assistant-message", "data-message-id": "why-1" }), "row-1");
+  assert.equal(native.reply, true);
+  assert.equal(native.messageId, "why-1");
   assert.equal(mod.classifyReplyRow(fake({ "data-testid": "user-message" }), "x").user, true);
-  const pluginReply = fake({ "data-plugin-row": "true", innerText: "Answer A recorded." });
-  assert.equal(mod.classifyReplyRow(pluginReply, "x").reply, true);
+  const pluginReply = fake({ "data-plugin-row": "true", "data-message-id": "why-2", innerText: "Answer A recorded." });
+  const classified = mod.classifyReplyRow(pluginReply, "x");
+  assert.equal(classified.reply, true);
+  assert.equal(classified.messageId, "why-2");
   const pluginTool = fake({ "data-plugin-row": "true", innerText: "Ran echo hi" }, { '[data-testid^="tool-call"]': {} });
   assert.equal(mod.classifyReplyRow(pluginTool, "x").reply, false);
   const pluginReplyWithFooter = fake({ "data-plugin-row": "true", innerText: "Answer A recorded. 15:50" });
@@ -99,4 +119,35 @@ test("listTurnTps returns stored readings oldest first", () => {
   assert.equal(list[1].tokens, 1600);
   assert.deepEqual(contexts.listTurnTps("other-agent"), []);
   h.unmount(); h.dispose();
+});
+
+test("the answer feed records assistant message ids against their reply instants", async t => {
+  const BASE = Date.parse("2026-12-20T12:00:00.000Z");
+  const iso = ms => new Date(BASE + ms).toISOString();
+  const entries = [
+    { provider: "mock", item: { type: "user_message", text: "Go", messageId: "u1" }, timestamp: iso(100), seqStart: 100, seqEnd: 100, sourceSeqRanges: [{ startSeq: 100, endSeq: 100 }], collapsed: [] },
+    { provider: "mock", item: { type: "assistant_message", text: "Hi", messageId: "a1" }, timestamp: iso(500), seqStart: 200, seqEnd: 200, sourceSeqRanges: [{ startSeq: 200, endSeq: 200 }], collapsed: [] },
+  ];
+  const h = createToolHarness("web", {});
+  t.after(() => { h.unmount(); h.dispose(); });
+  const feed = h.load("client/answer-feed.ts");
+  const contexts = h.load("client/answer-context.ts");
+  const handle = {
+    async refresh() { return { agent: { id: "a", activeTurn: null } }; },
+    timeline: {
+      async refetch() {
+        return { requestId: "r", agentId: "a", agent: null, direction: "tail", projection: "projected", epoch: "e1", reset: false, staleCursor: false, gap: false, window: { minSeq: 0, maxSeq: 1000, nextSeq: 1001 }, startCursor: null, endCursor: { epoch: "e1", seq: 1000 }, hasOlder: false, hasNewer: false, entries, error: null };
+      },
+      subscribe() { return Object.assign(() => {}, { ready: Promise.resolve(), async release() {} }); },
+    },
+  };
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: { agents: { ref: () => handle } }, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+  for (let i = 0; i < 8; i += 1) await new Promise(resolve => setImmediate(resolve));
+  // The feed bridged a1 → BASE + 500; only a reading stored at that exact instant resolves.
+  assert.equal(contexts.getReplyTps("a", "a1"), null);
+  contexts.attachTurnTps("a", BASE + 500, { tokens: 1800, tokensPerSecond: 478 });
+  assert.deepEqual(contexts.getReplyTps("a", "a1"), { at: BASE + 500, tokens: 1800, tokensPerSecond: 478 });
+  assert.equal(contexts.getReplyTps("a", "a2"), null);
 });

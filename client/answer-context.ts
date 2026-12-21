@@ -402,6 +402,41 @@ export function listTurnTps(agentId: string): LatestTurnTps[] {
     .map(([at, tps]) => ({ at, tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond }));
 }
 
+/**
+ * Assistant reply message id → reply instant (epoch ms), per conversation. The timeline
+ * row's `data-message-id` is the assistant item's message id; the reading table is keyed by
+ * the reply instant, so the feed records this bridge as it publishes timeline entries.
+ */
+const assistantMessageTimes = new Map<string, Map<string, number>>();
+const MESSAGE_TIMES_PER_AGENT = 200;
+
+/** Records the reply instant for assistant reply message ids of one conversation. */
+export function noteAssistantMessageTimes(agentId: string, times: readonly { messageId: string; at: number }[]): void {
+  if (!times.length) return;
+  let stored = assistantMessageTimes.get(agentId);
+  if (!stored) assistantMessageTimes.set(agentId, stored = new Map());
+  for (const { messageId, at } of times) {
+    if (!messageId || !Number.isFinite(at)) continue;
+    stored.set(messageId, at);
+  }
+  if (stored.size > MESSAGE_TIMES_PER_AGENT) {
+    for (const key of [...stored.keys()].slice(0, stored.size - MESSAGE_TIMES_PER_AGENT)) stored.delete(key);
+  }
+}
+
+/**
+ * The reading for one assistant reply message, or null when this reply has no reading:
+ * a running turn, a failed or canceled turn, a reply whose instant is unknown, or a reply
+ * the feed never saw. Null hides the line instead of borrowing another turn's reading.
+ */
+export function getReplyTps(agentId: string, messageId: string): LatestTurnTps | null {
+  if (!messageId) return null;
+  const at = assistantMessageTimes.get(agentId)?.get(messageId);
+  if (at === undefined) return null;
+  const reading = getTurnTps(agentId, at);
+  return reading ? { at, tokens: reading.tokens, tokensPerSecond: reading.tokensPerSecond } : null;
+}
+
 function sameFiles(left: readonly TurnFileDetail[], right: readonly TurnFileDetail[]): boolean {
   return left.length === right.length && left.every((file, index) =>
     file.path === right[index]!.path && file.added === right[index]!.added && file.deleted === right[index]!.deleted);

@@ -2,7 +2,7 @@ import { useCallback, useSyncExternalStore } from "react";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
-import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
+import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, noteAssistantMessageTimes, publishCardContexts } from "./answer-context";
 import { computeTurnTps, reportsCumulativeUsage } from "./turn-tps";
 import {
   hasNewerAnswerCard,
@@ -145,6 +145,7 @@ function publishEntries(agentId: string, entries: readonly TimelineEntry[], stre
   const ordered = [...entries].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.seqStart - b.seqStart);
   // Publish the context first, so a card that appears on this pass already has its lines.
   publishCardContexts(agentId, buildCardContexts(ordered.map(contextEntryFromTimeline)));
+  const assistantTimes: { messageId: string; at: number }[] = [];
   for (const entry of ordered) {
     const at = Date.parse(entry.timestamp);
     const item = entry.item;
@@ -155,11 +156,15 @@ function publishEntries(agentId: string, entries: readonly TimelineEntry[], stre
         publishUserMessage(agentId, at, item.text, { seq: entry.seqStart, epoch, ...(messageId ? { messageId } : {}) });
       }
     } else if (item.type === "assistant_message") {
+      // The DOM row carries this message id; bridging it to the reply instant lets the web
+      // reply line find its own reading (or none, while the turn is still running).
+      if (typeof item.messageId === "string" && item.messageId) assistantTimes.push({ messageId: item.messageId, at });
       if (streamingTurnId && entry.turnId === streamingTurnId) continue;
       if (isHostAssistantNotice(item.text)) continue;
       publishAssistantReply(agentId, { at, text: item.text });
     }
   }
+  if (assistantTimes.length) noteAssistantMessageTimes(agentId, assistantTimes);
 }
 
 async function readPages(handle: AgentHandle, full: boolean): Promise<{ entries: TimelineEntry[]; epoch?: string; maxSeq?: number }> {

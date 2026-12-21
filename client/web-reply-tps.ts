@@ -4,18 +4,19 @@
  * The plugin client API has no per-reply slot in the chat timeline, so this file mounts
  * only on the web (`Platform.OS === "web"`) and follows the conversation DOM with a
  * MutationObserver. For every turn it finds the turn's last assistant row and draws a
- * read-only overlay line just below that row: "本轮 1,800 token · 约 478 token/秒".
+ * read-only line below that row: "本轮 1,800 token · 约 478 token/秒", inside the reply
+ * footer better-paseo already draws when one exists, else as a zero-flow overlay.
  *
  * Readings come from the same per-turn table the answer card, the "This turn" panel and
- * the composer pill read (`listTurnTps` in answer-context.ts). The table is keyed by the
- * conversation and the reply instant; the DOM row carries `data-history-row-id` and
- * `data-message-id` but no instant. The mounted turns are therefore paired with the stored
- * readings from the newest end: the newest turn takes the newest reading, the turn before
- * it the reading before that, and so on. Nothing is written to the conversation, the
- * timeline or the host; native platforms do nothing at all.
+ * the composer pill read. That table is keyed by the conversation and the reply instant;
+ * the DOM row carries `data-message-id`, the assistant item's message id, and the feed
+ * records message id → reply instant (`noteAssistantMessageTimes`). Each row therefore
+ * looks up its own reading (`getReplyTps`): a running turn, a failed turn or any reply
+ * without a reading shows nothing rather than borrowing another turn's number. Nothing is
+ * written to the conversation, the timeline or the host; native platforms do nothing.
  */
 import { Platform } from "react-native";
-import { listTurnTps, subscribeCardContexts, type LatestTurnTps } from "./answer-context";
+import { getReplyTps, subscribeCardContexts, type LatestTurnTps } from "./answer-context";
 import { formatTokenCount } from "./turn-tps";
 
 export const WEB_REPLY_TPS_TESTID = "web-reply-tps-line";
@@ -26,6 +27,7 @@ const TAB_PREFIX = "workspace-tab-agent_";
 
 export interface ReplyRowInfo {
   id: string;
+  messageId: string;
   user: boolean;
   reply: boolean;
 }
@@ -43,47 +45,40 @@ export function replyTpsLineText(reading: { tokens: number; tokensPerSecond: num
 /** Whether one mounted conversation row is a user message or an assistant reply. */
 export function classifyReplyRow(element: Element, id: string): ReplyRowInfo {
   const testid = element.getAttribute("data-testid");
+  const messageId = element.getAttribute("data-message-id") ?? "";
   const user = testid === "user-message" || !!element.querySelector('[data-testid="user-message"]');
-  if (user) return { id, user: true, reply: false };
+  if (user) return { id, messageId, user: true, reply: false };
   const reply = testid === "assistant-message" || !!element.querySelector('[data-testid="assistant-message"]');
-  if (reply) return { id, user: false, reply: true };
+  if (reply) return { id, messageId, user: false, reply: true };
   // better-paseo transforms assistant_message into plugin rows; those lose the host testid.
   if (element.getAttribute("data-plugin-row") === "true") {
     const text = (element as HTMLElement).innerText?.trim() ?? "";
     // Its tool / reasoning / todo rows carry their own testids; the reply footer
     // (footer-toolbar) is part of the reply row and must not count as a tool row.
     const toolish = element.querySelector('[data-testid^="tool-call"], [data-testid^="tool-"], [data-testid*="reasoning"], [data-testid^="todo"], [data-testid*="notice"], [data-testid*="permission"]');
-    if (text && !toolish) return { id, user: false, reply: true };
+    if (text && !toolish) return { id, messageId, user: false, reply: true };
   }
-  return { id, user: false, reply: false };
+  return { id, messageId, user: false, reply: false };
 }
 
 /**
- * Pairs each turn's last assistant row with one reading, from the newest end.
- * A turn is the rows after a user message up to the next user message (or the end).
+ * One anchor per turn: the turn's last assistant row. A turn is the rows after a user
+ * message up to the next user message (or the end of the mounted rows). Only the anchor
+ * carries the line, so a reply split into several blocks gets one line under its last block.
  */
-export function pairTurnRowsWithReadings(
-  rows: readonly ReplyRowInfo[],
-  readings: readonly LatestTurnTps[],
-): Map<string, LatestTurnTps> {
-  const anchors: string[] = [];
-  let lastReply: string | null = null;
+export function turnAnchorRows(rows: readonly ReplyRowInfo[]): ReplyRowInfo[] {
+  const anchors: ReplyRowInfo[] = [];
+  let lastReply: ReplyRowInfo | null = null;
   for (const row of rows) {
     if (row.user) {
       if (lastReply !== null) anchors.push(lastReply);
       lastReply = null;
     } else if (row.reply) {
-      lastReply = row.id;
+      lastReply = row;
     }
   }
   if (lastReply !== null) anchors.push(lastReply);
-  const assigned = new Map<string, LatestTurnTps>();
-  for (let k = 1; k <= anchors.length && k <= readings.length; k += 1) {
-    const anchor = anchors[anchors.length - k];
-    const reading = readings[readings.length - k];
-    if (anchor !== undefined && reading !== undefined) assigned.set(anchor, reading);
-  }
-  return assigned;
+  return anchors;
 }
 
 /** The agent whose tab is in front, read from the workspace tab strip. */
@@ -137,7 +132,6 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     const root = doc!.querySelector(CHAT_SELECTOR) ?? doc!.body;
     if (!root) return;
     const agentId = activeAgentId(doc!);
-    const readings = agentId ? listTurnTps(agentId) : [];
     const elements = [...root.querySelectorAll<HTMLElement>(ROW_SELECTOR)]
       .filter(element => element.parentElement?.closest(ROW_SELECTOR) === null);
     const rows = elements.flatMap(element => {
@@ -145,11 +139,12 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       if (!id) return [];
       return [{ element, info: classifyReplyRow(element, id) }];
     });
-    const assigned = pairTurnRowsWithReadings(rows.map(row => row.info), readings);
+    const byId = new Map(rows.map(row => [row.info.id, row.element]));
     const wanted = new Map<string, { row: HTMLElement; reading: LatestTurnTps }>();
-    for (const row of rows) {
-      const reading = assigned.get(row.info.id);
-      if (reading) wanted.set(row.info.id, { row: row.element, reading });
+    for (const anchor of turnAnchorRows(rows.map(row => row.info))) {
+      const reading = agentId ? getReplyTps(agentId, anchor.messageId) : null;
+      const element = byId.get(anchor.id);
+      if (reading && element) wanted.set(anchor.id, { row: element, reading });
     }
     writing = true;
     try {
