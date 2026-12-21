@@ -64,29 +64,32 @@ test("a reply whose instant has no reading, or whose message id is unknown, show
   h.unmount(); h.dispose();
 });
 
-test("row classification recognizes host testids and better-paseo plugin reply rows", () => {
+test("row classification recognizes host testids and known assistant message ids", () => {
   const h = createToolHarness("ios", {});
+  const contexts = h.load("client/answer-context.ts");
   const mod = h.load("client/web-reply-tps.ts");
+  contexts.noteAssistantMessageTimes("agent-a", [{ messageId: "why-2", at: 500 }]);
   const fake = (attrs, inner = {}) => ({
     getAttribute: key => attrs[key] ?? null,
     querySelector: selector => {
       for (const [key, value] of Object.entries(inner)) if (selector === key || selector.includes(key)) return value;
       return null;
     },
-    innerText: attrs.innerText ?? "",
   });
   const native = mod.classifyReplyRow(fake({ "data-testid": "assistant-message", "data-message-id": "why-1" }), "row-1");
   assert.equal(native.reply, true);
   assert.equal(native.messageId, "why-1");
   assert.equal(mod.classifyReplyRow(fake({ "data-testid": "user-message" }), "x").user, true);
-  const pluginReply = fake({ "data-plugin-row": "true", "data-message-id": "why-2", innerText: "Answer A recorded." });
+  // better-paseo plugin row whose message id is a known assistant reply.
+  const pluginReply = fake({ "data-plugin-row": "true", "data-message-id": "why-2" });
   const classified = mod.classifyReplyRow(pluginReply, "x");
   assert.equal(classified.reply, true);
   assert.equal(classified.messageId, "why-2");
-  const pluginTool = fake({ "data-plugin-row": "true", innerText: "Ran echo hi" }, { '[data-testid^="tool-call"]': {} });
+  // Tool, reasoning, subagent or other plugin rows have their own ids: never a reply.
+  const pluginTool = fake({ "data-plugin-row": "true", "data-message-id": "tool-9" });
   assert.equal(mod.classifyReplyRow(pluginTool, "x").reply, false);
-  const pluginReplyWithFooter = fake({ "data-plugin-row": "true", innerText: "Answer A recorded. 15:50" });
-  assert.equal(mod.classifyReplyRow(pluginReplyWithFooter, "x").reply, true);
+  const subagentText = fake({ "data-plugin-row": "true", "data-message-id": "subagent-reply-1" });
+  assert.equal(mod.classifyReplyRow(subagentText, "x").reply, false);
   h.unmount(); h.dispose();
 });
 

@@ -424,6 +424,15 @@ export function noteAssistantMessageTimes(agentId: string, times: readonly { mes
   }
 }
 
+/** The conversation that owns one assistant reply message id, or null when unknown. */
+export function agentIdForAssistantMessage(messageId: string): string | null {
+  if (!messageId) return null;
+  for (const [agentId, stored] of assistantMessageTimes) {
+    if (stored.has(messageId)) return agentId;
+  }
+  return null;
+}
+
 /**
  * The reading for one assistant reply message, or null when this reply has no reading:
  * a running turn, a failed or canceled turn, a reply whose instant is unknown, or a reply
