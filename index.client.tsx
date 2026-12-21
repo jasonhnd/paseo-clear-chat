@@ -42,6 +42,7 @@ import { isAnswerQueueScreenMounted } from "./client/answer-queue-presence";
 import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 import { TurnTpsLine } from "./client/components/turn-tps-line";
+import { TurnTpsFooter } from "./client/components/turn-tps-footer";
 import { TURN_TPS_KIND, TURN_TPS_VERSION, turnTpsDataSchema } from "./shared/turn-tps";
 
 /**
@@ -206,6 +207,11 @@ function registerClient(client: PluginClientContext) {
     : undefined;
 
   const stopUnansweredBadges = registerUnansweredBadges(client);
+  // One read-only line at the bottom of each conversation's chat: the last turn's speed.
+  // Hosts without a chat footer slot keep every other surface.
+  const stopTurnTpsFooter = typeof client.addChatFooterItem === "function"
+    ? client.addChatFooterItem({ id: "turn-tps-footer", Component: TurnTpsFooter })
+    : undefined;
   const answerPill = registerAnswerPill(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client, answerPill.focusedWorkspace);
   const stopAnswerQueue = client.addScreen?.({
@@ -259,6 +265,7 @@ function registerClient(client: PluginClientContext) {
   return async () => {
     stopped = true;
     try { stopTurnTpsRenderer?.(); } catch { /* A host that already dropped the renderer has nothing to remove. */ }
+    try { stopTurnTpsFooter?.(); } catch { /* A host that already dropped the footer has nothing to remove. */ }
     outcomeStream.stop();
     stopNotificationLanguage();
     discardPendingNotificationLanguage();

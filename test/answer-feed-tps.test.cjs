@@ -175,7 +175,7 @@ test("没有流式 delta 也有整轮平均：只要有整轮时间戳和 token"
   assert.deepEqual(agent.contexts.getCardContext("a", BASE + 4000).tps, { tokens: 200, tokensPerSecond: 200 });
 });
 
-test("重订阅后重置基线：下一轮先不显示，再下一轮照常", async t => {
+test("重订阅后用刷新快照当基线：下一轮直接显示，再下一轮照常", async t => {
   const agent = await fixture(t);
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
   const before = agent.state.subscribeCount;
@@ -183,8 +183,10 @@ test("重订阅后重置基线：下一轮先不显示，再下一轮照常", as
   await new Promise(resolve => setTimeout(resolve, 40));
   await settle();
   assert.equal(agent.state.subscribeCount, before + 1, "the feed did not resubscribe");
+  // The resubscription's refresh snapshot carries the session total (100) while idle, so the
+  // next turn is differenced against that snapshot instead of waiting for a turn to establish a baseline.
   await runTurn(agent, { turnId: "t2", startAt: 5000, replyAt: 6000, outputTokens: 200 });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 6000).tps ?? null, null, "a resubscribed feed has no baseline yet");
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 100, tokensPerSecond: 100 });
   await runTurn(agent, { turnId: "t3", startAt: 7000, replyAt: 8000, outputTokens: 250 });
   // 50 tokens over 1001 ms → ≈ 50 tokens/s.
   assert.deepEqual(agent.contexts.getCardContext("a", BASE + 8000).tps, { tokens: 50, tokensPerSecond: 50 });
