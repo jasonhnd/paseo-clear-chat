@@ -73,7 +73,7 @@ function registerServer(server: PluginServerContext) {
   const agentPlacements = new Map<string, UnansweredAgentPlacement>();
   registerHistoryHandlers(server, { archive, ledger: decisions, unansweredAgents: agentPlacements, decisionTurns });
   // Retired timeline writer: kept as a validated no-op so a client from the previous release still loaded gets
-  // `{ appended: false }` instead of an unknown-method error. 0.22.1.5 writes no timeline row.
+  // `{ appended: false }` instead of an unknown-method error. Current releases write no timeline row.
   registerTurnTpsTimeline(server);
   // "Not a decision": the one write over the same archive. Additive, like the reads; a host
   // that refuses the method keeps every other surface and the card simply offers no action.

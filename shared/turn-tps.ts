@@ -35,7 +35,7 @@ export type TurnTpsAppendInput = z.output<typeof turnTpsAppendInputSchema>;
 /**
  * Retired write path. The previous release appended one `turn-tps` row per finished turn so the line
  * would stay in the conversation; plugins that read the raw timeline (such as better-paseo
- * 1.9.0) treat the last row of a turn as the turn boundary. 0.22.1.5 writes no timeline row:
+ * 1.9.0) treat the last row of a turn as the turn boundary. Current releases write no timeline row:
  * the RPC stays registered as a validated no-op, so a still-loaded older client gets a clean
  * `{ appended: false }` instead of an unknown-method error.
  */

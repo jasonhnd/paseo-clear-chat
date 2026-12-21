@@ -6,7 +6,7 @@ type TurnTpsData = z.output<typeof turnTpsDataSchema>;
 
 /**
  * The previous release drew one line under each finished answer from a `turn-tps` timeline row.
- * 0.22.1.5 no longer writes those rows, but rows already stored in a conversation remain.
+ * Later releases no longer write those rows, but rows already stored in a conversation remain.
  * The renderer stays registered and draws nothing, so the host does not fall back to
  * "Plugin timeline item unavailable." for the old rows. Per-turn tokens stay on the answer
  * card and the "this turn" panel, as in earlier releases.
