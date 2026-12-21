@@ -562,6 +562,30 @@ test("a short docked card leaves no Options below slot", async t => {
   assert.equal(link, undefined, "a short docked question renders no link and reserves no height");
 });
 
+test("a docked short card drops the Options below slot after its opening layout settles", async t => {
+  const { h, Card } = fixture(t, twoOptions);
+  const props = { agentId: "a", at: 10, tokens: h.tokens, surface: "dock" };
+  let tree = h.draw({ type: Card, props });
+  const view = viewportCard({ scrollerTestId: "option-question-scroll", rows: { A: [250, 300] } });
+  byId(h, tree, "option-card").props.ref(view.card);
+  await afterFocus();
+  // The dock opens inside a resizing host panel: the first layout read finds the option
+  // below a still-growing question area, so the link and its slot appear.
+  byId(h, tree, "option-question-scroll").props.onLayout({ nativeEvent: { layout: { height: 80 } } });
+  tree = h.draw({ type: Card, props });
+  assert.equal(hidden(byId(h, tree, "option-options-below")), false, "the opening geometry needs the link");
+  // Once the panel settles on a height that shows the whole first option, the short card
+  // must not keep the hidden 24 px slot.
+  view.setRow("A", 40, 90);
+  byId(h, tree, "option-question-scroll").props.onLayout({ nativeEvent: { layout: { height: 200 } } });
+  tree = h.draw({ type: Card, props });
+  assert.equal(byId(h, tree, "option-options-below"), undefined,
+    "the settled short dock leaves no link and no hidden slot");
+  const scroller = byId(h, tree, "option-question-scroll");
+  assert.equal(h.nodes(scroller, node => node.props.testID === "option-options-below").length, 0,
+    "the question scroll starts with the stem, not a placeholder");
+});
+
 test("docked and popover cards put Options below inside the question scroll", async t => {
   const { h, Card } = fixture(t, sixOptions);
   for (const surface of ["dock", "popover"]) {
