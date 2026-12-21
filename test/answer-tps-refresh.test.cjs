@@ -106,13 +106,13 @@ async function fixture(t, options = {}) {
 }
 
 async function runTurn(agent, opts) {
-  const { turnId, startAt, replyAt, outputTokens } = opts;
+  const { turnId, startAt, replyAt, outputTokens, usage } = opts;
   if (outputTokens !== undefined) agent.state.outputTokens = outputTokens;
   agent.state.activeTurn = turnId;
   agent.emit({ type: "turn_started", provider: "mock", turnId }, startAt);
   agent.state.activeTurn = null;
   agent.state.recent = [...agent.state.recent, reply(replyAt, turnId)];
-  agent.emit({ type: "turn_completed", provider: "mock", turnId }, replyAt + 1);
+  agent.emit({ type: "turn_completed", provider: "mock", turnId, ...(usage ? { usage } : {}) }, replyAt + 1);
   await settle();
 }
 
@@ -121,9 +121,9 @@ test("a reload restores the saved reading on the card, the panel and the copy su
   const recent = [user("Go", 100, "t0"), readCall(500, "t1")];
   const agent = await fixture(t, { globals: { localStorage: storage }, recent });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 2000).tps ?? null, null, "the first turn has no baseline");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000) ?? null, null, "the first turn has no baseline");
   await runTurn(agent, { turnId: "t2", startAt: 5000, replyAt: 6000, outputTokens: 1300 });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 1199 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 6000), { tokens: 1200, tokensPerSecond: 1199 });
 
   const saved = JSON.parse(storage.getItem(STORAGE_KEY));
   assert.equal(saved.readings.length, 1, "only the turn with a reading is saved");
@@ -135,8 +135,8 @@ test("a reload restores the saved reading on the card, the panel and the copy su
     recent: [user("Go", 100, "t0"), readCall(500, "t1"), reply(2000, "t1"), reply(6000, "t2")],
   });
   assert.equal(reloaded.state.recent.some(row => row.item.type === "plugin"), false, "the refresh writes no timeline row");
-  assert.equal(reloaded.contexts.getCardContext("a", BASE + 2000).tps ?? null, null, "a turn without a reading stays clean");
-  assert.deepEqual(reloaded.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 1199 },
+  assert.equal(reloaded.contexts.getTurnTps("a", BASE + 2000) ?? null, null, "a turn without a reading stays clean");
+  assert.deepEqual(reloaded.contexts.getTurnTps("a", BASE + 6000), { tokens: 1200, tokensPerSecond: 1199 },
     "the saved reading is attached again by the rebuilt context scan");
   assert.deepEqual(reloaded.contexts.latestTurnTps("a"), { at: BASE + 6000, tokens: 1200, tokensPerSecond: 1199 });
   assert.equal(reloaded.contexts.latestTurnTps("a"), reloaded.contexts.latestTurnTps("a"),
@@ -172,15 +172,51 @@ test("readings loaded from storage are trimmed to the per-agent and total caps",
     recent: [user("Go", 100, "t0"), reply(20000, "t1"), reply(21000, "t2"), reply(60000, "t3"), reply(90000, "t4")],
   });
   // Per-agent cap: 60 -> 50 (oldest 10 dropped), then total cap 510 -> 500 (next 10 oldest dropped).
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 60000).tps, { tokens: 160, tokensPerSecond: 70 });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 21000).tps, { tokens: 121, tokensPerSecond: 31 });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 20000).tps ?? null, null,
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 60000), { tokens: 160, tokensPerSecond: 70 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 21000), { tokens: 121, tokensPerSecond: 31 });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 20000) ?? null, null,
     "readings beyond the caps are dropped on load, not only on write");
   agent.contexts.attachTurnTps("a", BASE + 90000, { tokens: 7, tokensPerSecond: 3 });
   const saved = JSON.parse(storage.getItem(STORAGE_KEY));
   assert.equal(saved.readings.length, 500, "a write after an over-cap load stays within the total cap");
   assert.ok(!saved.readings.some(reading => reading.at === BASE + 21000), "the oldest kept reading is trimmed first");
   assert.ok(saved.readings.some(reading => reading.at === BASE + 90000), "the new reading is saved");
+});
+
+test("a machine-envelope turn with no context block still shows its reading on the card, panel, copy and pill", async t => {
+  const agent = await fixture(t, {
+    recent: [user("【HAF】排队消息：继续", 100, "t0")],
+  });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  const at = BASE + 2000;
+  assert.equal(agent.contexts.getCardContext("a", at), null, "a machine envelope opens no context block");
+  assert.deepEqual(agent.contexts.getTurnTps("a", at), { tokens: 1600, tokensPerSecond: 1598 },
+    "the reading is indexed by reply instant even without a context block");
+  const line = "1,600 tokens this turn · ~1598 tokens/s";
+  const Card = agent.h.load("client/components/option-card.tsx").OptionCard;
+  const props = { agentId: "a", at, tokens: agent.h.tokens };
+  let tree = agent.h.draw({ type: Card, props });
+  assert.equal(byId(agent.h, tree, "option-context"), undefined, "no asked/turn context block appears");
+  assert.equal(agent.h.text(byId(agent.h, tree, "option-context-tps")), line, "the card shows its reading");
+  const turnLine = byId(agent.h, tree, "option-context-turn");
+  assert.ok(turnLine, "a tps-only turn line opens the panel");
+  turnLine.props.onPress();
+  tree = agent.h.draw({ type: Card, props });
+  assert.equal(agent.h.text(byId(agent.h, tree, "option-turn-tps")), line, "the panel shows the same reading");
+  byId(agent.h, tree, "option-turn-copy").props.onPress();
+  await settle();
+  assert.ok(agent.h.copies[0].split("\n").includes(line), "the copy summary carries the same reading");
+
+  const Pill = agent.h.load("client/components/turn-tps-pill.tsx").TurnTpsPill;
+  const pillTree = agent.h.draw({
+    type: Pill,
+    props: {
+      workspaceId: "w1", agentId: "a", openScreen: () => {}, openPopover: () => {},
+      theme: { colors: { foregroundMuted: "#8a8a8a", foreground: "#111111" }, fontSize: { sm: 12, base: 14 } },
+      host: { id: "h", label: "Host" }, layout: { compact: false, platform: "web" },
+    },
+  });
+  assert.equal(agent.h.text(byId(agent.h, pillTree, "turn-tps-pill-line")), "Last turn 1,600 tokens · ~1598 tokens/s");
 });
 
 test("a corrupt saved snapshot is ignored without breaking the page scan", async t => {
@@ -191,7 +227,7 @@ test("a corrupt saved snapshot is ignored without breaking the page scan", async
       globals: { localStorage: storage },
       recent: [user("Go", 100, "t0"), readCall(500, "t1"), reply(2000, "t2")],
     });
-    assert.equal(agent.contexts.getCardContext("a", BASE + 2000).tps ?? null, null);
+    assert.equal(agent.contexts.getTurnTps("a", BASE + 2000) ?? null, null);
     assert.equal(agent.contexts.latestTurnTps("a"), null);
   }
 });
@@ -262,7 +298,64 @@ test("contribute registers one composer pill item and removes it on stop", async
   assert.equal(items.length, 1);
   assert.equal(items[0].id, "turn-tps");
   assert.equal(h.translations.runtime.resolve(items[0].title), "Last turn speed");
-  assert.equal(items[0].Component, h.load("client/components/turn-tps-pill.tsx").TurnTpsPill);
+  assert.equal(typeof items[0].Component, "function");
+  assert.equal(items[0].Component.name, "TurnTpsPillWithFeed", "the item mounts the pill with the shared feed");
   await stop();
   assert.equal(cleaned, 1, "the pill item contribution is cleaned up with the plugin");
+});
+
+test("a visible agent's composer pill item retains one shared tail feed and releases it on unmount", async t => {
+  const h = createToolHarness("web", { locale: "en" });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const contribute = h.load("index.client.tsx").default;
+  const calls = { refresh: 0, refetch: 0, subscribe: 0, stopped: 0 };
+  const handle = {
+    async refresh() {
+      calls.refresh += 1;
+      return { agent: { id: "a", activeTurn: null } };
+    },
+    timeline: {
+      async refetch() {
+        calls.refetch += 1;
+        return {
+          requestId: "r", agentId: "a", agent: null, direction: "tail", projection: "projected",
+          epoch: "e1", reset: false, staleCursor: false, gap: false,
+          window: { minSeq: 0, maxSeq: 10, nextSeq: 11 }, startCursor: null, endCursor: { epoch: "e1", seq: 10 },
+          hasOlder: false, hasNewer: false, error: null, entries: [],
+        };
+      },
+      subscribe() {
+        calls.subscribe += 1;
+        const stop = () => { calls.stopped += 1; };
+        return Object.assign(stop, { ready: Promise.resolve(), async release() { stop(); } });
+      },
+    },
+  };
+  const items = [];
+  const client = {
+    i18n: h.translations.runtime,
+    addSettingsScreen() { return () => {}; },
+    addComposerPillItem(contribution) { items.push(contribution); return () => {}; },
+    rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
+    paseo: { agents: { ref: () => handle, list: async () => ({ entries: [{ agent: { id: "a", workspaceId: "w1" } }] }) } },
+  };
+  const stop = contribute(client);
+  t.after(() => { void stop(); });
+  assert.equal(items.length, 1);
+  const Pill = items[0].Component;
+  const props = {
+    agentId: "a", workspaceId: "w1", openScreen: () => {}, openPopover: () => {},
+    theme: { colors: { foregroundMuted: "#8a8a8a" } }, host: { id: "h", label: "Host" },
+    layout: { compact: false, platform: "web" },
+  };
+  // Two visible surfaces for the same agent share the one ref-counted tail feed, even though
+  // no answer card exists; the feed reads the tail page so a completed turn can publish.
+  h.draw([{ type: Pill, props: { ...props, key: "one" } }, { type: Pill, props: { ...props, key: "two" } }]);
+  await settle();
+  assert.equal(calls.subscribe, 1, "the visible agent gets exactly one timeline subscription");
+  assert.ok(calls.refetch >= 1, "the shared feed reads the tail page");
+  assert.equal(calls.refresh >= 1, true, "the shared feed refreshes its agent snapshot");
+  h.unmount();
+  await settle();
+  assert.equal(calls.stopped, 1, "the shared feed stops when the last surface leaves");
 });

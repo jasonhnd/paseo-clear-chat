@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { publishAnswerMetadata } from "./client/answer-state-events";
 import { answerQueueKeywords, messages } from "./client/messages";
 import { initializeClientTranslations, translate as t } from "./client/translation";
@@ -207,18 +208,27 @@ function registerClient(client: PluginClientContext) {
     : undefined;
 
   const stopUnansweredBadges = registerUnansweredBadges(client);
-  // A small read-only composer pill item above the input with the last turn's speed. This slot mounts
-  // for every visible agent tab and stays outside the chat timeline row stack, so an ordinary
-  // conversation without an answer card shows it too; hosts without the slot keep every
-  // other surface.
+  const answerPill = registerAnswerPill(client);
+  // A small read-only composer pill item above the input with the last turn's speed. This
+  // slot mounts for every visible agent tab and stays outside the chat timeline row stack,
+  // so an ordinary conversation without an answer card shows it too. Mounting it also
+  // retains the shared tail feed for that visible agent, so the reading exists even when
+  // no answer card ever started the feed. Hosts without the slot keep every other surface.
+  const TurnTpsPillWithFeed = (props: Parameters<typeof TurnTpsPill>[0]) => {
+    const { agentId } = props;
+    useEffect(() => {
+      if (!agentId) return;
+      return answerPill.retainFeed(agentId);
+    }, [agentId]);
+    return <TurnTpsPill {...props} />;
+  };
   const stopTurnTpsPill = typeof client.addComposerPillItem === "function"
     ? client.addComposerPillItem({
       id: "turn-tps",
       title: messages.message("answerCard.turnDetails.lastTurnTpsTitle"),
-      Component: TurnTpsPill,
+      Component: TurnTpsPillWithFeed,
     })
     : undefined;
-  const answerPill = registerAnswerPill(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client, answerPill.focusedWorkspace);
   const stopAnswerQueue = client.addScreen?.({
     id: ANSWER_QUEUE_SCREEN_ID,
@@ -363,7 +373,11 @@ function watchNotificationLanguage(client: PluginClientContext): () => void {
  * never draws in another. Hosts without `addComposerPill` (and hosts whose composer surface is
  * not readable) keep every other screen: the pin is the only thing that goes away.
  */
-function registerAnswerPill(client: PluginClientContext): { stop(): void; focusedWorkspace?: FocusedWorkspaceStore } {
+function registerAnswerPill(client: PluginClientContext): {
+  stop(): void;
+  focusedWorkspace?: FocusedWorkspaceStore;
+  retainFeed(agentId: string): () => void;
+} {
   // Both calls go through the client object. Today the host closes over its own install record
   // and never reads `this`, so this is only a cheap guard against a host that does.
   const host = client as unknown as {
@@ -373,7 +387,26 @@ function registerAnswerPill(client: PluginClientContext): { stop(): void; focuse
   if (typeof host.addComposerPill !== "function" || typeof host.composers !== "function") {
     warnOnce("missing-api", "Clear Chat answer pin is unavailable: this host has no composer pill API");
   }
-  if (typeof host.composers !== "function") return { stop() {} };
+  // Taking focus in the side tab can unset the focused composer. The dock, the pill and the
+  // turn-speed composer item keep the same tail feed alive without a duplicate subscription.
+  const feeds = new Map<string, { refs: number; stop(): void }>();
+  const retainFeed = (agentId: string) => {
+    let feed = feeds.get(agentId);
+    if (!feed) {
+      feed = { refs: 0, stop: startAnswerFeed({
+        serverId: "", agentId, client: client.paseo, history: "tail",
+      }).stop };
+      feeds.set(agentId, feed);
+    }
+    feed.refs += 1;
+    const retained = feed;
+    return () => {
+      if (--retained.refs !== 0) return;
+      feeds.delete(agentId);
+      retained.stop();
+    };
+  };
+  if (typeof host.composers !== "function") return { stop() {}, retainFeed };
   const composers = (selector: { focused: true } | { agentId: string }) => host.composers!(selector);
   const addComposerPill = typeof host.addComposerPill === "function"
     ? (input: unknown) => host.addComposerPill!(input)
@@ -580,25 +613,6 @@ function registerAnswerPill(client: PluginClientContext): { stop(): void; focuse
     return forPill ? focus : null;
   };
 
-  // Taking focus in the side tab can unset the focused composer. The dock and the pill
-  // keep the same tail feed alive without opening a duplicate subscription.
-  const feeds = new Map<string, { refs: number; stop(): void }>();
-  const retainFeed = (agentId: string) => {
-    let feed = feeds.get(agentId);
-    if (!feed) {
-      feed = { refs: 0, stop: startAnswerFeed({
-        serverId: "", agentId, client: client.paseo, history: "tail",
-      }).stop };
-      feeds.set(agentId, feed);
-    }
-    feed.refs += 1;
-    const retained = feed;
-    return () => {
-      if (--retained.refs !== 0) return;
-      feeds.delete(agentId);
-      retained.stop();
-    };
-  };
   const dock = addComposerPill ? registerAnswerDock(client, {
     enabled: showAnswerCard,
     isFocused: agentId => {
@@ -789,6 +803,7 @@ function registerAnswerPill(client: PluginClientContext): { stop(): void; focuse
   if (pill) void tick();
 
   return {
+    retainFeed,
     focusedWorkspace: {
       getSnapshot: () => focusedWorkspaceId,
       subscribe(listener) {

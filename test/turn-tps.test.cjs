@@ -93,14 +93,8 @@ test("重新扫描时间线后已算好的读数还在，别的卡不会凭空�
   const f = cardFixture(t, "en");
   f.contexts.attachTurnTps("a", 20, { tokens: 1234, tokensPerSecond: 38 });
   f.contexts.publishCardContexts("a", f.contexts.buildCardContexts(f.entries));
-  const kept = f.contexts.getCardContext("a", 20);
-  assert.deepEqual(kept.tps, { tokens: 1234, tokensPerSecond: 38 });
+  assert.deepEqual(f.contexts.getTurnTps("a", 20), { tokens: 1234, tokensPerSecond: 38 });
   assert.equal(f.h.text(f.one("option-context-tps", f.drawAt())), copyByLocale.en);
-  // A context the scan rebuilt from a page without a reading stays clean.
-  const other = f.contexts.buildCardContexts([
-    { at: 1, type: "user_message", text: "Ship it" },
-    { at: 20, type: "assistant_message", text: questions },
-    { at: 40, type: "assistant_message", text: questions },
-  ]).get(40);
-  assert.equal(other.tps ?? null, null);
+  // A reply the scan rebuilt without a reading stays clean.
+  assert.equal(f.contexts.getTurnTps("a", 40) ?? null, null);
 });

@@ -125,7 +125,7 @@ test("① 对话流不再挂字速行：不上报、不写时间线，答题卡�
   });
   assert.equal(agent.reports.length, 0, "the retired report callback is never called");
   assert.equal(agent.state.recent.some(entry => entry.item.type === "plugin"), false, "no timeline row is written");
-  assert.deepEqual(agent.contexts.getCardContext(AGENT, BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 1199 });
+  assert.deepEqual(agent.contexts.getTurnTps(AGENT, BASE + 6000), { tokens: 1200, tokensPerSecond: 1199 });
 });
 
 test("② long-turn shape: a 166 s turn with 12 text deltas in the last 2.927 s reads the whole-turn average, not a burst speed", async t => {
@@ -138,7 +138,7 @@ test("② long-turn shape: a 166 s turn with 12 text deltas in the last 2.927 s 
     // turn_started 2000, reply+1 = 168201 → 166,201 ms wall clock; 12 deltas span 2.927 s.
     deltas,
   });
-  assert.deepEqual(agent.contexts.getCardContext(AGENT, BASE + 168200).tps, { tokens: 10909, tokensPerSecond: 66 });
+  assert.deepEqual(agent.contexts.getTurnTps(AGENT, BASE + 168200), { tokens: 10909, tokensPerSecond: 66 });
 });
 
 test("③ Hermes 无 usage 的轮不上报也不出数", async t => {
@@ -146,7 +146,7 @@ test("③ Hermes 无 usage 的轮不上报也不出数", async t => {
   await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1250 }, { text: "c", at: 1500 }], replyAt: 2000, outputTokens: 100 });
   await runTurn(agent, { turnId: "t2", startAt: 3000, deltas: [{ text: "a", at: 3000 }, { text: "b", at: 3250 }, { text: "c", at: 3500 }], replyAt: 4000, outputTokens: null });
   assert.equal(agent.reports.length, 0);
-  assert.equal(agent.contexts.getCardContext(AGENT, BASE + 4000).tps ?? null, null);
+  assert.equal(agent.contexts.getTurnTps(AGENT, BASE + 4000) ?? null, null);
 });
 
 test("④ 旧行渲染器返回 null，schema 仍能解析旧 data（tokens／tps）", t => {
@@ -246,7 +246,7 @@ test("⑦ 旧行仍在时间线时也不写新行，答题卡读数仍可读", a
     turnId: "t2", startAt: 5000, deltas: [{ text: "a", at: 5000 }, { text: "b", at: 5300 }, { text: "c", at: 5600 }], replyAt: 6000,
     usage: { outputTokens: 1200 },
   });
-  assert.equal(replayed.contexts.getCardContext(AGENT, BASE + 6000).tps.tokens, 1200, "the card reading is still attached");
+  assert.equal(replayed.contexts.getTurnTps(AGENT, BASE + 6000).tokens, 1200, "the card reading is still attached");
   assert.equal(replayed.reports.length, 0);
   assert.equal(replayed.state.recent.filter(entry => entry.item.type === "plugin").length, 1, "no second plugin row is added");
 });

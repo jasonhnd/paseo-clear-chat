@@ -106,15 +106,15 @@ test("Hermes cumulative totals 1600 -> 3400 -> 5000 yield turns of 1600, 1800 an
   const agent = await fixture(t, { provider: "hermes-test" });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1600, usage: { outputTokens: 1600 } });
   // 1600 tokens over 1000 ms -> 1600 tokens/s.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 1999).tps, { tokens: 1600, tokensPerSecond: 1600 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 1999), { tokens: 1600, tokensPerSecond: 1600 });
 
   await runTurn(agent, { turnId: "t2", startAt: 5000, replyAt: 5499, outputTokens: 3400, usage: { outputTokens: 3400 } });
   // 3400 - 1600 = 1800 tokens over 500 ms -> 3600 tokens/s.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 5499).tps, { tokens: 1800, tokensPerSecond: 3600 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 5499), { tokens: 1800, tokensPerSecond: 3600 });
 
   await runTurn(agent, { turnId: "t3", startAt: 7000, replyAt: 7999, outputTokens: 5000, usage: { outputTokens: 5000 } });
   // 5000 - 3400 = 1600 tokens over 1000 ms -> 1600 tokens/s.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 7999).tps, { tokens: 1600, tokensPerSecond: 1600 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 7999), { tokens: 1600, tokensPerSecond: 1600 });
 });
 
 test("cumulative counter fallback: a smaller total is a rebuilt session, shows nothing, resets baseline", async t => {
@@ -122,14 +122,14 @@ test("cumulative counter fallback: a smaller total is a rebuilt session, shows n
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1600, usage: { outputTokens: 1600 } });
   await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 5000, usage: { outputTokens: 5000 } });
   // 5000 - 1600 = 3400 tokens over 1000 ms.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3999).tps, { tokens: 3400, tokensPerSecond: 3400 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 3999), { tokens: 3400, tokensPerSecond: 3400 });
 
   await runTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 5999, outputTokens: 800, usage: { outputTokens: 800 } });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 5999).tps ?? null, null, "a lower total is a rebuilt session, not a turn reading");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 5999) ?? null, null, "a lower total is a rebuilt session, not a turn reading");
 
   await runTurn(agent, { turnId: "t4", startAt: 7000, replyAt: 7999, outputTokens: 1000, usage: { outputTokens: 1000 } });
   // 1000 - 800 = 200 tokens over 1000 ms.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 7999).tps, { tokens: 200, tokensPerSecond: 200 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 7999), { tokens: 200, tokensPerSecond: 200 });
 });
 
 test("no baseline and not the agent's first turn: shows nothing, then differences the next turn", async t => {
@@ -138,21 +138,21 @@ test("no baseline and not the agent's first turn: shows nothing, then difference
     recent: [entry("user_message", "Earlier", 50, "t0"), entry("assistant_message", one, 60, "t0"), entry("user_message", "Go", 100, "t0")],
   });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 5000, usage: { outputTokens: 5000 } });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 1999).tps ?? null, null, "an earlier reply means the total is not this turn's count");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 1999) ?? null, null, "an earlier reply means the total is not this turn's count");
 
   await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 5300, usage: { outputTokens: 5300 } });
   // Baseline moved to 5000 when t1 ended; 5300 - 5000 = 300 tokens over 1000 ms.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3999).tps, { tokens: 300, tokensPerSecond: 300 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 3999), { tokens: 300, tokensPerSecond: 300 });
 });
 
 test("tail-only history cannot prove a first turn: no baseline reads as no reading", async t => {
   const agent = await fixture(t, { provider: "hermes-test", history: "tail" });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1600, usage: { outputTokens: 1600 } });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 1999).tps ?? null, null, "a partial page cannot claim the first turn");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 1999) ?? null, null, "a partial page cannot claim the first turn");
 
   await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 1900, usage: { outputTokens: 1900 } });
   // 1900 - 1600 = 300 tokens over 1000 ms.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3999).tps, { tokens: 300, tokensPerSecond: 300 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 3999), { tokens: 300, tokensPerSecond: 300 });
 });
 
 test("per-turn providers (Claude, Codex, generic ACP) use the reported value unchanged", async t => {
@@ -160,9 +160,9 @@ test("per-turn providers (Claude, Codex, generic ACP) use the reported value unc
     await t.test(provider, async t2 => {
       const agent = await fixture(t2, { provider });
       await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1600, usage: { outputTokens: 1600 } });
-      assert.deepEqual(agent.contexts.getCardContext("a", BASE + 1999).tps, { tokens: 1600, tokensPerSecond: 1600 });
+      assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 1999), { tokens: 1600, tokensPerSecond: 1600 });
       await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 3400, usage: { outputTokens: 3400 } });
-      assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3999).tps, { tokens: 3400, tokensPerSecond: 3400 }, "a per-turn count must not be differenced");
+      assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 3999), { tokens: 3400, tokensPerSecond: 3400 }, "a per-turn count must not be differenced");
     });
   }
 });
@@ -173,7 +173,7 @@ test("real Hermes shape: cumulative 7324 -> 10909 over 166.2 s yields 3,585 toke
   // Earlier turns accumulated 7,324 tokens; this turn's cumulative total is 10,909.
   await runTurn(agent, { turnId: "t2", startAt: 2000, replyAt: 168199, outputTokens: 10909, usage: { outputTokens: 10909 } });
   // 10,909 - 7,324 = 3,585 tokens over 166.2 s -> 3,585 / 166.2 ~= 21.6 -> 22 tokens/s.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 168199).tps, { tokens: 3585, tokensPerSecond: 22 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 168199), { tokens: 3585, tokensPerSecond: 22 });
 });
 
 test("refresh snapshot baseline: Hermes first turn after a reload differs against lastUsage", async t => {
@@ -184,7 +184,7 @@ test("refresh snapshot baseline: Hermes first turn after a reload differs agains
   });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1900, usage: { outputTokens: 1900 } });
   // The reload snapshot's 1600 is the baseline; 1900 - 1600 = 300 tokens over 1000 ms.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 1999).tps, { tokens: 300, tokensPerSecond: 300 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 1999), { tokens: 300, tokensPerSecond: 300 });
 });
 
 test("refresh snapshot baseline: a lower later total shows nothing and resets the baseline", async t => {
@@ -194,9 +194,9 @@ test("refresh snapshot baseline: a lower later total shows nothing and resets th
     recent: [entry("user_message", "Earlier", 50, "t0"), entry("assistant_message", one, 60, "t0"), entry("user_message", "Go", 100, "t1")],
   });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 800, usage: { outputTokens: 800 } });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 1999).tps ?? null, null, "a lower total than the snapshot is a rebuilt session");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 1999) ?? null, null, "a lower total than the snapshot is a rebuilt session");
   await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 1000, usage: { outputTokens: 1000 } });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3999).tps, { tokens: 200, tokensPerSecond: 200 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 3999), { tokens: 200, tokensPerSecond: 200 });
 });
 
 test("a turn already running at the refresh gives no reading, even as a proven first turn", async t => {
@@ -207,10 +207,10 @@ test("a turn already running at the refresh gives no reading, even as a proven f
     recent: [entry("user_message", "Go", 100, "t1")],
   });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 5300, usage: { outputTokens: 5300 } });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 1999).tps ?? null, null,
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 1999) ?? null, null,
     "the snapshot was taken while this turn was running, so it is not a baseline");
   await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 5600, usage: { outputTokens: 5600 } });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3999).tps, { tokens: 300, tokensPerSecond: 300 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 3999), { tokens: 300, tokensPerSecond: 300 });
 });
 
 test("reportsCumulativeUsage matches Hermes provider ids only", t => {

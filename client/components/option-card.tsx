@@ -13,7 +13,7 @@ import { answerFollowupNotes, resumeAnswerDraft, initializeAnswerState, answered
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLanguageFor, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
-import { previewAsked, TURN_COMMAND_PREVIEW, TURN_FILE_PREVIEW, useCardContext } from "../answer-context";
+import { previewAsked, TURN_COMMAND_PREVIEW, TURN_FILE_PREVIEW, useCardContext, useTurnTps } from "../answer-context";
 import { turnDetailsSummary, turnFileCounts } from "../turn-details";
 import { formatTokenCount } from "../turn-tps";
 import { useLastDecisions } from "../last-decision";
@@ -315,6 +315,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // belongs to the reply and question set that was newest when it opened.
   const latestReplyAt = useLatestAssistantReplyAt(agentId);
   const context = useCardContext(agentId, at);
+  const turnTps = useTurnTps(agentId, at);
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
@@ -436,7 +437,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   if (openQuestionPicker !== null && (!cardVisible || openQuestionPicker !== cardKey)) setOpenQuestionPicker(null);
   // The turn line exists whenever the scan proved at least one fact. This check runs
   // before the card's early return so a card that disappears also closes its panel.
-  const turnLineAvailable = context !== null && (context.toolCalls > 0 || context.files !== null || context.plan !== null);
+  // The turn line exists whenever the scan proved at least one fact, and the panel also
+  // opens for a machine-envelope turn that has a speed reading but no context block.
+  const contextTurnLineAvailable = context !== null && (context.toolCalls > 0 || context.files !== null || context.plan !== null);
+  const turnLineAvailable = contextTurnLineAvailable || (context === null && turnTps !== null);
   const turnOpen = cardVisible && openTurnDetails === cardKey && turnLineAvailable;
   if (openTurnDetails !== null && !turnOpen) {
     setOpenTurnDetails(null);
@@ -1443,12 +1447,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const turnTruncatedCommandsLine = context === null || context.moreCommands === 0
     ? null : t("answerCard.turnDetails.truncatedCommands", { count: context.moreCommands });
   // Per-turn true tokens and speed, once the turn ended; absent when the numbers could not
-  // prove a speed.
-  const turnTpsLine = context?.tps
-    ? t("answerCard.turnDetails.tps", { tokens: formatTokenCount(context.tps.tokens), tps: context.tps.tokensPerSecond })
+  // prove a speed. Read from the turn TPS table, so a machine-envelope turn with no context
+  // block still carries its line on the card, the panel, the copy summary and the pill.
+  const turnTpsLine = turnTps
+    ? t("answerCard.turnDetails.tps", { tokens: formatTokenCount(turnTps.tokens), tps: turnTps.tokensPerSecond })
     : null;
   const copyTurnSummary = () => {
-    if (!context) return;
+    if (!context && !turnTps) return;
     const summary = turnDetailsSummary(context, {
       title: t("answerCard.turnDetails.title"),
       filesHeading: t("answerCard.turnDetails.filesHeading"),
@@ -1459,7 +1464,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       exit: turnExitLabel,
       plan: text => t("answerCard.context.plan", { text }),
       tps: reading => t("answerCard.turnDetails.tps", { tokens: formatTokenCount(reading.tokens), tps: reading.tokensPerSecond }),
-    });
+    }, turnTps);
     void copyText(summary).then(() => setTurnCopyFailed(false)).catch(() => setTurnCopyFailed(true));
   };
   // The reply is always stored on the session; the entry exists only while it has text.
@@ -2249,6 +2254,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       node.focus({ preventScroll: true });
     }, 0);
   };
+  const openTurnDetailsPanel = () => {
+    dismissReplyViewer();
+    if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
+    setOpenQuestionPicker(null);
+    setTurnCopyFailed(false);
+    setTurnFilesExpanded(false);
+    setTurnCommandsExpanded(false);
+    setOpenTurnDetails(cardKey);
+  };
   const onNavigationKey = (inPicker: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
     if (replyOpen || turnOpen || navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
       || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -2528,15 +2542,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             accessibilityRole="button"
             accessibilityState={{ expanded: turnOpen }}
             accessibilityHint={t("answerCard.turnDetails.open")}
-            onPress={() => {
-              dismissReplyViewer();
-              if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
-              setOpenQuestionPicker(null);
-              setTurnCopyFailed(false);
-              setTurnFilesExpanded(false);
-              setTurnCommandsExpanded(false);
-              setOpenTurnDetails(cardKey);
-            }}
+            onPress={openTurnDetailsPanel}
             style={[{ alignSelf: "flex-start" }, focusStyle("option-context-turn")]}
           >
             <Text style={contextLine} numberOfLines={compact ? 1 : 2} ellipsizeMode="tail">{compact ? compactTurnLine : turnLine}</Text>
@@ -2544,6 +2550,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {turnTpsLine ? <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text> : null}
           {replyAvailable ? replyButton : null}
           {decisionLines}
+        </View> : null}
+        {!showContext && turnTpsLine ? <View testID="option-context-standalone" style={{ gap: 2 }}>
+          {context === null ? <Pressable
+            ref={(node: View | null) => { turnEntry.current = node as unknown as HTMLElement | null; }}
+            {...focusProps("option-context-turn")}
+            testID="option-context-turn"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: turnOpen }}
+            accessibilityHint={t("answerCard.turnDetails.open")}
+            onPress={openTurnDetailsPanel}
+            style={[{ alignSelf: "flex-start" }, focusStyle("option-context-turn")]}
+          >
+            <Text style={contextLine}>{t("answerCard.turnDetails.title")}</Text>
+          </Pressable> : null}
+          <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text>
         </View> : null}
         {!showContext && replyAvailable ? <View testID="option-reply-entry">{replyButton}</View> : null}
         {!showContext && (showConversationDecisions || showProjectDecisions) ? <View testID="option-decisions-standalone" style={{ gap: 2 }}>{decisionLines}</View> : null}
@@ -2669,19 +2690,19 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </Modal.Content>
         </Modal> : null}
         {/* Read-only: no answer control, no diff body and no command output. */}
-        {turnOpen && context !== null ? <Modal title={t("answerCard.turnDetails.title")} open={turnOpen} onOpenChange={open => { if (!open) closeTurnDetails(); }}>
+        {turnOpen ? <Modal title={t("answerCard.turnDetails.title")} open={turnOpen} onOpenChange={open => { if (!open) closeTurnDetails(); }}>
           <Modal.Content>
             <View testID="option-turn-details" style={{ gap: 8, width: "100%", alignSelf: "center", ...(replyMaxWidth ? { maxWidth: replyMaxWidth } : {}) }}>
               <ScrollView testID="option-turn-scroll" nestedScrollEnabled style={{ maxHeight: Math.max(160, Math.round(height * 0.5)) }}>
                 <View style={{ gap: 4 }}>
                   {turnTpsLine ? <Text testID="option-turn-tps" style={label}>{turnTpsLine}</Text> : null}
-                  {context.fileDetails.length > 0 ? <Text testID="option-turn-files-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.filesHeading")}</Text> : null}
-                  {context.fileDetails.slice(0, turnFilesExpanded ? context.fileDetails.length : TURN_FILE_PREVIEW).map((file, index) => {
+                  {context && context.fileDetails.length > 0 ? <Text testID="option-turn-files-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.filesHeading")}</Text> : null}
+                  {context ? context.fileDetails.slice(0, turnFilesExpanded ? context.fileDetails.length : TURN_FILE_PREVIEW).map((file, index) => {
                     const counts = turnFileCounts(file);
                     return <Text key={`${index}:${file.path}`} testID={`option-turn-file-${index}`} style={label} numberOfLines={1} ellipsizeMode="tail">
                       {counts ? `${file.path} ${counts}` : file.path}
                     </Text>;
-                  })}
+                  }) : null}
                   {turnMoreFilesLine && !turnFilesExpanded ? <Pressable
                     testID="option-turn-more-files"
                     accessibilityRole="button"
@@ -2692,12 +2713,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                   </Pressable> : null}
                   {turnTruncatedFilesLine ? <Text testID="option-turn-truncated-files" style={muted}>{turnTruncatedFilesLine}</Text> : null}
                   {turnReadFilesLine ? <Text testID="option-turn-read-files" style={muted}>{turnReadFilesLine}</Text> : null}
-                  {context.commands.length > 0 ? <Text testID="option-turn-commands-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.commandsHeading")}</Text> : null}
-                  {context.commands.slice(0, turnCommandsExpanded ? context.commands.length : TURN_COMMAND_PREVIEW).map((command, index) => <Text key={`${index}:${command.command}`} testID={`option-turn-command-${index}`}
+                  {context && context.commands.length > 0 ? <Text testID="option-turn-commands-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.commandsHeading")}</Text> : null}
+                  {context ? context.commands.slice(0, turnCommandsExpanded ? context.commands.length : TURN_COMMAND_PREVIEW).map((command, index) => <Text key={`${index}:${command.command}`} testID={`option-turn-command-${index}`}
                     style={{ ...label, color: command.exitCode !== null && command.exitCode !== 0 ? tokens.danger : tokens.foreground }}
                     numberOfLines={2} ellipsizeMode="tail">
                     {`${command.command} · ${turnExitLabel(command.exitCode)}`}
-                  </Text>)}
+                  </Text>) : null}
                   {turnMoreCommandsLine && !turnCommandsExpanded ? <Pressable
                     testID="option-turn-more-commands"
                     accessibilityRole="button"
@@ -2707,8 +2728,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
                     <Text style={{ ...muted, color: tokens.accent, textDecorationLine: "underline" }}>{turnMoreCommandsLine}</Text>
                   </Pressable> : null}
                   {turnTruncatedCommandsLine ? <Text testID="option-turn-truncated-commands" style={muted}>{turnTruncatedCommandsLine}</Text> : null}
-                  {context.plan ? <Text testID="option-turn-plan" style={label}>{t("answerCard.context.plan", { text: context.plan })}</Text> : null}
-                  {context.fileDetails.length === 0 && context.readFiles === 0 && context.commands.length === 0 && !context.plan
+                  {context?.plan ? <Text testID="option-turn-plan" style={label}>{t("answerCard.context.plan", { text: context.plan })}</Text> : null}
+                  {!context || (context.fileDetails.length === 0 && context.readFiles === 0 && context.commands.length === 0 && !context.plan)
                     ? <Text testID="option-turn-empty" style={muted}>{t("answerCard.turnDetails.noDetails")}</Text> : null}
                 </View>
               </ScrollView>
