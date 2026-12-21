@@ -7,8 +7,8 @@ const { createTsModules } = require("./helpers/ts-modules.cjs");
 // - the feed no longer reports a reading to the plugin server (and keeps the card reading);
 // - the server's `turn-tps.append` RPC is a validated no-op that never touches the timeline;
 // - the `turn-tps/1` renderer stays registered but returns null, while old rows still parse;
-// - a sparse trailing burst like the stored 10,909 token / 3,727 token-per-second row gives
-//   no speed at all.
+// - a Hermes-shaped turn (10,909 output tokens over a 166 s turn with only a 2.9 s trailing
+//   burst of text deltas) reads the whole-turn average (~66 tokens/s), not a burst speed.
 
 const AGENT = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
@@ -124,10 +124,10 @@ test("① 对话流不再挂字速行：不上报、不写时间线，答题卡�
   });
   assert.equal(agent.reports.length, 0, "the retired report callback is never called");
   assert.equal(agent.state.recent.some(entry => entry.item.type === "plugin"), false, "no timeline row is written");
-  assert.deepEqual(agent.contexts.getCardContext(AGENT, BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 2000 });
+  assert.deepEqual(agent.contexts.getCardContext(AGENT, BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 1199 });
 });
 
-test("② 10909 那条真实形状：166 秒的轮只在末尾 2.927 秒吐 12 段文字时不出字速", async t => {
+test("② 10909 那条真实形状：166 秒的轮只在末尾 2.927 秒吐 12 段文字，整轮平均≈66 token/s", async t => {
   const agent = await feedFixture(t);
   await runTurn(agent, { turnId: "t1", startAt: 0, deltas: [{ text: "a", at: 0 }, { text: "b", at: 500 }, { text: "c", at: 1000 }], replyAt: 1500, outputTokens: 100 });
   const deltas = [];
@@ -137,7 +137,7 @@ test("② 10909 那条真实形状：166 秒的轮只在末尾 2.927 秒吐 12 �
     // turn_started 2000, reply+1 = 168201 → 166,201 ms wall clock; 12 deltas span 2.927 s.
     deltas,
   });
-  assert.equal(agent.contexts.getCardContext(AGENT, BASE + 168200).tps ?? null, null, "a trailing 2.9 s burst is not the speed of a 166 s turn");
+  assert.deepEqual(agent.contexts.getCardContext(AGENT, BASE + 168200).tps, { tokens: 10909, tokensPerSecond: 66 });
 });
 
 test("③ Hermes 无 usage 的轮不上报也不出数", async t => {

@@ -3,7 +3,7 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
 import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, publishCardContexts } from "./answer-context";
-import { computeTurnTps, streamingDurationMs } from "./turn-tps";
+import { computeTurnTps } from "./turn-tps";
 import {
   hasNewerAnswerCard,
   isCurrentAnswerReply,
@@ -264,17 +264,13 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // It stays null after a fresh feed or a resubscription until one turn ends, so the first
   // turn is shown only when `turn_completed` carries per-turn usage (Claude/Codex).
   let prevOutputTokens: number | null = null;
-  // Arrival times of the current turn's streaming deltas; cleared at every turn start.
-  let streamStamps: number[] = [];
-  // Wall-clock start of the tracked turn (its `turn_started` timestamp), so a short trailing
-  // burst of text deltas cannot pass for the speed of a long turn.
+  // Wall-clock start of the tracked turn (its `turn_started` timestamp); the whole-turn
+  // average uses the span from here to the terminal event as its denominator.
   let turnStartedAt: number | null = null;
   // Set when a turn ends and consumed by the first refresh requested after it.
   let pendingTurnEnd: {
     completed: boolean;
     usageTokens: number | null;
-    durationMs: number;
-    stampCount: number;
     turnDurationMs: number | null;
   } | null = null;
   let tpsEndStamp = 0;
@@ -285,7 +281,6 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   };
   const resetTurnTps = () => {
     prevOutputTokens = null;
-    streamStamps = [];
     turnStartedAt = null;
     pendingTurnEnd = null;
     tpsEndStamp += 1;
@@ -357,8 +352,6 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         if (outputTokens !== null) prevOutputTokens = outputTokens;
         const reading = computeTurnTps({
           tokens,
-          durationMs: ended.durationMs,
-          stampCount: ended.stampCount,
           turnDurationMs: ended.turnDurationMs,
         });
         const at = reading ? latestAssistantEntryAt(entries, pageTurnId) : null;
@@ -453,8 +446,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         streamingTurnId = event.turnId;
         streamingTurnEnded = false;
         turnStartStamp += 1;
-        // A new turn starts: drop anything the previous turn left in the streaming clock.
-        streamStamps = [];
+        // A new turn starts: remember its wall-clock start and drop the previous turn's end.
         turnStartedAt = timestampOf(message);
         pendingTurnEnd = null;
         tpsEndStamp += 1;
@@ -476,11 +468,8 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       pendingTurnEnd = {
         completed: event.type === "turn_completed",
         usageTokens: typeof completedUsage === "number" && Number.isFinite(completedUsage) ? completedUsage : null,
-        durationMs: streamingDurationMs(streamStamps),
-        stampCount: streamStamps.length,
         turnDurationMs,
       };
-      streamStamps = [];
       turnStartedAt = null;
       tpsEndStamp += 1;
       enqueue(false, binding());
@@ -488,12 +477,6 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     }
     if (event.type === "timeline") {
       const item = event.item;
-      // Only a live turn's text deltas are generation time; each carries its arrival stamp.
-      if (streamingTurnId !== null && !streamingTurnEnded && (item.type === "assistant_message" || item.type === "reasoning")
-        && typeof item.text === "string" && item.text.length > 0) {
-        const at = timestampOf(message);
-        if (at !== null) streamStamps.push(at);
-      }
       if (item.type === "user_message") enqueue(false, binding());
       else if (item.type === "assistant_message" && streamingTurnId === null) enqueue(false, binding());
     }

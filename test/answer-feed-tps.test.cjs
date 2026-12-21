@@ -3,8 +3,8 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
 // 口径 A 的取数：每轮结束时用 handle.refresh() 的 lastUsage.outputTokens（Hermes 是会话累计，
-// 本轮 = 末 − 上轮末；回落视为重建只重置基线）和流式 timeline 增量的时间戳算速度。
-// 没有基线、没有流式时间、不足 0.05 秒或没有 usage 时不显示，不猜。
+// 本轮 = 末 − 上轮末；回落视为重建只重置基线）和整轮墙钟（turn_started → 结束事件）算整轮平均速度。
+// 没有基线、没有 token、没有整轮时长或时长为 0 时不显示，不猜。
 
 const one = "1) Pick?\nA One\nB Two\n\nReply: A";
 const BASE = Date.parse("2026-12-20T12:00:00.000Z");
@@ -80,7 +80,7 @@ async function fixture(t) {
 }
 
 async function runTurn(agent, opts) {
-  const { turnId, startAt, deltas = [], replyAt, outputTokens, usage } = opts;
+  const { turnId, startAt, deltas = [], replyAt, outputTokens, usage, endAt } = opts;
   // `outputTokens: null` means the snapshot carries no output count this turn.
   if (outputTokens !== undefined) agent.state.outputTokens = outputTokens;
   agent.state.activeTurn = turnId;
@@ -90,114 +90,128 @@ async function runTurn(agent, opts) {
   }
   agent.state.activeTurn = null;
   agent.state.recent = [...agent.state.recent, entry("assistant_message", one, replyAt, turnId)];
-  agent.emit({ type: "turn_completed", provider: "mock", turnId, ...(usage ? { usage } : {}) }, replyAt + 1);
+  // `endAt: null` omits the completion timestamp, modelling a host that sends none.
+  const completedAt = endAt === null ? undefined : (endAt ?? replyAt + 1);
+  agent.emit({ type: "turn_completed", provider: "mock", turnId, ...(usage ? { usage } : {}) }, completedAt);
   await settle();
 }
 
-test("首轮没有基线不显示；第二轮用 lastUsage 差分和流式首末差给出读数，下一轮开始后旧卡保留", async t => {
+test("首轮没有基线不显示；第二轮用 lastUsage 差分和整轮时长给出平均速度，下一轮开始后旧卡保留", async t => {
   const agent = await fixture(t);
   // A Hermes-style turn: turn_completed carries no usage; lastUsage is the session total.
-  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "Hel", at: 1100 }, { text: "l", at: 1350 }, { text: "lo", at: 1600 }], replyAt: 2000, outputTokens: 100 });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "Hel", at: 1100 }, { text: "lo", at: 1600 }], replyAt: 2000, outputTokens: 100 });
   assert.equal(agent.contexts.getCardContext("a", BASE + 2000).tps ?? null, null, "first turn has no baseline to subtract");
 
   await runTurn(agent, {
     turnId: "t2", startAt: 5000, replyAt: 6000, outputTokens: 1300,
     deltas: [{ text: "One ", at: 5000 }, { type: "reasoning", text: "think", at: 5300 }, { text: "done", at: 5600 }],
   });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 2000 });
+  // Turn wall clock 5000 → 6001 = 1001 ms; 1200 tokens ÷ 1.001 s ≈ 1199 tokens/s.
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 1199 });
 
   // A new turn starts; the finished card's reading stays readable and no in-progress number shows.
   agent.emit({ type: "turn_started", provider: "mock", turnId: "t3" }, 7000);
   await settle();
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 2000 });
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 1200, tokensPerSecond: 1199 });
   assert.equal(agent.contexts.getCardContext("a", BASE + 6000).tps.tokens, 1200);
 });
 
-test("等工具的大间隙剔除、各段累加", async t => {
+test("整轮平均：工具等待计入整轮时长，不再只算可见文字流", async t => {
   const agent = await fixture(t);
-  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1250 }, { text: "c", at: 1500 }], replyAt: 2000, outputTokens: 100 });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1500 }], replyAt: 2000, outputTokens: 100 });
   await runTurn(agent, {
     turnId: "t2", startAt: 3000, replyAt: 9000, outputTokens: 450,
     deltas: [{ text: "a", at: 3100 }, { text: "b", at: 3500 }, { text: "c", at: 6100 }, { text: "d", at: 6400 }],
   });
-  // Two segments of 400 ms and 300 ms; the 2.6 s wait for a tool is dropped. 350 tokens / 0.7 s = 500.
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 9000).tps, { tokens: 350, tokensPerSecond: 500 });
+  // Whole turn 3000 → 9001 = 6001 ms; 350 tokens ÷ 6.001 s ≈ 58 tokens/s (the 2.6 s tool wait counts).
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 9000).tps, { tokens: 350, tokensPerSecond: 58 });
 });
 
 test("lastUsage 回落视为重建：本轮不显示、只重置基线，下一轮照常", async t => {
   const agent = await fixture(t);
-  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1250 }, { text: "c", at: 1500 }], replyAt: 2000, outputTokens: 100 });
-  await runTurn(agent, { turnId: "t2", startAt: 3000, deltas: [{ text: "a", at: 3000 }, { text: "b", at: 3250 }, { text: "c", at: 3500 }], replyAt: 4000, outputTokens: 50 });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1500 }], replyAt: 2000, outputTokens: 100 });
+  await runTurn(agent, { turnId: "t2", startAt: 3000, deltas: [{ text: "a", at: 3000 }, { text: "b", at: 3500 }], replyAt: 4000, outputTokens: 50 });
   assert.equal(agent.contexts.getCardContext("a", BASE + 4000).tps ?? null, null, "a rebuilt counter is not a turn reading");
-  await runTurn(agent, { turnId: "t3", startAt: 5000, deltas: [{ text: "a", at: 5000 }, { text: "b", at: 5250 }, { text: "c", at: 5500 }], replyAt: 6000, outputTokens: 150 });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 100, tokensPerSecond: 200 });
+  await runTurn(agent, { turnId: "t3", startAt: 5000, deltas: [{ text: "a", at: 5000 }, { text: "b", at: 5500 }], replyAt: 6000, outputTokens: 150 });
+  // 100 tokens over 1001 ms → ≈ 100 tokens/s.
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6000).tps, { tokens: 100, tokensPerSecond: 100 });
 });
 
 test("turn_completed 自带 usage 时直接用每轮真值，第一轮也能显示", async t => {
   const agent = await fixture(t);
   await runTurn(agent, {
-    turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1500 }, { text: "c", at: 2000 }], replyAt: 3000,
+    turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 2000 }], replyAt: 3000,
     usage: { outputTokens: 900 },
   });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3000).tps, { tokens: 900, tokensPerSecond: 900 });
+  // 900 tokens over 2001 ms → ≈ 450 tokens/s (whole-turn average).
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 3000).tps, { tokens: 900, tokensPerSecond: 450 });
 });
 
-test("没有流式时间戳、时长不足 0.05 秒或没有 usage 时不显示", async t => {
+test("只在缺数据时不显示：缺起始时间戳、缺结束时间戳、整轮时长为 0 或没有 usage", async t => {
   const cases = [
-    { name: "no timestamps", deltas: [{ text: "a" }, { text: "b" }, { text: "c" }], outputTokens: 300 },
-    { name: "same timestamp", deltas: [{ text: "a", at: 3000 }, { text: "b", at: 3000 }, { text: "c", at: 3000 }], outputTokens: 300 },
-    { name: "no usage", deltas: [{ text: "a", at: 3000 }, { text: "b", at: 3250 }, { text: "c", at: 3500 }], outputTokens: null },
+    { name: "no start timestamp", startAt: undefined, endAt: undefined, outputTokens: 300 },
+    { name: "no end timestamp", startAt: 3000, endAt: null, outputTokens: 300 },
+    { name: "zero duration", startAt: 4001, endAt: 4001, outputTokens: 300 },
+    { name: "no usage", startAt: 3000, endAt: undefined, outputTokens: null },
   ];
   for (const scenario of cases) {
     await t.test(scenario.name, async t2 => {
       const agent = await fixture(t2);
-      await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1250 }, { text: "c", at: 1500 }], replyAt: 2000, outputTokens: 100 });
+      await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
       // outputTokens: null leaves the lastUsage snapshot without an output count.
       await runTurn(agent, {
-        turnId: "t2", startAt: 3000, deltas: scenario.deltas, replyAt: 4000, outputTokens: scenario.outputTokens,
+        turnId: "t2", startAt: scenario.startAt, endAt: scenario.endAt, replyAt: 4000, outputTokens: scenario.outputTokens,
       });
       assert.equal(agent.contexts.getCardContext("a", BASE + 4000).tps ?? null, null);
     });
   }
 });
 
+test("没有流式 delta 也有整轮平均：只要有整轮时间戳和 token", async t => {
+  const agent = await fixture(t);
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
+  await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, outputTokens: 300 });
+  // No timeline deltas at all; 200 tokens over 1001 ms → ≈ 200 tokens/s.
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 4000).tps, { tokens: 200, tokensPerSecond: 200 });
+});
+
 test("重订阅后重置基线：下一轮先不显示，再下一轮照常", async t => {
   const agent = await fixture(t);
-  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1250 }, { text: "c", at: 1500 }], replyAt: 2000, outputTokens: 100 });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
   const before = agent.state.subscribeCount;
   agent.emit({ type: "error", error: "socket closed" });
   await new Promise(resolve => setTimeout(resolve, 40));
   await settle();
   assert.equal(agent.state.subscribeCount, before + 1, "the feed did not resubscribe");
-  await runTurn(agent, { turnId: "t2", startAt: 5000, deltas: [{ text: "a", at: 5000 }, { text: "b", at: 5250 }, { text: "c", at: 5500 }], replyAt: 6000, outputTokens: 200 });
+  await runTurn(agent, { turnId: "t2", startAt: 5000, replyAt: 6000, outputTokens: 200 });
   assert.equal(agent.contexts.getCardContext("a", BASE + 6000).tps ?? null, null, "a resubscribed feed has no baseline yet");
-  await runTurn(agent, { turnId: "t3", startAt: 7000, deltas: [{ text: "a", at: 7000 }, { text: "b", at: 7250 }, { text: "c", at: 7500 }], replyAt: 8000, outputTokens: 250 });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 8000).tps, { tokens: 50, tokensPerSecond: 100 });
+  await runTurn(agent, { turnId: "t3", startAt: 7000, replyAt: 8000, outputTokens: 250 });
+  // 50 tokens over 1001 ms → ≈ 50 tokens/s.
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 8000).tps, { tokens: 50, tokensPerSecond: 50 });
 });
 
-test("下一轮开始时清空上一轮留下的流式时间，不把两轮拼成一段", async t => {
+test("每轮用自己的整轮时长，不把两轮拼成一段", async t => {
   const agent = await fixture(t);
-  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1250 }, { text: "c", at: 1500 }], replyAt: 2000, outputTokens: 100 });
-  await runTurn(agent, { turnId: "t2", startAt: 3000, deltas: [{ text: "a", at: 3000 }, { text: "b", at: 3500 }, { text: "c", at: 4000 }], replyAt: 4100, outputTokens: 300 });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 4100).tps, { tokens: 200, tokensPerSecond: 200 });
-  // One delta only in the next turn: without a reset the old stamps would give a 6.5 s span.
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
+  await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4100, outputTokens: 300 });
+  // t2 wall 3000 → 4101 = 1101 ms; 200 tokens ÷ 1.101 s ≈ 182 tokens/s.
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 4100).tps, { tokens: 200, tokensPerSecond: 182 });
+  // t3 has one delta only and its own 1601 ms wall clock: 100 tokens ÷ 1.601 s ≈ 62 tokens/s.
   await runTurn(agent, { turnId: "t3", startAt: 5000, deltas: [{ text: "a", at: 6500 }], replyAt: 6600, outputTokens: 400 });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 6600).tps ?? null, null, "previous turn stamps leaked into this turn");
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 4100).tps, { tokens: 200, tokensPerSecond: 200 });
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 6600).tps, { tokens: 100, tokensPerSecond: 62 });
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 4100).tps, { tokens: 200, tokensPerSecond: 182 });
 });
 
-test("真实形状：长轮末尾的短流式突发（10,909 token／2.927 秒）不出假字速，长流式轮给出合理值", async t => {
+test("真实形状：10909 token／166.2 秒整轮≈66 token/s，1600 token／约 3.8 秒≈421 token/s", async t => {
   const agent = await fixture(t);
-  await runTurn(agent, { turnId: "t1", startAt: 1000, deltas: [{ text: "a", at: 1000 }, { text: "b", at: 1250 }, { text: "c", at: 1500 }], replyAt: 2000, outputTokens: 100 });
-  // Hermes-style turn: 7 API calls over ~166 s; only the visible answer arrives as 12 text
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
+  // Hermes-style turn: 7 API calls over 166.2 s; only the visible answer arrives as 12 text
   // deltas in the last 2.927 s. The cumulative counter moved by 10,909.
   const burst = [];
   for (let i = 0; i < 12; i += 1) burst.push({ text: "x", at: 163273 + i * 266 });
-  await runTurn(agent, { turnId: "t2", startAt: 2000, replyAt: 168200, outputTokens: 11009, deltas: burst });
-  assert.equal(agent.contexts.getCardContext("a", BASE + 168200).tps ?? null, null, "a 2.9 s burst is not the speed of a 166 s turn");
-  // A turn that streams continuously for 30 s with 1,200 output tokens reads ~40 token/s.
-  const steady = [];
-  for (let i = 0; i < 16; i += 1) steady.push({ text: "y", at: 300000 + i * 2000 });
-  await runTurn(agent, { turnId: "t3", startAt: 299000, replyAt: 330000, outputTokens: 12209, deltas: steady });
-  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 330000).tps, { tokens: 1200, tokensPerSecond: 40 });
+  await runTurn(agent, { turnId: "t2", startAt: 2000, replyAt: 168199, outputTokens: 11009, deltas: burst });
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 168199).tps, { tokens: 10909, tokensPerSecond: 66 });
+  // A short synthetic turn of 1,600 output tokens over about 3.8 s reads about 421 tokens/s.
+  await runTurn(agent, { turnId: "t3", startAt: 200000, replyAt: 203799, outputTokens: 12609 });
+  assert.deepEqual(agent.contexts.getCardContext("a", BASE + 203799).tps, { tokens: 1600, tokensPerSecond: 421 });
 });
