@@ -103,7 +103,7 @@ async function runTurn(agent, opts) {
 }
 
 test("Hermes cumulative totals 1600 -> 3400 -> 5000 yield turns of 1600, 1800 and 1600", async t => {
-  const agent = await fixture(t, { provider: "hermes-pm-test" });
+  const agent = await fixture(t, { provider: "hermes-test" });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1600, usage: { outputTokens: 1600 } });
   // 1600 tokens over 1000 ms -> 1600 tokens/s.
   assert.deepEqual(agent.contexts.getCardContext("a", BASE + 1999).tps, { tokens: 1600, tokensPerSecond: 1600 });
@@ -118,7 +118,7 @@ test("Hermes cumulative totals 1600 -> 3400 -> 5000 yield turns of 1600, 1800 an
 });
 
 test("cumulative counter fallback: a smaller total is a rebuilt session, shows nothing, resets baseline", async t => {
-  const agent = await fixture(t, { provider: "hermes-pm-test" });
+  const agent = await fixture(t, { provider: "hermes-test" });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1600, usage: { outputTokens: 1600 } });
   await runTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 3999, outputTokens: 5000, usage: { outputTokens: 5000 } });
   // 5000 - 1600 = 3400 tokens over 1000 ms.
@@ -134,7 +134,7 @@ test("cumulative counter fallback: a smaller total is a rebuilt session, shows n
 
 test("no baseline and not the agent's first turn: shows nothing, then differences the next turn", async t => {
   const agent = await fixture(t, {
-    provider: "hermes-pm-test",
+    provider: "hermes-test",
     recent: [entry("user_message", "Earlier", 50, "t0"), entry("assistant_message", one, 60, "t0"), entry("user_message", "Go", 100, "t0")],
   });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 5000, usage: { outputTokens: 5000 } });
@@ -146,7 +146,7 @@ test("no baseline and not the agent's first turn: shows nothing, then difference
 });
 
 test("tail-only history cannot prove a first turn: no baseline reads as no reading", async t => {
-  const agent = await fixture(t, { provider: "hermes-pm-test", history: "tail" });
+  const agent = await fixture(t, { provider: "hermes-test", history: "tail" });
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 1999, outputTokens: 1600, usage: { outputTokens: 1600 } });
   assert.equal(agent.contexts.getCardContext("a", BASE + 1999).tps ?? null, null, "a partial page cannot claim the first turn");
 
@@ -168,7 +168,7 @@ test("per-turn providers (Claude, Codex, generic ACP) use the reported value unc
 });
 
 test("real Hermes shape: cumulative 7324 -> 10909 over 166.2 s yields 3,585 tokens, ~22 tokens/s", async t => {
-  const agent = await fixture(t, { provider: "hermes-pm-test" });
+  const agent = await fixture(t, { provider: "hermes-test" });
   await runTurn(agent, { turnId: "t1", startAt: 0, replyAt: 999, outputTokens: 7324, usage: { outputTokens: 7324 } });
   // Earlier turns accumulated 7,324 tokens; this turn's cumulative total is 10,909.
   await runTurn(agent, { turnId: "t2", startAt: 2000, replyAt: 168199, outputTokens: 10909, usage: { outputTokens: 10909 } });
@@ -180,7 +180,7 @@ test("reportsCumulativeUsage matches Hermes provider ids only", t => {
   const h = createToolHarness("web", {});
   t.after(() => { h.unmount(); h.dispose(); });
   const tps = h.load("client/turn-tps.ts");
-  for (const id of ["hermes", "hermes-pm-osl-opus", "HERMES-PM"]) {
+  for (const id of ["hermes", "hermes-custom", "HERMES-CUSTOM"]) {
     assert.equal(tps.reportsCumulativeUsage(id), true, `${id} reports cumulative usage`);
   }
   for (const id of ["acp", "acp-agent", "acp:custom", "copilot", "cursor", "claude", "codex", "mock", "opencode", "gemini", "", null, undefined]) {

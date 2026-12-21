@@ -34,7 +34,7 @@ export interface TurnTps {
  * Single decision point for that rule. Only Hermes is proven cumulative. Other ACP-family
  * providers (copilot, cursor, kimi, ...) are unverified: differencing a per-turn count would
  * corrupt it, so they keep the per-turn path. `provider` is the id the client sees on stream
- * events and in the agent snapshot (custom Hermes entries look like `hermes-pm-*`); a
+ * events and in the agent snapshot (custom Hermes entries look like `hermes-*`); a
  * custom provider's `extends: acp` configuration is not part of the client payload. Adjust
  * this predicate when the rule is finalized.
  */

@@ -3,7 +3,7 @@ const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 
-// 0.22.1 retires the per-turn timeline row:
+// The per-turn timeline row is retired:
 // - the feed no longer reports a reading to the plugin server (and keeps the card reading);
 // - the server's `turn-tps.append` RPC is a validated no-op that never touches the timeline;
 // - the `turn-tps/1` renderer stays registered but returns null, while old rows still parse;
