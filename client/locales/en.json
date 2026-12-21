@@ -354,7 +354,8 @@
       "notCopied": "Could not copy",
       "noDetails": "No file or command details for this turn.",
       "tps": "{{tokens}} tokens this turn · ~{{tps}} tokens/s",
-      "lastTurnTps": "Last turn {{tokens}} tokens · ~{{tps}} tokens/s"
+      "lastTurnTps": "Last turn {{tokens}} tokens · ~{{tps}} tokens/s",
+      "lastTurnTpsTitle": "Last turn speed"
     },
     "receiptSent": "Sent",
     "receiptPickedUp": "Picked up at {{time}}",

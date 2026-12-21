@@ -42,7 +42,7 @@ import { isAnswerQueueScreenMounted } from "./client/answer-queue-presence";
 import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 import { TurnTpsLine } from "./client/components/turn-tps-line";
-import { TurnTpsFooter } from "./client/components/turn-tps-footer";
+import { TurnTpsPill } from "./client/components/turn-tps-pill";
 import { TURN_TPS_KIND, TURN_TPS_VERSION, turnTpsDataSchema } from "./shared/turn-tps";
 
 /**
@@ -207,10 +207,16 @@ function registerClient(client: PluginClientContext) {
     : undefined;
 
   const stopUnansweredBadges = registerUnansweredBadges(client);
-  // One read-only line at the bottom of each conversation's chat: the last turn's speed.
-  // Hosts without a chat footer slot keep every other surface.
-  const stopTurnTpsFooter = typeof client.addChatFooterItem === "function"
-    ? client.addChatFooterItem({ id: "turn-tps-footer", Component: TurnTpsFooter })
+  // A small read-only composer pill item above the input with the last turn's speed. This slot mounts
+  // for every visible agent tab and stays outside the chat timeline row stack, so an ordinary
+  // conversation without an answer card shows it too; hosts without the slot keep every
+  // other surface.
+  const stopTurnTpsPill = typeof client.addComposerPillItem === "function"
+    ? client.addComposerPillItem({
+      id: "turn-tps",
+      title: messages.message("answerCard.turnDetails.lastTurnTpsTitle"),
+      Component: TurnTpsPill,
+    })
     : undefined;
   const answerPill = registerAnswerPill(client);
   const stopMyMessagesScreen = registerMyMessagesScreen(client, answerPill.focusedWorkspace);
@@ -265,7 +271,7 @@ function registerClient(client: PluginClientContext) {
   return async () => {
     stopped = true;
     try { stopTurnTpsRenderer?.(); } catch { /* A host that already dropped the renderer has nothing to remove. */ }
-    try { stopTurnTpsFooter?.(); } catch { /* A host that already dropped the footer has nothing to remove. */ }
+    try { stopTurnTpsPill?.(); } catch { /* A host that already dropped the pill item has nothing to remove. */ }
     outcomeStream.stop();
     stopNotificationLanguage();
     discardPendingNotificationLanguage();

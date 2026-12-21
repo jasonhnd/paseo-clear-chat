@@ -196,53 +196,56 @@ test("a corrupt saved snapshot is ignored without breaking the page scan", async
   }
 });
 
-const footerCopy = {
+const pillCopy = {
   en: "Last turn 1,600 tokens · ~425 tokens/s",
   "zh-CN": "上一轮 1,600 token · 约 425 token/秒",
   ja: "前のターン 1,600 token · 約 425 token/秒",
 };
 
-test("the chat footer draws the last-turn reading small, grey and non-interactive in all three languages", t => {
+test("the composer pill item draws the last-turn reading small, grey and non-interactive in all three languages", t => {
   for (const locale of ["en", "zh-CN", "ja"]) {
     const h = createToolHarness("web", { locale, agents: { a: { status: "idle" } } });
     t.after(() => { h.unmount(); h.dispose(); });
     const contexts = h.load("client/answer-context.ts");
-    const Footer = h.load("client/components/turn-tps-footer.tsx").TurnTpsFooter;
+    const Pill = h.load("client/components/turn-tps-pill.tsx").TurnTpsPill;
     const props = {
+      workspaceId: "w1",
       agentId: "a",
       openScreen: () => {},
+      openPopover: () => {},
       theme: { colors: { foregroundMuted: "#8a8a8a", foreground: "#111111" }, fontSize: { sm: 12, base: 14 } },
       host: { id: "h", label: "Host" },
       layout: { compact: false, platform: "web" },
     };
-    assert.equal(h.draw({ type: Footer, props }), null, `${locale}: no reading means no footer line`);
+    // A plain conversation: a reply context with no answer card or option session at all.
+    assert.equal(h.draw({ type: Pill, props }), null, `${locale}: no reading means no line`);
     contexts.publishCardContexts("a", contexts.buildCardContexts([
       { at: 1, type: "user_message", text: "Ship it" },
-      { at: 20, type: "assistant_message", text: one },
+      { at: 20, type: "assistant_message", text: "Done." },
     ]));
     contexts.attachTurnTps("a", 20, { tokens: 1600, tokensPerSecond: 425 });
-    const tree = h.draw({ type: Footer, props });
-    const line = byId(h, tree, "turn-tps-footer-line");
-    assert.ok(line, `${locale}: the footer line is missing`);
-    assert.equal(h.text(line), footerCopy[locale]);
+    const tree = h.draw({ type: Pill, props });
+    const line = byId(h, tree, "turn-tps-pill-line");
+    assert.ok(line, `${locale}: the pill line is missing`);
+    assert.equal(h.text(line), pillCopy[locale]);
     assert.equal(line.props.style.color, "#8a8a8a", `${locale}: the line is not muted`);
     assert.ok(line.props.style.fontSize <= 12, `${locale}: the line is not small`);
     assert.equal(h.nodes(tree, node => node.props.accessibilityRole === "button" || typeof node.props.onPress === "function").length, 0,
-      `${locale}: the footer line must not be pressable or focusable`);
+      `${locale}: the line must not be pressable or focusable`);
     // The newest reading wins, and an older reply does not displace it.
     contexts.publishCardContexts("a", contexts.buildCardContexts([
       { at: 1, type: "user_message", text: "Ship it" },
-      { at: 20, type: "assistant_message", text: one },
-      { at: 40, type: "assistant_message", text: one },
+      { at: 20, type: "assistant_message", text: "Done." },
+      { at: 40, type: "assistant_message", text: "Done." },
     ]));
     contexts.attachTurnTps("a", 40, { tokens: 700, tokensPerSecond: 10 });
     contexts.attachTurnTps("a", 20, { tokens: 1600, tokensPerSecond: 425 });
     assert.equal(contexts.latestTurnTps("a").at, 40);
-    assert.match(h.text(h.draw({ type: Footer, props })), /700/);
+    assert.match(h.text(h.draw({ type: Pill, props })), /700/);
   }
 });
 
-test("contribute registers one chat footer item and removes it on stop", async t => {
+test("contribute registers one composer pill item and removes it on stop", async t => {
   const h = createToolHarness("web", { locale: "en" });
   t.after(() => { h.unmount(); h.dispose(); });
   const contribute = h.load("index.client.tsx").default;
@@ -251,14 +254,15 @@ test("contribute registers one chat footer item and removes it on stop", async t
   const client = {
     i18n: h.translations.runtime,
     addSettingsScreen() { return () => {}; },
-    addChatFooterItem(contribution) { items.push(contribution); return () => { cleaned += 1; }; },
+    addComposerPillItem(contribution) { items.push(contribution); return () => { cleaned += 1; }; },
     rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } }),
     paseo: { agents: { ref: () => ({ refresh: async () => null }), list: async () => ({ entries: [] }) } },
   };
   const stop = contribute(client);
   assert.equal(items.length, 1);
-  assert.equal(items[0].id, "turn-tps-footer");
-  assert.equal(items[0].Component, h.load("client/components/turn-tps-footer.tsx").TurnTpsFooter);
+  assert.equal(items[0].id, "turn-tps");
+  assert.equal(h.translations.runtime.resolve(items[0].title), "Last turn speed");
+  assert.equal(items[0].Component, h.load("client/components/turn-tps-pill.tsx").TurnTpsPill);
   await stop();
-  assert.equal(cleaned, 1, "the footer contribution is cleaned up with the plugin");
+  assert.equal(cleaned, 1, "the pill item contribution is cleaned up with the plugin");
 });

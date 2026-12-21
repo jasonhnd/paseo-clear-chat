@@ -354,7 +354,8 @@
       "notCopied": "复制失败",
       "noDetails": "这一轮没有可展开的文件或命令。",
       "tps": "本轮 {{tokens}} token · 约 {{tps}} token/秒",
-      "lastTurnTps": "上一轮 {{tokens}} token · 约 {{tps}} token/秒"
+      "lastTurnTps": "上一轮 {{tokens}} token · 约 {{tps}} token/秒",
+      "lastTurnTpsTitle": "上一轮字速"
     },
     "receiptSent": "已发送",
     "receiptPickedUp": "已接上 · {{time}}",
