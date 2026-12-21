@@ -481,7 +481,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   );
 
   const root = useRef<HTMLElement | null>(null);
-  const measureOptionsBelowRef = useRef<() => void>(() => {});
+  const measureOptionsBelowRef = useRef<(scrolled?: boolean) => void>(() => {});
   const cardMounted = useRef(true);
   useEffect(() => {
     cardMounted.current = true;
@@ -538,8 +538,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The link's state belongs to the open question. `slot` stays false until the first
   // option was actually below the fold: a short question never renders the link or its
   // height, so the stem starts at the top of the card. Once a long question has shown
-  // the link, hiding it keeps the slot so the stem does not jump. Null means this
-  // question has not been measured yet and draws the link as shown.
+  // the link, hiding it keeps the slot so the stem does not jump. The dock opens inside
+  // a resizing host panel, so a hide that follows a later layout measurement there
+  // (without a reader scroll or click) drops the slot: the panel's first read can catch
+  // it still growing and wrongly mark a short question as needing the link. Null means
+  // this question has not been measured yet and draws the link as shown.
   const [optionsBelow, setOptionsBelow] = useState<{ key: string; set: unknown; visible: boolean; slot: boolean } | null>(null);
   const optionsBelowRef = useRef<{ key: string; set: unknown; visible: boolean; slot: boolean } | null>(null);
   // Distinguishes a hide caused by pressing the link from any other hide, so focus goes
@@ -739,7 +742,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // yet fully above the bottom fade of the card's reading area. Missing geometry (no DOM
   // yet, non-web renderers) leaves the previous state, which starts as shown. A read-only
   // card or a surface without its own scroll area hides the link.
-  const measureOptionsBelow = () => {
+  const measureOptionsBelow = (scrolled = false) => {
     const key = optionsBelowKey;
     const set = session?.set ?? null;
     if (Platform.OS !== "web" || !optionsBelowSurface || optionsScrollId === null) {
@@ -765,7 +768,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const wasSlot = sameQuestion ? previous.slot : false;
     const wasAfterClick = afterClickRef.current;
     const nextVisible = needed;
-    const nextSlot = wasSlot || needed || wasAfterClick;
+    const collapseDockLayout = surface === "dock" && !needed && !wasAfterClick && !scrolled;
+    const nextSlot = collapseDockLayout ? false : wasSlot || needed || wasAfterClick;
     afterClickRef.current = false;
     if (sameQuestion && wasVisible === nextVisible && wasSlot === nextSlot) return;
     if (!needed) {
@@ -1209,7 +1213,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     scrollRowIntoView(node);
     const scroller = node.closest?.('[data-testid="option-question-scroll"]') as HTMLElement | null;
     if (scroller) updatePopoverScrollCue(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
-    measureOptionsBelowRef.current();
+    measureOptionsBelowRef.current(true);
   };
   const resetPopoverScroll = () => {
     if (!pinnedBody) return;
@@ -1243,7 +1247,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ...popoverScrollProps,
     onScroll: (event: Parameters<typeof popoverOnScroll>[0]) => {
       popoverOnScroll(event);
-      measureOptionsBelowRef.current();
+      measureOptionsBelowRef.current(true);
     },
     onLayout: (event: Parameters<typeof popoverOnLayout>[0]) => {
       popoverOnLayout(event);
@@ -2800,7 +2804,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       {onDock ? <Pressable testID="option-dock" accessibilityRole="button" onPress={onDock} style={{ alignSelf: "flex-end", justifyContent: "center", minHeight: 36, paddingHorizontal: 12 }}>
         <Text style={{ ...muted, color: tokens.accent }}>{t("answerCard.dockToSide")}</Text>
       </Pressable> : null}
-      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: queue.scrollFloor && queue.scrollFloor > 0 ? queue.scrollFloor : 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled" onScroll={measureOptionsBelowRef.current} scrollEventThrottle={16} onLayout={measureOptionsBelowRef.current} onContentSizeChange={measureOptionsBelowRef.current}>{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
+      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: queue.scrollFloor && queue.scrollFloor > 0 ? queue.scrollFloor : 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled" onScroll={() => measureOptionsBelowRef.current(true)} scrollEventThrottle={16} onLayout={() => measureOptionsBelowRef.current()} onContentSizeChange={() => measureOptionsBelowRef.current()}>{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
       {pinnedBody ? null : savedRepliesRow}
       {postSend?.kind === "change" && followupAvailable && !queued && !holding && !session.sending
         ? <View style={{ alignItems: "flex-start", paddingHorizontal: 12 }}>{cancelFollowup}</View> : null}
