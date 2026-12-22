@@ -400,3 +400,66 @@ test("a reply with only images measures the first visible image", () => {
   assert.deepEqual(mod.replyBodyBox(row, line), { left: 398, right: 600 });
   h.unmount(); h.dispose();
 });
+
+test("a footer arriving 900ms later removes in-flow lines and flips the root state at once", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  // The line waited the full stretch without a footer, so the root is confirmed footerless.
+  assert.deepEqual(
+    mod.decideFooterArrival({ addedFooter: true, rootSeenFooter: false, rootConfirmedAbsent: true }),
+    { removeInFlow: true, seenFooter: true, confirmedAbsent: false, schedule: true },
+  );
+  // A root that had seen a footer, lost it, and confirmed footerless flips the same way.
+  assert.deepEqual(
+    mod.decideFooterArrival({ addedFooter: true, rootSeenFooter: true, rootConfirmedAbsent: true }),
+    { removeInFlow: true, seenFooter: true, confirmedAbsent: false, schedule: true },
+  );
+  h.unmount(); h.dispose();
+});
+
+test("a footer nested inside a newly added container is still detected", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const selector = mod.FOOTER_SELECTOR;
+  assert.equal(mod.nodeAddsFooter({ nodeType: 1, matches: sel => sel === selector, querySelector: () => null }), true);
+  assert.equal(mod.nodeAddsFooter({ nodeType: 1, matches: () => false, querySelector: sel => (sel === selector ? {} : null) }), true);
+  h.unmount(); h.dispose();
+});
+
+test("unrelated added nodes do not flip the root or touch in-flow lines", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  assert.equal(mod.nodeAddsFooter({ nodeType: 1, matches: () => false, querySelector: () => null }), false);
+  assert.equal(mod.nodeAddsFooter({ nodeType: 3, matches: () => true, querySelector: () => ({}) }), false);
+  assert.deepEqual(
+    mod.decideFooterArrival({ addedFooter: false, rootSeenFooter: false, rootConfirmedAbsent: true }),
+    { removeInFlow: false, seenFooter: false, confirmedAbsent: true, schedule: false },
+  );
+  assert.deepEqual(
+    mod.decideFooterArrival({ addedFooter: false, rootSeenFooter: true, rootConfirmedAbsent: false }),
+    { removeInFlow: false, seenFooter: true, confirmedAbsent: false, schedule: false },
+  );
+  h.unmount(); h.dispose();
+});
+
+test("enabling the footer plugin while the page is open flips a confirmed-footerless root", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  // The page ran without the plugin, the root was confirmed footerless and the line is in flow.
+  const decision = mod.decideFooterArrival({ addedFooter: true, rootSeenFooter: false, rootConfirmedAbsent: true });
+  assert.deepEqual(decision, { removeInFlow: true, seenFooter: true, confirmedAbsent: false, schedule: true });
+  // The next check lands the line in the footer instead of keeping it in flow.
+  assert.deepEqual(
+    mod.replyLinePlacement({
+      hasFooter: true,
+      now: 12_000,
+      firstSeenAt: 10_000,
+      rootHasFooter: true,
+      rootSeenFooter: decision.seenFooter,
+      rootConfirmedAbsent: decision.confirmedAbsent,
+      footerGoneAt: null,
+    }),
+    { placement: "footer", waitMs: null },
+  );
+  h.unmount(); h.dispose();
+});

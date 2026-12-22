@@ -159,6 +159,57 @@ function setInlineStyle(
   if (element.style[property] !== value) element.style[property] = value;
 }
 
+export const FOOTER_SELECTOR = '[data-testid="footer-toolbar"]';
+
+/** Whether one added node is, or contains, a reply footer toolbar. */
+export function nodeAddsFooter(node: {
+  nodeType?: number;
+  matches?: (selector: string) => boolean;
+  querySelector?: (selector: string) => unknown;
+} | null | undefined): boolean {
+  if (!node || node.nodeType !== 1) return false;
+  try {
+    if (typeof node.matches === "function" && node.matches(FOOTER_SELECTOR)) return true;
+    if (typeof node.querySelector === "function" && !!node.querySelector(FOOTER_SELECTOR)) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export interface FooterArrivalInput {
+  addedFooter: boolean;
+  rootSeenFooter: boolean;
+  rootConfirmedAbsent: boolean;
+}
+
+export interface FooterArrivalDecision {
+  /** Take the in-flow lines out at once, before the next paint, without the render throttle. */
+  removeInFlow: boolean;
+  seenFooter: boolean;
+  confirmedAbsent: boolean;
+  /** Queue the regular render that mounts the lines in the new footer. */
+  schedule: boolean;
+}
+
+/**
+ * What the chat root's observer does when an added node turns out to be a footer toolbar.
+ * A footer that arrives after the wait (or after the plugin was switched on with the page
+ * open) flips the root back to "has footer" and pulls any in-flow line out of the document
+ * in the same callback, so the footer measures its gap without our block in it.
+ */
+export function decideFooterArrival(input: FooterArrivalInput): FooterArrivalDecision {
+  if (!input.addedFooter) {
+    return {
+      removeInFlow: false,
+      seenFooter: input.rootSeenFooter,
+      confirmedAbsent: input.rootConfirmedAbsent,
+      schedule: false,
+    };
+  }
+  return { removeInFlow: true, seenFooter: true, confirmedAbsent: false, schedule: true };
+}
+
 const TABLE_PART_TAGS = new Set(["TD", "TH", "TR", "TBODY", "THEAD", "TFOOT", "COLGROUP", "COL", "CAPTION"]);
 
 /** A table cell, row, or column box is narrower than the reply column. */
@@ -304,6 +355,7 @@ export function chooseTurnAnchor(
 interface MountedLine {
   element: HTMLElement;
   row: HTMLElement;
+  root: Element;
   text: string;
   /** The row element the footer wait started on; a rebuilt row resets the wait. */
   waitRow: HTMLElement | null;
@@ -397,6 +449,33 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
   const watchRoot = (root: Element): void => {
     if (rootObservers.has(root)) return;
     const observer = new MutationObserverCtor((records) => {
+      let addedFooter = false;
+      for (const record of records) {
+        if (record.type !== "childList" || isOwnMutation(record)) continue;
+        for (const node of record.addedNodes) {
+          if (nodeAddsFooter(node)) {
+            addedFooter = true;
+            break;
+          }
+        }
+        if (addedFooter) break;
+      }
+      const state = rootStates.get(root);
+      const decision = decideFooterArrival({
+        addedFooter,
+        rootSeenFooter: state?.seenFooter ?? false,
+        rootConfirmedAbsent: state?.confirmedAbsent ?? false,
+      });
+      if (decision.removeInFlow) {
+        if (state) {
+          state.seenFooter = decision.seenFooter;
+          state.confirmedAbsent = decision.confirmedAbsent;
+          state.footerGoneAt = null;
+        } else {
+          rootStates.set(root, { seenFooter: decision.seenFooter, confirmedAbsent: decision.confirmedAbsent, footerGoneAt: null });
+        }
+        removeInFlowLines(root);
+      }
       for (const record of records) {
         if (isOwnMutation(record)) continue;
         schedule();
@@ -416,6 +495,15 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     lines.clear();
   }
 
+  /** Take every in-flow line of one root out of the document at once. */
+  function removeInFlowLines(root: Element): void {
+    for (const line of lines.values()) {
+      if (line.root !== root || line.element.parentElement !== line.row) continue;
+      clearWaitTimer(line);
+      line.element.remove();
+    }
+  }
+
   function render(): void {
     const roots = [...doc!.querySelectorAll(CHAT_SELECTOR)];
     for (const [root, observer] of [...rootObservers]) {
@@ -430,7 +518,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     }
     for (const root of roots) watchRoot(root);
     const live = new Set<string>();
-    const wanted = new Map<string, { row: HTMLElement; footer: Element | null; reading: LatestTurnTps; rootState: RootState; rootHasFooter: boolean }>();
+    const wanted = new Map<string, { row: HTMLElement; root: Element; footer: Element | null; reading: LatestTurnTps; rootState: RootState; rootHasFooter: boolean }>();
     const now = Date.now();
 
     for (const root of roots) {
@@ -487,7 +575,8 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         if (!element) continue;
         wanted.set(picked.row.id, {
           row: element,
-          footer: element.querySelector('[data-testid="footer-toolbar"]'),
+          root,
+          footer: element.querySelector(FOOTER_SELECTOR),
           reading: picked.reading,
           rootState,
           rootHasFooter,
@@ -506,7 +595,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         lines.delete(id);
       }
     }
-    for (const [id, { row, footer, reading, rootState, rootHasFooter }] of wanted) {
+    for (const [id, { row, root, footer, reading, rootState, rootHasFooter }] of wanted) {
       const text = replyTpsLineText(reading, options.locale);
       let line = lines.get(id);
       if (!line) {
@@ -523,10 +612,11 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         element.style.overflow = "hidden";
         element.style.textOverflow = "ellipsis";
         element.style.userSelect = "none";
-        line = { element, row, text: "", waitRow: null, waitSince: null, waitTimer: null };
+        line = { element, row, root, text: "", waitRow: null, waitSince: null, waitTimer: null };
         lines.set(id, line);
       }
       line.row = row;
+      line.root = root;
       if (line.text !== text) {
         line.element.textContent = text;
         line.text = text;
