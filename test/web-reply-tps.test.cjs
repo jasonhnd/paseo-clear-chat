@@ -8,6 +8,47 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
 const rowInfo = (id, kind, messageId = id) => ({ id, messageId, user: kind === "user", reply: kind === "reply" });
 
+const makeFakeReplyDom = () => {
+  const doc = {
+    defaultView: {
+      getComputedStyle: el => ({ display: el.display ?? "", visibility: el.visibility ?? "visible" }),
+    },
+    createTreeWalker(root, whatToShow) {
+      const list = [];
+      const matches = node => (whatToShow === 4 ? node.nodeType === 3 : whatToShow === 1 ? node.nodeType === 1 : true);
+      const visit = node => {
+        for (const child of node.childNodes ?? []) {
+          if (matches(child)) list.push(child);
+          if (child.nodeType === 1) visit(child);
+        }
+      };
+      visit(root);
+      let index = 0;
+      return { nextNode: () => list[index++] ?? null };
+    },
+  };
+  const element = (tagName, display, box) => ({
+    nodeType: 1,
+    tagName,
+    display,
+    visibility: "visible",
+    childNodes: [],
+    parentElement: null,
+    closest: () => null,
+    getBoundingClientRect: () => box,
+  });
+  const attach = (parent, child) => {
+    child.parentElement = parent;
+    parent.childNodes.push(child);
+    return child;
+  };
+  const text = (parent, value) => {
+    parent.childNodes.push({ nodeType: 3, textContent: value, parentElement: parent });
+  };
+  const box = (left, right, height = 16) => ({ left, right, width: right - left, height, top: 0, bottom: height });
+  return { doc, element, attach, text, box };
+};
+
 test("a turn anchors on its last reply row that has a reading", () => {
   const h = createToolHarness("ios", {});
   const mod = h.load("client/web-reply-tps.ts");
@@ -280,4 +321,82 @@ test("the answer feed records assistant message ids against their reply instants
   contexts.attachTurnTps("a", BASE + 500, { tokens: 1800, tokensPerSecond: 478 });
   assert.deepEqual(contexts.getReplyTps("a", "a1"), { at: BASE + 500, tokens: 1800, tokensPerSecond: 478 });
   assert.equal(contexts.getReplyTps("a", "a2"), null);
+});
+
+test("the footer wait holds a new line for a late footer and falls in-flow after one stretch", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  assert.equal(mod.REPLY_LINE_FOOTER_WAIT_MS, 600);
+  const base = { firstSeenAt: 10_000, rootHasFooter: false, rootSeenFooter: false, rootConfirmedAbsent: false, footerGoneAt: null };
+  // No footer yet: wait instead of inserting the in-flow block at once.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, now: 10_000 }), { placement: "wait", waitMs: 600 });
+  // Footer mounts 120ms later: the line goes straight into the footer.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, now: 10_120 }), { placement: "footer", waitMs: null });
+  // Without a footer the wait runs out and the line goes in-flow.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, now: 10_599 }), { placement: "wait", waitMs: 1 });
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, now: 10_600 }), { placement: "inline", waitMs: null });
+  h.unmount(); h.dispose();
+});
+
+test("a footerless root is confirmed after one wait and later rows go in-flow at once", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  // While the root has not shown a footer, a new row waits.
+  assert.deepEqual(
+    mod.replyLinePlacement({ hasFooter: false, now: 20_000, firstSeenAt: 20_000, rootHasFooter: false, rootSeenFooter: false, rootConfirmedAbsent: false, footerGoneAt: null }),
+    { placement: "wait", waitMs: 600 },
+  );
+  // Once confirmed, a row scrolled in later is placed immediately.
+  assert.deepEqual(
+    mod.replyLinePlacement({ hasFooter: false, now: 30_000, firstSeenAt: 30_000, rootHasFooter: false, rootSeenFooter: false, rootConfirmedAbsent: true, footerGoneAt: null }),
+    { placement: "inline", waitMs: null },
+  );
+  h.unmount(); h.dispose();
+});
+
+test("footers disappearing mid-page wait one stretch before the in-flow fallback", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const base = { hasFooter: false, firstSeenAt: 5_000, rootHasFooter: false, rootSeenFooter: true, rootConfirmedAbsent: false, footerGoneAt: 5_000 };
+  // While the root still shows footers elsewhere, a row without one keeps waiting.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, rootHasFooter: true, now: 9_000 }), { placement: "wait", waitMs: null });
+  // Footers are gone now: wait the same stretch from the first footerless look.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, now: 5_300 }), { placement: "wait", waitMs: 300 });
+  assert.deepEqual(mod.replyLinePlacement({ ...base, now: 5_600 }), { placement: "inline", waitMs: null });
+  // A footer seen again wins over the wait.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, now: 5_100 }), { placement: "footer", waitMs: null });
+  h.unmount(); h.dispose();
+});
+
+test("a table reply measures the whole table width, not the first column", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const dom = makeFakeReplyDom();
+  const row = dom.element("DIV", "flex", dom.box(380, 1220, 100));
+  row.ownerDocument = dom.doc;
+  const table = dom.attach(row, dom.element("TABLE", "table", dom.box(398, 1000, 40)));
+  const tbody = dom.attach(table, dom.element("TBODY", "table-row-group", dom.box(398, 1000, 40)));
+  const tr = dom.attach(tbody, dom.element("TR", "table-row", dom.box(398, 1000, 20)));
+  const td = dom.attach(tr, dom.element("TD", "table-cell", dom.box(398, 480, 20)));
+  const para = dom.attach(td, dom.element("P", "block", dom.box(398, 480, 20)));
+  dom.text(para, "A");
+  const line = { contains: () => false };
+  assert.deepEqual(mod.replyBodyBox(row, line), { left: 398, right: 1000 });
+  assert.equal(mod.replyBodyBoxClimbs("TD", "table-cell"), true);
+  assert.equal(mod.replyBodyBoxClimbs("TR", "table-row"), true);
+  assert.equal(mod.replyBodyBoxClimbs("TABLE", "table"), false);
+  h.unmount(); h.dispose();
+});
+
+test("a reply with only images measures the first visible image", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const dom = makeFakeReplyDom();
+  const row = dom.element("DIV", "flex", dom.box(380, 1220, 200));
+  row.ownerDocument = dom.doc;
+  dom.attach(row, dom.element("IMG", "inline-block", dom.box(380, 380, 0)));
+  dom.attach(row, dom.element("IMG", "inline-block", dom.box(398, 600, 120)));
+  const line = { contains: () => false };
+  assert.deepEqual(mod.replyBodyBox(row, line), { left: 398, right: 600 });
+  h.unmount(); h.dispose();
 });

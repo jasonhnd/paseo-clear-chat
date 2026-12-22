@@ -109,6 +109,48 @@ export function replyLineFallbackLayout(input: ReplyLineFallbackInput): ReplyLin
   return { marginLeft, maxWidth };
 }
 
+export const REPLY_LINE_FOOTER_WAIT_MS = 600;
+
+export interface ReplyLinePlacementInput {
+  hasFooter: boolean;
+  now: number;
+  firstSeenAt: number;
+  rootHasFooter: boolean;
+  rootSeenFooter: boolean;
+  rootConfirmedAbsent: boolean;
+  footerGoneAt: number | null;
+}
+
+export interface ReplyLinePlacementDecision {
+  placement: "footer" | "inline" | "wait";
+  /** For a wait: ms until the next check, or null while the root still shows footers. */
+  waitMs: number | null;
+}
+
+/**
+ * Whether the line can be drawn now, must wait for a footer that may still be mounting, or
+ * goes in-flow. A line that first shows up without a footer waits one short stretch: the
+ * footer plugin mounts after the row, and an in-flow block inserted in that gap changes
+ * the row height the footer measures. A root that has never shown a footer is confirmed
+ * footerless after one full wait, so rows scrolled in later go in-flow at once. A root
+ * whose footers disappear later waits one stretch again before going in-flow.
+ */
+export function replyLinePlacement(input: ReplyLinePlacementInput): ReplyLinePlacementDecision {
+  if (input.hasFooter) return { placement: "footer", waitMs: null };
+  if (input.rootConfirmedAbsent) return { placement: "inline", waitMs: null };
+  const wait = REPLY_LINE_FOOTER_WAIT_MS;
+  if (!input.rootSeenFooter) {
+    const elapsed = input.now - input.firstSeenAt;
+    if (elapsed >= wait) return { placement: "inline", waitMs: null };
+    return { placement: "wait", waitMs: Math.max(0, wait - elapsed) };
+  }
+  if (input.rootHasFooter) return { placement: "wait", waitMs: null };
+  const since = Math.max(input.firstSeenAt, input.footerGoneAt ?? input.firstSeenAt);
+  const elapsed = input.now - since;
+  if (elapsed >= wait) return { placement: "inline", waitMs: null };
+  return { placement: "wait", waitMs: Math.max(0, wait - elapsed) };
+}
+
 function setInlineStyle(
   element: HTMLElement,
   property: "position" | "top" | "left" | "display" | "marginTop" | "marginLeft" | "maxWidth" | "transform" | "zIndex",
@@ -117,40 +159,99 @@ function setInlineStyle(
   if (element.style[property] !== value) element.style[property] = value;
 }
 
+const TABLE_PART_TAGS = new Set(["TD", "TH", "TR", "TBODY", "THEAD", "TFOOT", "COLGROUP", "COL", "CAPTION"]);
+
+/** A table cell, row, or column box is narrower than the reply column. */
+export function isReplyTablePart(tagName: string, display: string): boolean {
+  return TABLE_PART_TAGS.has((tagName ?? "").toUpperCase()) || (display ?? "").toLowerCase().startsWith("table-");
+}
+
+/** Whether the walk keeps climbing past this element's box when looking for the reply column. */
+export function replyBodyBoxClimbs(tagName: string, display: string): boolean {
+  const value = (display ?? "").toLowerCase();
+  return value === "inline" || value === "contents" || isReplyTablePart(tagName, value);
+}
+
+function visibleElementBox(element: Element, view: Window | null): { left: number; right: number } | null {
+  const box = element.getBoundingClientRect();
+  if (!(box.width > 0 && box.height > 0 && box.right > box.left)) return null;
+  if (view && typeof view.getComputedStyle === "function") {
+    const style = view.getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden") return null;
+  }
+  return { left: box.left, right: box.right };
+}
+
 /**
- * The bounding box of the reply text block inside one row: the first visible block-level
- * element that owns reply text, ignoring our own line. Returns null when nothing can be
- * measured.
+ * The bounding box of the reply body inside one row: the first visible block-level element
+ * that owns reply text (a table cell uses the whole table), or, when the reply has no text,
+ * the first visible image. Our own line is ignored. Returns null when nothing is measurable.
  */
-function replyBodyBox(row: HTMLElement, lineElement: HTMLElement): { left: number; right: number } | null {
+export function replyBodyBox(row: HTMLElement, lineElement: HTMLElement): { left: number; right: number } | null {
   const doc = row.ownerDocument;
   const view = doc?.defaultView ?? null;
   if (!doc || typeof doc.createTreeWalker !== "function") return null;
-  let walker: TreeWalker;
+  const displayOf = (element: Element): string => (
+    view && typeof view.getComputedStyle === "function" ? view.getComputedStyle(element).display || "" : ""
+  );
+  let textWalker: TreeWalker | null = null;
   try {
-    walker = doc.createTreeWalker(row, 4);
+    textWalker = doc.createTreeWalker(row, 4);
+  } catch {
+    textWalker = null;
+  }
+  if (textWalker) {
+    for (let node = textWalker.nextNode(); node; node = textWalker.nextNode()) {
+      if (!(node.textContent ?? "").trim()) continue;
+      if (lineElement.contains(node)) continue;
+      const chain: HTMLElement[] = [];
+      let element = (node as Text).parentElement;
+      while (element && element !== row) {
+        if (element.closest(`[${LINE_ATTRIBUTE}]`)) break;
+        chain.push(element);
+        element = element.parentElement;
+      }
+      if (!chain.length) continue;
+      // Text inside a table cell or row climbs to the enclosing table: the cell is only
+      // the first column, while the reply column is the table's width.
+      const tablePartIndex = chain.findIndex(item => isReplyTablePart(item.tagName, displayOf(item)));
+      if (tablePartIndex >= 0) {
+        for (let index = tablePartIndex + 1; index < chain.length; index += 1) {
+          const ancestor = chain[index]!;
+          const display = displayOf(ancestor).toLowerCase();
+          if (ancestor.tagName.toUpperCase() === "TABLE" || display === "table") {
+            const box = visibleElementBox(ancestor, view);
+            if (box) return box;
+            break;
+          }
+        }
+      }
+      let inlineFallback: { left: number; right: number } | null = null;
+      for (const item of chain) {
+        const box = visibleElementBox(item, view);
+        if (!box) continue;
+        if (replyBodyBoxClimbs(item.tagName, displayOf(item))) {
+          if (!inlineFallback) inlineFallback = box;
+          continue;
+        }
+        return box;
+      }
+      if (inlineFallback) return inlineFallback;
+    }
+  }
+  // No measurable text: fall back to the first visible image in the row.
+  let elementWalker: TreeWalker;
+  try {
+    elementWalker = doc.createTreeWalker(row, 1);
   } catch {
     return null;
   }
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!(node.textContent ?? "").trim()) continue;
-    if (lineElement.contains(node)) continue;
-    let element = (node as Text).parentElement;
-    let inlineFallback: HTMLElement | null = null;
-    while (element && element !== row) {
-      if (element.closest(`[${LINE_ATTRIBUTE}]`)) break;
-      const box = element.getBoundingClientRect();
-      if (box.width > 0 && box.height > 0 && box.right > box.left) {
-        const display = view && typeof view.getComputedStyle === "function" ? view.getComputedStyle(element).display : "";
-        if (!display || (display !== "inline" && display !== "contents")) return { left: box.left, right: box.right };
-        if (!inlineFallback) inlineFallback = element;
-      }
-      element = element.parentElement;
-    }
-    if (inlineFallback) {
-      const box = inlineFallback.getBoundingClientRect();
-      return { left: box.left, right: box.right };
-    }
+  for (let node = elementWalker.nextNode(); node; node = elementWalker.nextNode()) {
+    const element = node as Element;
+    if ((element.tagName ?? "").toUpperCase() !== "IMG") continue;
+    if (lineElement.contains(element)) continue;
+    const box = visibleElementBox(element, view);
+    if (box) return box;
   }
   return null;
 }
@@ -204,6 +305,16 @@ interface MountedLine {
   element: HTMLElement;
   row: HTMLElement;
   text: string;
+  /** The row element the footer wait started on; a rebuilt row resets the wait. */
+  waitRow: HTMLElement | null;
+  waitSince: number | null;
+  waitTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface RootState {
+  seenFooter: boolean;
+  confirmedAbsent: boolean;
+  footerGoneAt: number | null;
 }
 
 interface CachedRow {
@@ -228,6 +339,26 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
   const lines = new Map<string, MountedLine>();
   const rowCache = new Map<string, CachedRow>();
   const rootObservers = new Map<Element, MutationObserver>();
+  const rootStates = new Map<Element, RootState>();
+
+  const clearWaitTimer = (line: MountedLine): void => {
+    if (line.waitTimer !== null) {
+      clearTimeout(line.waitTimer);
+      line.waitTimer = null;
+    }
+  };
+
+  const setWaitTimer = (line: MountedLine, waitMs: number | null): void => {
+    if (waitMs === null) {
+      clearWaitTimer(line);
+      return;
+    }
+    clearWaitTimer(line);
+    line.waitTimer = setTimeout(() => {
+      line.waitTimer = null;
+      if (!stopped) schedule();
+    }, Math.max(0, waitMs));
+  };
 
   const schedule = (): void => {
     if (stopped || timer !== null) return;
@@ -278,7 +409,10 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
   };
 
   function clearLines(): void {
-    for (const line of lines.values()) line.element.remove();
+    for (const line of lines.values()) {
+      clearWaitTimer(line);
+      line.element.remove();
+    }
     lines.clear();
   }
 
@@ -288,6 +422,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       if (roots.includes(root)) continue;
       try { observer.disconnect(); } catch { /* already gone */ }
       rootObservers.delete(root);
+      rootStates.delete(root);
     }
     if (!roots.length) {
       clearLines();
@@ -295,9 +430,23 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     }
     for (const root of roots) watchRoot(root);
     const live = new Set<string>();
-    const wanted = new Map<string, { row: HTMLElement; footer: Element | null; reading: LatestTurnTps }>();
+    const wanted = new Map<string, { row: HTMLElement; footer: Element | null; reading: LatestTurnTps; rootState: RootState; rootHasFooter: boolean }>();
+    const now = Date.now();
 
     for (const root of roots) {
+      let rootState = rootStates.get(root);
+      if (!rootState) {
+        rootState = { seenFooter: false, confirmedAbsent: false, footerGoneAt: null };
+        rootStates.set(root, rootState);
+      }
+      const rootHasFooter = !!root.querySelector('[data-testid="footer-toolbar"]');
+      if (rootHasFooter) {
+        rootState.seenFooter = true;
+        rootState.confirmedAbsent = false;
+        rootState.footerGoneAt = null;
+      } else if (rootState.seenFooter && rootState.footerGoneAt === null) {
+        rootState.footerGoneAt = now;
+      }
       const rows = [...root.querySelectorAll<HTMLElement>(ROW_SELECTOR)]
         .filter(element => element.parentElement?.closest(ROW_SELECTOR) === null)
         .flatMap(element => {
@@ -336,7 +485,13 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         if (!picked) continue;
         const element = byId.get(picked.row.id);
         if (!element) continue;
-        wanted.set(picked.row.id, { row: element, footer: element.querySelector('[data-testid="footer-toolbar"]'), reading: picked.reading });
+        wanted.set(picked.row.id, {
+          row: element,
+          footer: element.querySelector('[data-testid="footer-toolbar"]'),
+          reading: picked.reading,
+          rootState,
+          rootHasFooter,
+        });
       }
     }
     // Drop cache entries for rows no longer on screen.
@@ -346,11 +501,12 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
 
     for (const [id, line] of lines) {
       if (!wanted.has(id) || !doc!.contains(line.row)) {
+        clearWaitTimer(line);
         line.element.remove();
         lines.delete(id);
       }
     }
-    for (const [id, { row, footer, reading }] of wanted) {
+    for (const [id, { row, footer, reading, rootState, rootHasFooter }] of wanted) {
       const text = replyTpsLineText(reading, options.locale);
       let line = lines.get(id);
       if (!line) {
@@ -367,7 +523,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         element.style.overflow = "hidden";
         element.style.textOverflow = "ellipsis";
         element.style.userSelect = "none";
-        line = { element, row, text: "" };
+        line = { element, row, text: "", waitRow: null, waitSince: null, waitTimer: null };
         lines.set(id, line);
       }
       line.row = row;
@@ -380,6 +536,9 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         // The span stays out of the footer's flex flow so the footer keeps one 24px line at
         // every width; it is placed after the existing content and given only the space
         // that is left, so it never covers a clock or a button.
+        line.waitRow = null;
+        line.waitSince = null;
+        clearWaitTimer(line);
         if (line.element.parentElement !== footer) footer.appendChild(line.element);
         line.element.style.position = "absolute";
         line.element.style.top = "0";
@@ -409,6 +568,30 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         line.element.style.transform = `translate(${left}px, ${top}px)`;
         continue;
       }
+      // No footer yet: wait one stretch before going in-flow. A footer plugin can mount
+      // after the row; drawing an in-flow block in that gap changes the row height it
+      // measures. During the wait a late footer is filled directly, and a row rebuilt by
+      // the virtual list starts the wait over on its new element.
+      if (line.waitRow !== row) {
+        line.waitRow = row;
+        line.waitSince = now;
+      }
+      const gate = replyLinePlacement({
+        hasFooter: false,
+        now,
+        firstSeenAt: line.waitSince ?? now,
+        rootHasFooter,
+        rootSeenFooter: rootState.seenFooter,
+        rootConfirmedAbsent: rootState.confirmedAbsent,
+        footerGoneAt: rootState.footerGoneAt,
+      });
+      if (gate.placement === "wait") {
+        if (line.element.parentElement !== null) line.element.remove();
+        setWaitTimer(line, gate.waitMs);
+        continue;
+      }
+      rootState.confirmedAbsent = true;
+      setWaitTimer(line, null);
       // Fallback without better-paseo: a normal block inside the reply row, so the host's
       // virtual list re-measures the row height and the next message moves down instead of
       // being covered. Its left edge and width follow the reply text measured inside the
@@ -467,6 +650,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       try { observer.disconnect(); } catch { /* already gone */ }
     }
     rootObservers.clear();
+    rootStates.clear();
     try { doc.removeEventListener("scroll", onScroll, true); } catch { /* already gone */ }
     try { doc.defaultView?.removeEventListener("resize", onResize); } catch { /* already gone */ }
     stopStore();
