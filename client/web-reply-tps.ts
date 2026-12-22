@@ -71,6 +71,90 @@ export function replyRowSignature(input: { messageId: string; testid: string; pl
   return `${input.messageId}|${input.testid}|${input.pluginRow}|${input.knownAgent ?? ""}`;
 }
 
+export interface ReplyLineFallbackInput {
+  rowLeft: number;
+  rowRight: number;
+  rowPaddingLeft: number;
+  rowPaddingRight: number;
+  bodyLeft: number | null;
+  bodyRight: number | null;
+}
+
+export interface ReplyLineFallbackLayout {
+  /** Left offset inside the row's content box so the line starts at the reply text. */
+  marginLeft: number;
+  /** Width that keeps the line inside the reply text column; null falls back to 100%. */
+  maxWidth: number | null;
+}
+
+/**
+ * Where the in-flow (no footer) speed line sits inside a reply row. The row can carry its
+ * own padding and the reply body can sit further in than the row's content box, so the
+ * line aligns to the measured text edge minus the row's own padding instead of a fixed
+ * number. The right edge stops at the reply body width. Anything unmeasurable falls back
+ * to the old full-width, zero-offset block.
+ */
+export function replyLineFallbackLayout(input: ReplyLineFallbackInput): ReplyLineFallbackLayout {
+  const finite = (value: number | null | undefined): value is number => typeof value === "number" && Number.isFinite(value);
+  const { rowLeft, rowRight, bodyLeft, bodyRight } = input;
+  if (!finite(rowLeft) || !finite(rowRight) || !finite(bodyLeft) || !finite(bodyRight)) return { marginLeft: 0, maxWidth: null };
+  if (!(rowRight > rowLeft) || !(bodyRight > bodyLeft)) return { marginLeft: 0, maxWidth: null };
+  const paddingLeft = finite(input.rowPaddingLeft) ? Math.max(0, input.rowPaddingLeft) : 0;
+  const paddingRight = finite(input.rowPaddingRight) ? Math.max(0, input.rowPaddingRight) : 0;
+  const marginLeft = Math.max(0, Math.round(bodyLeft - rowLeft - paddingLeft));
+  const contentLeft = rowLeft + paddingLeft + marginLeft;
+  const rightLimit = Math.min(bodyRight, rowRight - paddingRight);
+  const maxWidth = Math.floor(rightLimit - contentLeft);
+  if (!(maxWidth > 0)) return { marginLeft: 0, maxWidth: null };
+  return { marginLeft, maxWidth };
+}
+
+function setInlineStyle(
+  element: HTMLElement,
+  property: "position" | "top" | "left" | "display" | "marginTop" | "marginLeft" | "maxWidth" | "transform" | "zIndex",
+  value: string,
+): void {
+  if (element.style[property] !== value) element.style[property] = value;
+}
+
+/**
+ * The bounding box of the reply text block inside one row: the first visible block-level
+ * element that owns reply text, ignoring our own line. Returns null when nothing can be
+ * measured.
+ */
+function replyBodyBox(row: HTMLElement, lineElement: HTMLElement): { left: number; right: number } | null {
+  const doc = row.ownerDocument;
+  const view = doc?.defaultView ?? null;
+  if (!doc || typeof doc.createTreeWalker !== "function") return null;
+  let walker: TreeWalker;
+  try {
+    walker = doc.createTreeWalker(row, 4);
+  } catch {
+    return null;
+  }
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!(node.textContent ?? "").trim()) continue;
+    if (lineElement.contains(node)) continue;
+    let element = (node as Text).parentElement;
+    let inlineFallback: HTMLElement | null = null;
+    while (element && element !== row) {
+      if (element.closest(`[${LINE_ATTRIBUTE}]`)) break;
+      const box = element.getBoundingClientRect();
+      if (box.width > 0 && box.height > 0 && box.right > box.left) {
+        const display = view && typeof view.getComputedStyle === "function" ? view.getComputedStyle(element).display : "";
+        if (!display || (display !== "inline" && display !== "contents")) return { left: box.left, right: box.right };
+        if (!inlineFallback) inlineFallback = element;
+      }
+      element = element.parentElement;
+    }
+    if (inlineFallback) {
+      const box = inlineFallback.getBoundingClientRect();
+      return { left: box.left, right: box.right };
+    }
+  }
+  return null;
+}
+
 /**
  * Whether a DOM mutation record should be ignored as our own edit. Our own appends (added
  * nodes all ours) and edits inside our span are ignored; a record that only removed nodes is
@@ -301,8 +385,8 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         line.element.style.top = "0";
         line.element.style.left = "0";
         line.element.style.display = "block";
-        line.element.style.marginTop = "";
-        line.element.style.marginLeft = "";
+        setInlineStyle(line.element, "marginTop", "");
+        setInlineStyle(line.element, "marginLeft", "");
         line.element.style.zIndex = "1";
         const box = footer.getBoundingClientRect();
         let contentRight = box.left;
@@ -327,17 +411,30 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       }
       // Fallback without better-paseo: a normal block inside the reply row, so the host's
       // virtual list re-measures the row height and the next message moves down instead of
-      // being covered.
+      // being covered. Its left edge and width follow the reply text measured inside the
+      // row (the host pads the reply body; a fixed 0 would stick out left of the text).
       if (line.element.parentElement !== row) row.appendChild(line.element);
-      line.element.style.position = "static";
-      line.element.style.top = "";
-      line.element.style.left = "";
-      line.element.style.display = "block";
-      line.element.style.marginTop = "2px";
-      line.element.style.marginLeft = "0";
-      line.element.style.maxWidth = "100%";
-      line.element.style.transform = "";
-      line.element.style.zIndex = "";
+      setInlineStyle(line.element, "position", "static");
+      setInlineStyle(line.element, "top", "");
+      setInlineStyle(line.element, "left", "");
+      setInlineStyle(line.element, "display", "block");
+      setInlineStyle(line.element, "marginTop", "2px");
+      setInlineStyle(line.element, "transform", "");
+      setInlineStyle(line.element, "zIndex", "");
+      const rowBox = row.getBoundingClientRect();
+      const view = row.ownerDocument?.defaultView ?? null;
+      const rowStyle = view && typeof view.getComputedStyle === "function" ? view.getComputedStyle(row) : null;
+      const body = replyBodyBox(row, line.element);
+      const layout = replyLineFallbackLayout({
+        rowLeft: rowBox.left,
+        rowRight: rowBox.right,
+        rowPaddingLeft: parseFloat(rowStyle?.paddingLeft ?? "") || 0,
+        rowPaddingRight: parseFloat(rowStyle?.paddingRight ?? "") || 0,
+        bodyLeft: body ? body.left : null,
+        bodyRight: body ? body.right : null,
+      });
+      setInlineStyle(line.element, "marginLeft", `${layout.marginLeft}px`);
+      setInlineStyle(line.element, "maxWidth", layout.maxWidth === null ? "100%" : `${layout.maxWidth}px`);
     }
   }
 

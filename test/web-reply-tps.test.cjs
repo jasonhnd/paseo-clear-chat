@@ -205,6 +205,52 @@ test("listTurnTps returns stored readings oldest first", () => {
   h.unmount(); h.dispose();
 });
 
+test("the in-flow speed line aligns to the reply text, not the row edge", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  // Desktop row 840 wide: the host pads the reply body 18px inside the row.
+  assert.deepEqual(
+    mod.replyLineFallbackLayout({ rowLeft: 380, rowRight: 1220, rowPaddingLeft: 0, rowPaddingRight: 0, bodyLeft: 398, bodyRight: 1202 }),
+    { marginLeft: 18, maxWidth: 804 },
+  );
+  // No padding at all: the line stays at the row edge and keeps the full body width.
+  assert.deepEqual(
+    mod.replyLineFallbackLayout({ rowLeft: 0, rowRight: 840, rowPaddingLeft: 0, rowPaddingRight: 0, bodyLeft: 0, bodyRight: 840 }),
+    { marginLeft: 0, maxWidth: 840 },
+  );
+  // Row padding is subtracted from the body offset so it is not counted twice.
+  assert.deepEqual(
+    mod.replyLineFallbackLayout({ rowLeft: 100, rowRight: 700, rowPaddingLeft: 12, rowPaddingRight: 12, bodyLeft: 118, bodyRight: 688 }),
+    { marginLeft: 6, maxWidth: 570 },
+  );
+  // Narrow 390px screen with its own padding: still aligns to the body edge.
+  assert.deepEqual(
+    mod.replyLineFallbackLayout({ rowLeft: 0, rowRight: 390, rowPaddingLeft: 12, rowPaddingRight: 12, bodyLeft: 20, bodyRight: 378 }),
+    { marginLeft: 8, maxWidth: 358 },
+  );
+  h.unmount(); h.dispose();
+});
+
+test("an unmeasurable reply body falls back to the full-width zero-offset block", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  assert.deepEqual(
+    mod.replyLineFallbackLayout({ rowLeft: 380, rowRight: 1220, rowPaddingLeft: 0, rowPaddingRight: 0, bodyLeft: null, bodyRight: null }),
+    { marginLeft: 0, maxWidth: null },
+  );
+  // Collapsed body box (no layout yet) also falls back.
+  assert.deepEqual(
+    mod.replyLineFallbackLayout({ rowLeft: 0, rowRight: 390, rowPaddingLeft: 0, rowPaddingRight: 0, bodyLeft: 0, bodyRight: 0 }),
+    { marginLeft: 0, maxWidth: null },
+  );
+  // Non-finite measurements do not leak into the style string.
+  assert.deepEqual(
+    mod.replyLineFallbackLayout({ rowLeft: NaN, rowRight: 1220, rowPaddingLeft: 0, rowPaddingRight: 0, bodyLeft: 398, bodyRight: 1202 }),
+    { marginLeft: 0, maxWidth: null },
+  );
+  h.unmount(); h.dispose();
+});
+
 test("the answer feed records assistant message ids against their reply instants", async t => {
   const BASE = Date.parse("2026-12-20T12:00:00.000Z");
   const iso = ms => new Date(BASE + ms).toISOString();
