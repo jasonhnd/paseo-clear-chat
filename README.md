@@ -15,7 +15,7 @@
 <p align="center">
   <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.22.1.5"><img alt="Version 0.22.1.5" src="https://img.shields.io/badge/version-0.22.1.5-blue"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 or later · checked on 0.19.3, partly re-checked on 0.20.0, this release's checks tested 0.22.2" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20checked%20on%200.19.3%2C%20partly%20re--checked%20on%200.20.0%2C%20this%20release%27s%20checks%20tested%200.22.2-5b5bd6"></a>
+  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 or later · checked on 0.19.3, partly re-checked on 0.20.0, this release's checks tested 0.22.3" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20checked%20on%200.19.3%2C%20partly%20re--checked%20on%200.20.0%2C%20this%20release%27s%20checks%20tested%200.22.3-5b5bd6"></a>
 </p>
 
 ```bash
