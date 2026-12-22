@@ -389,6 +389,133 @@ export function getTurnTps(agentId: string, at: number): TurnTps | null {
   return turnTpsByAgent.get(agentId)?.get(at) ?? null;
 }
 
+/**
+ * Every stored reading for one conversation, oldest first. Read-only: the web reply-line
+ * prototype pairs these with the mounted conversation rows; nothing here writes a reading.
+ */
+export function listTurnTps(agentId: string): LatestTurnTps[] {
+  loadTurnTps();
+  const stored = turnTpsByAgent.get(agentId);
+  if (!stored) return [];
+  return [...stored.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([at, tps]) => ({ at, tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond }));
+}
+
+/**
+ * Assistant reply message id → reply instant (epoch ms), per conversation. The timeline
+ * row's `data-message-id` is the assistant item's message id; the reading table is keyed by
+ * the reply instant, so the feed records this bridge as it publishes timeline entries.
+ */
+const assistantMessageTimes = new Map<string, Map<string, number>>();
+// Same caps as the reading table: the bridge is persisted beside it, so it must not take
+// more room than the readings it serves.
+const MESSAGE_TIMES_PER_AGENT = 50;
+const MESSAGE_TIMES_TOTAL = 500;
+const MESSAGE_TIMES_STORAGE_KEY = "paseo/clear-chat/reply-tps-map/v1";
+let assistantMessageTimesLoaded = false;
+
+function loadAssistantMessageTimes(): void {
+  if (assistantMessageTimesLoaded) return;
+  assistantMessageTimesLoaded = true;
+  let raw: string | null = null;
+  try { raw = tpsStorage()?.getItem(MESSAGE_TIMES_STORAGE_KEY) ?? null; } catch { return; }
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as { entries?: unknown } | null;
+    if (!parsed || !Array.isArray(parsed.entries)) return;
+    for (const entry of parsed.entries) {
+      if (!entry || typeof entry !== "object") continue;
+      const record = entry as Record<string, unknown>;
+      if (typeof record.agentId !== "string" || !record.agentId) continue;
+      if (typeof record.messageId !== "string" || !record.messageId) continue;
+      if (typeof record.at !== "number" || !Number.isFinite(record.at)) continue;
+      let stored = assistantMessageTimes.get(record.agentId);
+      if (!stored) assistantMessageTimes.set(record.agentId, stored = new Map());
+      stored.set(record.messageId, record.at);
+    }
+    pruneAssistantMessageTimes();
+  } catch { /* A corrupt bridge is ignored; live timeline entries record it again. */ }
+}
+
+function writeAssistantMessageTimes(): void {
+  const storage = tpsStorage();
+  if (!storage) return;
+  const entries: { agentId: string; messageId: string; at: number }[] = [];
+  for (const [agentId, stored] of assistantMessageTimes) {
+    for (const [messageId, at] of stored) entries.push({ agentId, messageId, at });
+  }
+  try { storage.setItem(MESSAGE_TIMES_STORAGE_KEY, JSON.stringify({ version: 1, entries })); } catch { /* storage full */ }
+}
+
+function pruneAssistantMessageTimes(): void {
+  for (const [agentId, stored] of assistantMessageTimes) {
+    if (stored.size > MESSAGE_TIMES_PER_AGENT) {
+      const byAt = [...stored.entries()].sort((left, right) => left[1] - right[1]);
+      for (const [messageId] of byAt.slice(0, stored.size - MESSAGE_TIMES_PER_AGENT)) stored.delete(messageId);
+    }
+    if (stored.size === 0) assistantMessageTimes.delete(agentId);
+  }
+  let total = 0;
+  for (const stored of assistantMessageTimes.values()) total += stored.size;
+  if (total <= MESSAGE_TIMES_TOTAL) return;
+  const entries: { agentId: string; messageId: string; at: number }[] = [];
+  for (const [agentId, stored] of assistantMessageTimes) {
+    for (const [messageId, at] of stored) entries.push({ agentId, messageId, at });
+  }
+  entries.sort((left, right) => left.at - right.at);
+  for (const entry of entries.slice(0, total - MESSAGE_TIMES_TOTAL)) {
+    const stored = assistantMessageTimes.get(entry.agentId);
+    stored?.delete(entry.messageId);
+    if (stored && stored.size === 0) assistantMessageTimes.delete(entry.agentId);
+  }
+}
+
+/** Records the reply instant for assistant reply message ids of one conversation. */
+export function noteAssistantMessageTimes(agentId: string, times: readonly { messageId: string; at: number }[]): void {
+  if (!times.length) return;
+  loadAssistantMessageTimes();
+  let stored = assistantMessageTimes.get(agentId);
+  if (!stored) assistantMessageTimes.set(agentId, stored = new Map());
+  let changed = false;
+  for (const { messageId, at } of times) {
+    if (!messageId || !Number.isFinite(at)) continue;
+    if (stored.get(messageId) === at) continue;
+    stored.set(messageId, at);
+    changed = true;
+  }
+  if (!changed) return;
+  pruneAssistantMessageTimes();
+  writeAssistantMessageTimes();
+  for (const listener of listeners) {
+    try { listener(); } catch { /* One subscriber must not block the rest. */ }
+  }
+}
+
+/** The conversation that owns one assistant reply message id, or null when unknown. */
+export function agentIdForAssistantMessage(messageId: string): string | null {
+  if (!messageId) return null;
+  loadAssistantMessageTimes();
+  for (const [agentId, stored] of assistantMessageTimes) {
+    if (stored.has(messageId)) return agentId;
+  }
+  return null;
+}
+
+/**
+ * The reading for one assistant reply message, or null when this reply has no reading:
+ * a running turn, a failed or canceled turn, a reply whose instant is unknown, or a reply
+ * the feed never saw. Null hides the line instead of borrowing another turn's reading.
+ */
+export function getReplyTps(agentId: string, messageId: string): LatestTurnTps | null {
+  if (!messageId) return null;
+  loadAssistantMessageTimes();
+  const at = assistantMessageTimes.get(agentId)?.get(messageId);
+  if (at === undefined) return null;
+  const reading = getTurnTps(agentId, at);
+  return reading ? { at, tokens: reading.tokens, tokensPerSecond: reading.tokensPerSecond } : null;
+}
+
 function sameFiles(left: readonly TurnFileDetail[], right: readonly TurnFileDetail[]): boolean {
   return left.length === right.length && left.every((file, index) =>
     file.path === right[index]!.path && file.added === right[index]!.added && file.deleted === right[index]!.deleted);

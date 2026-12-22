@@ -44,6 +44,7 @@ import { PRESENTATION_SETTINGS_SCREEN_ID } from "./shared/settings";
 import { AnswerQueueScreen } from "./client/components/answer-queue-screen";
 import { TurnTpsLine } from "./client/components/turn-tps-line";
 import { TurnTpsPill } from "./client/components/turn-tps-pill";
+import { startWebReplyTps } from "./client/web-reply-tps";
 import { TURN_TPS_KIND, TURN_TPS_VERSION, turnTpsDataSchema } from "./shared/turn-tps";
 
 /**
@@ -138,6 +139,9 @@ export default function contribute(client: PluginClientContext) {
 
 function registerClient(client: PluginClientContext) {
   let stopped = false;
+  // Web-only prototype: a small per-reply speed line under each assistant reply. Native
+  // platforms get a no-op cleanup; see client/web-reply-tps.ts.
+  const stopWebReplyTps = startWebReplyTps({ locale: client.i18n?.locale });
   const outcomeStream = subscribeAnswerOutcomes(client);
   const releaseSender = setOptionSender((agentId, text, messageId) => {
     const agent = client.paseo.agents.ref(agentId);
@@ -280,6 +284,7 @@ function registerClient(client: PluginClientContext) {
 
   return async () => {
     stopped = true;
+    try { stopWebReplyTps(); } catch { /* The web timeline may already be gone. */ }
     try { stopTurnTpsRenderer?.(); } catch { /* A host that already dropped the renderer has nothing to remove. */ }
     try { stopTurnTpsPill?.(); } catch { /* A host that already dropped the pill item has nothing to remove. */ }
     outcomeStream.stop();
