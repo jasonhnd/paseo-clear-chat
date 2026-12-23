@@ -174,6 +174,7 @@ async function fixture(t, options = {}) {
     layoutLookups() { return layoutLookups; },
     setOtherAgent(agentId) { otherAgentId = agentId; notify(); },
     allowSplits() { noSplits = false; },
+    setNoSplits(value) { noSplits = Boolean(value); },
     flushClose() {
       if (delayedClose === null || tab?.id !== delayedClose) return;
       delayedClose = null;
@@ -624,6 +625,196 @@ test("a close that never reports the tab gone stops waiting after two seconds", 
   t.mock.timers.tick(2_500);
   assert.equal(f.openEvents().length, 2, "the new card opens after the wait limit");
   assert.equal(f.dockTabs().length, 1);
+});
+
+test("a manual dock right after a cancel stays on the card and opens once the close lands", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  const first = f.tab.id;
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  assert.ok(f.calls.some(([operation, id]) => operation === "close" && id === first), "cancelling asks the tab to close");
+  assert.deepEqual(choiceKeys(storage), [], "cancelling forgets the choice");
+  const pressed = f.byId(f.drawPopover(), "option-dock");
+  assert.ok(pressed, "the card still offers Dock while the close lands");
+  pressed.props.onPress();
+  assert.equal(f.openEvents().length, 1, "the waiting press opens nothing yet");
+  assert.ok(f.byId(f.drawPopover(), "option-dock"), "a waiting press does not fail the card");
+  f.flushClose();
+  t.mock.timers.tick(50);
+  assert.equal(f.openEvents().length, 2, "the card docks once the old tab is gone");
+  assert.equal(f.dockTabs().length, 1);
+  assert.deepEqual(choiceKeys(storage), ["w/a"]);
+  t.mock.timers.tick(2_000);
+  assert.equal(f.openEvents().length, 2, "the retry stops after the single dock");
+  assert.equal(f.dockTabs().length, 1);
+});
+
+test("a manual dock after a close that failed waits for nothing and remembers", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, closeThrows: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  const first = f.tab.id;
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  assert.equal(f.tab.id, first, "the host could not close the tab");
+  assert.deepEqual(choiceKeys(storage), []);
+  const pressed = f.byId(f.drawPopover(), "option-dock");
+  assert.ok(pressed, "the card still offers Dock after a failed close");
+  pressed.props.onPress();
+  assert.equal(f.openEvents().length, 2, "the manual dock opens at once instead of waiting");
+  assert.equal(f.tab.id, first, "the reused tab stays docked");
+  assert.equal(f.dockTabs().length, 1);
+  assert.ok(f.calls.some(([operation]) => operation === "popover-close"));
+  assert.deepEqual(choiceKeys(storage), ["w/a"]);
+  t.mock.timers.tick(2_500);
+  assert.equal(f.openEvents().length, 2, "a failed close leaves no retry behind");
+});
+
+test("a waiting manual dock stops when the card unmounts", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  assert.ok(f.byId(f.drawPopover(), "option-dock"), "the waiting press keeps the Dock control");
+  f.h.unmount();
+  f.flushClose();
+  t.mock.timers.tick(2_500);
+  assert.equal(f.openEvents().length, 1, "an unmounted card does not dock later");
+  assert.equal(f.tab, undefined);
+});
+
+test("a waiting manual dock stops when the card is replaced", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  assert.ok(f.byId(f.drawPopover(), "option-dock"), "the waiting press keeps the Dock control");
+  f.publish("a", f.at + 1);
+  await settle();
+  f.flushClose();
+  t.mock.timers.tick(2_500);
+  assert.equal(f.openEvents().length, 1, "a replaced card is not docked by the old press");
+  assert.equal(f.tab, undefined);
+});
+
+test("a waiting manual dock stops when the conversation changes", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  assert.ok(f.byId(f.drawPopover(), "option-dock"), "the waiting press keeps the Dock control");
+  f.show("b");
+  f.flushClose();
+  t.mock.timers.tick(2_500);
+  assert.equal(f.openEvents().length, 1, "a conversation left behind does not dock later");
+  assert.equal(f.tab, undefined);
+});
+
+test("stopping the plugin cancels a waiting manual dock", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  assert.ok(f.byId(f.drawPopover(), "option-dock"), "the waiting press keeps the Dock control");
+  await f.h.dispose();
+  f.flushClose();
+  t.mock.timers.tick(2_500);
+  assert.equal(f.openEvents().length, 1, "a stopped plugin does not dock later");
+  assert.equal(f.tab, undefined);
+});
+
+test("pressing Undock again cancels a waiting manual dock", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  const panel = f.drawPanel();
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  assert.ok(f.byId(f.drawPopover(), "option-dock"), "the waiting press keeps the Dock control");
+  f.byId(panel, "answer-dock-undock").props.onPress();
+  f.flushClose();
+  t.mock.timers.tick(2_500);
+  assert.equal(f.openEvents().length, 1, "a cancelled wait does not dock later");
+  assert.equal(f.tab, undefined);
+});
+
+test("a host rejection while a manual dock waits marks the card failed", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  assert.ok(f.byId(f.drawPopover(), "option-dock"), "the waiting press keeps the Dock control");
+  f.setNoSplits(true);
+  f.flushClose();
+  t.mock.timers.tick(50);
+  assert.equal(f.openEvents().length, 2, "the retry asks the host again");
+  assert.equal(f.byId(f.drawPopover(), "option-dock"), undefined, "a real rejection is shown as failed");
+  f.flushClose();
+  assert.equal(f.tab, undefined, "the rejected tab is closed");
+  t.mock.timers.tick(2_500);
+  assert.equal(f.openEvents().length, 2, "a rejected retry does not keep asking");
+});
+
+test("another conversation in the same workspace keeps its Dock control while a close is pending", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true, initialCard: false });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.publish("a", f.at);
+  await settle();
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  const first = f.tab.id;
+  f.publish("a", f.at + 1);
+  await settle();
+  assert.ok(f.calls.some(([operation, id]) => operation === "close" && id === first), "the replaced conversation closes its tab");
+  f.show("b");
+  f.publish("b", f.at);
+  await settle();
+  const pressed = f.byId(f.drawPopover(), "option-dock");
+  assert.ok(pressed, "the other conversation still offers Dock");
+  pressed.props.onPress();
+  assert.equal(f.openEvents().length, 1, "the other conversation waits instead of failing or opening");
+  assert.ok(f.byId(f.drawPopover(), "option-dock"), "a waiting press keeps the control on the other conversation");
+  f.flushClose();
+  t.mock.timers.tick(50);
+  assert.equal(f.openEvents().length, 2, "the other conversation docks once the close lands");
+  assert.equal(f.tab.params.agentId, "b");
+  assert.equal(f.dockTabs().length, 1);
+  t.mock.timers.tick(2_000);
+  assert.equal(f.openEvents().length, 2, "the retry stops after the single dock");
+});
+
+test("a restored tab waits for a pending close instead of closing itself", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  const first = f.tab.id;
+  f.publish("a", f.at + 1);
+  await settle();
+  f.restoreTab();
+  const closes = () => f.calls.filter(([operation]) => operation === "close");
+  assert.equal(closes().length, 1, "the replaced dock tab is closing");
+  assert.equal(closes()[0][1], first);
+  assert.equal(f.drawPanel(), null);
+  assert.equal(closes().length, 1, "the restored tab is not closed while the earlier close is pending");
+  f.flushClose();
+  t.mock.timers.tick(5_000);
+  assert.equal(closes().length, 1, "no close is asked after the pending tab is gone");
+  t.mock.timers.tick(6_000);
+  assert.equal(closes().length, 1, "the restored retry stops after its window");
 });
 
 test("turning off the answer card also closes its dock", async t => {

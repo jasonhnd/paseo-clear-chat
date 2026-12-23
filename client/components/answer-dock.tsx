@@ -24,6 +24,7 @@ const RESTORE_CARD_WAIT_MS = 3_000;
 const DOCK_CHOICE_STORAGE_KEY = "paseo/clear-chat/answer-dock/v1";
 const DOCK_CHOICE_LIMIT = 200;
 const PENDING_CLOSE_MS = 2_000;
+const MANUAL_DOCK_RETRY_MS = 50;
 
 interface DockedCard extends AnswerPillFocus {
   at: number;
@@ -133,9 +134,13 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
   // A close is applied by the host after the call returns. Opening the same panel and conversation
   // again before that lands reuses the tab id and the late close removes the new tab.
   const pendingCloses = new Map<string, { tabId: string; at: number }>();
+  // A manual Dock press waits for a pending close at a short interval until the old tab
+  // is gone, the reader cancels, or the two second wait runs out.
+  const manualDockRetries = new Map<string, () => void>();
   const pendingPillFocus = new Set<string>();
   let stopped = false;
   const key = ({ workspaceId, agentId }: AnswerPillFocus) => JSON.stringify([workspaceId, agentId]);
+  const cancelManualDock = (id: string) => manualDockRetries.get(id)?.();
   // Opt-in dock choices live in this browser's storage, one per conversation (the same
   // workspace and conversation pair as the in-memory table). A missing, unreadable or
   // broken record means no conversation is remembered, and no failure here reaches the page.
@@ -203,6 +208,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
   };
   const forget = (focus: AnswerPillFocus) => {
     syncChoices();
+    cancelManualDock(key(focus));
     if (remembered.delete(key(focus))) writeChoices();
   };
   const notify = () => listeners.forEach(listener => listener());
@@ -226,9 +232,11 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     if (active.get(dock.workspaceId) !== dock) return;
     active.delete(dock.workspaceId);
     dock.stopWatching();
+    cancelManualDock(key(dock));
     if (close) {
-      closeTab(dock.layout, dock.tabId);
-      pendingCloses.set(dock.workspaceId, { tabId: dock.tabId, at: Date.now() });
+      if (closeTab(dock.layout, dock.tabId)) {
+        pendingCloses.set(dock.workspaceId, { tabId: dock.tabId, at: Date.now() });
+      }
     }
     dock.releaseFeed?.();
     notify();
@@ -251,7 +259,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     }
   };
 
-  function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void, auto = false): "opened" | "blocked" | "unavailable" | "skipped" {
+  function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void, auto = false): "opened" | "blocked" | "unavailable" | "skipped" | "waiting" {
     if (!deps.enabled() || active.get(focus.workspaceId)?.agentId === focus.agentId
       || currentPillCard(focus.agentId, status)?.at !== at) return "skipped";
     // A retry can outlive the stored choice: read it again before opening and leave it cleared.
@@ -270,7 +278,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
         if (Date.now() - pending.at > PENDING_CLOSE_MS || !state.tabs.some(tab => tab.id === pending.tabId)) {
           pendingCloses.delete(focus.workspaceId);
         } else {
-          return "unavailable";
+          return "waiting";
         }
       }
       // An automatic open must not cover another conversation already shown in the other pane.
@@ -333,6 +341,51 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     }
   }
 
+  // A manual press that met a tab still closing keeps its control on the card and asks
+  // again at a short interval. The retry stops once the old tab is gone and the open
+  // lands, gives up after two seconds, and stops when the card, the conversation, the
+  // plugin or the reader cancels it. The host's rejection is still reported as a failure.
+  const scheduleManualDock = (
+    focus: AnswerPillFocus,
+    at: number,
+    readStatus: () => string | null,
+    closePopover: () => void,
+    onUnavailable: () => void,
+  ) => {
+    const id = key(focus);
+    cancelManualDock(id);
+    const deadline = Date.now() + PENDING_CLOSE_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+      if (manualDockRetries.get(id) === finish) manualDockRetries.delete(id);
+    };
+    const tick = () => {
+      timer = undefined;
+      if (done) return;
+      if (stopped || !deps.enabled() || !deps.isFocused(focus.agentId)) { finish(); return; }
+      const status = readStatus();
+      if (currentPillCard(focus.agentId, status)?.at !== at) { finish(); return; }
+      const result = open(focus, at, status, closePopover);
+      if (result === "waiting") {
+        if (Date.now() + MANUAL_DOCK_RETRY_MS <= deadline) {
+          timer = setTimeout(tick, MANUAL_DOCK_RETRY_MS);
+          return;
+        }
+        finish();
+        return;
+      }
+      finish();
+      if (result === "unavailable") onUnavailable();
+    };
+    manualDockRetries.set(id, finish);
+    timer = setTimeout(tick, MANUAL_DOCK_RETRY_MS);
+    return finish;
+  };
+
   function DockPillIcon(props: PluginButtonIconProps) {
     const agentId = props.context === "agent" ? props.agentId : "";
     const { workspaceId } = props;
@@ -379,7 +432,10 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
         }
       }
       const deadline = record.deadline;
-      const attempt = () => open(focus, card.at, status, undefined, true) !== "unavailable";
+      const attempt = () => {
+        const result = open(focus, card.at, status, undefined, true);
+        return result !== "unavailable" && result !== "waiting";
+      };
       if (attempt()) { clearDeadline(); return; }
       let timer: ReturnType<typeof setTimeout> | undefined;
       const cancel = () => {
@@ -421,7 +477,9 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     const id = key({ workspaceId, agentId });
     const closeRef = React.useRef(close);
     closeRef.current = close;
-    const popover = React.useMemo<OpenPopover>(() => ({ close: () => closeRef.current(), keepingCard: false }), [id]);
+    const popover = React.useMemo<OpenPopover>(() => ({
+      close: () => { cancelManualDock(id); closeRef.current(); }, keepingCard: false,
+    }), [id]);
     const onKeepingCardChange = useCallback((keeping: boolean) => { popover.keepingCard = keeping; }, [popover]);
     const read = useCallback(() => active.get(workspaceId)?.agentId === agentId, [workspaceId, agentId]);
     const docked = useSyncExternalStore(subscribe, read, read);
@@ -433,6 +491,13 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     }, [layout, agentId]);
     const chat = useSyncExternalStore(watchLayout, readChat, readChat);
     const status = useAgent(agentId, agent => agent.status) ?? null;
+    const statusRef = React.useRef(status);
+    statusRef.current = status;
+    const manualDockCancel = React.useRef<(() => void) | null>(null);
+    useEffect(() => () => {
+      manualDockCancel.current?.();
+      manualDockCancel.current = null;
+    }, [agentId, workspaceId]);
     useEffect(() => {
       if (!agentId || docked) return;
       const openPopovers = popovers.get(id) ?? new Set();
@@ -445,7 +510,13 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     }, [agentId, id, popover, docked]);
     if (docked) return null;
     const onDock = chat ? (at: number) => {
-      if (open({ workspaceId, agentId }, at, status, popover.close) === "unavailable") setFailed(true);
+      const result = open({ workspaceId, agentId }, at, status, popover.close);
+      if (result === "unavailable") setFailed(true);
+      else if (result === "waiting") {
+        manualDockCancel.current = scheduleManualDock(
+          { workspaceId, agentId }, at, () => statusRef.current, popover.close, () => setFailed(true),
+        );
+      }
     } : undefined;
     return <AnswerPillContent {...props} onDock={onDock} onKeepingCardChange={onKeepingCardChange} />;
   }
@@ -520,8 +591,9 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
         if (!deps.enabled() || !isRemembered({ workspaceId, agentId })) { closeRestored(layout); return; }
         if (currentAt !== null) {
           if (!canSplit) { closeRestored(layout); return; }
-          open({ workspaceId, agentId }, currentAt, status, undefined, true);
+          const result = open({ workspaceId, agentId }, currentAt, status, undefined, true);
           if (active.get(workspaceId)?.tabId === id) return;
+          if (result === "waiting") { retry(); return; }
           closeRestored(layout);
           return;
         }
@@ -546,6 +618,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     // The panel's Undock control cancels the conversation's remembered dock choice; the
     // card returns to the composer pill with its draft, and focus returns to that pill.
     const undock = () => {
+      cancelManualDock(key({ workspaceId, agentId }));
       const current = active.get(workspaceId);
       if (current?.tabId !== id || current.agentId !== agentId) return;
       if (Platform.OS === "web") pendingPillFocus.add(key({ workspaceId, agentId }));
@@ -584,10 +657,12 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       for (const cancelRetry of restoredTabRetries) cancelRetry();
       for (const cancelRetry of autoDockRetries) cancelRetry();
       autoDockDeadlines.clear();
-      pendingCloses.clear();
+      for (const cancelRetry of [...manualDockRetries.values()]) cancelRetry();
+      manualDockRetries.clear();
       stopSessions();
       stopPreferences();
       for (const dock of active.values()) release(dock, true);
+      pendingCloses.clear();
       popovers.clear();
       listeners.clear();
       remove();
