@@ -607,27 +607,197 @@ test("the timing anchor stays on the timing Pressable when hover moves the label
   h.unmount(); h.dispose();
 });
 
-test("the host-footer line keeps the timing label its natural width and truncates itself instead", () => {
+const makeMeasureRig = () => {
+  const rect = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height });
+  const doc = {
+    createRange() {
+      let target = null;
+      return {
+        selectNodeContents(element) { target = element; },
+        getClientRects() { return target && target.glyphRect ? [target.glyphRect] : []; },
+      };
+    },
+  };
+  const durationGlyph = rect(454, -215.5, 58.19, 15);
+  const durationEl = {
+    nodeType: 1,
+    textContent: "工作了 3s",
+    ownerDocument: doc,
+    parentElement: null,
+    getBoundingClientRect: () => rect(454, -221, 553.8, 24),
+    glyphRect: durationGlyph,
+  };
+  const endedEl = {
+    nodeType: 1,
+    textContent: "2:47",
+    ownerDocument: doc,
+    parentElement: null,
+    getBoundingClientRect: () => rect(454, -221, 553.8, 24),
+    glyphRect: rect(454, -215.5, 32, 15),
+  };
+  const pressable = {
+    nodeType: 1,
+    children: [durationEl, endedEl],
+    parentElement: null,
+    getBoundingClientRect: () => rect(454, -221, 553.8, 24),
+    querySelector: selector => (selector === '[data-testid="turn-footer-timing-label"]'
+      ? pressable.children.find(child => child.getAttribute && child.getAttribute("data-testid") === "turn-footer-timing-label") ?? null
+      : null),
+  };
+  durationEl.parentElement = pressable;
+  endedEl.parentElement = pressable;
+  durationEl.getAttribute = name => (name === "data-testid" ? "turn-footer-timing-label" : name === "aria-hidden" ? "false" : null);
+  endedEl.getAttribute = name => (name === "aria-hidden" ? "true" : null);
+  let containerBox = rect(398, -221, 804, 24);
+  const container = { nodeType: 1, children: [], parentElement: null, getBoundingClientRect: () => containerBox };
+  pressable.parentElement = container;
+  const footer = { nodeType: 1, getAttribute: () => null };
+  const origin = { getBoundingClientRect: () => rect(390, -221, 820, 56) };
+  const lineBox = rect(0, 0, 186.2, 16);
+  const lineGlyph = rect(0, 1, 186.2, 13);
+  const line = {
+    nodeType: 1,
+    ownerDocument: doc,
+    offsetParent: origin,
+    getBoundingClientRect: () => lineBox,
+    glyphRect: lineGlyph,
+  };
+  return {
+    rect,
+    anchor: { footer, container, pressable },
+    line,
+    durationEl,
+    endedEl,
+    setEndedWidth: width => { endedEl.glyphRect = rect(454, -215.5, width, 15); },
+    setContainerBox: box => { containerBox = box; },
+    hover: on => {
+      if (on) {
+        durationEl.getAttribute = name => (name === "aria-hidden" ? "true" : null);
+        endedEl.getAttribute = name => (name === "data-testid" ? "turn-footer-timing-label" : name === "aria-hidden" ? "false" : null);
+      } else {
+        durationEl.getAttribute = name => (name === "data-testid" ? "turn-footer-timing-label" : name === "aria-hidden" ? "false" : null);
+        endedEl.getAttribute = name => (name === "aria-hidden" ? "true" : null);
+      }
+    },
+  };
+};
+
+test("the host-footer line sits after the timing glyphs although the timing button fills the row", () => {
   const h = createToolHarness("ios", {});
   const mod = h.load("client/web-reply-tps.ts");
-  const dom = makeTurnFooterDom();
-  const doc = { defaultView: { getComputedStyle: () => ({ paddingLeft: "0px", paddingRight: "0px", columnGap: "8px" }) } };
-  const container = dom.make("div", {}, dom.rect(288, 24));
-  container.ownerDocument = doc;
-  const actions = dom.make("div", {}, dom.rect(88, 24));
-  const pressable = dom.make("div", {}, dom.rect(120, 24));
-  const labelA = dom.make("div", {}, dom.rect(80, 16), "Worked for 3s");
-  const labelB = dom.make("div", {}, dom.rect(84, 16), "Ended at 10:31");
-  dom.attach(container, actions);
-  dom.attach(container, pressable);
-  dom.attach(pressable, labelA);
-  dom.attach(pressable, labelB);
-  const line = dom.make("span", {}, dom.rect(0, 16));
-  // 288 row - 88 actions - 84 natural label - 2 gaps of 8 = 100 for the line.
-  assert.equal(mod.turnFooterAvailableWidth(container, line, pressable), 100);
-  // Wider row: the cap follows the leftover width, not the label's stretched box.
-  container.getBoundingClientRect = () => dom.rect(800, 24);
-  assert.equal(mod.turnFooterAvailableWidth(container, line, pressable), 800 - 88 - 84 - 16);
+  const rig = makeMeasureRig();
+  // Real host shape: the flex:1 timing button (and its width:100% label box) spans the whole
+  // remaining row, while the duration glyphs only reach 512.19 from x 454.
+  const geometry = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  assert.ok(geometry);
+  // left = glyph right (512.19) + 8, converted from the offsetParent at x 390: 130.19.
+  assert.ok(Math.abs(geometry.leftPx - 130.19) < 0.01, `left ${geometry.leftPx}`);
+  // maxWidth runs from that left edge to the container's right edge (1202): 681.
+  assert.equal(geometry.maxWidthPx, 681);
+  // The 16px line box is centered on the duration glyphs (center -208): top -215.5 - (-221) = 5.5.
+  assert.ok(Math.abs(geometry.topPx - 5.5) < 0.01, `top ${geometry.topPx}`);
+  // It is nowhere near the row's right edge (what a flex child after the filling button got).
+  assert.ok(geometry.leftPx < 200);
+  // The style uses absolute positioning and takes no flow space.
+  const target = { style: {} };
+  mod.applyReplyLineMountStyles(target, "turn-footer", {
+    turnFooterLeftPx: geometry.leftPx,
+    turnFooterTopPx: geometry.topPx,
+    maxWidthPx: geometry.maxWidthPx,
+  });
+  assert.equal(target.style.position, "absolute");
+  assert.equal(target.style.left, "130.19px");
+  assert.equal(target.style.top, "5.5px");
+  assert.equal(target.style.maxWidth, "681px");
+  assert.equal(target.style.pointerEvents, "none");
+  assert.equal(target.style.whiteSpace, "nowrap");
+  assert.equal(target.style.textOverflow, "ellipsis");
+  assert.ok(!target.style.flex && !target.style.minWidth && !target.style.alignSelf && !target.style.transform);
+  h.unmount(); h.dispose();
+});
+
+test("hover follows a longer ended wording, keeps the duration width for a shorter one, and restores", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const rig = makeMeasureRig();
+  const base = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  // Ended wording with a date is longer than "工作了 3s": the line moves after the wider one.
+  rig.setEndedWidth(72);
+  rig.hover(true);
+  const longer = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  assert.ok(Math.abs(longer.leftPx - 144) < 0.01, `hover left ${longer.leftPx}`);
+  assert.equal(longer.maxWidthPx, 1202 - 534);
+  // A shorter ended wording does not pull the line left of the duration wording.
+  rig.setEndedWidth(32);
+  const shorter = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  assert.ok(Math.abs(shorter.leftPx - base.leftPx) < 0.01);
+  assert.equal(shorter.maxWidthPx, base.maxWidthPx);
+  // Leaving hover restores the duration position.
+  rig.hover(false);
+  const restored = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  assert.ok(Math.abs(restored.leftPx - base.leftPx) < 0.01);
+  assert.equal(restored.maxWidthPx, base.maxWidthPx);
+  h.unmount(); h.dispose();
+});
+
+test("a resized row caps the line at the remaining width and truncates with an ellipsis", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const rig = makeMeasureRig();
+  const wide = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  assert.equal(wide.maxWidthPx, 681);
+  // Narrow the row: left stays after the timing glyphs, the width cap shrinks (1202 -> 600).
+  rig.setContainerBox(rig.rect(398, -221, 202, 24));
+  const narrow = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  assert.ok(Math.abs(narrow.leftPx - wide.leftPx) < 0.01);
+  assert.equal(narrow.maxWidthPx, Math.floor(600 - 520.19));
+  assert.equal(narrow.maxWidthPx, 79);
+  const target = { style: {} };
+  mod.applyReplyLineMountStyles(target, "turn-footer", {
+    turnFooterLeftPx: narrow.leftPx,
+    turnFooterTopPx: narrow.topPx,
+    maxWidthPx: narrow.maxWidthPx,
+  });
+  assert.equal(target.style.maxWidth, "79px");
+  assert.equal(target.style.display, "block");
+  assert.equal(target.style.overflow, "hidden");
+  assert.equal(target.style.textOverflow, "ellipsis");
+  // Widen again: the cap grows back instead of holding the narrow value.
+  rig.setContainerBox(rig.rect(398, -221, 804, 24));
+  const restored = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  assert.equal(restored.maxWidthPx, 681);
+  // Less room than the text itself: the cap clamps at 0 rather than going negative.
+  rig.setContainerBox(rig.rect(398, -221, 100, 24));
+  const tiny = mod.measureTurnFooterGeometry(rig.anchor, rig.line);
+  assert.equal(tiny.maxWidthPx, 0);
+  h.unmount(); h.dispose();
+});
+
+test("unchanged geometry does not rewrite the line styles", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const store = {};
+  const writes = [];
+  const style = {};
+  const keys = ["position", "top", "left", "transform", "zIndex", "maxWidth", "marginLeft", "marginTop", "flex", "minWidth", "alignSelf", "display", "pointerEvents", "fontSize", "lineHeight", "color", "whiteSpace", "overflow", "textOverflow", "userSelect"];
+  for (const key of keys) {
+    Object.defineProperty(style, key, {
+      enumerable: true,
+      get: () => store[key] ?? "",
+      set: value => { writes.push(key); store[key] = value; },
+    });
+  }
+  const target = { style };
+  const values = { turnFooterLeftPx: 130.19, turnFooterTopPx: 5.5, maxWidthPx: 681 };
+  mod.applyReplyLineMountStyles(target, "turn-footer", values);
+  assert.equal(store.position, "absolute");
+  assert.equal(store.left, "130.19px");
+  const after = writes.length;
+  mod.applyReplyLineMountStyles(target, "turn-footer", values);
+  assert.equal(writes.length, after, "identical values must not write style again");
+  mod.applyReplyLineMountStyles(target, "turn-footer", { ...values, turnFooterLeftPx: 144 });
+  assert.equal(store.left, "144px");
+  assert.ok(writes.length > after);
   h.unmount(); h.dispose();
 });
 
@@ -654,20 +824,19 @@ test("switching between host footer, toolbar and in-flow mounts clears every sta
   const mod = h.load("client/web-reply-tps.ts");
   const target = { style: {} };
   const s = target.style;
-  mod.applyReplyLineMountStyles(target, "turn-footer", { maxWidthPx: 180 });
-  assert.equal(s.position, "static");
+  mod.applyReplyLineMountStyles(target, "turn-footer", { turnFooterLeftPx: 130.19, turnFooterTopPx: 5.5, maxWidthPx: 681 });
+  assert.equal(s.position, "absolute");
   assert.equal(s.display, "block");
-  assert.equal(s.flex, "0 1 auto");
-  assert.equal(s.minWidth, "0");
-  assert.equal(s.alignSelf, "center");
-  assert.equal(s.marginTop, "0");
+  assert.equal(s.left, "130.19px");
+  assert.equal(s.top, "5.5px");
+  assert.equal(s.maxWidth, "681px");
+  assert.equal(s.pointerEvents, "none");
   assert.equal(s.whiteSpace, "nowrap");
   assert.equal(s.overflow, "hidden");
   assert.equal(s.textOverflow, "ellipsis");
   assert.equal(s.lineHeight, "16px");
-  assert.equal(s.maxWidth, "180px");
-  assert.ok(!s.transform && !s.top && !s.left && !s.zIndex && !s.marginLeft);
-  // Move to the toolbar fallback: host-footer-only styles are cleared.
+  assert.ok(!s.transform && !s.zIndex && !s.flex && !s.minWidth && !s.alignSelf && !s.marginLeft && !s.marginTop);
+  // Move to the toolbar fallback: turn-footer offsets are overwritten/cleared.
   mod.applyReplyLineMountStyles(target, "toolbar", { toolbarLeftPx: 328, toolbarTopPx: 4, maxWidthPx: 504 });
   assert.equal(s.position, "absolute");
   assert.equal(s.top, "0");
@@ -684,18 +853,223 @@ test("switching between host footer, toolbar and in-flow mounts clears every sta
   assert.equal(s.maxWidth, "804px");
   assert.ok(!s.transform && !s.top && !s.left && !s.zIndex && !s.flex && !s.minWidth && !s.alignSelf);
   // And back to the host footer: nothing from the toolbar or in-flow mount survives.
-  mod.applyReplyLineMountStyles(target, "turn-footer", { maxWidthPx: 120 });
-  assert.equal(s.position, "static");
-  assert.equal(s.flex, "0 1 auto");
-  assert.equal(s.marginTop, "0");
-  assert.equal(s.maxWidth, "120px");
-  assert.ok(!s.transform && !s.top && !s.left && !s.zIndex && !s.marginLeft);
+  mod.applyReplyLineMountStyles(target, "turn-footer", { turnFooterLeftPx: 144, turnFooterTopPx: 5.5, maxWidthPx: 668 });
+  assert.equal(s.position, "absolute");
+  assert.equal(s.left, "144px");
+  assert.equal(s.top, "5.5px");
+  assert.equal(s.maxWidth, "668px");
+  assert.ok(!s.transform && !s.zIndex && !s.marginLeft && !s.marginTop && !s.flex && !s.minWidth && !s.alignSelf);
   // A span left in the old right-aligned absolute style loses transform/offsets/width cap.
   const legacy = { style: { position: "absolute", top: "0", left: "0", transform: "translate(900px, 2px)", zIndex: "1", maxWidth: "120px", marginLeft: "8px" } };
-  mod.applyReplyLineMountStyles(legacy, "turn-footer", { maxWidthPx: 150 });
-  assert.equal(legacy.style.position, "static");
+  mod.applyReplyLineMountStyles(legacy, "turn-footer", { turnFooterLeftPx: 10, turnFooterTopPx: 2, maxWidthPx: 150 });
+  assert.equal(legacy.style.position, "absolute");
+  assert.equal(legacy.style.left, "10px");
+  assert.equal(legacy.style.top, "2px");
   assert.equal(legacy.style.maxWidth, "150px");
-  assert.equal(legacy.style.flex, "0 1 auto");
-  assert.ok(!legacy.style.transform && !legacy.style.top && !legacy.style.left && !legacy.style.zIndex && !legacy.style.marginLeft);
+  assert.ok(!legacy.style.transform && !legacy.style.zIndex && !legacy.style.marginLeft);
   h.unmount(); h.dispose();
+});
+
+const makeWebRenderRig = () => {
+  const state = { hidden: false };
+  const rect = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height });
+  const zero = () => rect(0, 0, 0, 0);
+  const matchesSelector = (element, selector) => {
+    const testid = /^\[data-testid="([^"]+)"\]$/.exec(selector);
+    if (testid) return element.attrs["data-testid"] === testid[1];
+    if (selector === "[data-history-row-id]") return element.attrs["data-history-row-id"] !== undefined;
+    if (selector === "[data-web-reply-tps]") return element.attrs["data-web-reply-tps"] !== undefined;
+    return false;
+  };
+  const doc = {};
+  const origin = { getBoundingClientRect: () => (state.hidden ? zero() : rect(390, 0, 820, 56)) };
+  const make = (tag, attrs, box, glyphRect) => {
+    const element = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      parentElement: null,
+      style: {},
+      textContent: "",
+      ownerDocument: doc,
+      offsetParent: null,
+      getBoundingClientRect: () => (state.hidden ? zero() : (box ?? zero())),
+      getAttribute: name => element.attrs[name] ?? null,
+      setAttribute: (name, value) => { element.attrs[name] = String(value); },
+      closest(selector) { let node = element; while (node) { if (matchesSelector(node, selector)) return node; node = node.parentElement; } return null; },
+      querySelectorAll(selector) { const out = []; const walk = node => { for (const child of node.children) { if (matchesSelector(child, selector)) out.push(child); walk(child); } }; walk(element); return out; },
+      querySelector(selector) { return element.querySelectorAll(selector)[0] ?? null; },
+      contains(other) { let node = other; while (node) { if (node === element) return true; node = node.parentElement; } return false; },
+      compareDocumentPosition: () => 0,
+      appendChild(child) { if (child.parentElement) child.parentElement.removeChild(child); child.parentElement = element; element.children.push(child); return child; },
+      insertBefore(child, ref) { if (child.parentElement) child.parentElement.removeChild(child); child.parentElement = element; const index = ref ? element.children.indexOf(ref) : -1; if (index >= 0) element.children.splice(index, 0, child); else element.children.push(child); return child; },
+      removeChild(child) { const index = element.children.indexOf(child); if (index >= 0) element.children.splice(index, 1); child.parentElement = null; return child; },
+      remove() { if (element.parentElement) element.parentElement.removeChild(element); },
+      insertAdjacentElement(position, node) { if (!element.parentElement) return null; element.parentElement.insertBefore(node, position === "afterend" ? element.nextElementSibling : element); return node; },
+      get nextElementSibling() { if (!element.parentElement) return null; const siblings = element.parentElement.children; return siblings[siblings.indexOf(element) + 1] ?? null; },
+    };
+    if (glyphRect) element.glyphRect = glyphRect;
+    return element;
+  };
+  const body = make("body", {});
+  let root = null;
+  doc.body = body;
+  doc.documentElement = body;
+  doc.defaultView = { addEventListener() {}, removeEventListener() {} };
+  doc.addEventListener = () => {};
+  doc.removeEventListener = () => {};
+  doc.contains = node => { let current = node; while (current) { if (current === body) return true; current = current.parentElement; } return false; };
+  doc.createRange = () => {
+    let target = null;
+    return {
+      selectNodeContents(element) { target = element; },
+      getClientRects() { return target && target.glyphRect ? [target.glyphRect] : []; },
+    };
+  };
+  doc.createElement = tag => {
+    const element = make(tag, {}, rect(0, 0, 186.2, 16), rect(0, 1, 186.2, 13));
+    element.offsetParent = origin;
+    return element;
+  };
+  doc.querySelectorAll = selector => {
+    if (selector === '[data-testid="agent-chat-scroll"]') return root ? [root] : [];
+    const out = [];
+    const walk = node => { for (const child of node.children) { if (matchesSelector(child, selector)) out.push(child); walk(child); } };
+    walk(body);
+    return out;
+  };
+  doc.querySelector = selector => doc.querySelectorAll(selector)[0] ?? null;
+  root = make("div", { "data-testid": "agent-chat-scroll" }, rect(380, 0, 840, 600));
+  body.appendChild(root);
+  const makeRow = (rowId, messageId, widths) => {
+    const row = make("div", { "data-history-row-id": rowId, "data-message-id": messageId, "data-testid": "assistant-message" }, rect(380, 0, 840, 148));
+    const toolbar = make("div", { "data-testid": "footer-toolbar" }, rect(398, 20, 804, 24));
+    const turnFooter = make("div", { "data-testid": "turn-footer" }, rect(390, 0, 820, 56));
+    const container = make("div", {}, rect(398, 0, 804, 24));
+    const actions = make("div", {}, rect(398, 0, 48, 24));
+    const pressable = make("button", {}, rect(454, 0, 553.8, 24));
+    const duration = make("div", { "data-testid": "turn-footer-timing-label", "aria-hidden": "false" }, rect(454, 0, 553.8, 24), rect(454, 5.5, widths.duration, 15));
+    const ended = make("div", { "aria-hidden": "true" }, rect(454, 0, 553.8, 24), rect(454, 5.5, widths.ended, 15));
+    duration.textContent = "工作了 3s";
+    ended.textContent = "2:47";
+    pressable.appendChild(duration);
+    pressable.appendChild(ended);
+    container.appendChild(actions);
+    container.appendChild(pressable);
+    turnFooter.appendChild(container);
+    row.appendChild(toolbar);
+    row.appendChild(turnFooter);
+    root.appendChild(row);
+    return { row, toolbar, turnFooter, container, pressable, duration, ended };
+  };
+  const addUserRow = rowId => {
+    const row = make("div", { "data-history-row-id": rowId, "data-testid": "user-message" }, rect(380, 0, 840, 101));
+    root.appendChild(row);
+    return row;
+  };
+  return { state, doc, root, makeRow, addUserRow, rect };
+};
+
+test("a hidden chat root keeps its lines in place, and a new reading mounts when it is shown again", async t => {
+  const h = createToolHarness("web", {});
+  const previous = { document: globalThis.document, MutationObserver: globalThis.MutationObserver, ResizeObserver: globalThis.ResizeObserver };
+  const rig = makeWebRenderRig();
+  const mutationObservers = [];
+  const resizeObservers = [];
+  class FakeMutationObserver {
+    constructor(callback) { this.callback = callback; this.options = null; mutationObservers.push(this); }
+    observe(target, options) { this.target = target; this.options = options; }
+    disconnect() { this.disconnected = true; }
+  }
+  class FakeResizeObserver {
+    constructor(callback) { this.callback = callback; this.targets = []; resizeObservers.push(this); }
+    observe(target) { this.targets.push(target); }
+    disconnect() { this.disconnected = true; }
+  }
+  globalThis.document = rig.doc;
+  globalThis.MutationObserver = FakeMutationObserver;
+  globalThis.ResizeObserver = FakeResizeObserver;
+  let stop = () => {};
+  t.after(() => {
+    stop();
+    h.unmount();
+    h.dispose();
+    globalThis.document = previous.document;
+    globalThis.MutationObserver = previous.MutationObserver;
+    globalThis.ResizeObserver = previous.ResizeObserver;
+  });
+  const contexts = h.load("client/answer-context.ts");
+  const mod = h.load("client/web-reply-tps.ts");
+  const row1 = rig.makeRow("r1", "m1", { duration: 58.19, ended: 32 });
+  rig.addUserRow("r1u");
+  const row2 = rig.makeRow("r2", "m2", { duration: 58.19, ended: 32 });
+  contexts.noteAssistantMessageTimes("agent-h", [{ messageId: "m1", at: 1000 }, { messageId: "m2", at: 2000 }]);
+  contexts.attachTurnTps("agent-h", 1000, { tokens: 1800, tokensPerSecond: 478 });
+  const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
+  stop = mod.startWebReplyTps({ locale: "zh-CN" });
+  await tick(220);
+  const rootObserver = mutationObservers.find(observer => observer.target === rig.root);
+  const resizeObserver = resizeObservers.find(observer => observer.targets.includes(rig.root));
+  assert.ok(rootObserver, "the chat root gets a mutation observer");
+  assert.ok(resizeObserver, "the chat root gets a resize observer");
+  // Report the visible size once, the way a ResizeObserver does on observe.
+  resizeObserver.callback([{ target: rig.root, contentRect: { width: 840, height: 600 } }]);
+  await tick(220);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  const line1 = lines()[0];
+  assert.equal(line1.parentElement, row1.container);
+  assert.equal(row1.pressable.nextElementSibling, line1);
+  assert.equal(line1.style.position, "absolute");
+  assert.equal(line1.style.left, "130.19px");
+  assert.equal(line1.style.top, "5.5px");
+  assert.equal(line1.style.maxWidth, "681px");
+  // Hover/tap flips aria-hidden and moves the timing testid; the observer repositions the
+  // line right in its callback, without waiting for the 150ms render throttle.
+  row1.duration.attrs["aria-hidden"] = "true";
+  delete row1.duration.attrs["data-testid"];
+  row1.ended.attrs["aria-hidden"] = "false";
+  row1.ended.attrs["data-testid"] = "turn-footer-timing-label";
+  row1.ended.glyphRect = rig.rect(454, 5.5, 72, 15);
+  rootObserver.callback([
+    { type: "attributes", target: row1.duration },
+    { type: "attributes", target: row1.ended },
+  ]);
+  assert.equal(line1.style.left, "144px");
+  assert.equal(line1.style.maxWidth, "668px");
+  // Back to the duration wording: the line returns to the duration edge.
+  row1.duration.attrs["aria-hidden"] = "false";
+  row1.duration.attrs["data-testid"] = "turn-footer-timing-label";
+  row1.ended.attrs["aria-hidden"] = "true";
+  delete row1.ended.attrs["data-testid"];
+  rootObserver.callback([{ type: "attributes", target: row1.duration }]);
+  assert.equal(line1.style.left, "130.19px");
+  // Hide the chat root (background tab): the root's box goes to zero.
+  rig.state.hidden = true;
+  resizeObserver.callback([{ target: rig.root, contentRect: { width: 0, height: 0 } }]);
+  await tick(220);
+  assert.equal(lines().length, 1);
+  assert.equal(line1.parentElement, row1.container, "a hidden root must not move the line");
+  assert.equal(line1.style.position, "absolute");
+  assert.equal(line1.style.left, "130.19px");
+  // A reading arriving while the root is hidden mounts on the next visible pass, not while hidden.
+  contexts.attachTurnTps("agent-h", 2000, { tokens: 1600, tokensPerSecond: 425 });
+  await tick(220);
+  assert.equal(lines().length, 1);
+  // Show the root again: the resize observer schedules a render; the existing line stays
+  // after the timing wording and the new reading mounts on its own turn-footer.
+  rig.state.hidden = false;
+  resizeObserver.callback([{ target: rig.root, contentRect: { width: 840, height: 600 } }]);
+  await tick(220);
+  assert.equal(lines().length, 2);
+  assert.equal(line1.parentElement, row1.container);
+  assert.equal(row1.pressable.nextElementSibling, line1);
+  assert.equal(line1.style.left, "130.19px");
+  const line2 = lines().find(element => element !== line1);
+  assert.equal(line2.parentElement, row2.container);
+  assert.equal(row2.pressable.nextElementSibling, line2);
+  assert.equal(line2.style.position, "absolute");
+  assert.equal(line2.style.left, "130.19px");
+  assert.equal(line2.style.maxWidth, "681px");
 });

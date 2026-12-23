@@ -7,14 +7,21 @@
  * reading and draws a read-only line: "本轮 1,800 token · 约 478 token/秒".
  *
  * With better-paseo installed (its `footer-toolbar` row is present) the line goes on the
- * host's own `turn-footer` row, right after the "Worked for …" timing button, as an in-flow
- * flex child on the same 24px line. The virtual list reuses row nodes and the host redraws
- * its footer, so every pass re-checks the line is still right after that button and puts it
- * back when it was dropped. When the host footer mounts later than the reply footer the
- * line waits one short stretch (the same 600ms the footerless case uses); a footer still
- * missing after that falls back to the reply footer, left-aligned right after its content,
- * and moves to the host footer as soon as it appears. Without better-paseo the line is an
- * in-flow block inside the reply row, so the virtual list re-measures the row height.
+ * host's own `turn-footer` row, right after the "Worked for …" timing wording, on the same
+ * 24px line. The host timing button is `flex:1` and fills the row (its label is
+ * `width:100%`), so the line is absolutely positioned without taking flow space and follows
+ * the measured text glyphs: its left edge is the duration wording's real right edge plus one
+ * gap, and its width caps at the row's right edge with an ellipsis. When the hover (tap)
+ * swaps in the ended wording the line follows the wider of the two texts, and an
+ * aria-hidden observer repositions that row at once without the render throttle; nothing of
+ * the host's own elements is restyled. The virtual list reuses row nodes and the host
+ * redraws its footer, so every pass re-checks the line is still in the right turn-footer
+ * after that button and puts it back when it was dropped. When the host footer mounts later
+ * than the reply footer the line waits one short stretch (the same 600ms the footerless
+ * case uses); a footer still missing after that falls back to the reply footer, left-aligned
+ * right after its content, and moves to the host footer as soon as it appears. Without
+ * better-paseo the line is an in-flow block inside the reply row, so the virtual list
+ * re-measures the row height.
  *
  * Readings come from the same per-turn table the answer card, the "This turn" panel and
  * the composer pill read. That table is keyed by the conversation and the reply instant;
@@ -190,6 +197,9 @@ export type ReplyLineMountKind = "turn-footer" | "toolbar" | "inline";
 export interface ReplyLineMountStyleValues {
   /** Width cap in px for the turn-footer mount or the toolbar fallback. */
   maxWidthPx?: number | null;
+  /** Left and top offsets in px for the absolutely positioned turn-footer mount. */
+  turnFooterLeftPx?: number;
+  turnFooterTopPx?: number;
   /** Transform offsets in px for the absolutely positioned toolbar fallback. */
   toolbarLeftPx?: number;
   toolbarTopPx?: number;
@@ -237,54 +247,58 @@ export function clearReplyLineMountStyles(target: ReplyLineStyleTarget): void {
   }
 }
 
+function formatPx(value: number): string {
+  return `${Math.round(value * 100) / 100}px`;
+}
+
 /**
- * Applies one mount placement to the line span after clearing the previous placement's
- * styles. The host turn-footer mount is an ordinary flex child right after the timing
- * button: it keeps the host's 24px row (16px line, margin-top 0), lets the host label keep
- * its natural width through the width cap, and truncates itself with an ellipsis when the
- * row runs out of room. The toolbar fallback stays absolutely positioned at the left edge
- * right after the existing content instead of hugging the right edge. The in-flow fallback
- * keeps the reply-text offset and width.
+ * Applies one mount placement to the line span, writing only values that changed and
+ * clearing styles that belong to other placements. The host turn-footer mount is absolutely
+ * positioned so it takes no flow space and never restyles the host's own flex:1 timing
+ * button: it sits at the measured left offset (after the duration wording's glyphs), capped
+ * at the row's right edge so long text truncates with an ellipsis, and its top centers the
+ * 16px line on the timing text. The toolbar fallback stays absolutely positioned at the left
+ * edge right after the existing content instead of hugging the right edge. The in-flow
+ * fallback keeps the reply-text offset and width.
  */
 export function applyReplyLineMountStyles(
   target: ReplyLineStyleTarget,
   placement: ReplyLineMountKind,
   values: ReplyLineMountStyleValues = {},
 ): void {
-  clearReplyLineMountStyles(target);
   const style = target.style as unknown as Record<string, string>;
-  for (const [key, value] of Object.entries(REPLY_LINE_BASE_STYLES)) style[key] = value;
+  const desired: Record<string, string> = { ...REPLY_LINE_BASE_STYLES };
   if (placement === "turn-footer") {
-    style["position"] = "static";
-    style["flex"] = "0 1 auto";
-    style["minWidth"] = "0";
-    style["alignSelf"] = "center";
-    style["marginTop"] = "0";
-    style["marginLeft"] = "";
-    if (typeof values.maxWidthPx === "number" && Number.isFinite(values.maxWidthPx)) {
-      style["maxWidth"] = `${Math.max(0, Math.floor(values.maxWidthPx))}px`;
-    }
-    return;
-  }
-  if (placement === "toolbar") {
-    style["position"] = "absolute";
-    style["top"] = "0";
-    style["left"] = "0";
-    style["zIndex"] = "1";
+    desired["position"] = "absolute";
+    desired["left"] = formatPx(typeof values.turnFooterLeftPx === "number" && Number.isFinite(values.turnFooterLeftPx) ? values.turnFooterLeftPx : 0);
+    desired["top"] = formatPx(typeof values.turnFooterTopPx === "number" && Number.isFinite(values.turnFooterTopPx) ? values.turnFooterTopPx : 0);
+    desired["maxWidth"] = formatPx(typeof values.maxWidthPx === "number" && Number.isFinite(values.maxWidthPx) ? Math.max(0, Math.floor(values.maxWidthPx)) : 0);
+  } else if (placement === "toolbar") {
+    desired["position"] = "absolute";
+    desired["top"] = "0";
+    desired["left"] = "0";
+    desired["zIndex"] = "1";
     const left = typeof values.toolbarLeftPx === "number" && Number.isFinite(values.toolbarLeftPx) ? Math.round(values.toolbarLeftPx) : 0;
     const top = typeof values.toolbarTopPx === "number" && Number.isFinite(values.toolbarTopPx) ? Math.round(values.toolbarTopPx) : 0;
-    style["transform"] = `translate(${left}px, ${top}px)`;
+    desired["transform"] = `translate(${left}px, ${top}px)`;
     if (typeof values.maxWidthPx === "number" && Number.isFinite(values.maxWidthPx)) {
-      style["maxWidth"] = `${Math.max(0, Math.floor(values.maxWidthPx))}px`;
+      desired["maxWidth"] = formatPx(Math.max(0, Math.floor(values.maxWidthPx)));
     }
-    return;
+  } else {
+    desired["position"] = "static";
+    desired["marginTop"] = "2px";
+    desired["marginLeft"] = `${Math.max(0, Math.round(values.inlineMarginLeftPx ?? 0))}px`;
+    desired["maxWidth"] = typeof values.inlineMaxWidthPx === "number" && Number.isFinite(values.inlineMaxWidthPx)
+      ? formatPx(Math.max(0, Math.floor(values.inlineMaxWidthPx)))
+      : "100%";
   }
-  style["position"] = "static";
-  style["marginTop"] = "2px";
-  style["marginLeft"] = `${Math.max(0, Math.round(values.inlineMarginLeftPx ?? 0))}px`;
-  style["maxWidth"] = typeof values.inlineMaxWidthPx === "number" && Number.isFinite(values.inlineMaxWidthPx)
-    ? `${Math.max(0, Math.floor(values.inlineMaxWidthPx))}px`
-    : "100%";
+  for (const key of REPLY_LINE_MOUNT_STYLE_KEYS) {
+    if (key in desired) continue;
+    if (style[key]) style[key] = "";
+  }
+  for (const [key, value] of Object.entries(desired)) {
+    if (style[key] !== value) style[key] = value;
+  }
 }
 
 export interface TurnFooterAnchor {
@@ -379,98 +393,204 @@ export function turnFooterAnchor(footer: Element): TurnFooterAnchor | null {
   return { footer, container, pressable };
 }
 
-/** Natural width of the timing label: the widest of its texts, measured as glyph runs. */
-function naturalLabelWidth(pressable: Element): number | null {
-  const doc = pressable.ownerDocument ?? null;
-  const children = pressable.children ? Array.from(pressable.children) : [];
-  let widest = 0;
-  const measure = (element: Element): number => {
-    if (doc && typeof doc.createRange === "function") {
-      try {
-        const range = doc.createRange();
-        range.selectNodeContents(element);
-        const rect = typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : null;
-        if (rect && Number.isFinite(rect.width) && rect.width > 0) return rect.width;
-      } catch {
-        /* fall back to the box or the text estimate below */
-      }
-    }
-    try {
-      const box = element.getBoundingClientRect();
-      if (box && Number.isFinite(box.width) && box.width > 0) return box.width;
-    } catch {
-      /* ignore */
-    }
-    return 0;
-  };
-  for (const child of children) widest = Math.max(widest, measure(child));
-  if (widest > 0) return Math.ceil(widest);
-  let longest = "";
-  for (const child of children) {
-    const text = child.textContent ?? "";
-    if (text.trim().length > longest.trim().length) longest = text;
+export interface TurnFooterTextRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface TurnFooterLineGeometryInput {
+  containerLeft: number;
+  containerRight: number;
+  originLeft: number;
+  originTop: number;
+  /** Glyph box of the first timing text (the duration wording). */
+  duration: TurnFooterTextRect | null;
+  /** Glyph box of the second timing text (the hover/ended wording). */
+  ended: TurnFooterTextRect | null;
+  /** Whether the second (ended) text is the one currently shown. */
+  hovered: boolean;
+  /** Glyph center minus 16px line-box center of our own line, in px. */
+  glyphBias?: number;
+}
+
+export interface TurnFooterLineGeometry {
+  leftPx: number;
+  topPx: number;
+  maxWidthPx: number;
+}
+
+const TURN_FOOTER_LINE_HEIGHT = 16;
+const TURN_FOOTER_TEXT_GAP = 8;
+
+/**
+ * Geometry of the absolutely positioned line inside the host turn-footer. The host timing
+ * button is `flex:1` and fills the row while its label is `width:100%`, so the line follows
+ * the measured text glyphs, never a box: its left edge is the duration wording's real right
+ * edge plus one gap. While the hover (a tap on touch) shows the ended wording, the left edge
+ * uses the wider of the two texts plus the gap so a longer ended time is not covered; back on
+ * the duration wording it returns to the duration width. The width cap runs to the container's
+ * right edge (truncating with an ellipsis), and the top centers the 16px line on the visible
+ * timing glyphs.
+ */
+export function turnFooterLineGeometry(input: TurnFooterLineGeometryInput): TurnFooterLineGeometry | null {
+  const { containerLeft, containerRight, originLeft, originTop, duration, ended, hovered } = input;
+  if (!duration) return null;
+  const numbers = [containerLeft, containerRight, originLeft, originTop, duration.left, duration.top, duration.width, duration.height];
+  if (!numbers.every(Number.isFinite)) return null;
+  if (!(containerRight > containerLeft)) return null;
+  let targetLeft: number;
+  if (hovered && ended && Number.isFinite(ended.width) && Number.isFinite(ended.left)) {
+    const widest = Math.max(duration.width, ended.width);
+    targetLeft = duration.left + widest + TURN_FOOTER_TEXT_GAP;
+  } else {
+    targetLeft = duration.left + duration.width + TURN_FOOTER_TEXT_GAP;
   }
-  if (!longest.trim()) longest = pressable.textContent ?? "";
-  const trimmed = longest.trim();
-  if (!trimmed) return null;
-  return Math.ceil(trimmed.length * 7);
+  const visible = hovered && ended ? ended : duration;
+  const visibleTop = Number.isFinite(visible.top) ? visible.top : duration.top;
+  const visibleHeight = Number.isFinite(visible.height) ? visible.height : duration.height;
+  const bias = typeof input.glyphBias === "number" && Number.isFinite(input.glyphBias) ? input.glyphBias : 0;
+  const topPx = visibleTop + visibleHeight / 2 - TURN_FOOTER_LINE_HEIGHT / 2 - bias - originTop;
+  const maxWidthPx = Math.floor(containerRight - targetLeft);
+  return {
+    leftPx: targetLeft - originLeft,
+    topPx,
+    maxWidthPx: maxWidthPx > 0 ? maxWidthPx : 0,
+  };
+}
+
+interface MeasuredRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width?: number;
+  height?: number;
+}
+
+function normalizeRect(rect: MeasuredRect | null | undefined): TurnFooterTextRect | null {
+  if (!rect) return null;
+  const width = typeof rect.width === "number" && Number.isFinite(rect.width) ? rect.width : rect.right - rect.left;
+  const height = typeof rect.height === "number" && Number.isFinite(rect.height) ? rect.height : rect.bottom - rect.top;
+  if (![rect.left, rect.top, width, height].every(Number.isFinite)) return null;
+  if (!(width > 0) || !(height > 0)) return null;
+  return { left: rect.left, right: rect.left + width, top: rect.top, bottom: rect.top + height, width, height };
+}
+
+function unionRects(rects: ArrayLike<MeasuredRect>): TurnFooterTextRect | null {
+  let left = Infinity;
+  let right = -Infinity;
+  let top = Infinity;
+  let bottom = -Infinity;
+  for (const raw of Array.from(rects)) {
+    const rect = normalizeRect(raw);
+    if (!rect) continue;
+    left = Math.min(left, rect.left);
+    right = Math.max(right, rect.right);
+    top = Math.min(top, rect.top);
+    bottom = Math.max(bottom, rect.bottom);
+  }
+  if (!Number.isFinite(left) || !Number.isFinite(right) || !(right > left) || !(bottom > top)) return null;
+  return { left, right, top, bottom, width: right - left, height: bottom - top };
 }
 
 /**
- * Room left for the line in the host turn-footer row: the container width minus padding,
- * the other children's widths (the timing button at its natural label width, not the width
- * it was stretched to) and one gap per other child. The line then truncates itself inside
- * that room instead of squeezing the host label.
+ * Glyph box of one text element measured with a Range over its content, not the element's
+ * own box: the host's timing texts are `width:100%` of a `flex:1` button, so their boxes span
+ * the whole row while the glyphs only reach the text. Falls back to a small text-length
+ * estimate anchored at the element's left edge when Range is unavailable.
  */
-export function turnFooterAvailableWidth(container: Element, line: Element, pressable: Element): number {
+function elementTextRect(element: Element): TurnFooterTextRect | null {
+  const doc = element.ownerDocument ?? null;
+  if (doc && typeof doc.createRange === "function") {
+    try {
+      const range = doc.createRange();
+      range.selectNodeContents(element);
+      if (typeof range.getClientRects === "function") {
+        const union = unionRects(range.getClientRects());
+        if (union) return union;
+      }
+      if (typeof range.getBoundingClientRect === "function") {
+        const single = normalizeRect(range.getBoundingClientRect());
+        if (single) return single;
+      }
+    } catch {
+      /* fall through to the text-length estimate */
+    }
+  }
   let box: ReturnType<Element["getBoundingClientRect"]>;
   try {
-    box = container.getBoundingClientRect();
+    box = element.getBoundingClientRect();
   } catch {
-    return 0;
+    return null;
   }
-  if (!box || !Number.isFinite(box.width) || box.width <= 0) return 0;
-  const doc = container.ownerDocument ?? null;
-  const view = doc?.defaultView ?? null;
-  let style: CSSStyleDeclaration | null = null;
-  if (view && typeof view.getComputedStyle === "function") {
+  const text = (element.textContent ?? "").trim();
+  if (!text || !box || !Number.isFinite(box.left) || !Number.isFinite(box.top)) return null;
+  const estimatedWidth = Math.max(1, text.length * 7);
+  const height = Number.isFinite(box.height) && box.height > 0 ? box.height : 16;
+  return { left: box.left, right: box.left + estimatedWidth, top: box.top, bottom: box.top + height, width: estimatedWidth, height };
+}
+
+/**
+ * Measures the host turn-footer geometry around one line span: the two timing texts' glyph
+ * boxes (duration first, ended second), which one is currently shown (the timing testid
+ * moves to the second text on hover/tap), the containing block offset (the span must already
+ * be positioned absolute), and how far our own line's glyphs sit from its 16px box center.
+ */
+export function measureTurnFooterGeometry(anchor: TurnFooterAnchor, line: HTMLElement): TurnFooterLineGeometry | null {
+  let containerBox: ReturnType<Element["getBoundingClientRect"]>;
+  try {
+    containerBox = anchor.container.getBoundingClientRect();
+  } catch {
+    return null;
+  }
+  if (!containerBox || !Number.isFinite(containerBox.left) || !Number.isFinite(containerBox.right)) return null;
+  const children = anchor.pressable.children ? Array.from(anchor.pressable.children) : [];
+  let label: Element | null = null;
+  try {
+    label = typeof anchor.pressable.querySelector === "function" ? anchor.pressable.querySelector(TURN_FOOTER_TIMING_LABEL_SELECTOR) : null;
+  } catch {
+    label = null;
+  }
+  const durationElement = children[0] ?? label;
+  if (!durationElement) return null;
+  const endedElement = children.length > 1 ? children[1] ?? null : null;
+  const duration = elementTextRect(durationElement);
+  const ended = endedElement ? elementTextRect(endedElement) : null;
+  const hovered = !!ended && !!label && children.length > 1 && label === children[1];
+  const offsetParent = line.offsetParent as HTMLElement | null;
+  if (!offsetParent || typeof offsetParent.getBoundingClientRect !== "function") return null;
+  let originBox: ReturnType<Element["getBoundingClientRect"]>;
+  try {
+    originBox = offsetParent.getBoundingClientRect();
+  } catch {
+    return null;
+  }
+  let glyphBias = 0;
+  const lineGlyph = elementTextRect(line);
+  if (lineGlyph) {
     try {
-      style = view.getComputedStyle(container);
-    } catch {
-      style = null;
-    }
-  }
-  const px = (value: string | null | undefined): number => {
-    const parsed = parseFloat(value ?? "");
-    return Number.isFinite(parsed) ? parsed : 0;
-  };
-  const paddingLeft = px(style?.paddingLeft);
-  const paddingRight = px(style?.paddingRight);
-  let gap = px(style?.columnGap);
-  if (!(gap > 0)) gap = px(style?.gap);
-  if (!(gap > 0)) gap = 8;
-  let used = paddingLeft + paddingRight;
-  let others = 0;
-  const children = container.children ? Array.from(container.children) : [];
-  for (const child of children) {
-    if (child === line) continue;
-    others += 1;
-    if (child === pressable) {
-      const natural = naturalLabelWidth(pressable);
-      if (natural !== null) {
-        used += natural;
-        continue;
+      const lineBox = line.getBoundingClientRect();
+      if (lineBox && Number.isFinite(lineBox.top) && Number.isFinite(lineBox.height) && lineBox.height > 0) {
+        glyphBias = lineGlyph.top + lineGlyph.height / 2 - (lineBox.top + lineBox.height / 2);
       }
-    }
-    try {
-      const childBox = child.getBoundingClientRect();
-      if (childBox && Number.isFinite(childBox.width) && childBox.width > 0) used += childBox.width;
     } catch {
-      /* ignore unmeasurable children */
+      /* keep 0 */
     }
   }
-  const available = Math.floor(box.width - used - gap * others);
-  return available > 0 ? available : 0;
+  return turnFooterLineGeometry({
+    containerLeft: containerBox.left,
+    containerRight: containerBox.right,
+    originLeft: originBox.left,
+    originTop: originBox.top,
+    duration,
+    ended,
+    hovered,
+    glyphBias,
+  });
 }
 
 export interface ReplyLineToolbarLayoutInput {
@@ -700,6 +820,8 @@ interface MountedLine {
   waitRow: HTMLElement | null;
   waitSince: number | null;
   waitTimer: ReturnType<typeof setTimeout> | null;
+  /** The host turn-footer anchor this line is currently mounted in, if any. */
+  turnFooter: TurnFooterAnchor | null;
 }
 
 interface RootState {
@@ -713,6 +835,25 @@ interface CachedRow {
   info: ReplyRowInfo;
 }
 
+/** A chat root that is display:none (a background tab) has a zero box; leave it alone. */
+function elementHasBox(element: Element): boolean {
+  try {
+    const box = element.getBoundingClientRect();
+    return !!box && Number.isFinite(box.width) && Number.isFinite(box.height) && box.width > 0 && box.height > 0;
+  } catch {
+    return false;
+  }
+}
+
+function turnFooterAncestor(element: Element | null): Element | null {
+  let node: Element | null = element;
+  while (node) {
+    if (typeof node.getAttribute === "function" && node.getAttribute("data-testid") === "turn-footer") return node;
+    node = node.parentElement;
+  }
+  return null;
+}
+
 /**
  * Mounts the web reply speed lines and returns the cleanup function. Every platform other
  * than web, and a document without MutationObserver, gets a no-op cleanup.
@@ -723,6 +864,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
   if (!doc || typeof doc.querySelector !== "function") return () => {};
   const MutationObserverCtor = (globalThis as { MutationObserver?: typeof MutationObserver }).MutationObserver;
   if (typeof MutationObserverCtor !== "function") return () => {};
+  const ResizeObserverCtor = (globalThis as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver;
 
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -730,6 +872,8 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
   const lines = new Map<string, MountedLine>();
   const rowCache = new Map<string, CachedRow>();
   const rootObservers = new Map<Element, MutationObserver>();
+  const rootResizeObservers = new Map<Element, ResizeObserver>();
+  const rootSizes = new Map<Element, { width: number; height: number }>();
   const rootStates = new Map<Element, RootState>();
 
   const clearWaitTimer = (line: MountedLine): void => {
@@ -785,9 +929,45 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     return element.matches(CHAT_SELECTOR) || !!element.querySelector(CHAT_SELECTOR);
   };
 
+  const repositionTurnFooterLine = (line: MountedLine): void => {
+    const anchor = line.turnFooter;
+    if (!anchor || line.element.parentElement !== anchor.container) return;
+    const geometry = measureTurnFooterGeometry(anchor, line.element);
+    if (!geometry) return;
+    applyReplyLineMountStyles(line.element, "turn-footer", {
+      turnFooterLeftPx: geometry.leftPx,
+      turnFooterTopPx: geometry.topPx,
+      maxWidthPx: geometry.maxWidthPx,
+    });
+  };
+
   const watchRoot = (root: Element): void => {
     if (rootObservers.has(root)) return;
     const observer = new MutationObserverCtor((records) => {
+      if (!elementHasBox(root)) return;
+      // Hover/tap flips the two timing texts' aria-hidden and moves the timing testid:
+      // reposition that footer's line right in this callback, without the render throttle.
+      for (const record of records) {
+        if (record.type !== "attributes") continue;
+        if (isOwnNode(record.target)) continue;
+        const target = record.target.nodeType === 1 ? record.target as Element : (record.target as { parentElement?: Element | null }).parentElement ?? null;
+        if (!target) continue;
+        const footer = turnFooterAncestor(target);
+        if (!footer) continue;
+        const parent = target.parentElement;
+        if (!parent || parent === footer) continue;
+        let timingParent = false;
+        try {
+          timingParent = typeof parent.querySelector === "function" && !!parent.querySelector(TURN_FOOTER_TIMING_LABEL_SELECTOR);
+        } catch {
+          timingParent = false;
+        }
+        if (!timingParent) continue;
+        for (const line of lines.values()) {
+          if (line.turnFooter?.footer !== footer) continue;
+          repositionTurnFooterLine(line);
+        }
+      }
       let addedFooter = false;
       for (const record of records) {
         if (record.type !== "childList" || isOwnMutation(record)) continue;
@@ -816,14 +996,47 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         removeInFlowLines(root);
       }
       for (const record of records) {
+        if (record.type === "attributes") continue;
         if (isOwnMutation(record)) continue;
         schedule();
         return;
       }
     });
-    // Structural changes only: no style attributes and no streaming text characters.
-    observer.observe(root, { childList: true, subtree: true });
+    // Structural changes plus the timing texts' aria-hidden flips (hover/tap): no style
+    // attributes and no streaming text characters.
+    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden"] });
     rootObservers.set(root, observer);
+    if (typeof ResizeObserverCtor === "function") {
+      const resizeObserver = new ResizeObserverCtor((entries) => {
+        for (const entry of entries) {
+          const target = entry.target as Element;
+          const content = entry.contentRect as { width?: number; height?: number } | null | undefined;
+          let width = content && typeof content.width === "number" && Number.isFinite(content.width) ? content.width : 0;
+          let height = content && typeof content.height === "number" && Number.isFinite(content.height) ? content.height : 0;
+          if (!(width > 0) && !(height > 0)) {
+            try {
+              const rect = target.getBoundingClientRect();
+              width = rect && Number.isFinite(rect.width) ? rect.width : 0;
+              height = rect && Number.isFinite(rect.height) ? rect.height : 0;
+            } catch {
+              /* keep zeros */
+            }
+          }
+          const previous = rootSizes.get(target);
+          rootSizes.set(target, { width, height });
+          const wasVisible = !!previous && previous.width > 0 && previous.height > 0;
+          const nowVisible = width > 0 && height > 0;
+          // Coming back from hidden (zero box) or a width change can move every line.
+          if ((!wasVisible && nowVisible) || (previous && previous.width !== width)) schedule();
+        }
+      });
+      try {
+        resizeObserver.observe(root);
+        rootResizeObservers.set(root, resizeObserver);
+      } catch {
+        /* ResizeObserver cannot observe this root; the other triggers still apply */
+      }
+    }
   };
 
   function clearLines(): void {
@@ -843,6 +1056,22 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     }
   }
 
+  /**
+   * A hidden chat root (background tab: display:none, zero box) keeps its lines exactly as
+   * they are: no wait timer runs and hidden time does not count toward the footer wait. A
+   * waiting line starts its wait over when the root is visible again.
+   */
+  function pauseRootLines(root: Element): void {
+    for (const line of lines.values()) {
+      if (line.root !== root) continue;
+      clearWaitTimer(line);
+      if (line.waitRow !== null) {
+        line.waitRow = null;
+        line.waitSince = null;
+      }
+    }
+  }
+
   function render(): void {
     const roots = [...doc!.querySelectorAll(CHAT_SELECTOR)];
     for (const [root, observer] of [...rootObservers]) {
@@ -850,17 +1079,29 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       try { observer.disconnect(); } catch { /* already gone */ }
       rootObservers.delete(root);
       rootStates.delete(root);
+      const resizeObserver = rootResizeObservers.get(root);
+      if (resizeObserver) {
+        try { resizeObserver.disconnect(); } catch { /* already gone */ }
+        rootResizeObservers.delete(root);
+      }
+      rootSizes.delete(root);
     }
     if (!roots.length) {
       clearLines();
       return;
     }
     for (const root of roots) watchRoot(root);
+    const hiddenRoots = new Set<Element>();
     const live = new Set<string>();
     const wanted = new Map<string, { row: HTMLElement; root: Element; footer: Element | null; turnFooter: TurnFooterAnchor | null; reading: LatestTurnTps; rootState: RootState; rootHasFooter: boolean }>();
     const now = Date.now();
 
     for (const root of roots) {
+      if (!elementHasBox(root)) {
+        hiddenRoots.add(root);
+        pauseRootLines(root);
+        continue;
+      }
       let rootState = rootStates.get(root);
       if (!rootState) {
         rootState = { seenFooter: false, confirmedAbsent: false, footerGoneAt: null };
@@ -931,6 +1172,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     }
 
     for (const [id, line] of lines) {
+      if (hiddenRoots.has(line.root)) continue;
       if (!wanted.has(id) || !doc!.contains(line.row)) {
         clearWaitTimer(line);
         line.element.remove();
@@ -947,7 +1189,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         element.setAttribute("aria-hidden", "true");
         element.setAttribute("data-paseo-markdown-ignore", "true");
         applyReplyLineMountStyles(element, "inline", { inlineMarginLeftPx: 0, inlineMaxWidthPx: null });
-        line = { element, row, root, text: "", waitRow: null, waitSince: null, waitTimer: null };
+        line = { element, row, root, text: "", waitRow: null, waitSince: null, waitTimer: null, turnFooter: null };
         lines.set(id, line);
       }
       line.row = row;
@@ -973,21 +1215,23 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         footerGoneAt: rootState.footerGoneAt,
       });
       if (gate.placement === "wait") {
+        line.turnFooter = null;
         if (line.element.parentElement !== null) line.element.remove();
         setWaitTimer(line, gate.waitMs);
         continue;
       }
       if (gate.placement === "turn-footer" && turnFooter) {
-        // Preferred mount with better-paseo installed: an ordinary flex child on the host's
-        // turn-footer row, right after the "Worked for …" timing button, on the same 24px
-        // line. The virtual list reuses rows and the host redraws its footer, so every pass
-        // checks the span is still that button's next sibling and puts it back when it was
-        // dropped or left in another footer. The width cap leaves the host label its natural
-        // width; the line truncates itself with an ellipsis instead of squeezing it.
+        // Preferred mount with better-paseo installed: absolutely positioned inside the host
+        // turn-footer's row, immediately after the timing wording, taking no flow space and
+        // never restyling the host's flex:1 timing button. The left edge follows the timing
+        // text's real glyph right edge plus one gap (wider of the two texts during hover/tap);
+        // the width caps at the row's right edge and truncates with an ellipsis. The virtual
+        // list reuses rows and the host redraws its footer, so every pass re-checks the span
+        // is still in this turn-footer after that button and puts it back when dropped.
         line.waitRow = null;
         line.waitSince = null;
         clearWaitTimer(line);
-        const available = turnFooterAvailableWidth(turnFooter.container, line.element, turnFooter.pressable);
+        line.turnFooter = turnFooter;
         if (line.element.parentElement !== turnFooter.container || turnFooter.pressable.nextElementSibling !== line.element) {
           if (typeof (turnFooter.pressable as HTMLElement).insertAdjacentElement === "function") {
             (turnFooter.pressable as HTMLElement).insertAdjacentElement("afterend", line.element);
@@ -995,7 +1239,14 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
             turnFooter.container.insertBefore(line.element, turnFooter.pressable.nextSibling);
           }
         }
-        applyReplyLineMountStyles(line.element, "turn-footer", { maxWidthPx: available });
+        // Positioned absolute first so offsetParent (and the measurement below) are those of
+        // the final mount; unchanged styles are not written again.
+        if (line.element.style.position !== "absolute") line.element.style.position = "absolute";
+        if (line.element.style.display === "none" || !line.element.style.display) line.element.style.display = "block";
+        const geometry = measureTurnFooterGeometry(turnFooter, line.element);
+        applyReplyLineMountStyles(line.element, "turn-footer", geometry
+          ? { turnFooterLeftPx: geometry.leftPx, turnFooterTopPx: geometry.topPx, maxWidthPx: geometry.maxWidthPx }
+          : { turnFooterLeftPx: 0, turnFooterTopPx: 0, maxWidthPx: 0 });
         continue;
       }
       if (gate.placement === "toolbar" && footer) {
@@ -1003,6 +1254,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         // right after the toolbar's existing content (not hugging its right edge). Still out
         // of the flex flow so the toolbar keeps its single 24px line. The wait start stays
         // on the line so later passes keep landing here instead of restarting the wait.
+        line.turnFooter = null;
         clearWaitTimer(line);
         if (line.element.parentElement !== footer) footer.appendChild(line.element);
         const box = footer.getBoundingClientRect();
@@ -1026,6 +1278,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         continue;
       }
       rootState.confirmedAbsent = true;
+      line.turnFooter = null;
       setWaitTimer(line, null);
       // Fallback without better-paseo: a normal block inside the reply row, so the host's
       // virtual list re-measures the row height and the next message moves down instead of
@@ -1080,6 +1333,11 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       try { observer.disconnect(); } catch { /* already gone */ }
     }
     rootObservers.clear();
+    for (const observer of rootResizeObservers.values()) {
+      try { observer.disconnect(); } catch { /* already gone */ }
+    }
+    rootResizeObservers.clear();
+    rootSizes.clear();
     rootStates.clear();
     try { doc.removeEventListener("scroll", onScroll, true); } catch { /* already gone */ }
     try { doc.defaultView?.removeEventListener("resize", onResize); } catch { /* already gone */ }
