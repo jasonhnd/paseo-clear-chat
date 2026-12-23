@@ -2,8 +2,10 @@ import { useCallback, useSyncExternalStore } from "react";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
-import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, noteAssistantMessageTimes, publishCardContexts } from "./answer-context";
-import { computeTurnTps, reportsCumulativeUsage } from "./turn-tps";
+import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, noteAssistantMessageTimes, publishCardContexts, removeTurnTps } from "./answer-context";
+import { computeTurnTps } from "./turn-tps";
+import { reportsCumulativeUsage } from "../shared/turn-tps";
+import { turnLedgerRpc } from "../shared/turn-ledger";
 import {
   hasNewerAnswerCard,
   isCurrentAnswerReply,
@@ -71,6 +73,19 @@ function noteAgentTimelineInvalidation(agentId: string): void {
 
 export function agentTimelineGeneration(agentId: string): number {
   return agentGenerations.get(agentId) ?? 0;
+}
+
+type TurnLedgerReply = { turns: readonly { turnId: string; tokens: number; durationMs: number }[] };
+export type TurnLedgerRpc = (
+  contract: typeof turnLedgerRpc,
+  input: { agentId: string; waitTurnId?: string },
+) => Promise<TurnLedgerReply>;
+
+let sharedTurnLedgerRpc: TurnLedgerRpc | null = null;
+
+/** The plugin client's RPC caller, wired once by the client entry for every feed. */
+export function setTurnLedgerRpc(rpc: TurnLedgerRpc | null): void {
+  sharedTurnLedgerRpc = rpc;
 }
 
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -195,36 +210,31 @@ async function readPages(handle: AgentHandle, full: boolean): Promise<{ entries:
   return { entries: collected, epoch, maxSeq };
 }
 
-/**
- * Whether the read pages prove this is the agent's first completed turn: only a feed that
- * read the full timeline can prove no earlier assistant reply exists. The current turn's own
- * reply does not count; a reply without a turn id is placed by its timestamp.
- */
-function isFirstCompletedTurn(input: {
-  entries: readonly TimelineEntry[];
-  turnId: string | null;
-  startedAt: number | null;
-  historyFull: boolean;
-}): boolean {
-  if (!input.historyFull) return false;
-  for (const entry of input.entries) {
-    if (entry.item.type !== "assistant_message") continue;
-    if (isHostAssistantNotice(entry.item.text)) continue;
-    if (input.turnId !== null && entry.turnId === input.turnId) continue;
-    if (!entry.turnId && input.startedAt !== null) {
-      const at = Date.parse(entry.timestamp);
-      if (Number.isFinite(at) && at >= input.startedAt) continue;
-    }
-    return false;
-  }
-  return true;
-}
-
 /** Newest finished assistant reply in this page set; null when the page names none. */
 function latestAssistantEntryAt(entries: readonly TimelineEntry[], streamingTurnId: string | null): number | null {
   let latest: number | null = null;
   for (const entry of entries) {
     if (entry.item.type !== "assistant_message") continue;
+    if (streamingTurnId && entry.turnId === streamingTurnId) continue;
+    if (isHostAssistantNotice(entry.item.text)) continue;
+    const at = Date.parse(entry.timestamp);
+    if (Number.isFinite(at) && (latest === null || at > latest)) latest = at;
+  }
+  return latest;
+}
+
+/**
+ * Newest formal assistant reply belonging to one turn id, with the same assistant-row
+ * rules as `latestAssistantEntryAt`: host notice rows are skipped and a still-streaming
+ * turn is not attached yet.
+ */
+function latestAssistantEntryAtForTurn(
+  entries: readonly TimelineEntry[], turnId: string, streamingTurnId: string | null,
+): number | null {
+  let latest: number | null = null;
+  for (const entry of entries) {
+    if (entry.item.type !== "assistant_message") continue;
+    if (entry.turnId !== turnId) continue;
     if (streamingTurnId && entry.turnId === streamingTurnId) continue;
     if (isHostAssistantNotice(entry.item.text)) continue;
     const at = Date.parse(entry.timestamp);
@@ -265,7 +275,7 @@ export async function readLatestAnswerReply(input: {
   return { at: pageLatest, generation };
 }
 
-export function startAnswerFeed(input: { serverId: string; agentId: string; client?: PaseoApi; history?: "tail" | "full"; onSync?: (ok: boolean, latest: number | null) => void }): AnswerFeed {
+export function startAnswerFeed(input: { serverId: string; agentId: string; client?: PaseoApi; history?: "tail" | "full"; rpc?: TurnLedgerRpc; onSync?: (ok: boolean, latest: number | null) => void }): AnswerFeed {
   // A surface that only needs the newest reply reads the tail page first; `full` (the default)
   // walks every older page up front for surfaces that list earlier cards.
   const historyFull = (input.history ?? "full") !== "tail";
@@ -290,17 +300,22 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   let turnEndStamp = 0;
   let lastEndedTurnId: string | null = null;
   // Per-turn token/speed (see turn-tps.ts). `prevOutputTokens` is the session total at the
-  // previous turn's end: a Hermes counter is cumulative, so this turn = end − previous end.
+  // previous turn's end for providers without per-turn usage: this turn = end − previous end.
   // A fresh feed or a resubscription takes the refresh snapshot's `lastUsage.outputTokens`
-  // as the baseline when the host is idle, so the next turn shows at once. It stays null
-  // when that snapshot is missing or a turn was still running at the refresh: that turn
-  // is not shown (a cumulative provider only falls back to the proven-first-turn rule).
+  // as the baseline when the host is idle, so the next turn shows at once. Hermes-family
+  // agents never touch this baseline: their readings come from the session ledger RPC.
   let prevOutputTokens: number | null = null;
-  // The turn the refresh snapshot saw still running. Its end total cannot be differenced
-  // from that snapshot, so even a proven first turn is not shown; cleared when it ends.
-  let refreshRunningTurnId: string | null = null;
   // Provider of the tracked turn, from its stream event; the snapshot's provider is the fallback.
   let currentTurnProvider: string | null = null;
+  // Provider named by the latest agent snapshot; Hermes triggers the ledger RPC.
+  let feedProvider: string | null = null;
+  // Subscription whose first ledger backfill request has been issued.
+  let ledgerBackfillSubscription = -1;
+  // Consecutive failed backfill attempts for one subscription; retried a few times.
+  let ledgerBackfillFailures = 0;
+  let ledgerBackfillFailureSubscription = -1;
+  let ledgerClaimToken = 0;
+  const MAX_LEDGER_BACKFILL_RETRIES = 3;
   // Wall-clock start of the tracked turn (its `turn_started` timestamp); the whole-turn
   // average uses the span from here to the terminal event as its denominator.
   let turnStartedAt: number | null = null;
@@ -311,9 +326,14 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     turnDurationMs: number | null;
     provider: string | null;
     turnId: string | null;
-    startedAt: number | null;
   } | null = null;
   let tpsEndStamp = 0;
+  // Latest successful page snapshot, so a settled ledger reading can find its reply row
+  // even when the RPC answers before or after the timeline read.
+  let latestEntries: readonly TimelineEntry[] = [];
+  let latestPageTurnId: string | null = null;
+  const ledgerResults = new Map<string, { tokens: number; durationMs: number }>();
+  const appliedLedger = new Map<string, { at: number; signature: string }>();
   const timestampOf = (message: PaseoAgentTimelineEvent): number | null => {
     const raw = (message as { timestamp?: unknown }).timestamp;
     const at = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
@@ -325,10 +345,12 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   };
   const resetTurnTps = () => {
     prevOutputTokens = null;
-    refreshRunningTurnId = null;
     currentTurnProvider = null;
     turnStartedAt = null;
     pendingTurnEnd = null;
+    latestEntries = [];
+    latestPageTurnId = null;
+    ledgerResults.clear();
     tpsEndStamp += 1;
   };
   let chain: Promise<void> = Promise.resolve();
@@ -348,6 +370,86 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   const bindingIsCurrent = (candidate: ReadBinding): boolean =>
     !stopped && candidate.subscription === subscriptionId && candidate.epoch === dataEpoch;
 
+  const applyLedgerResults = (at: ReadBinding): void => {
+    if (stopped || !bindingIsCurrent(at)) return;
+    for (const [turnId, result] of ledgerResults) {
+      const replyAt = latestAssistantEntryAtForTurn(latestEntries, turnId, latestPageTurnId);
+      if (replyAt === null) continue;
+      const reading = computeTurnTps({ tokens: result.tokens, turnDurationMs: result.durationMs });
+      if (!reading) continue;
+      const signature = `${replyAt}:${result.tokens}:${result.durationMs}`;
+      const applied = appliedLedger.get(turnId);
+      if (applied && applied.signature === signature) continue;
+      if (applied && applied.at !== replyAt) removeTurnTps(input.agentId, applied.at);
+      appliedLedger.set(turnId, { at: replyAt, signature });
+      attachTurnTps(input.agentId, replyAt, reading);
+    }
+  };
+
+  // Detached from the timeline read chain: a slow or failing ledger RPC never delays or
+  // blocks the page queue, and a result from a retired subscription never lands.
+  const requestLedgerSync = (waitTurnId: string | null, at: ReadBinding): void => {
+    const rpc = input.rpc ?? sharedTurnLedgerRpc;
+    if (!rpc || stopped || !bindingIsCurrent(at)) return;
+    const previousClaim = ledgerBackfillSubscription;
+    const claimToken = ++ledgerClaimToken;
+    ledgerBackfillSubscription = subscriptionId;
+    const isBackfill = waitTurnId === null;
+    const recordFailure = () => {
+      if (ledgerClaimToken !== claimToken) return;
+      if (ledgerBackfillSubscription === subscriptionId && previousClaim !== subscriptionId) {
+        ledgerBackfillSubscription = previousClaim;
+      }
+      if (isBackfill) {
+        if (ledgerBackfillFailureSubscription !== subscriptionId) {
+          ledgerBackfillFailureSubscription = subscriptionId;
+          ledgerBackfillFailures = 0;
+        }
+        ledgerBackfillFailures += 1;
+      }
+    };
+    const recordSuccess = () => {
+      if (!isBackfill) return;
+      ledgerBackfillFailureSubscription = subscriptionId;
+      ledgerBackfillFailures = 0;
+    };
+    try {
+      const reply = rpc(turnLedgerRpc, waitTurnId ? { agentId: input.agentId, waitTurnId } : { agentId: input.agentId });
+      void Promise.resolve(reply).then(result => {
+        recordSuccess();
+        if (stopped || !bindingIsCurrent(at)) return;
+        const turns = result && Array.isArray(result.turns) ? result.turns : [];
+        let changed = false;
+        for (const turn of turns) {
+          if (!turn || typeof turn.turnId !== "string" || !turn.turnId) continue;
+          if (typeof turn.tokens !== "number" || !Number.isFinite(turn.tokens) || turn.tokens <= 0) continue;
+          if (typeof turn.durationMs !== "number" || !Number.isFinite(turn.durationMs) || turn.durationMs < 0) continue;
+          const existing = ledgerResults.get(turn.turnId);
+          if (existing && existing.tokens === turn.tokens && existing.durationMs === turn.durationMs) continue;
+          ledgerResults.set(turn.turnId, { tokens: turn.tokens, durationMs: turn.durationMs });
+          changed = true;
+        }
+        if (changed) applyLedgerResults(at);
+      }).catch(() => {
+        recordFailure();
+        // A failed ledger read shows no number and must not disturb the timeline feed.
+      });
+    } catch {
+      recordFailure();
+      // A synchronous RPC failure is the same silent miss.
+    }
+  };
+  // The first ledger backfill is sent once per subscription, as soon as the provider is
+  // known after the first read (a snapshot may omit it until a later refresh or event).
+  // A failed attempt releases the claim so the next timeline read can retry it.
+  const requestLedgerBackfillOnce = (at: ReadBinding, provider: string | null = feedProvider): void => {
+    if (!provider || !reportsCumulativeUsage(provider)) return;
+    if (ledgerBackfillSubscription === subscriptionId) return;
+    if (ledgerBackfillFailureSubscription === subscriptionId
+      && ledgerBackfillFailures > MAX_LEDGER_BACKFILL_RETRIES) return;
+    requestLedgerSync(null, at);
+  };
+
   const sync = async (full: boolean, at: ReadBinding): Promise<number | null | typeof VOID> => {
     // Sample the stamps before the request: a response requested before a newer start event
     // describes an older host state and must not replace the turn that event recorded. A
@@ -359,6 +461,9 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     const activeTurnId = refreshed?.agent.activeTurn?.turnId ?? null;
     const refreshedOutput = refreshed?.agent?.lastUsage?.outputTokens;
     const outputTokens = typeof refreshedOutput === "number" && Number.isFinite(refreshedOutput) ? refreshedOutput : null;
+    if (typeof refreshed?.agent?.provider === "string" && refreshed.agent.provider) {
+      feedProvider = refreshed.agent.provider;
+    }
     // Record the turn the host names before the page is awaited: a completion that arrives
     // while this read is in flight then belongs to that turn and can queue its own read.
     // The binding is checked first, so a superseded read cannot adopt the live timeline.
@@ -386,35 +491,23 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     if (!bindingIsCurrent(at)) return VOID;
     publishEntries(input.agentId, entries, pageTurnId, pageEpoch);
     noteTimelineWindow(input.agentId, pageEpoch, maxSeq);
+    latestEntries = entries;
+    latestPageTurnId = pageTurnId;
     if (pendingTurnEnd !== null && tpsStampAtRequest === tpsEndStamp) {
       const ended = pendingTurnEnd;
       pendingTurnEnd = null;
       const snapshotProvider = typeof refreshed?.agent?.provider === "string" ? refreshed.agent.provider : null;
       const provider = ended.provider ?? snapshotProvider;
-      if (ended.completed) {
-        let tokens: number | null;
-        if (reportsCumulativeUsage(provider)) {
-          // Cumulative provider (Hermes): this turn = this session total − the previous
-          // turn's total. A total that did not grow means the session was rebuilt: reset the
-          // baseline and show nothing for that turn.
-          const cumulative = ended.usageTokens ?? outputTokens;
-          if (cumulative !== null) {
-            if (prevOutputTokens !== null) tokens = cumulative > prevOutputTokens ? cumulative - prevOutputTokens : null;
-            else if (isFirstCompletedTurn({ entries, turnId: ended.turnId, startedAt: ended.startedAt, historyFull })
-              && ended.turnId !== refreshRunningTurnId) tokens = cumulative;
-            else tokens = null;
-            prevOutputTokens = cumulative;
-          } else {
-            tokens = null;
-          }
-        } else {
-          tokens = ended.usageTokens;
-          if (tokens === null && outputTokens !== null) {
-            // A lower counter means the agent was rebuilt: reset the baseline, show nothing.
-            tokens = prevOutputTokens !== null && outputTokens >= prevOutputTokens ? outputTokens - prevOutputTokens : null;
-          }
-          if (outputTokens !== null) prevOutputTokens = outputTokens;
+      if (reportsCumulativeUsage(provider)) {
+        // Hermes family readings come from the session ledger RPC, never from the
+        // cumulative provider counter; that request is issued on the turn-end event.
+      } else if (ended.completed) {
+        let tokens: number | null = ended.usageTokens;
+        if (tokens === null && outputTokens !== null) {
+          // A lower counter means the agent was rebuilt: reset the baseline, show nothing.
+          tokens = prevOutputTokens !== null && outputTokens >= prevOutputTokens ? outputTokens - prevOutputTokens : null;
         }
+        if (outputTokens !== null) prevOutputTokens = outputTokens;
         const reading = computeTurnTps({
           tokens,
           turnDurationMs: ended.turnDurationMs,
@@ -425,19 +518,21 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         // A failed or canceled turn can still have spent tokens; move the baseline to its end.
         prevOutputTokens = outputTokens;
       }
-      if (ended.turnId !== null && ended.turnId === refreshRunningTurnId) refreshRunningTurnId = null;
     } else if (pendingTurnEnd === null && tpsStampAtRequest === tpsEndStamp) {
+      const snapshotProvider = typeof refreshed?.agent?.provider === "string" ? refreshed.agent.provider : null;
       // The idle host's snapshot total becomes the baseline for the next turn. A turn that
       // was running at the refresh (or started while the snapshot was in flight) yields no
       // baseline, so its end cannot be mistaken for a whole turn's output.
-      if (prevOutputTokens === null) {
+      if (!reportsCumulativeUsage(snapshotProvider) && prevOutputTokens === null) {
         if (activeTurnId !== null) {
-          refreshRunningTurnId = activeTurnId;
+          // No baseline is taken while a turn is running; its end still yields no reading.
         } else if (streamingTurnId === null && outputTokens !== null) {
           prevOutputTokens = outputTokens;
         }
       }
     }
+    applyLedgerResults(at);
+    requestLedgerBackfillOnce(at);
     return latestAssistantEntryAt(entries, pageTurnId);
   };
 
@@ -526,6 +621,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         // A new turn starts: remember its wall-clock start and drop the previous turn's end.
         turnStartedAt = timestampOf(message);
         currentTurnProvider = eventProvider(event);
+        requestLedgerBackfillOnce(binding(), currentTurnProvider ?? feedProvider);
         pendingTurnEnd = null;
         tpsEndStamp += 1;
       }
@@ -543,18 +639,24 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       const completedUsage = event.type === "turn_completed" ? event.usage?.outputTokens : undefined;
       const endAt = timestampOf(message);
       const turnDurationMs = turnStartedAt !== null && endAt !== null ? Math.max(0, endAt - turnStartedAt) : null;
+      const endedProvider = eventProvider(event) ?? currentTurnProvider ?? feedProvider;
       pendingTurnEnd = {
         completed: event.type === "turn_completed",
         usageTokens: typeof completedUsage === "number" && Number.isFinite(completedUsage) ? completedUsage : null,
         turnDurationMs,
-        provider: eventProvider(event) ?? currentTurnProvider,
+        provider: endedProvider,
         turnId: streamingTurnId,
-        startedAt: turnStartedAt,
       };
+      const endedTurnId = event.turnId ?? streamingTurnId;
       currentTurnProvider = null;
       turnStartedAt = null;
       tpsEndStamp += 1;
       enqueue(false, binding());
+      if (reportsCumulativeUsage(endedProvider)) {
+        // The turn ended: ask the server for its ledger reading. The request stays off
+        // the timeline read chain and only publishes while this subscription is current.
+        requestLedgerSync(endedTurnId, binding());
+      }
       return;
     }
     if (event.type === "timeline") {
@@ -583,7 +685,14 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       queued.length = 0;
       resetTurnTps();
       noteAgentTimelineInvalidation(input.agentId);
-      if (accepting) enqueue(event.type === "subscription_restored" ? false : historyFull, binding());
+      if (accepting) {
+        enqueue(event.type === "subscription_restored" ? false : historyFull, binding());
+        if (reportsCumulativeUsage(feedProvider)) {
+          // Reconnect or timeline replacement: reply instants may have changed, so fetch
+          // the readings again and re-attach each turn to its current last reply row.
+          requestLedgerSync(null, binding());
+        }
+      }
       return;
     }
     if (!accepting) {

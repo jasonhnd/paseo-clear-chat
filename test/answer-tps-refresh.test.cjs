@@ -11,7 +11,8 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const one = "1) Pick?\nA One\nB Two\n\nReply: A";
 const BASE = Date.parse("2026-12-20T12:00:00.000Z");
 const iso = ms => new Date(BASE + ms).toISOString();
-const STORAGE_KEY = "paseo/clear-chat/turn-tps/v1";
+const STORAGE_KEY = "paseo/clear-chat/turn-tps/v2";
+const LEGACY_STORAGE_KEY = "paseo/clear-chat/turn-tps/v1";
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 
 async function settle() {
@@ -118,14 +119,21 @@ async function runTurn(agent, opts) {
 
 test("a reload restores the saved reading on the card, the panel and the copy summary", async t => {
   const storage = memoryStorage();
+  storage.setItem(LEGACY_STORAGE_KEY, JSON.stringify({
+    version: 1,
+    readings: [{ agentId: "a", at: BASE + 9999, tokens: 999, tokensPerSecond: 99 }],
+  }));
   const recent = [user("Go", 100, "t0"), readCall(500, "t1")];
   const agent = await fixture(t, { globals: { localStorage: storage }, recent });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 9999) ?? null, null, "a v1 reading is never restored");
+  assert.equal(storage.getItem(LEGACY_STORAGE_KEY), null, "the old v1 key is deleted on load");
   await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 100 });
   assert.equal(agent.contexts.getTurnTps("a", BASE + 2000) ?? null, null, "the first turn has no baseline");
   await runTurn(agent, { turnId: "t2", startAt: 5000, replyAt: 6000, outputTokens: 1300 });
   assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 6000), { tokens: 1200, tokensPerSecond: 1199 });
 
   const saved = JSON.parse(storage.getItem(STORAGE_KEY));
+  assert.equal(saved.version, 2);
   assert.equal(saved.readings.length, 1, "only the turn with a reading is saved");
   assert.equal(saved.readings[0].at, BASE + 6000);
 
@@ -159,6 +167,10 @@ test("a reload restores the saved reading on the card, the panel and the copy su
 
 test("readings loaded from storage are trimmed to the per-agent and total caps", async t => {
   const storage = memoryStorage();
+  storage.setItem(LEGACY_STORAGE_KEY, JSON.stringify({
+    version: 1,
+    readings: [{ agentId: "a", at: BASE + 77777, tokens: 888, tokensPerSecond: 88 }],
+  }));
   const readings = [];
   for (let i = 1; i <= 60; i += 1) {
     readings.push({ agentId: "a", at: BASE + i * 1000, tokens: 100 + i, tokensPerSecond: 10 + i });
@@ -166,11 +178,13 @@ test("readings loaded from storage are trimmed to the per-agent and total caps",
   for (let i = 0; i < 460; i += 1) {
     readings.push({ agentId: `b${i}`, at: BASE + 100000 + i, tokens: 5, tokensPerSecond: 1 });
   }
-  storage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, readings }));
+  storage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, readings }));
   const agent = await fixture(t, {
     globals: { localStorage: storage },
     recent: [user("Go", 100, "t0"), reply(20000, "t1"), reply(21000, "t2"), reply(60000, "t3"), reply(90000, "t4")],
   });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 77777) ?? null, null, "a v1 reading is never restored");
+  assert.equal(storage.getItem(LEGACY_STORAGE_KEY), null, "the old v1 key is deleted on load");
   // Per-agent cap: 60 -> 50 (oldest 10 dropped), then total cap 510 -> 500 (next 10 oldest dropped).
   assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 60000), { tokens: 160, tokensPerSecond: 70 });
   assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 21000), { tokens: 121, tokensPerSecond: 31 });

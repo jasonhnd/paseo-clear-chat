@@ -425,7 +425,10 @@ const latestTpsSnapshots = new Map<string, LatestTurnTps | null>();
  * here touches the conversation: a missing or unreadable storage just means no restore, and
  * a browser without localStorage keeps the in-memory copy only.
  */
-const TPS_STORAGE_KEY = "paseo/clear-chat/turn-tps/v1";
+const TPS_STORAGE_KEY = "paseo/clear-chat/turn-tps/v2";
+// The previous release stored readings under v1; some of those numbers came from the
+// cumulative-difference path and cannot be trusted, so v1 is deleted rather than migrated.
+const LEGACY_TPS_STORAGE_KEY = "paseo/clear-chat/turn-tps/v1";
 const PERSISTED_TPS_PER_AGENT = 50;
 const PERSISTED_TPS_TOTAL = CONTEXT_TOTAL_LIMIT;
 const turnTpsByAgent = new Map<string, Map<number, TurnTps>>();
@@ -445,6 +448,11 @@ function loadTurnTps(): void {
   turnTpsLoaded = true;
   const storage = tpsStorage();
   if (!storage) return;
+  try {
+    storage.removeItem(LEGACY_TPS_STORAGE_KEY);
+  } catch {
+    // A storage that refuses the removal simply keeps an unused key.
+  }
   let raw: string | null = null;
   try {
     raw = storage.getItem(TPS_STORAGE_KEY);
@@ -510,7 +518,7 @@ function writeTurnTps(): void {
     }
   }
   try {
-    storage.setItem(TPS_STORAGE_KEY, JSON.stringify({ version: 1, readings }));
+    storage.setItem(TPS_STORAGE_KEY, JSON.stringify({ version: 2, readings }));
   } catch {
     // Storage full or unavailable: the in-memory reading still serves this page.
   }
@@ -726,6 +734,19 @@ export function attachTurnTps(agentId: string, at: number, tps: TurnTps): void {
   const previous = stored.get(at);
   if (sameTps(previous, tps)) return;
   stored.set(at, { tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond });
+  pruneTurnTps();
+  writeTurnTps();
+  for (const listener of listeners) {
+    try { listener(); } catch { /* One subscriber must not block the rest. */ }
+  }
+}
+
+/** Removes one reply's reading when the same turn moved to a different reply row. */
+export function removeTurnTps(agentId: string, at: number): void {
+  loadTurnTps();
+  const stored = turnTpsByAgent.get(agentId);
+  if (!stored || !stored.has(at)) return;
+  stored.delete(at);
   pruneTurnTps();
   writeTurnTps();
   for (const listener of listeners) {
