@@ -134,6 +134,9 @@ export function MyMessagesCalendarScreen({
   // overwrite it with null so a mouse path never forces the ring.
   const entryFocus = React.useRef<DayKey | null>(null);
   const [expanded, setExpanded] = React.useState(true);
+  // The week strip's wrapper lifts above the legend while its open card shows, so the
+  // grid's card layer is not painted under the blocks that follow it.
+  const [weekTooltipOpen, setWeekTooltipOpen] = React.useState(false);
   const [filterAgentId, setFilterAgentId] = React.useState<string | null>(null);
   const [onlyDecisions, setOnlyDecisions] = React.useState(false);
   // The week view replaces the day list with the local Monday-Sunday ledger. It opens on
@@ -610,7 +613,7 @@ export function MyMessagesCalendarScreen({
           today={today}
         />
       ) : layout.compact && !expanded ? (
-        <View testID="my-messages-calendar-week" style={{ gap: 4 }}>
+        <View testID="my-messages-calendar-week" style={{ gap: 4, zIndex: weekTooltipOpen ? 1 : undefined }}>
           <Text style={small}>{formatWeekRange(locale, buildWeek(selectedDay))}</Text>
           <CalendarMonthView
             month={visibleMonth}
@@ -629,6 +632,7 @@ export function MyMessagesCalendarScreen({
             compact={layout.compact}
             platform={layout.platform}
             weekMode
+            onTooltipOpenChange={setWeekTooltipOpen}
             entryFocus={entryFocus}
             onSelect={selectDay}
             onMonthChange={showMonth}

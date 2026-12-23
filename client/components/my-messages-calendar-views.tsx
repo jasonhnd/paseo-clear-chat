@@ -26,7 +26,7 @@ import { mix, type ExtendedThemeTokens } from "./theme-tokens";
  */
 
 const CELL_WIDTH = "14.2857%";
-/** The month grid's own padding; the first-row card layer lines up with its content box. */
+/** The month grid's own padding; the card layer lines up with its content box. */
 const MONTH_GRID_PADDING = 6;
 /**
  * The bubble is one line of text on an opaque card. Its width comes from the
@@ -42,8 +42,16 @@ const BUBBLE_RULE = 1;
 const BUBBLE_MIN_WIDTH = 96;
 /** A guard for very large text scales only; the measured row is the real cap. */
 const BUBBLE_MAX_WIDTH = 420;
-/** Rotated square: only its lower half shows, so it reads as a wide, short point. */
-const BUBBLE_ARROW = 8;
+/** Rotated square: only its upper half shows, so it reads as a wide, short point. */
+const BUBBLE_ARROW = 5;
+/**
+ * Distance from the grid's bottom edge to the card's top edge. The compact column keeps
+ * two 8 px gaps around the legend line below the grid before the next control; the
+ * legend line and the card both scale with the text size, and a 1 px inset keeps the
+ * card's foot above the first button at every setting while it covers the legend row
+ * only. The point's tip stays inside the last cell wrapper's padding at every size.
+ */
+const BUBBLE_BELOW_INSET = 1;
 /** The bubble's single text line is this much taller than its font size. */
 const BUBBLE_LINE_GAP = 4;
 
@@ -413,11 +421,13 @@ function columnIndex(column: number, columns: number): number {
 }
 
 /**
- * Every card opens in a zero-height layer resting on the grid's top edge, above the whole
- * grid. That costs no band height and keeps the card clear of the weekday names, every date
- * in the grid and the next row: the card never enters the grid's own box. Horizontal
- * placement is in the row's own coordinates: pixels once the row has reported its width,
- * the whole row before.
+ * Every card opens in a zero-height layer resting on the grid's bottom edge, below the
+ * whole grid. That costs no band height and keeps the card clear of the weekday names,
+ * every date in the grid and the row above: the card never enters the grid's own box.
+ * The compact column leaves two 8 px gaps around the legend line between the grid and
+ * the next control; the 1 px inset keeps the card's foot above that control at every
+ * text size, so it covers only the legend row. Horizontal placement is in the row's own
+ * coordinates: pixels once the row has reported its width, the whole row before.
  */
 function gridBubbleStyle(
   column: number, columns: number, rowWidth: number | null, tokens: ExtendedThemeTokens, label: string,
@@ -427,7 +437,7 @@ function gridBubbleStyle(
     paddingVertical: BUBBLE_PAD_Y, paddingHorizontal: BUBBLE_PAD_X, borderRadius: 8,
     backgroundColor: tokens.bubbleSurface, borderWidth: BUBBLE_RULE, borderColor: tokens.bubbleBorder,
     ...tokens.bubbleShadow,
-    bottom: BUBBLE_ARROW / 2,
+    top: BUBBLE_BELOW_INSET,
   };
   const index = columnIndex(column, columns);
   if (rowWidth !== null && rowWidth > 0) {
@@ -442,21 +452,22 @@ function gridBubbleStyle(
 }
 
 /**
- * The point under the card. It lives in the grid layer beside the card, so its centre is
+ * The point over the card. It lives in the grid layer beside the card, so its centre is
  * always the centre of the cell the pointer is on — even when the card itself had to slide
- * inward at the grid edge. The square is rotated 45 degrees; the card covers its upper half,
- * leaving a short triangle. Only the right and bottom borders are drawn: after the rotation
- * those are the two edges that face the reader below the card, so the point closes on both
- * sides instead of leaving one edge open. Its base sits on the layer's base line.
+ * inward at the grid edge. The square is rotated 45 degrees and its centre sits on the
+ * card's top edge, so the card cuts it in half and leaves a short triangle above the card.
+ * Only the left and top borders are drawn: after the rotation those are the two edges that
+ * face the reader above the card, so the point closes on both sides instead of leaving one
+ * edge open. Its tip stays inside the last cell wrapper's padding, clear of the last row.
  */
 function gridArrowStyle(
   column: number, columns: number, rowWidth: number | null, tokens: ExtendedThemeTokens,
 ): ViewStyle {
   const base: ViewStyle = {
-    position: "absolute", bottom: 0,
+    position: "absolute", top: BUBBLE_BELOW_INSET - BUBBLE_ARROW / 2,
     width: BUBBLE_ARROW, height: BUBBLE_ARROW,
     backgroundColor: tokens.bubbleSurface,
-    borderRightWidth: BUBBLE_RULE, borderBottomWidth: BUBBLE_RULE,
+    borderLeftWidth: BUBBLE_RULE, borderTopWidth: BUBBLE_RULE,
     borderColor: tokens.bubbleBorder,
     transform: [{ rotate: "45deg" }], zIndex: 21,
   };
@@ -541,6 +552,8 @@ interface MonthViewProps {
   platform: "ios" | "android" | "web";
   /** One week only (the compact strip), still with the same cells and tooltip. */
   weekMode?: boolean;
+  /** Tells the screen when this grid's card is open, so a wrapper can lift with it. */
+  onTooltipOpenChange?: (open: boolean) => void;
   /**
    * A one-shot hand-off from the calendar screen: a keyboard Enter on a year month, or T
    * in the year view, names the day that must take focus as this grid opens. The grid
@@ -631,6 +644,7 @@ function nextSelectableMonth(
 export function CalendarMonthView({
   month, selectedDay, today, firstDay, days, extraDays, countsKnown, decisionDays, thresholds, palette,
   tokens, locale, t, compact, platform, weekMode = false, entryFocus, onSelect, onMonthChange, onToday,
+  onTooltipOpenChange,
 }: MonthViewProps) {
   const entryDay = entryFocus?.current ?? null;
   const [focusedDay, setFocusedDay] = React.useState<DayKey>(() => entryDay ?? firstFocusDay(month, selectedDay, firstDay, today));
@@ -726,6 +740,12 @@ export function CalendarMonthView({
       decisionDays[tooltipDay] ?? 0, tokens, rowWidth, locale, t),
   } : null;
 
+  const tooltipOpen = gridTooltip !== null;
+  React.useEffect(() => {
+    onTooltipOpenChange?.(tooltipOpen);
+    return () => { onTooltipOpenChange?.(false); };
+  }, [tooltipOpen, onTooltipOpenChange]);
+
   function handleKeyDown(event: unknown) {
     pointerDown.current = false;
     const key = keyFromEvent(event);
@@ -771,7 +791,10 @@ export function CalendarMonthView({
       }}
       onBlur={() => { pointerDown.current = false; setFocusInside(false); setKeysVisible(false); }}
       {...keyProps}
-      style={{ position: "relative", borderWidth: 1, borderColor: tokens.border, borderRadius: 10, padding: MONTH_GRID_PADDING, gap: 2 }}
+      style={{
+        position: "relative", zIndex: gridTooltip ? 1 : undefined,
+        borderWidth: 1, borderColor: tokens.border, borderRadius: 10, padding: MONTH_GRID_PADDING, gap: 2,
+      }}
     >
       <View testID="my-messages-calendar-weekdays" style={{ flexDirection: "row" }}>
         {Array.from({ length: 7 }, (_, index) => (
@@ -890,7 +913,7 @@ export function CalendarMonthView({
       ))}
       {gridTooltip ? (
         <View testID="my-messages-calendar-tooltip-layer" pointerEvents="none"
-          style={{ position: "absolute", left: MONTH_GRID_PADDING, right: MONTH_GRID_PADDING, bottom: "100%", height: 0, zIndex: 20 }}>
+          style={{ position: "absolute", left: MONTH_GRID_PADDING, right: MONTH_GRID_PADDING, top: "100%", height: 0, zIndex: 20 }}>
           <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={gridBubbleStyle(gridTooltip.column, 7, rowWidth, tokens, gridTooltip.label)}>
             <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{gridTooltip.label}</Text>
           </View>
@@ -1041,7 +1064,7 @@ export function CalendarYearView({
         if (width > 0) setRowWidth(current => current === width ? current : width);
       }}
       {...keyProps}
-      style={{ position: "relative", flexDirection: "row", flexWrap: "wrap" }}
+      style={{ position: "relative", zIndex: gridTooltip ? 1 : undefined, flexDirection: "row", flexWrap: "wrap" }}
     >
       {months.map((cell, index) => {
         const level = countLevel(cell.total, thresholds);
@@ -1130,7 +1153,7 @@ export function CalendarYearView({
       })}
       {gridTooltip ? (
         <View testID="my-messages-calendar-tooltip-layer" pointerEvents="none"
-          style={{ position: "absolute", left: 0, right: 0, bottom: "100%", height: 0, zIndex: 20 }}>
+          style={{ position: "absolute", left: 0, right: 0, top: "100%", height: 0, zIndex: 20 }}>
           <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={gridBubbleStyle(gridTooltip.column, columns, rowWidth, tokens, gridTooltip.label)}>
             <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{gridTooltip.label}</Text>
           </View>
