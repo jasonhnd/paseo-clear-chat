@@ -346,7 +346,7 @@ test("a hovered day shows a floating bubble pinned inside the grid edges", async
   let tooltip = h.nodes(hovered, node => node.props.testID === "my-messages-calendar-tooltip")[0];
   assert.equal(h.text(tooltip), "Mar 9 Mon · 2 messages");
   assert.equal(tooltip.props.style.position, "absolute");
-  assert.equal(tooltip.props.style.top, 2);
+  assert.equal(tooltip.props.style.top, 1);
   assert.equal(tooltip.props.style.bottom, undefined);
   assert.equal(tooltip.props.style.marginTop, undefined);
   assert.equal(tooltip.props.style.marginBottom, undefined);
@@ -2183,13 +2183,13 @@ test("the month grid keeps no reserved band and every row's bubble opens below t
     assert.equal(layer.props.style.left, 6);
     assert.equal(layer.props.style.right, 6);
     assert.equal(tip.props.style.bottom, undefined, `${label}: the card no longer sits inside the first row`);
-    assert.equal(tip.props.style.top, 2, `${label}: the card starts two pixels below the grid bottom`);
+    assert.equal(tip.props.style.top, 1, `${label}: the card starts one pixel below the grid bottom`);
     assert.equal(tip.props.style.marginTop, undefined);
     assert.equal(arrow.props.style.bottom, undefined);
-    assert.equal(arrow.props.style.top, -1, `${label}: the point's centre sits on the card's top edge`);
+    assert.equal(arrow.props.style.top, -1.5, `${label}: the point's centre sits on the card's top edge`);
     assertRowTooltipInside(tip.props.style, 4, 7, 282);
     const cellWidth = 282 / 7;
-    assert.ok(Math.abs(arrow.props.style.left + 3 - 4.5 * cellWidth) < 0.51,
+    assert.ok(Math.abs(arrow.props.style.left + 2.5 - 4.5 * cellWidth) < 0.51,
       `${label}: the point stays centred on the hovered cell`);
     // All four dates on the first row are still drawn, and no cell wrapper holds the card.
     for (const day of ["Jan 1 Thu", "Jan 2 Fri", "Jan 3 Sat", "Jan 4 Sun"]) {
@@ -2200,23 +2200,23 @@ test("the month grid keeps no reserved band and every row's bubble opens below t
     assert.equal(wraps.some(wrap => h.nodes(wrap, node => node.props?.testID === "my-messages-calendar-tooltip").length > 0), false,
       `${label}: no cell wrapper holds the first-row card`);
 
-    // A middle row opens in the same layer above the grid, aligned to its own column.
+    // A middle row opens in the same layer below the grid, aligned to its own column.
     cell(draw(), "Jan 13 Tue").props.onHoverIn();
     const middle = layoutBox(draw, h, "my-messages-calendar-row", 282);
     const middleTip = h.nodes(middle, node => node.props.testID === "my-messages-calendar-tooltip")[0];
     const middleArrow = h.nodes(middle, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
-    assert.equal(middleTip.props.style.top, 2, `${label}: a middle-row card starts two pixels below the grid bottom`);
+    assert.equal(middleTip.props.style.top, 1, `${label}: a middle-row card starts one pixel below the grid bottom`);
     assert.equal(middleTip.props.style.bottom, undefined);
     assert.equal(middleTip.props.style.marginTop, undefined);
     assert.match(h.text(middleTip), /^Jan 13/);
-    assert.equal(middleArrow.props.style.top, -1, `${label}: its point's centre sits on the card's top edge`);
+    assert.equal(middleArrow.props.style.top, -1.5, `${label}: its point's centre sits on the card's top edge`);
     assert.equal(middleArrow.props.style.bottom, undefined);
     const middleLayer = layerOf(middle, middleTip, "my-messages-calendar-grid");
     assert.equal(middleLayer.props.style.top, "100%");
     assert.equal(middleLayer.props.style.height, 0);
     assertRowTooltipInside(middleTip.props.style, 1, 7, 282);
     const middleCellWidth = 282 / 7;
-    assert.ok(Math.abs(middleArrow.props.style.left + 3 - 1.5 * middleCellWidth) < 0.51,
+    assert.ok(Math.abs(middleArrow.props.style.left + 2.5 - 1.5 * middleCellWidth) < 0.51,
       `${label}: the middle-row point stays centred on the hovered cell`);
     const middleWraps = h.nodes(middle, node => node.props?.testID === "my-messages-calendar-cell-wrap");
     assert.equal(middleWraps.some(wrap => h.nodes(wrap, node => node.props?.testID === "my-messages-calendar-tooltip").length > 0), false,
@@ -2225,7 +2225,7 @@ test("the month grid keeps no reserved band and every row's bubble opens below t
   await checkMonth(true, "narrow");
   await checkMonth(false, "wide");
 
-  // The first-row card still opens above the grid at a larger text scale, and there is still no band.
+  // The first-row card still opens below the grid at a larger text scale, and there is still no band.
   const scaled = { ...BASE_PREFERENCES, textScale: 1.35 };
   const zoom = fixture(t, {
     historyRpc: history, compact: true, realTheme: true, themeColors: DARK_THEME, preferences: scaled,
@@ -2245,8 +2245,8 @@ test("the month grid keeps no reserved band and every row's bubble opens below t
   assert.equal(zoomLayer.props.style.top, "100%");
   assert.equal(zoomLayer.props.style.height, 0);
   assert.equal(zoomTip.props.style.bottom, undefined);
-  assert.equal(zoomTip.props.style.top, 2);
-  assert.equal(zoomArrow.props.style.top, -1);
+  assert.equal(zoomTip.props.style.top, 1);
+  assert.equal(zoomArrow.props.style.top, -1.5);
 
   // The year view keeps no top band either: its first-row month cards open below the grid.
   for (const compact of [true, false]) {
@@ -2267,10 +2267,10 @@ test("the month grid keeps no reserved band and every row's bubble opens below t
     assert.equal(layer.props.style.left, 0);
     assert.equal(layer.props.style.right, 0);
     assert.equal(tip.props.style.bottom, undefined, `${compact ? "narrow" : "wide"} year first-row card leaves its cell`);
-    assert.equal(tip.props.style.top, 2);
+    assert.equal(tip.props.style.top, 1);
     assert.equal(tip.props.style.marginTop, undefined);
     assert.equal(arrow.props.style.bottom, undefined);
-    assert.equal(arrow.props.style.top, -1);
+    assert.equal(arrow.props.style.top, -1.5);
     assertRowTooltipInside(tip.props.style, 0, compact ? 2 : 4, compact ? 320 : 900);
 
     // A later month row opens in the same layer below the year grid, aligned to its column.
@@ -2278,10 +2278,10 @@ test("the month grid keeps no reserved band and every row's bubble opens below t
     const nextTree = draw();
     const nextTip = h.nodes(nextTree, node => node.props.testID === "my-messages-calendar-tooltip")[0];
     const nextArrow = h.nodes(nextTree, node => node.props.testID === "my-messages-calendar-tooltip-arrow")[0];
-    assert.equal(nextTip.props.style.top, 2, `${compact ? "narrow" : "wide"} later month card starts two pixels below the grid bottom`);
+    assert.equal(nextTip.props.style.top, 1, `${compact ? "narrow" : "wide"} later month card starts one pixel below the grid bottom`);
     assert.equal(nextTip.props.style.bottom, undefined);
     assert.equal(nextTip.props.style.marginTop, undefined);
-    assert.equal(nextArrow.props.style.top, -1);
+    assert.equal(nextArrow.props.style.top, -1.5);
     const nextLayer = layerOf(nextTree, nextTip, "my-messages-calendar-year");
     assert.equal(nextLayer.props.style.top, "100%");
     assert.equal(nextLayer.props.style.height, 0);
@@ -2334,26 +2334,21 @@ test("every month and year row card opens below the grid, clear of the dates and
       assert.equal(layer.props.style.right, 6);
       assert.equal(layer.props.pointerEvents, "none", `${where}: presses pass through the layer`);
       assert.equal(tip.props.style.bottom, undefined, `${where}: the card does not sit inside the row`);
-      assert.equal(tip.props.style.top, 2, `${where}: the card starts two pixels below the grid bottom`);
+      assert.equal(tip.props.style.top, 1, `${where}: the card starts one pixel below the grid bottom`);
       assert.equal(tip.props.style.marginTop, undefined);
       assert.equal(tip.props.pointerEvents, "none", `${where}: presses pass through the card`);
       assertRowTooltipInside(tip.props.style, column, 7, rowWidth);
       assert.equal(arrow.props.style.bottom, undefined);
-      assert.equal(arrow.props.style.top, -1, `${where}: the point's centre sits on the card's top edge`);
+      assert.equal(arrow.props.style.top, -1.5, `${where}: the point's centre sits on the card's top edge`);
       assert.equal(arrow.props.pointerEvents, "none", `${where}: presses pass through the point`);
       assert.equal(arrow.props.style.zIndex > tip.props.style.zIndex, true,
         `${where}: the card's top border is the point's base`);
-      const tipText = h.nodes(tip, node => node.type === "Text")[0];
-      const cardHeight = tipText.props.style.lineHeight + tip.props.style.paddingVertical * 2
-        + tip.props.style.borderWidth * 2;
-      // The compact column keeps two 8 px gaps around the 16 px legend line below the grid,
-      // so a 30 px card inset 2 px ends at 32 px, exactly on the next control's top edge.
-      assert.equal(cardHeight, 30, `${where}: the card is one 16 px line plus padding and border`);
-      assert.ok(tip.props.style.top + cardHeight <= 32,
-        `${where}: the card ends within the 32 px between the grid and the next control`);
       assert.equal(/decision/.test(h.text(tip)), decision, `${where}: only a decision day names its decisions`);
+      assert.equal(grid.props.style.zIndex, 1, `${where}: the open grid paints above the blocks after it`);
+      assert.equal(one(placed, "my-messages-calendar-legend").props.style.zIndex, undefined,
+        `${where}: the legend keeps its default layer`);
       const cellWidth = rowWidth / 7;
-      assert.ok(Math.abs(arrow.props.style.left + 3 - (column + 0.5) * cellWidth) < 0.51,
+      assert.ok(Math.abs(arrow.props.style.left + 2.5 - (column + 0.5) * cellWidth) < 0.51,
         `${where}: the point is centred on column ${column}`);
       assert.equal(path.some(node => node.props?.testID === "my-messages-calendar-cell-wrap"), false,
         `${where}: no cell wrapper holds the card`);
@@ -2413,22 +2408,18 @@ test("every month and year row card opens below the grid, clear of the dates and
       assert.equal(layer.props.style.right, 0);
       assert.equal(layer.props.pointerEvents, "none");
       assert.equal(tip.props.style.bottom, undefined, `${where}: the year card leaves its month cell`);
-      assert.equal(tip.props.style.top, 2);
+      assert.equal(tip.props.style.top, 1);
       assert.equal(tip.props.style.marginTop, undefined);
       assert.equal(tip.props.pointerEvents, "none");
       assertRowTooltipInside(tip.props.style, column, columns, gridWidth);
       assert.equal(arrow.props.style.bottom, undefined);
-      assert.equal(arrow.props.style.top, -1);
+      assert.equal(arrow.props.style.top, -1.5);
       assert.equal(arrow.props.pointerEvents, "none");
       assert.equal(arrow.props.style.zIndex > tip.props.style.zIndex, true);
-      const yearTipText = h.nodes(tip, node => node.type === "Text")[0];
-      const yearCardHeight = yearTipText.props.style.lineHeight + tip.props.style.paddingVertical * 2
-        + tip.props.style.borderWidth * 2;
-      assert.equal(yearCardHeight, 30, `${where}: the year card is one 16 px line plus padding and border`);
-      assert.ok(tip.props.style.top + yearCardHeight <= 32,
-        `${where}: the year card ends within the 32 px before the controls below`);
+      assert.equal(grid.props.style.zIndex, 1, `${where}: the open year grid paints above the blocks after it`);
+      assert.equal(one(placed, "my-messages-calendar-legend").props.style.zIndex, undefined);
       const cellWidth = gridWidth / columns;
-      assert.ok(Math.abs(arrow.props.style.left + 3 - (column + 0.5) * cellWidth) < 0.51,
+      assert.ok(Math.abs(arrow.props.style.left + 2.5 - (column + 0.5) * cellWidth) < 0.51,
         `${where}: the year point is centred on column ${column}`);
       assert.equal(path.some(node => node.props?.testID === "my-messages-calendar-year-wrap"), false,
         `${where}: no month wrapper holds the year card`);
@@ -2505,9 +2496,9 @@ test("a first-row decision bubble stays on one line at a large text scale and cl
   assert.equal(h.nodes(placed, node => node.props?.testID === "my-messages-calendar-bubble-clearance").length, 0,
     "no permanent band is kept above the first row");
   assert.equal(style.bottom, undefined);
-  assert.equal(style.top, 2);
+  assert.equal(style.top, 1);
   assert.equal(arrow.props.style.bottom, undefined);
-  assert.equal(arrow.props.style.top, -1);
+  assert.equal(arrow.props.style.top, -1.5);
   assert.ok(style.width <= 282 + 0.5, `the one-line card (${style.width}px) is held inside the 282px row`);
   const layer = pathTo(placed, tip).find(node => node.props?.testID === "my-messages-calendar-tooltip-layer");
   assert.ok(layer && layer.props.style.top === "100%" && layer.props.style.height === 0,
@@ -3049,13 +3040,13 @@ test("the bubble's point stays on its own cell after the card is clamped at an e
     assert.ok(arrow, `${label} draws a point under the card`);
     const style = arrow.props.style;
     assert.equal(style.position, "absolute");
-    assert.equal(style.top, -1, "the point's centre sits on the card's top edge");
+    assert.equal(style.top, -1.5, "the point's centre sits on the card's top edge");
     assert.equal(style.bottom, undefined);
-    assert.equal(style.left, column * cellWidth + cellWidth / 2 - 3,
+    assert.equal(style.left, column * cellWidth + cellWidth / 2 - 2.5,
       "the point is centred on the cell, not on the card");
     assert.equal(style.marginLeft, undefined);
-    assert.equal(style.width, 6);
-    assert.equal(style.height, 6);
+    assert.equal(style.width, 5);
+    assert.equal(style.height, 5);
     assert.deepEqual(style.transform, [{ rotate: "45deg" }]);
     assert.equal(style.borderLeftWidth, 1, "the point closes on the side that faces the reader");
     assert.equal(style.borderTopWidth, 1);
@@ -3089,9 +3080,9 @@ test("the bubble's point stays on its own cell after the card is clamped at an e
   const yearTip = year.h.nodes(yearPlaced, node => node.props?.testID === "my-messages-calendar-tooltip")[0];
   const yearArrow = year.h.nodes(yearPlaced, node => node.props?.testID === "my-messages-calendar-tooltip-arrow")[0];
   assert.ok(yearArrow, "the year bubble has a point too");
-  assert.equal(yearArrow.props.style.top, -1);
+  assert.equal(yearArrow.props.style.top, -1.5);
   const yearCellWidth = 320 / 4;
-  assert.ok(Math.abs(yearArrow.props.style.left - (1 * yearCellWidth + yearCellWidth / 2 - 3)) < 0.51,
+  assert.ok(Math.abs(yearArrow.props.style.left - (1 * yearCellWidth + yearCellWidth / 2 - 2.5)) < 0.51,
     "the point stays centred on the month cell in its own row");
   assertRowTooltipInside(yearTip.props.style, 1, 4, 320);
   const yearCentre = 1.5 * yearCellWidth;
@@ -3296,4 +3287,78 @@ test("the card closes when the pointer leaves, focus leaves the grid or the mont
   assert.ok(tip(draw()), "focusing the year grid shows the focused month's card");
   yearGrid().props.onBlur();
   assert.equal(tip(draw()), undefined, "blurring the year grid closes the card");
+});
+
+test("every text size keeps the card above the first control and the open grid above the blocks after it", async t => {
+  const history = historyFor(daysResult({ "2026-01-02": 2, "2026-01-13": 3, [dayKey(0)]: 2 }, { firstDay: "2026-01-01" }),
+    { [dayKey(0)]: dayResult([]) });
+  for (const textScale of [0.9, 1, 1.15, 1.3]) {
+    const preferences = { ...BASE_PREFERENCES, textScale };
+    const { draw, cell, one, monthCell, h } = fixture(t, {
+      historyRpc: history, compact: true, realTheme: true, themeColors: DARK_THEME, preferences,
+    });
+    draw();
+    await flush();
+    const tokens = h.load("client/components/theme-tokens.ts").buildThemeTokens(DARK_THEME, preferences);
+    // The default-size legend line measured 16 px on the real page; it scales with fs(11).
+    const legendLine = 16 * tokens.fs(11) / 11;
+    const budget = 8 + legendLine + 8;
+    one(draw(), "my-messages-calendar-prev").props.onPress();
+    one(draw(), "my-messages-calendar-prev").props.onPress();
+    cell(draw(), "Jan 2 Fri").props.onHoverIn();
+    const placed = layoutBox(draw, h, "my-messages-calendar-row", 352);
+    const tip = h.nodes(placed, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    const text = h.nodes(tip, node => node.type === "Text")[0];
+    const cardHeight = text.props.style.lineHeight + tip.props.style.paddingVertical * 2
+      + tip.props.style.borderWidth * 2;
+    assert.equal(text.props.style.fontSize, tokens.fs(12), `scale ${textScale}: the card text follows the setting`);
+    assert.ok(tip.props.style.top + cardHeight <= budget + 0.01,
+      `scale ${textScale}: card foot ${tip.props.style.top + cardHeight} fits ${budget} before the button`);
+    assert.equal(one(placed, "my-messages-calendar-grid").props.style.zIndex, 1,
+      `scale ${textScale}: the open month grid lifts above the blocks after it`);
+    const tipAbove = 5 / Math.SQRT2 - tip.props.style.top;
+    assert.ok(tipAbove < 3, `scale ${textScale}: the point tip ${tipAbove} clears the 3 px cell wrapper padding`);
+
+    cell(draw(), "Jan 2 Fri").props.onHoverOut();
+    assert.equal(one(draw(), "my-messages-calendar-grid").props.style.zIndex, undefined,
+      `scale ${textScale}: closing restores the month grid`);
+    one(draw(), "my-messages-calendar-title").props.onPress();
+    monthCell(draw(), "April 2026").props.onHoverIn();
+    const yearPlaced = layoutBox(draw, h, "my-messages-calendar-year", 366);
+    const yearTip = h.nodes(yearPlaced, node => node.props.testID === "my-messages-calendar-tooltip")[0];
+    const yearText = h.nodes(yearTip, node => node.type === "Text")[0];
+    const yearHeight = yearText.props.style.lineHeight + yearTip.props.style.paddingVertical * 2
+      + yearTip.props.style.borderWidth * 2;
+    assert.ok(yearTip.props.style.top + yearHeight <= budget + 0.01,
+      `scale ${textScale}: year card foot ${yearTip.props.style.top + yearHeight} fits ${budget}`);
+    assert.equal(one(yearPlaced, "my-messages-calendar-year").props.style.zIndex, 1,
+      `scale ${textScale}: the open year grid lifts above the blocks after it`);
+    monthCell(yearPlaced, "April 2026").props.onHoverOut();
+    assert.equal(one(draw(), "my-messages-calendar-year").props.style.zIndex, undefined,
+      `scale ${textScale}: closing restores the year grid`);
+  }
+
+  // The collapsed week strip's wrapper lifts with its open card, so the grid inside escapes.
+  const week = fixture(t, { historyRpc: history, compact: true, realTheme: true, themeColors: DARK_THEME });
+  week.draw();
+  await flush();
+  week.one(week.draw(), "my-messages-calendar-expand").props.onPress();
+  assert.ok(week.one(week.draw(), "my-messages-calendar-week"));
+  week.cell(week.draw(), "Mar 15 Sun").props.onHoverIn();
+  await flush();
+  week.draw();
+  await flush();
+  let weekTree = week.draw();
+  assert.equal(week.one(weekTree, "my-messages-calendar-week").props.style.zIndex, 1,
+    "the week wrapper lifts with its open card");
+  assert.equal(week.one(weekTree, "my-messages-calendar-grid").props.style.zIndex, 1);
+  assert.equal(week.one(weekTree, "my-messages-calendar-legend").props.style.zIndex, undefined);
+  week.cell(week.draw(), "Mar 15 Sun").props.onHoverOut();
+  await flush();
+  week.draw();
+  await flush();
+  weekTree = week.draw();
+  assert.equal(week.one(weekTree, "my-messages-calendar-week").props.style.zIndex, undefined,
+    "closing restores the week wrapper");
+  assert.equal(week.one(weekTree, "my-messages-calendar-grid").props.style.zIndex, undefined);
 });
