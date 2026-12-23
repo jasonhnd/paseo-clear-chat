@@ -30,6 +30,8 @@ async function fixture(t, options = {}) {
   let panel, tab;
   let shown = "a", focused = "a";
   let otherAgentId = options.otherAgent ?? null;
+  let noSplits = Boolean(options.noSplits);
+  let throwAfterOpen = false;
   let layoutReady = !options.layoutThrows && !options.coldStart;
   let layoutHydrated = !options.coldStart;
   let layoutLookups = 0;
@@ -41,6 +43,7 @@ async function fixture(t, options = {}) {
   const layout = {
     workspaceId: "w",
     get() {
+      if (throwAfterOpen) { throwAfterOpen = false; throw new Error("Layout read failed"); }
       if (!layoutHydrated) return { panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } };
       const chat = options.subagentChat
         ? { id: "chat", paneId: chatPaneId, panelId: "paseo/subagent", params: { parentAgentId: "p", subagentId: shown } }
@@ -72,8 +75,9 @@ async function fixture(t, options = {}) {
         notify();
         return { tabId: tab.id, paneId: tab.paneId };
       }
-      const paneId = options.noSplits ? "main" : settings?.placement?.type === "pane" ? settings.placement.paneId : "side";
+      const paneId = noSplits ? "main" : settings?.placement?.type === "pane" ? settings.placement.paneId : "side";
       tab = { id: `dock-${++serial}`, paneId, panelId: target.panelId, params: target.params };
+      if (options.throwAfterOpen) throwAfterOpen = true;
       if (options.focusPanel) focused = null;
       notify();
       return { tabId: tab.id, paneId: tab.paneId };
@@ -167,6 +171,7 @@ async function fixture(t, options = {}) {
     layoutState() { return layout.get(); },
     layoutLookups() { return layoutLookups; },
     setOtherAgent(agentId) { otherAgentId = agentId; notify(); },
+    allowSplits() { noSplits = false; },
   };
 }
 
@@ -1278,3 +1283,131 @@ for (const [label, shape] of [
     assert.deepEqual(focused, []);
   });
 }
+
+test("a reload without split support opens and closes one tab and never retries", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, noSplits: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  const closeCalls = () => reloaded.calls.filter(([operation]) => operation === "close");
+  assert.equal(reloaded.openEvents().length, 1, "the rejected automatic open happens once");
+  assert.equal(closeCalls().length, 1);
+  assert.equal(reloaded.tab, undefined);
+  assert.deepEqual(choiceKeys(storage), ["w/a"], "the remembered choice stays");
+  t.mock.timers.tick(10_000);
+  assert.equal(reloaded.openEvents().length, 1, "the rejected placement does not retry");
+  assert.equal(closeCalls().length, 1);
+  reloaded.allowSplits();
+  reloaded.h.unmount();
+  reloaded.drawIcon();
+  t.mock.timers.tick(1_000);
+  assert.equal(reloaded.openEvents().length, 1, "a later empty split does not reopen the skipped card");
+  assert.equal(reloaded.tab, undefined);
+  assert.equal(reloaded.dockTabs().length, 0);
+});
+
+test("a manual dock without a split keeps the popover failure without retrying", async t => {
+  const storage = memoryStorage();
+  const f = await fixture(t, { globals: { localStorage: storage }, noSplits: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  assert.equal(f.openEvents().length, 1);
+  assert.equal(f.calls.filter(([operation]) => operation === "close").length, 1);
+  assert.equal(f.tab, undefined);
+  assert.deepEqual(choiceKeys(storage), [], "a rejected manual dock does not remember");
+  assert.equal(f.calls.some(([operation]) => operation === "popover-close"), false);
+  const kept = f.drawPopover();
+  assert.ok(f.byId(kept, "option-card"));
+  assert.equal(f.byId(kept, "option-dock"), undefined, "the rejected placement is not offered again");
+  t.mock.timers.tick(10_000);
+  assert.equal(f.openEvents().length, 1, "a manual rejection does not retry");
+});
+
+test("an automatic dock that throws after opening tries once and closes its tab", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, throwAfterOpen: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  assert.equal(reloaded.openEvents().length, 1);
+  assert.equal(reloaded.calls.filter(([operation]) => operation === "close").length, 1);
+  assert.equal(reloaded.tab, undefined);
+  assert.equal(reloaded.dockTabs().length, 0);
+  assert.deepEqual(choiceKeys(storage), ["w/a"], "a failed automatic open does not clear the choice");
+  t.mock.timers.tick(10_000);
+  assert.equal(reloaded.openEvents().length, 1, "the failed attempt is not retried");
+  reloaded.agents.a.status = "ready";
+  reloaded.h.unmount();
+  reloaded.drawIcon();
+  t.mock.timers.tick(1_000);
+  assert.equal(reloaded.openEvents().length, 1, "a later rerender does not retry the failed card");
+});
+
+test("agent status changes do not extend the automatic dock retry window", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, layoutThrows: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  for (let step = 0; step < 4; step++) {
+    t.mock.timers.tick(1_000);
+    reloaded.agents.a.status = step % 2 === 0 ? "ready" : "idle";
+    reloaded.drawIcon();
+  }
+  t.mock.timers.tick(6_000);
+  const attempts = reloaded.layoutLookups();
+  assert.ok(attempts > 4, "the failed dock is retried while the window is open");
+  t.mock.timers.tick(2_000);
+  assert.equal(reloaded.layoutLookups(), attempts, "retries stop ten seconds after the first attempt");
+  reloaded.agents.a.status = "ready";
+  reloaded.drawIcon();
+  reloaded.makeLayoutReady();
+  t.mock.timers.tick(250);
+  assert.equal(reloaded.layoutLookups(), attempts, "a status change and a late layout do not restart the window");
+  assert.equal(reloaded.openEvents().length, 0);
+});
+
+test("clearing the stored choice while an automatic dock retries stops it without writing back", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, layoutThrows: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  assert.equal(reloaded.layoutLookups(), 1);
+  storage.removeItem(DOCK_STORAGE_KEY);
+  reloaded.makeLayoutReady();
+  t.mock.timers.tick(250);
+  assert.equal(reloaded.openEvents().length, 0, "a cleared choice is not opened again");
+  assert.equal(storage.getItem(DOCK_STORAGE_KEY), null, "the cleared choice is not written back");
+  assert.equal(reloaded.tab, undefined);
+  t.mock.timers.tick(10_000);
+  assert.equal(reloaded.openEvents().length, 0);
+  assert.equal(storage.getItem(DOCK_STORAGE_KEY), null);
+});
+
+test("a new card gets its own automatic dock retry window", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, layoutThrows: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  t.mock.timers.tick(9_000);
+  assert.ok(reloaded.layoutLookups() > 1, "the first card keeps retrying within its window");
+  reloaded.publish("a", reloaded.at + 1);
+  await settle();
+  reloaded.h.unmount();
+  reloaded.drawIcon();
+  const afterNewCard = reloaded.layoutLookups();
+  t.mock.timers.tick(2_500);
+  assert.ok(reloaded.layoutLookups() > afterNewCard, "the new card's window starts again");
+  reloaded.makeLayoutReady();
+  t.mock.timers.tick(250);
+  assert.equal(reloaded.openEvents().length, 1, "the new card docks once the layout is ready");
+  assert.equal(reloaded.dockTabs().length, 1);
+});

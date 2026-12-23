@@ -127,6 +127,8 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
   const listeners = new Set<() => void>();
   const restoredTabRetries = new Set<() => void>();
   const autoDockRetries = new Set<() => void>();
+  // One ten second retry window per conversation and card, kept across effect reruns.
+  const autoDockDeadlines = new Map<string, { at: number; deadline: number }>();
   const pendingPillFocus = new Set<string>();
   let stopped = false;
   const key = ({ workspaceId, agentId }: AnswerPillFocus) => JSON.stringify([workspaceId, agentId]);
@@ -245,6 +247,8 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
   function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void, auto = false): "opened" | "blocked" | "unavailable" | "skipped" {
     if (!deps.enabled() || active.get(focus.workspaceId)?.agentId === focus.agentId
       || currentPillCard(focus.agentId, status)?.at !== at) return "skipped";
+    // A retry can outlive the stored choice: read it again before opening and leave it cleared.
+    if (auto && !isRemembered(focus)) return "skipped";
     const session = getOptionSessionAt(focus.agentId, at);
     const layout = lookup(focus.workspaceId);
     if (!session) return "skipped";
@@ -278,9 +282,14 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       };
       dock = next;
       // A touch tablet or a workspace with no room for another split may accept the request
-      // in the chat's own pane. Undo that open and leave the composer card available.
+      // in the chat's own pane. Undo that open and leave the composer card available. An
+      // automatic attempt stops here for this card; a manual press keeps its failure state.
       if (!isTogether(layout.get(), dock)) {
         closeTab(layout, tabId);
+        if (auto) {
+          handled.set(key(focus), at);
+          return "skipped";
+        }
         return "unavailable";
       }
       dock.stopWatching = layout.subscribe(() => checkLayout(next));
@@ -300,6 +309,10 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
         dock.stopWatching();
         dock.releaseFeed?.();
         closeTab(layout, dock.tabId);
+        if (auto) {
+          handled.set(key(focus), at);
+          return "skipped";
+        }
       }
       return "unavailable";
     }
@@ -312,28 +325,47 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     const card = useCurrentPillCard(agentId);
     const status = useAgent(agentId, agent => agent.status) ?? null;
     useEffect(() => {
-      if (!agentId || !card || !deps.isFocused(agentId) || !deps.enabled() || currentPillCard(agentId, status)?.at !== card.at) return;
+      const id = key({ workspaceId, agentId });
+      const clearDeadline = () => {
+        const stored = autoDockDeadlines.get(id);
+        if (stored && (!card || stored.at === card.at)) autoDockDeadlines.delete(id);
+      };
+      if (!agentId || !card || !deps.isFocused(agentId) || !deps.enabled() || currentPillCard(agentId, status)?.at !== card.at) {
+        if (!card) clearDeadline();
+        return;
+      }
       const focus = { workspaceId, agentId };
-      const id = key(focus);
       const previous = handled.get(id);
-      if (previous !== undefined && card.at <= previous) return;
+      if (previous !== undefined && card.at <= previous) { clearDeadline(); return; }
       // A conversation that opted in docks its later cards. On a fresh page load the
       // stored choice also docks the card that is current at that load, once.
       if (!isRemembered(focus)) {
         if (previous !== undefined) handled.set(id, card.at);
+        clearDeadline();
         return;
       }
       // Observing the pill gives us the current host breakpoint without opening any UI.
       // Leave the reply in the pill if the layout is narrow or an open popover is keeping a card.
       if (!canSplit || Array.from(popovers.get(id) ?? []).some(popover => popover.keepingCard)) {
         handled.set(id, card.at);
+        clearDeadline();
         return;
       }
+      // One ten second window per card, even when the agent status re-runs this effect.
+      let record = autoDockDeadlines.get(id);
+      if (!record || record.at !== card.at) {
+        autoDockDeadlines.delete(id);
+        record = { at: card.at, deadline: Date.now() + RESTORE_RETRY_WINDOW_MS };
+        autoDockDeadlines.set(id, record);
+        while (autoDockDeadlines.size > DOCK_CHOICE_LIMIT) {
+          const oldest = autoDockDeadlines.keys().next().value;
+          if (oldest === undefined || oldest === id) break;
+          autoDockDeadlines.delete(oldest);
+        }
+      }
+      const deadline = record.deadline;
       const attempt = () => open(focus, card.at, status, undefined, true) !== "unavailable";
-      if (attempt()) return;
-      // The host may still be loading its layout or may lack the chat pane. Try again on the
-      // same load while the card is current, within the restored tab retry window, then stop.
-      const deadline = Date.now() + RESTORE_RETRY_WINDOW_MS;
+      if (attempt()) { clearDeadline(); return; }
       let timer: ReturnType<typeof setTimeout> | undefined;
       const cancel = () => {
         if (timer !== undefined) clearTimeout(timer);
@@ -343,12 +375,13 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       const retry = () => {
         if (stopped || Date.now() + RESTORE_RETRY_MS > deadline) {
           handled.set(id, card.at);
+          clearDeadline();
           cancel();
           return;
         }
         timer = setTimeout(() => {
           timer = undefined;
-          if (stopped || attempt()) { cancel(); return; }
+          if (stopped || attempt()) { clearDeadline(); cancel(); return; }
           retry();
         }, RESTORE_RETRY_MS);
         autoDockRetries.add(cancel);
@@ -535,6 +568,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       stopped = true;
       for (const cancelRetry of restoredTabRetries) cancelRetry();
       for (const cancelRetry of autoDockRetries) cancelRetry();
+      autoDockDeadlines.clear();
       stopSessions();
       stopPreferences();
       for (const dock of active.values()) release(dock, true);
