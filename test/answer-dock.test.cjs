@@ -29,8 +29,10 @@ async function fixture(t, options = {}) {
   const agents = { a: { status: "idle" }, b: { status: "idle" } };
   let panel, tab;
   let shown = "a", focused = "a";
+  let otherAgentId = options.otherAgent ?? null;
   let layoutReady = !options.layoutThrows && !options.coldStart;
   let layoutHydrated = !options.coldStart;
+  let layoutLookups = 0;
   let chatActive = !options.noActiveChat;
   const chatPaneKind = options.chatPaneKind ?? "main";
   const chatPaneId = options.chatPaneId ?? chatPaneKind;
@@ -43,13 +45,20 @@ async function fixture(t, options = {}) {
       const chat = options.subagentChat
         ? { id: "chat", paneId: chatPaneId, panelId: "paseo/subagent", params: { parentAgentId: "p", subagentId: shown } }
         : { id: "chat", paneId: chatPaneId, panelId: "paseo/agent", params: { agentId: shown } };
-      const panes = [...new Set(["main", chatPaneId, ...(tab ? [tab.paneId] : [])])].map(id => ({
+      const otherChat = otherAgentId
+        ? { id: "chat-other", paneId: "other", panelId: "paseo/agent", params: { agentId: otherAgentId } }
+        : undefined;
+      const paneIds = [...new Set(["main", chatPaneId, ...(otherChat ? ["other"] : []), ...(tab ? [tab.paneId] : [])])];
+      const panes = paneIds.map(id => ({
         id, kind: id === chatPaneId ? chatPaneKind : "main",
-        activeTabId: tab?.paneId === id ? tab.id : chatActive && id === chatPaneId ? chat.id : null,
-        tabIds: [chat, tab].filter(item => item?.paneId === id).map(item => item.id),
+        activeTabId: tab?.paneId === id ? tab.id
+          : otherChat?.paneId === id ? otherChat.id
+          : chatActive && id === chatPaneId ? chat.id : null,
+        tabIds: [chat, otherChat, tab].filter(item => item?.paneId === id).map(item => item.id),
       }));
+      const tabs = [chat, otherChat, tab].filter(Boolean);
       const focusedPaneId = focused ? (chatPaneKind === "explorer" ? "main" : chatPaneId) : tab?.paneId ?? null;
-      return { panes, tabs: tab ? [chat, tab] : [chat], focusedPaneId,
+      return { panes, tabs, focusedPaneId,
         focusedTabId: panes.find(pane => pane.id === focusedPaneId)?.activeTabId ?? null,
         explorer: { visible: chatPaneKind === "explorer" } };
     },
@@ -90,6 +99,7 @@ async function fixture(t, options = {}) {
       return () => { panel = undefined; };
     } }),
     ...(options.noLayout ? {} : { workspaceLayout: workspaceId => {
+      layoutLookups += 1;
       assert.equal(workspaceId, "w");
       if (!layoutReady) throw new Error("No layout for this workspace");
       return options.incompleteLayout ? { open: layout.open } : layout;
@@ -154,6 +164,9 @@ async function fixture(t, options = {}) {
     hydrateLayout() { layoutHydrated = true; },
     restoreTab() { return layout.open({ panelId: panel.id, params: { agentId: shown } }); },
     dockTabs() { return layout.get().tabs.filter(item => item.panelId === (panel?.id ?? "answer-card")); },
+    layoutState() { return layout.get(); },
+    layoutLookups() { return layoutLookups; },
+    setOtherAgent(agentId) { otherAgentId = agentId; notify(); },
   };
 }
 
@@ -1098,3 +1111,170 @@ test("two windows follow the latest stored dock choice without touching an open 
   assert.equal(second.openEvents().length, 1, "the next card follows the latest stored choice");
   assert.equal(second.tab, undefined);
 });
+
+test("an automatic dock leaves another conversation on the other side alone", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, otherAgent: "b" });
+  reloaded.drawIcon();
+  assert.equal(reloaded.openEvents().length, 0, "the card does not open over another conversation");
+  assert.equal(reloaded.tab, undefined);
+  assert.deepEqual(choiceKeys(storage), ["w/a"], "the remembered choice stays");
+  assert.equal(reloaded.layoutState().panes.find(pane => pane.id === "other").activeTabId, "chat-other");
+  assert.ok(reloaded.byId(reloaded.drawPopover(), "option-card"), "the card stays above the composer");
+  const dock = reloaded.byId(reloaded.drawPopover(), "option-dock");
+  assert.ok(dock, "the dock control is still offered");
+  dock.props.onPress();
+  assert.equal(reloaded.openEvents().length, 1, "a manual Dock press still opens");
+  assert.equal(reloaded.tab.paneId, "other");
+  assert.deepEqual(choiceKeys(storage), ["w/a"]);
+});
+
+test("a skipped automatic dock is judged again with the next card", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, otherAgent: "b" });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  t.mock.timers.tick(10_000);
+  assert.equal(reloaded.openEvents().length, 0, "the blocked card is not retried while the conversation stays");
+  reloaded.publish("a", reloaded.at + 1);
+  await settle();
+  reloaded.h.unmount();
+  reloaded.drawIcon();
+  assert.equal(reloaded.openEvents().length, 0, "the next card is still blocked by the other conversation");
+  reloaded.setOtherAgent(null);
+  t.mock.timers.tick(10_000);
+  assert.equal(reloaded.openEvents().length, 0, "the blocked card does not open when the other pane empties");
+  reloaded.h.unmount();
+  reloaded.publish("a", reloaded.at + 2);
+  await settle();
+  reloaded.drawIcon();
+  assert.equal(reloaded.openEvents().length, 1, "the next card docks when the other pane is not a conversation");
+  assert.equal(reloaded.tab.paneId, "side", "a blank other pane is not overwritten");
+});
+
+test("an automatic dock still opens beside a blank other pane", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, chatPaneId: "side" });
+  reloaded.drawIcon();
+  assert.equal(reloaded.openEvents().length, 1, "a blank other pane does not stop the automatic dock");
+  assert.deepEqual(reloaded.calls.at(-1), ["open", { panelId: reloaded.panel.id, params: { agentId: "a" } }, { placement: { type: "pane", paneId: "main" } }]);
+  assert.equal(reloaded.tab.paneId, "main");
+  assert.equal(reloaded.dockTabs().length, 1);
+});
+
+test("a restored answer tab closes instead of covering another conversation", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, otherAgent: "b" });
+  const restored = reloaded.restoreTab();
+  reloaded.drawPanel();
+  assert.equal(reloaded.tab, undefined, "the restored tab closes instead of covering the other conversation");
+  assert.deepEqual(reloaded.calls.filter(([operation]) => operation === "close").at(-1), ["close", restored.tabId]);
+  assert.equal(reloaded.dockTabs().length, 0);
+  assert.equal(reloaded.openEvents().length, 1, "no panel opens over the other conversation");
+  assert.equal(reloaded.layoutState().panes.find(pane => pane.id === "other").activeTabId, "chat-other");
+});
+
+test("an automatic dock retries once the layout recovers and opens a single tab", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, layoutThrows: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  assert.equal(reloaded.openEvents().length, 0, "the layout is not ready yet");
+  t.mock.timers.tick(500);
+  assert.equal(reloaded.openEvents().length, 0);
+  reloaded.makeLayoutReady();
+  t.mock.timers.tick(250);
+  assert.equal(reloaded.openEvents().length, 1, "the card docks after the layout appears");
+  assert.equal(reloaded.dockTabs().length, 1);
+  assert.ok(reloaded.byId(reloaded.drawPanel(), "option-card"));
+  t.mock.timers.tick(10_000);
+  assert.equal(reloaded.openEvents().length, 1, "a successful dock does not keep retrying");
+  assert.equal(reloaded.dockTabs().length, 1);
+});
+
+test("an automatic dock retries once the chat pane appears", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, coldStart: true });
+  reloaded.makeLayoutReady();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  assert.equal(reloaded.openEvents().length, 0, "the chat pane is not in the layout yet");
+  reloaded.hydrateLayout();
+  t.mock.timers.tick(250);
+  assert.equal(reloaded.openEvents().length, 1, "the card docks when the chat pane appears");
+  assert.equal(reloaded.dockTabs().length, 1);
+});
+
+test("an automatic dock stops retrying after ten seconds of layout failures", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, layoutThrows: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  reloaded.drawIcon();
+  assert.equal(reloaded.layoutLookups(), 1);
+  for (let index = 0; index < 40; index++) t.mock.timers.tick(250);
+  const attempts = reloaded.layoutLookups();
+  assert.ok(attempts > 1, "a failed automatic dock is retried while the layout is unavailable");
+  t.mock.timers.tick(1_000);
+  assert.equal(reloaded.layoutLookups(), attempts, "no further attempts after the retry window");
+  reloaded.makeLayoutReady();
+  t.mock.timers.tick(250);
+  assert.equal(reloaded.layoutLookups(), attempts, "a late layout does not restart the stopped retry");
+  assert.equal(reloaded.openEvents().length, 0);
+});
+
+test("pressing Undock can return focus to an enclosing button when closest misses", async t => {
+  const focused = [];
+  const button = { tagName: "BUTTON", getAttribute: () => null, querySelector: () => null, focus(options) { focused.push(options); } };
+  const f = await fixture(t);
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+  await settle();
+  const tree = f.drawIcon();
+  const anchor = f.h.nodes(tree, node => typeof node.props.ref === "function")[0];
+  anchor.props.ref({ closest: () => null, tagName: "DIV", getAttribute: () => null, parentElement: button });
+  assert.deepEqual(focused, [{ preventScroll: true }]);
+});
+
+for (const [label, shape] of [
+  ["an input", { tagName: "INPUT" }],
+  ["a textarea", { tagName: "TEXTAREA" }],
+  ["a textbox role element", { tagName: "DIV", role: "textbox" }],
+  ["a contenteditable element", { tagName: "DIV", contenteditable: "true" }],
+  ["a wrapper around an editable field", { tagName: "DIV", wrapsEditable: true }],
+]) {
+  test(`returning focus never selects ${label} in the ancestor walk`, async t => {
+    const focused = [];
+    const candidate = {
+      tagName: shape.tagName, tabIndex: 0,
+      getAttribute(name) {
+        if (name === "role") return shape.role ?? null;
+        if (name === "contenteditable") return shape.contenteditable ?? null;
+        return null;
+      },
+      querySelector: selector => shape.wrapsEditable && (selector.includes("textarea") || selector.includes("textbox")) ? {} : null,
+      focus(options) { focused.push(options); },
+    };
+    const f = await fixture(t);
+    f.byId(f.drawPopover(), "option-dock").props.onPress();
+    f.byId(f.drawPanel(), "answer-dock-undock").props.onPress();
+    await settle();
+    const tree = f.drawIcon();
+    const anchor = f.h.nodes(tree, node => typeof node.props.ref === "function")[0];
+    anchor.props.ref({ closest: () => null, tagName: "DIV", getAttribute: () => null, parentElement: candidate });
+    assert.deepEqual(focused, []);
+  });
+}

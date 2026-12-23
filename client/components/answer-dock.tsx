@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useSyncExternalStore } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
+import type { ViewStyle } from "react-native";
 import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import type {
   PluginAgentPanelProps, PluginButtonContentProps, PluginButtonIconProps,
@@ -45,31 +46,67 @@ function chatPane(state: PluginWorkspaceLayoutState, agentId: string): string | 
   )))?.id;
 }
 
+// True when another main pane is currently showing a conversation other than this one.
+function showsOtherConversation(state: PluginWorkspaceLayoutState, chat: string, agentId: string): boolean {
+  return state.panes.some(pane => {
+    if (pane.kind !== "main" || pane.id === chat) return false;
+    const tab = state.tabs.find(item => item.id === pane.activeTabId);
+    if (!tab) return false;
+    const owner = tab.panelId === "paseo/agent" ? tab.params.agentId
+      : tab.panelId === "paseo/subagent" ? tab.params.subagentId : undefined;
+    return typeof owner === "string" && owner !== agentId;
+  });
+}
+
 // Wide native layouts can show Explorer, but only wide web layouts support workspace splits.
 const supportsDocking = (layout: PluginButtonContentProps["layout"]) => layout?.compact === false && layout.platform === "web";
 
 type FocusablePillButton = { focus?(options?: { preventScroll?: boolean }): void };
 
+type PillDomNode = {
+  closest?: (selector: string) => unknown;
+  parentElement?: unknown;
+  getAttribute?: (name: string) => string | null;
+  querySelector?: (selector: string) => unknown;
+  tagName?: string;
+  tabIndex?: number;
+  isContentEditable?: boolean;
+  focus?: (options?: { preventScroll?: boolean }) => void;
+};
+
+const EDITABLE_SELECTOR = 'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]';
+
+function isEditableElement(node: PillDomNode): boolean {
+  const tagName = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+  if (tagName === "INPUT" || tagName === "TEXTAREA") return true;
+  if (node.isContentEditable === true) return true;
+  if (node.getAttribute?.("role") === "textbox") return true;
+  const editable = node.getAttribute?.("contenteditable");
+  return editable !== undefined && editable !== null && editable !== "false";
+}
+
+function isFocusablePillButton(node: unknown): node is PillDomNode & FocusablePillButton {
+  if (!node || typeof node !== "object") return false;
+  const candidate = node as PillDomNode;
+  if (typeof candidate.focus !== "function") return false;
+  if (isEditableElement(candidate)) return false;
+  if (typeof candidate.querySelector === "function" && candidate.querySelector(EDITABLE_SELECTOR)) return false;
+  return true;
+}
+
 // The host wraps a composer pill's plugin icon in its own button, and the plugin has no
 // handle to that button. After Undock the icon mounts again inside the pill: follow the DOM
 // from the icon's node to the enclosing button so focus returns to the answer button.
 function pillButtonFrom(node: unknown): FocusablePillButton | null {
-  let current = node as {
-    closest?: (selector: string) => unknown;
-    parentElement?: unknown;
-    getAttribute?: (name: string) => string | null;
-    tagName?: string;
-    tabIndex?: number;
-    focus?: (options?: { preventScroll?: boolean }) => void;
-  } | null;
+  let current = node as PillDomNode | null;
   const fromClosest = current?.closest?.('[role="button"],button');
-  if (fromClosest && typeof fromClosest === "object") return fromClosest as FocusablePillButton;
+  if (isFocusablePillButton(fromClosest)) return fromClosest;
   while (current) {
     const role = current.getAttribute?.("role");
     if (role === "button" || current.tagName === "BUTTON" || (typeof current.tabIndex === "number" && current.tabIndex >= 0)) {
-      return typeof current.focus === "function" ? current : null;
+      if (isFocusablePillButton(current)) return current;
     }
-    current = current.parentElement as typeof current;
+    current = current.parentElement as PillDomNode | null;
   }
   return null;
 }
@@ -89,6 +126,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
   const popovers = new Map<string, Set<OpenPopover>>();
   const listeners = new Set<() => void>();
   const restoredTabRetries = new Set<() => void>();
+  const autoDockRetries = new Set<() => void>();
   const pendingPillFocus = new Set<string>();
   let stopped = false;
   const key = ({ workspaceId, agentId }: AnswerPillFocus) => JSON.stringify([workspaceId, agentId]);
@@ -204,18 +242,25 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     }
   };
 
-  function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void): "unavailable" | void {
+  function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void, auto = false): "opened" | "blocked" | "unavailable" | "skipped" {
     if (!deps.enabled() || active.get(focus.workspaceId)?.agentId === focus.agentId
-      || currentPillCard(focus.agentId, status)?.at !== at) return;
+      || currentPillCard(focus.agentId, status)?.at !== at) return "skipped";
     const session = getOptionSessionAt(focus.agentId, at);
     const layout = lookup(focus.workspaceId);
-    if (!session) return;
+    if (!session) return "skipped";
     if (!layout) return "unavailable";
     let dock: DockedCard | undefined;
     try {
       const state = layout.get();
       const chat = chatPane(state, focus.agentId);
       if (!chat) return "unavailable";
+      // An automatic open must not cover another conversation already shown in the other pane.
+      // The card stays in the composer pill, the remembered choice is kept, and the next card
+      // is judged again. A manual Dock press keeps its original placement.
+      if (auto && showsOtherConversation(state, chat, focus.agentId)) {
+        handled.set(key(focus), at);
+        return "blocked";
+      }
       // The host's remembered side pane may already be showing this conversation.
       const other = state.panes.find(pane => pane.kind === "main" && pane.id !== chat);
       // The layout open or popover close can move DOM focus before the dock commits.
@@ -249,6 +294,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       handled.set(key(focus), at);
       remember(focus);
       notify();
+      return "opened";
     } catch {
       if (dock) {
         dock.stopWatching();
@@ -279,8 +325,36 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       }
       // Observing the pill gives us the current host breakpoint without opening any UI.
       // Leave the reply in the pill if the layout is narrow or an open popover is keeping a card.
-      handled.set(id, card.at);
-      if (canSplit && !Array.from(popovers.get(id) ?? []).some(popover => popover.keepingCard)) open(focus, card.at, status);
+      if (!canSplit || Array.from(popovers.get(id) ?? []).some(popover => popover.keepingCard)) {
+        handled.set(id, card.at);
+        return;
+      }
+      const attempt = () => open(focus, card.at, status, undefined, true) !== "unavailable";
+      if (attempt()) return;
+      // The host may still be loading its layout or may lack the chat pane. Try again on the
+      // same load while the card is current, within the restored tab retry window, then stop.
+      const deadline = Date.now() + RESTORE_RETRY_WINDOW_MS;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cancel = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        autoDockRetries.delete(cancel);
+      };
+      const retry = () => {
+        if (stopped || Date.now() + RESTORE_RETRY_MS > deadline) {
+          handled.set(id, card.at);
+          cancel();
+          return;
+        }
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (stopped || attempt()) { cancel(); return; }
+          retry();
+        }, RESTORE_RETRY_MS);
+        autoDockRetries.add(cancel);
+      };
+      retry();
+      return cancel;
     }, [agentId, workspaceId, card?.at, canSplit, status]);
     const returnFocusToPill = useCallback((node: View | null) => {
       if (!node || !agentId) return;
@@ -398,7 +472,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
         if (!deps.enabled() || !isRemembered({ workspaceId, agentId })) { closeRestored(layout); return; }
         if (currentAt !== null) {
           if (!canSplit) { closeRestored(layout); return; }
-          open({ workspaceId, agentId }, currentAt, status);
+          open({ workspaceId, agentId }, currentAt, status, undefined, true);
           if (active.get(workspaceId)?.tabId === id) return;
           closeRestored(layout);
           return;
@@ -430,10 +504,10 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       forget({ workspaceId, agentId });
       release(current, true);
     };
-    const undockStyle = Platform.OS === "web" ? {
+    const undockStyle = (Platform.OS === "web" ? {
       minHeight: 28, justifyContent: "center" as const, paddingHorizontal: 8,
       outlineStyle: focusRing ? "solid" as const : "none" as const, outlineWidth: 2, outlineOffset: -2, outlineColor: tokens.accent,
-    } : { minHeight: 28, justifyContent: "center" as const, paddingHorizontal: 8 };
+    } : { minHeight: 28, justifyContent: "center" as const, paddingHorizontal: 8 }) as unknown as ViewStyle;
     return <View testID="answer-dock" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 420, alignSelf: "center", padding: 8 }}>
       <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
         <Pressable testID="answer-dock-undock" accessibilityRole="button" accessibilityLabel={t("answerCard.dockCancel")} onPress={undock}
@@ -460,6 +534,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       if (stopped) return;
       stopped = true;
       for (const cancelRetry of restoredTabRetries) cancelRetry();
+      for (const cancelRetry of autoDockRetries) cancelRetry();
       stopSessions();
       stopPreferences();
       for (const dock of active.values()) release(dock, true);
