@@ -954,6 +954,127 @@ test("a turn on a background agent is verified silently and never stores a readi
   assert.equal(f.ledger.stateForTests().refs, 1, "the background turn updated the reference");
 });
 
+test("after an interruption three quick turns leave the first empty and the next two right", async t => {
+  const clock = manualClock(111_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1300 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1450 });
+  f.setUsage(1450);
+  f.endTurn("t2");
+  await settleServer(clock);
+  f.startTurn("t3");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1550 });
+  f.setUsage(1550);
+  f.endTurn("t3");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [
+    { turnId: "t2", tokens: 150, durationMs: 100 },
+    { turnId: "t3", tokens: 100, durationMs: 100 },
+  ]);
+});
+
+test("an interrupted turn whose tokens land during the next turn stays out of it and the next recovers", async t => {
+  const clock = manualClock(112_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.setUsage(1600);
+  f.endTurn("t1");
+  await settleServer(clock);
+  writeSession(db, f.session.sessionId, { output_tokens: 1600 });
+  await clock.step();
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1700 });
+  f.setUsage(1700);
+  f.endTurn("t2");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t2", tokens: 100, durationMs: 100 }]);
+});
+
+test("a recent unverified turn that never reconciles stays empty after eight seconds", async t => {
+  const clock = manualClock(113_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1300 });
+  f.setUsage(999_999);
+  f.endTurn("t1");
+  await settleServer(clock);
+  await clock.pump({ maxSteps: 25 });
+  assert.deepEqual(await readTurns(f.ledger), []);
+  assert.equal(clock.queue.length, 0);
+  assert.equal(f.ledger.stateForTests().unverified, 1);
+});
+
+test("another agent's activity blocks the catch-up recovery", async t => {
+  const clock = manualClock(114_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  const shared = "session-shared-recover";
+  f.addAgent("agent-b", { sessionId: shared, usage: 1000 });
+  f.session.sessionId = shared;
+  clock.advance(8_100);
+  await seedRef(f, db, 1000);
+  f.startTurn(null, { id: "agent-b" });
+  await settleServer(clock);
+  f.endTurn(null, "canceled", { id: "agent-b" });
+  await settleServer(clock);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, shared, { output_tokens: 1300 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+  assert.equal(f.ledger.stateForTests().unverified, 2,
+    "both agents remain unverified; a recovery would have cleared the active agent's mark");
+});
+
 test("stopping the ledger clears readings, refs, timers and waiters", async t => {
   const clock = manualClock(110_000);
   const f = serverFixture(t, { clock });
@@ -1162,7 +1283,7 @@ async function feedFixture(t, opts = {}) {
   const feed = h.load("client/answer-feed.ts");
   const contexts = h.load("client/answer-context.ts");
   const state = {
-    provider: opts.provider ?? "hermes-test",
+    provider: opts.provider === undefined ? "hermes-test" : opts.provider,
     outputTokens: opts.outputTokens ?? null,
     activeTurn: opts.activeTurn ?? null,
     recent: opts.recent ?? [entry("user_message", "Go", 100, "t0")],
@@ -1291,6 +1412,20 @@ test("ledger results pair each turn id with its last formal reply, skipping host
   });
   assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 4000), { tokens: 700, tokensPerSecond: 350 });
   assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2200), { tokens: 500, tokensPerSecond: 500 });
+});
+
+test("the first ledger backfill is sent once after the provider becomes known", async t => {
+  const agent = await feedFixture(t, { provider: null, rpc: async () => ({ turns: [] }) });
+  assert.equal(agent.rpcCalls.length, 0, "no ledger request while the provider is unknown");
+  agent.state.provider = "hermes-test";
+  agent.emit({ type: "timeline", provider: "hermes-test", turnId: "t0", item: { type: "user_message", text: "Next" } }, 150);
+  await settle();
+  const initialReads = agent.rpcCalls.filter(call => call.input && call.input.waitTurnId === undefined);
+  assert.equal(initialReads.length, 1, "one backfill request after the provider is known");
+  agent.emit({ type: "timeline", provider: "hermes-test", turnId: "t0", item: { type: "user_message", text: "Again" } }, 200);
+  await settle();
+  const repeatedReads = agent.rpcCalls.filter(call => call.input && call.input.waitTurnId === undefined);
+  assert.equal(repeatedReads.length, 1, "the backfill is not repeated for the same subscription");
 });
 
 test("a page opened after a turn finished backfills the reading from the ledger", async t => {

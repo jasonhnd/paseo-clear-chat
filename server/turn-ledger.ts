@@ -628,12 +628,19 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     start: StartOutcome,
     ledgerValue: number,
     m1: number,
-  ): { kind: "match"; tokens: number } | { kind: "reject" } | { kind: "wait" } {
+  ): { kind: "match"; tokens: number } | { kind: "recover" } | { kind: "reject" } | { kind: "wait" } {
     const ref = refs.get(active.agentId) ?? null;
     const sameRef = ref && ref.sessionId === start.sessionId ? ref : null;
     const state = unverifiedState(active, start);
     if (state.dirty) {
-      if (active.startedAt - state.unverifiedAt! < UNVERIFIED_WINDOW_MS) return { kind: "reject" };
+      if (active.startedAt - state.unverifiedAt! < UNVERIFIED_WINDOW_MS) {
+        // A recent unverified turn may still owe tokens to the ledger. Do not store a
+        // reading from this turn's B; wait until the ledger total catches up with the
+        // usage total so the reference can be re-established for the next turn.
+        if (!sameRef) return { kind: "reject" };
+        if (ledgerValue - sameRef.ledger === m1 - sameRef.usage) return { kind: "recover" };
+        return { kind: "wait" };
+      }
       const S = sameRef ? Math.max(start.baseline, sameRef.ledger) : start.baseline;
       const W = ledgerValue - S;
       if (W <= 0) return { kind: "wait" };
@@ -685,17 +692,23 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
       fail();
       return;
     }
+    const initialUnverified = unverifiedState(active, start);
+    if (initialUnverified.dirty && startedAt - initialUnverified.unverifiedAt! < UNVERIFIED_WINDOW_MS) {
+      const ref = refs.get(active.agentId);
+      if (!ref || ref.sessionId !== sessionId) {
+        fail();
+        return;
+      }
+      // This turn stays empty, but its RPC waiter is released now; the verification keeps
+      // polling so a catch-up can re-establish the reference for the next turn.
+      finishTurn(active, pending, null);
+    }
     for (;;) {
       if (stopped) {
         finishTurn(active, pending, null);
         return;
       }
       if (otherAgentActive(sessionId, active.agentId, startedAt)) {
-        fail();
-        return;
-      }
-      const state = unverifiedState(active, start);
-      if (state.dirty && startedAt - state.unverifiedAt! < UNVERIFIED_WINDOW_MS) {
         fail();
         return;
       }
@@ -713,6 +726,14 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
             ? { tokens: verdict.tokens, durationMs }
             : null;
           finishTurn(active, pending, reading);
+          return;
+        }
+        if (verdict.kind === "recover") {
+          // Every token has reached the ledger; the turn still stores no reading (B may
+          // predate the old tail), but the next turn starts from a clean reference.
+          storeRef(active.agentId, { sessionId, ledger: ledgerValue, usage: m1 });
+          clearUnverifiedUpTo(active.agentId, endedAt);
+          finishTurn(active, pending, null);
           return;
         }
         if (verdict.kind === "reject") {

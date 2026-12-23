@@ -309,6 +309,8 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   let currentTurnProvider: string | null = null;
   // Provider named by the latest agent snapshot; Hermes triggers the ledger RPC.
   let feedProvider: string | null = null;
+  // Subscription whose first ledger backfill request has been issued.
+  let ledgerBackfillSubscription = -1;
   // Wall-clock start of the tracked turn (its `turn_started` timestamp); the whole-turn
   // average uses the span from here to the terminal event as its denominator.
   let turnStartedAt: number | null = null;
@@ -384,6 +386,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   const requestLedgerSync = (waitTurnId: string | null, at: ReadBinding): void => {
     const rpc = input.rpc ?? sharedTurnLedgerRpc;
     if (!rpc || stopped || !bindingIsCurrent(at)) return;
+    ledgerBackfillSubscription = subscriptionId;
     try {
       const reply = rpc(turnLedgerRpc, waitTurnId ? { agentId: input.agentId, waitTurnId } : { agentId: input.agentId });
       void Promise.resolve(reply).then(result => {
@@ -406,6 +409,13 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     } catch {
       // A synchronous RPC failure is the same silent miss.
     }
+  };
+  // The first ledger backfill is sent once per subscription, as soon as the provider is
+  // known after the first read (a snapshot may omit it until a later refresh or event).
+  const requestLedgerBackfillOnce = (at: ReadBinding, provider: string | null = feedProvider): void => {
+    if (!provider || !reportsCumulativeUsage(provider)) return;
+    if (ledgerBackfillSubscription === subscriptionId) return;
+    requestLedgerSync(null, at);
   };
 
   const sync = async (full: boolean, at: ReadBinding): Promise<number | null | typeof VOID> => {
@@ -490,6 +500,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       }
     }
     applyLedgerResults(at);
+    requestLedgerBackfillOnce(at);
     return latestAssistantEntryAt(entries, pageTurnId);
   };
 
@@ -578,6 +589,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         // A new turn starts: remember its wall-clock start and drop the previous turn's end.
         turnStartedAt = timestampOf(message);
         currentTurnProvider = eventProvider(event);
+        requestLedgerBackfillOnce(binding(), currentTurnProvider ?? feedProvider);
         pendingTurnEnd = null;
         tpsEndStamp += 1;
       }
@@ -681,7 +693,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       if (reportsCumulativeUsage(feedProvider)) {
         // First read (and every resubscription): the ledger may hold turns finished while
         // the page was closed or disconnected, so one read backfills them.
-        requestLedgerSync(null, binding());
+        requestLedgerBackfillOnce(binding());
       }
       await chain;
       return;
