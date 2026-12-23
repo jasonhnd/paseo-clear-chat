@@ -32,6 +32,7 @@ async function fixture(t, options = {}) {
   let otherAgentId = options.otherAgent ?? null;
   let noSplits = Boolean(options.noSplits);
   let throwAfterOpen = false;
+  let delayedClose = null;
   let layoutReady = !options.layoutThrows && !options.coldStart;
   let layoutHydrated = !options.coldStart;
   let layoutLookups = 0;
@@ -86,6 +87,7 @@ async function fixture(t, options = {}) {
       calls.push(["close", id]);
       if (options.closeThrows) throw new Error("Cannot close a panel");
       if (tab?.id !== id) return;
+      if (options.delayClose) { delayedClose = id; return; }
       tab = undefined;
       if (!focused) focused = shown;
       notify();
@@ -172,6 +174,13 @@ async function fixture(t, options = {}) {
     layoutLookups() { return layoutLookups; },
     setOtherAgent(agentId) { otherAgentId = agentId; notify(); },
     allowSplits() { noSplits = false; },
+    flushClose() {
+      if (delayedClose === null || tab?.id !== delayedClose) return;
+      delayedClose = null;
+      tab = undefined;
+      if (!focused) focused = shown;
+      notify();
+    },
   };
 }
 
@@ -575,6 +584,46 @@ test("a replaced reply closes its own tab before a new card docks and sends", as
   await settle();
   assert.deepEqual(f.sent, [["a", "1B 2A 3B"]]);
   assert.equal(f.tab, undefined);
+});
+
+test("a new card waits for a replaced tab close before docking once", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  first.byId(first.drawPopover(), "option-dock").props.onPress();
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  const previous = f.tab.id;
+  f.publish("a", f.at + 1);
+  await settle();
+  assert.ok(f.calls.some(([operation, id]) => operation === "close" && id === previous), "the old tab is asked to close");
+  f.h.unmount();
+  f.drawIcon();
+  assert.equal(f.openEvents().length, 1, "the new dock waits while the old close is still landing");
+  f.flushClose();
+  t.mock.timers.tick(250);
+  assert.equal(f.openEvents().length, 2, "the new card docks once the old close lands");
+  assert.ok(f.tab, "the new dock stays open");
+  assert.equal(f.dockTabs().length, 1);
+  assert.deepEqual(choiceKeys(storage), ["w/a"]);
+  t.mock.timers.tick(10_000);
+  assert.equal(f.openEvents().length, 2, "a successful dock does not open again");
+  assert.equal(f.dockTabs().length, 1);
+});
+
+test("a close that never reports the tab gone stops waiting after two seconds", async t => {
+  const storage = memoryStorage({});
+  const f = await fixture(t, { globals: { localStorage: storage }, delayClose: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  f.byId(f.drawPopover(), "option-dock").props.onPress();
+  f.publish("a", f.at + 1);
+  await settle();
+  f.h.unmount();
+  f.drawIcon();
+  assert.equal(f.openEvents().length, 1, "the old close is still pending");
+  t.mock.timers.tick(2_500);
+  assert.equal(f.openEvents().length, 2, "the new card opens after the wait limit");
+  assert.equal(f.dockTabs().length, 1);
 });
 
 test("turning off the answer card also closes its dock", async t => {
