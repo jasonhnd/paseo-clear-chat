@@ -35,11 +35,16 @@ import type { TurnTps } from "./turn-tps";
  * fresh count even inside one host turn id, and a machine message sharing the turn id
  * neither splits the turn nor replaces the human message. Two background-round cases
  * differ from the host rule: an untagged `reasoning`, `tool_call` or `assistant_message`
- * row after a tagged row starts a new automatic turn, and among consecutive untagged
- * automatic turns a reply followed 30 s or more later by another row starts a new turn.
- * Rows of other types (for example a plugin row) neither start a turn nor move the
- * previous row. Each turn counts only its own tool calls, files, commands and plan; a
- * page that starts mid-turn counts what the page carries for that turn.
+ * row after a tagged `assistant_message` row starts a new automatic turn, and among
+ * consecutive untagged automatic turns a reply followed 30 s or more later by another row
+ * starts a new turn. An untagged row after a tagged user message, tool call or reasoning
+ * row stays in that turn. Rows of other types (for example a plugin row) neither start a
+ * turn nor move the previous row. Each turn counts only its own tool calls, files,
+ * commands and plan; a page that starts mid-turn counts what the page carries for that
+ * turn.
+ *
+ * Rows sharing one millisecond keep their timeline order: `seq` (`seqStart` on the host
+ * row) orders them, and rows without a seq keep the order they were passed in.
  *
  * Counts describe the page, not the whole conversation: a turn that began before the page
  * counts only the rows this page carries. A sub-agent's inner actions are not separate
@@ -91,6 +96,8 @@ export interface CardTurnContext {
 /** One row the scan needs; the feed maps timeline entries onto this shape. */
 export interface ContextEntry {
   at: number;
+  /** Timeline sequence start, when known; orders rows that share one millisecond. */
+  seq?: number;
   type: string;
   text?: string;
   /** Host turn id, when the row carries one. */
@@ -110,6 +117,7 @@ export interface ContextEntry {
 /** The part of a timeline row the context scan reads. */
 export interface TimelineContextEntry {
   timestamp: string;
+  seqStart?: number;
   turnId?: string;
   item: { type: string; text?: string; name?: string; detail?: unknown };
 }
@@ -124,8 +132,10 @@ export function contextEntryFromTimeline(entry: TimelineContextEntry): ContextEn
   const item = entry.item;
   const turnId = typeof entry.turnId === "string" && entry.turnId ? entry.turnId : undefined;
   const turn = turnId ? { turnId } : {};
+  const seq = typeof entry.seqStart === "number" && Number.isFinite(entry.seqStart) ? entry.seqStart : undefined;
+  const order = seq === undefined ? {} : { seq };
   if (item.type === "user_message" || item.type === "assistant_message") {
-    return { at, type: item.type, text: item.text, ...turn };
+    return { at, type: item.type, text: item.text, ...turn, ...order };
   }
   if (item.type === "tool_call") {
     const detail = item.detail as {
@@ -135,6 +145,7 @@ export function contextEntryFromTimeline(entry: TimelineContextEntry): ContextEn
       at,
       type: "tool_call",
       ...turn,
+      ...order,
       ...(typeof item.name === "string" ? { name: item.name } : {}),
       detail: {
         type: detail?.type,
@@ -146,7 +157,7 @@ export function contextEntryFromTimeline(entry: TimelineContextEntry): ContextEn
       },
     };
   }
-  return { at, type: item.type, ...turn };
+  return { at, type: item.type, ...turn, ...order };
 }
 
 export const ASKED_PREVIEW_CHARS = 120;
@@ -252,8 +263,10 @@ const AUTO_TURN_START_TYPES = new Set(["reasoning", "tool_call", "assistant_mess
  *
  * 1. The host rule treats a row without a turn id after a tagged row as part of that
  *    turn unless it is a trigger. A background round recorded this way starts directly
- *    with `reasoning`, a `tool_call` or an `assistant_message`, so such a row starts a
- *    new automatic turn here instead (asked is null).
+ *    after a tagged reply, with `reasoning`, a `tool_call` or an `assistant_message`, so
+ *    such a row after a tagged `assistant_message` starts a new automatic turn here
+ *    instead (asked is null). After a tagged user message, tool call or reasoning row an
+ *    untagged row stays in that turn, so the reply keeps the turn's asked line and counts.
  * 2. Consecutive automatic turns that all lack a turn id: when the previous row is an
  *    `assistant_message` and the next row is 30 s or more later, the next row starts a
  *    new turn; a shorter gap stays in the same turn (a reply mid-turn, then more work).
@@ -262,7 +275,8 @@ const AUTO_TURN_START_TYPES = new Set(["reasoning", "tool_call", "assistant_mess
 function startsNewTurn(previous: ContextEntry, next: ContextEntry, turnHasId: boolean, turnIsHuman: boolean): boolean {
   const previousTurnId = previous.turnId ? previous.turnId : undefined;
   const nextTurnId = next.turnId ? next.turnId : undefined;
-  if (previousTurnId !== undefined && nextTurnId === undefined && AUTO_TURN_START_TYPES.has(next.type)) return true;
+  if (previousTurnId !== undefined && nextTurnId === undefined
+    && previous.type === "assistant_message" && AUTO_TURN_START_TYPES.has(next.type)) return true;
   if (!turnIsHuman && !turnHasId && nextTurnId === undefined && previous.type === "assistant_message"
     && next.at - previous.at >= BACKGROUND_TURN_GAP_MS) return true;
   return !continuesTimelineTurn(previousTurnId, nextTurnId, isTurnTrigger(next));
@@ -278,7 +292,20 @@ function startsNewTurn(previous: ContextEntry, next: ContextEntry, turnHasId: bo
  */
 export function buildCardContexts(entries: readonly ContextEntry[]): Map<number, CardTurnContext> {
   const contexts = new Map<number, CardTurnContext>();
-  const ordered = [...entries].sort((a, b) => a.at - b.at);
+  // Order by time, then by timeline seq for rows in the same millisecond; rows without a
+  // seq keep the order they were passed in.
+  const ordered = entries
+    .map((entry, index) => ({ entry, index }))
+    .sort((left, right) => {
+      const byAt = left.entry.at - right.entry.at;
+      if (byAt !== 0) return byAt;
+      if (left.entry.seq !== undefined && right.entry.seq !== undefined) {
+        const bySeq = left.entry.seq - right.entry.seq;
+        if (bySeq !== 0) return bySeq;
+      }
+      return left.index - right.index;
+    })
+    .map(item => item.entry);
   let turn: TurnDraft | null = null;
   let turnHasId = false;
   let previous: ContextEntry | null = null;

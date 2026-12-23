@@ -688,3 +688,224 @@ test("old records with no turn ids and a human start keep one accumulating turn"
   assert.equal(final.toolCalls, 2);
   assert.deepEqual(final.fileDetails.map(file => file.path), ["src/a.ts", "src/b.ts"]);
 });
+
+test("an untagged answer after tagged human words and tagged tools stays in the human turn", t => {
+  const entries = [
+    user("tagged task", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    shell("npm test", 3, "t1"),
+    reply(4, undefined, questions),
+  ];
+  const contexts = scan(entries);
+  const context = contexts.get(4);
+  assert.ok(context, "the untagged answer recorded no context");
+  assert.equal(context.asked, "tagged task", "the untagged answer lost its asked line");
+  assert.equal(context.toolCalls, 2, "the tagged tool calls were dropped from the turn");
+  assert.equal(context.files, 1);
+  assert.deepEqual(context.fileDetails.map(file => file.path), ["src/a.ts"]);
+  assert.deepEqual(context.commands, [{ command: "npm test", exitCode: 0 }]);
+});
+
+test("an untagged tool call and answer after a tagged human message stay in the human turn", t => {
+  const entries = [
+    user("tagged task", 1, "t1"),
+    edit("src/a.ts", 2),
+    shell("npm test", 3),
+    reply(4),
+  ];
+  const contexts = scan(entries);
+  const context = contexts.get(4);
+  assert.ok(context, "the untagged answer recorded no context");
+  assert.equal(context.asked, "tagged task", "the untagged answer lost its asked line");
+  assert.equal(context.toolCalls, 2);
+  assert.equal(context.files, 1);
+  assert.deepEqual(context.fileDetails.map(file => file.path), ["src/a.ts"]);
+  assert.deepEqual(context.commands, [{ command: "npm test", exitCode: 0 }]);
+});
+
+test("an untagged answer after a tagged reasoning row stays in the human turn", t => {
+  const entries = [
+    user("tagged task", 1, "t1"),
+    reasoning(2, "t1"),
+    edit("src/a.ts", 3, "t1"),
+    reasoning(4, "t1"),
+    reply(5),
+  ];
+  const contexts = scan(entries);
+  const context = contexts.get(5);
+  assert.ok(context, "the untagged answer recorded no context");
+  assert.equal(context.asked, "tagged task", "the untagged answer lost its asked line");
+  assert.equal(context.toolCalls, 1, "the tagged tool call was dropped from the turn");
+  assert.deepEqual(context.fileDetails.map(file => file.path), ["src/a.ts"]);
+});
+
+test("an untagged answer directly after a tagged human message stays in the human turn", t => {
+  const contexts = scan([user("only message", 1, "t1"), reply(2)]);
+  const context = contexts.get(2);
+  assert.ok(context, "the untagged answer recorded no context");
+  assert.equal(context.asked, "only message", "the untagged answer lost its asked line");
+  assert.equal(context.toolCalls, 0);
+});
+
+test("an untagged reasoning, tool call or answer after a tagged reply still starts an automatic turn", t => {
+  const withReasoning = scan([
+    user("tagged task", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    reply(3, "t1", "ok"),
+    reasoning(4),
+    shell("echo bg", 5),
+    reply(6),
+  ]);
+  assert.equal(withReasoning.get(3).asked, "tagged task");
+  assert.equal(withReasoning.get(3).toolCalls, 1);
+  const fromReasoning = withReasoning.get(6);
+  assert.ok(fromReasoning, "the reasoning-led automatic turn recorded no context");
+  assert.equal(fromReasoning.asked, null, "the untagged reasoning joined the tagged turn");
+  assert.equal(fromReasoning.toolCalls, 1, "the tagged turn's tool call leaked into the automatic turn");
+  assert.deepEqual(fromReasoning.commands.map(command => command.command), ["echo bg"]);
+
+  const withTool = scan([
+    user("tagged task", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    reply(3, "t1", "ok"),
+    shell("echo bg", 4),
+    reply(5),
+  ]);
+  assert.equal(withTool.get(3).asked, "tagged task");
+  const fromTool = withTool.get(5);
+  assert.ok(fromTool, "the tool-led automatic turn recorded no context");
+  assert.equal(fromTool.asked, null, "the untagged tool call joined the tagged turn");
+  assert.equal(fromTool.toolCalls, 1);
+  assert.equal(fromTool.files, null, "the tagged turn's file leaked into the automatic turn");
+  assert.deepEqual(fromTool.commands.map(command => command.command), ["echo bg"]);
+
+  const withAnswer = scan([
+    user("tagged task", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    reply(3, "t1", "ok"),
+    reply(4, undefined, "background reply"),
+    shell("echo bg", 5),
+    reply(6),
+  ]);
+  assert.equal(withAnswer.get(3).asked, "tagged task");
+  const fromAnswer = withAnswer.get(6);
+  assert.ok(fromAnswer, "the answer-led automatic turn recorded no context");
+  assert.equal(fromAnswer.asked, null, "the untagged answer after a tagged reply joined the tagged turn");
+  assert.equal(fromAnswer.toolCalls, 1);
+  assert.equal(fromAnswer.files, null, "the tagged turn's file leaked into the automatic turn");
+  assert.deepEqual(fromAnswer.commands.map(command => command.command), ["echo bg"]);
+});
+
+test("a plugin row between tagged turn rows and an untagged answer does not split the human turn", t => {
+  const entries = [
+    user("tagged task", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    plugin(3),
+    reply(4),
+  ];
+  const contexts = scan(entries);
+  const context = contexts.get(4);
+  assert.ok(context, "the untagged answer recorded no context");
+  assert.equal(context.asked, "tagged task", "the plugin row split the human turn");
+  assert.equal(context.toolCalls, 1);
+  assert.deepEqual(context.fileDetails.map(file => file.path), ["src/a.ts"]);
+});
+
+test("same-millisecond rows order by seq and keep input order without a seq", t => {
+  const at = 50;
+  const base = [
+    user("same millisecond task", at, "t1"),
+    edit("src/a.ts", at, "t1"),
+    reply(at, "t1"),
+  ];
+  const withSeq = [base[2], base[0], base[1]].map(entry => ({ ...entry, seq: base.indexOf(entry) + 1 }));
+  const sorted = scan(base.map((entry, index) => ({ ...entry, seq: index + 1 })));
+  const scrambled = scan(withSeq);
+  for (const result of [sorted, scrambled]) {
+    const context = result.get(at);
+    assert.ok(context, "the same-millisecond turn recorded no context");
+    assert.equal(context.asked, "same millisecond task");
+    assert.equal(context.toolCalls, 1);
+    assert.equal(context.files, 1);
+  }
+  assert.deepEqual(scrambled.get(at), sorted.get(at));
+
+  const reversedWithoutSeq = scan([base[2], base[1], base[0]]);
+  assert.equal(reversedWithoutSeq.get(at), undefined, "rows without a seq must keep their input order");
+  const orderedWithoutSeq = scan(base);
+  assert.equal(orderedWithoutSeq.get(at)?.asked, "same millisecond task");
+  assert.equal(orderedWithoutSeq.get(at)?.toolCalls, 1);
+
+  const h = createToolHarness("ios", {});
+  const contexts = h.load("client/answer-context.ts");
+  const mapped = contexts.contextEntryFromTimeline({
+    timestamp: new Date(at).toISOString(),
+    seqStart: 7,
+    item: { type: "assistant_message", text: "hi" },
+  });
+  assert.equal(mapped.seq, 7);
+  const unmapped = contexts.contextEntryFromTimeline({
+    timestamp: new Date(at).toISOString(),
+    item: { type: "assistant_message", text: "hi" },
+  });
+  assert.equal(unmapped.seq, undefined);
+  h.unmount(); h.dispose();
+});
+
+test("the answer queue reads same-millisecond rows in seq order regardless of input order", async t => {
+  const NOW = Date.UTC(2026, 0, 4, 12);
+  const askedAt = NOW;
+  const row = { agentId: "qa", title: "Queued conversation", askedAt, questionCount: 1, firstQuestionTitle: "Which plan?" };
+  const entries = [
+    { timestamp: new Date(askedAt).toISOString(), seqStart: 1, turnId: "t1",
+      item: { type: "user_message", text: "Ship the queue" } },
+    { timestamp: new Date(askedAt).toISOString(), seqStart: 2, turnId: "t1",
+      item: { type: "tool_call", callId: "c1", name: "Edit", status: "completed", error: null,
+        detail: { type: "edit", filePath: "src/queue.ts", unifiedDiff: diffFor("src/queue.ts") } } },
+    { timestamp: new Date(askedAt).toISOString(), seqStart: 3, turnId: "t1",
+      item: { type: "assistant_message", text: queueReply } },
+  ];
+  const readContext = async entryList => {
+    const agents = { ref: () => ({
+      id: "qa",
+      timeline: { refetch: async () => ({
+        agentId: "qa",
+        agent: { id: "qa", status: "idle", lastUserMessageAt: new Date(askedAt - 3000).toISOString() },
+        entries: entryList,
+      }) },
+      subscribe: () => () => {},
+      send: async () => {},
+    }) };
+    const h = createToolHarness("web", {
+      locale: "en", width: 1280, height: 900,
+      agents: { qa: { status: "idle" } },
+      paseo: { agents },
+      historyRpc: {
+        async unanswered() {
+          return { rows: [row], unchecked: [], checkedConversations: ["qa"], listedConversations: ["qa"], directoryPartial: false };
+        },
+      },
+      preferences: { showAnswerCard: true, showAnswerContext: true },
+    });
+    t.after(() => { h.unmount(); h.dispose(); });
+    const Screen = h.load("client/components/answer-queue-screen.tsx").AnswerQueueScreen;
+    const draw = () => h.draw({ type: Screen, props: {
+      theme: { colors: {} }, layout: { compact: false, platform: "web" }, host: { id: "host" }, params: {},
+    } });
+    for (let i = 0; i < 6; i += 1) { draw(); await settle(); }
+    draw();
+    return h.load("client/answer-context.ts").getCardContext("qa", askedAt);
+  };
+
+  const sorted = await readContext(entries);
+  assert.ok(sorted, "the sorted queue page published no context");
+  assert.equal(sorted.asked, "Ship the queue");
+  assert.equal(sorted.toolCalls, 1);
+  assert.deepEqual(sorted.fileDetails.map(file => file.path), ["src/queue.ts"]);
+
+  // Scrambled input keeps the asking reply last, since the queue's own waiting scan reads
+  // the page from the end; swapping the user and tool rows still depends on seq order.
+  const scrambled = await readContext([entries[1], entries[0], entries[2]]);
+  assert.ok(scrambled, "the scrambled queue page published no context");
+  assert.deepEqual(scrambled, sorted, "the queue read depends on the input row order");
+});
