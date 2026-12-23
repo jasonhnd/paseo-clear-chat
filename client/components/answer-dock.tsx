@@ -23,6 +23,7 @@ const RESTORE_RETRY_WINDOW_MS = 10_000;
 const RESTORE_CARD_WAIT_MS = 3_000;
 const DOCK_CHOICE_STORAGE_KEY = "paseo/clear-chat/answer-dock/v1";
 const DOCK_CHOICE_LIMIT = 200;
+const PENDING_CLOSE_MS = 2_000;
 
 interface DockedCard extends AnswerPillFocus {
   at: number;
@@ -129,6 +130,9 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
   const autoDockRetries = new Set<() => void>();
   // One ten second retry window per conversation and card, kept across effect reruns.
   const autoDockDeadlines = new Map<string, { at: number; deadline: number }>();
+  // A close is applied by the host after the call returns. Opening the same panel and conversation
+  // again before that lands reuses the tab id and the late close removes the new tab.
+  const pendingCloses = new Map<string, { tabId: string; at: number }>();
   const pendingPillFocus = new Set<string>();
   let stopped = false;
   const key = ({ workspaceId, agentId }: AnswerPillFocus) => JSON.stringify([workspaceId, agentId]);
@@ -222,7 +226,10 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     if (active.get(dock.workspaceId) !== dock) return;
     active.delete(dock.workspaceId);
     dock.stopWatching();
-    if (close) closeTab(dock.layout, dock.tabId);
+    if (close) {
+      closeTab(dock.layout, dock.tabId);
+      pendingCloses.set(dock.workspaceId, { tabId: dock.tabId, at: Date.now() });
+    }
     dock.releaseFeed?.();
     notify();
   };
@@ -258,6 +265,14 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       const state = layout.get();
       const chat = chatPane(state, focus.agentId);
       if (!chat) return "unavailable";
+      const pending = pendingCloses.get(focus.workspaceId);
+      if (pending) {
+        if (Date.now() - pending.at > PENDING_CLOSE_MS || !state.tabs.some(tab => tab.id === pending.tabId)) {
+          pendingCloses.delete(focus.workspaceId);
+        } else {
+          return "unavailable";
+        }
+      }
       // An automatic open must not cover another conversation already shown in the other pane.
       // The card stays in the composer pill, the remembered choice is kept, and the next card
       // is judged again. A manual Dock press keeps its original placement.
@@ -569,6 +584,7 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       for (const cancelRetry of restoredTabRetries) cancelRetry();
       for (const cancelRetry of autoDockRetries) cancelRetry();
       autoDockDeadlines.clear();
+      pendingCloses.clear();
       stopSessions();
       stopPreferences();
       for (const dock of active.values()) release(dock, true);
