@@ -1073,3 +1073,423 @@ test("a hidden chat root keeps its lines in place, and a new reading mounts when
   assert.equal(line2.style.left, "130.19px");
   assert.equal(line2.style.maxWidth, "681px");
 });
+
+// A reply group: the replies between two user messages. The host's turn-footer and
+// better-paseo's toolbar sit only under the group's last reply; every reply with its own
+// reading draws its own line.
+const makeReplyGroupRig = () => {
+  const rect = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height });
+  const zero = () => rect(0, 0, 0, 0);
+  const matchesSelector = (element, selector) => {
+    const testid = /^\[data-testid="([^"]+)"\]$/.exec(selector);
+    if (testid) return element.attrs["data-testid"] === testid[1];
+    if (selector === "[data-history-row-id]") return element.attrs["data-history-row-id"] !== undefined;
+    if (selector === "[data-web-reply-tps]") return element.attrs["data-web-reply-tps"] !== undefined;
+    return false;
+  };
+  const doc = {};
+  const make = (tag, attrs = {}, box = zero(), glyphRect = null) => {
+    const element = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      childNodes: [],
+      parentElement: null,
+      style: {},
+      display: "",
+      textContent: "",
+      ownerDocument: doc,
+      offsetParent: null,
+      getBoundingClientRect: () => box,
+      getAttribute: name => element.attrs[name] ?? null,
+      setAttribute: (name, value) => { element.attrs[name] = String(value); },
+      closest(selector) { let node = element; while (node) { if (matchesSelector(node, selector)) return node; node = node.parentElement; } return null; },
+      querySelectorAll(selector) {
+        const out = [];
+        const walk = node => { for (const child of node.children) { if (matchesSelector(child, selector)) out.push(child); walk(child); } };
+        walk(element);
+        return out;
+      },
+      querySelector(selector) { return element.querySelectorAll(selector)[0] ?? null; },
+      contains(other) { let node = other; while (node) { if (node === element) return true; node = node.parentElement ?? null; } return false; },
+      compareDocumentPosition(other) {
+        if (other === element) return 0;
+        const list = [];
+        const visit = node => { list.push(node); for (const child of node.childNodes) visit(child); };
+        visit(body);
+        const a = list.indexOf(element);
+        const b = list.indexOf(other);
+        if (a < 0 || b < 0) return 0;
+        return b > a ? 4 : 2;
+      },
+      appendChild(child) { detach(child); child.parentElement = element; element.children.push(child); element.childNodes.push(child); return child; },
+      appendText(value) {
+        const node = { nodeType: 3, textContent: value, parentElement: element, childNodes: [] };
+        element.childNodes.push(node);
+        return node;
+      },
+      insertBefore(child, ref) {
+        detach(child);
+        child.parentElement = element;
+        element.childNodes.push(child);
+        const index = ref ? element.children.indexOf(ref) : -1;
+        if (index >= 0) element.children.splice(index, 0, child); else element.children.push(child);
+        return child;
+      },
+      removeChild(child) { detach(child); return child; },
+      remove() { detach(element); },
+      insertAdjacentElement(position, node) {
+        if (!element.parentElement) return null;
+        return element.parentElement.insertBefore(node, position === "afterend" ? element.nextElementSibling : element);
+      },
+      get nextElementSibling() {
+        if (!element.parentElement) return null;
+        const siblings = element.parentElement.children;
+        return siblings[siblings.indexOf(element) + 1] ?? null;
+      },
+    };
+    if (glyphRect) element.glyphRect = glyphRect;
+    return element;
+  };
+  const detach = child => {
+    const parent = child.parentElement ?? null;
+    if (!parent) return;
+    let index = parent.children.indexOf(child);
+    if (index >= 0) parent.children.splice(index, 1);
+    index = parent.childNodes.indexOf(child);
+    if (index >= 0) parent.childNodes.splice(index, 1);
+    child.parentElement = null;
+  };
+  const body = make("body", {});
+  doc.body = body;
+  doc.documentElement = body;
+  doc.defaultView = {
+    addEventListener() {},
+    removeEventListener() {},
+    getComputedStyle: element => ({ display: element.display ?? "", visibility: "visible", paddingLeft: "0px", paddingRight: "0px" }),
+  };
+  doc.addEventListener = () => {};
+  doc.removeEventListener = () => {};
+  doc.contains = node => {
+    let current = node;
+    while (current) {
+      if (current === body) return true;
+      current = current.parentElement ?? null;
+    }
+    return false;
+  };
+  doc.createTreeWalker = (rootNode, whatToShow) => {
+    const list = [];
+    const matches = node => (whatToShow === 4 ? node.nodeType === 3 : whatToShow === 1 ? node.nodeType === 1 : true);
+    const visit = node => {
+      for (const child of node.childNodes ?? []) {
+        if (matches(child)) list.push(child);
+        if (child.nodeType === 1) visit(child);
+      }
+    };
+    visit(rootNode);
+    let index = 0;
+    return { nextNode: () => list[index++] ?? null };
+  };
+  doc.createRange = () => {
+    let target = null;
+    return {
+      selectNodeContents(element) { target = element; },
+      getClientRects() { return target && target.glyphRect ? [target.glyphRect] : []; },
+    };
+  };
+  const origin = { getBoundingClientRect: () => rect(390, 0, 820, 56) };
+  doc.createElement = tag => {
+    const element = make(tag, {}, rect(0, 0, 186.2, 16), rect(0, 1, 186.2, 13));
+    element.offsetParent = origin;
+    return element;
+  };
+  const root = make("div", { "data-testid": "agent-chat-scroll" }, rect(380, 0, 840, 600));
+  body.appendChild(root);
+  doc.querySelectorAll = selector => {
+    if (selector === '[data-testid="agent-chat-scroll"]') return [root];
+    const out = [];
+    const walk = node => { for (const child of node.children) { if (matchesSelector(child, selector)) out.push(child); walk(child); } };
+    walk(body);
+    return out;
+  };
+  doc.querySelector = selector => doc.querySelectorAll(selector)[0] ?? null;
+  const addUserRow = rowId => {
+    const row = make("div", { "data-history-row-id": rowId, "data-testid": "user-message" }, rect(380, 0, 840, 101));
+    row.display = "flex";
+    root.appendChild(row);
+    return row;
+  };
+  const addReplyRow = (rowId, messageId) => {
+    const row = make("div", { "data-history-row-id": rowId, "data-message-id": messageId, "data-testid": "assistant-message" }, rect(380, 0, 840, 148));
+    row.display = "flex";
+    const bodyElement = make("div", {}, rect(398, 20, 804, 80));
+    bodyElement.display = "block";
+    bodyElement.appendText("reply body");
+    row.appendChild(bodyElement);
+    root.appendChild(row);
+    return row;
+  };
+  const addFooter = hostRow => {
+    const toolbar = make("div", { "data-testid": "footer-toolbar" }, rect(398, 20, 804, 24));
+    const turnFooter = make("div", { "data-testid": "turn-footer" }, rect(390, 0, 820, 56));
+    const container = make("div", {}, rect(398, 0, 804, 24));
+    const actions = make("div", {}, rect(398, 0, 48, 24));
+    const pressable = make("button", {}, rect(454, 0, 553.8, 24));
+    const duration = make("div", { "data-testid": "turn-footer-timing-label", "aria-hidden": "false" }, rect(454, 0, 553.8, 24), rect(454, 5.5, 58.19, 15));
+    const ended = make("div", { "aria-hidden": "true" }, rect(454, 0, 553.8, 24), rect(454, 5.5, 32, 15));
+    duration.textContent = "工作了 3s";
+    ended.textContent = "2:47";
+    pressable.appendChild(duration);
+    pressable.appendChild(ended);
+    container.appendChild(actions);
+    container.appendChild(pressable);
+    turnFooter.appendChild(container);
+    hostRow.appendChild(toolbar);
+    hostRow.appendChild(turnFooter);
+    return { toolbar, turnFooter, container, pressable, duration, ended };
+  };
+  return { doc, root, rect, make, addUserRow, addReplyRow, addFooter };
+};
+
+const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+const setupReplyGroupTest = (t, rig) => {
+  const h = createToolHarness("web", {});
+  const previous = { document: globalThis.document, MutationObserver: globalThis.MutationObserver, ResizeObserver: globalThis.ResizeObserver };
+  const mutationObservers = [];
+  const resizeObservers = [];
+  class FakeMutationObserver {
+    constructor(callback) { this.callback = callback; this.options = null; mutationObservers.push(this); }
+    observe(target, options) { this.target = target; this.options = options; }
+    disconnect() { this.disconnected = true; }
+  }
+  class FakeResizeObserver {
+    constructor(callback) { this.callback = callback; this.targets = []; resizeObservers.push(this); }
+    observe(target) { this.targets.push(target); }
+    disconnect() { this.disconnected = true; }
+  }
+  globalThis.document = rig.doc;
+  globalThis.MutationObserver = FakeMutationObserver;
+  globalThis.ResizeObserver = FakeResizeObserver;
+  let stop = () => {};
+  t.after(() => {
+    stop();
+    h.unmount();
+    h.dispose();
+    globalThis.document = previous.document;
+    globalThis.MutationObserver = previous.MutationObserver;
+    globalThis.ResizeObserver = previous.ResizeObserver;
+  });
+  const contexts = h.load("client/answer-context.ts");
+  const mod = h.load("client/web-reply-tps.ts");
+  const start = (options = { locale: "zh-CN" }) => { stop = mod.startWebReplyTps(options); };
+  const rootObserver = () => mutationObservers.find(observer => observer.target === rig.root);
+  return { h, contexts, mod, start, rootObserver };
+};
+
+test("an earlier reply in a group waits one stretch then goes in flow, while the last reply keeps its footer wait", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const base = { firstSeenAt: 10_000, rootHasFooter: true, rootSeenFooter: true, rootConfirmedAbsent: false, footerGoneAt: null, hasLaterReply: true, hasFooter: false, hasTurnFooter: false };
+  assert.deepEqual(mod.replyLinePlacement({ ...base, now: 10_000 }), { placement: "wait", waitMs: 600 });
+  assert.deepEqual(mod.replyLinePlacement({ ...base, now: 10_400 }), { placement: "wait", waitMs: 200 });
+  assert.deepEqual(mod.replyLinePlacement({ ...base, now: 10_600 }), { placement: "inline", waitMs: null });
+  // A confirmed footerless root needs no wait for an earlier reply either.
+  assert.deepEqual(
+    mod.replyLinePlacement({ ...base, rootHasFooter: false, rootConfirmedAbsent: true, now: 10_100 }),
+    { placement: "inline", waitMs: null },
+  );
+  // The group's last reply is unchanged: it still waits for the shared footer without a timer.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasLaterReply: false, now: 20_000 }), { placement: "wait", waitMs: null });
+  // An earlier reply that owns a toolbar keeps the existing toolbar wait.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, now: 10_300 }), { placement: "wait", waitMs: 300 });
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, now: 10_600 }), { placement: "toolbar", waitMs: null });
+  h.unmount(); h.dispose();
+});
+
+test("every reply with a reading is picked, and only rows with a later reply are marked earlier", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const r1 = { at: 1, tokens: 1800, tokensPerSecond: 478 };
+  const r2 = { at: 2, tokens: 1600, tokensPerSecond: 425 };
+  const turn = [rowInfo("r1", "reply", "m1"), rowInfo("r2", "reply", "m2"), rowInfo("r3", "reply", "notice")];
+  const resolve = row => (row.messageId === "m1" ? r1 : row.messageId === "m2" ? r2 : null);
+  const anchors = mod.chooseTurnAnchors(turn, resolve);
+  assert.deepEqual(anchors.map(anchor => [anchor.row.id, anchor.reading, anchor.hasLaterReply]), [["r1", r1, true], ["r2", r2, true]]);
+  const tail = [rowInfo("r1", "reply", "m1"), rowInfo("r2", "reply", "notice")];
+  const picked = mod.chooseTurnAnchors(tail, row => (row.messageId === "m1" ? r1 : null));
+  assert.deepEqual(picked.map(anchor => [anchor.row.id, anchor.hasLaterReply]), [["r1", true]]);
+  // The single-anchor picker still returns the last reply row that has a reading.
+  const single = mod.chooseTurnAnchor(turn, resolve);
+  assert.equal(single.row.id, "r2");
+  assert.deepEqual(single.reading, r2);
+  h.unmount(); h.dispose();
+});
+
+test("an earlier reply with its own reading waits 600ms then draws in flow under its own body", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const row2 = rig.addReplyRow("r2", "m2-bg");
+  const footer = rig.addFooter(row2);
+  env.contexts.noteAssistantMessageTimes("agent-bg", [{ messageId: "m1", at: 1000 }, { messageId: "m2-bg", at: 2000 }]);
+  env.contexts.attachTurnTps("agent-bg", 1000, { tokens: 400, tokensPerSecond: 120 });
+  env.start();
+  await sleepMs(300);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 0, "nothing is drawn before the wait finishes");
+  await sleepMs(500);
+  assert.equal(lines().length, 1);
+  const line = lines()[0];
+  assert.equal(line.parentElement, row1);
+  assert.equal(line.getAttribute("data-web-reply-tps"), "r1");
+  assert.equal(line.style.position, "static");
+  assert.equal(line.style.marginLeft, "18px");
+  assert.equal(line.style.maxWidth, "804px");
+  assert.equal(line.textContent, "本轮 400 token · 约 120 token/秒");
+  // The later reply has no reading: its footer and its row stay empty.
+  assert.equal(row2.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 0);
+  assert.equal(footer.turnFooter.querySelectorAll('[data-web-reply-tps]').length, 0);
+});
+
+test("failed turns and notice rows without readings never get a line", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u1");
+  rig.addReplyRow("r1", "m-failed");
+  const row2 = rig.addReplyRow("r2", "m-good");
+  const row3 = rig.addReplyRow("r3", "m-notice");
+  rig.addFooter(row3);
+  env.contexts.noteAssistantMessageTimes("agent-f", [
+    { messageId: "m-failed", at: 1000 },
+    { messageId: "m-good", at: 2000 },
+    { messageId: "m-notice", at: 3000 },
+  ]);
+  env.contexts.attachTurnTps("agent-f", 2000, { tokens: 1600, tokensPerSecond: 425 });
+  env.start();
+  await sleepMs(800);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  const line = lines()[0];
+  assert.equal(line.getAttribute("data-web-reply-tps"), "r2");
+  assert.equal(line.parentElement, row2);
+  assert.equal(line.style.position, "static");
+  assert.equal(line.textContent, "本轮 1,600 token · 约 425 token/秒");
+  assert.deepEqual(lines().map(element => element.getAttribute("data-web-reply-tps")), ["r2"]);
+});
+
+test("two replies with their own readings each draw their own line with their own numbers", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const row2 = rig.addReplyRow("r2", "m2");
+  const footer = rig.addFooter(row2);
+  env.contexts.noteAssistantMessageTimes("agent-two", [{ messageId: "m1", at: 1000 }, { messageId: "m2", at: 2000 }]);
+  env.contexts.attachTurnTps("agent-two", 1000, { tokens: 1800, tokensPerSecond: 478 });
+  env.contexts.attachTurnTps("agent-two", 2000, { tokens: 1600, tokensPerSecond: 425 });
+  env.start();
+  await sleepMs(300);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1, "only the last reply mounts in the shared footer before the wait");
+  const footerLine = lines()[0];
+  assert.equal(footerLine.parentElement, footer.container);
+  assert.equal(footerLine.getAttribute("data-web-reply-tps"), "r2");
+  assert.equal(footerLine.textContent, "本轮 1,600 token · 约 425 token/秒");
+  await sleepMs(500);
+  assert.equal(lines().length, 2);
+  const byRow = new Map(lines().map(line => [line.getAttribute("data-web-reply-tps"), line]));
+  assert.equal(byRow.get("r1").parentElement, row1);
+  assert.equal(byRow.get("r1").style.position, "static");
+  assert.equal(byRow.get("r1").textContent, "本轮 1,800 token · 约 478 token/秒");
+  assert.equal(byRow.get("r2").parentElement, footer.container);
+  assert.equal(footer.pressable.nextElementSibling, byRow.get("r2"));
+  assert.equal(byRow.get("r2").style.position, "absolute");
+});
+
+test("a line mounted in the footer moves to the body when a later reply takes the footer", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const footer = rig.addFooter(row1);
+  env.contexts.noteAssistantMessageTimes("agent-move", [{ messageId: "m1", at: 1000 }, { messageId: "m2-bg", at: 2000 }]);
+  env.contexts.attachTurnTps("agent-move", 1000, { tokens: 400, tokensPerSecond: 120 });
+  env.start();
+  await sleepMs(300);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  assert.equal(lines()[0].parentElement, footer.container);
+  // The background reply arrives and the host moves the shared footer under it.
+  const row2 = rig.addReplyRow("r2", "m2-bg");
+  row2.appendChild(footer.toolbar);
+  row2.appendChild(footer.turnFooter);
+  assert.equal(footer.turnFooter.querySelectorAll('[data-web-reply-tps]').length, 1, "the host moved the footer with our line inside it");
+  const rootObserver = env.rootObserver();
+  rootObserver.callback([{ type: "childList", target: rig.root, addedNodes: [row2, footer.toolbar, footer.turnFooter], removedNodes: [] }]);
+  await sleepMs(80);
+  assert.equal(lines().length, 0, "the line is pulled out of the moved footer at once");
+  assert.equal(footer.turnFooter.querySelectorAll('[data-web-reply-tps]').length, 0);
+  await sleepMs(750);
+  assert.equal(lines().length, 1, "the line comes back once, under its own reply body");
+  const line = lines()[0];
+  assert.equal(line.parentElement, row1);
+  assert.equal(line.style.position, "static");
+  assert.equal(line.getAttribute("data-web-reply-tps"), "r1");
+  assert.equal(line.textContent, "本轮 400 token · 约 120 token/秒");
+  assert.equal(row2.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 0);
+  assert.equal(footer.turnFooter.querySelectorAll('[data-web-reply-tps]').length, 0);
+});
+
+test("a single reply in a group still mounts in its footer and never goes inline", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const footer = rig.addFooter(row1);
+  env.contexts.noteAssistantMessageTimes("agent-one", [{ messageId: "m1", at: 1000 }]);
+  env.contexts.attachTurnTps("agent-one", 1000, { tokens: 1800, tokensPerSecond: 478 });
+  env.start();
+  await sleepMs(300);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  const line = lines()[0];
+  assert.equal(line.parentElement, footer.container);
+  assert.equal(footer.pressable.nextElementSibling, line);
+  assert.equal(line.style.position, "absolute");
+  assert.equal(line.style.left, "130.19px");
+  assert.equal(line.style.top, "5.5px");
+  assert.equal(line.style.maxWidth, "681px");
+  assert.equal(footer.container.parentElement, footer.turnFooter, "the line stays inside the reply's own turn-footer");
+});
+
+test("the last reply of a group waits for a late footer instead of drawing inline early", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u0");
+  const oldRow = rig.addReplyRow("r0", "m0");
+  rig.addFooter(oldRow);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  env.contexts.noteAssistantMessageTimes("agent-late", [{ messageId: "m1", at: 1000 }]);
+  env.contexts.attachTurnTps("agent-late", 1000, { tokens: 1800, tokensPerSecond: 478 });
+  env.start();
+  await sleepMs(350);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 0);
+  await sleepMs(900);
+  assert.equal(lines().length, 0, "no inline line while the shared footer can still arrive");
+  // The footer finally mounts on the last reply.
+  const footer = rig.addFooter(row1);
+  const rootObserver = env.rootObserver();
+  rootObserver.callback([{ type: "childList", target: rig.root, addedNodes: [footer.toolbar, footer.turnFooter], removedNodes: [] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 1);
+  const line = lines()[0];
+  assert.equal(line.parentElement, footer.container);
+  assert.equal(line.style.position, "absolute");
+  assert.equal(line.getAttribute("data-web-reply-tps"), "r1");
+});

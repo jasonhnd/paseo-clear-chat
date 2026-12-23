@@ -3,8 +3,13 @@
  *
  * The plugin client API has no per-reply slot in the chat timeline, so this file mounts
  * only on the web (`Platform.OS === "web"`) and follows each conversation's DOM with a
- * MutationObserver. For every turn it finds the turn's last assistant row that has a
- * reading and draws a read-only line: "本轮 1,800 token · 约 478 token/秒".
+ * MutationObserver. Every reply that has its own reading draws a read-only line:
+ * "本轮 1,800 token · 约 478 token/秒". The host groups the replies between two user
+ * messages, and its `turn-footer` plus better-paseo's `footer-toolbar` sit only under the
+ * group's last reply. The last reply of a group behaves as described below. An earlier
+ * reply of the group never gets that footer: after the same 600ms wait it goes in flow
+ * under its own body, and a line that was in the footer is pulled out and moved there at
+ * once when a later reply takes the footer.
  *
  * With better-paseo installed (its `footer-toolbar` row is present) the line goes on the
  * host's own `turn-footer` row, right after the "Worked for …" timing wording, on the same
@@ -136,6 +141,11 @@ export interface ReplyLinePlacementInput {
   rootSeenFooter: boolean;
   rootConfirmedAbsent: boolean;
   footerGoneAt: number | null;
+  /**
+   * A later reply row sits in the same user-message group. The host's shared footer and
+   * better-paseo's toolbar belong to that last reply, so this row never gets one.
+   */
+  hasLaterReply?: boolean;
 }
 
 export type ReplyLinePlacementKind = "turn-footer" | "toolbar" | "inline" | "wait";
@@ -160,13 +170,21 @@ export interface ReplyLinePlacementDecision {
  * inserted in that gap changes the row height the footer measures. A root that has never
  * shown a footer is confirmed footerless after one full wait, so rows scrolled in later go
  * in-flow at once. A root whose footers disappear later waits one stretch again before
- * going in-flow.
+ * going in-flow. An earlier reply of a group never gets the shared footer, so without one
+ * of its own it waits the same stretch from when it was seen footerless and then goes
+ * in-flow under its own body; the group's last reply keeps every rule above unchanged.
  */
 export function replyLinePlacement(input: ReplyLinePlacementInput): ReplyLinePlacementDecision {
   if (input.hasFooter) {
     if (input.hasTurnFooter) return { placement: "turn-footer", waitMs: null };
     const elapsed = input.now - input.firstSeenAt;
     if (elapsed >= REPLY_LINE_FOOTER_WAIT_MS) return { placement: "toolbar", waitMs: null };
+    return { placement: "wait", waitMs: Math.max(0, REPLY_LINE_FOOTER_WAIT_MS - elapsed) };
+  }
+  if (input.hasLaterReply) {
+    if (input.rootConfirmedAbsent) return { placement: "inline", waitMs: null };
+    const elapsed = input.now - input.firstSeenAt;
+    if (elapsed >= REPLY_LINE_FOOTER_WAIT_MS) return { placement: "inline", waitMs: null };
     return { placement: "wait", waitMs: Math.max(0, REPLY_LINE_FOOTER_WAIT_MS - elapsed) };
   }
   if (input.rootConfirmedAbsent) return { placement: "inline", waitMs: null };
@@ -794,21 +812,38 @@ export function turnReplyRows(rows: readonly ReplyRowInfo[]): ReplyRowInfo[][] {
 }
 
 /**
- * The reply row of one turn that carries the line: the last reply row with a reading, so a
- * trailing notice or empty row without a reading does not take the turn's reading away
- * from the reply above it.
+ * Every reply row of one turn that carries its own reading, in row order. A reply that has
+ * no reading of its own draws nothing; the rows after it do not inherit its number. Rows
+ * before the turn's last reply are marked `hasLaterReply`: the host's shared footer belongs
+ * to the last reply, so they will never get one of their own.
+ */
+export function chooseTurnAnchors(
+  turn: readonly ReplyRowInfo[],
+  resolve: (row: ReplyRowInfo) => LatestTurnTps | null,
+): { row: ReplyRowInfo; reading: LatestTurnTps; hasLaterReply: boolean }[] {
+  const anchors: { row: ReplyRowInfo; reading: LatestTurnTps; hasLaterReply: boolean }[] = [];
+  for (let index = 0; index < turn.length; index += 1) {
+    const row = turn[index];
+    if (!row) continue;
+    const reading = resolve(row);
+    if (!reading) continue;
+    anchors.push({ row, reading, hasLaterReply: index < turn.length - 1 });
+  }
+  return anchors;
+}
+
+/**
+ * The last reply row of one turn that carries a reading, so a trailing notice or empty row
+ * without a reading does not take the turn's reading away from the reply above it. Renders
+ * use `chooseTurnAnchors` to draw every reply with its own reading.
  */
 export function chooseTurnAnchor(
   turn: readonly ReplyRowInfo[],
   resolve: (row: ReplyRowInfo) => LatestTurnTps | null,
 ): { row: ReplyRowInfo; reading: LatestTurnTps } | null {
-  for (let index = turn.length - 1; index >= 0; index -= 1) {
-    const row = turn[index];
-    if (!row) continue;
-    const reading = resolve(row);
-    if (reading) return { row, reading };
-  }
-  return null;
+  const anchors = chooseTurnAnchors(turn, resolve);
+  const anchor = anchors[anchors.length - 1];
+  return anchor ? { row: anchor.row, reading: anchor.reading } : null;
 }
 
 interface MountedLine {
@@ -1093,7 +1128,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     for (const root of roots) watchRoot(root);
     const hiddenRoots = new Set<Element>();
     const live = new Set<string>();
-    const wanted = new Map<string, { row: HTMLElement; root: Element; footer: Element | null; turnFooter: TurnFooterAnchor | null; reading: LatestTurnTps; rootState: RootState; rootHasFooter: boolean }>();
+    const wanted = new Map<string, { row: HTMLElement; root: Element; footer: Element | null; turnFooter: TurnFooterAnchor | null; reading: LatestTurnTps; rootState: RootState; rootHasFooter: boolean; hasLaterReply: boolean }>();
     const now = Date.now();
 
     for (const root of roots) {
@@ -1147,23 +1182,24 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       if (!agentId) continue;
       const byId = new Map(rows.map(row => [row.info.id, row.element]));
       for (const turn of turnReplyRows(rows.map(row => row.info))) {
-        const picked = chooseTurnAnchor(turn, row => (
+        for (const picked of chooseTurnAnchors(turn, row => (
           agentIdForAssistantMessage(row.messageId) === agentId ? getReplyTps(agentId, row.messageId) : null
-        ));
-        if (!picked) continue;
-        const element = byId.get(picked.row.id);
-        if (!element) continue;
-        const footer = element.querySelector(FOOTER_SELECTOR);
-        const foundTurnFooter = footer ? findTurnFooterForRow(element, root) : null;
-        wanted.set(picked.row.id, {
-          row: element,
-          root,
-          footer,
-          turnFooter: foundTurnFooter ? turnFooterAnchor(foundTurnFooter) : null,
-          reading: picked.reading,
-          rootState,
-          rootHasFooter,
-        });
+        ))) {
+          const element = byId.get(picked.row.id);
+          if (!element) continue;
+          const footer = element.querySelector(FOOTER_SELECTOR);
+          const foundTurnFooter = footer ? findTurnFooterForRow(element, root) : null;
+          wanted.set(picked.row.id, {
+            row: element,
+            root,
+            footer,
+            turnFooter: foundTurnFooter ? turnFooterAnchor(foundTurnFooter) : null,
+            reading: picked.reading,
+            rootState,
+            rootHasFooter,
+            hasLaterReply: picked.hasLaterReply,
+          });
+        }
       }
     }
     // Drop cache entries for rows no longer on screen.
@@ -1179,7 +1215,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         lines.delete(id);
       }
     }
-    for (const [id, { row, root, footer, turnFooter, reading, rootState, rootHasFooter }] of wanted) {
+    for (const [id, { row, root, footer, turnFooter, reading, rootState, rootHasFooter, hasLaterReply }] of wanted) {
       const text = replyTpsLineText(reading, options.locale);
       let line = lines.get(id);
       if (!line) {
@@ -1207,6 +1243,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       const gate = replyLinePlacement({
         hasFooter: !!footer,
         hasTurnFooter: !!turnFooter,
+        hasLaterReply,
         now,
         firstSeenAt: line.waitSince ?? now,
         rootHasFooter,
@@ -1277,13 +1314,15 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         applyReplyLineMountStyles(line.element, "toolbar", { toolbarLeftPx: left, toolbarTopPx: top, maxWidthPx: layout.maxWidth });
         continue;
       }
-      rootState.confirmedAbsent = true;
+      if (!hasLaterReply) rootState.confirmedAbsent = true;
       line.turnFooter = null;
       setWaitTimer(line, null);
       // Fallback without better-paseo: a normal block inside the reply row, so the host's
       // virtual list re-measures the row height and the next message moves down instead of
       // being covered. Its left edge and width follow the reply text measured inside the
       // row (the host pads the reply body; a fixed 0 would stick out left of the text).
+      // An earlier reply of a group lands here after its wait without confirming the root
+      // footerless: the group's shared footer still belongs to the last reply.
       if (line.element.parentElement !== row) row.appendChild(line.element);
       const rowBox = row.getBoundingClientRect();
       const view = row.ownerDocument?.defaultView ?? null;
