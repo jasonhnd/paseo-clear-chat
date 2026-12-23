@@ -1398,9 +1398,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     accessibilityState: { selected, checked: selected, disabled: true },
     ...(Platform.OS === "web" ? { "aria-checked": selected, "aria-disabled": true } : {}),
   } as const);
-  // Two grey lines above the question: what the person asked, and what this turn did.
-  // Only facts the page proves go in the second line; a compact sheet keeps the first only.
-  const askedView = context ? previewAsked(context.asked) : null;
+  // Two grey lines above the question: what the person said to start this turn when
+  // there is one, and what this turn did. Only facts the page proves go in the second
+  // line; a compact sheet keeps the shorter clickable line.
+  const askedView = context && context.asked !== null ? previewAsked(context.asked) : null;
   const contextLine = { ...muted, lineHeight: tokens.fs(16) };
   const turnParts = context ? [
     context.toolCalls === 0 ? null
@@ -2479,7 +2480,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </Text>
         </Pressable> : null}
         {showContext ? <View testID="option-context" style={{ gap: 2 }}>
-          <Pressable
+          {!askedView ? null : <Pressable
             {...focusProps("option-context-asked")}
             testID="option-context-asked"
             accessibilityRole="button"
@@ -2489,9 +2490,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             style={focusStyle("option-context-asked")}
           >
             <Text style={contextLine} numberOfLines={contextOpen ? undefined : 1} ellipsizeMode="tail">
-              {t("answerCard.context.asked", { text: contextOpen ? context.asked : askedView!.line })}
+              {t("answerCard.context.asked", { text: contextOpen ? context!.asked! : askedView.line })}
             </Text>
-          </Pressable>
+          </Pressable>}
           {!turnLine ? null : <Pressable
             ref={(node: View | null) => { turnEntry.current = node as unknown as HTMLElement | null; }}
             {...focusProps("option-context-turn")}
