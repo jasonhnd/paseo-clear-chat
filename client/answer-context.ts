@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
+import { continuesTimelineTurn, isTimelineTurnTrigger } from "@getpaseo/protocol/timeline-turn";
 import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
 import { countDiffLines, displayTurnPath, truncateCommandLine } from "./turn-details";
 import type { TurnTps } from "./turn-tps";
@@ -6,11 +7,13 @@ import type { TurnTps } from "./turn-tps";
 /**
  * What led to an answer card, read from the same timeline page as the reply.
  *
- * The card shows two lines above the question:
+ * The card shows up to two lines above the question:
  *
- * 1. "Your last message: …" — the last message the person sent before this reply. A
+ * 1. "Your last message: …" — the message the person sent that started this turn. A
  *    user-side row that `shared/user-message-kind.ts` classifies as machine text never
- *    becomes the question, and neither does a blank one. The text is kept truncated to
+ *    becomes the question, and neither does a blank one. A turn started by a machine
+ *    message (an envelope or a delivered prompt row) has no such line, even when an
+ *    earlier turn on the same page has a human message. The text is kept truncated to
  *    `ASKED_MAX_CHARS` code points; the collapsed line is the shorter preview.
  * 2. "This turn: …" — facts a reader can check without a model: how many `tool_call` rows
  *    the turn contains, how many distinct files their details name (`edit` or `write` with
@@ -24,15 +27,31 @@ import type { TurnTps } from "./turn-tps";
  * marks anything beyond the per-context caps as a remainder. A diff body and a command
  * output are never kept.
  *
- * A turn starts at a human user message. Entries before the first human user message in the
- * page belong to a turn whose start the page does not carry (the pill reads only the tail
- * page), so no context is recorded for a reply there: the card shows nothing rather than a
- * count that cannot be checked. Machine messages neither start a turn nor reset its stats.
+ * Turns are split the way the host timeline splits them (`continuesTimelineTurn` and
+ * `isTimelineTurnTrigger` from `@getpaseo/protocol/timeline-turn`): when both adjacent
+ * rows carry a turn id they stay in one turn only if the ids match; when either id is
+ * missing, a trigger row (a user message, a provider switch, or a tool call the daemon
+ * projected from a delivered prompt) starts a new turn. A human message still starts a
+ * fresh count even inside one host turn id, and a machine message sharing the turn id
+ * neither splits the turn nor replaces the human message. Three background-round cases
+ * differ from the host rule: an untagged `reasoning`, `tool_call` or `assistant_message`
+ * row after a tagged `assistant_message` row starts a new automatic turn; after a tagged
+ * user message, tool call or reasoning row an untagged `tool_call` or `reasoning` row
+ * 30 s or more later starts a new automatic turn (an untagged reply stays in that turn);
+ * and an untagged row 30 s or more after an untagged `assistant_message` starts a new
+ * automatic turn, except in a human-started turn whose rows carry no turn id at all.
+ * Rows of other types (for example a plugin row) neither start a turn nor move the
+ * previous row. Each turn counts only its own tool calls, files, commands and plan; a
+ * page that starts mid-turn counts what the page carries for that turn.
  *
- * Counts describe the page, not the whole conversation: a turn longer than the page starts
- * where the page starts and is therefore not recorded. A sub-agent's inner actions are not
- * separate `tool_call` rows and are not counted. Nothing here calls a model or judges what
- * the tools did.
+ * Rows sharing one millisecond keep their timeline order: `seq` (`seqStart` on the host
+ * row) orders them; rows without a seq sort after rows with one and keep their input
+ * order among themselves.
+ *
+ * Counts describe the page, not the whole conversation: a turn that began before the page
+ * counts only the rows this page carries. A sub-agent's inner actions are not separate
+ * `tool_call` rows and are not counted. Nothing here calls a model or judges what the
+ * tools did.
  *
  * The store is bounded twice: per conversation and across all conversations. A feed that
  * stops removes its conversation's entries, so a conversation that is no longer visible
@@ -56,9 +75,9 @@ export interface TurnCommandDetail {
 }
 
 export interface CardTurnContext {
-  /** The last message the person sent before this reply, as typed (unwrapped). */
-  asked: string;
-  /** `tool_call` rows between that message and this reply. */
+  /** The message the person sent that started this turn, or null for an automatic turn. */
+  asked: string | null;
+  /** `tool_call` rows in this turn. */
   toolCalls: number;
   /** Distinct files an edit/write detail named; null when none could be recognized. */
   files: number | null;
@@ -79,8 +98,14 @@ export interface CardTurnContext {
 /** One row the scan needs; the feed maps timeline entries onto this shape. */
 export interface ContextEntry {
   at: number;
+  /** Timeline sequence start, when known; orders rows that share one millisecond. */
+  seq?: number;
   type: string;
   text?: string;
+  /** Host turn id, when the row carries one. */
+  turnId?: string;
+  /** Tool name, used only to recognize a delivered-prompt trigger row. */
+  name?: string;
   detail?: {
     type?: string;
     filePath?: string;
@@ -94,7 +119,9 @@ export interface ContextEntry {
 /** The part of a timeline row the context scan reads. */
 export interface TimelineContextEntry {
   timestamp: string;
-  item: { type: string; text?: string; detail?: unknown };
+  seqStart?: number;
+  turnId?: string;
+  item: { type: string; text?: string; name?: string; detail?: unknown };
 }
 
 /**
@@ -105,8 +132,12 @@ export interface TimelineContextEntry {
 export function contextEntryFromTimeline(entry: TimelineContextEntry): ContextEntry {
   const at = Date.parse(entry.timestamp);
   const item = entry.item;
+  const turnId = typeof entry.turnId === "string" && entry.turnId ? entry.turnId : undefined;
+  const turn = turnId ? { turnId } : {};
+  const seq = typeof entry.seqStart === "number" && Number.isFinite(entry.seqStart) ? entry.seqStart : undefined;
+  const order = seq === undefined ? {} : { seq };
   if (item.type === "user_message" || item.type === "assistant_message") {
-    return { at, type: item.type, text: item.text };
+    return { at, type: item.type, text: item.text, ...turn, ...order };
   }
   if (item.type === "tool_call") {
     const detail = item.detail as {
@@ -115,6 +146,9 @@ export function contextEntryFromTimeline(entry: TimelineContextEntry): ContextEn
     return {
       at,
       type: "tool_call",
+      ...turn,
+      ...order,
+      ...(typeof item.name === "string" ? { name: item.name } : {}),
       detail: {
         type: detail?.type,
         filePath: typeof detail?.filePath === "string" ? detail.filePath : undefined,
@@ -125,7 +159,7 @@ export function contextEntryFromTimeline(entry: TimelineContextEntry): ContextEn
       },
     };
   }
-  return { at, type: item.type };
+  return { at, type: item.type, ...turn, ...order };
 }
 
 export const ASKED_PREVIEW_CHARS = 120;
@@ -183,7 +217,7 @@ interface TurnFileDraft {
 }
 
 interface TurnDraft {
-  asked: string;
+  asked: string | null;
   toolCalls: number;
   plan: string | null;
   files: Map<string, TurnFileDraft>;
@@ -211,25 +245,124 @@ function contextFor(turn: TurnDraft): CardTurnContext {
   };
 }
 
+function isTurnTrigger(entry: ContextEntry): boolean {
+  return isTimelineTurnTrigger(entry.name === undefined ? { type: entry.type } : { type: entry.type, name: entry.name });
+}
+
 /**
- * Scans timeline rows in order and returns one context per assistant row. Rows before the
- * first human user message are ignored. A later assistant row in the same turn gets the same
- * counts; cards only exist for rows the answer feed publishes.
+ * Gap after a reply that separates consecutive automatic turns with no turn id. The host
+ * has no time rule for them: both rows lack an id and the next row is not a trigger, so
+ * `continuesTimelineTurn` keeps them in one turn.
+ */
+const BACKGROUND_TURN_GAP_MS = 30_000;
+/** Row types that belong to a turn and move the previous-row pointer. */
+const TURN_ROW_TYPES = new Set(["user_message", "assistant_message", "reasoning", "tool_call", "provider_switch"]);
+/** Untagged row types that begin a new automatic turn after a tagged row. */
+const AUTO_TURN_START_TYPES = new Set(["reasoning", "tool_call", "assistant_message"]);
+/** Tagged row types that a late untagged tool call or reasoning row starts a turn after. */
+const TAGGED_BACKGROUND_PREVIOUS_TYPES = new Set(["user_message", "tool_call", "reasoning"]);
+/** Untagged row types that start a new automatic turn 30 s after a tagged non-reply row. */
+const LATE_BACKGROUND_START_TYPES = new Set(["reasoning", "tool_call"]);
+
+/**
+ * Host turn rule plus three deviations for background rounds:
+ *
+ * 1. The host rule treats a row without a turn id after a tagged row as part of that
+ *    turn unless it is a trigger. A background round recorded this way often starts
+ *    directly after a tagged reply, with `reasoning`, a `tool_call` or an
+ *    `assistant_message`, so such a row after a tagged `assistant_message` starts a new
+ *    automatic turn here instead (asked is null).
+ * 2. After a tagged user message, tool call or reasoning row, an untagged `tool_call` or
+ *    `reasoning` row 30 s or more later starts a new automatic turn. An untagged
+ *    `assistant_message` stays in the turn, so the reply keeps the turn's asked line and
+ *    counts.
+ * 3. Untagged turns: a row 30 s or more after an untagged `assistant_message` starts a new
+ *    automatic turn, even when the turn already carries a human message or a turn id. A
+ *    human-started turn whose rows carry no turn id at all (an old-style timeline) never
+ *    splits this way; a shorter gap stays in the same turn (more work after a mid-turn
+ *    reply).
+ */
+function startsNewTurn(previous: ContextEntry, next: ContextEntry, turnHasId: boolean, turnIsHuman: boolean): boolean {
+  const previousTurnId = previous.turnId ? previous.turnId : undefined;
+  const nextTurnId = next.turnId ? next.turnId : undefined;
+  const gap = next.at - previous.at;
+  if (previousTurnId !== undefined && nextTurnId === undefined
+    && previous.type === "assistant_message" && AUTO_TURN_START_TYPES.has(next.type)) return true;
+  if (previousTurnId !== undefined && nextTurnId === undefined && gap >= BACKGROUND_TURN_GAP_MS
+    && TAGGED_BACKGROUND_PREVIOUS_TYPES.has(previous.type) && LATE_BACKGROUND_START_TYPES.has(next.type)) return true;
+  if (previousTurnId === undefined && nextTurnId === undefined && gap >= BACKGROUND_TURN_GAP_MS
+    && previous.type === "assistant_message" && AUTO_TURN_START_TYPES.has(next.type)
+    && !(turnIsHuman && !turnHasId)) return true;
+  return !continuesTimelineTurn(previousTurnId, nextTurnId, isTurnTrigger(next));
+}
+
+/**
+ * Scans timeline rows in order and returns one context per reply row of a turn with
+ * something to show. A human message starts its own count; other turns split where the
+ * host turn rule splits them. An automatic turn with no tool calls has no asked line and
+ * no turn line, so it records no context; its speed reading lives in its own table. A
+ * later assistant row in the same turn gets the same counts; cards only exist for rows the
+ * answer feed publishes.
  */
 export function buildCardContexts(entries: readonly ContextEntry[]): Map<number, CardTurnContext> {
   const contexts = new Map<number, CardTurnContext>();
-  const ordered = [...entries].sort((a, b) => a.at - b.at);
+  // Order by time, then by timeline seq for rows in the same millisecond. A row without a
+  // seq sorts after every row with one; rows that both lack a seq keep their input order.
+  const ordered = entries
+    .map((entry, index) => ({ entry, index }))
+    .sort((left, right) => {
+      const byAt = left.entry.at - right.entry.at;
+      if (byAt !== 0) return byAt;
+      const leftSeq = left.entry.seq;
+      const rightSeq = right.entry.seq;
+      if (leftSeq !== undefined && rightSeq !== undefined) {
+        const bySeq = leftSeq - rightSeq;
+        if (bySeq !== 0) return bySeq;
+        return left.index - right.index;
+      }
+      if (leftSeq !== undefined) return -1;
+      if (rightSeq !== undefined) return 1;
+      return left.index - right.index;
+    })
+    .map(item => item.entry);
   let turn: TurnDraft | null = null;
+  let turnHasId = false;
+  let previous: ContextEntry | null = null;
   for (const entry of ordered) {
+    // A row of another type (for example a plugin row added by another plugin) neither
+    // starts a turn nor moves the previous-row pointer: the next background row must
+    // still compare against the last real turn row.
+    if (!TURN_ROW_TYPES.has(entry.type)) continue;
+    const turnIsHuman = turn !== null && turn.asked !== null;
     if (entry.type === "user_message") {
       const text = entry.text ?? "";
       if (isEmptyMessageText(text)) continue;
       const message = classifyUserMessage(text);
-      if (message.kind !== "human" || isEmptyMessageText(message.text)) continue;
-      turn = { asked: storeAsked(message.text), toolCalls: 0, plan: null, files: new Map(), readFiles: new Set(), commands: [], commandCount: 0 };
+      const humanText = message.kind === "human" && !isEmptyMessageText(message.text) ? message.text : null;
+      // A human message always starts a fresh count, even when the host put it in the
+      // same turn id; an automatic turn starts with no asked line.
+      if (humanText !== null || turn === null || previous === null || startsNewTurn(previous, entry, turnHasId, turnIsHuman)) {
+        turn = {
+          asked: humanText !== null ? storeAsked(humanText) : null,
+          toolCalls: 0, plan: null, files: new Map(), readFiles: new Set(), commands: [], commandCount: 0,
+        };
+        turnHasId = Boolean(entry.turnId);
+      } else if (entry.turnId) {
+        turnHasId = true;
+      }
+      previous = entry;
       continue;
     }
-    if (!turn) continue;
+    if (turn === null || previous === null || startsNewTurn(previous, entry, turnHasId, turnIsHuman)) {
+      turn = {
+        asked: null,
+        toolCalls: 0, plan: null, files: new Map(), readFiles: new Set(), commands: [], commandCount: 0,
+      };
+      turnHasId = Boolean(entry.turnId);
+    } else if (entry.turnId) {
+      turnHasId = true;
+    }
+    previous = entry;
     if (entry.type === "tool_call") {
       turn.toolCalls += 1;
       const detail = entry.detail;
@@ -273,7 +406,7 @@ export function buildCardContexts(entries: readonly ContextEntry[]): Map<number,
         if (line && !turn.plan) turn.plan = line;
       }
     } else if (entry.type === "assistant_message") {
-      contexts.set(entry.at, contextFor(turn));
+      if (turn.asked !== null || turn.toolCalls > 0) contexts.set(entry.at, contextFor(turn));
     }
   }
   return contexts;
