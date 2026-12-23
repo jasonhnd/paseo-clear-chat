@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useSyncExternalStore } from "react";
-import { View } from "react-native";
-import { useAgent } from "@getpaseo/plugin/client";
+import { Platform, Pressable, Text, View } from "react-native";
+import type { ViewStyle } from "react-native";
+import { useAgent, useTranslation } from "@getpaseo/plugin/client";
 import type {
   PluginAgentPanelProps, PluginButtonContentProps, PluginButtonIconProps,
   PluginClientContext, PluginWorkspaceLayout, PluginWorkspaceLayoutState,
@@ -19,6 +20,9 @@ import { isTextEditor } from "./web-focus";
 const PANEL_ID = "answer-card";
 const RESTORE_RETRY_MS = 250;
 const RESTORE_RETRY_WINDOW_MS = 10_000;
+const RESTORE_CARD_WAIT_MS = 3_000;
+const DOCK_CHOICE_STORAGE_KEY = "paseo/clear-chat/answer-dock/v1";
+const DOCK_CHOICE_LIMIT = 200;
 
 interface DockedCard extends AnswerPillFocus {
   at: number;
@@ -42,8 +46,70 @@ function chatPane(state: PluginWorkspaceLayoutState, agentId: string): string | 
   )))?.id;
 }
 
+// True when another main pane is currently showing a conversation other than this one.
+function showsOtherConversation(state: PluginWorkspaceLayoutState, chat: string, agentId: string): boolean {
+  return state.panes.some(pane => {
+    if (pane.kind !== "main" || pane.id === chat) return false;
+    const tab = state.tabs.find(item => item.id === pane.activeTabId);
+    if (!tab) return false;
+    const owner = tab.panelId === "paseo/agent" ? tab.params.agentId
+      : tab.panelId === "paseo/subagent" ? tab.params.subagentId : undefined;
+    return typeof owner === "string" && owner !== agentId;
+  });
+}
+
 // Wide native layouts can show Explorer, but only wide web layouts support workspace splits.
 const supportsDocking = (layout: PluginButtonContentProps["layout"]) => layout?.compact === false && layout.platform === "web";
+
+type FocusablePillButton = { focus?(options?: { preventScroll?: boolean }): void };
+
+type PillDomNode = {
+  closest?: (selector: string) => unknown;
+  parentElement?: unknown;
+  getAttribute?: (name: string) => string | null;
+  querySelector?: (selector: string) => unknown;
+  tagName?: string;
+  tabIndex?: number;
+  isContentEditable?: boolean;
+  focus?: (options?: { preventScroll?: boolean }) => void;
+};
+
+const EDITABLE_SELECTOR = 'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]';
+
+function isEditableElement(node: PillDomNode): boolean {
+  const tagName = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+  if (tagName === "INPUT" || tagName === "TEXTAREA") return true;
+  if (node.isContentEditable === true) return true;
+  if (node.getAttribute?.("role") === "textbox") return true;
+  const editable = node.getAttribute?.("contenteditable");
+  return editable !== undefined && editable !== null && editable !== "false";
+}
+
+function isFocusablePillButton(node: unknown): node is PillDomNode & FocusablePillButton {
+  if (!node || typeof node !== "object") return false;
+  const candidate = node as PillDomNode;
+  if (typeof candidate.focus !== "function") return false;
+  if (isEditableElement(candidate)) return false;
+  if (typeof candidate.querySelector === "function" && candidate.querySelector(EDITABLE_SELECTOR)) return false;
+  return true;
+}
+
+// The host wraps a composer pill's plugin icon in its own button, and the plugin has no
+// handle to that button. After Undock the icon mounts again inside the pill: follow the DOM
+// from the icon's node to the enclosing button so focus returns to the answer button.
+function pillButtonFrom(node: unknown): FocusablePillButton | null {
+  let current = node as PillDomNode | null;
+  const fromClosest = current?.closest?.('[role="button"],button');
+  if (isFocusablePillButton(fromClosest)) return fromClosest;
+  while (current) {
+    const role = current.getAttribute?.("role");
+    if (role === "button" || current.tagName === "BUTTON" || (typeof current.tabIndex === "number" && current.tabIndex >= 0)) {
+      if (isFocusablePillButton(current)) return current;
+    }
+    current = current.parentElement as PillDomNode | null;
+  }
+  return null;
+}
 
 /** Presentation only. The answer session and its draft, hold and sender do not belong to a tab. */
 export function registerAnswerDock(client: PluginClientContext, deps: {
@@ -55,13 +121,86 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
 
   const active = new Map<string, DockedCard>();
   // An entry is written only after opt-in. Its timestamp prevents the same reply from
-  // reopening on close or resize. The next reply may dock on this client until reload.
+  // reopening on close or resize. A stored opt-in lets later cards dock on this client.
   const handled = new Map<string, number>();
   const popovers = new Map<string, Set<OpenPopover>>();
   const listeners = new Set<() => void>();
   const restoredTabRetries = new Set<() => void>();
+  const autoDockRetries = new Set<() => void>();
+  // One ten second retry window per conversation and card, kept across effect reruns.
+  const autoDockDeadlines = new Map<string, { at: number; deadline: number }>();
+  const pendingPillFocus = new Set<string>();
   let stopped = false;
   const key = ({ workspaceId, agentId }: AnswerPillFocus) => JSON.stringify([workspaceId, agentId]);
+  // Opt-in dock choices live in this browser's storage, one per conversation (the same
+  // workspace and conversation pair as the in-memory table). A missing, unreadable or
+  // broken record means no conversation is remembered, and no failure here reaches the page.
+  const remembered = new Map<string, { workspaceId: string; agentId: string; at: number }>();
+  let choicesLoaded = false;
+  let choicesRaw: string | null = null;
+  const dockStorage = (): Storage | undefined => {
+    try {
+      const candidate = globalThis as typeof globalThis & { localStorage?: Storage };
+      return candidate.localStorage ?? undefined;
+    } catch { return undefined; }
+  };
+  const pruneChoices = () => {
+    if (remembered.size <= DOCK_CHOICE_LIMIT) return;
+    const entries = [...remembered.entries()].sort((left, right) => left[1].at - right[1].at);
+    for (const [id] of entries.slice(0, remembered.size - DOCK_CHOICE_LIMIT)) remembered.delete(id);
+  };
+  const writeChoices = () => {
+    const storage = dockStorage();
+    if (!storage) return;
+    const raw = JSON.stringify({ version: 1, choices: [...remembered.values()].map(entry => ({ ...entry })) });
+    try {
+      storage.setItem(DOCK_CHOICE_STORAGE_KEY, raw);
+      choicesRaw = raw;
+      choicesLoaded = true;
+    } catch { /* Storage full or unavailable: this page keeps its choice in memory. */ }
+  };
+  const syncChoices = () => {
+    const storage = dockStorage();
+    if (!storage) return;
+    let raw: string | null;
+    try { raw = storage.getItem(DOCK_CHOICE_STORAGE_KEY); } catch { return; }
+    if (typeof raw !== "string") raw = null;
+    if (choicesLoaded && raw === choicesRaw) return;
+    choicesLoaded = true;
+    choicesRaw = raw;
+    remembered.clear();
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as { choices?: unknown } | null;
+      if (!parsed || !Array.isArray(parsed.choices)) return;
+      for (const entry of parsed.choices) {
+        if (!entry || typeof entry !== "object") continue;
+        const record = entry as Record<string, unknown>;
+        const { workspaceId, agentId, at } = record;
+        if (typeof workspaceId !== "string" || !workspaceId) continue;
+        if (typeof agentId !== "string" || !agentId) continue;
+        if (typeof at !== "number" || !Number.isFinite(at)) continue;
+        const id = key({ workspaceId, agentId });
+        const previous = remembered.get(id);
+        if (!previous || at > previous.at) remembered.set(id, { workspaceId, agentId, at });
+      }
+      pruneChoices();
+    } catch { /* A corrupt record is treated as no remembered choice. */ }
+  };
+  const isRemembered = (focus: AnswerPillFocus) => {
+    syncChoices();
+    return remembered.has(key(focus));
+  };
+  const remember = (focus: AnswerPillFocus) => {
+    syncChoices();
+    remembered.set(key(focus), { workspaceId: focus.workspaceId, agentId: focus.agentId, at: Date.now() });
+    pruneChoices();
+    writeChoices();
+  };
+  const forget = (focus: AnswerPillFocus) => {
+    syncChoices();
+    if (remembered.delete(key(focus))) writeChoices();
+  };
   const notify = () => listeners.forEach(listener => listener());
   const subscribe = (listener: () => void) => {
     listeners.add(listener);
@@ -105,18 +244,27 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     }
   };
 
-  function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void): "unavailable" | void {
+  function open(focus: AnswerPillFocus, at: number, status: string | null, closePopover?: () => void, auto = false): "opened" | "blocked" | "unavailable" | "skipped" {
     if (!deps.enabled() || active.get(focus.workspaceId)?.agentId === focus.agentId
-      || currentPillCard(focus.agentId, status)?.at !== at) return;
+      || currentPillCard(focus.agentId, status)?.at !== at) return "skipped";
+    // A retry can outlive the stored choice: read it again before opening and leave it cleared.
+    if (auto && !isRemembered(focus)) return "skipped";
     const session = getOptionSessionAt(focus.agentId, at);
     const layout = lookup(focus.workspaceId);
-    if (!session) return;
+    if (!session) return "skipped";
     if (!layout) return "unavailable";
     let dock: DockedCard | undefined;
     try {
       const state = layout.get();
       const chat = chatPane(state, focus.agentId);
       if (!chat) return "unavailable";
+      // An automatic open must not cover another conversation already shown in the other pane.
+      // The card stays in the composer pill, the remembered choice is kept, and the next card
+      // is judged again. A manual Dock press keeps its original placement.
+      if (auto && showsOtherConversation(state, chat, focus.agentId)) {
+        handled.set(key(focus), at);
+        return "blocked";
+      }
       // The host's remembered side pane may already be showing this conversation.
       const other = state.panes.find(pane => pane.kind === "main" && pane.id !== chat);
       // The layout open or popover close can move DOM focus before the dock commits.
@@ -134,9 +282,14 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       };
       dock = next;
       // A touch tablet or a workspace with no room for another split may accept the request
-      // in the chat's own pane. Undo that open and leave the composer card available.
+      // in the chat's own pane. Undo that open and leave the composer card available. An
+      // automatic attempt stops here for this card; a manual press keeps its failure state.
       if (!isTogether(layout.get(), dock)) {
         closeTab(layout, tabId);
+        if (auto) {
+          handled.set(key(focus), at);
+          return "skipped";
+        }
         return "unavailable";
       }
       dock.stopWatching = layout.subscribe(() => checkLayout(next));
@@ -148,12 +301,18 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       if (previous) release(previous, true);
       active.set(focus.workspaceId, dock);
       handled.set(key(focus), at);
+      remember(focus);
       notify();
+      return "opened";
     } catch {
       if (dock) {
         dock.stopWatching();
         dock.releaseFeed?.();
         closeTab(layout, dock.tabId);
+        if (auto) {
+          handled.set(key(focus), at);
+          return "skipped";
+        }
       }
       return "unavailable";
     }
@@ -166,17 +325,79 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
     const card = useCurrentPillCard(agentId);
     const status = useAgent(agentId, agent => agent.status) ?? null;
     useEffect(() => {
-      if (!agentId || !card || !deps.isFocused(agentId) || !deps.enabled() || currentPillCard(agentId, status)?.at !== card.at) return;
+      const id = key({ workspaceId, agentId });
+      const clearDeadline = () => {
+        const stored = autoDockDeadlines.get(id);
+        if (stored && (!card || stored.at === card.at)) autoDockDeadlines.delete(id);
+      };
+      if (!agentId || !card || !deps.isFocused(agentId) || !deps.enabled() || currentPillCard(agentId, status)?.at !== card.at) {
+        if (!card) clearDeadline();
+        return;
+      }
       const focus = { workspaceId, agentId };
-      const id = key(focus);
       const previous = handled.get(id);
-      if (previous === undefined || card.at <= previous) return;
+      if (previous !== undefined && card.at <= previous) { clearDeadline(); return; }
+      // A conversation that opted in docks its later cards. On a fresh page load the
+      // stored choice also docks the card that is current at that load, once.
+      if (!isRemembered(focus)) {
+        if (previous !== undefined) handled.set(id, card.at);
+        clearDeadline();
+        return;
+      }
       // Observing the pill gives us the current host breakpoint without opening any UI.
       // Leave the reply in the pill if the layout is narrow or an open popover is keeping a card.
-      handled.set(id, card.at);
-      if (canSplit && !Array.from(popovers.get(id) ?? []).some(popover => popover.keepingCard)) open(focus, card.at, status);
+      if (!canSplit || Array.from(popovers.get(id) ?? []).some(popover => popover.keepingCard)) {
+        handled.set(id, card.at);
+        clearDeadline();
+        return;
+      }
+      // One ten second window per card, even when the agent status re-runs this effect.
+      let record = autoDockDeadlines.get(id);
+      if (!record || record.at !== card.at) {
+        autoDockDeadlines.delete(id);
+        record = { at: card.at, deadline: Date.now() + RESTORE_RETRY_WINDOW_MS };
+        autoDockDeadlines.set(id, record);
+        while (autoDockDeadlines.size > DOCK_CHOICE_LIMIT) {
+          const oldest = autoDockDeadlines.keys().next().value;
+          if (oldest === undefined || oldest === id) break;
+          autoDockDeadlines.delete(oldest);
+        }
+      }
+      const deadline = record.deadline;
+      const attempt = () => open(focus, card.at, status, undefined, true) !== "unavailable";
+      if (attempt()) { clearDeadline(); return; }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cancel = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        autoDockRetries.delete(cancel);
+      };
+      const retry = () => {
+        if (stopped || Date.now() + RESTORE_RETRY_MS > deadline) {
+          handled.set(id, card.at);
+          clearDeadline();
+          cancel();
+          return;
+        }
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (stopped || attempt()) { clearDeadline(); cancel(); return; }
+          retry();
+        }, RESTORE_RETRY_MS);
+        autoDockRetries.add(cancel);
+      };
+      retry();
+      return cancel;
     }, [agentId, workspaceId, card?.at, canSplit, status]);
-    return <Icon name="ListChecks" size={props.size} color={props.color} />;
+    const returnFocusToPill = useCallback((node: View | null) => {
+      if (!node || !agentId) return;
+      const id = key({ workspaceId, agentId });
+      if (!pendingPillFocus.has(id)) return;
+      pendingPillFocus.delete(id);
+      const button = pillButtonFrom(node);
+      try { button?.focus?.({ preventScroll: true }); } catch { /* The host may have detached the pill. */ }
+    }, [agentId, workspaceId]);
+    return <View ref={returnFocusToPill}><Icon name="ListChecks" size={props.size} color={props.color} /></View>;
   }
 
   function DockablePillContent(props: PluginButtonContentProps) {
@@ -216,20 +437,28 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
 
   function DockPanel(props: PluginAgentPanelProps) {
     const { workspaceId, params: { agentId }, tab: { id } } = props;
+    const { t } = useTranslation(messages);
     const read = useCallback(() => active.get(workspaceId), [workspaceId]);
     const dock = useSyncExternalStore(subscribe, read, read);
     const preferences = useEnhancerPreferences();
     const tokens = React.useMemo(() => buildThemeTokens(props.theme.colors, preferences), [props.theme, preferences]);
     const status = useAgent(agentId, agent => agent.status) ?? null;
+    const card = useCurrentPillCard(agentId);
+    const canSplit = supportsDocking(props.layout);
+    const currentAt = card && currentPillCard(agentId, status)?.at === card.at ? card.at : null;
     const ownsTab = dock?.tabId === id && dock.agentId === agentId;
     const queueAgent = ownsTab && status === "running" ? composerQueueAgent(agentId) : null;
     const queueSupported = useAnswerQueueSupport(queueAgent, status === "running");
-    const visible = ownsTab && supportsDocking(props.layout) && currentPillCard(agentId, status)?.at === dock.at;
+    const visible = ownsTab && canSplit && currentAt === dock.at;
+    const [focusRing, setFocusRing] = React.useState(false);
+    const restoredSince = React.useRef<{ id: string; at: number } | null>(null);
+    if (!restoredSince.current || restoredSince.current.id !== id) restoredSince.current = { id, at: Date.now() };
+    const mountedAt = restoredSince.current.at;
     useEffect(() => {
       if (visible) return;
       const current = active.get(workspaceId);
       if (current?.tabId === id && current.agentId === agentId) {
-        if (ownsTab && queueAgent && !queueSupported && supportsDocking(props.layout) && currentPillCard(agentId)?.at === current.at) {
+        if (ownsTab && queueAgent && !queueSupported && canSplit && currentPillCard(agentId)?.at === current.at) {
           let cancelled = false;
           void checkAnswerQueueSupport(queueAgent).then(supported => { if (!cancelled && !supported) release(current, true); });
           return () => { cancelled = true; };
@@ -237,29 +466,56 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
         if (ownsTab) release(current, true);
         return;
       }
-      // A restored tab is not an opt-in. Its component can mount before the workspace layout is ready.
-      const deadline = Date.now() + RESTORE_RETRY_WINDOW_MS;
+      // A restored tab is not an opt-in. Without a remembered dock choice it closes as soon
+      // as the layout shows it, as before. A remembered conversation waits for its card for
+      // at most three seconds and then closes; a later card docks again through the stored
+      // choice. The layout retry window stays at ten seconds, and the host reuses an open
+      // tab for the same panel and conversation, so keeping it opens no second tab.
+      const deadline = mountedAt + RESTORE_RETRY_WINDOW_MS;
+      const cardDeadline = mountedAt + RESTORE_CARD_WAIT_MS;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const cancelRetry = () => {
         clearTimeout(timer);
         restoredTabRetries.delete(cancelRetry);
       };
-      const closeRestored = () => {
-        if (stopped || Date.now() > deadline || active.get(workspaceId)?.tabId === id) return;
-        const layout = lookup(workspaceId);
-        try {
-          if (layout?.get().tabs.some(tab => tab.id === id) && closeTab(layout, id)) return;
-        } catch { /* The layout can still be loading. */ }
-        if (Date.now() + RESTORE_RETRY_MS > deadline) return;
+      const retry = () => {
+        if (stopped || Date.now() + RESTORE_RETRY_MS > deadline) return;
         timer = setTimeout(() => {
           restoredTabRetries.delete(cancelRetry);
-          closeRestored();
+          checkRestored();
         }, RESTORE_RETRY_MS);
         restoredTabRetries.add(cancelRetry);
       };
-      closeRestored();
+      const closeRestored = (layout: PluginWorkspaceLayout | null) => {
+        try {
+          if (layout?.get().tabs.some(tab => tab.id === id) && closeTab(layout, id)) return;
+        } catch { /* The layout can still be loading. */ }
+        retry();
+      };
+      const checkRestored = () => {
+        if (stopped || Date.now() > deadline) return;
+        if (active.get(workspaceId)?.tabId === id) return;
+        const other = active.get(workspaceId);
+        const layout = lookup(workspaceId);
+        if (!layout) { retry(); return; }
+        let present = false;
+        try { present = layout.get().tabs.some(tab => tab.id === id); } catch { present = false; }
+        if (!present) { retry(); return; }
+        if (other) { closeRestored(layout); return; }
+        if (!deps.enabled() || !isRemembered({ workspaceId, agentId })) { closeRestored(layout); return; }
+        if (currentAt !== null) {
+          if (!canSplit) { closeRestored(layout); return; }
+          open({ workspaceId, agentId }, currentAt, status, undefined, true);
+          if (active.get(workspaceId)?.tabId === id) return;
+          closeRestored(layout);
+          return;
+        }
+        if (Date.now() >= cardDeadline) { closeRestored(layout); return; }
+        retry();
+      };
+      checkRestored();
       return cancelRetry;
-    }, [workspaceId, agentId, id, ownsTab, visible, queueAgent, queueSupported]);
+    }, [workspaceId, agentId, id, ownsTab, visible, queueAgent, queueSupported, canSplit, currentAt, status]);
     if (!visible) return null;
     const openAgent = () => {
       if (props.navigation?.openAgent) {
@@ -272,7 +528,26 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       const chatTab = state.panes.find(pane => pane.id === paneId)?.activeTabId;
       if (chatTab) dock.layout.focus?.(chatTab);
     };
+    // The panel's Undock control cancels the conversation's remembered dock choice; the
+    // card returns to the composer pill with its draft, and focus returns to that pill.
+    const undock = () => {
+      const current = active.get(workspaceId);
+      if (current?.tabId !== id || current.agentId !== agentId) return;
+      if (Platform.OS === "web") pendingPillFocus.add(key({ workspaceId, agentId }));
+      forget({ workspaceId, agentId });
+      release(current, true);
+    };
+    const undockStyle = (Platform.OS === "web" ? {
+      minHeight: 28, justifyContent: "center" as const, paddingHorizontal: 8,
+      outlineStyle: focusRing ? "solid" as const : "none" as const, outlineWidth: 2, outlineOffset: -2, outlineColor: tokens.accent,
+    } : { minHeight: 28, justifyContent: "center" as const, paddingHorizontal: 8 }) as unknown as ViewStyle;
     return <View testID="answer-dock" style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 420, alignSelf: "center", padding: 8 }}>
+      <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+        <Pressable testID="answer-dock-undock" accessibilityRole="button" accessibilityLabel={t("answerCard.dockCancel")} onPress={undock}
+          onFocus={() => setFocusRing(true)} onBlur={() => setFocusRing(false)} style={undockStyle}>
+          <Text style={{ color: tokens.accent, fontFamily: tokens.fontUi, fontSize: tokens.fs(13) }}>{t("answerCard.dockCancel")}</Text>
+        </Pressable>
+      </View>
       <OptionCard key={dock.at} agentId={agentId} serverId={props.host.id} at={dock.at} tokens={tokens} surface="dock" takeDockOpenFocus={dock.takeOpenFocus} openAgent={openAgent} />
     </View>;
   }
@@ -292,6 +567,8 @@ export function registerAnswerDock(client: PluginClientContext, deps: {
       if (stopped) return;
       stopped = true;
       for (const cancelRetry of restoredTabRetries) cancelRetry();
+      for (const cancelRetry of autoDockRetries) cancelRetry();
+      autoDockDeadlines.clear();
       stopSessions();
       stopPreferences();
       for (const dock of active.values()) release(dock, true);

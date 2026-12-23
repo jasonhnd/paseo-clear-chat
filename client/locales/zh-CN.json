@@ -278,6 +278,7 @@
     "pillLabel": "回答 {{chosen}}/{{total}}",
     "dockToSide": "停靠到右侧",
     "dockTitle": "回答卡片",
+    "dockCancel": "取消停靠",
     "pillTitle": "回答卡片 · 已答 {{chosen}}/{{total}}",
     "pillLabelWaitUnderMinute": "{{chosen}}/{{total}}·<1分",
     "pillLabelWaitMinutes": "{{chosen}}/{{total}}·{{minutes}}分",
