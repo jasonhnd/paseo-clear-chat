@@ -1047,22 +1047,32 @@ test("same-millisecond rows without a seq sort after rows with one", t => {
   assert.equal(bothMissing.get(at)?.toolCalls, 1, "rows without a seq must keep their input order");
 });
 
-test("a tagged turn's untagged reply ends the human count for later untagged rows", t => {
-  const entries = [
+test("a tagged turn's untagged reply waits 30 s before a new automatic turn", t => {
+  const within = scan([
     user("tagged task", 1_000, "t1"),
     reply(1_040, undefined, questions),
-    reasoning(27_630),
-    shell("background job", 28_630),
-    reply(29_000),
-  ];
-  const contexts = scan(entries);
-  const human = contexts.get(1_040);
-  assert.ok(human, "the untagged reply recorded no context");
-  assert.equal(human.asked, "tagged task");
-  assert.equal(human.toolCalls, 0);
-  const background = contexts.get(29_000);
+    reasoning(27_040),
+    shell("background job", 28_040),
+    reply(28_400),
+  ]);
+  assert.equal(within.get(1_040)?.asked, "tagged task");
+  const held = within.get(28_400);
+  assert.ok(held, "the same-turn continuation recorded no context");
+  assert.equal(held.asked, "tagged task", "a row 26 s after the reply split the tagged turn");
+  assert.equal(held.toolCalls, 1);
+  assert.deepEqual(held.commands.map(command => command.command), ["background job"]);
+
+  const split = scan([
+    user("tagged task", 1_000, "t1"),
+    reply(1_040, undefined, questions),
+    reasoning(31_040),
+    shell("bg job", 32_040),
+    reply(32_400),
+  ]);
+  assert.equal(split.get(1_040)?.asked, "tagged task");
+  const background = split.get(32_400);
   assert.ok(background, "the continuation recorded no context");
-  assert.equal(background.asked, null, "the continuation kept the human asked line");
+  assert.equal(background.asked, null, "a row 30 s after the reply stayed in the tagged turn");
   assert.equal(background.toolCalls, 1);
-  assert.deepEqual(background.commands.map(command => command.command), ["background job"]);
+  assert.deepEqual(background.commands.map(command => command.command), ["bg job"]);
 });

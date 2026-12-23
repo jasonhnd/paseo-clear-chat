@@ -38,9 +38,8 @@ import type { TurnTps } from "./turn-tps";
  * row after a tagged `assistant_message` row starts a new automatic turn; after a tagged
  * user message, tool call or reasoning row an untagged `tool_call` or `reasoning` row
  * 30 s or more later starts a new automatic turn (an untagged reply stays in that turn);
- * and an untagged row after an untagged `assistant_message` starts a new automatic turn
- * when the turn carries a turn id or the row is 30 s or more later, except in a
- * human-started turn whose rows carry no turn id at all.
+ * and an untagged row 30 s or more after an untagged `assistant_message` starts a new
+ * automatic turn, except in a human-started turn whose rows carry no turn id at all.
  * Rows of other types (for example a plugin row) neither start a turn nor move the
  * previous row. Each turn counts only its own tool calls, files, commands and plan; a
  * page that starts mid-turn counts what the page carries for that turn.
@@ -277,10 +276,11 @@ const LATE_BACKGROUND_START_TYPES = new Set(["reasoning", "tool_call"]);
  *    `reasoning` row 30 s or more later starts a new automatic turn. An untagged
  *    `assistant_message` stays in the turn, so the reply keeps the turn's asked line and
  *    counts.
- * 3. Untagged turns: a row after an untagged `assistant_message` starts a new automatic
- *    turn when the turn carries a turn id or the row is 30 s or more later, even when the
- *    turn already carries a human message. A human-started turn whose rows carry no turn
- *    id at all (an old-style timeline) never splits this way.
+ * 3. Untagged turns: a row 30 s or more after an untagged `assistant_message` starts a new
+ *    automatic turn, even when the turn already carries a human message or a turn id. A
+ *    human-started turn whose rows carry no turn id at all (an old-style timeline) never
+ *    splits this way; a shorter gap stays in the same turn (more work after a mid-turn
+ *    reply).
  */
 function startsNewTurn(previous: ContextEntry, next: ContextEntry, turnHasId: boolean, turnIsHuman: boolean): boolean {
   const previousTurnId = previous.turnId ? previous.turnId : undefined;
@@ -290,9 +290,9 @@ function startsNewTurn(previous: ContextEntry, next: ContextEntry, turnHasId: bo
     && previous.type === "assistant_message" && AUTO_TURN_START_TYPES.has(next.type)) return true;
   if (previousTurnId !== undefined && nextTurnId === undefined && gap >= BACKGROUND_TURN_GAP_MS
     && TAGGED_BACKGROUND_PREVIOUS_TYPES.has(previous.type) && LATE_BACKGROUND_START_TYPES.has(next.type)) return true;
-  if (previousTurnId === undefined && nextTurnId === undefined
+  if (previousTurnId === undefined && nextTurnId === undefined && gap >= BACKGROUND_TURN_GAP_MS
     && previous.type === "assistant_message" && AUTO_TURN_START_TYPES.has(next.type)
-    && !(turnIsHuman && !turnHasId) && (turnHasId || gap >= BACKGROUND_TURN_GAP_MS)) return true;
+    && !(turnIsHuman && !turnHasId)) return true;
   return !continuesTimelineTurn(previousTurnId, nextTurnId, isTurnTrigger(next));
 }
 
