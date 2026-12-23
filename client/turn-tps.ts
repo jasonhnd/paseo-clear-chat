@@ -3,11 +3,12 @@
  * over that turn's whole wall clock (whole-turn average, tool waits included).
  *
  * - Tokens are the true output count: `turn_completed.usage.outputTokens` when the provider
- *   sends per-turn usage (Claude/Codex), otherwise the difference of the session's cumulative
- *   `lastUsage.outputTokens` across turn ends. Cumulative providers (Hermes, see
- *   `reportsCumulativeUsage`) send a session total in `turn_completed.usage.outputTokens` too,
- *   so their turns are differenced the same way. A counter that went backwards means the
- *   agent was rebuilt; the baseline is reset and nothing is shown for that turn.
+ *   sends per-turn usage (Claude, Codex and other per-turn providers). The Hermes family
+ *   (`reportsCumulativeUsage`) sends an in-memory session total that resets whenever the
+ *   agent is rebuilt, so its counts come from the Hermes session ledger instead: the server
+ *   samples `sessions.output_tokens` at turn start and after the turn settles and serves the
+ *   per-turn difference by turn id, and the client attaches it to that turn's reply. When
+ *   the ledger cannot prove the number, nothing is shown for that turn.
  * - Duration is the whole turn: the timestamp of `turn_started` to the terminal event
  *   (`turn_completed`, `turn_failed` or `turn_canceled`). A hidden-reasoning or tool-call
  *   turn's output tokens and its whole wall clock then share one scope, so a Hermes turn

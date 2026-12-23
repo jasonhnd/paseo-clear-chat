@@ -56,8 +56,36 @@ type ProbeResult =
   | { status: "unknown"; readable: number; failed: number };
 
 type StartBaseline =
-  | { kind: "known"; sessionId: string; value: number; newSession: boolean; durationStartAt: number }
+  | {
+    kind: "known";
+    sessionId: string;
+    value: number;
+    newSession: boolean;
+    durationStartAt: number;
+    /** False when the start reading could not be proven stable; the turn stores no reading. */
+    trusted: boolean;
+  }
   | { kind: "unknown" };
+
+/** The latest ended turn's tail for one agent; it guards the next turn's start reading. */
+interface TurnTail {
+  agentId: string;
+  sessionId: string | null;
+  /** Trusted start reading of that turn, or null when the start reading was unknown. */
+  startBaseline: number | null;
+  lastValue: number | null;
+  settled: boolean;
+  settledValue: number | null;
+  cancel: (() => void) | null;
+}
+
+/** A turn that is running or whose tail has not settled yet, used for overlap checks. */
+interface LiveTurn {
+  agentId: string;
+  key: string;
+  sessionId: string | null;
+  conflicted: boolean;
+}
 
 interface ActiveTurn {
   key: string;
@@ -66,6 +94,8 @@ interface ActiveTurn {
   startedAt: number;
   startReady: Promise<StartBaseline>;
   obsolete: boolean;
+  live: LiveTurn;
+  baseline: StartBaseline | null;
 }
 
 interface PendingTurn {
@@ -74,14 +104,18 @@ interface PendingTurn {
   turnId: string;
   startedAt: number;
   endedAt: number;
+  completed: boolean;
   sessionId: string | null;
-  startBaseline: number;
+  startBaseline: number | null;
   newSession: boolean;
   lastValue: number | null;
   superseded: boolean;
   resolved: boolean;
+  cancelled: boolean;
   cancelDelay: (() => void) | null;
   startReady: Promise<StartBaseline>;
+  live: LiveTurn;
+  tail: TurnTail;
 }
 
 interface RefreshedAgent {
@@ -152,6 +186,8 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
   const waiters = new Map<string, Set<() => void>>();
   const sessionDbCache = new Map<string, DatabaseEntry>();
   const rememberedSessions = new Map<string, string>();
+  const tails = new Map<string, TurnTail>();
+  const liveTurns = new Map<string, LiveTurn>();
   const activeDelays = new Set<{ cancel: () => void }>();
   let stopped = false;
 
@@ -162,6 +198,38 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
       const oldest = rememberedSessions.keys().next().value;
       if (oldest === undefined) break;
       rememberedSessions.delete(oldest);
+    }
+  }
+
+  function storeTail(tail: TurnTail): void {
+    const existing = tails.get(tail.agentId);
+    if (existing && existing !== tail) {
+      existing.cancel?.();
+      existing.cancel = null;
+    }
+    tails.delete(tail.agentId);
+    tails.set(tail.agentId, tail);
+    while (tails.size > MAX_REMEMBERED_SESSIONS) {
+      const oldestKey = tails.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = tails.get(oldestKey);
+      tails.delete(oldestKey);
+      oldest?.cancel?.();
+    }
+  }
+
+  function releaseLive(live: LiveTurn): void {
+    if (liveTurns.get(live.key) === live) liveTurns.delete(live.key);
+  }
+
+  /** Register a live turn's session; any other agent on the same session overlaps it. */
+  function registerLiveSession(live: LiveTurn, sessionId: string): void {
+    live.sessionId = sessionId;
+    liveTurns.set(live.key, live);
+    for (const other of liveTurns.values()) {
+      if (other === live || other.agentId === live.agentId || other.sessionId !== sessionId) continue;
+      other.conflicted = true;
+      live.conflicted = true;
     }
   }
 
@@ -352,8 +420,6 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
   function detachPending(pending: PendingTurn): void {
     if (pendingTurns.get(pending.key) === pending) pendingTurns.delete(pending.key);
     if (pendingByAgent.get(pending.agentId) === pending) pendingByAgent.delete(pending.agentId);
-    pending.cancelDelay?.();
-    pending.cancelDelay = null;
   }
 
   function addReading(agentId: string, turnId: string, tokens: number, durationMs: number): void {
@@ -375,19 +441,29 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     }
   }
 
-  function finishPending(pending: PendingTurn, tokens: number, durationMs: number): void {
+  function resolvePendingReading(pending: PendingTurn, tokens: number | null, durationMs: number): void {
     if (pending.resolved) return;
     pending.resolved = true;
     detachPending(pending);
-    if (tokens > 0 && durationMs > 0) addReading(pending.agentId, pending.turnId, tokens, durationMs);
+    if (pending.completed && tokens !== null && tokens > 0 && durationMs > 0) {
+      addReading(pending.agentId, pending.turnId, tokens, durationMs);
+    }
     notifyWaiters(pending.key);
   }
 
+  function finishPending(pending: PendingTurn, tokens: number, durationMs: number, settledValue: number): void {
+    pending.tail.settled = true;
+    pending.tail.settledValue = settledValue;
+    pending.tail.lastValue = settledValue;
+    pending.tail.cancel = null;
+    resolvePendingReading(pending, tokens, durationMs);
+    releaseLive(pending.live);
+  }
+
   function abandonPending(pending: PendingTurn): void {
-    if (pending.resolved) return;
-    pending.resolved = true;
-    detachPending(pending);
-    notifyWaiters(pending.key);
+    pending.tail.cancel = null;
+    resolvePendingReading(pending, null, 0);
+    releaseLive(pending.live);
   }
 
   function snapshot(agentId: string): TurnLedgerTurn[] {
@@ -407,10 +483,18 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
       if (!agent?.id || agent.background || !turnId) return;
       if (!reportsCumulativeUsage(agent.provider)) return;
       const hookAt = now();
-      const previousActive = activeByAgent.get(agent.id);
+      const previousActive = activeByAgent.get(agent.id) ?? null;
+      const previousTailRecord = tails.get(agent.id) ?? null;
+      const previousTail = previousTailRecord ? {
+        sessionId: previousTailRecord.sessionId,
+        startBaseline: previousTailRecord.startBaseline,
+        settled: previousTailRecord.settled,
+        settledValue: previousTailRecord.settledValue,
+      } : null;
       if (previousActive) {
         previousActive.obsolete = true;
         activeTurns.delete(previousActive.key);
+        releaseLive(previousActive.live);
       }
       const previousPending = pendingByAgent.get(agent.id) ?? null;
       if (previousPending && !previousPending.resolved) {
@@ -418,6 +502,10 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
         previousPending.cancelDelay?.();
         previousPending.cancelDelay = null;
         if (pendingByAgent.get(agent.id) === previousPending) pendingByAgent.delete(agent.id);
+      }
+      if (previousTailRecord && previousTailRecord !== previousPending?.tail) {
+        previousTailRecord.cancel?.();
+        previousTailRecord.cancel = null;
       }
       // Read synchronously first with the last known session id: a slow refresh must not
       // let the first model call land in the ledger before the start baseline is read.
@@ -428,10 +516,14 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
         rememberedProbe = { sessionId: rememberedSessionId, probe, readAt: now() };
       }
       const key = keyOf(agent.id, turnId);
+      const live: LiveTurn = { agentId: agent.id, key, sessionId: null, conflicted: false };
+      liveTurns.set(key, live);
       const active: ActiveTurn = {
         key, agentId: agent.id, turnId, startedAt: hookAt,
         startReady: Promise.resolve({ kind: "unknown" }),
         obsolete: false,
+        live,
+        baseline: null,
       };
       activeTurns.set(key, active);
       activeByAgent.set(agent.id, active);
@@ -440,8 +532,10 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
           const info = await refreshAgentInfo(paseo, agent.id);
           if (stopped) {
             if (previousPending) abandonPending(previousPending);
+            releaseLive(live);
             return { kind: "unknown" };
           }
+          if (active.obsolete) return { kind: "unknown" };
           const sessionId = info.sessionId;
           if (!sessionId) {
             if (previousPending) abandonPending(previousPending);
@@ -467,16 +561,61 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
             if (previousPending) abandonPending(previousPending);
             return { kind: "unknown" };
           }
-          const known: StartBaseline = {
-            kind: "known", sessionId, value: baseline.value,
-            newSession: baseline.newSession, durationStartAt,
+          registerLiveSession(live, sessionId);
+          const startValue = baseline.value;
+          let recheckPromise: Promise<{ value: number | null }> | null = null;
+          const recheck = (): Promise<{ value: number | null }> => {
+            if (!recheckPromise) {
+              recheckPromise = (async () => {
+                const delay = createDelay(backToBackRecheckMs);
+                await delay.promise;
+                if (stopped) return { value: null };
+                const again = probeSession(sessionId);
+                if (again.status === "found" && !again.compression) return { value: again.value };
+                if (again.status === "missing") return { value: 0 };
+                return { value: null };
+              })();
+            }
+            return recheckPromise;
           };
+          let trusted = false;
           if (previousPending && !previousPending.resolved) {
             // The new turn's baseline is already handed to this turn; the previous turn
             // resolves in the background from the baseline and a 150 ms re-read.
-            void resolvePreviousNextStart(previousPending, known, sessionId);
+            await resolvePreviousNextStart(previousPending, { sessionId, value: startValue, newSession: baseline.newSession }, recheck);
           }
-          return known;
+          if (live.conflicted) {
+            trusted = false;
+          } else if (previousActive) {
+            // The previous turn never reported its end: this start cannot be proven.
+            trusted = false;
+          } else if (previousTail && previousTail.sessionId === null) {
+            // The previous tail's session and start reading are unknown: nothing proves this start.
+            trusted = false;
+          } else if (previousTail && previousTail.sessionId === sessionId) {
+            if (previousTail.settled) {
+              if (previousTail.settledValue !== null && startValue === previousTail.settledValue) {
+                trusted = true;
+              } else {
+                trusted = (await recheck()).value === startValue;
+              }
+            } else if (previousTail.startBaseline !== null && startValue > previousTail.startBaseline) {
+              trusted = (await recheck()).value === startValue;
+            }
+          } else {
+            trusted = (await recheck()).value === startValue;
+          }
+          if (stopped) {
+            if (previousPending) abandonPending(previousPending);
+            releaseLive(live);
+            return { kind: "unknown" };
+          }
+          const result: StartBaseline = {
+            kind: "known", sessionId, value: startValue,
+            newSession: baseline.newSession, durationStartAt, trusted,
+          };
+          active.baseline = result;
+          return result;
         } catch {
           if (previousPending) abandonPending(previousPending);
           return { kind: "unknown" };
@@ -504,20 +643,42 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
       if (!active || active.agentId !== agent.id) return;
       activeTurns.delete(key);
       if (activeByAgent.get(agent.id) === active) activeByAgent.delete(agent.id);
-      if (outcome.kind !== "completed") {
+      const completed = outcome.kind === "completed";
+      if (!completed) {
         // Failed and canceled turns have no reading; release any RPC waiting on this turn.
         notifyWaiters(key);
-        return;
       }
+      const tail: TurnTail = {
+        agentId: agent.id, sessionId: null, startBaseline: null, lastValue: null,
+        settled: false, settledValue: null, cancel: null,
+      };
       const pending: PendingTurn = {
         key, agentId: agent.id, turnId,
-        startedAt: active.startedAt, endedAt,
-        sessionId: null, startBaseline: 0, newSession: false,
-        lastValue: null, superseded: false, resolved: false, cancelDelay: null,
-        startReady: active.startReady,
+        startedAt: active.startedAt, endedAt, completed,
+        sessionId: null, startBaseline: null, newSession: false,
+        lastValue: null, superseded: false, resolved: false, cancelled: false,
+        cancelDelay: null,
+        startReady: active.startReady, live: active.live, tail,
       };
-      pendingTurns.set(key, pending);
-      pendingByAgent.set(agent.id, pending);
+      if (active.baseline && active.baseline.kind === "known") {
+        const baselineValue = active.baseline.trusted ? active.baseline.value : null;
+        tail.sessionId = active.baseline.sessionId;
+        tail.startBaseline = baselineValue;
+        pending.sessionId = active.baseline.sessionId;
+        pending.startBaseline = baselineValue;
+        pending.newSession = active.baseline.newSession;
+        pending.startedAt = active.baseline.durationStartAt;
+      }
+      storeTail(tail);
+      tail.cancel = () => {
+        pending.cancelled = true;
+        pending.cancelDelay?.();
+        pending.cancelDelay = null;
+      };
+      if (completed) {
+        pendingTurns.set(key, pending);
+        pendingByAgent.set(agent.id, pending);
+      }
       void settleTurn(active, pending, paseo).catch(() => {
         abandonPending(pending);
       });
@@ -529,46 +690,88 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
   async function settleTurn(active: ActiveTurn, pending: PendingTurn, paseo: PaseoApi): Promise<void> {
     const baseline = await active.startReady;
     if (stopped) return;
+    if (baseline.kind === "known") {
+      pending.sessionId = baseline.sessionId;
+      pending.startBaseline = baseline.trusted ? baseline.value : null;
+      pending.newSession = baseline.newSession;
+      pending.startedAt = baseline.durationStartAt;
+      pending.tail.sessionId = baseline.sessionId;
+      pending.tail.startBaseline = pending.startBaseline;
+      registerLiveSession(pending.live, baseline.sessionId);
+    }
     if (pending.superseded) return;
-    if (baseline.kind !== "known") {
+    if (pending.cancelled) {
       abandonPending(pending);
       return;
     }
-    pending.sessionId = baseline.sessionId;
-    pending.startBaseline = baseline.value;
-    pending.newSession = baseline.newSession;
-    pending.startedAt = baseline.durationStartAt;
     const endInfo = await refreshAgentInfo(paseo, pending.agentId);
     if (stopped) return;
     if (pending.superseded) return;
-    const endSessionId = endInfo.sessionId;
-    if (endSessionId) rememberSession(pending.agentId, endSessionId);
-    if (!endSessionId || endSessionId !== baseline.sessionId) {
+    if (pending.cancelled) {
       abandonPending(pending);
       return;
     }
+    const endSessionId = endInfo.sessionId;
+    if (endSessionId) rememberSession(pending.agentId, endSessionId);
+    if (baseline.kind === "known") {
+      if (!endSessionId || endSessionId !== baseline.sessionId) {
+        abandonPending(pending);
+        return;
+      }
+    } else if (endSessionId) {
+      pending.sessionId = endSessionId;
+      pending.tail.sessionId = endSessionId;
+      registerLiveSession(pending.live, endSessionId);
+    }
+    if (!pending.sessionId) {
+      abandonPending(pending);
+      return;
+    }
+    const yieldsReading = pending.completed && pending.startBaseline !== null && !pending.live.conflicted;
+    if (pending.completed && !yieldsReading) resolvePendingReading(pending, null, 0);
     let previousValue: number | null = null;
     for (;;) {
       if (stopped) return;
       if (pending.superseded) return;
-      const probe = probeSession(endSessionId);
-      if (probe.status === "missing" && pending.newSession) {
+      if (pending.cancelled) {
+        abandonPending(pending);
+        return;
+      }
+      let sawFound = false;
+      let stable = false;
+      const probe = probeSession(pending.sessionId);
+      if (probe.status === "missing" && pending.completed && pending.newSession) {
         // A new conversation's row may not have been written yet; wait for it.
         previousValue = null;
       } else if (probe.status !== "found" || probe.compression) {
         abandonPending(pending);
         return;
       } else {
+        sawFound = true;
         const value = probe.value;
+        stable = previousValue !== null && value === previousValue;
         pending.lastValue = value;
-        if (previousValue !== null && value === previousValue && value > baseline.value) {
-          finishPending(pending, value - baseline.value, pending.endedAt - pending.startedAt);
+        pending.tail.lastValue = value;
+        const aboveStart = pending.startBaseline !== null && value > pending.startBaseline;
+        if (stable && aboveStart) {
+          pending.tail.settled = true;
+          pending.tail.settledValue = value;
+          if (yieldsReading && !pending.live.conflicted) {
+            finishPending(pending, value - pending.startBaseline!, pending.endedAt - pending.startedAt, value);
+          } else {
+            abandonPending(pending);
+          }
           return;
         }
         previousValue = value;
       }
       const elapsed = now() - pending.endedAt;
       if (elapsed >= settleMaxWaitMs) {
+        if (sawFound && stable) {
+          // The window ran out with the reading unchanged: the turn really wrote nothing.
+          pending.tail.settled = true;
+          pending.tail.settledValue = pending.lastValue;
+        }
         abandonPending(pending);
         return;
       }
@@ -581,12 +784,14 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
   }
 
   /**
-   * The next turn started before the previous end settled. Its start baseline is already
-   * in use for the new turn; the previous turn finishes only when a re-read 150 ms later
-   * equals that baseline, is the same session and is above the previous start baseline.
+   * The next turn started before the previous end settled. The previous turn finishes only
+   * when the next start baseline (or a re-read 150 ms later) equals its last value, is the
+   * same session and is above the previous start baseline; otherwise it stays empty.
    */
   async function resolvePreviousNextStart(
-    previous: PendingTurn, first: StartBaseline, newSessionId: string,
+    previous: PendingTurn,
+    next: { sessionId: string; value: number; newSession: boolean },
+    recheck: () => Promise<{ value: number | null }>,
   ): Promise<void> {
     try {
       if (previous.resolved) return;
@@ -598,36 +803,34 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
           return;
         }
         previous.sessionId = prevBaseline.sessionId;
-        previous.startBaseline = prevBaseline.value;
+        previous.startBaseline = prevBaseline.trusted ? prevBaseline.value : null;
         previous.newSession = prevBaseline.newSession;
         previous.startedAt = prevBaseline.durationStartAt;
+        previous.tail.sessionId = prevBaseline.sessionId;
+        previous.tail.startBaseline = previous.startBaseline;
       }
-      if (first.kind !== "known") {
+      if (previous.sessionId === null || previous.startBaseline === null || previous.live.conflicted) {
         abandonPending(previous);
         return;
       }
-      const firstValue = first.value;
-      const sameSession = previous.sessionId === newSessionId;
-      if (!stopped && sameSession && previous.lastValue !== null && firstValue === previous.lastValue
-        && firstValue > previous.startBaseline) {
-        finishPending(previous, firstValue - previous.startBaseline,
-          previous.endedAt - previous.startedAt);
+      const value = next.value;
+      const sameSession = previous.sessionId === next.sessionId;
+      if (!stopped && sameSession && previous.lastValue !== null && value === previous.lastValue
+        && value > previous.startBaseline) {
+        finishPending(previous, value - previous.startBaseline,
+          previous.endedAt - previous.startedAt, value);
         return;
       }
-      if (stopped || !sameSession || first.newSession) {
+      if (stopped || !sameSession || next.newSession) {
         abandonPending(previous);
         return;
       }
-      const delay = createDelay(backToBackRecheckMs);
-      previous.cancelDelay = delay.cancel;
-      await delay.promise;
-      previous.cancelDelay = null;
+      const again = await recheck();
       if (stopped || previous.resolved) return;
-      const probe = probeSession(previous.sessionId!);
-      if (probe.status === "found" && !probe.compression && probe.value === firstValue
-        && probe.value > previous.startBaseline) {
-        finishPending(previous, probe.value - previous.startBaseline,
-          previous.endedAt - previous.startedAt);
+      if (!previous.live.conflicted && again.value !== null && again.value === value
+        && value > previous.startBaseline) {
+        finishPending(previous, value - previous.startBaseline,
+          previous.endedAt - previous.startedAt, value);
       } else {
         abandonPending(previous);
       }
@@ -661,6 +864,12 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     pendingByAgent.clear();
     activeTurns.clear();
     activeByAgent.clear();
+    for (const tail of tails.values()) {
+      tail.cancel?.();
+      tail.cancel = null;
+    }
+    tails.clear();
+    liveTurns.clear();
     sessionDbCache.clear();
     rememberedSessions.clear();
     readings.clear();
@@ -678,6 +887,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     /** Test hooks. */
     pendingDelaysForTests: () => activeDelays.size,
     pendingWaitersForTests: () => waiters.size + pendingTurns.size,
+    tailStateForTests: () => ({ tails: tails.size, liveTurns: liveTurns.size }),
   };
 }
 
