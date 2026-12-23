@@ -47,6 +47,8 @@ const LINE_ATTRIBUTE = "data-web-reply-tps";
 const ROW_SELECTOR = "[data-history-row-id]";
 const CHAT_SELECTOR = '[data-testid="agent-chat-scroll"]';
 const RENDER_THROTTLE_MS = 150;
+/** Cap on remembered earlier-reply message ids; the oldest entries are dropped first. */
+const LATER_REPLY_MEMORY_LIMIT = 500;
 
 export interface ReplyRowInfo {
   id: string;
@@ -910,6 +912,12 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
   const rootResizeObservers = new Map<Element, ResizeObserver>();
   const rootSizes = new Map<Element, { width: number; height: number }>();
   const rootStates = new Map<Element, RootState>();
+  // Message ids of earlier replies seen with a later reply in the same turn. The virtual
+  // list only mounts the visible slice of the history, so a later reply scrolling out must
+  // not turn an earlier reply back into the group's last one. Keyed by message id so the
+  // mark survives the earlier reply's own row being unmounted and rebuilt; the value is the
+  // chat root it was seen in. Entries go away with that root, on stop, and past the cap.
+  const laterReplyMessages = new Map<string, Element>();
 
   const clearWaitTimer = (line: MountedLine): void => {
     if (line.waitTimer !== null) {
@@ -1114,6 +1122,9 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       try { observer.disconnect(); } catch { /* already gone */ }
       rootObservers.delete(root);
       rootStates.delete(root);
+      for (const [messageId, ownerRoot] of [...laterReplyMessages]) {
+        if (ownerRoot === root) laterReplyMessages.delete(messageId);
+      }
       const resizeObserver = rootResizeObservers.get(root);
       if (resizeObserver) {
         try { resizeObserver.disconnect(); } catch { /* already gone */ }
@@ -1187,6 +1198,13 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         ))) {
           const element = byId.get(picked.row.id);
           if (!element) continue;
+          if (picked.hasLaterReply && picked.row.messageId) {
+            laterReplyMessages.set(picked.row.messageId, root);
+            if (laterReplyMessages.size > LATER_REPLY_MEMORY_LIMIT) {
+              const oldest: string | undefined = laterReplyMessages.keys().next().value;
+              if (oldest !== undefined) laterReplyMessages.delete(oldest);
+            }
+          }
           const footer = element.querySelector(FOOTER_SELECTOR);
           const foundTurnFooter = footer ? findTurnFooterForRow(element, root) : null;
           wanted.set(picked.row.id, {
@@ -1197,7 +1215,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
             reading: picked.reading,
             rootState,
             rootHasFooter,
-            hasLaterReply: picked.hasLaterReply,
+            hasLaterReply: picked.hasLaterReply || (!!picked.row.messageId && laterReplyMessages.has(picked.row.messageId)),
           });
         }
       }
@@ -1314,6 +1332,8 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         applyReplyLineMountStyles(line.element, "toolbar", { toolbarLeftPx: left, toolbarTopPx: top, maxWidthPx: layout.maxWidth });
         continue;
       }
+      // Only the group's last reply can confirm the root footerless: an earlier reply's
+      // inline fallback says nothing about whether the root shows a footer.
       if (!hasLaterReply) rootState.confirmedAbsent = true;
       line.turnFooter = null;
       setWaitTimer(line, null);
@@ -1383,5 +1403,6 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     stopStore();
     clearLines();
     rowCache.clear();
+    laterReplyMessages.clear();
   };
 }
