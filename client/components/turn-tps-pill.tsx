@@ -17,7 +17,8 @@ import { TurnDetailsPanel } from "./turn-details-panel";
  * conversation without an answer card shows it too. The host puts this slot above the
  * composer, outside the chat timeline row stack. The reading is the same one the answer
  * card and the "This turn" panel show, restored across a reload from the plugin's own
- * saved copy. With no reading the item draws nothing.
+ * saved copy. With no reading the line is not drawn; a panel already open stays on screen
+ * for the turn it was opened on until the reader closes it or switches conversation.
  *
  * The line is a button: a mouse click, a touch, or Tab then Enter or Space opens the
  * same read-only turn panel the answer card uses, with "Your last message" on top when
@@ -51,13 +52,16 @@ export function TurnTpsPill({ agentId, theme }: PluginComposerPillItemProps) {
   useEffect(() => () => {
     if (focusTimer.current !== null) { clearTimeout(focusTimer.current); focusTimer.current = null; }
   }, []);
-  if (!reading) return null;
+  if (!reading && !panelOpen) return null;
   const fontSize = theme.fontSize?.sm ?? 12;
-  const pillLabel = t("answerCard.turnDetails.lastTurnTps", {
-    tokens: formatTokenCount(reading.tokens),
-    tps: reading.tokensPerSecond,
-  });
+  const pillLabel = reading
+    ? t("answerCard.turnDetails.lastTurnTps", {
+        tokens: formatTokenCount(reading.tokens),
+        tps: reading.tokensPerSecond,
+      })
+    : "";
   const openPanel = () => {
+    if (!reading) return;
     if (focusTimer.current !== null) { clearTimeout(focusTimer.current); focusTimer.current = null; }
     setOpened({ agentId, at: reading.at });
   };
@@ -77,7 +81,8 @@ export function TurnTpsPill({ agentId, theme }: PluginComposerPillItemProps) {
       node.focus({ preventScroll: true });
     }, 0);
   };
-  // A web button needs its own keyboard activation: Enter and Space open the panel once.
+  // Keyboard activation stays here: Pressable's own key handler has no composing check,
+  // so Enter and Space must stay ignored while an input method is composing.
   const onKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     if (event.key !== "Enter" && event.key !== " ") return;
     if (event.nativeEvent?.isComposing) return;
@@ -100,7 +105,7 @@ export function TurnTpsPill({ agentId, theme }: PluginComposerPillItemProps) {
     statusDanger: colors.statusDanger ?? colors.foregroundMuted,
   }, preferences);
   return <>
-    <Pressable
+    {reading ? <Pressable
       ref={(node: View | null) => { entry.current = node as unknown as HTMLElement | null; }}
       testID="turn-tps-pill"
       accessibilityRole="button"
@@ -135,7 +140,7 @@ export function TurnTpsPill({ agentId, theme }: PluginComposerPillItemProps) {
       >
         {pillLabel}
       </Text>
-    </Pressable>
+    </Pressable> : null}
     {panelOpen ? <TurnDetailsPanel
       open
       onOpenChange={open => { if (!open) closePanel(); }}

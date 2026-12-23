@@ -75,6 +75,22 @@ function seedTurn(contexts, options = {}) {
   contexts.attachTurnTps(agentId, options.at ?? 20, options.tps ?? { tokens: 1600, tokensPerSecond: 425 });
 }
 
+// Makes the latest reading for one conversation appear empty while the component stays
+// mounted. The hook still runs so the render has the same hook sequence; only its result
+// is replaced with null.
+function latestReadingControl(contexts, agentId = null) {
+  const original = contexts.useLatestTurnTps;
+  let hidden = false;
+  contexts.useLatestTurnTps = id => {
+    const reading = original(id);
+    return hidden && (agentId === null || id === agentId) ? null : reading;
+  };
+  return {
+    hide() { hidden = true; },
+    show() { hidden = false; },
+  };
+}
+
 function cardFixture(t, options = {}) {
   const h = createToolHarness(options.platform ?? "ios", {
     width: options.width ?? 390,
@@ -552,4 +568,120 @@ test("the answer card panel output is unchanged after moving the shared componen
     { testID: "option-turn-copy", type: "Pressable", text: null, style: { alignSelf: "flex-start", borderWidth: 1, borderColor: "#888888", borderRadius: 8 } },
   ]);
   assert.equal(f.h.text(f.one("option-turn-copy", opened)), "Copy summary");
+});
+
+test("a reading going away keeps the open panel and returning does not switch its turn", t => {
+  const f = pillFixture(t);
+  seedTurn(f.contexts);
+  const reading = latestReadingControl(f.contexts);
+  let tree = f.press("turn-tps-pill");
+  assert.equal(f.h.text(f.one("option-turn-tps", tree)), "1,600 tokens this turn · ~425 tokens/s");
+  assert.equal(f.h.text(f.one("option-turn-file-0", tree)), "client/answer-queue.ts +2 −1");
+  assert.equal(f.h.text(f.one("option-turn-asked", tree)), "Your last message: Ship the parser change");
+
+  reading.hide();
+  tree = f.draw();
+  assert.equal(f.one("turn-tps-pill", tree), undefined, "the line drew without a reading");
+  assert.ok(f.one("option-turn-details", tree), "the open panel disappeared with the reading");
+  assert.equal(f.h.text(f.one("option-turn-tps", tree)), "1,600 tokens this turn · ~425 tokens/s");
+  assert.equal(f.h.text(f.one("option-turn-file-0", tree)), "client/answer-queue.ts +2 −1");
+  assert.equal(f.h.text(f.one("option-turn-asked", tree)), "Your last message: Ship the parser change");
+
+  const secondTurn = [
+    ...baseEntries,
+    { at: 30, type: "user_message", text: "Second task" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/b.ts" } },
+    { at: 40, type: "assistant_message", text: questions },
+  ];
+  f.contexts.publishCardContexts("a", f.contexts.buildCardContexts(secondTurn));
+  f.contexts.attachTurnTps("a", 40, { tokens: 700, tokensPerSecond: 10 });
+  tree = f.draw();
+  assert.equal(f.one("turn-tps-pill", tree), undefined, "the line drew without a reading");
+  assert.equal(f.h.text(f.one("option-turn-tps", tree)), "1,600 tokens this turn · ~425 tokens/s");
+  assert.equal(f.h.text(f.one("option-turn-file-0", tree)), "client/answer-queue.ts +2 −1");
+  assert.equal(f.one("option-turn-file-2", tree), undefined, "the newer turn's file appeared in the open panel");
+
+  reading.show();
+  tree = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "Last turn 700 tokens · ~10 tokens/s");
+  assert.equal(f.h.text(f.one("option-turn-tps", tree)), "1,600 tokens this turn · ~425 tokens/s");
+  assert.equal(f.h.text(f.one("option-turn-file-0", tree)), "client/answer-queue.ts +2 −1");
+  assert.equal(f.h.text(f.one("option-turn-asked", tree)), "Your last message: Ship the parser change");
+  assert.equal(f.one("option-turn-file-2", tree), undefined, "the panel switched to the newer turn");
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "option-turn-details").length, 1, "the panel opened twice");
+  assert.equal(f.h.nodes(tree, node => node.type === "SDK.Modal").length, 1, "a second modal opened");
+  assert.equal(f.one("turn-tps-pill", tree).props.accessibilityState.expanded, true);
+});
+
+test("closing a panel with no reading does not move focus and stays closed when the reading returns", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = pillFixture(t);
+  seedTurn(f.contexts);
+  const reading = latestReadingControl(f.contexts);
+  let tree = f.draw();
+  const pill = f.one("turn-tps-pill", tree);
+  const focused = [];
+  pill.props.ref({
+    isConnected: true,
+    hidden: false,
+    getClientRects: () => [{}],
+    focus: options => focused.push(options),
+  });
+  tree = f.press("turn-tps-pill", tree);
+  assert.ok(f.one("option-turn-details", tree), "the panel did not open");
+  reading.hide();
+  tree = f.draw();
+  assert.ok(f.one("option-turn-details", tree), "the open panel disappeared with the reading");
+  pill.props.ref(null);
+  const modal = f.h.nodes(tree, node => node.type === "SDK.Modal")[0];
+  assert.ok(modal, "the panel modal is missing");
+  assert.doesNotThrow(() => modal.props.onOpenChange(false));
+  tree = f.draw();
+  assert.equal(f.one("option-turn-details", tree), undefined, "the panel stayed open after closing");
+  assert.doesNotThrow(() => t.mock.timers.tick(0));
+  assert.deepEqual(focused, [], "focus moved to a missing line");
+  reading.show();
+  tree = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "Last turn 1,600 tokens · ~425 tokens/s");
+  assert.equal(f.one("option-turn-details", tree), undefined, "the panel reopened when the reading returned");
+  assert.equal(f.one("turn-tps-pill", tree).props.accessibilityState.expanded, false);
+});
+
+test("no reading and no open panel draws nothing", t => {
+  const f = pillFixture(t);
+  seedTurn(f.contexts);
+  const reading = latestReadingControl(f.contexts);
+  reading.hide();
+  const tree = f.draw();
+  assert.equal(tree, null, "something drew with no reading and no open panel");
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "turn-tps-pill" || node.props.testID === "option-turn-details").length, 0);
+  reading.show();
+  assert.ok(f.one("turn-tps-pill", f.draw()), "the line did not come back");
+});
+
+test("switching conversations still closes a panel kept without a reading", t => {
+  const f = pillFixture(t);
+  seedTurn(f.contexts);
+  seedTurn(f.contexts, {
+    agentId: "b", at: 40, tps: { tokens: 700, tokensPerSecond: 10 },
+    entries: [
+      { at: 30, type: "user_message", text: "Other chat" },
+      { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/b.ts" } },
+      { at: 40, type: "assistant_message", text: questions },
+    ],
+  });
+  const reading = latestReadingControl(f.contexts, "a");
+  let tree = f.press("turn-tps-pill");
+  assert.ok(f.one("option-turn-details", tree), "the panel did not open");
+  reading.hide();
+  tree = f.draw();
+  assert.ok(f.one("option-turn-details", tree), "the open panel disappeared with the reading");
+  tree = f.draw(pillProps("b"));
+  assert.equal(f.one("option-turn-details", tree), undefined, "the panel stayed open across a conversation switch");
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "Last turn 700 tokens · ~10 tokens/s");
+  assert.equal(f.one("turn-tps-pill", tree).props.accessibilityState.expanded, false);
+  reading.show();
+  tree = f.draw(pillProps("a"));
+  assert.equal(f.one("option-turn-details", tree), undefined, "the panel reopened on returning");
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "Last turn 1,600 tokens · ~425 tokens/s");
 });
