@@ -25,23 +25,7 @@ export interface TurnTps {
   tokensPerSecond: number;
 }
 
-/**
- * Whether a provider's `usage.outputTokens` is a session-cumulative counter instead of the
- * turn's own count. Hermes accumulates `session_completion_tokens` across turns of one ACP
- * session, so its turn count must be differenced from the previous turn's total; per-turn
- * providers (Claude, Codex, OpenCode, ...) must keep using the reported value unchanged.
- *
- * Single decision point for that rule. Only Hermes is proven cumulative. Other ACP-family
- * providers (copilot, cursor, kimi, ...) are unverified: differencing a per-turn count would
- * corrupt it, so they keep the per-turn path. `provider` is the id the client sees on stream
- * events and in the agent snapshot (custom Hermes entries look like `hermes-*`); a
- * custom provider's `extends: acp` configuration is not part of the client payload. Adjust
- * this predicate when the rule is finalized.
- */
-export function reportsCumulativeUsage(provider: string | null | undefined): boolean {
-  if (typeof provider !== "string") return false;
-  return provider.trim().toLowerCase().startsWith("hermes");
-}
+export { reportsCumulativeUsage } from "../shared/turn-tps";
 
 /** The reading for one completed turn, or null when the numbers cannot prove a speed. */
 export function computeTurnTps(input: {

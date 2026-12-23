@@ -112,7 +112,7 @@ const OPEN_TIMEOUT_MS = 250;
 const DAY_WINDOW_BEFORE_MS = 24 * 60 * 60 * 1000;
 const DAY_WINDOW_AFTER_MS = 48 * 60 * 60 * 1000;
 
-interface DatabaseEntry {
+export interface DatabaseEntry {
   path: string;
   /** Named relative to the Hermes root so no home directory crosses the plugin boundary. */
   label: string;
@@ -432,7 +432,7 @@ function readHistory(options: HistoryReaderOptions, scope?: DayScope): HistoryRe
   };
 }
 
-function discoverDatabases(root: string): DatabaseEntry[] {
+export function discoverDatabases(root: string): DatabaseEntry[] {
   const found: DatabaseEntry[] = [];
   const rootDatabase = join(root, "state.db");
   if (existsSync(rootDatabase)) found.push({ path: rootDatabase, label: "state.db" });
@@ -451,7 +451,7 @@ function discoverDatabases(root: string): DatabaseEntry[] {
   return found;
 }
 
-type SqliteModule = typeof import("node:sqlite");
+export type SqliteModule = typeof import("node:sqlite");
 
 /**
  * `node:sqlite`, loaded on first use rather than imported, so a host whose Node has no
@@ -517,7 +517,7 @@ function openDatabase(entry: DatabaseEntry): OpenDatabase | null {
  * them, so the plain path is used and SQLite reads them. `pathToFileURL` escapes spaces, `#`
  * and `?`, so only the query string is read as URI parameters.
  */
-function openTarget(path: string): string | URL {
+export function openTarget(path: string): string | URL {
   if (!isWalStore(path)) return path;
   if (existsSync(`${path}-wal`) || existsSync(`${path}-shm`) || existsSync(`${path}-journal`)) return path;
   const url = pathToFileURL(path);
@@ -570,7 +570,7 @@ function isWalStore(path: string): boolean {
  * retry is limited to that error shape. Any other failure, or an error that cannot be
  * classified, stays a skip.
  */
-function openReadOnlyDatabase(
+export function openReadOnlyDatabase(
   sqlite: SqliteModule, path: string, target: string | URL,
 ): DatabaseSync {
   try {

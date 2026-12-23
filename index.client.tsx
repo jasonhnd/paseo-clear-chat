@@ -9,7 +9,7 @@ import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnosti
 import { ClearChatSettingsPage } from "./client/settings-page";
 import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome, composerQueueAgent, noteComposerAnswerStatus } from "./client/option-session";
 import { canQueueAnswer, checkAnswerQueueSupport, subscribeAnswerQueueSupport } from "./client/host-answer-queue";
-import { startAnswerFeed } from "./client/answer-feed";
+import { startAnswerFeed, setTurnLedgerRpc } from "./client/answer-feed";
 import { registerMyMessagesScreen } from "./client/my-messages-screen-registration";
 import { registerUnansweredBadges } from "./client/components/unanswered-badges";
 import { activeUnansweredBadgeSnapshot, activeUnansweredBadgeStore, subscribeUnansweredBadgeStore } from "./client/unanswered-badges";
@@ -156,6 +156,9 @@ function registerClient(client: PluginClientContext) {
   // as unavailable on the first call; the card then draws without the line.
   setLastDecisionReader(input => client.rpc(decisionRecallRpc, input));
   setDecisionsForAgentReader(input => client.rpc(decisionsForAgentRpc, input));
+  // Hermes per-turn readings are read from the server's session-ledger store; every feed
+  // shares this one RPC caller so a page opened after a turn can still backfill it.
+  setTurnLedgerRpc((contract, input) => client.rpc(contract, input));
   // A connected client seeds a missing notification language with its own interface
   // language; a stored value is never overwritten here (rule 6). The seed waits for the
   // first settings read so it sees the stored value it must not replace, and a failed read
@@ -297,6 +300,7 @@ function registerClient(client: PluginClientContext) {
       setLastDecisionReader(null);
     }
     setDecisionsForAgentReader(null);
+    setTurnLedgerRpc(null);
     try {
       await stopMyMessagesScreen();
     } finally {
