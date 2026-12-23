@@ -1493,3 +1493,216 @@ test("the last reply of a group waits for a late footer instead of drawing inlin
   assert.equal(line.style.position, "absolute");
   assert.equal(line.getAttribute("data-web-reply-tps"), "r1");
 });
+
+test("an earlier reply keeps its line when the later reply scrolls out while another group's footer stays on screen", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u0");
+  const oldRow = rig.addReplyRow("r0", "m0");
+  rig.addFooter(oldRow);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const row2 = rig.addReplyRow("r2", "m2-bg");
+  rig.addFooter(row2);
+  env.contexts.noteAssistantMessageTimes("agent-bg", [{ messageId: "m1", at: 1000 }, { messageId: "m2-bg", at: 2000 }]);
+  env.contexts.attachTurnTps("agent-bg", 1000, { tokens: 400, tokensPerSecond: 120 });
+  env.start();
+  await sleepMs(800);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  const before = lines()[0];
+  assert.equal(before.parentElement, row1);
+  assert.equal(before.style.position, "static");
+  row2.remove();
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [], removedNodes: [row2] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 1, "the earlier reply keeps its line while the later reply is off screen");
+  assert.equal(lines()[0], before, "the mounted line is never rebuilt");
+  assert.equal(lines()[0].parentElement, row1);
+  assert.equal(lines()[0].style.position, "static");
+  await sleepMs(1000);
+  assert.equal(lines().length, 1);
+  assert.equal(lines()[0], before);
+  assert.equal(lines()[0].parentElement, row1);
+  assert.equal(lines()[0].style.position, "static");
+});
+
+test("an earlier reply keeps its line when the later reply scrolls out on a page without another footer, and the root is not confirmed footerless", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const row2 = rig.addReplyRow("r2", "m2-bg");
+  rig.addFooter(row2);
+  env.contexts.noteAssistantMessageTimes("agent-bg", [
+    { messageId: "m1", at: 1000 },
+    { messageId: "m2-bg", at: 2000 },
+    { messageId: "m3-late", at: 3000 },
+  ]);
+  env.contexts.attachTurnTps("agent-bg", 1000, { tokens: 400, tokensPerSecond: 120 });
+  env.contexts.attachTurnTps("agent-bg", 3000, { tokens: 500, tokensPerSecond: 100 });
+  env.start();
+  await sleepMs(800);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  const before = lines()[0];
+  assert.equal(before.parentElement, row1);
+  assert.equal(before.style.position, "static");
+  row2.remove();
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [], removedNodes: [row2] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 1, "no blank stretch when the only footer scrolls out with the later reply");
+  assert.equal(lines()[0], before);
+  assert.equal(lines()[0].parentElement, row1);
+  await sleepMs(800);
+  assert.equal(lines().length, 1);
+  assert.equal(lines()[0], before, "the line is not pulled out and redrawn after the footer wait");
+  assert.equal(lines()[0].parentElement, row1);
+  assert.equal(lines()[0].style.position, "static");
+  // A new last reply mounts before its footer does. The earlier reply's inline line must
+  // not have confirmed the root footerless, or this reply would draw inline at once.
+  const user2 = rig.addUserRow("u2");
+  const row3 = rig.addReplyRow("r3", "m3-late");
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [user2, row3], removedNodes: [] }]);
+  await sleepMs(300);
+  assert.equal(row3.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 0, "the last reply still waits for its footer");
+  assert.equal(lines().length, 1);
+  assert.equal(lines()[0], before);
+  assert.equal(lines()[0].parentElement, row1);
+  const footer = rig.addFooter(row3);
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [footer.toolbar, footer.turnFooter], removedNodes: [] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 2);
+  const byAttr = name => lines().find(line => line.getAttribute("data-web-reply-tps") === name);
+  assert.equal(byAttr("r1").parentElement, row1);
+  assert.equal(byAttr("r1").style.position, "static");
+  assert.equal(byAttr("r3").parentElement, footer.container);
+  assert.equal(byAttr("r3").style.position, "absolute");
+});
+
+test("an earlier reply keeps its earlier mark when its own row scrolls out and back while the later reply is unmounted", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u0");
+  const oldRow = rig.addReplyRow("r0", "m0");
+  rig.addFooter(oldRow);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const row2 = rig.addReplyRow("r2", "m2-bg");
+  rig.addFooter(row2);
+  env.contexts.noteAssistantMessageTimes("agent-bg", [{ messageId: "m1", at: 1000 }, { messageId: "m2-bg", at: 2000 }]);
+  env.contexts.attachTurnTps("agent-bg", 1000, { tokens: 400, tokensPerSecond: 120 });
+  env.start();
+  await sleepMs(800);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  assert.equal(lines()[0].parentElement, row1);
+  row2.remove();
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [], removedNodes: [row2] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 1);
+  // The earlier reply itself scrolls out of the virtual list.
+  row1.remove();
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [], removedNodes: [row1] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 0);
+  // It scrolls back in while the later reply is still unmounted. Another group's footer
+  // stays on screen, so losing the mark would wait for a footer that never comes.
+  const remounted = rig.addReplyRow("r1", "m1");
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [remounted], removedNodes: [] }]);
+  await sleepMs(900);
+  assert.equal(lines().length, 1, "the remounted earlier reply still draws under its own body");
+  assert.equal(lines()[0].parentElement, remounted);
+  assert.equal(lines()[0].style.position, "static");
+  assert.equal(lines()[0].getAttribute("data-web-reply-tps"), "r1");
+  assert.equal(lines()[0].textContent, "本轮 400 token · 约 120 token/秒");
+});
+
+test("the earlier reply's line stays mounted when the later reply scrolls back in", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u0");
+  const oldRow = rig.addReplyRow("r0", "m0");
+  rig.addFooter(oldRow);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const row2 = rig.addReplyRow("r2", "m2");
+  const footer = rig.addFooter(row2);
+  env.contexts.noteAssistantMessageTimes("agent-bg", [{ messageId: "m1", at: 1000 }, { messageId: "m2", at: 2000 }]);
+  env.contexts.attachTurnTps("agent-bg", 1000, { tokens: 400, tokensPerSecond: 120 });
+  env.contexts.attachTurnTps("agent-bg", 2000, { tokens: 1600, tokensPerSecond: 425 });
+  env.start();
+  await sleepMs(800);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  const byAttr = name => lines().find(line => line.getAttribute("data-web-reply-tps") === name);
+  assert.equal(lines().length, 2);
+  const before = byAttr("r1");
+  assert.equal(before.parentElement, row1);
+  assert.equal(before.style.position, "static");
+  row2.remove();
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [], removedNodes: [row2] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 1);
+  assert.equal(byAttr("r1"), before);
+  assert.equal(row1.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 1);
+  rig.root.appendChild(row2);
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [row2], removedNodes: [] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 2);
+  assert.equal(byAttr("r1"), before, "the earlier line is the same node, not a redrawn replacement");
+  assert.equal(row1.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 1, "only one line under the earlier reply");
+  assert.equal(byAttr("r1").parentElement, row1);
+  assert.equal(byAttr("r1").style.position, "static");
+  assert.equal(byAttr("r2").parentElement, footer.container);
+  assert.equal(byAttr("r2").style.position, "absolute");
+});
+
+test("an earlier reply stays under its own body after a new user message starts another group", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  rig.addUserRow("u1");
+  const row1 = rig.addReplyRow("r1", "m1");
+  const row2 = rig.addReplyRow("r2", "m2");
+  const footer2 = rig.addFooter(row2);
+  env.contexts.noteAssistantMessageTimes("agent-bg", [
+    { messageId: "m1", at: 1000 },
+    { messageId: "m2", at: 2000 },
+    { messageId: "m3", at: 3000 },
+  ]);
+  env.contexts.attachTurnTps("agent-bg", 1000, { tokens: 400, tokensPerSecond: 120 });
+  env.contexts.attachTurnTps("agent-bg", 2000, { tokens: 1600, tokensPerSecond: 425 });
+  env.contexts.attachTurnTps("agent-bg", 3000, { tokens: 500, tokensPerSecond: 100 });
+  env.start();
+  await sleepMs(800);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  const byAttr = name => lines().find(line => line.getAttribute("data-web-reply-tps") === name);
+  assert.equal(lines().length, 2);
+  const before = byAttr("r1");
+  assert.equal(before.parentElement, row1);
+  assert.equal(before.style.position, "static");
+  // A new user message starts another group with its own reply and footer.
+  const user2 = rig.addUserRow("u2");
+  const row3 = rig.addReplyRow("r3", "m3");
+  const footer3 = rig.addFooter(row3);
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [user2, row3], removedNodes: [] }]);
+  await sleepMs(300);
+  assert.equal(lines().length, 3);
+  assert.equal(byAttr("r1"), before);
+  assert.equal(byAttr("r1").parentElement, row1, "the earlier reply stays under its own body");
+  assert.equal(byAttr("r1").style.position, "static");
+  assert.equal(row1.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 1);
+  assert.equal(byAttr("r2").parentElement, footer2.container);
+  assert.equal(byAttr("r2").style.position, "absolute");
+  assert.equal(byAttr("r3").parentElement, footer3.container);
+  assert.equal(byAttr("r3").style.position, "absolute");
+  // The later reply of the earlier group scrolls out: the earlier reply still stays put.
+  row2.remove();
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [], removedNodes: [row2] }]);
+  await sleepMs(250);
+  assert.equal(lines().length, 2);
+  assert.equal(byAttr("r1"), before);
+  assert.equal(byAttr("r1").parentElement, row1);
+  assert.equal(byAttr("r1").style.position, "static");
+  assert.equal(row1.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 1);
+  assert.equal(byAttr("r3").parentElement, footer3.container);
+});
