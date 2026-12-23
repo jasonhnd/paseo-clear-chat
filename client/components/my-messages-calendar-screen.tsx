@@ -72,6 +72,8 @@ type CalendarProps = PluginScreenProps & {
 type CalendarView = "month" | "year";
 
 const LEGEND_SIZE = 12;
+/** The wide left column's one scroll pane: the calendar, its legend and the month summary. */
+const LEFT_SCROLL_TEST_ID = "my-messages-calendar-left-scroll";
 
 export function MyMessagesCalendarScreen({
   theme, layout, host, navigation, composerHost, openAnswerQueue, openApprovalSettings,
@@ -582,8 +584,10 @@ export function MyMessagesCalendarScreen({
     && listRows.length === 0 && countOnly === 0
     && !incomplete && scopedUnavailable === 0 && !ambiguityHere;
 
-  // The calendar, its legend and expansion control travel together; the panels below
-  // are per layout so the wide screen can keep only the panel scrolling.
+  // The calendar, its legend, the month summary and expansion control travel together;
+  // the panels below are per layout so the wide screen keeps one left pane scrolling while
+  // the day list scrolls on its own. An open card outside that pane's visible box moves it.
+  const tooltipScrollerTestID = layout.platform === "web" && !layout.compact ? LEFT_SCROLL_TEST_ID : undefined;
   const calendarBlock = (
     <>
       {daysFailed ? (
@@ -611,6 +615,7 @@ export function MyMessagesCalendarScreen({
           onEnterMonth={enterMonth}
           onToday={() => goToday(true)}
           today={today}
+          tooltipScrollerTestID={tooltipScrollerTestID}
         />
       ) : layout.compact && !expanded ? (
         <View testID="my-messages-calendar-week" style={{ gap: 4, zIndex: weekTooltipOpen ? 1 : undefined }}>
@@ -660,6 +665,7 @@ export function MyMessagesCalendarScreen({
           onSelect={selectDay}
           onMonthChange={showMonth}
           onToday={goToday}
+          tooltipScrollerTestID={tooltipScrollerTestID}
         />
       )}
       <View testID="my-messages-calendar-legend" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
@@ -1103,14 +1109,14 @@ export function MyMessagesCalendarScreen({
           </ScrollView>
         ) : (
           <>
-            <View style={{ width: 320, gap: 6, alignSelf: "stretch", minHeight: 0 }}>
-              {calendarBlock}
-              {showMonthPanel && !layout.compact ? (
-                <ScrollView
-                  testID="my-messages-calendar-left-scroll"
-                  style={{ flex: 1, minHeight: 0 }}
-                  contentContainerStyle={{ gap: 8, paddingBottom: padding }}
-                >
+            <View style={{ width: 320, alignSelf: "stretch", minHeight: 0 }}>
+              <ScrollView
+                testID={LEFT_SCROLL_TEST_ID}
+                style={{ flex: 1, minHeight: 0 }}
+                contentContainerStyle={{ gap: 6, ...(showMonthPanel ? { paddingBottom: padding } : {}) }}
+              >
+                {calendarBlock}
+                {showMonthPanel ? (
                   <MonthPanel
                     title={panelTitle}
                     summary={panelSummary}
@@ -1128,8 +1134,8 @@ export function MyMessagesCalendarScreen({
                     tokens={tokens}
                     t={t}
                   />
-                </ScrollView>
-              ) : null}
+                ) : null}
+              </ScrollView>
             </View>
             {listColumn}
           </>

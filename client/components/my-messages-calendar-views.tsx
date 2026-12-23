@@ -420,6 +420,54 @@ function columnIndex(column: number, columns: number): number {
   return column < 0 ? 0 : column > columns - 1 ? columns - 1 : column;
 }
 
+interface CardRect {
+  top: number;
+  bottom: number;
+}
+
+interface CardNode {
+  closest?: (selector: string) => unknown;
+  getBoundingClientRect?: () => CardRect;
+}
+
+interface PaneNode {
+  scrollTop?: number;
+  scrollHeight?: number;
+  clientHeight?: number;
+  getBoundingClientRect?: () => CardRect;
+}
+
+/**
+ * Bring a card that opens below the grid into the visible box of its wide column's scroll
+ * pane. Only the missing part moves: a card cut off at the bottom moves the pane down by
+ * its hidden foot, a card above the box moves it up by its hidden head, and a card already
+ * inside changes nothing. Only that pane's own offset is written — no animation, no focus
+ * change, no other scroller and no scroll-into-view on the page.
+ */
+export function revealTooltipInScroller(card: unknown, scrollerTestID: string | undefined): boolean {
+  if (!card || !scrollerTestID) return false;
+  const node = card as CardNode;
+  if (typeof node.closest !== "function" || typeof node.getBoundingClientRect !== "function") return false;
+  const pane = node.closest(`[data-testid="${scrollerTestID}"]`) as PaneNode | null;
+  if (!pane || typeof pane.getBoundingClientRect !== "function") return false;
+  const rect = node.getBoundingClientRect();
+  const view = pane.getBoundingClientRect();
+  if (!Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)
+    || !Number.isFinite(view.top) || !Number.isFinite(view.bottom)) return false;
+  const current = typeof pane.scrollTop === "number" ? pane.scrollTop : 0;
+  let next = current;
+  if (rect.bottom > view.bottom) next += rect.bottom - view.bottom;
+  else if (rect.top < view.top) next -= view.top - rect.top;
+  else return false;
+  const limit = typeof pane.scrollHeight === "number" && typeof pane.clientHeight === "number"
+    ? Math.max(0, pane.scrollHeight - pane.clientHeight)
+    : Number.POSITIVE_INFINITY;
+  const target = Math.max(0, Math.min(next, limit));
+  if (target === current) return false;
+  pane.scrollTop = target;
+  return true;
+}
+
 /**
  * Every card opens in a zero-height layer resting on the grid's bottom edge, below the
  * whole grid. That costs no band height and keeps the card clear of the weekday names,
@@ -555,6 +603,12 @@ interface MonthViewProps {
   /** Tells the screen when this grid's card is open, so a wrapper can lift with it. */
   onTooltipOpenChange?: (open: boolean) => void;
   /**
+   * Test id of the scroll pane around this grid on the wide layout. When set, a card that
+   * opens outside the pane's visible box scrolls that pane just enough to show it. The
+   * compact layout leaves this unset, so its page scroll stays untouched.
+   */
+  tooltipScrollerTestID?: string;
+  /**
    * A one-shot hand-off from the calendar screen: a keyboard Enter on a year month, or T
    * in the year view, names the day that must take focus as this grid opens. The grid
    * clears it once applied, so pointer entries and later renders never see it.
@@ -644,7 +698,7 @@ function nextSelectableMonth(
 export function CalendarMonthView({
   month, selectedDay, today, firstDay, days, extraDays, countsKnown, decisionDays, thresholds, palette,
   tokens, locale, t, compact, platform, weekMode = false, entryFocus, onSelect, onMonthChange, onToday,
-  onTooltipOpenChange,
+  onTooltipOpenChange, tooltipScrollerTestID,
 }: MonthViewProps) {
   const entryDay = entryFocus?.current ?? null;
   const [focusedDay, setFocusedDay] = React.useState<DayKey>(() => entryDay ?? firstFocusDay(month, selectedDay, firstDay, today));
@@ -745,6 +799,13 @@ export function CalendarMonthView({
     onTooltipOpenChange?.(tooltipOpen);
     return () => { onTooltipOpenChange?.(false); };
   }, [tooltipOpen, onTooltipOpenChange]);
+  // The wide column scrolls as one pane, so a card can open below its visible box. Measure
+  // when the card mounts or its day changes: the ref callback runs in the same commit, so
+  // the pane moves before the card is painted cut off, and a visible card changes nothing.
+  const revealTooltip = React.useCallback((node: unknown) => {
+    if (node === null || tooltipScrollerTestID === undefined) return;
+    revealTooltipInScroller(node, tooltipScrollerTestID);
+  }, [tooltipDay, tooltipScrollerTestID]);
 
   function handleKeyDown(event: unknown) {
     pointerDown.current = false;
@@ -914,7 +975,9 @@ export function CalendarMonthView({
       {gridTooltip ? (
         <View testID="my-messages-calendar-tooltip-layer" pointerEvents="none"
           style={{ position: "absolute", left: MONTH_GRID_PADDING, right: MONTH_GRID_PADDING, top: "100%", height: 0, zIndex: 20 }}>
-          <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={gridBubbleStyle(gridTooltip.column, 7, rowWidth, tokens, gridTooltip.label)}>
+          <View testID="my-messages-calendar-tooltip" pointerEvents="none"
+            ref={tooltipScrollerTestID === undefined ? undefined : revealTooltip}
+            style={gridBubbleStyle(gridTooltip.column, 7, rowWidth, tokens, gridTooltip.label)}>
             <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{gridTooltip.label}</Text>
           </View>
           <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={gridArrowStyle(gridTooltip.column, 7, rowWidth, tokens)} />
@@ -940,10 +1003,13 @@ interface YearViewProps {
   onEnterMonth(month: MonthKey, keyboard?: boolean): void;
   onToday(): void;
   today: DayKey;
+  /** Test id of the wide left scroll pane; unset on the compact layout. */
+  tooltipScrollerTestID?: string;
 }
 
 export function CalendarYearView({
   year, months, visibleMonth, startMonth, thresholds, palette, tokens, locale, t, compact, platform, onEnterMonth, onToday, today,
+  tooltipScrollerTestID,
 }: YearViewProps) {
   const columns = compact ? 2 : 4;
   const [focusedMonth, setFocusedMonth] = React.useState(() => nearestSelectableMonth(Math.min(11, Math.max(0, startMonth)), months));
@@ -1015,6 +1081,12 @@ export function CalendarYearView({
     column: tooltipIndex % columns,
     label: yearTooltipLabel(tooltipCell, tokens, rowWidth, locale, t),
   } : null;
+  // Same rule as the month grid: a card that opens outside the wide pane's visible box
+  // moves only that pane, by only the hidden part, with no focus change.
+  const revealTooltip = React.useCallback((node: unknown) => {
+    if (node === null || tooltipMonth === null || tooltipScrollerTestID === undefined) return;
+    revealTooltipInScroller(node, tooltipScrollerTestID);
+  }, [tooltipMonth, tooltipScrollerTestID]);
 
   function handleKeyDown(event: unknown) {
     pointerDown.current = false;
@@ -1154,7 +1226,9 @@ export function CalendarYearView({
       {gridTooltip ? (
         <View testID="my-messages-calendar-tooltip-layer" pointerEvents="none"
           style={{ position: "absolute", left: 0, right: 0, top: "100%", height: 0, zIndex: 20 }}>
-          <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={gridBubbleStyle(gridTooltip.column, columns, rowWidth, tokens, gridTooltip.label)}>
+          <View testID="my-messages-calendar-tooltip" pointerEvents="none"
+            ref={tooltipScrollerTestID === undefined ? undefined : revealTooltip}
+            style={gridBubbleStyle(gridTooltip.column, columns, rowWidth, tokens, gridTooltip.label)}>
             <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{gridTooltip.label}</Text>
           </View>
           <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={gridArrowStyle(gridTooltip.column, columns, rowWidth, tokens)} />

@@ -202,6 +202,45 @@ function elementChildren(node) {
   return out;
 }
 
+/** Every test id in document order inside one node, the node itself included. */
+function testIDsWithin(h, node) {
+  return h.nodes(node, item => typeof item.props?.testID === "string").map(item => item.props.testID);
+}
+
+/**
+ * A fake wide left pane: its visible box spans 100..500 and the card moves with the scroll
+ * offset the way a real element in the pane does. Every write to the offset is recorded so
+ * a test can count the scrolls, and the card has no other way to move the page.
+ */
+function leftPaneCard({ scrollTop = 0, top = 480, height = 30, scrollHeight = 900 } = {}) {
+  const initialTop = scrollTop;
+  const baseTop = top;
+  const writes = [];
+  const focused = [];
+  const selectors = [];
+  const scroller = {
+    clientHeight: 400,
+    scrollHeight,
+    _top: scrollTop,
+    get scrollTop() { return this._top; },
+    set scrollTop(value) { writes.push(value); this._top = value; },
+    getBoundingClientRect: () => ({ top: 100, bottom: 500, left: 0, right: 320 }),
+  };
+  const card = {
+    closest: selector => {
+      selectors.push(selector);
+      return selector === '[data-testid="my-messages-calendar-left-scroll"]' ? scroller : null;
+    },
+    getBoundingClientRect: () => {
+      const shifted = baseTop - (scroller._top - initialTop);
+      return { top: shifted, bottom: shifted + height, left: 7, right: 313, height };
+    },
+    focus: () => { focused.push(true); },
+    scrollIntoView: () => { throw new Error("the page must not scroll into view"); },
+  };
+  return { scroller, card, writes, focused, selectors };
+}
+
 function pathTo(tree, target) {
   if (Array.isArray(tree)) {
     for (const child of tree) {
@@ -3361,4 +3400,184 @@ test("every text size keeps the card above the first control and the open grid a
   assert.equal(week.one(weekTree, "my-messages-calendar-week").props.style.zIndex, undefined,
     "closing restores the week wrapper");
   assert.equal(week.one(weekTree, "my-messages-calendar-grid").props.style.zIndex, undefined);
+});
+
+test("wide: the calendar, legend and month summary travel in one left scroll pane", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 3 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, one, cell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  const tree = draw();
+  const scroll = one(tree, "my-messages-calendar-left-scroll");
+  assert.ok(scroll, "the wide left column has one vertical pane");
+  assert.equal(scroll.type, "ScrollView");
+  assert.notEqual(scroll.props.horizontal, true, "the pane scrolls vertically only");
+  const inside = testIDsWithin(h, scroll);
+  const grid = inside.indexOf("my-messages-calendar-grid");
+  const legend = inside.indexOf("my-messages-calendar-legend");
+  const panel = inside.indexOf("my-messages-calendar-month-panel");
+  assert.ok(grid >= 0, "the month grid is inside the pane");
+  assert.ok(legend >= 0, "the legend is inside the pane");
+  assert.ok(panel >= 0, "the month summary is inside the pane");
+  assert.ok(grid < legend && legend < panel, "grid, legend and summary keep their order");
+  assert.equal(inside.includes("my-messages-screen-list"), false, "the day list stays beside the pane");
+
+  const scrollPath = pathTo(tree, scroll);
+  const leftColumn = scrollPath[scrollPath.length - 2];
+  const leftStyles = [leftColumn.props.style].flat().filter(Boolean);
+  assert.ok(leftStyles.some(style => style.width === 320), "the left column is 320 px wide");
+  assert.ok(leftStyles.every(style => style.gap === undefined), "spacing lives only in the pane content");
+  const content = [scroll.props.contentContainerStyle].flat().filter(Boolean);
+  assert.ok(content.some(style => style.gap === 6), "the blocks keep their 6 px spacing");
+  assert.ok(content.some(style => style.paddingBottom === 16), "the summary keeps its 16 px bottom padding");
+  assert.equal(one(tree, "my-messages-calendar-list-column").props.style.minHeight, 200);
+
+  // The open card still layers over the legend, and the pane does not clip it sideways.
+  cell(draw(), "Mar 15 Sun").props.onHoverIn();
+  layoutBox(draw, h, "my-messages-calendar-row", 306);
+  const open = draw();
+  const openScroll = one(open, "my-messages-calendar-left-scroll");
+  assert.ok(testIDsWithin(h, openScroll).includes("my-messages-calendar-tooltip"), "the card scrolls with its grid");
+  assert.equal(one(open, "my-messages-calendar-grid").props.style.zIndex, 1, "the open grid paints above the legend");
+  assert.equal(one(open, "my-messages-calendar-legend").props.style.zIndex, undefined);
+  const tip = one(open, "my-messages-calendar-tooltip");
+  assert.ok(tip.props.style.left >= 0 && tip.props.style.left + tip.props.style.width <= 306 + 0.51,
+    "the pane does not clip the card sideways");
+});
+
+test("wide: the year view calendar also lives in the left scroll pane", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 2 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, one, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-title").props.onPress();
+  const tree = draw();
+  const scroll = one(tree, "my-messages-calendar-left-scroll");
+  assert.ok(scroll, "the year view keeps its vertical pane");
+  const inside = testIDsWithin(h, scroll);
+  assert.ok(inside.includes("my-messages-calendar-year"), "the year grid is inside the pane");
+  assert.ok(inside.includes("my-messages-calendar-legend"), "the year legend is inside the pane");
+  assert.equal(inside.includes("my-messages-calendar-month-panel"), false, "no month summary in the year view");
+  const content = [scroll.props.contentContainerStyle].flat().filter(Boolean);
+  assert.ok(content.some(style => style.gap === 6), "the year view keeps the 6 px block spacing");
+  assert.ok(content.every(style => style.paddingBottom === undefined || style.paddingBottom === 0),
+    "no summary bottom padding in the year view");
+  const scrollPath = pathTo(tree, scroll);
+  const leftColumn = scrollPath[scrollPath.length - 2];
+  assert.ok([leftColumn.props.style].flat().some(style => style?.width === 320), "the left column is 320 px wide");
+});
+
+test("wide: searching keeps the calendar block inside the left scroll pane", async t => {
+  const history = {
+    ...historyFor(daysResult({ [dayKey(0)]: 2 }), { [dayKey(0)]: dayResult([]) }),
+    search: async () => ({
+      total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false,
+      timelinePartial: false, timelinePartialConversations: [], countOnlyMonths: [],
+      decisionBackfillPending: false, matchMs: 1,
+    }),
+  };
+  const { draw, one, h, timers } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  const pause = [...timers.pending.entries()].find(([, entry]) => entry.ms < 1_000);
+  assert.ok(pause, "the search pause is armed");
+  timers.pending.delete(pause[0]);
+  pause[1].callback();
+  await flush();
+  const tree = draw();
+  assert.ok(one(tree, "my-messages-search-results"), "the search results are on the page");
+  const scroll = one(tree, "my-messages-calendar-left-scroll");
+  assert.ok(scroll, "searching keeps the left pane");
+  const inside = testIDsWithin(h, scroll);
+  assert.ok(inside.includes("my-messages-calendar-grid"), "the calendar block stays in the pane while searching");
+  assert.ok(inside.includes("my-messages-calendar-legend"));
+});
+
+test("compact: the calendar keeps its single page scroll and does not wire the wide pane", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 2 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, one, cell, h } = fixture(t, { historyRpc: history, compact: true });
+  draw();
+  await flush();
+  const tree = draw();
+  assert.equal(one(tree, "my-messages-calendar-left-scroll"), undefined);
+  const page = one(tree, "my-messages-calendar-page-scroll");
+  assert.ok(page);
+  const inside = testIDsWithin(h, page);
+  assert.ok(inside.includes("my-messages-calendar-grid"));
+  assert.ok(inside.includes("my-messages-calendar-legend"));
+  assert.ok(inside.includes("my-messages-calendar-month-panel"));
+  cell(draw(), "Mar 15 Sun").props.onHoverIn();
+  const tip = one(draw(), "my-messages-calendar-tooltip");
+  assert.ok(tip);
+  assert.equal(tip.props.ref, undefined, "the narrow card does not scroll through the wide pane");
+});
+
+test("wide: a hover card below the left pane's visible box scrolls it just enough, once", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 2 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, one, cell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  cell(draw(), "Mar 15 Sun").props.onHoverIn();
+  let tree = draw();
+  let tip = one(tree, "my-messages-calendar-tooltip");
+  assert.ok(tip, "the hover opens the card");
+  const pane = leftPaneCard({ scrollTop: 0, top: 480, height: 30 });
+  assert.equal(typeof tip.props.ref, "function", "the wide card measures its pane when it opens");
+  tip.props.ref(pane.card);
+  assert.deepEqual(pane.writes, [10], "only the 10 px below the pane's bottom edge moves");
+  assert.equal(pane.scroller.scrollTop, 10);
+  assert.deepEqual(pane.focused, [], "revealing the card takes no focus");
+  assert.ok(pane.selectors.every(selector => selector === '[data-testid="my-messages-calendar-left-scroll"]'),
+    "only the left pane is consulted");
+
+  // The card is visible now: a redraw leaves the offset alone.
+  tree = draw();
+  tip = one(tree, "my-messages-calendar-tooltip");
+  tip.props.ref?.(pane.card);
+  assert.deepEqual(pane.writes, [10], "an already visible card does not scroll again");
+
+  // Closing the card never scrolls it back or again.
+  cell(draw(), "Mar 15 Sun").props.onHoverOut();
+  const closed = draw();
+  assert.equal(one(closed, "my-messages-calendar-tooltip"), undefined);
+  assert.deepEqual(pane.writes, [10], "closing the card leaves the pane where it is");
+
+  // Hovering another day opens a card that is now visible and does not bounce the pane.
+  cell(closed, "Mar 14 Sat").props.onHoverIn();
+  const reopened = draw();
+  const nextTip = one(reopened, "my-messages-calendar-tooltip");
+  assert.ok(nextTip);
+  nextTip.props.ref?.(pane.card);
+  assert.deepEqual(pane.writes, [10], "a visible card does not bounce the pane");
+});
+
+test("wide: a card already inside the left pane's visible box does not scroll it", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 2 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, one, cell, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  cell(draw(), "Mar 15 Sun").props.onHoverIn();
+  const tip = one(draw(), "my-messages-calendar-tooltip");
+  assert.ok(tip);
+  const pane = leftPaneCard({ scrollTop: 40, top: 300, height: 30 });
+  tip.props.ref(pane.card);
+  assert.deepEqual(pane.writes, [], "a card inside the visible box leaves the pane alone");
+  assert.equal(pane.scroller.scrollTop, 40);
+  assert.deepEqual(pane.focused, []);
+});
+
+test("wide: a keyboard card above the left pane's visible box scrolls up by only the hidden part", async t => {
+  const history = historyFor(daysResult({ [dayKey(0)]: 2 }), { [dayKey(0)]: dayResult([]) });
+  const { draw, one, h } = fixture(t, { historyRpc: history });
+  draw();
+  await flush();
+  one(draw(), "my-messages-calendar-grid").props.onFocus();
+  const tree = draw();
+  const tip = one(tree, "my-messages-calendar-tooltip");
+  assert.ok(tip, "focusing the grid opens the focused day's card");
+  const pane = leftPaneCard({ scrollTop: 50, top: 80, height: 30 });
+  tip.props.ref(pane.card);
+  assert.deepEqual(pane.writes, [30], "the pane moves up by the 20 px the card is cut off at the top");
+  assert.deepEqual(pane.focused, [], "the keyboard focus stays where it was");
 });

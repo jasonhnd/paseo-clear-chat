@@ -376,7 +376,7 @@ test("a partial directory or unpublished per-conversation counts also mark the p
   assert.equal(second.all(second.draw(), "my-messages-calendar-month-partial").length, 1);
 });
 
-test("wide: the calendar stays above a scrolling left column, so it cannot scroll away", async t => {
+test("wide: the calendar, legend and panel share one scrolling left column", async t => {
   const history = historyFor(daysResult({ [dayKey(0)]: 3 }, {
     conversationMonths: [monthCount("alpha", "Alpha conversation", 3, 0)],
   }), { [dayKey(0)]: dayResult([{ agentId: "alpha", at: at(0, 9), text: "one" }]) });
@@ -387,24 +387,25 @@ test("wide: the calendar stays above a scrolling left column, so it cannot scrol
   const scroll = one(view, "my-messages-calendar-left-scroll");
   assert.ok(scroll);
   assert.equal(contains(scroll, "my-messages-calendar-month-panel"), true);
-  assert.equal(contains(scroll, "my-messages-calendar-cell"), false,
-    "the grid is a sibling above the scroll area, not inside it");
+  assert.equal(contains(scroll, "my-messages-calendar-cell"), true,
+    "the grid scrolls inside the same left column");
+  assert.equal(contains(scroll, "my-messages-calendar-legend"), true,
+    "the legend scrolls with the grid");
 
-  // The left column keeps its 320 px width, and the legend stays outside the scroll.
+  // The left column keeps its 320 px width.
   const scrollPath = pathTo(view, "my-messages-calendar-left-scroll");
   assert.ok(scrollPath);
   const leftColumn = scrollPath[scrollPath.length - 2];
   assert.ok(stylesOf(leftColumn).some(style => style.width === 320),
     "the left column is 320 px wide");
-  assert.ok(one(view, "my-messages-calendar-legend"));
-  assert.equal(contains(scroll, "my-messages-calendar-legend"), false,
-    "the legend sits outside the scrolling area");
   // The day list keeps its 200 px floor beside the column.
   assert.equal(one(view, "my-messages-calendar-list-column").props.style.minHeight, 200);
 
-  // Document order: header, grid, panel inside the scroll, then the message list.
+  // Document order: header, grid, legend, panel inside the scroll, then the message list.
   const order = testIds(view);
-  assert.ok(order.indexOf("my-messages-calendar-left-scroll") < order.indexOf("my-messages-calendar-month-panel"));
+  assert.ok(order.indexOf("my-messages-calendar-left-scroll") < order.indexOf("my-messages-calendar-grid"));
+  assert.ok(order.indexOf("my-messages-calendar-grid") < order.indexOf("my-messages-calendar-legend"));
+  assert.ok(order.indexOf("my-messages-calendar-legend") < order.indexOf("my-messages-calendar-month-panel"));
   assert.ok(order.indexOf("my-messages-calendar-month-panel") < order.indexOf("my-messages-screen-list"));
   assert.equal(h.nodes(view, node => node.props.testID === "my-messages-calendar-week").length, 0);
 });
