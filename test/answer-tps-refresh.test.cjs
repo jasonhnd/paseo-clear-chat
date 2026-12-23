@@ -6,7 +6,7 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 // carries no token or speed row. The reading is saved in the browser's own storage keyed by
 // the reply instant, so a fresh page scan attaches it again to the answer card, the
 // "This turn" panel and the copy summary. Nothing is written to the conversation.
-// The chat footer shows the newest reading as one small, grey, non-interactive line.
+// The chat footer shows the newest reading as one small, grey button that opens the turn panel.
 
 const one = "1) Pick?\nA One\nB Two\n\nReply: A";
 const BASE = Date.parse("2026-12-20T12:00:00.000Z");
@@ -238,7 +238,7 @@ const pillCopy = {
   ja: "前のターン 1,600 token · 約 425 token/秒",
 };
 
-test("the composer pill item draws the last-turn reading small, grey and non-interactive in all three languages", t => {
+test("the composer pill item draws the last-turn reading small, grey and as a button in all three languages", t => {
   for (const locale of ["en", "zh-CN", "ja"]) {
     const h = createToolHarness("web", { locale, agents: { a: { status: "idle" } } });
     t.after(() => { h.unmount(); h.dispose(); });
@@ -266,8 +266,10 @@ test("the composer pill item draws the last-turn reading small, grey and non-int
     assert.equal(h.text(line), pillCopy[locale]);
     assert.equal(line.props.style.color, "#8a8a8a", `${locale}: the line is not muted`);
     assert.ok(line.props.style.fontSize <= 12, `${locale}: the line is not small`);
-    assert.equal(h.nodes(tree, node => node.props.accessibilityRole === "button" || typeof node.props.onPress === "function").length, 0,
-      `${locale}: the line must not be pressable or focusable`);
+    assert.equal(byId(h, tree, "turn-tps-pill").props.accessibilityRole, "button",
+      `${locale}: the line is not a button`);
+    assert.equal(typeof byId(h, tree, "turn-tps-pill").props.onPress, "function",
+      `${locale}: the line has no press action`);
     // The newest reading wins, and an older reply does not displace it.
     contexts.publishCardContexts("a", contexts.buildCardContexts([
       { at: 1, type: "user_message", text: "Ship it" },
