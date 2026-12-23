@@ -33,18 +33,21 @@ import type { TurnTps } from "./turn-tps";
  * missing, a trigger row (a user message, a provider switch, or a tool call the daemon
  * projected from a delivered prompt) starts a new turn. A human message still starts a
  * fresh count even inside one host turn id, and a machine message sharing the turn id
- * neither splits the turn nor replaces the human message. Two background-round cases
+ * neither splits the turn nor replaces the human message. Three background-round cases
  * differ from the host rule: an untagged `reasoning`, `tool_call` or `assistant_message`
- * row after a tagged `assistant_message` row starts a new automatic turn, and among
- * consecutive untagged automatic turns a reply followed 30 s or more later by another row
- * starts a new turn. An untagged row after a tagged user message, tool call or reasoning
- * row stays in that turn. Rows of other types (for example a plugin row) neither start a
- * turn nor move the previous row. Each turn counts only its own tool calls, files,
- * commands and plan; a page that starts mid-turn counts what the page carries for that
- * turn.
+ * row after a tagged `assistant_message` row starts a new automatic turn; after a tagged
+ * user message, tool call or reasoning row an untagged `tool_call` or `reasoning` row
+ * 30 s or more later starts a new automatic turn (an untagged reply stays in that turn);
+ * and an untagged row after an untagged `assistant_message` starts a new automatic turn
+ * when the turn carries a turn id or the row is 30 s or more later, except in a
+ * human-started turn whose rows carry no turn id at all.
+ * Rows of other types (for example a plugin row) neither start a turn nor move the
+ * previous row. Each turn counts only its own tool calls, files, commands and plan; a
+ * page that starts mid-turn counts what the page carries for that turn.
  *
  * Rows sharing one millisecond keep their timeline order: `seq` (`seqStart` on the host
- * row) orders them, and rows without a seq keep the order they were passed in.
+ * row) orders them; rows without a seq sort after rows with one and keep their input
+ * order among themselves.
  *
  * Counts describe the page, not the whole conversation: a turn that began before the page
  * counts only the rows this page carries. A sub-agent's inner actions are not separate
@@ -257,28 +260,39 @@ const BACKGROUND_TURN_GAP_MS = 30_000;
 const TURN_ROW_TYPES = new Set(["user_message", "assistant_message", "reasoning", "tool_call", "provider_switch"]);
 /** Untagged row types that begin a new automatic turn after a tagged row. */
 const AUTO_TURN_START_TYPES = new Set(["reasoning", "tool_call", "assistant_message"]);
+/** Tagged row types that a late untagged tool call or reasoning row starts a turn after. */
+const TAGGED_BACKGROUND_PREVIOUS_TYPES = new Set(["user_message", "tool_call", "reasoning"]);
+/** Untagged row types that start a new automatic turn 30 s after a tagged non-reply row. */
+const LATE_BACKGROUND_START_TYPES = new Set(["reasoning", "tool_call"]);
 
 /**
- * Host turn rule plus two deviations for background rounds:
+ * Host turn rule plus three deviations for background rounds:
  *
  * 1. The host rule treats a row without a turn id after a tagged row as part of that
- *    turn unless it is a trigger. A background round recorded this way starts directly
- *    after a tagged reply, with `reasoning`, a `tool_call` or an `assistant_message`, so
- *    such a row after a tagged `assistant_message` starts a new automatic turn here
- *    instead (asked is null). After a tagged user message, tool call or reasoning row an
- *    untagged row stays in that turn, so the reply keeps the turn's asked line and counts.
- * 2. Consecutive automatic turns that all lack a turn id: when the previous row is an
- *    `assistant_message` and the next row is 30 s or more later, the next row starts a
- *    new turn; a shorter gap stays in the same turn (a reply mid-turn, then more work).
- *    Human-started turns and turns carrying a turn id never use this time rule.
+ *    turn unless it is a trigger. A background round recorded this way often starts
+ *    directly after a tagged reply, with `reasoning`, a `tool_call` or an
+ *    `assistant_message`, so such a row after a tagged `assistant_message` starts a new
+ *    automatic turn here instead (asked is null).
+ * 2. After a tagged user message, tool call or reasoning row, an untagged `tool_call` or
+ *    `reasoning` row 30 s or more later starts a new automatic turn. An untagged
+ *    `assistant_message` stays in the turn, so the reply keeps the turn's asked line and
+ *    counts.
+ * 3. Untagged turns: a row after an untagged `assistant_message` starts a new automatic
+ *    turn when the turn carries a turn id or the row is 30 s or more later, even when the
+ *    turn already carries a human message. A human-started turn whose rows carry no turn
+ *    id at all (an old-style timeline) never splits this way.
  */
 function startsNewTurn(previous: ContextEntry, next: ContextEntry, turnHasId: boolean, turnIsHuman: boolean): boolean {
   const previousTurnId = previous.turnId ? previous.turnId : undefined;
   const nextTurnId = next.turnId ? next.turnId : undefined;
+  const gap = next.at - previous.at;
   if (previousTurnId !== undefined && nextTurnId === undefined
     && previous.type === "assistant_message" && AUTO_TURN_START_TYPES.has(next.type)) return true;
-  if (!turnIsHuman && !turnHasId && nextTurnId === undefined && previous.type === "assistant_message"
-    && next.at - previous.at >= BACKGROUND_TURN_GAP_MS) return true;
+  if (previousTurnId !== undefined && nextTurnId === undefined && gap >= BACKGROUND_TURN_GAP_MS
+    && TAGGED_BACKGROUND_PREVIOUS_TYPES.has(previous.type) && LATE_BACKGROUND_START_TYPES.has(next.type)) return true;
+  if (previousTurnId === undefined && nextTurnId === undefined
+    && previous.type === "assistant_message" && AUTO_TURN_START_TYPES.has(next.type)
+    && !(turnIsHuman && !turnHasId) && (turnHasId || gap >= BACKGROUND_TURN_GAP_MS)) return true;
   return !continuesTimelineTurn(previousTurnId, nextTurnId, isTurnTrigger(next));
 }
 
@@ -292,17 +306,22 @@ function startsNewTurn(previous: ContextEntry, next: ContextEntry, turnHasId: bo
  */
 export function buildCardContexts(entries: readonly ContextEntry[]): Map<number, CardTurnContext> {
   const contexts = new Map<number, CardTurnContext>();
-  // Order by time, then by timeline seq for rows in the same millisecond; rows without a
-  // seq keep the order they were passed in.
+  // Order by time, then by timeline seq for rows in the same millisecond. A row without a
+  // seq sorts after every row with one; rows that both lack a seq keep their input order.
   const ordered = entries
     .map((entry, index) => ({ entry, index }))
     .sort((left, right) => {
       const byAt = left.entry.at - right.entry.at;
       if (byAt !== 0) return byAt;
-      if (left.entry.seq !== undefined && right.entry.seq !== undefined) {
-        const bySeq = left.entry.seq - right.entry.seq;
+      const leftSeq = left.entry.seq;
+      const rightSeq = right.entry.seq;
+      if (leftSeq !== undefined && rightSeq !== undefined) {
+        const bySeq = leftSeq - rightSeq;
         if (bySeq !== 0) return bySeq;
+        return left.index - right.index;
       }
+      if (leftSeq !== undefined) return -1;
+      if (rightSeq !== undefined) return 1;
       return left.index - right.index;
     })
     .map(item => item.entry);

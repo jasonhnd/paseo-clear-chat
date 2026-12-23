@@ -909,3 +909,160 @@ test("the answer queue reads same-millisecond rows in seq order regardless of in
   assert.ok(scrambled, "the scrambled queue page published no context");
   assert.deepEqual(scrambled, sorted, "the queue read depends on the input row order");
 });
+
+test("a late untagged tool call or reasoning after a tagged turn row starts an automatic turn", t => {
+  const afterHuman = scan([
+    user("tagged task", 1_000, "t1"),
+    edit("src/a.ts", 1_100, "t1"),
+    shell("background job", 1_000_000),
+    reply(1_000_100),
+    shell("second background job", 1_000_200),
+    reply(1_000_300),
+  ]);
+  const first = afterHuman.get(1_000_100);
+  assert.ok(first, "the late background turn recorded no context");
+  assert.equal(first.asked, null, "the late untagged tool call kept the tagged turn's asked line");
+  assert.equal(first.toolCalls, 1, "the tagged turn's tool call leaked into the background turn");
+  assert.equal(first.files, null);
+  assert.deepEqual(first.commands.map(command => command.command), ["background job"]);
+  assert.equal(afterHuman.get(1_000_300).asked, null);
+  assert.equal(afterHuman.get(1_000_300).toolCalls, 2);
+
+  const afterTool = scan([
+    user("tagged task", 1_000, "t1"),
+    edit("src/a.ts", 1_100, "t1"),
+    shell("late shell", 31_200),
+    reply(31_300),
+  ]);
+  const toolTurn = afterTool.get(31_300);
+  assert.ok(toolTurn, "the tool-led background turn recorded no context");
+  assert.equal(toolTurn.asked, null, "the late untagged tool call joined the tagged turn");
+  assert.equal(toolTurn.toolCalls, 1);
+  assert.equal(toolTurn.files, null);
+
+  const afterReasoning = scan([
+    user("tagged task", 1_000, "t1"),
+    reasoning(1_100, "t1"),
+    reasoning(31_200),
+    edit("src/b.ts", 31_300),
+    reply(31_400),
+  ]);
+  const reasoningTurn = afterReasoning.get(31_400);
+  assert.ok(reasoningTurn, "the reasoning-led background turn recorded no context");
+  assert.equal(reasoningTurn.asked, null, "the late untagged reasoning joined the tagged turn");
+  assert.equal(reasoningTurn.toolCalls, 1);
+  assert.deepEqual(reasoningTurn.fileDetails.map(file => file.path), ["src/b.ts"]);
+
+  const shortGap = scan([
+    user("tagged task", 1_000, "t1"),
+    edit("src/a.ts", 1_100, "t1"),
+    shell("inner shell", 2_000),
+    reply(2_100),
+  ]);
+  assert.equal(shortGap.get(2_100).asked, "tagged task");
+  assert.equal(shortGap.get(2_100).toolCalls, 2);
+
+  const lateReply = scan([
+    user("tagged task", 1_000, "t1"),
+    edit("src/a.ts", 1_100, "t1"),
+    reply(60_000),
+  ]);
+  assert.equal(lateReply.get(60_000).asked, "tagged task", "an untagged reply stayed in the tagged turn");
+  assert.equal(lateReply.get(60_000).toolCalls, 1);
+});
+
+test("an untagged reply keeps its turn, and a later untagged row starts a new automatic turn", t => {
+  const entries = [
+    user("tagged task", 1_000, "t1"),
+    reasoning(1_020, "t1"),
+    edit("src/a.ts", 1_030, "t1"),
+    reply(1_040, undefined, questions),
+    shell("background job", 58_148),
+    reply(58_200),
+  ];
+  const contexts = scan(entries);
+  const human = contexts.get(1_040);
+  assert.ok(human, "the untagged reply recorded no context");
+  assert.equal(human.asked, "tagged task");
+  assert.equal(human.toolCalls, 1);
+  assert.deepEqual(human.fileDetails.map(file => file.path), ["src/a.ts"]);
+  const background = contexts.get(58_200);
+  assert.ok(background, "the later background turn recorded no context");
+  assert.equal(background.asked, null, "the background turn kept the human asked line");
+  assert.equal(background.toolCalls, 1, "the human turn's tool call leaked into the background turn");
+  assert.equal(background.files, null);
+  assert.deepEqual(background.commands.map(command => command.command), ["background job"]);
+
+  const fromReasoning = scan([
+    user("tagged task", 1_000, "t1"),
+    reply(1_100),
+    reasoning(60_000),
+    shell("bg reasoning", 60_100),
+    reply(60_200),
+  ]);
+  assert.equal(fromReasoning.get(1_100).asked, "tagged task");
+  const reasoningTurn = fromReasoning.get(60_200);
+  assert.ok(reasoningTurn, "the reasoning-started background turn recorded no context");
+  assert.equal(reasoningTurn.asked, null);
+  assert.equal(reasoningTurn.toolCalls, 1);
+  assert.deepEqual(reasoningTurn.commands.map(command => command.command), ["bg reasoning"]);
+
+  const fromAnswer = scan([
+    user("tagged task", 1_000, "t1"),
+    reply(1_100, undefined, "first answer"),
+    reply(60_000, undefined, "second answer"),
+    shell("bg answer", 60_100),
+    reply(60_200),
+  ]);
+  assert.equal(fromAnswer.get(1_100).asked, "tagged task");
+  const answerTurn = fromAnswer.get(60_200);
+  assert.ok(answerTurn, "the answer-started background turn recorded no context");
+  assert.equal(answerTurn.asked, null);
+  assert.equal(answerTurn.toolCalls, 1);
+});
+
+test("same-millisecond rows without a seq sort after rows with one", t => {
+  const at = 50;
+  const task = { ...user("task", at, "t1"), seq: 1 };
+  const early = { ...shell("early", at, "t1"), seq: 10 };
+  const late = { ...shell("late", at, "t1"), seq: 20 };
+  const answer = { ...reply(at, "t1"), seq: 30 };
+  const latest = { ...shell("latest", at, "t1"), seq: 40 };
+  const secondAnswer = { ...reply(at, "t1", "second"), seq: 50 };
+  const noSeq = shell("untagged", at, "t1");
+  const scrambled = scan([late, noSeq, early, task, latest, secondAnswer, answer]);
+  const context = scrambled.get(at);
+  assert.ok(context, "the same-millisecond turn recorded no context");
+  assert.equal(context.asked, "task");
+  assert.equal(context.toolCalls, 3, "the untagged row was counted before the tagged rows");
+  assert.deepEqual(context.commands.map(command => command.command), ["early", "late", "latest"]);
+
+  const missingFirst = scan([noSeq, task, answer]);
+  const ordered = missingFirst.get(at);
+  assert.ok(ordered, "the tagged-only rows recorded no context");
+  assert.equal(ordered.asked, "task");
+  assert.equal(ordered.toolCalls, 0, "a row without a seq sorted before tagged rows");
+
+  const bothMissing = scan([task, noSeq, reply(at, "t1")]);
+  assert.equal(bothMissing.get(at)?.toolCalls, 1, "rows without a seq must keep their input order");
+});
+
+test("a tagged turn's untagged reply ends the human count for later untagged rows", t => {
+  const entries = [
+    user("tagged task", 1_000, "t1"),
+    reply(1_040, undefined, questions),
+    reasoning(27_630),
+    shell("background job", 28_630),
+    reply(29_000),
+  ];
+  const contexts = scan(entries);
+  const human = contexts.get(1_040);
+  assert.ok(human, "the untagged reply recorded no context");
+  assert.equal(human.asked, "tagged task");
+  assert.equal(human.toolCalls, 0);
+  const background = contexts.get(29_000);
+  assert.ok(background, "the continuation recorded no context");
+  assert.equal(background.asked, null, "the continuation kept the human asked line");
+  assert.equal(background.toolCalls, 1);
+  assert.deepEqual(background.commands.map(command => command.command), ["background job"]);
+});
