@@ -8,9 +8,10 @@ const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
 
 // Per-turn token readings for the Hermes family come from the Hermes session ledger
-// (`state.db` sessions.output_tokens): the server samples it before and after a turn,
-// settles the end value with two equal reads, and the client maps each returned turn id
-// to that turn's last formal reply. Per-turn providers keep their own reported usage.
+// (`state.db` sessions.output_tokens): the server samples it before and after a turn and
+// stores a reading only when the ledger difference agrees with the usage Hermes reports.
+// The client maps each returned turn id to that turn's last formal reply. Per-turn
+// providers keep their own reported usage.
 
 const repositoryRoot = resolve(__dirname, "..");
 const SCHEMA = `
@@ -96,14 +97,6 @@ function manualClock(start = 1_000_000) {
   const now = () => time;
   const sleep = ms => new Promise(resolve => { queue.push({ ms, resolve }); });
   const advance = ms => { time += ms; };
-  const resolveNext = async () => {
-    await flush(4);
-    const item = queue.shift();
-    if (!item) return false;
-    item.resolve();
-    await flush(6);
-    return true;
-  };
   const step = async before => {
     await flush(4);
     const item = queue.shift();
@@ -120,7 +113,7 @@ function manualClock(start = 1_000_000) {
       if (!did) return;
     }
   };
-  return { now, sleep, advance, resolveNext, step, pump, flush, queue, get time() { return time; } };
+  return { now, sleep, advance, step, pump, flush, queue, get time() { return time; } };
 }
 
 function serverFixture(t, options = {}) {
@@ -134,41 +127,76 @@ function serverFixture(t, options = {}) {
     ...(options.ledger ?? {}),
   });
   t.after(() => ledger.stop());
-  const session = {
-    id: options.sessionId ?? "session-a",
-    provider: options.provider ?? "hermes-test",
-    runtimeOnly: options.runtimeOnly ?? false,
-    activeTurn: options.activeTurn ?? null,
+  const states = new Map();
+  const addAgent = (agentId, settings = {}) => {
+    const state = {
+      id: agentId,
+      sessionId: settings.sessionId ?? options.sessionId ?? "session-a",
+      provider: settings.provider ?? options.provider ?? "hermes-test",
+      runtimeOnly: settings.runtimeOnly ?? options.runtimeOnly ?? false,
+      activeTurn: settings.activeTurn ?? options.activeTurn ?? null,
+      usage: settings.usage ?? options.usage ?? null,
+      refreshGate: null,
+    };
+    states.set(agentId, state);
+    return state;
   };
+  const stateFor = (agentId, create = false) => {
+    let state = states.get(agentId);
+    if (!state && create) state = addAgent(agentId);
+    return state;
+  };
+  const session = stateFor("agent-a", true);
   const paseo = {
     agents: {
-      ref: () => ({
+      ref: agentId => ({
         refresh: async () => {
-          if (options.refreshDelayMs && clock && session.activeTurn) await clock.sleep(options.refreshDelayMs);
+          const state = stateFor(agentId ?? "agent-a", true);
+          if (state.refreshGate) await state.refreshGate;
           return {
             agent: {
-              id: "agent-a",
-              provider: session.provider,
-              activeTurn: session.activeTurn,
-              ...(session.runtimeOnly
-                ? { persistence: null, runtimeInfo: { sessionId: session.id } }
-                : { persistence: { sessionId: session.id } }),
+              id: state.id,
+              provider: state.provider,
+              activeTurn: state.activeTurn,
+              ...(state.runtimeOnly
+                ? { persistence: null, runtimeInfo: { sessionId: state.sessionId } }
+                : { persistence: { sessionId: state.sessionId } }),
+              ...(state.usage === null || state.usage === undefined
+                ? {}
+                : { lastUsage: { outputTokens: state.usage } }),
             },
           };
         },
       }),
     },
   };
-  const agent = (overrides = {}) => ({
-    id: overrides.id ?? "agent-a",
-    provider: overrides.provider ?? session.provider,
-    background: overrides.background ?? false,
-    parentAgentId: overrides.parentAgentId ?? null,
-    workspaceId: null,
-    cwd: "/tmp",
-    title: null,
-    metadata: {},
-  });
+  const setUsage = (value, agentId = "agent-a") => {
+    stateFor(agentId, true).usage = value;
+  };
+  const holdRefresh = agentId => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    stateFor(agentId, true).refreshGate = gate;
+    return () => {
+      const state = stateFor(agentId);
+      if (state) state.refreshGate = null;
+      release();
+    };
+  };
+  const agent = (overrides = {}) => {
+    const id = overrides.id ?? "agent-a";
+    const state = stateFor(id, true);
+    return {
+      id,
+      provider: overrides.provider ?? state.provider,
+      background: overrides.background ?? false,
+      parentAgentId: overrides.parentAgentId ?? null,
+      workspaceId: null,
+      cwd: "/tmp",
+      title: null,
+      metadata: {},
+    };
+  };
   const startTurn = (turnId, overrides = {}) =>
     ledger.start({ agent: agent(overrides), turnId }, paseo);
   const endTurn = (turnId, kind = "completed", overrides = {}) => {
@@ -177,152 +205,199 @@ function serverFixture(t, options = {}) {
         : { kind: "canceled", reason: "stop" };
     ledger.end({ agent: agent(overrides), turnId, outcome }, paseo);
   };
-  return { root, module, ledger, session, paseo, startTurn, endTurn, clock };
+  return { root, module, ledger, session, paseo, states, stateFor, addAgent, setUsage, holdRefresh, startTurn, endTurn, clock };
 }
 
-async function settleServer(clock, extra = 20) {
-  await clock.flush(extra);
-}
-
-// Fire the start trust re-read timers without moving the simulated clock, so a turn's
-// recorded duration still reflects only the test's own advance() calls.
-async function confirmStart(clock) {
-  for (let i = 0; i < 4; i += 1) {
-    await clock.flush(8);
-    while (clock.queue.length) {
-      const item = clock.queue.shift();
-      item.resolve();
-    }
-  }
-  await clock.flush(8);
+async function settleServer(clock) {
+  await clock.flush(30);
 }
 
 function readTurns(ledger, agentId = "agent-a") {
   return ledger.read({ agentId }).then(result => result.turns);
 }
 
-test("a completed Hermes turn stores the ledger difference and its whole-turn duration", async t => {
+// One verified turn on a brand-new session (row missing at start, duration 0 so it stores
+// no reading) leaves a reference at `tokens` for the following tests.
+async function seedRef(f, db, tokens = 1000, agentId = "agent-a") {
+  const state = f.stateFor(agentId, true);
+  f.startTurn("seed", { id: agentId });
+  await settleServer(f.clock);
+  f.setUsage(tokens, agentId);
+  insertSession(db, { id: state.sessionId, outputTokens: tokens });
+  f.endTurn("seed", "completed", { id: agentId });
+  await settleServer(f.clock);
+  return state.sessionId;
+}
+
+test("a completed Hermes turn stores the ledger difference when it matches the reported usage", async t => {
   const clock = manualClock(1_000);
   const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, "hermes");
-  insertSession(db, { id: f.session.id, outputTokens: 1000 });
   f.startTurn("t1");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(1200);
-  writeSession(db, f.session.id, { output_tokens: 1600 });
+  f.setUsage(600);
+  insertSession(db, { id: f.session.sessionId, outputTokens: 600 });
   f.endTurn("t1");
   await settleServer(clock);
-  await clock.step();
-  const turns = await readTurns(f.ledger);
-  assert.deepEqual(turns, [{ turnId: "t1", tokens: 600, durationMs: 1200 }]);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 600, durationMs: 1200 }]);
   assert.equal(f.module.openLedgerHandlesForTests(), 0);
 });
 
-test("three consecutive turns each read the ledger without carrying a counter between them", async t => {
+test("three consecutive clean turns each store their own difference", async t => {
   const clock = manualClock(10_000);
   const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  const expected = [
-    { turnId: "t1", end: 300, duration: 500 },
-    { turnId: "t2", end: 600, duration: 700 },
-    { turnId: "t3", end: 900, duration: 300 },
-  ];
-  for (const turn of expected) {
-    f.startTurn(turn.turnId);
-    await confirmStart(clock);
-    clock.advance(turn.duration);
-    writeSession(db, f.session.id, { output_tokens: turn.end });
-    f.endTurn(turn.turnId);
+  await seedRef(f, db, 1000);
+  let ledgerValue = 1000;
+  let usage = 1000;
+  const expected = [];
+  for (const [turnId, add, duration] of [["t1", 200, 500], ["t2", 300, 700], ["t3", 300, 300]]) {
+    f.startTurn(turnId);
     await settleServer(clock);
-    await clock.step();
+    clock.advance(duration);
+    ledgerValue += add;
+    usage += add;
+    writeSession(db, f.session.sessionId, { output_tokens: ledgerValue });
+    f.setUsage(usage);
+    f.endTurn(turnId);
     await settleServer(clock);
+    expected.push({ turnId, tokens: add, durationMs: duration });
   }
-  const turns = await readTurns(f.ledger);
-  assert.deepEqual(turns, [
-    { turnId: "t1", tokens: 200, durationMs: 500 },
-    { turnId: "t2", tokens: 300, durationMs: 700 },
-    { turnId: "t3", tokens: 300, durationMs: 300 },
-  ]);
+  assert.deepEqual(await readTurns(f.ledger), expected);
 });
 
-test("the ledger keeps the true count when an in-memory total would happen to rise by 211", async t => {
-  // The ledger diff is 2,892; the old in-memory differencing path could read 211 when a
-  // rebuilt counter landed just above the previous total.
-  const clock = manualClock(2_000);
-  const f = serverFixture(t, { clock, sessionId: "session-ledger-example" });
-  const db = createDatabase(f.root, "hermes");
-  insertSession(db, { id: f.session.id, outputTokens: 150_000 });
+test("a rebuilt cumulative that happens to rise above the old total still stores the true difference", async t => {
+  const clock = manualClock(20_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 150_000);
   f.startTurn("t1");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(1000);
-  writeSession(db, f.session.id, { output_tokens: 152_892 });
+  writeSession(db, f.session.sessionId, { output_tokens: 152_892 });
+  f.setUsage(2892);
   f.endTurn("t1");
   await settleServer(clock);
-  await clock.step();
-  const turns = await readTurns(f.ledger);
-  assert.deepEqual(turns, [{ turnId: "t1", tokens: 2892, durationMs: 1000 }]);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 2892, durationMs: 1000 }]);
+});
+
+test("a rebuild right after a normal turn stores the turn's own difference for both cumulative outcomes", async t => {
+  await t.test("cumulative below the reference", async t2 => {
+    const clock = manualClock(21_000);
+    const f = serverFixture(t2, { clock });
+    const db = createDatabase(f.root, null);
+    await seedRef(f, db, 1000);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(500);
+    writeSession(db, f.session.sessionId, { output_tokens: 1500 });
+    f.setUsage(500);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 500, durationMs: 500 }]);
+  });
+
+  await t.test("cumulative at or above the reference", async t2 => {
+    const clock = manualClock(21_500);
+    const f = serverFixture(t2, { clock });
+    const db = createDatabase(f.root, null);
+    await seedRef(f, db, 1000);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(500);
+    writeSession(db, f.session.sessionId, { output_tokens: 2500 });
+    f.setUsage(1500);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 1500, durationMs: 500 }]);
+  });
 });
 
 test("a new conversation starts from zero and reads its first written row", async t => {
-  const clock = manualClock(3_000);
+  const clock = manualClock(22_000);
   const f = serverFixture(t, { clock, sessionId: "session-new" });
   const db = createDatabase(f.root, "fresh");
   insertSession(db, { id: "some-other-session", outputTokens: 999 });
   f.startTurn("t1");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(800);
-  insertSession(db, { id: f.session.id, outputTokens: 420 });
+  f.setUsage(420);
+  insertSession(db, { id: f.session.sessionId, outputTokens: 420 });
   f.endTurn("t1");
   await settleServer(clock);
-  await clock.step();
-  const turns = await readTurns(f.ledger);
-  assert.deepEqual(turns, [{ turnId: "t1", tokens: 420, durationMs: 800 }]);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 420, durationMs: 800 }]);
+});
+
+test("a new conversation row written two seconds after the turn end is still read correctly", async t => {
+  const clock = manualClock(23_000);
+  const f = serverFixture(t, { clock, sessionId: "session-new-late" });
+  const db = createDatabase(f.root, null);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(1000);
+  f.setUsage(420);
+  f.endTurn("t1");
+  await settleServer(clock);
+  const endAt = clock.now();
+  let wrote = false;
+  await clock.pump({
+    maxSteps: 25,
+    before: time => {
+      if (!wrote && time >= endAt + 2000) {
+        wrote = true;
+        insertSession(db, { id: f.session.sessionId, outputTokens: 420 });
+      }
+    },
+  });
+  assert.equal(wrote, true);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 420, durationMs: 1000 }]);
 });
 
 test("a ledger row written three seconds after the turn end is still read correctly", async t => {
-  const clock = manualClock(4_000);
+  const clock = manualClock(24_000);
   const f = serverFixture(t, { clock, sessionId: "session-late" });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 1000 });
+  await seedRef(f, db, 1000);
   f.startTurn("t1");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(1000);
+  f.setUsage(3892);
   f.endTurn("t1");
   await settleServer(clock);
-  const endAt = f.clock.time;
+  const endAt = clock.now();
   let wrote = false;
   await clock.pump({
     maxSteps: 30,
     before: time => {
       if (!wrote && time >= endAt + 3000) {
         wrote = true;
-        writeSession(db, f.session.id, { output_tokens: 3892 });
+        writeSession(db, f.session.sessionId, { output_tokens: 3892 });
       }
     },
   });
-  const turns = await readTurns(f.ledger);
   assert.equal(wrote, true);
-  assert.deepEqual(turns, [{ turnId: "t1", tokens: 2892, durationMs: 1000 }]);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 2892, durationMs: 1000 }]);
 });
 
 test("a value that keeps changing past eight seconds yields no reading", async t => {
-  const clock = manualClock(5_000);
+  const clock = manualClock(25_000);
   const f = serverFixture(t, { clock, sessionId: "session-slow" });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
+  await seedRef(f, db, 1000);
   f.startTurn("t1");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(1000);
+  f.setUsage(999_999);
   f.endTurn("t1");
   await settleServer(clock);
   const endAt = clock.now();
   let writes = 0;
   await clock.pump({
-    maxSteps: 40,
+    maxSteps: 45,
     before: time => {
       writes += 1;
-      writeSession(db, f.session.id, { output_tokens: 100 + (time - endAt) });
+      writeSession(db, f.session.sessionId, { output_tokens: 1000 + (time - endAt) });
     },
   });
   assert.ok(writes >= 2, "the value was written more than once");
@@ -331,51 +406,18 @@ test("a value that keeps changing past eight seconds yields no reading", async t
   assert.equal(f.module.openLedgerHandlesForTests(), 0);
 });
 
-test("a failed or canceled turn yields no reading and leaves the next turn clean", async t => {
-  const clock = manualClock(6_000);
-  const f = serverFixture(t, { clock, sessionId: "session-failed" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 500 });
-  f.endTurn("t1", "failed");
-  await settleServer(clock);
-  await clock.step(); // the failed turn's tail settles at its written value
-  assert.deepEqual(await readTurns(f.ledger), []);
-  assert.equal(clock.queue.length, 0);
-
-  f.startTurn("t2");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 700 });
-  f.endTurn("t2", "canceled");
-  await settleServer(clock);
-  await clock.step(); // the canceled turn's tail settles too
-  assert.deepEqual(await readTurns(f.ledger), []);
-  assert.equal(clock.queue.length, 0);
-
-  f.startTurn("t3");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 800 });
-  f.endTurn("t3");
-  await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t3", tokens: 100, durationMs: 500 }]);
-});
-
 test("a session id change between start and end yields no reading", async t => {
-  const clock = manualClock(7_000);
+  const clock = manualClock(26_000);
   const f = serverFixture(t, { clock, sessionId: "session-one" });
   const db = createDatabase(f.root, null);
   insertSession(db, { id: "session-one", outputTokens: 100 });
   insertSession(db, { id: "session-two", outputTokens: 500 });
+  clock.advance(8_100);
   f.startTurn("t1");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(400);
-  f.session.id = "session-two";
+  f.session.sessionId = "session-two";
+  f.setUsage(500);
   f.endTurn("t1");
   await settleServer(clock);
   await clock.pump({ maxSteps: 5 });
@@ -385,14 +427,14 @@ test("a session id change between start and end yields no reading", async t => {
 
 test("a compression end or a compression continuation yields no reading", async t => {
   await t.test("end_reason is compression", async t2 => {
-    const clock = manualClock(8_000);
+    const clock = manualClock(27_000);
     const f = serverFixture(t2, { clock, sessionId: "session-compressed" });
     const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
     f.startTurn("t1");
-    await confirmStart(clock);
+    await settleServer(clock);
     clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 600, end_reason: "compression" });
+    insertSession(db, { id: f.session.sessionId, outputTokens: 600, endReason: "compression" });
+    f.setUsage(600);
     f.endTurn("t1");
     await settleServer(clock);
     await clock.pump({ maxSteps: 5 });
@@ -400,18 +442,18 @@ test("a compression end or a compression continuation yields no reading", async 
   });
 
   await t.test("a compression continuation row points at it", async t2 => {
-    const clock = manualClock(9_000);
+    const clock = manualClock(27_500);
     const f = serverFixture(t2, { clock, sessionId: "session-rotated" });
     const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
     f.startTurn("t1");
-    await confirmStart(clock);
+    await settleServer(clock);
     clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 600 });
+    insertSession(db, { id: f.session.sessionId, outputTokens: 600 });
     insertSession(db, {
       id: "session-rotated-child", outputTokens: 0, startedAt: 2000,
-      parentSessionId: f.session.id, source: "local",
+      parentSessionId: f.session.sessionId, source: "local",
     });
+    f.setUsage(600);
     f.endTurn("t1");
     await settleServer(clock);
     await clock.pump({ maxSteps: 5 });
@@ -419,35 +461,34 @@ test("a compression end or a compression continuation yields no reading", async 
   });
 
   await t.test("a subagent child row does not count as compression", async t2 => {
-    const clock = manualClock(9_500);
+    const clock = manualClock(28_000);
     const f = serverFixture(t2, { clock, sessionId: "session-parent" });
     const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
     f.startTurn("t1");
-    await confirmStart(clock);
+    await settleServer(clock);
     clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 600 });
+    insertSession(db, { id: f.session.sessionId, outputTokens: 600 });
     insertSession(db, {
       id: "subagent-child", outputTokens: 50, startedAt: 2000,
-      parentSessionId: f.session.id, source: "subagent",
+      parentSessionId: f.session.sessionId, source: "subagent",
     });
+    f.setUsage(600);
     f.endTurn("t1");
     await settleServer(clock);
-    await clock.step();
-    assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 500, durationMs: 500 }]);
+    assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 600, durationMs: 500 }]);
   });
 });
 
 test("no ledger database, or an unreadable one, yields no reading and closes every handle", async t => {
   await t.test("no database exists", async t2 => {
-    const clock = manualClock(10_000);
+    const clock = manualClock(29_000);
     const f = serverFixture(t2, { clock, sessionId: "session-none" });
     f.startTurn("t1");
-    await confirmStart(clock);
+    await settleServer(clock);
     clock.advance(500);
-    createDatabase(f.root, null);
-    const db = dbPath(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 500 });
+    const db = createDatabase(f.root, null);
+    insertSession(db, { id: f.session.sessionId, outputTokens: 500 });
+    f.setUsage(500);
     f.endTurn("t1");
     await settleServer(clock);
     await clock.pump({ maxSteps: 5 });
@@ -456,14 +497,15 @@ test("no ledger database, or an unreadable one, yields no reading and closes eve
   });
 
   await t.test("one database cannot be opened", async t2 => {
-    const clock = manualClock(11_000);
+    const clock = manualClock(30_000);
     const f = serverFixture(t2, { clock, sessionId: "session-broken" });
     createDatabase(f.root, "broken", { corrupt: true });
     const good = createDatabase(f.root, "good");
     f.startTurn("t1");
-    await confirmStart(clock);
+    await settleServer(clock);
     clock.advance(500);
-    insertSession(good, { id: f.session.id, outputTokens: 500 });
+    insertSession(good, { id: f.session.sessionId, outputTokens: 500 });
+    f.setUsage(500);
     f.endTurn("t1");
     await settleServer(clock);
     await clock.pump({ maxSteps: 5 });
@@ -472,15 +514,15 @@ test("no ledger database, or an unreadable one, yields no reading and closes eve
   });
 
   await t.test("a missing session row after a known start yields no reading", async t2 => {
-    const clock = manualClock(12_000);
+    const clock = manualClock(31_000);
     const f = serverFixture(t2, { clock, sessionId: "session-vanished" });
     const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
+    await seedRef(f, db, 1000);
     f.startTurn("t1");
-    await confirmStart(clock);
+    await settleServer(clock);
     clock.advance(500);
     const writer = new DatabaseSync(db);
-    writer.prepare("DELETE FROM sessions WHERE id = ?").run(f.session.id);
+    writer.prepare("DELETE FROM sessions WHERE id = ?").run(f.session.sessionId);
     writer.close();
     f.endTurn("t1");
     await settleServer(clock);
@@ -491,583 +533,438 @@ test("no ledger database, or an unreadable one, yields no reading and closes eve
 });
 
 test("a runtimeInfo session id is used when persistence carries none", async t => {
-  const clock = manualClock(13_000);
+  const clock = manualClock(32_000);
   const f = serverFixture(t, { clock, sessionId: "runtime-session", runtimeOnly: true });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 50 });
   f.startTurn("t1");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 150 });
+  insertSession(db, { id: f.session.sessionId, outputTokens: 100 });
+  f.setUsage(100);
   f.endTurn("t1");
   await settleServer(clock);
-  await clock.step();
   assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 100, durationMs: 500 }]);
 });
 
-test("two back-to-back turns finish the first one from the next start baseline", async t => {
-  const clock = manualClock(14_000);
-  const f = serverFixture(t, { clock, sessionId: "session-close" });
+test("the remembered session id is read synchronously before a slow refresh", async t => {
+  const clock = manualClock(40_000);
+  const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
+  await seedRef(f, db, 1000);
+  const release = f.holdRefresh("agent-a");
   f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(1000);
-  writeSession(db, f.session.id, { output_tokens: 300 });
-  f.endTurn("t1");
   await settleServer(clock);
-  // The first end read saw 300 and the settle sleep is still pending.
-  assert.equal(clock.queue.length, 1);
-  clock.advance(50);
-  f.startTurn("t2");
+  // While refresh is held, the turn's own tokens land in the ledger.
+  writeSession(db, f.session.sessionId, { output_tokens: 1100 });
+  clock.advance(100);
+  release();
   await settleServer(clock);
-  await confirmStart(clock);
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 1000 }]);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 450 });
-  f.endTurn("t2");
-  await settleServer(clock);
-  await clock.pump({ maxSteps: 3 });
-  assert.deepEqual(await readTurns(f.ledger), [
-    { turnId: "t1", tokens: 200, durationMs: 1000 },
-    { turnId: "t2", tokens: 150, durationMs: 500 },
-  ]);
-});
-
-test("a start baseline read more than 500 ms after the turn started yields no reading, and startedAt sets the duration", async t => {
-  await t.test("late start read is discarded", async t2 => {
-    const clock = manualClock(20_000);
-    const f = serverFixture(t2, { clock, sessionId: "session-late-start" });
-    const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
-    f.session.activeTurn = { turnId: "t1", startedAt: new Date(clock.now() - 600).toISOString() };
-    f.startTurn("t1");
-    await confirmStart(clock);
-    clock.advance(1000);
-    writeSession(db, f.session.id, { output_tokens: 300 });
-    f.endTurn("t1");
-    await settleServer(clock);
-    await clock.step();
-    assert.deepEqual(await readTurns(f.ledger), []);
-  });
-
-  await t.test("a start inside 500 ms uses startedAt for the duration", async t2 => {
-    const clock = manualClock(30_000);
-    const f = serverFixture(t2, { clock, sessionId: "session-early-start" });
-    const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
-    f.session.activeTurn = { turnId: "t1", startedAt: new Date(clock.now() - 200).toISOString() };
-    f.startTurn("t1");
-    await confirmStart(clock);
-    clock.advance(1000);
-    writeSession(db, f.session.id, { output_tokens: 300 });
-    f.endTurn("t1");
-    await settleServer(clock);
-    await clock.step();
-    assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 1200 }]);
-  });
-});
-
-test("the remembered session id is read synchronously before a slow refresh, and a changed session is re-read", async t => {
-  await t.test("slow refresh still uses the synchronous read", async t2 => {
-    const clock = manualClock(40_000);
-    const f = serverFixture(t2, { clock, sessionId: "session-slow-refresh", refreshDelayMs: 800 });
-    const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
-    f.startTurn("t1");
-    await confirmStart(clock);
-    clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 200 });
-    f.endTurn("t1");
-    await settleServer(clock);
-    await clock.step();
-    // The second turn's refresh is slow; the baseline must be the synchronous read at hook time.
-    f.session.activeTurn = { turnId: "t2", startedAt: new Date(clock.now() - 100).toISOString() };
-    f.startTurn("t2");
-    await settleServer(clock);
-    // Release the delayed refresh (it queued a sleep of refreshDelayMs).
-    while (clock.queue.length) await clock.step();
-    clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 350 });
-    f.endTurn("t2");
-    await settleServer(clock);
-    await clock.pump({ maxSteps: 5 });
-    const turns = await readTurns(f.ledger);
-    assert.deepEqual(turns.map(turn => ({ turnId: turn.turnId, tokens: turn.tokens })), [
-      { turnId: "t1", tokens: 100 },
-      { turnId: "t2", tokens: 150 },
-    ]);
-    assert.ok(turns.every(turn => turn.durationMs > 0));
-  });
-
-  await t.test("a changed session invalidates the remembered baseline", async t2 => {
-    const clock = manualClock(50_000);
-    const f = serverFixture(t2, { clock, sessionId: "session-old", refreshDelayMs: 1 });
-    const db = createDatabase(f.root, null);
-    insertSession(db, { id: "session-old", outputTokens: 100 });
-    insertSession(db, { id: "session-new", outputTokens: 500 });
-    f.startTurn("t1");
-    await confirmStart(clock);
-    while (clock.queue.length) await clock.step();
-    clock.advance(500);
-    writeSession(db, "session-old", { output_tokens: 200 });
-    f.endTurn("t1");
-    await settleServer(clock);
-    while (clock.queue.length) await clock.step();
-    f.session.id = "session-new";
-    f.session.activeTurn = null;
-    f.startTurn("t2");
-    await settleServer(clock);
-    while (clock.queue.length) await clock.step();
-    clock.advance(500);
-    writeSession(db, "session-new", { output_tokens: 600 });
-    f.endTurn("t2");
-    await settleServer(clock);
-    await clock.pump({ maxSteps: 5 });
-    const turns = await readTurns(f.ledger);
-    assert.deepEqual(turns.map(turn => ({ turnId: turn.turnId, tokens: turn.tokens })), [
-      { turnId: "t1", tokens: 100 },
-      { turnId: "t2", tokens: 100 },
-    ]);
-    assert.ok(turns.every(turn => turn.durationMs > 0));
-  });
-});
-
-test("back-to-back turns resolve both turns: A ends and B starts in the same millisecond", async t => {
-  const clock = manualClock(60_000);
-  const f = serverFixture(t, { clock, sessionId: "session-ab" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(1000);
-  writeSession(db, f.session.id, { output_tokens: 300 });
-  f.endTurn("t1");
-  // Same millisecond: B starts before A's end settle has read anything.
-  f.startTurn("t2");
-  await settleServer(clock);
-  await clock.step(); // the 150 ms re-read
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 1000 }]);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 450 });
-  f.endTurn("t2");
-  await settleServer(clock);
-  await clock.pump({ maxSteps: 5 });
-  assert.deepEqual(await readTurns(f.ledger), [
-    { turnId: "t1", tokens: 200, durationMs: 1000 },
-    { turnId: "t2", tokens: 150, durationMs: 650 },
-  ]);
-});
-
-test("a late write from the previous turn never lands in the next turn, and the following turn recovers", async t => {
-  const clock = manualClock(70_000);
-  const f = serverFixture(t, { clock, sessionId: "session-ab-race" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 0 });
-  f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(1000);
-  // The previous turn's 2,000 tokens have not reached the ledger when the next turn samples.
-  f.endTurn("t1");
-  await settleServer(clock);
-  f.startTurn("t2");
-  await settleServer(clock);
-  await confirmStart(clock);
-  assert.deepEqual(await readTurns(f.ledger), []);
-  writeSession(db, f.session.id, { output_tokens: 2000 });
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 2500 });
-  f.endTurn("t2");
-  await settleServer(clock);
-  await clock.pump({ maxSteps: 25 });
-  assert.deepEqual(await readTurns(f.ledger), []);
-  f.startTurn("t3");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 2800 });
-  f.endTurn("t3");
-  await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t3", tokens: 300, durationMs: 500 }]);
-});
-
-test("a failed turn's late write stays out of the next turn, and the following turn recovers", async t => {
-  const clock = manualClock(18_000);
-  const f = serverFixture(t, { clock, sessionId: "session-failed-late" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(400);
-  f.endTurn("t1", "failed");
-  await settleServer(clock);
-  f.startTurn("t2");
-  await settleServer(clock);
-  await confirmStart(clock);
-  writeSession(db, f.session.id, { output_tokens: 800 });
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 1000 });
-  f.endTurn("t2");
-  await settleServer(clock);
-  await clock.pump({ maxSteps: 25 });
-  assert.deepEqual(await readTurns(f.ledger), []);
-  f.startTurn("t3");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 1300 });
-  f.endTurn("t3");
-  await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t3", tokens: 300, durationMs: 500 }]);
-});
-
-test("a canceled turn followed immediately by the next turn keeps both empty until a clean turn", async t => {
-  const clock = manualClock(19_000);
-  const f = serverFixture(t, { clock, sessionId: "session-cancel-late" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(400);
-  f.endTurn("t1", "canceled");
-  f.startTurn("t2");
-  await settleServer(clock);
-  await confirmStart(clock);
-  writeSession(db, f.session.id, { output_tokens: 800 });
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 1000 });
-  f.endTurn("t2");
-  await settleServer(clock);
-  await clock.pump({ maxSteps: 25 });
-  assert.deepEqual(await readTurns(f.ledger), []);
-  f.startTurn("t3");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 1300 });
-  f.endTurn("t3");
-  await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t3", tokens: 300, durationMs: 500 }]);
-});
-
-test("a failed turn that already settled lets the next turn store a reading", async t => {
-  const clock = manualClock(21_000);
-  const f = serverFixture(t, { clock, sessionId: "session-failed-settled" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(400);
-  writeSession(db, f.session.id, { output_tokens: 500 });
-  f.endTurn("t1", "failed");
-  await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), []);
-  f.startTurn("t2");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 700 });
-  f.endTurn("t2");
-  await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t2", tokens: 200, durationMs: 500 }]);
-});
-
-test("a failed turn that wrote nothing settles after the full window and the next turn reads normally", async t => {
-  const clock = manualClock(22_000);
-  const f = serverFixture(t, { clock, sessionId: "session-failed-empty" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  f.startTurn("t1");
-  await confirmStart(clock);
   clock.advance(300);
-  f.endTurn("t1", "failed");
+  writeSession(db, f.session.sessionId, { output_tokens: 1400 });
+  f.setUsage(1400);
+  f.endTurn("t1");
   await settleServer(clock);
-  await clock.pump({ maxSteps: 22 });
+  const turns = await readTurns(f.ledger);
+  assert.deepEqual(turns, [{ turnId: "t1", tokens: 400, durationMs: 400 }]);
+});
+
+test("an old session's first turn within eight seconds of load stays empty and recovers after", async t => {
+  const clock = manualClock(50_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  insertSession(db, { id: f.session.sessionId, outputTokens: 1000 });
+  f.setUsage(1000);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  writeSession(db, f.session.sessionId, { output_tokens: 1200 });
+  f.setUsage(1200);
+  f.endTurn("t1");
+  await settleServer(clock);
   assert.deepEqual(await readTurns(f.ledger), []);
+  clock.advance(8_100);
   f.startTurn("t2");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 400 });
+  await settleServer(clock);
+  clock.advance(200);
+  writeSession(db, f.session.sessionId, { output_tokens: 1400 });
+  f.setUsage(1400);
   f.endTurn("t2");
   await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t2", tokens: 300, durationMs: 500 }]);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t2", tokens: 200, durationMs: 200 }]);
 });
 
 test("two normal turns back to back both store their own difference", async t => {
-  const clock = manualClock(23_000);
-  const f = serverFixture(t, { clock, sessionId: "session-adjacent" });
+  const clock = manualClock(51_000);
+  const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
+  await seedRef(f, db, 1000);
   f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(1000);
-  writeSession(db, f.session.id, { output_tokens: 300 });
-  f.endTurn("t1");
   await settleServer(clock);
+  clock.advance(500);
+  writeSession(db, f.session.sessionId, { output_tokens: 1300 });
+  f.setUsage(1300);
+  f.endTurn("t1");
   f.startTurn("t2");
   await settleServer(clock);
-  await confirmStart(clock);
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 1000 }]);
   clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 450 });
+  writeSession(db, f.session.sessionId, { output_tokens: 1450 });
+  f.setUsage(1450);
   f.endTurn("t2");
   await settleServer(clock);
-  await clock.step();
   assert.deepEqual(await readTurns(f.ledger), [
-    { turnId: "t1", tokens: 200, durationMs: 1000 },
+    { turnId: "t1", tokens: 300, durationMs: 500 },
     { turnId: "t2", tokens: 150, durationMs: 500 },
   ]);
 });
 
-test("another writer between turns that has settled does not disturb the next turn", async t => {
-  const clock = manualClock(24_000);
-  const f = serverFixture(t, { clock, sessionId: "session-other-writer" });
+test("a split previous write never shows the partial value or an inflated next turn", async t => {
+  const clock = manualClock(60_000);
+  const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
   f.startTurn("t1");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(1000);
-  writeSession(db, f.session.id, { output_tokens: 300 });
+  insertSession(db, { id: f.session.sessionId, outputTokens: 1500 });
+  f.setUsage(2000);
   f.endTurn("t1");
   await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 1000 }]);
-  writeSession(db, f.session.id, { output_tokens: 400 });
   f.startTurn("t2");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 500 });
+  await settleServer(clock);
+  writeSession(db, f.session.sessionId, { output_tokens: 2000 });
+  await clock.step();
+  clock.advance(300);
+  writeSession(db, f.session.sessionId, { output_tokens: 2300 });
+  f.setUsage(2300);
   f.endTurn("t2");
   await settleServer(clock);
+  const turns = await readTurns(f.ledger);
+  const t1 = turns.find(turn => turn.turnId === "t1");
+  const t2 = turns.find(turn => turn.turnId === "t2");
+  if (t1) assert.equal(t1.tokens, 2000);
+  if (t2) assert.equal(t2.tokens, 300);
+  assert.equal(turns.some(turn => turn.tokens === 1500 || turn.tokens === 800), false,
+    "neither the partial value nor an inflated next turn is stored");
+});
+
+test("three rapid turns with the first write landing late never store a wrong count", async t => {
+  const clock = manualClock(70_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.setUsage(1500);
+  f.endTurn("t1");
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(100);
+  f.setUsage(1600);
+  f.endTurn("t2");
+  f.startTurn("t3");
+  await settleServer(clock);
+  clock.advance(100);
+  f.setUsage(1700);
+  f.endTurn("t3");
+  await settleServer(clock);
+  writeSession(db, f.session.sessionId, { output_tokens: 1700 });
+  await clock.pump({ maxSteps: 45 });
+  const turns = await readTurns(f.ledger);
+  for (const [turnId, expected] of [["t1", 500], ["t2", 100], ["t3", 100]]) {
+    const entry = turns.find(turn => turn.turnId === turnId);
+    if (entry) assert.equal(entry.tokens, expected, `${turnId} must be empty or its own count`);
+  }
+});
+
+test("a reference turn with a late 2000 write and a 500 next turn stores both counts", async t => {
+  const clock = manualClock(80_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(500);
+  f.setUsage(3000);
+  f.endTurn("t1");
+  await settleServer(clock);
+  f.startTurn("t2");
+  await settleServer(clock);
+  writeSession(db, f.session.sessionId, { output_tokens: 3000 });
   await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [
-    { turnId: "t1", tokens: 200, durationMs: 1000 },
-    { turnId: "t2", tokens: 100, durationMs: 500 },
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 3500 });
+  f.setUsage(3500);
+  f.endTurn("t2");
+  await settleServer(clock);
+  const turns = await readTurns(f.ledger);
+  assert.deepEqual(turns.map(turn => ({ turnId: turn.turnId, tokens: turn.tokens })), [
+    { turnId: "t1", tokens: 2000 },
+    { turnId: "t2", tokens: 500 },
   ]);
 });
 
-test("a next turn that starts before the previous end event is never proven", async t => {
-  const clock = manualClock(25_000);
-  const f = serverFixture(t, { clock, sessionId: "session-no-end" });
+test("the same next turn stays empty when the reference turn's write never lands", async t => {
+  const clock = manualClock(81_000);
+  const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
+  await seedRef(f, db, 1000);
   f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(1000);
-  writeSession(db, f.session.id, { output_tokens: 300 });
-  f.startTurn("t2");
-  await confirmStart(clock);
+  await settleServer(clock);
   clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 450 });
+  f.setUsage(3000);
+  f.endTurn("t1");
+  await settleServer(clock);
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1500 });
+  f.setUsage(3500);
   f.endTurn("t2");
   await settleServer(clock);
   await clock.pump({ maxSteps: 25 });
   assert.deepEqual(await readTurns(f.ledger), []);
 });
 
-test("a session change starts the new session from its own baseline and drops the old tail", async t => {
-  const clock = manualClock(26_000);
-  const f = serverFixture(t, { clock, sessionId: "session-old-tail" });
+test("a failed turn with a late 800 write keeps the next turn empty", async t => {
+  const clock = manualClock(82_000);
+  const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: "session-old-tail", outputTokens: 100 });
-  insertSession(db, { id: "session-new-tail", outputTokens: 500 });
+  await seedRef(f, db, 1000);
   f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, "session-old-tail", { output_tokens: 600 });
-  f.endTurn("t1");
   await settleServer(clock);
-  f.session.id = "session-new-tail";
-  f.session.activeTurn = null;
-  f.startTurn("t2");
-  await settleServer(clock);
-  await confirmStart(clock);
-  assert.deepEqual(await readTurns(f.ledger), []);
-  clock.advance(500);
-  writeSession(db, "session-new-tail", { output_tokens: 600 });
-  f.endTurn("t2");
-  await settleServer(clock);
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t2", tokens: 100, durationMs: 500 }]);
-});
-
-test("two agents sharing one session id with overlapping turns both yield no reading", async t => {
-  await t.test("both turns running at the same time", async t2 => {
-    const clock = manualClock(27_000);
-    const f = serverFixture(t2, { clock, sessionId: "session-shared" });
-    const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
-    f.startTurn("t1");
-    await confirmStart(clock);
-    f.startTurn("u1", { id: "agent-b" });
-    await confirmStart(clock);
-    clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 200 });
-    f.endTurn("t1");
-    await settleServer(clock);
-    clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 300 });
-    f.endTurn("u1", "completed", { id: "agent-b" });
-    await settleServer(clock);
-    await clock.pump({ maxSteps: 25 });
-    assert.deepEqual(await readTurns(f.ledger, "agent-a"), []);
-    assert.deepEqual(await readTurns(f.ledger, "agent-b"), []);
-    assert.equal(f.module.openLedgerHandlesForTests(), 0);
-  });
-
-  await t.test("the first turn ended but its tail was still unsettled", async t2 => {
-    const clock = manualClock(27_500);
-    const f = serverFixture(t2, { clock, sessionId: "session-shared-unsettled" });
-    const db = createDatabase(f.root, null);
-    insertSession(db, { id: f.session.id, outputTokens: 100 });
-    f.startTurn("t1");
-    await confirmStart(clock);
-    clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 200 });
-    f.endTurn("t1");
-    await settleServer(clock);
-    f.startTurn("u1", { id: "agent-b" });
-    await settleServer(clock);
-    await confirmStart(clock);
-    clock.advance(500);
-    writeSession(db, f.session.id, { output_tokens: 300 });
-    f.endTurn("u1", "completed", { id: "agent-b" });
-    await settleServer(clock);
-    await clock.pump({ maxSteps: 25 });
-    assert.deepEqual(await readTurns(f.ledger, "agent-a"), []);
-    assert.deepEqual(await readTurns(f.ledger, "agent-b"), []);
-  });
-});
-
-test("stopping the ledger clears tails and live turn state", async t => {
-  const clock = manualClock(28_000);
-  const f = serverFixture(t, { clock, sessionId: "session-stop-tail" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(500);
+  clock.advance(400);
+  f.setUsage(1000);
   f.endTurn("t1", "failed");
   await settleServer(clock);
-  assert.equal(f.ledger.tailStateForTests().tails, 1);
-  assert.equal(f.ledger.tailStateForTests().liveTurns, 1);
-  assert.ok(f.ledger.pendingDelaysForTests() >= 1);
-  f.ledger.stop();
-  assert.deepEqual(f.ledger.tailStateForTests(), { tails: 0, liveTurns: 0 });
-  assert.equal(f.ledger.pendingDelaysForTests(), 0);
-  assert.equal(f.ledger.pendingWaitersForTests(), 0);
-  assert.equal(f.module.openLedgerHandlesForTests(), 0);
-});
-
-test("readings are capped at 500 in total across agents", async t => {
-  const root = makeRoot(t);
-  const tsModules = createTsModules();
-  const module = tsModules.load(join(repositoryRoot, "server/turn-ledger.ts"));
-  let time = 80_000;
-  const ledger = module.createTurnLedger({
-    root,
-    now: () => time,
-    sleep: async ms => { time += ms; },
-  });
-  t.after(() => ledger.stop());
-  const db = createDatabase(root, null);
-  insertSession(db, { id: "session-cap", outputTokens: 0 });
-  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { persistence: { sessionId: "session-cap" } } }) }) } };
-  let value = 0;
-  for (let i = 0; i < 501; i += 1) {
-    const agentId = `cap-agent-${Math.floor(i / 50)}`;
-    const agent = { id: agentId, provider: "hermes-test", background: false };
-    ledger.start({ agent, turnId: `t${i}` }, paseo);
-    for (let j = 0; j < 8; j += 1) await new Promise(resolve => setImmediate(resolve));
-    time += 10;
-    value += 10;
-    writeSession(db, "session-cap", { output_tokens: value });
-    ledger.end({ agent, turnId: `t${i}`, outcome: { kind: "completed" } }, paseo);
-    for (let j = 0; j < 16; j += 1) await new Promise(resolve => setImmediate(resolve));
-  }
-  const counts = [];
-  for (let a = 0; a <= 10; a += 1) {
-    counts.push((await ledger.read({ agentId: `cap-agent-${a}` })).turns.length);
-  }
-  assert.equal(counts.reduce((sum, count) => sum + count, 0), 500);
-  assert.equal(counts[0], 49, "the oldest reading was dropped at the total cap");
-  assert.equal(counts[10], 1);
-  assert.equal(module.openLedgerHandlesForTests(), 0);
-});
-
-test("the next start does not finish the previous turn when its baseline changes in the re-read window", async t => {
-  const clock = manualClock(15_000);
-  const f = serverFixture(t, { clock, sessionId: "session-close-other" });
-  const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
-  f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(1000);
-  writeSession(db, f.session.id, { output_tokens: 300 });
-  f.endTurn("t1");
-  await settleServer(clock);
-  assert.equal(clock.queue.length, 1);
-  // A background/other write moved the row before the next turn's start read.
-  clock.advance(50);
-  writeSession(db, f.session.id, { output_tokens: 350 });
   f.startTurn("t2");
   await settleServer(clock);
-  assert.deepEqual(await readTurns(f.ledger), []);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 450 });
+  clock.advance(200);
+  writeSession(db, f.session.sessionId, { output_tokens: 2000 });
+  f.setUsage(2000);
   f.endTurn("t2");
   await settleServer(clock);
-  await clock.pump({ maxSteps: 25 });
-  // The re-read saw 450 instead of 350: neither turn can be proven.
   assert.deepEqual(await readTurns(f.ledger), []);
 });
 
-test("background turns and turns without an id never enter the readings or disturb a pending read", async t => {
-  const clock = manualClock(16_000);
-  const f = serverFixture(t, { clock, sessionId: "session-bg" });
+test("a canceled turn that wrote nothing leaves the turn right after it empty until eight seconds pass", async t => {
+  const clock = manualClock(83_000);
+  const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
+  await seedRef(f, db, 1000);
   f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 300 });
-  f.endTurn("t1");
   await settleServer(clock);
-  assert.equal(clock.queue.length, 1);
-  // A background turn and an id-less turn for the same agent are ignored and do not
-  // supersede the pending settle of t1.
-  f.startTurn("bg", { background: true });
-  f.endTurn("bg", "completed", { background: true });
-  f.startTurn(null);
-  f.endTurn(null);
+  clock.advance(100);
+  f.endTurn("t1", "canceled");
   await settleServer(clock);
-  assert.equal(clock.queue.length, 1, "the background turn did not cancel t1's settle wait");
-  await clock.step();
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 500 }]);
-
-  // Another Hermes agent's background turn is ignored too.
-  f.session.id = "session-helper";
-  f.startTurn("helper-turn", { id: "helper-agent", background: true });
-  f.endTurn("helper-turn", "completed", { id: "helper-agent", background: true });
+  f.startTurn("t2");
   await settleServer(clock);
-  assert.deepEqual(await readTurns(f.ledger, "helper-agent"), []);
-  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 500 }]);
+  clock.advance(200);
+  writeSession(db, f.session.sessionId, { output_tokens: 1200 });
+  f.setUsage(1200);
+  f.endTurn("t2");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+  clock.advance(8_100);
+  f.startTurn("t3");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1300 });
+  f.setUsage(1300);
+  f.endTurn("t3");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t3", tokens: 100, durationMs: 100 }]);
 });
 
-test("stopping the ledger clears readings, timers and waiters", async t => {
-  const clock = manualClock(17_000);
-  const f = serverFixture(t, { clock, sessionId: "session-stop" });
+test("a canceled turn whose tokens land late keeps the next turn empty", async t => {
+  const clock = manualClock(84_000);
+  const f = serverFixture(t, { clock });
   const db = createDatabase(f.root, null);
-  insertSession(db, { id: f.session.id, outputTokens: 100 });
+  await seedRef(f, db, 1000);
   f.startTurn("t1");
-  await confirmStart(clock);
-  clock.advance(500);
-  writeSession(db, f.session.id, { output_tokens: 300 });
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("t1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(200);
+  writeSession(db, f.session.sessionId, { output_tokens: 1600 });
+  f.setUsage(1600);
+  f.endTurn("t2");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("a background turn with usage verifies the reference and the next turn stores its own difference", async t => {
+  const clock = manualClock(85_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn(null);
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1500 });
+  f.setUsage(1500);
+  f.endTurn(null);
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+  clock.advance(1000);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  writeSession(db, f.session.sessionId, { output_tokens: 1700 });
+  f.setUsage(1700);
   f.endTurn("t1");
   await settleServer(clock);
-  assert.equal(clock.queue.length, 1);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 200 }]);
+});
+
+test("a background turn with no reported usage is unverified and the next turn recovers after eight seconds", async t => {
+  const clock = manualClock(86_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn(null);
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1500 });
+  f.setUsage(null);
+  f.endTurn(null);
+  await settleServer(clock);
+  clock.advance(10_000);
+  f.setUsage(1000);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  writeSession(db, f.session.sessionId, { output_tokens: 1700 });
+  f.setUsage(1200);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 200, durationMs: 200 }]);
+});
+
+test("a completed turn whose end refresh has no usage stays empty", async t => {
+  const clock = manualClock(87_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  writeSession(db, f.session.sessionId, { output_tokens: 1200 });
+  f.setUsage(null);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("two agents on one session with a slow refresh never store a wrong count", async t => {
+  const clock = manualClock(100_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  const shared = "session-shared";
+  f.addAgent("agent-b", { sessionId: shared, usage: 1000 });
+  f.session.sessionId = shared;
+  insertSession(db, { id: shared, outputTokens: 1000 });
+  f.setUsage(1000);
+  clock.advance(8_100);
+  f.setUsage(1000);
+  f.startTurn("seed-a");
+  await settleServer(clock);
+  writeSession(db, shared, { output_tokens: 1100 });
+  f.setUsage(1100);
+  f.endTurn("seed-a");
+  await settleServer(clock);
+  f.setUsage(1100, "agent-b");
+  f.startTurn("seed-b", { id: "agent-b" });
+  await settleServer(clock);
+  writeSession(db, shared, { output_tokens: 1200 });
+  f.setUsage(1200, "agent-b");
+  f.endTurn("seed-b", "completed", { id: "agent-b" });
+  await settleServer(clock);
+  const releaseB = f.holdRefresh("agent-b");
+  f.setUsage(1200, "agent-b");
+  f.startTurn("b1", { id: "agent-b" });
+  await settleServer(clock);
+  clock.advance(9_000);
+  f.setUsage(1200, "agent-a");
+  f.startTurn("a1");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, shared, { output_tokens: 1800 });
+  f.setUsage(1800, "agent-a");
+  f.endTurn("a1");
+  await settleServer(clock);
+  releaseB();
+  await settleServer(clock);
+  f.setUsage(2100, "agent-b");
+  clock.advance(100);
+  writeSession(db, shared, { output_tokens: 2100 });
+  f.endTurn("b1", "completed", { id: "agent-b" });
+  await settleServer(clock);
+  const aTurns = await readTurns(f.ledger, "agent-a");
+  const bTurns = await readTurns(f.ledger, "agent-b");
+  assert.deepEqual(aTurns, [{ turnId: "a1", tokens: 600, durationMs: 100 }]);
+  assert.deepEqual(bTurns, []);
+});
+
+test("two agents on one session with overlapping turns both stay empty", async t => {
+  const clock = manualClock(101_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  const shared = "session-overlap";
+  f.addAgent("agent-b", { sessionId: shared, usage: 1000 });
+  f.session.sessionId = shared;
+  insertSession(db, { id: shared, outputTokens: 1000 });
+  f.setUsage(1000);
+  clock.advance(8_100);
+  f.startTurn("t1");
+  await settleServer(clock);
+  f.setUsage(1000, "agent-b");
+  f.startTurn("u1", { id: "agent-b" });
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, shared, { output_tokens: 1200 });
+  f.setUsage(1200);
+  f.endTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, shared, { output_tokens: 1300 });
+  f.setUsage(1300, "agent-b");
+  f.endTurn("u1", "completed", { id: "agent-b" });
+  await settleServer(clock);
+  await clock.pump({ maxSteps: 25 });
+  assert.deepEqual(await readTurns(f.ledger, "agent-a"), []);
+  assert.deepEqual(await readTurns(f.ledger, "agent-b"), []);
+});
+
+test("a turn on a background agent is verified silently and never stores a reading", async t => {
+  const clock = manualClock(109_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  f.addAgent("agent-bg", { sessionId: "session-bg" });
+  f.startTurn("bg1", { id: "agent-bg", background: true });
+  await settleServer(clock);
+  clock.advance(100);
+  insertSession(db, { id: "session-bg", outputTokens: 500 });
+  f.setUsage(500, "agent-bg");
+  f.endTurn("bg1", "completed", { id: "agent-bg", background: true });
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger, "agent-bg"), []);
+  assert.equal(f.ledger.stateForTests().refs, 1, "the background turn updated the reference");
+});
+
+test("stopping the ledger clears readings, refs, timers and waiters", async t => {
+  const clock = manualClock(110_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(500);
+  f.setUsage(3000);
+  f.endTurn("t1");
+  await settleServer(clock);
   let waiterSettled = false;
   const waiting = f.ledger.read({ agentId: "agent-a", waitTurnId: "t1" }).then(result => {
     waiterSettled = true;
@@ -1081,44 +978,133 @@ test("stopping the ledger clears readings, timers and waiters", async t => {
   assert.deepEqual(await readTurns(f.ledger), []);
   assert.equal(f.ledger.pendingDelaysForTests(), 0);
   assert.equal(f.ledger.pendingWaitersForTests(), 0);
+  assert.deepEqual(f.ledger.stateForTests(), { refs: 0, unverified: 0, sessions: 0, pending: 0 });
   assert.equal(f.module.openLedgerHandlesForTests(), 0);
 });
 
-test("the read RPC waits for a named running turn and times out when it never settles", async t => {
+test("the read RPC waits for verification and is released on early exits", async t => {
   const root = makeRoot(t);
   const tsModules = createTsModules();
   const module = tsModules.load(join(repositoryRoot, "server/turn-ledger.ts"));
-  const ledger = module.createTurnLedger({ root, pollIntervalMs: 5, settleMaxWaitMs: 300, rpcWaitMs: 350 });
+  const ledger = module.createTurnLedger({ root, pollIntervalMs: 5, settleMaxWaitMs: 150, rpcWaitMs: 250 });
   t.after(() => ledger.stop());
   const db = createDatabase(root, null);
-  insertSession(db, { id: "session-rpc", outputTokens: 100 });
-  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { persistence: { sessionId: "session-rpc" } } }) }) } };
+  let usage = 0;
+  const paseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({
+          agent: { persistence: { sessionId: "session-rpc" }, lastUsage: { outputTokens: usage } },
+        }),
+      }),
+    },
+  };
   const agent = { id: "agent-rpc", provider: "hermes-test", background: false };
   ledger.start({ agent, turnId: "a1" }, paseo);
-  await new Promise(resolve => setTimeout(resolve, 5));
-  const started = Date.now();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const waitStart = Date.now();
   const waiting = ledger.read({ agentId: "agent-rpc", waitTurnId: "a1" });
-  // Let the start re-read settle before the turn writes its tokens.
-  await new Promise(resolve => setTimeout(resolve, 200));
-  writeSession(db, "session-rpc", { output_tokens: 400 });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  usage = 300;
+  insertSession(db, { id: "session-rpc", outputTokens: 300 });
   ledger.end({ agent, turnId: "a1", outcome: { kind: "completed" } }, paseo);
   const waited = await waiting;
-  const elapsed = Date.now() - started;
   assert.equal(waited.turns.length, 1);
   assert.equal(waited.turns[0].turnId, "a1");
   assert.equal(waited.turns[0].tokens, 300);
-  assert.ok(waited.turns[0].durationMs > 0);
-  assert.ok(elapsed >= 150 && elapsed < 600, `waited ${elapsed} ms for the settled turn`);
+  assert.ok(Date.now() - waitStart < 200, "the waiter was released when the turn verified");
 
-  // A turn that never ends makes the wait time out and returns what is already stored.
   ledger.start({ agent, turnId: "a2" }, paseo);
-  await new Promise(resolve => setTimeout(resolve, 5));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const failedStart = Date.now();
+  const failedWait = ledger.read({ agentId: "agent-rpc", waitTurnId: "a2" });
+  ledger.end({ agent, turnId: "a2", outcome: { kind: "failed", error: { message: "boom" } } }, paseo);
+  const failedResult = await failedWait;
+  assert.ok(Date.now() - failedStart < 100, "a failed turn releases its waiter immediately");
+  assert.equal(failedResult.turns.length, 1);
+
+  ledger.start({ agent, turnId: "a3" }, paseo);
   const timeoutStart = Date.now();
-  const timedOut = await ledger.read({ agentId: "agent-rpc", waitTurnId: "a2" });
+  const timedOut = await ledger.read({ agentId: "agent-rpc", waitTurnId: "a3" });
   const timeoutElapsed = Date.now() - timeoutStart;
-  assert.equal(timedOut.turns.some(turn => turn.turnId === "a2"), false);
   assert.equal(timedOut.turns.length, 1);
-  assert.ok(timeoutElapsed >= 250 && timeoutElapsed < 900, `timed out after ${timeoutElapsed} ms`);
+  assert.ok(timeoutElapsed >= 200 && timeoutElapsed < 600, `timed out after ${timeoutElapsed} ms`);
+});
+
+test("readings are capped at 500 in total across agents", async t => {
+  const root = makeRoot(t);
+  const tsModules = createTsModules();
+  const module = tsModules.load(join(repositoryRoot, "server/turn-ledger.ts"));
+  let time = 80_000;
+  const ledger = module.createTurnLedger({ root, now: () => time, sleep: async ms => { time += ms; } });
+  t.after(() => ledger.stop());
+  const db = createDatabase(root, null);
+  const ledgerValues = new Map();
+  const usageValues = new Map();
+  const paseo = {
+    agents: {
+      ref: agentId => ({
+        refresh: async () => ({
+          agent: {
+            persistence: { sessionId: `session-${agentId}` },
+            lastUsage: { outputTokens: usageValues.get(agentId) ?? 0 },
+          },
+        }),
+      }),
+    },
+  };
+  for (let i = 0; i < 501; i += 1) {
+    const agentId = `cap-agent-${Math.floor(i / 50)}`;
+    const agent = { id: agentId, provider: "hermes-test", background: false };
+    const sid = `session-${agentId}`;
+    const startVal = ledgerValues.get(agentId) ?? 0;
+    const hasRow = ledgerValues.has(agentId);
+    usageValues.set(agentId, startVal);
+    ledger.start({ agent, turnId: `t${i}` }, paseo);
+    for (let j = 0; j < 8; j += 1) await new Promise(resolve => setImmediate(resolve));
+    time += 10;
+    const nextLedger = startVal + 10;
+    ledgerValues.set(agentId, nextLedger);
+    if (hasRow) writeSession(db, sid, { output_tokens: nextLedger });
+    else insertSession(db, { id: sid, outputTokens: nextLedger });
+    usageValues.set(agentId, nextLedger);
+    ledger.end({ agent, turnId: `t${i}`, outcome: { kind: "completed" } }, paseo);
+    for (let j = 0; j < 24; j += 1) await new Promise(resolve => setImmediate(resolve));
+  }
+  const counts = [];
+  for (let a = 0; a <= 10; a += 1) {
+    counts.push((await ledger.read({ agentId: `cap-agent-${a}` })).turns.length);
+  }
+  assert.equal(counts.reduce((sum, count) => sum + count, 0), 500);
+  assert.equal(counts[0], 49, "the oldest reading was dropped at the total cap");
+  assert.equal(counts[10], 1);
+  assert.equal(module.openLedgerHandlesForTests(), 0);
+});
+
+test("a new conversation's second turn never shows the late first turn's 2000 plus its own 500", async t => {
+  const clock = manualClock(105_000);
+  const f = serverFixture(t, { clock, sessionId: "session-second" });
+  const db = createDatabase(f.root, null);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(500);
+  f.setUsage(2000);
+  f.endTurn("t1");
+  await settleServer(clock);
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(500);
+  f.setUsage(2500);
+  insertSession(db, { id: f.session.sessionId, outputTokens: 2500 });
+  f.endTurn("t2");
+  await settleServer(clock);
+  await clock.pump({ maxSteps: 25 });
+  const turns = await readTurns(f.ledger);
+  assert.equal(turns.some(turn => turn.tokens === 2500), false);
+  for (const [turnId, expected] of [["t1", 2000], ["t2", 500]]) {
+    const entry = turns.find(turn => turn.turnId === turnId);
+    if (entry) assert.equal(entry.tokens, expected, `${turnId} must be empty or its own count`);
+  }
 });
 
 test("the shared RPC contract validates its input and output strictly", t => {
