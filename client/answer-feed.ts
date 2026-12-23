@@ -311,6 +311,11 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   let feedProvider: string | null = null;
   // Subscription whose first ledger backfill request has been issued.
   let ledgerBackfillSubscription = -1;
+  // Consecutive failed backfill attempts for one subscription; retried a few times.
+  let ledgerBackfillFailures = 0;
+  let ledgerBackfillFailureSubscription = -1;
+  let ledgerClaimToken = 0;
+  const MAX_LEDGER_BACKFILL_RETRIES = 3;
   // Wall-clock start of the tracked turn (its `turn_started` timestamp); the whole-turn
   // average uses the span from here to the terminal event as its denominator.
   let turnStartedAt: number | null = null;
@@ -386,10 +391,32 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   const requestLedgerSync = (waitTurnId: string | null, at: ReadBinding): void => {
     const rpc = input.rpc ?? sharedTurnLedgerRpc;
     if (!rpc || stopped || !bindingIsCurrent(at)) return;
+    const previousClaim = ledgerBackfillSubscription;
+    const claimToken = ++ledgerClaimToken;
     ledgerBackfillSubscription = subscriptionId;
+    const isBackfill = waitTurnId === null;
+    const recordFailure = () => {
+      if (ledgerClaimToken !== claimToken) return;
+      if (ledgerBackfillSubscription === subscriptionId && previousClaim !== subscriptionId) {
+        ledgerBackfillSubscription = previousClaim;
+      }
+      if (isBackfill) {
+        if (ledgerBackfillFailureSubscription !== subscriptionId) {
+          ledgerBackfillFailureSubscription = subscriptionId;
+          ledgerBackfillFailures = 0;
+        }
+        ledgerBackfillFailures += 1;
+      }
+    };
+    const recordSuccess = () => {
+      if (!isBackfill) return;
+      ledgerBackfillFailureSubscription = subscriptionId;
+      ledgerBackfillFailures = 0;
+    };
     try {
       const reply = rpc(turnLedgerRpc, waitTurnId ? { agentId: input.agentId, waitTurnId } : { agentId: input.agentId });
       void Promise.resolve(reply).then(result => {
+        recordSuccess();
         if (stopped || !bindingIsCurrent(at)) return;
         const turns = result && Array.isArray(result.turns) ? result.turns : [];
         let changed = false;
@@ -404,17 +431,22 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         }
         if (changed) applyLedgerResults(at);
       }).catch(() => {
+        recordFailure();
         // A failed ledger read shows no number and must not disturb the timeline feed.
       });
     } catch {
+      recordFailure();
       // A synchronous RPC failure is the same silent miss.
     }
   };
   // The first ledger backfill is sent once per subscription, as soon as the provider is
   // known after the first read (a snapshot may omit it until a later refresh or event).
+  // A failed attempt releases the claim so the next timeline read can retry it.
   const requestLedgerBackfillOnce = (at: ReadBinding, provider: string | null = feedProvider): void => {
     if (!provider || !reportsCumulativeUsage(provider)) return;
     if (ledgerBackfillSubscription === subscriptionId) return;
+    if (ledgerBackfillFailureSubscription === subscriptionId
+      && ledgerBackfillFailures > MAX_LEDGER_BACKFILL_RETRIES) return;
     requestLedgerSync(null, at);
   };
 
@@ -689,11 +721,6 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         if (stopped || subscription !== subscriptionId) return;
         if (item.subscription !== subscription || item.epoch !== dataEpoch) continue;
         dispatchData(item.message);
-      }
-      if (reportsCumulativeUsage(feedProvider)) {
-        // First read (and every resubscription): the ledger may hold turns finished while
-        // the page was closed or disconnected, so one read backfills them.
-        requestLedgerBackfillOnce(binding());
       }
       await chain;
       return;

@@ -1075,6 +1075,180 @@ test("another agent's activity blocks the catch-up recovery", async t => {
     "both agents remain unverified; a recovery would have cleared the active agent's mark");
 });
 
+test("a new conversation whose first turn was interrupted or failed recovers on the following turns", async t => {
+  for (const kind of ["canceled", "failed"]) {
+    await t.test(kind, async t2 => {
+      const clock = manualClock(115_000);
+      const f = serverFixture(t2, { clock, sessionId: `session-first-${kind}` });
+      const db = createDatabase(f.root, null);
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.endTurn("c1", kind);
+      await settleServer(clock);
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(100);
+      insertSession(db, { id: f.session.sessionId, outputTokens: 300 });
+      f.setUsage(300);
+      f.endTurn("t1");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), []);
+      f.startTurn("t2");
+      await settleServer(clock);
+      clock.advance(100);
+      writeSession(db, f.session.sessionId, { output_tokens: 450 });
+      f.setUsage(450);
+      f.endTurn("t2");
+      await settleServer(clock);
+      f.startTurn("t3");
+      await settleServer(clock);
+      clock.advance(100);
+      writeSession(db, f.session.sessionId, { output_tokens: 550 });
+      f.setUsage(550);
+      f.endTurn("t3");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), [
+        { turnId: "t2", tokens: 150, durationMs: 100 },
+        { turnId: "t3", tokens: 100, durationMs: 100 },
+      ]);
+    });
+  }
+});
+
+test("an interrupted turn after a rebuild recovers on the following turns", async t => {
+  const clock = manualClock(116_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.setUsage(0);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1400 });
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1600 });
+  f.setUsage(200);
+  f.endTurn("t2");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+  f.startTurn("t3");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1900 });
+  f.setUsage(500);
+  f.endTurn("t3");
+  await settleServer(clock);
+  f.startTurn("t4");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 2200 });
+  f.setUsage(800);
+  f.endTurn("t4");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [
+    { turnId: "t3", tokens: 300, durationMs: 100 },
+    { turnId: "t4", tokens: 300, durationMs: 100 },
+  ]);
+});
+
+test("a rebuilt turn whose interrupted write lands late never stores a wrong count and recovers", async t => {
+  const clock = manualClock(117_000);
+  const f = serverFixture(t, { clock });
+  const db = createDatabase(f.root, null);
+  await seedRef(f, db, 1000);
+  f.setUsage(0);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1200 });
+  f.setUsage(200);
+  f.endTurn("t2");
+  await settleServer(clock);
+  await clock.step();
+  assert.deepEqual(await readTurns(f.ledger), []);
+  f.startTurn("t3");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 1900 });
+  f.setUsage(500);
+  f.endTurn("t3");
+  await settleServer(clock);
+  await clock.pump({ maxSteps: 25 });
+  assert.deepEqual(await readTurns(f.ledger), []);
+  f.startTurn("t4");
+  await settleServer(clock);
+  clock.advance(100);
+  writeSession(db, f.session.sessionId, { output_tokens: 2000 });
+  f.setUsage(600);
+  f.endTurn("t4");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t4", tokens: 100, durationMs: 100 }]);
+});
+
+test("an owed previous write recovered by the usage delta stays empty or correct and later recovers", async t => {
+  for (const placement of ["before next turn", "during next turn"]) {
+    await t.test(placement, async t2 => {
+      const clock = manualClock(placement === "before next turn" ? 118_000 : 119_000);
+      const f = serverFixture(t2, { clock });
+      const db = createDatabase(f.root, null);
+      await seedRef(f, db, 1000);
+      f.startTurn("o1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.setUsage(3000);
+      f.endTurn("o1");
+      await settleServer(clock);
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(100);
+      writeSession(db, f.session.sessionId, { output_tokens: 1300 });
+      f.setUsage(3300);
+      f.endTurn("t1");
+      await settleServer(clock);
+      await clock.pump({ maxSteps: 25 });
+      assert.deepEqual(await readTurns(f.ledger), [], "the recovery turn itself stays empty");
+      if (placement === "before next turn") {
+        writeSession(db, f.session.sessionId, { output_tokens: 3300 });
+      }
+      f.startTurn("t2");
+      await settleServer(clock);
+      clock.advance(100);
+      if (placement === "before next turn") {
+        writeSession(db, f.session.sessionId, { output_tokens: 3500 });
+      } else {
+        writeSession(db, f.session.sessionId, { output_tokens: 1500 });
+        writeSession(db, f.session.sessionId, { output_tokens: 3500 });
+      }
+      f.setUsage(3500);
+      f.endTurn("t2");
+      await settleServer(clock);
+      await clock.pump({ maxSteps: 25 });
+      const afterLate = await readTurns(f.ledger);
+      const t2Turn = afterLate.find(turn => turn.turnId === "t2");
+      if (t2Turn) assert.equal(t2Turn.tokens, 200);
+      f.startTurn("t3");
+      await settleServer(clock);
+      clock.advance(100);
+      writeSession(db, f.session.sessionId, { output_tokens: 3600 });
+      f.setUsage(3600);
+      f.endTurn("t3");
+      await settleServer(clock);
+      const turns = await readTurns(f.ledger);
+      assert.deepEqual(turns, [{ turnId: "t3", tokens: 100, durationMs: 100 }]);
+    });
+  }
+});
+
 test("stopping the ledger clears readings, refs, timers and waiters", async t => {
   const clock = manualClock(110_000);
   const f = serverFixture(t, { clock });
@@ -1426,6 +1600,45 @@ test("the first ledger backfill is sent once after the provider becomes known", 
   await settle();
   const repeatedReads = agent.rpcCalls.filter(call => call.input && call.input.waitTurnId === undefined);
   assert.equal(repeatedReads.length, 1, "the backfill is not repeated for the same subscription");
+});
+
+test("a failed first ledger backfill is retried on the next timeline read", async t => {
+  let calls = 0;
+  const agent = await feedFixture(t, {
+    provider: "hermes-test",
+    recent: [
+      entry("user_message", "Go", 100, "t1"),
+      entry("assistant_message", one, 2000, "t1"),
+    ],
+    rpc: async (_contract, input) => {
+      calls += 1;
+      if (calls === 1) throw new Error("rpc down");
+      return { turns: input.waitTurnId ? [] : [{ turnId: "t1", tokens: 1600, durationMs: 1000 }] };
+    },
+  });
+  assert.equal(calls, 1, "the first backfill was attempted once");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000) ?? null, null);
+  agent.emit({ type: "timeline", provider: "hermes-test", turnId: "t0", item: { type: "user_message", text: "Next" } }, 150);
+  await settle();
+  assert.equal(calls, 2, "the next timeline read retried the backfill");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2000), { tokens: 1600, tokensPerSecond: 1600 });
+});
+
+test("repeated ledger backfill failures stop after three retries", async t => {
+  let calls = 0;
+  const agent = await feedFixture(t, {
+    provider: "hermes-test",
+    rpc: async () => {
+      calls += 1;
+      throw new Error("rpc down");
+    },
+  });
+  assert.equal(calls, 1, "the first backfill failed once");
+  for (let i = 0; i < 5; i += 1) {
+    agent.emit({ type: "timeline", provider: "hermes-test", turnId: "t0", item: { type: "user_message", text: `Next ${i}` } }, 150 + i);
+    await settle();
+  }
+  assert.equal(calls, 4, "the initial attempt plus three retries");
 });
 
 test("a page opened after a turn finished backfills the reading from the ledger", async t => {

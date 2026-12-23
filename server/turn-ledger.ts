@@ -628,7 +628,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     start: StartOutcome,
     ledgerValue: number,
     m1: number,
-  ): { kind: "match"; tokens: number } | { kind: "recover" } | { kind: "reject" } | { kind: "wait" } {
+  ): { kind: "match"; tokens: number } | { kind: "recover" } | { kind: "wait" } {
     const ref = refs.get(active.agentId) ?? null;
     const sameRef = ref && ref.sessionId === start.sessionId ? ref : null;
     const state = unverifiedState(active, start);
@@ -636,9 +636,12 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
       if (active.startedAt - state.unverifiedAt! < UNVERIFIED_WINDOW_MS) {
         // A recent unverified turn may still owe tokens to the ledger. Do not store a
         // reading from this turn's B; wait until the ledger total catches up with the
-        // usage total so the reference can be re-established for the next turn.
-        if (!sameRef) return { kind: "reject" };
-        if (ledgerValue - sameRef.ledger === m1 - sameRef.usage) return { kind: "recover" };
+        // usage total so the reference can be re-established for the next turn. These
+        // recovery conditions only re-baseline; they never produce a reading.
+        if (sameRef && ledgerValue - sameRef.ledger === m1 - sameRef.usage) return { kind: "recover" };
+        const delta = ledgerValue - start.baseline;
+        if (delta > 0 && start.m0 !== null && delta === m1 - start.m0) return { kind: "recover" };
+        if (delta > 0 && delta === m1) return { kind: "recover" };
         return { kind: "wait" };
       }
       const S = sameRef ? Math.max(start.baseline, sameRef.ledger) : start.baseline;
@@ -694,11 +697,6 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     }
     const initialUnverified = unverifiedState(active, start);
     if (initialUnverified.dirty && startedAt - initialUnverified.unverifiedAt! < UNVERIFIED_WINDOW_MS) {
-      const ref = refs.get(active.agentId);
-      if (!ref || ref.sessionId !== sessionId) {
-        fail();
-        return;
-      }
       // This turn stays empty, but its RPC waiter is released now; the verification keeps
       // polling so a catch-up can re-establish the reference for the next turn.
       finishTurn(active, pending, null);
@@ -734,10 +732,6 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
           storeRef(active.agentId, { sessionId, ledger: ledgerValue, usage: m1 });
           clearUnverifiedUpTo(active.agentId, endedAt);
           finishTurn(active, pending, null);
-          return;
-        }
-        if (verdict.kind === "reject") {
-          fail();
           return;
         }
       } else {
