@@ -4,10 +4,17 @@
  * The plugin client API has no per-reply slot in the chat timeline, so this file mounts
  * only on the web (`Platform.OS === "web"`) and follows each conversation's DOM with a
  * MutationObserver. For every turn it finds the turn's last assistant row that has a
- * reading and draws a read-only line on that reply's footer row: "本轮 1,800 token · 约
- * 478 token/秒", inside the reply footer better-paseo already draws when one exists; without
- * that footer it adds one in-flow block inside the reply row so the virtual list re-measures
- * the row height.
+ * reading and draws a read-only line: "本轮 1,800 token · 约 478 token/秒".
+ *
+ * With better-paseo installed (its `footer-toolbar` row is present) the line goes on the
+ * host's own `turn-footer` row, right after the "Worked for …" timing button, as an in-flow
+ * flex child on the same 24px line. The virtual list reuses row nodes and the host redraws
+ * its footer, so every pass re-checks the line is still right after that button and puts it
+ * back when it was dropped. When the host footer mounts later than the reply footer the
+ * line waits one short stretch (the same 600ms the footerless case uses); a footer still
+ * missing after that falls back to the reply footer, left-aligned right after its content,
+ * and moves to the host footer as soon as it appears. Without better-paseo the line is an
+ * in-flow block inside the reply row, so the virtual list re-measures the row height.
  *
  * Readings come from the same per-turn table the answer card, the "This turn" panel and
  * the composer pill read. That table is keyed by the conversation and the reply instant;
@@ -112,7 +119,10 @@ export function replyLineFallbackLayout(input: ReplyLineFallbackInput): ReplyLin
 export const REPLY_LINE_FOOTER_WAIT_MS = 600;
 
 export interface ReplyLinePlacementInput {
+  /** better-paseo's reply footer toolbar is mounted in this row. */
   hasFooter: boolean;
+  /** The host's own turn footer (with its timing button) was found for this row. */
+  hasTurnFooter: boolean;
   now: number;
   firstSeenAt: number;
   rootHasFooter: boolean;
@@ -121,22 +131,37 @@ export interface ReplyLinePlacementInput {
   footerGoneAt: number | null;
 }
 
+export type ReplyLinePlacementKind = "turn-footer" | "toolbar" | "inline" | "wait";
+
 export interface ReplyLinePlacementDecision {
-  placement: "footer" | "inline" | "wait";
+  /**
+   * Where the line goes: on the host turn-footer after the timing button, in better-paseo's
+   * toolbar row (left-aligned fallback), in-flow inside the row, or not drawn yet.
+   */
+  placement: ReplyLinePlacementKind;
   /** For a wait: ms until the next check, or null while the root still shows footers. */
   waitMs: number | null;
 }
 
 /**
- * Whether the line can be drawn now, must wait for a footer that may still be mounting, or
- * goes in-flow. A line that first shows up without a footer waits one short stretch: the
- * footer plugin mounts after the row, and an in-flow block inserted in that gap changes
- * the row height the footer measures. A root that has never shown a footer is confirmed
- * footerless after one full wait, so rows scrolled in later go in-flow at once. A root
- * whose footers disappear later waits one stretch again before going in-flow.
+ * Whether the line can be drawn now, where it goes, or whether it must wait for a footer
+ * that may still be mounting. With the better-paseo toolbar present the line belongs on the
+ * host's turn-footer, right after the timing button; a host footer that mounts after the
+ * toolbar gets one short wait, and a toolbar still without one after a full wait takes the
+ * line left-aligned after its content. A line that first shows up without the toolbar waits
+ * one short stretch too: the footer plugin mounts after the row, and an in-flow block
+ * inserted in that gap changes the row height the footer measures. A root that has never
+ * shown a footer is confirmed footerless after one full wait, so rows scrolled in later go
+ * in-flow at once. A root whose footers disappear later waits one stretch again before
+ * going in-flow.
  */
 export function replyLinePlacement(input: ReplyLinePlacementInput): ReplyLinePlacementDecision {
-  if (input.hasFooter) return { placement: "footer", waitMs: null };
+  if (input.hasFooter) {
+    if (input.hasTurnFooter) return { placement: "turn-footer", waitMs: null };
+    const elapsed = input.now - input.firstSeenAt;
+    if (elapsed >= REPLY_LINE_FOOTER_WAIT_MS) return { placement: "toolbar", waitMs: null };
+    return { placement: "wait", waitMs: Math.max(0, REPLY_LINE_FOOTER_WAIT_MS - elapsed) };
+  }
   if (input.rootConfirmedAbsent) return { placement: "inline", waitMs: null };
   const wait = REPLY_LINE_FOOTER_WAIT_MS;
   if (!input.rootSeenFooter) {
@@ -151,15 +176,329 @@ export function replyLinePlacement(input: ReplyLinePlacementInput): ReplyLinePla
   return { placement: "wait", waitMs: Math.max(0, wait - elapsed) };
 }
 
-function setInlineStyle(
-  element: HTMLElement,
-  property: "position" | "top" | "left" | "display" | "marginTop" | "marginLeft" | "maxWidth" | "transform" | "zIndex",
-  value: string,
-): void {
-  if (element.style[property] !== value) element.style[property] = value;
+export const FOOTER_SELECTOR = '[data-testid="footer-toolbar"]';
+export const TURN_FOOTER_SELECTOR = '[data-testid="turn-footer"]';
+export const TURN_FOOTER_TIMING_LABEL_SELECTOR = '[data-testid="turn-footer-timing-label"]';
+const DOCUMENT_POSITION_FOLLOWING = 4;
+
+export interface ReplyLineStyleTarget {
+  style: CSSStyleDeclaration;
 }
 
-export const FOOTER_SELECTOR = '[data-testid="footer-toolbar"]';
+export type ReplyLineMountKind = "turn-footer" | "toolbar" | "inline";
+
+export interface ReplyLineMountStyleValues {
+  /** Width cap in px for the turn-footer mount or the toolbar fallback. */
+  maxWidthPx?: number | null;
+  /** Transform offsets in px for the absolutely positioned toolbar fallback. */
+  toolbarLeftPx?: number;
+  toolbarTopPx?: number;
+  /** In-flow fallback offsets measured from the reply text. */
+  inlineMarginLeftPx?: number;
+  inlineMaxWidthPx?: number | null;
+}
+
+/**
+ * Mount-position styles that belong to one placement only. Every switch clears all of them
+ * first so moving between the host footer, the toolbar row and the in-flow fallback leaves
+ * no stale transform, offsets or width cap behind.
+ */
+export const REPLY_LINE_MOUNT_STYLE_KEYS = [
+  "position",
+  "top",
+  "left",
+  "transform",
+  "zIndex",
+  "maxWidth",
+  "marginLeft",
+  "marginTop",
+  "flex",
+  "minWidth",
+  "alignSelf",
+  "display",
+] as const;
+
+const REPLY_LINE_BASE_STYLES: Record<string, string> = {
+  display: "block",
+  pointerEvents: "none",
+  fontSize: "11px",
+  lineHeight: "16px",
+  color: "#8a8a8f",
+  whiteSpace: "nowrap",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  userSelect: "none",
+};
+
+export function clearReplyLineMountStyles(target: ReplyLineStyleTarget): void {
+  const style = target.style as unknown as Record<string, string>;
+  for (const key of REPLY_LINE_MOUNT_STYLE_KEYS) {
+    if (style[key]) style[key] = "";
+  }
+}
+
+/**
+ * Applies one mount placement to the line span after clearing the previous placement's
+ * styles. The host turn-footer mount is an ordinary flex child right after the timing
+ * button: it keeps the host's 24px row (16px line, margin-top 0), lets the host label keep
+ * its natural width through the width cap, and truncates itself with an ellipsis when the
+ * row runs out of room. The toolbar fallback stays absolutely positioned at the left edge
+ * right after the existing content instead of hugging the right edge. The in-flow fallback
+ * keeps the reply-text offset and width.
+ */
+export function applyReplyLineMountStyles(
+  target: ReplyLineStyleTarget,
+  placement: ReplyLineMountKind,
+  values: ReplyLineMountStyleValues = {},
+): void {
+  clearReplyLineMountStyles(target);
+  const style = target.style as unknown as Record<string, string>;
+  for (const [key, value] of Object.entries(REPLY_LINE_BASE_STYLES)) style[key] = value;
+  if (placement === "turn-footer") {
+    style["position"] = "static";
+    style["flex"] = "0 1 auto";
+    style["minWidth"] = "0";
+    style["alignSelf"] = "center";
+    style["marginTop"] = "0";
+    style["marginLeft"] = "";
+    if (typeof values.maxWidthPx === "number" && Number.isFinite(values.maxWidthPx)) {
+      style["maxWidth"] = `${Math.max(0, Math.floor(values.maxWidthPx))}px`;
+    }
+    return;
+  }
+  if (placement === "toolbar") {
+    style["position"] = "absolute";
+    style["top"] = "0";
+    style["left"] = "0";
+    style["zIndex"] = "1";
+    const left = typeof values.toolbarLeftPx === "number" && Number.isFinite(values.toolbarLeftPx) ? Math.round(values.toolbarLeftPx) : 0;
+    const top = typeof values.toolbarTopPx === "number" && Number.isFinite(values.toolbarTopPx) ? Math.round(values.toolbarTopPx) : 0;
+    style["transform"] = `translate(${left}px, ${top}px)`;
+    if (typeof values.maxWidthPx === "number" && Number.isFinite(values.maxWidthPx)) {
+      style["maxWidth"] = `${Math.max(0, Math.floor(values.maxWidthPx))}px`;
+    }
+    return;
+  }
+  style["position"] = "static";
+  style["marginTop"] = "2px";
+  style["marginLeft"] = `${Math.max(0, Math.round(values.inlineMarginLeftPx ?? 0))}px`;
+  style["maxWidth"] = typeof values.inlineMaxWidthPx === "number" && Number.isFinite(values.inlineMaxWidthPx)
+    ? `${Math.max(0, Math.floor(values.inlineMaxWidthPx))}px`
+    : "100%";
+}
+
+export interface TurnFooterAnchor {
+  footer: Element;
+  container: Element;
+  pressable: Element;
+}
+
+function elementHeight(element: Element): number {
+  try {
+    const box = element.getBoundingClientRect();
+    return box && Number.isFinite(box.height) ? box.height : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function elementFollows(anchor: Element, other: Element): boolean {
+  if (anchor === other) return false;
+  if (typeof anchor.contains === "function" && anchor.contains(other)) return false;
+  if (typeof anchor.compareDocumentPosition !== "function") return false;
+  return ((anchor.compareDocumentPosition(other) ?? 0) & DOCUMENT_POSITION_FOLLOWING) !== 0;
+}
+
+/**
+ * The host turn-footer belonging to one reply row: the one inside the row, or, as with the
+ * newest reply, the first visible turn-footer after the row with no other history row of
+ * height between them (the same pairing better-paseo's hostFooterGap uses). A footer that
+ * belongs to another row is never borrowed.
+ */
+export function findTurnFooterForRow(
+  row: Element,
+  searchRoot: { querySelectorAll(selector: string): ArrayLike<Element> },
+): Element | null {
+  let inside: Element[] = [];
+  try {
+    if (typeof row.querySelectorAll === "function") inside = Array.from(row.querySelectorAll(TURN_FOOTER_SELECTOR));
+    else if (typeof row.querySelector === "function") {
+      const found = row.querySelector(TURN_FOOTER_SELECTOR);
+      if (found) inside = [found];
+    }
+  } catch {
+    inside = [];
+  }
+  for (const candidate of inside) if (elementHeight(candidate) > 0) return candidate;
+  let footers: Element[] = [];
+  try {
+    footers = Array.from(searchRoot.querySelectorAll(TURN_FOOTER_SELECTOR));
+  } catch {
+    footers = [];
+  }
+  let footer: Element | null = null;
+  for (const candidate of footers) {
+    if (!elementFollows(row, candidate)) continue;
+    if (elementHeight(candidate) > 0) {
+      footer = candidate;
+      break;
+    }
+  }
+  if (!footer) return null;
+  let rows: Element[] = [];
+  try {
+    rows = Array.from(searchRoot.querySelectorAll(ROW_SELECTOR));
+  } catch {
+    rows = [];
+  }
+  for (const candidate of rows) {
+    if (candidate === row) continue;
+    if (!elementFollows(row, candidate)) continue;
+    if (!elementFollows(candidate, footer)) continue;
+    if (elementHeight(candidate) > 1) return null;
+  }
+  return footer;
+}
+
+/**
+ * Where to append the line inside one host turn-footer: the horizontal flex container and
+ * the timing Pressable that holds the two timing texts. On hover (a tap on touch) the
+ * `turn-footer-timing-label` testid moves from the first text to the second, but both keep
+ * the same Pressable parent, so the anchor is always that parent, never the label itself.
+ */
+export function turnFooterAnchor(footer: Element): TurnFooterAnchor | null {
+  let label: Element | null = null;
+  try {
+    label = typeof footer.querySelector === "function" ? footer.querySelector(TURN_FOOTER_TIMING_LABEL_SELECTOR) : null;
+  } catch {
+    label = null;
+  }
+  const pressable = label?.parentElement ?? null;
+  const container = pressable?.parentElement ?? null;
+  if (!pressable || !container || pressable === footer) return null;
+  return { footer, container, pressable };
+}
+
+/** Natural width of the timing label: the widest of its texts, measured as glyph runs. */
+function naturalLabelWidth(pressable: Element): number | null {
+  const doc = pressable.ownerDocument ?? null;
+  const children = pressable.children ? Array.from(pressable.children) : [];
+  let widest = 0;
+  const measure = (element: Element): number => {
+    if (doc && typeof doc.createRange === "function") {
+      try {
+        const range = doc.createRange();
+        range.selectNodeContents(element);
+        const rect = typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : null;
+        if (rect && Number.isFinite(rect.width) && rect.width > 0) return rect.width;
+      } catch {
+        /* fall back to the box or the text estimate below */
+      }
+    }
+    try {
+      const box = element.getBoundingClientRect();
+      if (box && Number.isFinite(box.width) && box.width > 0) return box.width;
+    } catch {
+      /* ignore */
+    }
+    return 0;
+  };
+  for (const child of children) widest = Math.max(widest, measure(child));
+  if (widest > 0) return Math.ceil(widest);
+  let longest = "";
+  for (const child of children) {
+    const text = child.textContent ?? "";
+    if (text.trim().length > longest.trim().length) longest = text;
+  }
+  if (!longest.trim()) longest = pressable.textContent ?? "";
+  const trimmed = longest.trim();
+  if (!trimmed) return null;
+  return Math.ceil(trimmed.length * 7);
+}
+
+/**
+ * Room left for the line in the host turn-footer row: the container width minus padding,
+ * the other children's widths (the timing button at its natural label width, not the width
+ * it was stretched to) and one gap per other child. The line then truncates itself inside
+ * that room instead of squeezing the host label.
+ */
+export function turnFooterAvailableWidth(container: Element, line: Element, pressable: Element): number {
+  let box: ReturnType<Element["getBoundingClientRect"]>;
+  try {
+    box = container.getBoundingClientRect();
+  } catch {
+    return 0;
+  }
+  if (!box || !Number.isFinite(box.width) || box.width <= 0) return 0;
+  const doc = container.ownerDocument ?? null;
+  const view = doc?.defaultView ?? null;
+  let style: CSSStyleDeclaration | null = null;
+  if (view && typeof view.getComputedStyle === "function") {
+    try {
+      style = view.getComputedStyle(container);
+    } catch {
+      style = null;
+    }
+  }
+  const px = (value: string | null | undefined): number => {
+    const parsed = parseFloat(value ?? "");
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const paddingLeft = px(style?.paddingLeft);
+  const paddingRight = px(style?.paddingRight);
+  let gap = px(style?.columnGap);
+  if (!(gap > 0)) gap = px(style?.gap);
+  if (!(gap > 0)) gap = 8;
+  let used = paddingLeft + paddingRight;
+  let others = 0;
+  const children = container.children ? Array.from(container.children) : [];
+  for (const child of children) {
+    if (child === line) continue;
+    others += 1;
+    if (child === pressable) {
+      const natural = naturalLabelWidth(pressable);
+      if (natural !== null) {
+        used += natural;
+        continue;
+      }
+    }
+    try {
+      const childBox = child.getBoundingClientRect();
+      if (childBox && Number.isFinite(childBox.width) && childBox.width > 0) used += childBox.width;
+    } catch {
+      /* ignore unmeasurable children */
+    }
+  }
+  const available = Math.floor(box.width - used - gap * others);
+  return available > 0 ? available : 0;
+}
+
+export interface ReplyLineToolbarLayoutInput {
+  footerLeft: number;
+  footerRight: number;
+  contentRight: number;
+}
+
+export interface ReplyLineToolbarLayout {
+  /** Offset from the footer's left edge to the line's left edge. */
+  offsetLeft: number;
+  maxWidth: number;
+}
+
+/**
+ * Geometry of the toolbar fallback once the turn-footer is missing for a full wait: the
+ * line starts just after the existing content (left-aligned, no longer hugging the right
+ * edge) and gets the remaining width, truncating itself when narrow. Null when the row
+ * has no usable room at all.
+ */
+export function replyLineToolbarLayout(input: ReplyLineToolbarLayoutInput): ReplyLineToolbarLayout | null {
+  const { footerLeft, footerRight, contentRight } = input;
+  if (![footerLeft, footerRight, contentRight].every(Number.isFinite) || !(footerRight > footerLeft)) return null;
+  const start = Math.round(Math.max(footerLeft + 8, contentRight + 8));
+  const maxWidth = Math.round(footerRight - start - 8);
+  if (!(maxWidth >= 30)) return null;
+  return { offsetLeft: Math.round(start - footerLeft), maxWidth };
+}
 
 /** Whether one added node is, or contains, a reply footer toolbar. */
 export function nodeAddsFooter(node: {
@@ -518,7 +857,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     }
     for (const root of roots) watchRoot(root);
     const live = new Set<string>();
-    const wanted = new Map<string, { row: HTMLElement; root: Element; footer: Element | null; reading: LatestTurnTps; rootState: RootState; rootHasFooter: boolean }>();
+    const wanted = new Map<string, { row: HTMLElement; root: Element; footer: Element | null; turnFooter: TurnFooterAnchor | null; reading: LatestTurnTps; rootState: RootState; rootHasFooter: boolean }>();
     const now = Date.now();
 
     for (const root of roots) {
@@ -573,10 +912,13 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         if (!picked) continue;
         const element = byId.get(picked.row.id);
         if (!element) continue;
+        const footer = element.querySelector(FOOTER_SELECTOR);
+        const foundTurnFooter = footer ? findTurnFooterForRow(element, root) : null;
         wanted.set(picked.row.id, {
           row: element,
           root,
-          footer: element.querySelector(FOOTER_SELECTOR),
+          footer,
+          turnFooter: foundTurnFooter ? turnFooterAnchor(foundTurnFooter) : null,
           reading: picked.reading,
           rootState,
           rootHasFooter,
@@ -595,7 +937,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         lines.delete(id);
       }
     }
-    for (const [id, { row, root, footer, reading, rootState, rootHasFooter }] of wanted) {
+    for (const [id, { row, root, footer, turnFooter, reading, rootState, rootHasFooter }] of wanted) {
       const text = replyTpsLineText(reading, options.locale);
       let line = lines.get(id);
       if (!line) {
@@ -604,14 +946,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         element.setAttribute(LINE_ATTRIBUTE, id);
         element.setAttribute("aria-hidden", "true");
         element.setAttribute("data-paseo-markdown-ignore", "true");
-        element.style.pointerEvents = "none";
-        element.style.fontSize = "11px";
-        element.style.lineHeight = "16px";
-        element.style.color = "#8a8a8f";
-        element.style.whiteSpace = "nowrap";
-        element.style.overflow = "hidden";
-        element.style.textOverflow = "ellipsis";
-        element.style.userSelect = "none";
+        applyReplyLineMountStyles(element, "inline", { inlineMarginLeftPx: 0, inlineMaxWidthPx: null });
         line = { element, row, root, text: "", waitRow: null, waitSince: null, waitTimer: null };
         lines.set(id, line);
       }
@@ -621,53 +956,15 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         line.element.textContent = text;
         line.text = text;
       }
-      if (footer) {
-        // Preferred mount: the reply footer better-paseo already draws under the reply.
-        // The span stays out of the footer's flex flow so the footer keeps one 24px line at
-        // every width; it is placed after the existing content and given only the space
-        // that is left, so it never covers a clock or a button.
-        line.waitRow = null;
-        line.waitSince = null;
-        clearWaitTimer(line);
-        if (line.element.parentElement !== footer) footer.appendChild(line.element);
-        line.element.style.position = "absolute";
-        line.element.style.top = "0";
-        line.element.style.left = "0";
-        line.element.style.display = "block";
-        setInlineStyle(line.element, "marginTop", "");
-        setInlineStyle(line.element, "marginLeft", "");
-        line.element.style.zIndex = "1";
-        const box = footer.getBoundingClientRect();
-        let contentRight = box.left;
-        for (const child of [...footer.children]) {
-          if (child === line.element) continue;
-          const childBox = child.getBoundingClientRect();
-          if (childBox.width > 0 && childBox.height > 0 && childBox.right > contentRight) contentRight = childBox.right;
-        }
-        const available = Math.round(box.right - Math.max(box.left + 8, contentRight + 8) - 8);
-        if (available < 30) {
-          line.element.style.display = "none";
-          continue;
-        }
-        line.element.style.maxWidth = `${available}px`;
-        const offsetParent = (line.element.offsetParent as HTMLElement | null) ?? footer.parentElement ?? row;
-        const origin = offsetParent.getBoundingClientRect();
-        const width = Math.min(line.element.getBoundingClientRect().width || available, available);
-        const left = Math.round(box.right - origin.left - width - 8);
-        const top = Math.round(box.top - origin.top + (box.height - 16) / 2);
-        line.element.style.transform = `translate(${left}px, ${top}px)`;
-        continue;
-      }
-      // No footer yet: wait one stretch before going in-flow. A footer plugin can mount
-      // after the row; drawing an in-flow block in that gap changes the row height it
-      // measures. During the wait a late footer is filled directly, and a row rebuilt by
-      // the virtual list starts the wait over on its new element.
+      // A rebuilt row starts its footer wait over; the wait covers both the toolbar plugin
+      // mounting after the row and the host turn-footer mounting after the toolbar.
       if (line.waitRow !== row) {
         line.waitRow = row;
         line.waitSince = now;
       }
       const gate = replyLinePlacement({
-        hasFooter: false,
+        hasFooter: !!footer,
+        hasTurnFooter: !!turnFooter,
         now,
         firstSeenAt: line.waitSince ?? now,
         rootHasFooter,
@@ -680,6 +977,54 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         setWaitTimer(line, gate.waitMs);
         continue;
       }
+      if (gate.placement === "turn-footer" && turnFooter) {
+        // Preferred mount with better-paseo installed: an ordinary flex child on the host's
+        // turn-footer row, right after the "Worked for …" timing button, on the same 24px
+        // line. The virtual list reuses rows and the host redraws its footer, so every pass
+        // checks the span is still that button's next sibling and puts it back when it was
+        // dropped or left in another footer. The width cap leaves the host label its natural
+        // width; the line truncates itself with an ellipsis instead of squeezing it.
+        line.waitRow = null;
+        line.waitSince = null;
+        clearWaitTimer(line);
+        const available = turnFooterAvailableWidth(turnFooter.container, line.element, turnFooter.pressable);
+        if (line.element.parentElement !== turnFooter.container || turnFooter.pressable.nextElementSibling !== line.element) {
+          if (typeof (turnFooter.pressable as HTMLElement).insertAdjacentElement === "function") {
+            (turnFooter.pressable as HTMLElement).insertAdjacentElement("afterend", line.element);
+          } else {
+            turnFooter.container.insertBefore(line.element, turnFooter.pressable.nextSibling);
+          }
+        }
+        applyReplyLineMountStyles(line.element, "turn-footer", { maxWidthPx: available });
+        continue;
+      }
+      if (gate.placement === "toolbar" && footer) {
+        // Fallback after the host turn-footer stayed missing for a full wait: left-aligned
+        // right after the toolbar's existing content (not hugging its right edge). Still out
+        // of the flex flow so the toolbar keeps its single 24px line. The wait start stays
+        // on the line so later passes keep landing here instead of restarting the wait.
+        clearWaitTimer(line);
+        if (line.element.parentElement !== footer) footer.appendChild(line.element);
+        const box = footer.getBoundingClientRect();
+        let contentRight = box.left;
+        for (const child of [...footer.children]) {
+          if (child === line.element) continue;
+          const childBox = child.getBoundingClientRect();
+          if (childBox.width > 0 && childBox.height > 0 && childBox.right > contentRight) contentRight = childBox.right;
+        }
+        const layout = replyLineToolbarLayout({ footerLeft: box.left, footerRight: box.right, contentRight });
+        if (!layout) {
+          applyReplyLineMountStyles(line.element, "toolbar", { toolbarLeftPx: 0, toolbarTopPx: 0, maxWidthPx: null });
+          line.element.style.display = "none";
+          continue;
+        }
+        const offsetParent = (line.element.offsetParent as HTMLElement | null) ?? footer.parentElement ?? row;
+        const origin = offsetParent.getBoundingClientRect();
+        const left = Math.round(box.left - origin.left + layout.offsetLeft);
+        const top = Math.round(box.top - origin.top + (box.height - 16) / 2);
+        applyReplyLineMountStyles(line.element, "toolbar", { toolbarLeftPx: left, toolbarTopPx: top, maxWidthPx: layout.maxWidth });
+        continue;
+      }
       rootState.confirmedAbsent = true;
       setWaitTimer(line, null);
       // Fallback without better-paseo: a normal block inside the reply row, so the host's
@@ -687,13 +1032,6 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       // being covered. Its left edge and width follow the reply text measured inside the
       // row (the host pads the reply body; a fixed 0 would stick out left of the text).
       if (line.element.parentElement !== row) row.appendChild(line.element);
-      setInlineStyle(line.element, "position", "static");
-      setInlineStyle(line.element, "top", "");
-      setInlineStyle(line.element, "left", "");
-      setInlineStyle(line.element, "display", "block");
-      setInlineStyle(line.element, "marginTop", "2px");
-      setInlineStyle(line.element, "transform", "");
-      setInlineStyle(line.element, "zIndex", "");
       const rowBox = row.getBoundingClientRect();
       const view = row.ownerDocument?.defaultView ?? null;
       const rowStyle = view && typeof view.getComputedStyle === "function" ? view.getComputedStyle(row) : null;
@@ -706,8 +1044,10 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
         bodyLeft: body ? body.left : null,
         bodyRight: body ? body.right : null,
       });
-      setInlineStyle(line.element, "marginLeft", `${layout.marginLeft}px`);
-      setInlineStyle(line.element, "maxWidth", layout.maxWidth === null ? "100%" : `${layout.maxWidth}px`);
+      applyReplyLineMountStyles(line.element, "inline", {
+        inlineMarginLeftPx: layout.marginLeft,
+        inlineMaxWidthPx: layout.maxWidth,
+      });
     }
   }
 

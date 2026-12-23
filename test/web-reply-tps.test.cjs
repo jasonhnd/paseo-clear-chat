@@ -323,18 +323,24 @@ test("the answer feed records assistant message ids against their reply instants
   assert.equal(contexts.getReplyTps("a", "a2"), null);
 });
 
-test("the footer wait holds a new line for a late footer and falls in-flow after one stretch", () => {
+test("a footer with a host turn-footer mounts there; a missing one waits then falls back left in the toolbar", () => {
   const h = createToolHarness("ios", {});
   const mod = h.load("client/web-reply-tps.ts");
   assert.equal(mod.REPLY_LINE_FOOTER_WAIT_MS, 600);
   const base = { firstSeenAt: 10_000, rootHasFooter: false, rootSeenFooter: false, rootConfirmedAbsent: false, footerGoneAt: null };
-  // No footer yet: wait instead of inserting the in-flow block at once.
-  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, now: 10_000 }), { placement: "wait", waitMs: 600 });
-  // Footer mounts 120ms later: the line goes straight into the footer.
-  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, now: 10_120 }), { placement: "footer", waitMs: null });
-  // Without a footer the wait runs out and the line goes in-flow.
-  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, now: 10_599 }), { placement: "wait", waitMs: 1 });
-  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, now: 10_600 }), { placement: "inline", waitMs: null });
+  // better-paseo's footer and the host turn-footer are both there: mount after the timing button.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, hasTurnFooter: true, now: 10_000 }), { placement: "turn-footer", waitMs: null });
+  // better-paseo's footer mounts before the host turn-footer: wait for it, draw nothing yet.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, hasTurnFooter: false, now: 10_000 }), { placement: "wait", waitMs: 600 });
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, hasTurnFooter: false, now: 10_300 }), { placement: "wait", waitMs: 300 });
+  // The late turn-footer shows up: mount there instead of the toolbar.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, hasTurnFooter: true, now: 10_200 }), { placement: "turn-footer", waitMs: null });
+  // Still missing after the full stretch: fall back to the toolbar row (drawn left after its content).
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, hasTurnFooter: false, now: 10_600 }), { placement: "toolbar", waitMs: null });
+  // No better-paseo footer yet: the in-flow fallback keeps the same wait as before.
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, hasTurnFooter: false, now: 10_000 }), { placement: "wait", waitMs: 600 });
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, hasTurnFooter: false, now: 10_599 }), { placement: "wait", waitMs: 1 });
+  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: false, hasTurnFooter: false, now: 10_600 }), { placement: "inline", waitMs: null });
   h.unmount(); h.dispose();
 });
 
@@ -343,12 +349,12 @@ test("a footerless root is confirmed after one wait and later rows go in-flow at
   const mod = h.load("client/web-reply-tps.ts");
   // While the root has not shown a footer, a new row waits.
   assert.deepEqual(
-    mod.replyLinePlacement({ hasFooter: false, now: 20_000, firstSeenAt: 20_000, rootHasFooter: false, rootSeenFooter: false, rootConfirmedAbsent: false, footerGoneAt: null }),
+    mod.replyLinePlacement({ hasFooter: false, hasTurnFooter: false, now: 20_000, firstSeenAt: 20_000, rootHasFooter: false, rootSeenFooter: false, rootConfirmedAbsent: false, footerGoneAt: null }),
     { placement: "wait", waitMs: 600 },
   );
   // Once confirmed, a row scrolled in later is placed immediately.
   assert.deepEqual(
-    mod.replyLinePlacement({ hasFooter: false, now: 30_000, firstSeenAt: 30_000, rootHasFooter: false, rootSeenFooter: false, rootConfirmedAbsent: true, footerGoneAt: null }),
+    mod.replyLinePlacement({ hasFooter: false, hasTurnFooter: false, now: 30_000, firstSeenAt: 30_000, rootHasFooter: false, rootSeenFooter: false, rootConfirmedAbsent: true, footerGoneAt: null }),
     { placement: "inline", waitMs: null },
   );
   h.unmount(); h.dispose();
@@ -357,14 +363,17 @@ test("a footerless root is confirmed after one wait and later rows go in-flow at
 test("footers disappearing mid-page wait one stretch before the in-flow fallback", () => {
   const h = createToolHarness("ios", {});
   const mod = h.load("client/web-reply-tps.ts");
-  const base = { hasFooter: false, firstSeenAt: 5_000, rootHasFooter: false, rootSeenFooter: true, rootConfirmedAbsent: false, footerGoneAt: 5_000 };
+  const base = { hasFooter: false, hasTurnFooter: false, firstSeenAt: 5_000, rootHasFooter: false, rootSeenFooter: true, rootConfirmedAbsent: false, footerGoneAt: 5_000 };
   // While the root still shows footers elsewhere, a row without one keeps waiting.
   assert.deepEqual(mod.replyLinePlacement({ ...base, rootHasFooter: true, now: 9_000 }), { placement: "wait", waitMs: null });
   // Footers are gone now: wait the same stretch from the first footerless look.
   assert.deepEqual(mod.replyLinePlacement({ ...base, now: 5_300 }), { placement: "wait", waitMs: 300 });
   assert.deepEqual(mod.replyLinePlacement({ ...base, now: 5_600 }), { placement: "inline", waitMs: null });
   // A footer seen again wins over the wait.
-  assert.deepEqual(mod.replyLinePlacement({ ...base, hasFooter: true, now: 5_100 }), { placement: "footer", waitMs: null });
+  assert.deepEqual(
+    mod.replyLinePlacement({ ...base, hasFooter: true, hasTurnFooter: true, now: 5_100 }),
+    { placement: "turn-footer", waitMs: null },
+  );
   h.unmount(); h.dispose();
 });
 
@@ -448,10 +457,11 @@ test("enabling the footer plugin while the page is open flips a confirmed-footer
   // The page ran without the plugin, the root was confirmed footerless and the line is in flow.
   const decision = mod.decideFooterArrival({ addedFooter: true, rootSeenFooter: false, rootConfirmedAbsent: true });
   assert.deepEqual(decision, { removeInFlow: true, seenFooter: true, confirmedAbsent: false, schedule: true });
-  // The next check lands the line in the footer instead of keeping it in flow.
+  // The next check lands the line in the host footer instead of keeping it in flow.
   assert.deepEqual(
     mod.replyLinePlacement({
       hasFooter: true,
+      hasTurnFooter: true,
       now: 12_000,
       firstSeenAt: 10_000,
       rootHasFooter: true,
@@ -459,7 +469,233 @@ test("enabling the footer plugin while the page is open flips a confirmed-footer
       rootConfirmedAbsent: decision.confirmedAbsent,
       footerGoneAt: null,
     }),
-    { placement: "footer", waitMs: null },
+    { placement: "turn-footer", waitMs: null },
   );
+  h.unmount(); h.dispose();
+});
+
+const makeTurnFooterDom = () => {
+  const order = [];
+  const rect = (width, height, left = 0) => ({ left, right: left + width, top: 0, bottom: height, width, height });
+  const matches = (element, selector) => {
+    const testid = /^\[data-testid="([^"]+)"\]$/.exec(selector);
+    if (testid) return element.attrs["data-testid"] === testid[1];
+    if (selector === "[data-history-row-id]") return element.attrs["data-history-row-id"] !== undefined;
+    return false;
+  };
+  const walk = (element, out) => {
+    for (const child of element.children) {
+      out.push(child);
+      walk(child, out);
+    }
+  };
+  const make = (tagName, attrs = {}, box = rect(0, 24), text = "") => {
+    const element = {
+      nodeType: 1,
+      tagName,
+      attrs: { ...attrs },
+      children: [],
+      parentElement: null,
+      textContent: text,
+      getAttribute: name => element.attrs[name] ?? null,
+      setAttribute: (name, value) => { element.attrs[name] = value; },
+      getBoundingClientRect: () => box,
+      contains(other) {
+        let node = other;
+        while (node) {
+          if (node === element) return true;
+          node = node.parentElement;
+        }
+        return false;
+      },
+      compareDocumentPosition(other) {
+        if (other === element) return 0;
+        const a = order.indexOf(element), b = order.indexOf(other);
+        if (a < 0 || b < 0) return 0;
+        return b > a ? 4 : 2;
+      },
+      querySelectorAll(selector) {
+        const out = [];
+        walk(element, out);
+        return out.filter(child => matches(child, selector));
+      },
+      querySelector(selector) {
+        const out = [];
+        walk(element, out);
+        return out.find(child => matches(child, selector)) ?? null;
+      },
+    };
+    order.push(element);
+    return element;
+  };
+  const attach = (parent, child) => { child.parentElement = parent; parent.children.push(child); return child; };
+  const root = make("div", {}, rect(600, 400));
+  return { root, make, attach, rect };
+};
+
+test("a reply row pairs with its host turn-footer inside the row or right after it, never across another row", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  // Footer inside the row (older replies).
+  const inside = makeTurnFooterDom();
+  const rowIn = inside.make("div", { "data-history-row-id": "r1" }, inside.rect(600, 80));
+  const footerIn = inside.make("div", { "data-testid": "turn-footer" }, inside.rect(600, 24));
+  inside.attach(rowIn, footerIn);
+  inside.attach(inside.root, rowIn);
+  assert.equal(mod.findTurnFooterForRow(rowIn, inside.root), footerIn);
+  // Newest reply: its turn-footer sits after the row, outside it.
+  const outside = makeTurnFooterDom();
+  const rowOut = outside.make("div", { "data-history-row-id": "r1" }, outside.rect(600, 80));
+  const footerOut = outside.make("div", { "data-testid": "turn-footer" }, outside.rect(600, 24));
+  outside.attach(outside.root, rowOut);
+  outside.attach(outside.root, footerOut);
+  assert.equal(mod.findTurnFooterForRow(rowOut, outside.root), footerOut);
+  // Another visible row sits between the reply and that footer: never borrow it.
+  const blocked = makeTurnFooterDom();
+  const rowA = blocked.make("div", { "data-history-row-id": "r1" }, blocked.rect(600, 80));
+  const rowB = blocked.make("div", { "data-history-row-id": "r2" }, blocked.rect(600, 60));
+  const footerB = blocked.make("div", { "data-testid": "turn-footer" }, blocked.rect(600, 24));
+  blocked.attach(blocked.root, rowA);
+  blocked.attach(blocked.root, rowB);
+  blocked.attach(blocked.root, footerB);
+  assert.equal(mod.findTurnFooterForRow(rowA, blocked.root), null);
+  // A zero-height (not laid out) row in between does not block the pairing.
+  const ghosted = makeTurnFooterDom();
+  const rowZ = ghosted.make("div", { "data-history-row-id": "r1" }, ghosted.rect(600, 80));
+  const ghost = ghosted.make("div", { "data-history-row-id": "ghost" }, ghosted.rect(600, 0));
+  const footerZ = ghosted.make("div", { "data-testid": "turn-footer" }, ghosted.rect(600, 24));
+  ghosted.attach(ghosted.root, rowZ);
+  ghosted.attach(ghosted.root, ghost);
+  ghosted.attach(ghosted.root, footerZ);
+  assert.equal(mod.findTurnFooterForRow(rowZ, ghosted.root), footerZ);
+  // An unlaid-out footer (height 0) is not used.
+  const hidden = makeTurnFooterDom();
+  const rowH = hidden.make("div", { "data-history-row-id": "r1" }, hidden.rect(600, 80));
+  const footerH = hidden.make("div", { "data-testid": "turn-footer" }, hidden.rect(600, 0));
+  hidden.attach(hidden.root, rowH);
+  hidden.attach(hidden.root, footerH);
+  assert.equal(mod.findTurnFooterForRow(rowH, hidden.root), null);
+  h.unmount(); h.dispose();
+});
+
+test("the timing anchor stays on the timing Pressable when hover moves the label testid", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const dom = makeTurnFooterDom();
+  const footer = dom.make("div", { "data-testid": "turn-footer" }, dom.rect(300, 24));
+  const container = dom.make("div", {}, dom.rect(300, 24));
+  const pressable = dom.make("div", {}, dom.rect(150, 24));
+  const labelFirst = dom.make("div", { "data-testid": "turn-footer-timing-label" }, dom.rect(80, 16), "Worked for 3s");
+  const labelSecond = dom.make("div", {}, dom.rect(84, 16), "Ended at 10:31");
+  dom.attach(footer, container);
+  dom.attach(container, pressable);
+  dom.attach(pressable, labelFirst);
+  dom.attach(pressable, labelSecond);
+  const before = mod.turnFooterAnchor(footer);
+  assert.equal(before.footer, footer);
+  assert.equal(before.container, container);
+  assert.equal(before.pressable, pressable);
+  // Hover/click swaps which text carries the testid; both have the same Pressable parent.
+  delete labelFirst.attrs["data-testid"];
+  labelSecond.attrs["data-testid"] = "turn-footer-timing-label";
+  const after = mod.turnFooterAnchor(footer);
+  assert.equal(after.container, container);
+  assert.equal(after.pressable, pressable);
+  // A footer without the timing label has no anchor to mount after.
+  delete labelSecond.attrs["data-testid"];
+  assert.equal(mod.turnFooterAnchor(footer), null);
+  h.unmount(); h.dispose();
+});
+
+test("the host-footer line keeps the timing label its natural width and truncates itself instead", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const dom = makeTurnFooterDom();
+  const doc = { defaultView: { getComputedStyle: () => ({ paddingLeft: "0px", paddingRight: "0px", columnGap: "8px" }) } };
+  const container = dom.make("div", {}, dom.rect(288, 24));
+  container.ownerDocument = doc;
+  const actions = dom.make("div", {}, dom.rect(88, 24));
+  const pressable = dom.make("div", {}, dom.rect(120, 24));
+  const labelA = dom.make("div", {}, dom.rect(80, 16), "Worked for 3s");
+  const labelB = dom.make("div", {}, dom.rect(84, 16), "Ended at 10:31");
+  dom.attach(container, actions);
+  dom.attach(container, pressable);
+  dom.attach(pressable, labelA);
+  dom.attach(pressable, labelB);
+  const line = dom.make("span", {}, dom.rect(0, 16));
+  // 288 row - 88 actions - 84 natural label - 2 gaps of 8 = 100 for the line.
+  assert.equal(mod.turnFooterAvailableWidth(container, line, pressable), 100);
+  // Wider row: the cap follows the leftover width, not the label's stretched box.
+  container.getBoundingClientRect = () => dom.rect(800, 24);
+  assert.equal(mod.turnFooterAvailableWidth(container, line, pressable), 800 - 88 - 84 - 16);
+  h.unmount(); h.dispose();
+});
+
+test("the toolbar fallback starts right after the existing content, not at the right edge", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  // Desktop footer row 380..1220 with content up to 700: the line starts at 708, left-aligned.
+  assert.deepEqual(
+    mod.replyLineToolbarLayout({ footerLeft: 380, footerRight: 1220, contentRight: 700 }),
+    { offsetLeft: 328, maxWidth: 504 },
+  );
+  // Content near the right edge leaves too little room: no layout (line hidden as before).
+  assert.equal(mod.replyLineToolbarLayout({ footerLeft: 0, footerRight: 358, contentRight: 330 }), null);
+  // Narrow leftover is still a left-aligned truncating line.
+  assert.deepEqual(
+    mod.replyLineToolbarLayout({ footerLeft: 0, footerRight: 200, contentRight: 100 }),
+    { offsetLeft: 108, maxWidth: 84 },
+  );
+  h.unmount(); h.dispose();
+});
+
+test("switching between host footer, toolbar and in-flow mounts clears every stale position style", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const target = { style: {} };
+  const s = target.style;
+  mod.applyReplyLineMountStyles(target, "turn-footer", { maxWidthPx: 180 });
+  assert.equal(s.position, "static");
+  assert.equal(s.display, "block");
+  assert.equal(s.flex, "0 1 auto");
+  assert.equal(s.minWidth, "0");
+  assert.equal(s.alignSelf, "center");
+  assert.equal(s.marginTop, "0");
+  assert.equal(s.whiteSpace, "nowrap");
+  assert.equal(s.overflow, "hidden");
+  assert.equal(s.textOverflow, "ellipsis");
+  assert.equal(s.lineHeight, "16px");
+  assert.equal(s.maxWidth, "180px");
+  assert.ok(!s.transform && !s.top && !s.left && !s.zIndex && !s.marginLeft);
+  // Move to the toolbar fallback: host-footer-only styles are cleared.
+  mod.applyReplyLineMountStyles(target, "toolbar", { toolbarLeftPx: 328, toolbarTopPx: 4, maxWidthPx: 504 });
+  assert.equal(s.position, "absolute");
+  assert.equal(s.top, "0");
+  assert.equal(s.left, "0");
+  assert.equal(s.zIndex, "1");
+  assert.equal(s.transform, "translate(328px, 4px)");
+  assert.equal(s.maxWidth, "504px");
+  assert.ok(!s.flex && !s.minWidth && !s.alignSelf && !s.marginTop && !s.marginLeft);
+  // Move to the in-flow fallback: absolute/transform styles are cleared, inline offsets set.
+  mod.applyReplyLineMountStyles(target, "inline", { inlineMarginLeftPx: 18, inlineMaxWidthPx: 804 });
+  assert.equal(s.position, "static");
+  assert.equal(s.marginTop, "2px");
+  assert.equal(s.marginLeft, "18px");
+  assert.equal(s.maxWidth, "804px");
+  assert.ok(!s.transform && !s.top && !s.left && !s.zIndex && !s.flex && !s.minWidth && !s.alignSelf);
+  // And back to the host footer: nothing from the toolbar or in-flow mount survives.
+  mod.applyReplyLineMountStyles(target, "turn-footer", { maxWidthPx: 120 });
+  assert.equal(s.position, "static");
+  assert.equal(s.flex, "0 1 auto");
+  assert.equal(s.marginTop, "0");
+  assert.equal(s.maxWidth, "120px");
+  assert.ok(!s.transform && !s.top && !s.left && !s.zIndex && !s.marginLeft);
+  // A span left in the old right-aligned absolute style loses transform/offsets/width cap.
+  const legacy = { style: { position: "absolute", top: "0", left: "0", transform: "translate(900px, 2px)", zIndex: "1", maxWidth: "120px", marginLeft: "8px" } };
+  mod.applyReplyLineMountStyles(legacy, "turn-footer", { maxWidthPx: 150 });
+  assert.equal(legacy.style.position, "static");
+  assert.equal(legacy.style.maxWidth, "150px");
+  assert.equal(legacy.style.flex, "0 1 auto");
+  assert.ok(!legacy.style.transform && !legacy.style.top && !legacy.style.left && !legacy.style.zIndex && !legacy.style.marginLeft);
   h.unmount(); h.dispose();
 });
