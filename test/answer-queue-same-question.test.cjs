@@ -43,6 +43,8 @@ const IMAGE_PROSE_A = "1) Which shot? ![shot](a.png)\nA. Yes\nB. No\n\nReply wit
 const IMAGE_PROSE_B = "1) Which shot? ![shot](b.png)\nA. Yes\nB. No\n\nReply with a letter.";
 const TWO_QUESTIONS = "1) Which plan?\nA. Alpha\nB. Beta\n\n2) Which day?\nA. Today\nB. Tomorrow\n\nReply with 1A 2B.";
 const TWO_QUESTIONS_OTHER_SECOND = "1) Which plan?\nA. Alpha\nB. Beta\n\n2) Which database?\nA. Postgres\nB. SQLite\n\nReply with 1A 2B.";
+const questionCard = (stem, options = ["Alpha", "Beta"]) =>
+  `1) ${stem}\nA. ${options[0]}\nB. ${options[1]}\n\nReply with a letter.`;
 
 // Round-19 review repro: the first question and every option label read the same, while
 // the fenced command under option A differs. The card renders that block as part of
@@ -337,6 +339,115 @@ test("the signature cache parses a reply once per row key and drops keys that le
     assert.equal(parsed.length, 2, "a dropped key parses the current reply again");
   } finally {
     questions.parseOptionQuestions = original;
+  }
+});
+
+test("small words, synonyms and fillers in three languages name the same question", async t => {
+  const cases = [
+    ["zh small word", "数据库用哪个？", "数据库用哪一个？", ["内存", "SQLite"]],
+    ["zh synonym", "用其他方案吗？", "用其它方案吗？", ["是", "否"]],
+    ["zh filler", "现在发布吗？", "发布吗？", ["发布", "不发"]],
+    ["en please", "Deploy where?", "Deploy where, please?", ["A", "B"]],
+    ["en which one", "Which should I pick?", "Which one should I pick?", ["Server", "File"]],
+    ["en filler", "Which storage?", "Which storage now?", ["Server", "File"]],
+    ["ja polite", "どこに保存？", "どこに保存しますか？", ["サーバー", "ファイル"]],
+    ["ja plain verb", "行く？", "行きますか", ["はい", "いいえ"]],
+    ["ja copula plain", "本番ですか", "本番", ["はい", "いいえ"]],
+  ];
+  for (const [label, left, right, options] of cases) {
+    const modules = createTsModules();
+    const { questionIdentity } = modules.load("shared/question-identity.ts");
+    assert.equal(questionIdentity(questionCard(left, options)), questionIdentity(questionCard(right, options)),
+      `${label}: identity`);
+    const q = fixture(t, [
+      row("alpha", FIRST, questionCard(left, options)),
+      row("beta", SECOND, questionCard(right, options)),
+    ]);
+    await q.settle();
+    assert.equal(q.flat(q.one("answer-queue-same-question")),
+      "The same question is also waiting in 1 other conversation: beta conversation ›", `${label}: hint`);
+    assert.ok(q.lines(q.rowById("alpha"))[2].endsWith(" · Same question ×1"), `${label}: alpha mark`);
+    assert.ok(q.lines(q.rowById("beta"))[2].endsWith(" · Same question ×1"), `${label}: beta mark`);
+  }
+});
+
+test("negation, digits, versions and real time words keep queue rows apart", async t => {
+  const cases = [
+    ["zh negation", "数据库不用哪个？", "数据库用哪个？"],
+    ["en negation", "Do not deploy?", "Deploy?"],
+    ["ja negation", "保存しませんか", "保存しますか"],
+    ["digits", "用 2 个还是 3 个？", "用 2 个还是 4 个？"],
+    ["version", "旧版本吗？", "新版本吗？"],
+    ["time", "今天部署吗？", "明天部署吗？"],
+  ];
+  for (const [label, left, right] of cases) {
+    const modules = createTsModules();
+    const { questionIdentity } = modules.load("shared/question-identity.ts");
+    assert.notEqual(questionIdentity(questionCard(left)), questionIdentity(questionCard(right)),
+      `${label}: identity`);
+    const q = fixture(t, [row("alpha", FIRST, questionCard(left)), row("beta", SECOND, questionCard(right))]);
+    await q.settle();
+    assert.equal(q.one("answer-queue-same-question"), undefined, `${label}: no hint`);
+    for (const agentId of ["alpha", "beta"]) {
+      assert.ok(!q.lines(q.rowById(agentId))[2].includes("Same question"), `${label}: ${agentId} carries no mark`);
+    }
+  }
+  // The canonical key folds a polite copula and verb to one stem; the queue still asks the
+  // pairwise rule (`rephraseQuestionsEqual`), which keeps them apart.
+  const copulaVerb = fixture(t, [
+    row("alpha", FIRST, questionCard("本番ですか", ["はい", "いいえ"])),
+    row("beta", SECOND, questionCard("本番しますか", ["はい", "いいえ"])),
+  ]);
+  await copulaVerb.settle();
+  assert.equal(copulaVerb.one("answer-queue-same-question"), undefined,
+    "a polite copula and a polite verb stay two questions in the queue");
+  for (const agentId of ["alpha", "beta"]) {
+    assert.ok(!copulaVerb.lines(copulaVerb.rowById(agentId))[2].includes("Same question"),
+      `${agentId} carries no mark for the copula/verb pair`);
+  }
+});
+
+test("option comparison uses the vocabulary fold item by item, never half overlap", async t => {
+  const modules = createTsModules();
+  const { questionIdentity } = modules.load("shared/question-identity.ts");
+  const synonymLeft = questionCard("用哪个方案？", ["其他", "Alpha now"]);
+  const synonymRight = questionCard("用哪一个方案？", ["其它", "Alpha"]);
+  assert.equal(questionIdentity(synonymLeft), questionIdentity(synonymRight),
+    "small-word and filler differences in options fold along with the stem");
+  const same = fixture(t, [row("alpha", FIRST, synonymLeft), row("beta", SECOND, synonymRight)]);
+  await same.settle();
+  assert.equal(same.flat(same.one("answer-queue-same-question")),
+    "The same question is also waiting in 1 other conversation: beta conversation ›");
+  assert.ok(same.lines(same.rowById("alpha"))[2].endsWith(" · Same question ×1"));
+  assert.ok(same.lines(same.rowById("beta"))[2].endsWith(" · Same question ×1"));
+
+  // Options keep a polite Japanese copula apart from a polite verb: only the verb ending
+  // folds, so 本番ですか and 本番しますか are different options.
+  const politeVerbLeft = questionCard("どれ？", ["本番ですか", "いいえ"]);
+  const politeVerbRight = questionCard("どれ？", ["本番しますか", "いいえ"]);
+  assert.notEqual(questionIdentity(politeVerbLeft), questionIdentity(politeVerbRight),
+    "a polite copula and a polite verb in an option do not fold to the same option");
+  const politeVerb = fixture(t, [row("alpha", FIRST, politeVerbLeft), row("beta", SECOND, politeVerbRight)]);
+  await politeVerb.settle();
+  assert.equal(politeVerb.one("answer-queue-same-question"), undefined,
+    "copula and verb options are not the same question in the queue");
+  for (const agentId of ["alpha", "beta"]) {
+    assert.ok(!politeVerb.lines(politeVerb.rowById(agentId))[2].includes("Same question"), `${agentId} carries no mark`);
+  }
+  const politeSameLeft = questionCard("どれ？", ["どこに保存？", "いいえ"]);
+  const politeSameRight = questionCard("どれ？", ["どこに保存しますか？", "いいえ"]);
+  assert.equal(questionIdentity(politeSameLeft), questionIdentity(politeSameRight),
+    "a plain verb and its polite form still fold to the same option");
+
+  const halfLeft = questionCard("数据库用哪个？", ["内存", "SQLite"]);
+  const halfRight = questionCard("数据库用哪一个？", ["内存", "Postgres"]);
+  assert.notEqual(questionIdentity(halfLeft), questionIdentity(halfRight),
+    "one of two options in common is not the same options");
+  const half = fixture(t, [row("alpha", FIRST, halfLeft), row("beta", SECOND, halfRight)]);
+  await half.settle();
+  assert.equal(half.one("answer-queue-same-question"), undefined, "half the options in common never matches");
+  for (const agentId of ["alpha", "beta"]) {
+    assert.ok(!half.lines(half.rowById(agentId))[2].includes("Same question"), `${agentId} carries no mark`);
   }
 });
 

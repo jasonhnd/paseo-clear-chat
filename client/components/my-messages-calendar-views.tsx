@@ -26,7 +26,7 @@ import { mix, type ExtendedThemeTokens } from "./theme-tokens";
  */
 
 const CELL_WIDTH = "14.2857%";
-/** The month grid's own padding; the first-row card layer lines up with its content box. */
+/** The month grid's own padding; the card layer lines up with its content box. */
 const MONTH_GRID_PADDING = 6;
 /**
  * The bubble is one line of text on an opaque card. Its width comes from the
@@ -42,10 +42,16 @@ const BUBBLE_RULE = 1;
 const BUBBLE_MIN_WIDTH = 96;
 /** A guard for very large text scales only; the measured row is the real cap. */
 const BUBBLE_MAX_WIDTH = 420;
-/** Rotated square: only its lower half shows, so it reads as a wide, short point. */
-const BUBBLE_ARROW = 8;
-/** Space between the bubble and the cell it points at; the arrow hangs inside it. */
-const BUBBLE_LIFT = 6;
+/** Rotated square: only its upper half shows, so it reads as a wide, short point. */
+const BUBBLE_ARROW = 5;
+/**
+ * Distance from the grid's bottom edge to the card's top edge. The compact column keeps
+ * two 8 px gaps around the legend line below the grid before the next control; the
+ * legend line and the card both scale with the text size, and a 1 px inset keeps the
+ * card's foot above the first button at every setting while it covers the legend row
+ * only. The point's tip stays inside the last cell wrapper's padding at every size.
+ */
+const BUBBLE_BELOW_INSET = 1;
 /** The bubble's single text line is this much taller than its font size. */
 const BUBBLE_LINE_GAP = 4;
 
@@ -409,76 +415,69 @@ function fittingBubbleLabel(
     ?? unique[unique.length - 1] ?? "";
 }
 
-/**
- * Keep the bubble over its cell and inside the row.
- * Once the row has reported its width, left and width are pixels clamped to that row.
- * Before then, the first column sticks to the left, the last column sticks to the right,
- * and any column between them shifts by whole cells as a single percentage. The width
- * is the whole row, so the bubble cannot hang past either edge. No min, max or calc.
- * Every card opens above its cell. A first-row card has no room above its row without
- * covering the weekday names, so it uses the layer above the grid instead (below).
- */
+/** Clamp a cell's column to the grid's columns. */
 function columnIndex(column: number, columns: number): number {
   return column < 0 ? 0 : column > columns - 1 ? columns - 1 : column;
 }
 
-function bubbleStyle(
-  column: number, columns: number, rowWidth: number | null, tokens: ExtendedThemeTokens, label: string,
-): ViewStyle {
-  const base: ViewStyle = {
-    position: "absolute", zIndex: 20,
-    paddingVertical: BUBBLE_PAD_Y, paddingHorizontal: BUBBLE_PAD_X, borderRadius: 8,
-    backgroundColor: tokens.bubbleSurface, borderWidth: BUBBLE_RULE, borderColor: tokens.bubbleBorder,
-    ...tokens.bubbleShadow,
-    bottom: "100%" as ViewStyle["bottom"],
-    marginBottom: BUBBLE_LIFT,
-  };
-  const index = columnIndex(column, columns);
-  if (rowWidth !== null && rowWidth > 0) {
-    const width = bubbleWidth(label, tokens, rowWidth);
-    const cell = rowWidth / columns;
-    const ideal = index * cell + cell / 2 - width / 2;
-    const room = rowWidth - width;
-    const rowLeft = ideal < 0 ? 0 : ideal > room ? room : ideal;
-    return { ...base, width, left: rowLeft - index * cell };
-  }
-  const span = `${columns * 100}%` as ViewStyle["width"];
-  if (index <= 0) return { ...base, left: 0, width: span };
-  if (index >= columns - 1) return { ...base, right: 0, width: span };
-  return { ...base, left: `${-index * 100}%` as ViewStyle["left"], width: span };
+interface CardRect {
+  top: number;
+  bottom: number;
+}
+
+interface CardNode {
+  closest?: (selector: string) => unknown;
+  getBoundingClientRect?: () => CardRect;
+}
+
+interface PaneNode {
+  scrollTop?: number;
+  scrollHeight?: number;
+  clientHeight?: number;
+  getBoundingClientRect?: () => CardRect;
 }
 
 /**
- * The point under the card. It lives in the cell wrapper rather than in the
- * card, so its centre is always the centre of the cell the pointer is on — even
- * when the card itself had to slide inward at the grid edge. The square is
- * rotated 45 degrees; the card covers its upper half, leaving a short triangle.
- * Only the right and bottom borders are drawn: after the rotation those are the
- * two edges that face the reader below the card, so the point closes on both
- * sides instead of leaving one edge open.
+ * Bring a card that opens below the grid into the visible box of its wide column's scroll
+ * pane. Only the missing part moves: a card cut off at the bottom moves the pane down by
+ * its hidden foot, a card above the box moves it up by its hidden head, and a card already
+ * inside changes nothing. Only that pane's own offset is written — no animation, no focus
+ * change, no other scroller and no scroll-into-view on the page.
  */
-function bubbleArrowStyle(tokens: ExtendedThemeTokens): ViewStyle {
-  return {
-    position: "absolute", left: "50%",
-    marginLeft: -BUBBLE_ARROW / 2,
-    width: BUBBLE_ARROW, height: BUBBLE_ARROW,
-    backgroundColor: tokens.bubbleSurface,
-    borderRightWidth: BUBBLE_RULE, borderBottomWidth: BUBBLE_RULE,
-    borderColor: tokens.bubbleBorder,
-    transform: [{ rotate: "45deg" }], zIndex: 21,
-    bottom: "100%" as ViewStyle["bottom"],
-    marginBottom: BUBBLE_LIFT - BUBBLE_ARROW / 2,
-  };
+export function revealTooltipInScroller(card: unknown, scrollerTestID: string | undefined): boolean {
+  if (!card || !scrollerTestID) return false;
+  const node = card as CardNode;
+  if (typeof node.closest !== "function" || typeof node.getBoundingClientRect !== "function") return false;
+  const pane = node.closest(`[data-testid="${scrollerTestID}"]`) as PaneNode | null;
+  if (!pane || typeof pane.getBoundingClientRect !== "function") return false;
+  const rect = node.getBoundingClientRect();
+  const view = pane.getBoundingClientRect();
+  if (!Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)
+    || !Number.isFinite(view.top) || !Number.isFinite(view.bottom)) return false;
+  const current = typeof pane.scrollTop === "number" ? pane.scrollTop : 0;
+  let next = current;
+  if (rect.bottom > view.bottom) next += rect.bottom - view.bottom;
+  else if (rect.top < view.top) next -= view.top - rect.top;
+  else return false;
+  const limit = typeof pane.scrollHeight === "number" && typeof pane.clientHeight === "number"
+    ? Math.max(0, pane.scrollHeight - pane.clientHeight)
+    : Number.POSITIVE_INFINITY;
+  const target = Math.max(0, Math.min(next, limit));
+  if (target === current) return false;
+  pane.scrollTop = target;
+  return true;
 }
 
 /**
- * A first-row card opens in a zero-height layer resting on the grid's top edge, above the
+ * Every card opens in a zero-height layer resting on the grid's bottom edge, below the
  * whole grid. That costs no band height and keeps the card clear of the weekday names,
- * every date on its own row and the row below; only the row's own space is used, never
- * the grid's. Horizontal placement is in the row's own coordinates: pixels once the row
- * has reported its width, the whole row before.
+ * every date in the grid and the row above: the card never enters the grid's own box.
+ * The compact column leaves two 8 px gaps around the legend line between the grid and
+ * the next control; the 1 px inset keeps the card's foot above that control at every
+ * text size, so it covers only the legend row. Horizontal placement is in the row's own
+ * coordinates: pixels once the row has reported its width, the whole row before.
  */
-function firstRowBubbleStyle(
+function gridBubbleStyle(
   column: number, columns: number, rowWidth: number | null, tokens: ExtendedThemeTokens, label: string,
 ): ViewStyle {
   const base: ViewStyle = {
@@ -486,7 +485,7 @@ function firstRowBubbleStyle(
     paddingVertical: BUBBLE_PAD_Y, paddingHorizontal: BUBBLE_PAD_X, borderRadius: 8,
     backgroundColor: tokens.bubbleSurface, borderWidth: BUBBLE_RULE, borderColor: tokens.bubbleBorder,
     ...tokens.bubbleShadow,
-    bottom: BUBBLE_ARROW / 2,
+    top: BUBBLE_BELOW_INSET,
   };
   const index = columnIndex(column, columns);
   if (rowWidth !== null && rowWidth > 0) {
@@ -500,15 +499,23 @@ function firstRowBubbleStyle(
   return { ...base, width: "100%", left: 0 };
 }
 
-/** The point of a first-row card: centred on its cell and ending on the layer's base line. */
-function firstRowArrowStyle(
+/**
+ * The point over the card. It lives in the grid layer beside the card, so its centre is
+ * always the centre of the cell the pointer is on — even when the card itself had to slide
+ * inward at the grid edge. The square is rotated 45 degrees and its centre sits on the
+ * card's top edge, so the card cuts it in half and leaves a short triangle above the card.
+ * Only the left and top borders are drawn: after the rotation those are the two edges that
+ * face the reader above the card, so the point closes on both sides instead of leaving one
+ * edge open. Its tip stays inside the last cell wrapper's padding, clear of the last row.
+ */
+function gridArrowStyle(
   column: number, columns: number, rowWidth: number | null, tokens: ExtendedThemeTokens,
 ): ViewStyle {
   const base: ViewStyle = {
-    position: "absolute", bottom: 0,
+    position: "absolute", top: BUBBLE_BELOW_INSET - BUBBLE_ARROW / 2,
     width: BUBBLE_ARROW, height: BUBBLE_ARROW,
     backgroundColor: tokens.bubbleSurface,
-    borderRightWidth: BUBBLE_RULE, borderBottomWidth: BUBBLE_RULE,
+    borderLeftWidth: BUBBLE_RULE, borderTopWidth: BUBBLE_RULE,
     borderColor: tokens.bubbleBorder,
     transform: [{ rotate: "45deg" }], zIndex: 21,
   };
@@ -593,6 +600,14 @@ interface MonthViewProps {
   platform: "ios" | "android" | "web";
   /** One week only (the compact strip), still with the same cells and tooltip. */
   weekMode?: boolean;
+  /** Tells the screen when this grid's card is open, so a wrapper can lift with it. */
+  onTooltipOpenChange?: (open: boolean) => void;
+  /**
+   * Test id of the scroll pane around this grid on the wide layout. When set, a card that
+   * opens outside the pane's visible box scrolls that pane just enough to show it. The
+   * compact layout leaves this unset, so its page scroll stays untouched.
+   */
+  tooltipScrollerTestID?: string;
   /**
    * A one-shot hand-off from the calendar screen: a keyboard Enter on a year month, or T
    * in the year view, names the day that must take focus as this grid opens. The grid
@@ -683,6 +698,7 @@ function nextSelectableMonth(
 export function CalendarMonthView({
   month, selectedDay, today, firstDay, days, extraDays, countsKnown, decisionDays, thresholds, palette,
   tokens, locale, t, compact, platform, weekMode = false, entryFocus, onSelect, onMonthChange, onToday,
+  onTooltipOpenChange, tooltipScrollerTestID,
 }: MonthViewProps) {
   const entryDay = entryFocus?.current ?? null;
   const [focusedDay, setFocusedDay] = React.useState<DayKey>(() => entryDay ?? firstFocusDay(month, selectedDay, firstDay, today));
@@ -772,12 +788,24 @@ export function CalendarMonthView({
   const tooltipDay = hoverDay ?? (focusInside ? focusedDay : null);
   const emptyFill = emptyCellFill(tokens, palette);
   const page = flattenColor(tokens.surface0, "#ffffff") ?? tokens.surface0;
-  const tooltipRow = tooltipDay === null ? -1 : rows.findIndex(row => row.includes(tooltipDay));
-  const firstRowTooltip = countsKnown && tooltipDay !== null && tooltipRow === 0 ? {
+  const gridTooltip = countsKnown && tooltipDay !== null ? {
     column: weekdayIndexMondayFirst(Number(tooltipDay.slice(0, 4)), Number(tooltipDay.slice(5, 7)), Number(tooltipDay.slice(8, 10))),
     label: dayTooltipLabel(tooltipDay, displayedDayCount(days, extraDays, tooltipDay),
       decisionDays[tooltipDay] ?? 0, tokens, rowWidth, locale, t),
   } : null;
+
+  const tooltipOpen = gridTooltip !== null;
+  React.useEffect(() => {
+    onTooltipOpenChange?.(tooltipOpen);
+    return () => { onTooltipOpenChange?.(false); };
+  }, [tooltipOpen, onTooltipOpenChange]);
+  // The wide column scrolls as one pane, so a card can open below its visible box. Measure
+  // when the card mounts or its day changes: the ref callback runs in the same commit, so
+  // the pane moves before the card is painted cut off, and a visible card changes nothing.
+  const revealTooltip = React.useCallback((node: unknown) => {
+    if (node === null || tooltipScrollerTestID === undefined) return;
+    revealTooltipInScroller(node, tooltipScrollerTestID);
+  }, [tooltipDay, tooltipScrollerTestID]);
 
   function handleKeyDown(event: unknown) {
     pointerDown.current = false;
@@ -824,7 +852,10 @@ export function CalendarMonthView({
       }}
       onBlur={() => { pointerDown.current = false; setFocusInside(false); setKeysVisible(false); }}
       {...keyProps}
-      style={{ position: "relative", borderWidth: 1, borderColor: tokens.border, borderRadius: 10, padding: MONTH_GRID_PADDING, gap: 2 }}
+      style={{
+        position: "relative", zIndex: gridTooltip ? 1 : undefined,
+        borderWidth: 1, borderColor: tokens.border, borderRadius: 10, padding: MONTH_GRID_PADDING, gap: 2,
+      }}
     >
       <View testID="my-messages-calendar-weekdays" style={{ flexDirection: "row" }}>
         {Array.from({ length: 7 }, (_, index) => (
@@ -855,7 +886,6 @@ export function CalendarMonthView({
             const disabled = !selectableDay(day, firstDay, today);
             const focused = day === focusedDay;
             const showFocus = focused && keysVisible;
-            const column = weekdayIndexMondayFirst(Number(day.slice(0, 4)), Number(day.slice(5, 7)), Number(day.slice(8, 10)));
             const dayLabel = formatDayLabel(locale, day);
             const baseLabel = countsKnown
               ? count > 0
@@ -873,11 +903,9 @@ export function CalendarMonthView({
             const flatHeat = flattenColor(heatFill, page) ?? heatFill;
             const dot = isToday ? todayMark(flatHeat, tokens) : null;
             const focus = focused ? markerRing(flatHeat, page, tokens) : null;
-            const showTooltip = countsKnown && tooltipDay === day && week > 0;
-            const bubbleLabel = dayTooltipLabel(day, count, decisionCount, tokens, rowWidth, locale, t);
             return (
               <View key={day} testID="my-messages-calendar-cell-wrap"
-                style={{ width: CELL_WIDTH, padding: 2, position: "relative", zIndex: showTooltip ? 30 : 1 }}>
+                style={{ width: CELL_WIDTH, padding: 2, position: "relative" }}>
                 <Pressable
                   testID="my-messages-calendar-cell"
                   accessibilityRole="button"
@@ -939,26 +967,20 @@ export function CalendarMonthView({
                     <TodayMark color={dot} />
                   </View>
                 </Pressable>
-                {showTooltip ? (
-                  <>
-                    <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(column, 7, rowWidth, tokens, bubbleLabel)}>
-                      <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{bubbleLabel}</Text>
-                    </View>
-                    <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens)} />
-                  </>
-                ) : null}
               </View>
             );
           })}
         </View>
       ))}
-      {firstRowTooltip ? (
-        <View testID="my-messages-calendar-first-row-tooltip-layer" pointerEvents="none"
-          style={{ position: "absolute", left: MONTH_GRID_PADDING, right: MONTH_GRID_PADDING, bottom: "100%", height: 0, zIndex: 20 }}>
-          <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={firstRowBubbleStyle(firstRowTooltip.column, 7, rowWidth, tokens, firstRowTooltip.label)}>
-            <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{firstRowTooltip.label}</Text>
+      {gridTooltip ? (
+        <View testID="my-messages-calendar-tooltip-layer" pointerEvents="none"
+          style={{ position: "absolute", left: MONTH_GRID_PADDING, right: MONTH_GRID_PADDING, top: "100%", height: 0, zIndex: 20 }}>
+          <View testID="my-messages-calendar-tooltip" pointerEvents="none"
+            ref={tooltipScrollerTestID === undefined ? undefined : revealTooltip}
+            style={gridBubbleStyle(gridTooltip.column, 7, rowWidth, tokens, gridTooltip.label)}>
+            <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{gridTooltip.label}</Text>
           </View>
-          <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={firstRowArrowStyle(firstRowTooltip.column, 7, rowWidth, tokens)} />
+          <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={gridArrowStyle(gridTooltip.column, 7, rowWidth, tokens)} />
         </View>
       ) : null}
     </View>
@@ -981,10 +1003,13 @@ interface YearViewProps {
   onEnterMonth(month: MonthKey, keyboard?: boolean): void;
   onToday(): void;
   today: DayKey;
+  /** Test id of the wide left scroll pane; unset on the compact layout. */
+  tooltipScrollerTestID?: string;
 }
 
 export function CalendarYearView({
   year, months, visibleMonth, startMonth, thresholds, palette, tokens, locale, t, compact, platform, onEnterMonth, onToday, today,
+  tooltipScrollerTestID,
 }: YearViewProps) {
   const columns = compact ? 2 : 4;
   const [focusedMonth, setFocusedMonth] = React.useState(() => nearestSelectableMonth(Math.min(11, Math.max(0, startMonth)), months));
@@ -1049,10 +1074,19 @@ export function CalendarYearView({
   const yearPage = flattenColor(tokens.surface0, "#ffffff") ?? tokens.surface0;
   const tooltipIndex = tooltipMonth === null ? -1 : months.findIndex(cell => cell.month === tooltipMonth);
   const tooltipCell = tooltipIndex >= 0 ? months[tooltipIndex] : undefined;
-  const firstRowTooltip = tooltipCell && tooltipIndex < columns ? {
-    column: tooltipIndex,
+  // The card is capped by the row, so a two-column year view on a narrow page cannot
+  // hold the whole month name and the word for messages. The same fallback the day
+  // grid uses applies here: the short month name first, then the number alone.
+  const gridTooltip = tooltipCell ? {
+    column: tooltipIndex % columns,
     label: yearTooltipLabel(tooltipCell, tokens, rowWidth, locale, t),
   } : null;
+  // Same rule as the month grid: a card that opens outside the wide pane's visible box
+  // moves only that pane, by only the hidden part, with no focus change.
+  const revealTooltip = React.useCallback((node: unknown) => {
+    if (node === null || tooltipMonth === null || tooltipScrollerTestID === undefined) return;
+    revealTooltipInScroller(node, tooltipScrollerTestID);
+  }, [tooltipMonth, tooltipScrollerTestID]);
 
   function handleKeyDown(event: unknown) {
     pointerDown.current = false;
@@ -1102,7 +1136,7 @@ export function CalendarYearView({
         if (width > 0) setRowWidth(current => current === width ? current : width);
       }}
       {...keyProps}
-      style={{ position: "relative", flexDirection: "row", flexWrap: "wrap" }}
+      style={{ position: "relative", zIndex: gridTooltip ? 1 : undefined, flexDirection: "row", flexWrap: "wrap" }}
     >
       {months.map((cell, index) => {
         const level = countLevel(cell.total, thresholds);
@@ -1117,11 +1151,6 @@ export function CalendarYearView({
         const label = cell.total === 1
           ? t("myMessages.calendar.yearMonthLabelOne", { month: monthTitle, count: cell.total })
           : t("myMessages.calendar.yearMonthLabel", { month: monthTitle, count: cell.total });
-        // The card is capped by the row, so a two-column year view on a narrow page cannot
-        // hold the whole month name and the word for messages. The same fallback the day
-        // grid uses applies here: the short month name first, then the number alone.
-        const yearLabel = yearTooltipLabel(cell, tokens, rowWidth, locale, t);
-        const showTooltip = tooltipMonth === cell.month && index >= columns;
         const chosen = cell.month === visibleMonth;
         const current = monthKeyOfDay(today) === cell.month;
         const flatMonth = flattenColor(background, yearPage) ?? background;
@@ -1140,7 +1169,7 @@ export function CalendarYearView({
         );
         return (
           <View key={cell.month} testID="my-messages-calendar-year-wrap"
-            style={{ width, padding: 3, position: "relative", zIndex: showTooltip ? 30 : 1 }}>
+            style={{ width, padding: 3, position: "relative" }}>
             <Pressable
               testID="my-messages-calendar-year-month"
               accessibilityRole="button"
@@ -1191,24 +1220,18 @@ export function CalendarYearView({
               ) : wash !== null ? <LevelWash opacity={wash} color={tokens.accent} radius={6} /> : null}
               <View testID="my-messages-calendar-month-body" style={{ gap: 2, padding: chosen ? YEAR_CHOSEN_INNER : 0 }}>{monthBody}</View>
             </Pressable>
-            {showTooltip ? (
-              <>
-                <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={bubbleStyle(index % columns, columns, rowWidth, tokens, yearLabel)}>
-                  <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{yearLabel}</Text>
-                </View>
-                <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={bubbleArrowStyle(tokens)} />
-              </>
-            ) : null}
           </View>
         );
       })}
-      {firstRowTooltip ? (
-        <View testID="my-messages-calendar-first-row-tooltip-layer" pointerEvents="none"
-          style={{ position: "absolute", left: 0, right: 0, bottom: "100%", height: 0, zIndex: 20 }}>
-          <View testID="my-messages-calendar-tooltip" pointerEvents="none" style={firstRowBubbleStyle(firstRowTooltip.column, columns, rowWidth, tokens, firstRowTooltip.label)}>
-            <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{firstRowTooltip.label}</Text>
+      {gridTooltip ? (
+        <View testID="my-messages-calendar-tooltip-layer" pointerEvents="none"
+          style={{ position: "absolute", left: 0, right: 0, top: "100%", height: 0, zIndex: 20 }}>
+          <View testID="my-messages-calendar-tooltip" pointerEvents="none"
+            ref={tooltipScrollerTestID === undefined ? undefined : revealTooltip}
+            style={gridBubbleStyle(gridTooltip.column, columns, rowWidth, tokens, gridTooltip.label)}>
+            <Text numberOfLines={1} style={{ color: tokens.bubbleText, fontFamily: tokens.fontUi, fontSize: tokens.fs(BUBBLE_FONT), lineHeight: tokens.fs(BUBBLE_FONT) + BUBBLE_LINE_GAP }}>{gridTooltip.label}</Text>
           </View>
-          <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={firstRowArrowStyle(firstRowTooltip.column, columns, rowWidth, tokens)} />
+          <View testID="my-messages-calendar-tooltip-arrow" pointerEvents="none" style={gridArrowStyle(gridTooltip.column, columns, rowWidth, tokens)} />
         </View>
       ) : null}
     </View>

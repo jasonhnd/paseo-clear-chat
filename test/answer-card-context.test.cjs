@@ -23,12 +23,12 @@ function entry(type, payload, at, turnId) {
   };
 }
 
-const user = (text, at) => entry("user_message", { text }, at);
-const reply = (text, at) => entry("assistant_message", { text }, at);
-const shell = at => entry("tool_call", { callId: `c${at}`, name: "Bash", status: "completed", error: null, detail: { type: "shell", command: "ls" } }, at);
-const edit = (filePath, at) => entry("tool_call", { callId: `c${at}`, name: "Edit", status: "completed", error: null, detail: { type: "edit", filePath } }, at);
-const write = (filePath, at) => entry("tool_call", { callId: `c${at}`, name: "Write", status: "completed", error: null, detail: { type: "write", filePath } }, at);
-const plan = (text, at) => entry("tool_call", { callId: `c${at}`, name: "Plan", status: "completed", error: null, detail: { type: "plan", text } }, at);
+const user = (text, at, turnId) => entry("user_message", { text }, at, turnId);
+const reply = (text, at, turnId) => entry("assistant_message", { text }, at, turnId);
+const shell = (at, turnId) => entry("tool_call", { callId: `c${at}`, name: "Bash", status: "completed", error: null, detail: { type: "shell", command: "ls" } }, at, turnId);
+const edit = (filePath, at, turnId) => entry("tool_call", { callId: `c${at}`, name: "Edit", status: "completed", error: null, detail: { type: "edit", filePath } }, at, turnId);
+const write = (filePath, at, turnId) => entry("tool_call", { callId: `c${at}`, name: "Write", status: "completed", error: null, detail: { type: "write", filePath } }, at, turnId);
+const plan = (text, at, turnId) => entry("tool_call", { callId: `c${at}`, name: "Plan", status: "completed", error: null, detail: { type: "plan", text } }, at, turnId);
 
 function scan(entries) {
   const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
@@ -37,6 +37,8 @@ function scan(entries) {
     at: Date.parse(item.timestamp),
     type: item.item.type,
     text: item.item.text,
+    ...(item.turnId ? { turnId: item.turnId } : {}),
+    ...(item.item.name ? { name: item.item.name } : {}),
     detail: item.item.detail,
   })));
   h.unmount(); h.dispose();
@@ -58,6 +60,8 @@ function cardFixture(t, options = {}) {
     at: Date.parse(item.timestamp),
     type: item.item.type,
     text: item.item.text,
+    ...(item.turnId ? { turnId: item.turnId } : {}),
+    ...(item.item.name ? { name: item.item.name } : {}),
     detail: item.item.detail,
   }))));
   const Card = h.load("client/components/option-card.tsx").OptionCard;
@@ -79,12 +83,12 @@ test("the card names the last message the person sent before this reply", t => {
   assert.ok(f.h.text(byId(f.h, tree, "option-card")).startsWith("Your last message:"));
 });
 
-test("a machine message never becomes the asked line", t => {
+test("a machine message sharing the turn neither splits it nor becomes the asked line", t => {
   const contexts = scan([
-    user("the real question", 1),
-    user("[System: background job finished]", 2),
-    user("CONTEXT: pasted by a tool", 3),
-    reply(questions, 20),
+    user("the real question", 1, "t1"),
+    user("[System: background job finished]", 2, "t1"),
+    user("CONTEXT: pasted by a tool", 3, "t1"),
+    reply(questions, 20, "t1"),
   ]);
   assert.equal(contexts.get(20).asked, "the real question");
 });
@@ -146,13 +150,15 @@ test("a turn with no tool calls shows the asked line only", t => {
   assert.equal(byId(f.h, tree, "option-context-turn"), undefined, "an empty turn line is drawn");
 });
 
-test("a page that does not reach the previous message shows no context and does not fail", t => {
+test("a page that starts mid-turn counts what it carries and shows no asked line", t => {
   const contexts = scan([shell(2), reply(questions, 20)]);
-  assert.equal(contexts.has(20), false);
+  assert.equal(contexts.get(20).asked, null);
+  assert.equal(contexts.get(20).toolCalls, 1, "the tool call on the page belongs to this turn");
   const f = cardFixture(t, { entries: [shell(2), reply(questions, 20)] });
   const tree = f.draw();
   assert.ok(byId(f.h, tree, "option-card"), "the card itself must still draw");
-  assert.equal(byId(f.h, tree, "option-context"), undefined);
+  assert.equal(byId(f.h, tree, "option-context-asked"), undefined, "an asked line was invented");
+  assert.equal(f.h.text(byId(f.h, tree, "option-context-turn")), "This turn: 1 tool call");
 });
 
 test("the compact sheet keeps a short clickable turn line", t => {

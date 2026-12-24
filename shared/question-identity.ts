@@ -7,6 +7,7 @@ import {
   type OptionQuestionDisplayText,
 } from "./option-questions";
 import { cardMarkdownWithImageSites, cardMarkdownWithOrigins, type DrawnImage, type Part, type TokenPart } from "./card-markdown";
+import { rephraseOptionVocabularyFold, rephraseQuestionKey, rephraseQuestionsEqual } from "./rephrase";
 
 /**
  * When two answer-queue rows are asking the same question.
@@ -29,6 +30,16 @@ import { cardMarkdownWithImageSites, cardMarkdownWithOrigins, type DrawnImage, t
  * look different on the card while reading the same here, or the other way round: an inline
  * run cut by the title boundary stays two runs, and an indented stem fence keeps the
  * indentation the card shows in its code body.
+ *
+ * The stem follows the same small-word rule as the last-time recall
+ * (`rephraseQuestionsEqual`): small words, synonyms and filler words that add no meaning
+ * still match, while a changed negation, digit, version word or real time word keeps two
+ * stems apart. Options are compared item by item after the same vocabulary fold on their
+ * drawn prose — every option letter and order stays, code runs stay verbatim, and a visible
+ * punctuation or spacing difference is kept — never by a shared-option count, because a
+ * wrong pair is worse than a missed one. The canonical identity string folds the stem
+ * deterministically; the queue also asks `sameQuestionSignature`, so the full pairwise stem
+ * rule decides when a key collides (Japanese copula versus verb).
  *
  * Qualification reads a separate source report (`cardMarkdownWithOrigins`): it names each
  * source — prose, an escaped literal, a code run, a link, an image literal (empty label
@@ -280,11 +291,49 @@ function firstParsedQuestion(replyText: string) {
   }
 }
 
+/** One code run is drawn verbatim, so the stem text uses a placeholder where a run sits. */
+const CODE_PLACEHOLDER = "\uE000";
+
+/** Option tokens after the vocabulary fold: prose folds, code stays verbatim. */
+function optionTokens(
+  option: OptionQuestion["options"][number],
+  display: OptionQuestionDisplayText | undefined,
+): ShownToken[] {
+  const tokens: ShownToken[] = [];
+  for (const [kind, text] of optionShownTokens(option, display)) {
+    if (kind === "code") {
+      tokens.push([kind, text]);
+      continue;
+    }
+    const folded = rephraseOptionVocabularyFold(text);
+    if (folded) tokens.push([kind, folded]);
+  }
+  return tokens;
+}
+
+/** The stem as the comparison reads it: drawn prose and one placeholder per code run. */
+function stemComparableText(tokens: readonly ShownToken[]): string {
+  return tokens.map(([kind, text]) => kind === "code" ? CODE_PLACEHOLDER : text).join(" ");
+}
+
+/** The stem's code runs, verbatim and in order. */
+function stemCodeKey(tokens: readonly ShownToken[]): string {
+  return JSON.stringify(tokens.filter(([kind]) => kind === "code").map(([, text]) => text));
+}
+
 /**
- * A comparable identity for the reply's first question, or null when the reply has no
- * first question with at least two options. The string is opaque: callers only compare it.
+ * One row's parsed comparison data, cached by row key beside `identity`. `identity` is the
+ * opaque canonical signature `questionIdentity` exposes; the other fields let the queue
+ * apply the full pairwise stem rule without parsing or tokenizing the reply again.
  */
-export function questionIdentity(replyText: string | null | undefined): string | null {
+export interface QuestionSignature {
+  identity: string;
+  comparableStem: string;
+  stemCode: string;
+  optionsKey: string;
+}
+
+function questionSignature(replyText: string | null | undefined): QuestionSignature | null {
   if (!replyText) return null;
   const first = firstParsedQuestion(replyText);
   const question = first?.question;
@@ -294,32 +343,69 @@ export function questionIdentity(replyText: string | null | undefined): string |
   // reads the card's tokenizer sources, so a hidden link destination is never code.
   if (!hasOwnText(question.text)) return null;
   const shown = first?.shown;
-  return JSON.stringify([
-    shownTokens(answerCardStemParts(shown, question), question.text),
-    question.options.map(option => [option.letter, optionShownTokens(option, shown)]),
+  const stemTokens = shownTokens(answerCardStemParts(shown, question), question.text);
+  const comparableStem = stemComparableText(stemTokens);
+  const code = stemCodeKey(stemTokens);
+  const options: Array<[string, ShownToken[]]> = question.options.map(option => [
+    option.letter,
+    optionTokens(option, shown),
   ]);
+  const optionsKey = JSON.stringify(options);
+  return {
+    identity: JSON.stringify([rephraseQuestionKey(comparableStem), code, options]),
+    comparableStem,
+    stemCode: code,
+    optionsKey,
+  };
 }
 
 /**
- * Identities are cached by the queue's row key, which already carries the reply text: a
- * redraw reads the stored string, and a changed reply is a new key that parses once.
+ * A comparable identity for the reply's first question, or null when the reply has no
+ * first question with at least two options. The string is opaque: callers only compare it.
+ */
+export function questionIdentity(replyText: string | null | undefined): string | null {
+  return questionSignature(replyText)?.identity ?? null;
+}
+
+/**
+ * True when two parsed rows ask the same first question: every option letter and folded
+ * option text is equal in order, the stem's code runs are equal verbatim, and the stems are
+ * equal under the same rule the last-time recall uses (`rephraseQuestionsEqual`). The
+ * canonical identity is not the final answer here: its Japanese polite key folds a copula
+ * and a verb onto one key, while this pairwise rule keeps them apart.
+ */
+export function sameQuestionSignature(left: QuestionSignature, right: QuestionSignature): boolean {
+  if (left === right) return true;
+  if (left.optionsKey !== right.optionsKey) return false;
+  if (left.stemCode !== right.stemCode) return false;
+  if (left.comparableStem === right.comparableStem) return true;
+  return rephraseQuestionsEqual(left.comparableStem, right.comparableStem);
+}
+
+/**
+ * Signatures are cached by the queue's row key, which already carries the reply text: a
+ * redraw reads the stored signature, and a changed reply is a new key that parses once.
  * `retainQuestionIdentityKeys` drops the rows that left the list.
  */
-const identities = new Map<string, string | null>();
+const signatures = new Map<string, QuestionSignature | null>();
+
+export function cachedQuestionSignature(rowKey: string, replyText: string | null | undefined): QuestionSignature | null {
+  const cached = signatures.get(rowKey);
+  if (cached !== undefined) return cached;
+  const signature = questionSignature(replyText);
+  signatures.set(rowKey, signature);
+  return signature;
+}
 
 export function cachedQuestionIdentity(rowKey: string, replyText: string | null | undefined): string | null {
-  const cached = identities.get(rowKey);
-  if (cached !== undefined) return cached;
-  const identity = questionIdentity(replyText);
-  identities.set(rowKey, identity);
-  return identity;
+  return cachedQuestionSignature(rowKey, replyText)?.identity ?? null;
 }
 
 export function retainQuestionIdentityKeys(keys: readonly string[]): void {
   const live = new Set(keys);
-  for (const key of [...identities.keys()]) if (!live.has(key)) identities.delete(key);
+  for (const key of [...signatures.keys()]) if (!live.has(key)) signatures.delete(key);
 }
 
 export function clearQuestionIdentityCache(): void {
-  identities.clear();
+  signatures.clear();
 }

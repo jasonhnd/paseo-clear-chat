@@ -743,7 +743,10 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       if (!read) failed.push(conversation.id);
       else {
         if (read.partial) partial.push(conversation.id);
+        if (read.failed) failed.push(conversation.id);
         if (read.unavailable) unavailable.push(conversation.id);
+        // Rows already proved by the pages that did read still count for the day; a failed
+        // page only marks the day incomplete and keeps it from being cached.
         timelineRows.push(...read.rows.map(row => ({
           ...row, agentId: conversation.id, title: conversation.title,
         })));
@@ -761,10 +764,10 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     }
 
     const merged = mergeCalendarRows(rpcRows, timelineRows);
-    // Only a complete and certain read may add rows to the cell, the summary and the ranking.
-    // A failed read, a directory that stopped short, an unfinished conversation read, an
-    // unknown count-only list or an unmatched instant leaves the day on the server's count,
-    // says the two could not be matched, and is not kept, so reopening the day reads again.
+    // A certain reconciliation adds the rows it proved to the cell, the summary and the
+    // ranking; rows read before a failed later page or a short conversation still count, while
+    // the day stays marked and is not kept for reuse. A failed day read, a short directory, an
+    // unknown count-only list or an unmatched instant leaves the day on the server's count.
     const settled = detail.fromRpc
       ? conversationExtras(detail, rpcRows, timelineRows)
       : {

@@ -13,8 +13,7 @@ import { answerFollowupNotes, resumeAnswerDraft, initializeAnswerState, answered
 import type { GuardedOptionSender, OptionSession } from "../option-session";
 import { customAnswerLetter } from "../option-custom-answer";
 import { areEnhancerPreferencesReady, getEnhancerPreferences, notificationLanguageFor, updateEnhancerPreferences, useEnhancerPreferences, useEnhancerPreferencesError } from "../preferences";
-import { previewAsked, useCardContext } from "../answer-context";
-import { turnDetailsSummary, turnFileCounts } from "../turn-details";
+import { previewAsked, useCardContext, useTurnTps } from "../answer-context";
 import { formatTokenCount } from "../turn-tps";
 import { useLastDecisions } from "../last-decision";
 import { useProjectRoot } from "../project-root";
@@ -36,6 +35,7 @@ import { cardMarkdown, InlineCardMarkdown, plainCardMarkdown } from "./inline-ca
 import { AnswerCardPendingPermission, LiveAnswerCardPendingPermission, type PendingCardPermission } from "./answer-card-pending-permission";
 import { CardTextBlock } from "./card-text-block";
 import { CardStemMarkdown } from "./card-stem-markdown";
+import { TurnDetailsPanel } from "./turn-details-panel";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
@@ -315,6 +315,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // belongs to the reply and question set that was newest when it opened.
   const latestReplyAt = useLatestAssistantReplyAt(agentId);
   const context = useCardContext(agentId, at);
+  const turnTps = useTurnTps(agentId, at);
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
@@ -333,7 +334,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const [openProjectDecisionsCard, setOpenProjectDecisionsCard] = useState<string | null>(null);
   const [openReplyCard, setOpenReplyCard] = useState<ReplyViewerState | null>(null);
   const [openTurnDetails, setOpenTurnDetails] = useState<string | null>(null);
-  const [turnCopyFailed, setTurnCopyFailed] = useState(false);
   // "Copy this question" belongs to one card and one question; a switch starts it clean.
   const [questionCopy, setQuestionCopy] = useState<{ key: string; status: "copied" | "failed" | "tooLong" } | null>(null);
 
@@ -434,11 +434,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   if (openQuestionPicker !== null && (!cardVisible || openQuestionPicker !== cardKey)) setOpenQuestionPicker(null);
   // The turn line exists whenever the scan proved at least one fact. This check runs
   // before the card's early return so a card that disappears also closes its panel.
-  const turnLineAvailable = context !== null && (context.toolCalls > 0 || context.files !== null || context.plan !== null);
+  // The turn line exists whenever the scan proved at least one fact, and the panel also
+  // opens for a machine-envelope turn that has a speed reading but no context block.
+  const contextTurnLineAvailable = context !== null && (context.toolCalls > 0 || context.files !== null || context.plan !== null);
+  const turnLineAvailable = contextTurnLineAvailable || (context === null && turnTps !== null);
   const turnOpen = cardVisible && openTurnDetails === cardKey && turnLineAvailable;
   if (openTurnDetails !== null && !turnOpen) {
     setOpenTurnDetails(null);
-    if (turnCopyFailed) setTurnCopyFailed(false);
     if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
   }
   // Ancestors cannot see this state; the queue asks this before its own shortcuts.
@@ -481,7 +483,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   );
 
   const root = useRef<HTMLElement | null>(null);
-  const measureOptionsBelowRef = useRef<() => void>(() => {});
+  const measureOptionsBelowRef = useRef<(scrolled?: boolean) => void>(() => {});
   const cardMounted = useRef(true);
   useEffect(() => {
     cardMounted.current = true;
@@ -535,8 +537,17 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The popover panel colour behind the card, with the card's own 2% overlay baked in. The scroll
   // fade must end on this opaque colour: fading to a translucent overlay leaves a visible edge.
   const [popoverBackdrop, setPopoverBackdrop] = useState<string | null>(null);
-  const [optionsBelowVisible, setOptionsBelowVisible] = useState(true);
-  const optionsBelowVisibleRef = useRef(true);
+  // The link's state belongs to the open question. `slot` stays false until the first
+  // option was actually below the fold: a short question never renders the link or its
+  // height, so the stem starts at the top of the card. Once a long question has shown
+  // the link, hiding it keeps the slot so the stem does not jump. `pinned` remembers a
+  // hide caused by a reader scroll or click for this question; the dock opens inside a
+  // resizing host panel, so only an unpinned hide from a later layout measurement drops
+  // its slot: the panel's first read can catch it still growing and wrongly mark a short
+  // question as needing the link. A new question resets the pin. Null means this
+  // question has not been measured yet and draws the link as shown.
+  const [optionsBelow, setOptionsBelow] = useState<{ key: string; set: unknown; visible: boolean; slot: boolean; pinned: boolean } | null>(null);
+  const optionsBelowRef = useRef<{ key: string; set: unknown; visible: boolean; slot: boolean; pinned: boolean } | null>(null);
   // Distinguishes a hide caused by pressing the link from any other hide, so focus goes
   // to the first option after a click and to the question stem otherwise.
   const afterClickRef = useRef(false);
@@ -695,6 +706,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   };
   const index = session?.readOnly && viewed?.agentId === agentId && viewed.at === at
     ? viewed.index : session?.activeQuestion ?? 0;
+  const optionsBelowKey = `${cardKey}|${surface}|${queue ? "queue" : "panel"}|${index}`;
   // The receipt is per card and question: leaving the question starts the action clean,
   // and coming back must not resurrect a message from the previous visit.
   useEffect(() => { setQuestionCopy(null); }, [cardKey, index]);
@@ -733,12 +745,16 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // yet fully above the bottom fade of the card's reading area. Missing geometry (no DOM
   // yet, non-web renderers) leaves the previous state, which starts as shown. A read-only
   // card or a surface without its own scroll area hides the link.
-  const measureOptionsBelow = () => {
+  const measureOptionsBelow = (scrolled = false) => {
+    const key = optionsBelowKey;
+    const set = session?.set ?? null;
     if (Platform.OS !== "web" || !optionsBelowSurface || optionsScrollId === null) {
       afterClickRef.current = false;
-      if (optionsBelowVisibleRef.current) {
-        optionsBelowVisibleRef.current = false;
-        setOptionsBelowVisible(false);
+      const current = optionsBelowRef.current;
+      if (!current || current.key !== key || current.set !== set || current.visible || current.slot || current.pinned) {
+        const next = { key, set, visible: false, slot: false, pinned: false };
+        optionsBelowRef.current = next;
+        setOptionsBelow(next);
       }
       return;
     }
@@ -749,9 +765,19 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const row = card.querySelector<HTMLElement>(`[data-testid="option-row-${first.letter}"]`);
     const needed = optionsBelowNeeded(row, scroller);
     if (needed === null) { afterClickRef.current = false; return; }
+    const previous = optionsBelowRef.current;
+    const sameQuestion = !!previous && previous.key === key && previous.set === set;
+    const wasVisible = sameQuestion ? previous.visible : true;
+    const wasSlot = sameQuestion ? previous.slot : false;
+    const wasPinned = sameQuestion ? previous.pinned : false;
     const wasAfterClick = afterClickRef.current;
+    const nextVisible = needed;
+    const hiddenByReader = !needed && wasVisible && (scrolled || wasAfterClick);
+    const nextPinned = wasPinned || hiddenByReader;
+    const collapseDockLayout = surface === "dock" && !needed && !nextPinned;
+    const nextSlot = collapseDockLayout ? false : wasSlot || needed || wasAfterClick;
     afterClickRef.current = false;
-    if (optionsBelowVisibleRef.current === needed) return;
+    if (sameQuestion && wasVisible === nextVisible && wasSlot === nextSlot && wasPinned === nextPinned) return;
     if (!needed) {
       // The link is going away while it may hold the keyboard. After pressing the link the
       // reader's next control is the first option; any other hide hands focus to the
@@ -763,8 +789,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
         target?.focus?.({ preventScroll: true });
       }
     }
-    optionsBelowVisibleRef.current = needed;
-    setOptionsBelowVisible(needed);
+    const next = { key, set, visible: nextVisible, slot: nextSlot, pinned: nextPinned };
+    optionsBelowRef.current = next;
+    setOptionsBelow(next);
   };
   measureOptionsBelowRef.current = measureOptionsBelow;
   useCommitEffect(() => {
@@ -1192,7 +1219,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     scrollRowIntoView(node);
     const scroller = node.closest?.('[data-testid="option-question-scroll"]') as HTMLElement | null;
     if (scroller) updatePopoverScrollCue(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
-    measureOptionsBelowRef.current();
+    measureOptionsBelowRef.current(true);
   };
   const resetPopoverScroll = () => {
     if (!pinnedBody) return;
@@ -1226,7 +1253,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     ...popoverScrollProps,
     onScroll: (event: Parameters<typeof popoverOnScroll>[0]) => {
       popoverOnScroll(event);
-      measureOptionsBelowRef.current();
+      measureOptionsBelowRef.current(true);
     },
     onLayout: (event: Parameters<typeof popoverOnLayout>[0]) => {
       popoverOnLayout(event);
@@ -1371,9 +1398,10 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     accessibilityState: { selected, checked: selected, disabled: true },
     ...(Platform.OS === "web" ? { "aria-checked": selected, "aria-disabled": true } : {}),
   } as const);
-  // Two grey lines above the question: what the person asked, and what this turn did.
-  // Only facts the page proves go in the second line; a compact sheet keeps the first only.
-  const askedView = context ? previewAsked(context.asked) : null;
+  // Two grey lines above the question: what the person said to start this turn when
+  // there is one, and what this turn did. Only facts the page proves go in the second
+  // line; a compact sheet keeps the shorter clickable line.
+  const askedView = context && context.asked !== null ? previewAsked(context.asked) : null;
   const contextLine = { ...muted, lineHeight: tokens.fs(16) };
   const turnParts = context ? [
     context.toolCalls === 0 ? null
@@ -1397,36 +1425,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       : t("answerCard.turnDetails.commands", { count: turnCommandCount }),
   ].filter((part): part is string => part !== null) : [];
   const compactTurnLine = compactTurnParts.length > 0 ? compactTurnParts.join(" · ") : turnLine;
-  const turnExitLabel = (code: number | null) => code === null
-    ? t("answerCard.turnDetails.exitUnknown")
-    : t("answerCard.turnDetails.exit", { code });
-  const turnReadFilesLine = context === null || context.readFiles === 0 ? null
-    : context.readFiles === 1 ? t("answerCard.turnDetails.readFilesOne")
-    : t("answerCard.turnDetails.readFiles", { count: context.readFiles });
-  const turnMoreFilesLine = context === null || context.moreFiles === 0 ? null
-    : t("answerCard.turnDetails.moreFiles", { count: context.moreFiles });
-  const turnMoreCommandsLine = context === null || context.moreCommands === 0 ? null
-    : t("answerCard.turnDetails.moreCommands", { count: context.moreCommands });
   // Per-turn true tokens and speed, once the turn ended; absent when the numbers could not
-  // prove a speed.
-  const turnTpsLine = context?.tps
-    ? t("answerCard.turnDetails.tps", { tokens: formatTokenCount(context.tps.tokens), tps: context.tps.tokensPerSecond })
+  // prove a speed. Read from the turn TPS table, so a machine-envelope turn with no context
+  // block still carries its line on the card, the panel, the copy summary and the pill.
+  const turnTpsLine = turnTps
+    ? t("answerCard.turnDetails.tps", { tokens: formatTokenCount(turnTps.tokens), tps: turnTps.tokensPerSecond })
     : null;
-  const copyTurnSummary = () => {
-    if (!context) return;
-    const summary = turnDetailsSummary(context, {
-      title: t("answerCard.turnDetails.title"),
-      filesHeading: t("answerCard.turnDetails.filesHeading"),
-      readFiles: turnReadFilesLine ?? "",
-      moreFiles: turnMoreFilesLine ?? "",
-      commandsHeading: t("answerCard.turnDetails.commandsHeading"),
-      moreCommands: turnMoreCommandsLine ?? "",
-      exit: turnExitLabel,
-      plan: text => t("answerCard.context.plan", { text }),
-      tps: reading => t("answerCard.turnDetails.tps", { tokens: formatTokenCount(reading.tokens), tps: reading.tokensPerSecond }),
-    });
-    void copyText(summary).then(() => setTurnCopyFailed(false)).catch(() => setTurnCopyFailed(true));
-  };
   // The reply is always stored on the session; the entry exists only while it has text.
   // A desktop dialog stays readable; a phone sheet uses the full width.
   const replyMaxWidth = Platform.OS === "web" && width >= 720 ? 720 : undefined;
@@ -2200,7 +2204,6 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
     const closedKey = cardKey;
     if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
     setOpenTurnDetails(null);
-    setTurnCopyFailed(false);
     if (Platform.OS !== "web") return;
     turnFocusTimer.current = setTimeout(() => {
       turnFocusTimer.current = null;
@@ -2211,6 +2214,12 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       if (typeof node.getClientRects === "function" && node.getClientRects().length === 0) return;
       node.focus({ preventScroll: true });
     }, 0);
+  };
+  const openTurnDetailsPanel = () => {
+    dismissReplyViewer();
+    if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
+    setOpenQuestionPicker(null);
+    setOpenTurnDetails(cardKey);
   };
   const onNavigationKey = (inPicker: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
     if (replyOpen || turnOpen || navigationDisabled || pickerOpen !== inPicker || event.defaultPrevented || event.altKey || event.ctrlKey
@@ -2399,9 +2408,15 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   // The queue and the compact sheet wrap the whole card body in their scroll area. The
   // docked card and the wide popover scroll only the question body, so the link belongs
   // inside that scroll too: it moves and hides with the question instead of staying pinned
-  // above it. Its hidden slot keeps the same 24/44 px height on every surface.
+  // above it. A short question omits the link and its slot entirely; a long question keeps
+  // the hidden slot at the same 24/44 px height on every surface.
   const linkInQuestionScroll = pinnedBody && !compactSheet;
-  const optionsBelowLink = optionsBelowSurface ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
+  const currentOptionsBelow = optionsBelow && optionsBelow.key === optionsBelowKey && session && optionsBelow.set === session.set
+    ? optionsBelow : null;
+  const optionsBelowVisible = currentOptionsBelow ? currentOptionsBelow.visible : true;
+  const optionsBelowSlot = currentOptionsBelow ? currentOptionsBelow.slot : false;
+  const optionsBelowLink = optionsBelowSurface && (optionsBelowVisible || optionsBelowSlot)
+    ? <Pressable testID="option-options-below" accessibilityRole="button" {...focusProps("option-options-below")}
     {...(optionsBelowVisible ? {} : ({
       accessibilityElementsHidden: true,
       importantForAccessibility: "no-hide-descendants",
@@ -2465,7 +2480,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </Text>
         </Pressable> : null}
         {showContext ? <View testID="option-context" style={{ gap: 2 }}>
-          <Pressable
+          {!askedView ? null : <Pressable
             {...focusProps("option-context-asked")}
             testID="option-context-asked"
             accessibilityRole="button"
@@ -2475,9 +2490,9 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             style={focusStyle("option-context-asked")}
           >
             <Text style={contextLine} numberOfLines={contextOpen ? undefined : 1} ellipsizeMode="tail">
-              {t("answerCard.context.asked", { text: contextOpen ? context.asked : askedView!.line })}
+              {t("answerCard.context.asked", { text: contextOpen ? context!.asked! : askedView.line })}
             </Text>
-          </Pressable>
+          </Pressable>}
           {!turnLine ? null : <Pressable
             ref={(node: View | null) => { turnEntry.current = node as unknown as HTMLElement | null; }}
             {...focusProps("option-context-turn")}
@@ -2485,13 +2500,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             accessibilityRole="button"
             accessibilityState={{ expanded: turnOpen }}
             accessibilityHint={t("answerCard.turnDetails.open")}
-            onPress={() => {
-              dismissReplyViewer();
-              if (turnFocusTimer.current !== null) { clearTimeout(turnFocusTimer.current); turnFocusTimer.current = null; }
-              setOpenQuestionPicker(null);
-              setTurnCopyFailed(false);
-              setOpenTurnDetails(cardKey);
-            }}
+            onPress={openTurnDetailsPanel}
             style={[{ alignSelf: "flex-start" }, focusStyle("option-context-turn")]}
           >
             <Text style={contextLine} numberOfLines={compact ? 1 : 2} ellipsizeMode="tail">{compact ? compactTurnLine : turnLine}</Text>
@@ -2499,6 +2508,21 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           {turnTpsLine ? <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text> : null}
           {replyAvailable ? replyButton : null}
           {decisionLines}
+        </View> : null}
+        {!showContext && turnTpsLine ? <View testID="option-context-standalone" style={{ gap: 2 }}>
+          {context === null ? <Pressable
+            ref={(node: View | null) => { turnEntry.current = node as unknown as HTMLElement | null; }}
+            {...focusProps("option-context-turn")}
+            testID="option-context-turn"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: turnOpen }}
+            accessibilityHint={t("answerCard.turnDetails.open")}
+            onPress={openTurnDetailsPanel}
+            style={[{ alignSelf: "flex-start" }, focusStyle("option-context-turn")]}
+          >
+            <Text style={contextLine}>{t("answerCard.turnDetails.title")}</Text>
+          </Pressable> : null}
+          <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text>
         </View> : null}
         {!showContext && replyAvailable ? <View testID="option-reply-entry">{replyButton}</View> : null}
         {!showContext && (showConversationDecisions || showProjectDecisions) ? <View testID="option-decisions-standalone" style={{ gap: 2 }}>{decisionLines}</View> : null}
@@ -2624,49 +2648,13 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           </Modal.Content>
         </Modal> : null}
         {/* Read-only: no answer control, no diff body and no command output. */}
-        {turnOpen && context !== null ? <Modal title={t("answerCard.turnDetails.title")} open={turnOpen} onOpenChange={open => { if (!open) closeTurnDetails(); }}>
-          <Modal.Content>
-            <View testID="option-turn-details" style={{ gap: 8, width: "100%", alignSelf: "center", ...(replyMaxWidth ? { maxWidth: replyMaxWidth } : {}) }}>
-              <ScrollView testID="option-turn-scroll" nestedScrollEnabled style={{ maxHeight: Math.max(160, Math.round(height * 0.5)) }}>
-                <View style={{ gap: 4 }}>
-                  {turnTpsLine ? <Text testID="option-turn-tps" style={label}>{turnTpsLine}</Text> : null}
-                  {context.fileDetails.length > 0 ? <Text testID="option-turn-files-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.filesHeading")}</Text> : null}
-                  {context.fileDetails.map((file, index) => {
-                    const counts = turnFileCounts(file);
-                    return <Text key={`${index}:${file.path}`} testID={`option-turn-file-${index}`} style={label} numberOfLines={1} ellipsizeMode="tail">
-                      {counts ? `${file.path} ${counts}` : file.path}
-                    </Text>;
-                  })}
-                  {turnMoreFilesLine ? <Text testID="option-turn-more-files" style={muted}>{turnMoreFilesLine}</Text> : null}
-                  {turnReadFilesLine ? <Text testID="option-turn-read-files" style={muted}>{turnReadFilesLine}</Text> : null}
-                  {context.commands.length > 0 ? <Text testID="option-turn-commands-heading" style={{ ...label, fontWeight: "700" }}>{t("answerCard.turnDetails.commandsHeading")}</Text> : null}
-                  {context.commands.map((command, index) => <Text key={`${index}:${command.command}`} testID={`option-turn-command-${index}`}
-                    style={{ ...label, color: command.exitCode !== null && command.exitCode !== 0 ? tokens.danger : tokens.foreground }}
-                    numberOfLines={2} ellipsizeMode="tail">
-                    {`${command.command} · ${turnExitLabel(command.exitCode)}`}
-                  </Text>)}
-                  {turnMoreCommandsLine ? <Text testID="option-turn-more-commands" style={muted}>{turnMoreCommandsLine}</Text> : null}
-                  {context.plan ? <Text testID="option-turn-plan" style={label}>{t("answerCard.context.plan", { text: context.plan })}</Text> : null}
-                  {context.fileDetails.length === 0 && context.readFiles === 0 && context.commands.length === 0 && !context.plan
-                    ? <Text testID="option-turn-empty" style={muted}>{t("answerCard.turnDetails.noDetails")}</Text> : null}
-                </View>
-              </ScrollView>
-              <Pressable
-                testID="option-turn-copy"
-                accessibilityRole="button"
-                accessibilityLabel={t(turnCopyFailed ? "answerCard.turnDetails.notCopied" : "answerCard.turnDetails.copy")}
-                onPress={copyTurnSummary}
-                onBlur={() => setTurnCopyFailed(false)}
-                onHoverOut={() => setTurnCopyFailed(false)}
-                style={{ alignSelf: "flex-start", minHeight: 44, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: tokens.border }}
-              >
-                <Text accessibilityLiveRegion="polite" style={{ ...label, color: turnCopyFailed ? tokens.danger : tokens.accent }}>
-                  {t(turnCopyFailed ? "answerCard.turnDetails.notCopied" : "answerCard.turnDetails.copy")}
-                </Text>
-              </Pressable>
-            </View>
-          </Modal.Content>
-        </Modal> : null}
+        {turnOpen ? <TurnDetailsPanel
+          open={turnOpen}
+          onOpenChange={open => { if (!open) closeTurnDetails(); }}
+          context={context}
+          tps={turnTps}
+          tokens={tokens}
+        /> : null}
         {session.rephrase && rephraseOldOpen === cardKey ? <Modal title={t("answerCard.rephraseOldTitle")} open onOpenChange={open => { if (!open) setRephraseOldOpen(null); }}>
           <Modal.Content>
             <ScrollView testID="option-rephrase-old-list" nestedScrollEnabled style={{ maxHeight: Math.max(160, Math.round(height * 0.5)) }}>
@@ -2778,7 +2766,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
       {onDock ? <Pressable testID="option-dock" accessibilityRole="button" onPress={onDock} style={{ alignSelf: "flex-end", justifyContent: "center", minHeight: 36, paddingHorizontal: 12 }}>
         <Text style={{ ...muted, color: tokens.accent }}>{t("answerCard.dockToSide")}</Text>
       </Pressable> : null}
-      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: queue.scrollFloor && queue.scrollFloor > 0 ? queue.scrollFloor : 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled" onScroll={measureOptionsBelowRef.current} scrollEventThrottle={16} onLayout={measureOptionsBelowRef.current} onContentSizeChange={measureOptionsBelowRef.current}>{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
+      {queue ? <ScrollView testID="answer-queue-card-scroll" style={{ flex: 1, minHeight: queue.scrollFloor && queue.scrollFloor > 0 ? queue.scrollFloor : 0 }} nestedScrollEnabled keyboardShouldPersistTaps="handled" onScroll={() => measureOptionsBelowRef.current(true)} scrollEventThrottle={16} onLayout={() => measureOptionsBelowRef.current()} onContentSizeChange={() => measureOptionsBelowRef.current()}>{cardBody}</ScrollView> : compactSheet ? scrollQuestionBody(cardBody) : cardBody}
       {pinnedBody ? null : savedRepliesRow}
       {postSend?.kind === "change" && followupAvailable && !queued && !holding && !session.sending
         ? <View style={{ alignItems: "flex-start", paddingHorizontal: 12 }}>{cancelFollowup}</View> : null}

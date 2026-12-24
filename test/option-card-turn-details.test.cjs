@@ -209,19 +209,71 @@ for (const item of uncertainCases) {
   });
 }
 
-test("the panel is capped at 12 files and 8 commands and says how many remain", t => {
+test("the panel lists 12 files and 8 commands first, and expands the rest on press", t => {
   const entries = [{ at: 1, type: "user_message", text: "Do a lot" }];
   for (let i = 0; i < 14; i += 1) entries.push({ at: 10 + i, type: "tool_call", detail: { type: "edit", filePath: `src/f${i}.ts` } });
   for (let i = 0; i < 10; i += 1) entries.push({ at: 40 + i, type: "tool_call", detail: { type: "shell", command: `echo ${i}`, exitCode: 0 } });
   entries.push({ at: 100, type: "assistant_message", text: questions });
   const f = cardFixture(t, { entries, at: 100 });
-  const tree = f.press("option-context-turn");
+  let tree = f.press("option-context-turn");
   assert.ok(f.one("option-turn-file-11", tree), "the twelfth file is missing");
   assert.equal(f.one("option-turn-file-12", tree), undefined, "a thirteenth file row is drawn");
   assert.equal(f.h.text(f.one("option-turn-more-files", tree)), "2 more");
+  tree = f.press("option-turn-more-files", tree);
+  assert.ok(f.one("option-turn-file-13", tree), "the last file did not expand");
+  assert.equal(f.one("option-turn-more-files", tree), undefined, "the file expand control stayed after expanding");
   assert.ok(f.one("option-turn-command-7", tree), "the eighth command is missing");
   assert.equal(f.one("option-turn-command-8", tree), undefined, "a ninth command row is drawn");
   assert.equal(f.h.text(f.one("option-turn-more-commands", tree)), "2 more commands");
+  tree = f.press("option-turn-more-commands", tree);
+  assert.ok(f.one("option-turn-command-9", tree), "the last command did not expand");
+  assert.equal(f.one("option-turn-more-commands", tree), undefined, "the command expand control stayed after expanding");
+});
+
+test("a 20-file 15-command turn expands to every row and still masks commands", t => {
+  const entries = [{ at: 1, type: "user_message", text: "Do everything" }];
+  for (let i = 0; i < 20; i += 1) entries.push({ at: 10 + i, type: "tool_call", detail: { type: "edit", filePath: `src/f${i}.ts` } });
+  for (let i = 0; i < 15; i += 1) entries.push({ at: 40 + i, type: "tool_call", detail: {
+    type: "shell", command: i === 14 ? "OPENAI_API_KEY=sk-abc echo 14" : `echo ${i}`, exitCode: 0,
+  } });
+  entries.push({ at: 100, type: "assistant_message", text: questions });
+  const f = cardFixture(t, { entries, at: 100 });
+  let tree = f.press("option-context-turn");
+  assert.equal(f.one("option-turn-file-12", tree), undefined);
+  assert.equal(f.h.text(f.one("option-turn-more-files", tree)), "8 more");
+  assert.equal(f.one("option-turn-command-8", tree), undefined);
+  assert.equal(f.h.text(f.one("option-turn-more-commands", tree)), "7 more commands");
+  tree = f.press("option-turn-more-files", tree);
+  tree = f.press("option-turn-more-commands", tree);
+  assert.equal(f.h.text(f.one("option-turn-file-19", tree)), "src/f19.ts");
+  assert.equal(f.one("option-turn-file-20", tree), undefined);
+  assert.equal(f.h.text(f.one("option-turn-command-14", tree)), "OPENAI_API_KEY=*** echo 14 · exit 0");
+  assert.equal(f.one("option-turn-command-15", tree), undefined);
+  const panel = f.h.text(f.one("option-turn-details", tree));
+  assert.ok(!panel.includes("sk-abc"), "the expanded panel shows the key");
+  assert.equal(f.one("option-turn-more-files", tree), undefined);
+  assert.equal(f.one("option-turn-more-commands", tree), undefined);
+});
+
+test("rows beyond the 200-file and 100-command caps keep a remainder line", t => {
+  const entries = [{ at: 1, type: "user_message", text: "Way too much" }];
+  for (let i = 0; i < 203; i += 1) entries.push({ at: 10 + i, type: "tool_call", detail: { type: "edit", filePath: `src/f${i}.ts` } });
+  for (let i = 0; i < 104; i += 1) entries.push({ at: 300 + i, type: "tool_call", detail: { type: "shell", command: `echo ${i}`, exitCode: 0 } });
+  entries.push({ at: 500, type: "assistant_message", text: questions });
+  const f = cardFixture(t, { entries, at: 500 });
+  let tree = f.press("option-context-turn");
+  assert.equal(f.h.text(f.one("option-turn-more-files", tree)), "188 more");
+  assert.equal(f.h.text(f.one("option-turn-truncated-files", tree)), "3 more not saved");
+  assert.equal(f.h.text(f.one("option-turn-more-commands", tree)), "92 more commands");
+  assert.equal(f.h.text(f.one("option-turn-truncated-commands", tree)), "4 more commands not saved");
+  tree = f.press("option-turn-more-files", tree);
+  tree = f.press("option-turn-more-commands", tree);
+  assert.equal(f.h.text(f.one("option-turn-file-199", tree)), "src/f199.ts");
+  assert.equal(f.one("option-turn-file-200", tree), undefined, "a row past the file cap is drawn");
+  assert.equal(f.h.text(f.one("option-turn-command-99", tree)), "echo 99 · exit 0");
+  assert.equal(f.one("option-turn-command-100", tree), undefined, "a row past the command cap is drawn");
+  assert.equal(f.h.text(f.one("option-turn-truncated-files", tree)), "3 more not saved");
+  assert.equal(f.h.text(f.one("option-turn-truncated-commands", tree)), "4 more commands not saved");
 });
 
 test("copy summary copies the panel lines without a diff body or an output", async t => {

@@ -100,10 +100,15 @@ export interface TurnSummaryCopy {
   tps?: (reading: TurnTps) => string;
 }
 
-/** The exact lines the panel shows, with no diff body and no command output. */
-export function turnDetailsSummary(context: CardTurnContext, copy: TurnSummaryCopy): string {
+/**
+ * The exact lines the panel shows, with no diff body and no command output.
+ * The reading comes from its own table, so a tps-only turn (no context block) still
+ * copies a summary; a null context skips the file and command sections.
+ */
+export function turnDetailsSummary(context: CardTurnContext | null, copy: TurnSummaryCopy, tps?: TurnTps | null): string {
   const lines: string[] = [copy.title];
-  if (context.tps && copy.tps) lines.push(copy.tps(context.tps));
+  if (tps && copy.tps) lines.push(copy.tps(tps));
+  if (!context) return lines.join("\n");
   if (context.fileDetails.length > 0) {
     lines.push(copy.filesHeading);
     for (const file of context.fileDetails) {

@@ -33,9 +33,27 @@ export const turnTpsAppendInputSchema = z.object({
 export type TurnTpsAppendInput = z.output<typeof turnTpsAppendInputSchema>;
 
 /**
+ * Whether a provider belongs to the cumulative-usage Hermes family. Hermes accumulates
+ * `session_completion_tokens` across turns of one ACP session, so its per-turn usage cannot
+ * be read as a turn's own count; the server reads its per-turn count from the session
+ * ledger instead. Per-turn providers (Claude, Codex, OpenCode, ...) keep using the
+ * reported value unchanged.
+ *
+ * Single decision point for that rule, shared by the client and the server. Only Hermes is
+ * proven cumulative. Other ACP-family providers (copilot, cursor, kimi, ...) are unverified:
+ * differencing a per-turn count would corrupt it, so they keep the per-turn path. `provider`
+ * is the id the client sees on stream events and in the agent snapshot (custom Hermes entries
+ * look like `hermes-*`).
+ */
+export function reportsCumulativeUsage(provider: string | null | undefined): boolean {
+  if (typeof provider !== "string") return false;
+  return provider.trim().toLowerCase().startsWith("hermes");
+}
+
+/**
  * Retired write path. The previous release appended one `turn-tps` row per finished turn so the line
  * would stay in the conversation; plugins that read the raw timeline (such as better-paseo
- * 1.9.0) treat the last row of a turn as the turn boundary. 0.22.1.5 writes no timeline row:
+ * 1.9.0) treat the last row of a turn as the turn boundary. Current releases write no timeline row:
  * the RPC stays registered as a validated no-op, so a still-loaded older client gets a clean
  * `{ appended: false }` instead of an unknown-method error.
  */

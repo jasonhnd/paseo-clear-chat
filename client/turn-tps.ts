@@ -3,14 +3,18 @@
  * over that turn's whole wall clock (whole-turn average, tool waits included).
  *
  * - Tokens are the true output count: `turn_completed.usage.outputTokens` when the provider
- *   sends it (Claude/Codex), otherwise the difference of the session's cumulative
- *   `lastUsage.outputTokens` across turn ends. A counter that went backwards means the agent
- *   was rebuilt; the baseline is reset and nothing is shown for that turn.
+ *   sends per-turn usage (Claude, Codex and other per-turn providers). The Hermes family
+ *   (`reportsCumulativeUsage`) sends an in-memory session total that resets whenever the
+ *   agent is rebuilt, so its counts come from the Hermes session ledger instead: the server
+ *   samples `sessions.output_tokens` at turn start and after the turn settles and serves the
+ *   per-turn difference by turn id, and the client attaches it to that turn's reply. When
+ *   the ledger cannot prove the number, nothing is shown for that turn.
  * - Duration is the whole turn: the timestamp of `turn_started` to the terminal event
  *   (`turn_completed`, `turn_failed` or `turn_canceled`). A hidden-reasoning or tool-call
- *   turn's output tokens and its whole wall clock then share one scope, so a Hermes turn of
- *   10,909 output tokens over 166.2 s reads about 66 tokens/s instead of counting only a
- *   short trailing burst of visible text deltas.
+ *   turn's output tokens and its whole wall clock then share one scope, so a Hermes turn
+ *   whose cumulative counter moved from 7,324 to 10,909 (3,585 output tokens for that turn)
+ *   over 166.2 s reads about 22 tokens/s instead of counting only a short trailing burst of
+ *   visible text deltas.
  * - No reading when the data is missing: no tokens, no whole-turn duration, or a duration
  *   of zero. There is no extra rate or share threshold.
  */
@@ -21,6 +25,8 @@ export interface TurnTps {
   /** Rounded whole-turn average tokens per second. */
   tokensPerSecond: number;
 }
+
+export { reportsCumulativeUsage } from "../shared/turn-tps";
 
 /** The reading for one completed turn, or null when the numbers cannot prove a speed. */
 export function computeTurnTps(input: {

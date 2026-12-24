@@ -491,6 +491,116 @@ export function rephraseQuestionsEqual(left: string, right: string): boolean {
 }
 
 /**
+ * The Japanese polite ending folded onto a plain stem while punctuation and spacing stay:
+ * 行きますか → 行く, 食べます → 食べる, 保存しますか / 保存する → 保存, 本番ですか → 本番.
+ * Copula and verb endings collapse to the same key here; `rephraseQuestionsEqual` keeps a
+ * copula and a verb apart (本番ですか / 本番しますか), so callers that compare pairs still
+ * ask it rather than relying on this key alone.
+ */
+function foldJapanesePoliteStem(text: string): string {
+  const trailing = /[^\p{L}\p{N}]*$/u.exec(text)?.[0] ?? "";
+  const core = text.slice(0, text.length - trailing.length);
+  if (!core) return text;
+  for (const ending of ["しますか", "します", "ますか", "ます"]) {
+    if (!core.endsWith(ending)) continue;
+    const base = core.slice(0, -ending.length);
+    if (!base) return text;
+    if (ending === "しますか" || ending === "します") return `${base}${trailing}`;
+    const last = base.slice(-1);
+    const plain = GODAN_PLAIN_ENDINGS[last];
+    return `${plain ? `${base.slice(0, -1)}${plain}` : `${base}る`}${trailing}`;
+  }
+  for (const ending of ["でしょうか", "ですか", "です"]) {
+    if (!core.endsWith(ending)) continue;
+    const base = core.slice(0, -ending.length);
+    if (!base) return text;
+    return `${base}${trailing}`;
+  }
+  if (core.endsWith(JAPANESE_PLAIN_VERB) && core.length > JAPANESE_PLAIN_VERB.length) {
+    return `${core.slice(0, -JAPANESE_PLAIN_VERB.length)}${trailing}`;
+  }
+  return text;
+}
+
+/**
+ * The small words, synonyms and fillers that never change which question is asked, folded
+ * while punctuation and spacing stay as written. This is the vocabulary fold of
+ * `rephraseQuestionsEqual` without its punctuation/whitespace removal, so an option that
+ * differs by one visible character (`Alpha!` / `Alpha`, extra spaces inside code) still
+ * reads as different content. Used for the canonical question key.
+ */
+export function rephraseVocabularyFold(text: string): string {
+  return foldJapanesePoliteStem(foldVocabulary(text));
+}
+
+/**
+ * The vocabulary fold for options: it never folds a Japanese copula (`ですか`) onto the
+ * same stem as a polite verb (`しますか`), which can change what an option asks
+ * (`本番ですか` is not `本番しますか`). Polite verb endings still fold, so a plain verb
+ * and its polite form stay one option.
+ */
+export function rephraseOptionVocabularyFold(text: string): string {
+  return foldJapanesePoliteVerbStem(foldVocabulary(text));
+}
+
+function foldJapanesePoliteVerbStem(text: string): string {
+  const trailing = /[^\p{L}\p{N}]*$/u.exec(text)?.[0] ?? "";
+  const core = text.slice(0, text.length - trailing.length);
+  if (!core) return text;
+  for (const ending of ["しますか", "します", "ますか", "ます"]) {
+    if (!core.endsWith(ending)) continue;
+    const base = core.slice(0, -ending.length);
+    if (!base) return text;
+    if (ending === "しますか" || ending === "します") return `${base}${trailing}`;
+    const last = base.slice(-1);
+    const plain = GODAN_PLAIN_ENDINGS[last];
+    return `${plain ? `${base.slice(0, -1)}${plain}` : `${base}る`}${trailing}`;
+  }
+  return text;
+}
+
+function foldVocabulary(text: string): string {
+  let folded = text.normalize("NFKC").toLowerCase()
+    .replace(/(?:[ \t]*,)?[ \t]*\bplease\b/g, "")
+    .replace(ENGLISH_WHICH_ONE, "which")
+    .replace(/\bversions?\b/g, "版");
+  for (const [pattern, replacement] of CHINESE_SMALL_WORDS) folded = folded.replace(pattern, replacement);
+  folded = folded
+    .replace(/其他|其它|其余|其餘|另外/g, "别的")
+    .replace(/僅僅/g, "只").replace(/仅仅/g, "只")
+    .replace(/只是/g, "只")
+    .replace(/僅/g, "只").replace(/仅/g, "只")
+    .replace(/ヴァージョン/g, "版").replace(/バージョン/g, "版").replace(/版本/g, "版");
+  folded = folded
+    .replace(/\s*\bnow\b\s*/g, " ")
+    .replace(CHINESE_FILLER_NOW, "")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  return folded;
+}
+
+/**
+ * A canonical key for the equal-form part of the stem rule: the guard fingerprint (negation,
+ * digits, version word and flavour, real time words, limiter) plus the folded small-word
+ * form, with a deterministic Japanese polite fold. Equal keys are almost always the same
+ * question; the copula/verb ambiguity above is why the queue still compares candidate pairs
+ * with `rephraseQuestionsEqual` before joining two rows.
+ */
+export function rephraseQuestionKey(text: string): string {
+  return JSON.stringify([
+    [
+      hasRephraseNegation(text),
+      rephraseDigits(text),
+      rephraseVersionInfo(text),
+      [...rephraseTimeGroups(text)].sort(),
+      rephraseLimiterKey(text),
+    ],
+    foldJapanesePoliteStem(rephraseEqualFormKey(text)),
+  ]);
+}
+
+/**
  * The stem rule. A negation on one side only, different digits, or a changed version/time
  * qualifier is a different question. Otherwise the stems match when a folded form is equal
  * (copula and verb stems stay apart; a bare form matches either), when they differ by one

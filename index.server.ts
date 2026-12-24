@@ -32,6 +32,7 @@ import {
 import { registerPendingApprovalHooks } from "./server/pending-approvals";
 import { createAnswerOutcomes } from "./server/answer-outcomes";
 import { createDecisionTurns } from "./server/decision-turns";
+import { createTurnLedger, registerTurnLedgerRpc } from "./server/turn-ledger";
 import { answerOutcomes, answerSentRpc } from "./shared/answer-outcome";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
 
@@ -65,6 +66,7 @@ function registerServer(server: PluginServerContext) {
   // registers nothing and the rest of the plugin starts unchanged.
   const archive = new HistoryArchive();
   const decisionTurns = createDecisionTurns();
+  const turnLedger = createTurnLedger();
   // One ledger copy serves the "last time" hint and the agent tool; both answer from the same
   // revision-checked cache, so a decision write costs one re-read rather than one per reader.
   const decisions = createDecisionLedger({ archive });
@@ -72,8 +74,11 @@ function registerServer(server: PluginServerContext) {
   // tells a child from a helper without reading a page for every agent on every scan.
   const agentPlacements = new Map<string, UnansweredAgentPlacement>();
   registerHistoryHandlers(server, { archive, ledger: decisions, unansweredAgents: agentPlacements, decisionTurns });
+  // Per-turn readings from the Hermes session ledger. Additive: a host that refuses the
+  // RPC keeps the client's other providers and shows no Hermes speed line.
+  registerTurnLedgerRpc(server, turnLedger);
   // Retired timeline writer: kept as a validated no-op so a client from the previous release still loaded gets
-  // `{ appended: false }` instead of an unknown-method error. 0.22.1.5 writes no timeline row.
+  // `{ appended: false }` instead of an unknown-method error. Current releases write no timeline row.
   registerTurnTpsTimeline(server);
   // "Not a decision": the one write over the same archive. Additive, like the reads; a host
   // that refuses the method keeps every other surface and the card simply offers no action.
@@ -130,6 +135,11 @@ function registerServer(server: PluginServerContext) {
     removeHooks.push(server.addHook("agent.turn.before", async (event, context) => {
       outcomes.startTurn(event);
       decisionTurns.start(event);
+      try {
+        turnLedger.start(event, context.paseo);
+      } catch {
+        // The ledger reading is best effort and must not affect the turn.
+      }
       rememberPaseo(context.paseo);
       invalidateUnansweredAnswerCache(context.paseo);
     }));
@@ -139,6 +149,11 @@ function registerServer(server: PluginServerContext) {
   try {
     removeHooks.push(server.addHook("agent.turn.after", async (event, context) => {
       decisionTurns.end(event);
+      try {
+        turnLedger.end(event, context.paseo);
+      } catch {
+        // The ledger reading is best effort and must not affect the turn.
+      }
       rememberPaseo(context.paseo);
       const agent = event?.agent;
       noteAgentPlacement(agentPlacements, agent);
@@ -210,6 +225,7 @@ function registerServer(server: PluginServerContext) {
   // plugin it belongs to.
   return () => {
     outcomes.stop();
+    turnLedger.stop();
     decisionTurns.clear();
     scheduler.stop();
     notifications.stop();

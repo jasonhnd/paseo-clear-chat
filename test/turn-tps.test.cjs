@@ -9,10 +9,13 @@ const questions = "1) Pick?\nA One\nB Two\n\nReply: A";
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-test("computeTurnTps 用整轮时长作分母：10909 token／166.2 秒≈66，1600 token／3.8 秒≈421", () => {
+test("computeTurnTps divides by the whole turn: 3,585 tokens / 166.2 s ~= 22, 1,600 / 3.8 s ~= 421", () => {
   const h = createToolHarness("ios", {});
   const tps = h.load("client/turn-tps.ts");
-  // The real Hermes reading stored by the previous release: 10,909 output tokens over a 166.2 s turn.
+  // Real Hermes shape: the cumulative counter moved 7,324 -> 10,909, so that turn really
+  // produced 3,585 output tokens over 166.2 s (~22 tokens/s).
+  assert.deepEqual(tps.computeTurnTps({ tokens: 3585, turnDurationMs: 166200 }), { tokens: 3585, tokensPerSecond: 22 });
+  // Plain per-turn math on the historical 10,909 number (which was in fact a session total).
   assert.deepEqual(tps.computeTurnTps({ tokens: 10909, turnDurationMs: 166200 }), { tokens: 10909, tokensPerSecond: 66 });
   // A synthetic short turn: 1,600 tokens over about 3.8 s reads about 421 tokens/s.
   assert.deepEqual(tps.computeTurnTps({ tokens: 1600, turnDurationMs: 3800 }), { tokens: 1600, tokensPerSecond: 421 });
@@ -90,14 +93,8 @@ test("重新扫描时间线后已算好的读数还在，别的卡不会凭空�
   const f = cardFixture(t, "en");
   f.contexts.attachTurnTps("a", 20, { tokens: 1234, tokensPerSecond: 38 });
   f.contexts.publishCardContexts("a", f.contexts.buildCardContexts(f.entries));
-  const kept = f.contexts.getCardContext("a", 20);
-  assert.deepEqual(kept.tps, { tokens: 1234, tokensPerSecond: 38 });
+  assert.deepEqual(f.contexts.getTurnTps("a", 20), { tokens: 1234, tokensPerSecond: 38 });
   assert.equal(f.h.text(f.one("option-context-tps", f.drawAt())), copyByLocale.en);
-  // A context the scan rebuilt from a page without a reading stays clean.
-  const other = f.contexts.buildCardContexts([
-    { at: 1, type: "user_message", text: "Ship it" },
-    { at: 20, type: "assistant_message", text: questions },
-    { at: 40, type: "assistant_message", text: questions },
-  ]).get(40);
-  assert.equal(other.tps ?? null, null);
+  // A reply the scan rebuilt without a reading stays clean.
+  assert.equal(f.contexts.getTurnTps("a", 40) ?? null, null);
 });
