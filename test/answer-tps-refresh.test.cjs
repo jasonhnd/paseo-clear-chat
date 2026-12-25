@@ -70,7 +70,9 @@ async function fixture(t, options = {}) {
         agent: {
           id: agentId,
           provider: state.provider,
-          activeTurn: state.activeTurn ? { turnId: state.activeTurn, startedAt: iso(0) } : null,
+          activeTurn: state.activeTurn
+            ? { turnId: state.activeTurn, startedAt: "startedAt" in options ? options.startedAt : iso(0) }
+            : null,
           ...(state.outputTokens === null ? {} : { lastUsage: { outputTokens: state.outputTokens } }),
         },
       };
@@ -114,12 +116,22 @@ async function fixture(t, options = {}) {
   await watched.ready;
   if (second) await second.ready;
   await settle();
+  const extraFeeds = [];
+  t.after(() => { for (const extra of extraFeeds) extra.stop(); });
+  const startAnother = (history = "tail", rpc = options.rpc) => {
+    const extra = feed.startAnswerFeed({
+      serverId: "srv", agentId, client, history,
+      ...(rpc ? { rpc } : {}),
+    });
+    extraFeeds.push(extra);
+    return extra;
+  };
   const emit = (event, atMs) => {
     for (const handler of [...subscribers]) {
       handler({ agentId, event, ...(atMs === undefined ? {} : { timestamp: iso(atMs) }) });
     }
   };
-  return { h, feed, contexts, state, watched, emit, agentId };
+  return { h, feed, contexts, state, watched, emit, agentId, startAnother };
 }
 
 function deferred() {
@@ -599,4 +611,185 @@ test("a corrupt marker snapshot is ignored and saved readings keep working", asy
     });
     assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2999, tokens: 1600, tokensPerSecond: 800 });
   }
+});
+
+// A turn that already has a reading is never marked as having none: the two subscriptions
+// for one conversation judge independently, and one of them may lack its own start or get
+// a failed ledger answer for the same turn.
+
+test("two feeds on one conversation: a reading attached by one is not marked missing by the other", async t => {
+  const agent = await fixture(t, { startedAt: null, history: "tail" });
+  agent.state.activeTurn = "t2";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 4000);
+  await settle();
+  // The second feed attaches mid-turn: its snapshot has no usable start.
+  const second = agent.startAnother("full");
+  await second.ready;
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.outputTokens = null;
+  agent.state.recent = [...agent.state.recent, reply(23000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: { outputTokens: 900 } }, 24000);
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 23000), { tokens: 900, tokensPerSecond: 45 });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 23000, tokens: 900, tokensPerSecond: 45 },
+    "the second feed's missing start must not hide the reading");
+});
+
+test("two Hermes feeds: a failed ledger RPC in one does not mark the turn the other read", async t => {
+  const goodRpc = async (_contract, input) => ({
+    turns: input.waitTurnId === "t2" ? [{ turnId: "t2", tokens: 1600, durationMs: 2000 }] : [],
+  });
+  const badRpc = async (_contract, input) => {
+    if (input.waitTurnId === "t2") {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      throw new Error("ledger unavailable");
+    }
+    return { turns: [] };
+  };
+  const agent = await fixture(t, { provider: "hermes-test", rpc: goodRpc });
+  const second = agent.startAnother("full", badRpc);
+  await second.ready;
+  await settle();
+  agent.state.recent = [...agent.state.recent, reply(5999, "t2")];
+  agent.state.activeTurn = null;
+  agent.emit({ type: "turn_started", provider: "hermes-test", turnId: "t2" }, 5000);
+  agent.emit({ type: "turn_completed", provider: "hermes-test", turnId: "t2", usage: { outputTokens: 1600 } }, 6000);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 5999), { tokens: 1600, tokensPerSecond: 800 });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 5999, tokens: 1600, tokensPerSecond: 800 },
+    "the failed ledger answer must not hide the reading");
+});
+
+// A completed turn whose post-end read is still pending when the next turn starts must still
+// leave its marker behind.
+
+test("a completed turn with no usage followed immediately by the next turn hides the earlier line", async t => {
+  const agent = await fixture(t);
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600);
+
+  agent.state.outputTokens = null;
+  agent.state.recent = [...agent.state.recent, reply(5999, "t2")];
+  agent.state.activeTurn = null;
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 4000);
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2" }, 6000);
+  // The next turn starts before t2's post-end read could consume its pending end.
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t3" }, 7000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the completed turn without a reading hides the earlier line");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2999), { tokens: 1600, tokensPerSecond: 800 });
+});
+
+// Turns that ended while the user was looking at another conversation leave no end event.
+// The reopened page carries the last reading's own reply row and a newer turn after it.
+
+function seedReading(storage) {
+  storage.setItem(STORAGE_KEY, JSON.stringify({
+    version: 2,
+    readings: [{ agentId: "a", at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 }],
+  }));
+}
+
+test("a turn that failed while the conversation was closed hides the last reading when it reopens", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 100, "t0"), reply(2000, "t1"),
+      user("Next", 5000, "t2"),
+      entry("assistant_message", { text: "[System Error] failed" }, 6000, "t2"),
+    ],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("a turn that finished with no reading while the conversation was closed hides the last reading", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 100, "t0"), reply(2000, "t1"),
+      user("Next", 5000, "t2"), reply(6000, "t2"),
+    ],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("rewritten page times leave the last reading untouched", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 90000, "t0"), reply(91000, "t1"),
+      user("Next", 92000, "t2"), reply(93000, "t2"),
+    ],
+  });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("tool rows, plugin rows and system envelopes after the reading row do not start a newer turn", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const recent = [
+    user("Go", 100, "t1"), reply(2000, "t1"),
+    entry("tool_call", { detail: { type: "read", filePath: "src/a.ts" } }, 2500, "t1"),
+    entry("plugin", { id: "x", pluginId: "clear-chat", kind: "turn-tps", version: 1, data: {} }, 2600),
+    user("<system-notice>ping</system-notice>", 2700, "t2"),
+    entry("assistant_message", { text: "[System Error] failed" }, 2800, "t2"),
+  ];
+  const agent = await fixture(t, { globals: { localStorage: storage }, recent });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("Hermes: a newer turn whose ledger number arrives on reopening shows that number", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async (_contract, input) => ({
+    turns: input.waitTurnId ? [] : [{ turnId: "t2", tokens: 1900, durationMs: 1900 }],
+  });
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 6000, tokens: 1900, tokensPerSecond: 1000 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("Hermes: a newer turn the ledger has no number for hides the last reading after the backfill", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async () => ({ turns: [] });
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("Hermes: a failed backfill RPC does not mark a newer turn from the page scan", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async () => { throw new Error("ledger unavailable"); };
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
 });

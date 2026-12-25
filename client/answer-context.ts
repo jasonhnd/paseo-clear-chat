@@ -539,6 +539,33 @@ export interface TurnTpsGap {
 const TPS_GAP_STORAGE_KEY = "paseo/clear-chat/turn-tps-missing/v1";
 const turnTpsGapByAgent = new Map<string, TurnTpsGap>();
 let turnTpsGapLoaded = false;
+// In-memory turn ids that already received a reading, per conversation, so a second
+// subscription's own missing start or failed ledger answer cannot mark that same turn as
+// having no reading. Bounded per conversation and across conversations.
+const TPS_READING_TURNS_PER_AGENT = 50;
+const TPS_READING_TURNS_TOTAL = CONTEXT_TOTAL_LIMIT;
+const turnTpsReadingTurns = new Map<string, string[]>();
+
+function rememberTurnTpsReading(agentId: string, turnId: string | null | undefined): void {
+  if (!agentId || !turnId) return;
+  let list = turnTpsReadingTurns.get(agentId);
+  if (!list) turnTpsReadingTurns.set(agentId, list = []);
+  const index = list.indexOf(turnId);
+  if (index >= 0) list.splice(index, 1);
+  list.push(turnId);
+  if (list.length > TPS_READING_TURNS_PER_AGENT) list.splice(0, list.length - TPS_READING_TURNS_PER_AGENT);
+  while (turnTpsReadingTurns.size > TPS_READING_TURNS_TOTAL) {
+    const oldest = turnTpsReadingTurns.keys().next().value;
+    if (oldest === undefined || oldest === agentId) break;
+    turnTpsReadingTurns.delete(oldest);
+  }
+}
+
+/** Whether this conversation's turn already has an attached reading in this page. */
+export function hasTurnTpsReading(agentId: string, turnId: string): boolean {
+  if (!agentId || !turnId) return false;
+  return turnTpsReadingTurns.get(agentId)?.includes(turnId) ?? false;
+}
 
 function loadTurnTpsGap(): void {
   if (turnTpsGapLoaded) return;
@@ -594,6 +621,9 @@ function publishTurnTpsGapChange(agentId: string): void {
 /** Records that this conversation's newest turn ended without a reading. */
 export function noteTurnTpsMissing(agentId: string, turnId: string, endedAt: number): void {
   if (!agentId || !turnId || !Number.isFinite(endedAt)) return;
+  // A turn that already has a reading is never a turn without one, whoever asks (the other
+  // subscription may lack its own start or ledger answer for the same turn).
+  if (hasTurnTpsReading(agentId, turnId)) return;
   loadTurnTpsGap();
   const existing = turnTpsGapByAgent.get(agentId);
   if (existing && existing.turnId === turnId && existing.endedAt === endedAt) return;
@@ -824,17 +854,27 @@ function pruneContexts(): void {
  * Works with or without a CardTurnContext for that reply: a machine-envelope round has no
  * context block, and its reading must still reach the card, panel, copy and composer pill.
  */
-export function attachTurnTps(agentId: string, at: number, tps: TurnTps): void {
+export function attachTurnTps(agentId: string, at: number, tps: TurnTps, turnId?: string | null): void {
   loadTurnTps();
+  // Remember the turn before the unchanged-value early return: a reading restored from
+  // storage still proves this turn has one.
+  rememberTurnTpsReading(agentId, turnId);
   let stored = turnTpsByAgent.get(agentId);
   if (!stored) turnTpsByAgent.set(agentId, stored = new Map());
   const previous = stored.get(at);
-  if (sameTps(previous, tps)) return;
-  stored.set(at, { tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond });
-  pruneTurnTps();
-  writeTurnTps();
-  for (const listener of listeners) {
-    try { listener(); } catch { /* One subscriber must not block the rest. */ }
+  const unchanged = sameTps(previous, tps);
+  if (!unchanged) {
+    stored.set(at, { tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond });
+    pruneTurnTps();
+    writeTurnTps();
+  }
+  // A late reading for the marked turn withdraws that marker even when the number equals
+  // the one already stored (same reply row).
+  if (turnId) clearTurnTpsMissing(agentId, turnId, at);
+  if (!unchanged) {
+    for (const listener of listeners) {
+      try { listener(); } catch { /* One subscriber must not block the rest. */ }
+    }
   }
 }
 
