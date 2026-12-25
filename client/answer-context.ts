@@ -535,6 +535,8 @@ function writeTurnTps(): void {
 export interface TurnTpsGap {
   turnId: string;
   endedAt: number;
+  /** Set when the marker came from an offline page scan (a turn nobody watched). */
+  source?: "offline";
 }
 const TPS_GAP_STORAGE_KEY = "paseo/clear-chat/turn-tps-missing/v1";
 const turnTpsGapByAgent = new Map<string, TurnTpsGap>();
@@ -582,9 +584,10 @@ function loadTurnTpsGap(): void {
       if (typeof record.agentId !== "string" || !record.agentId) continue;
       if (typeof record.turnId !== "string" || !record.turnId) continue;
       if (typeof record.endedAt !== "number" || !Number.isFinite(record.endedAt)) continue;
+      const source = record.source === "offline" ? "offline" as const : undefined;
       const previous = turnTpsGapByAgent.get(record.agentId);
       if (!previous || record.endedAt >= previous.endedAt) {
-        turnTpsGapByAgent.set(record.agentId, { turnId: record.turnId, endedAt: record.endedAt });
+        turnTpsGapByAgent.set(record.agentId, { turnId: record.turnId, endedAt: record.endedAt, ...(source ? { source } : {}) });
       }
     }
     pruneTurnTpsGaps();
@@ -602,8 +605,10 @@ function pruneTurnTpsGaps(): void {
 function writeTurnTpsGaps(): void {
   const storage = tpsStorage();
   if (!storage) return;
-  const gaps: { agentId: string; turnId: string; endedAt: number }[] = [];
-  for (const [agentId, gap] of turnTpsGapByAgent) gaps.push({ agentId, turnId: gap.turnId, endedAt: gap.endedAt });
+  const gaps: { agentId: string; turnId: string; endedAt: number; source?: "offline" }[] = [];
+  for (const [agentId, gap] of turnTpsGapByAgent) {
+    gaps.push({ agentId, turnId: gap.turnId, endedAt: gap.endedAt, ...(gap.source ? { source: gap.source } : {}) });
+  }
   try {
     storage.setItem(TPS_GAP_STORAGE_KEY, JSON.stringify({ version: 1, gaps }));
   } catch {
@@ -619,17 +624,35 @@ function publishTurnTpsGapChange(agentId: string): void {
 }
 
 /** Records that this conversation's newest turn ended without a reading. */
-export function noteTurnTpsMissing(agentId: string, turnId: string, endedAt: number): void {
+export function noteTurnTpsMissing(agentId: string, turnId: string, endedAt: number, source?: "offline"): void {
   if (!agentId || !turnId || !Number.isFinite(endedAt)) return;
   // A turn that already has a reading is never a turn without one, whoever asks (the other
   // subscription may lack its own start or ledger answer for the same turn).
   if (hasTurnTpsReading(agentId, turnId)) return;
   loadTurnTpsGap();
   const existing = turnTpsGapByAgent.get(agentId);
-  if (existing && existing.turnId === turnId && existing.endedAt === endedAt) return;
+  if (existing && existing.turnId === turnId && existing.endedAt === endedAt && existing.source === source) return;
   if (existing && existing.turnId !== turnId && existing.endedAt > endedAt) return;
-  turnTpsGapByAgent.set(agentId, { turnId, endedAt });
+  turnTpsGapByAgent.set(agentId, { turnId, endedAt, ...(source ? { source } : {}) });
   pruneTurnTpsGaps();
+  writeTurnTpsGaps();
+  publishTurnTpsGapChange(agentId);
+}
+
+/**
+ * A turn is starting in this conversation: a marker that named this same turn was premature
+ * (the turn was only being started when the page was scanned), so it is withdrawn and the
+ * reading shows again. A marker with no turn id that came from an offline page scan is also
+ * withdrawn when any new turn starts; the turn's own end decides whether it has a reading.
+ */
+export function withdrawTurnTpsMissingOnStart(agentId: string, turnId: string | null): void {
+  loadTurnTpsGap();
+  const existing = turnTpsGapByAgent.get(agentId);
+  if (!existing) return;
+  const sameTurn = !!turnId && existing.turnId === turnId;
+  const offlineEnded = existing.source === "offline" && existing.turnId.startsWith("end:");
+  if (!sameTurn && !offlineEnded) return;
+  turnTpsGapByAgent.delete(agentId);
   writeTurnTpsGaps();
   publishTurnTpsGapChange(agentId);
 }
