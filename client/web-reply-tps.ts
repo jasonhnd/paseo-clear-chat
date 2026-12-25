@@ -713,9 +713,90 @@ function visibleElementBox(element: Element, view: Window | null): { left: numbe
 }
 
 /**
+ * Whether an image is drawn with CSS `contain`. react-native-web's Image renders an outer
+ * view with a background layer (its background-size carries the resizeMode) and a
+ * full-size, invisible <img> that reports the natural size; a plain <img> may carry
+ * object-fit instead. Only a confirmed `contain` gets the centred drawn-picture box;
+ * every other mode keeps the element's own box.
+ */
+function imageDrawsContained(element: Element, view: Window | null): boolean {
+  const styleOf = (target: Element): { objectFit?: string; opacity?: string; backgroundSize?: string; backgroundImage?: string } | null => {
+    if (!view || typeof view.getComputedStyle !== "function") return null;
+    try {
+      return view.getComputedStyle(target) as unknown as {
+        objectFit?: string;
+        opacity?: string;
+        backgroundSize?: string;
+        backgroundImage?: string;
+      };
+    } catch {
+      return null;
+    }
+  };
+  const normalize = (value: unknown): string => (typeof value === "string" ? value.trim().toLowerCase() : "");
+  const own = styleOf(element);
+  const objectFit = normalize(own?.objectFit);
+  const opacity = normalize(own?.opacity);
+  const hidden = opacity !== "" && Number(opacity) === 0;
+  // In a browser computed object-fit always has a value (the default is "fill"), so only a
+  // visible image that itself draws with contain counts here; a hidden helper image
+  // (react-native-web sets opacity 0) falls through to the layer that paints the picture.
+  if (objectFit === "contain" && !hidden) return true;
+  let layer: Element | null = null;
+  try {
+    layer = element.previousElementSibling ?? null;
+  } catch {
+    layer = null;
+  }
+  if (!layer) return false;
+  const layerStyle = styleOf(layer);
+  const backgroundSize = normalize(layerStyle?.backgroundSize);
+  const backgroundImage = normalize(layerStyle?.backgroundImage);
+  // Computed background-size defaults to "auto" and background-image to "none"; only a
+  // real background picture sized with contain means the picture is drawn by this layer.
+  if (backgroundSize === "contain" && backgroundImage !== "" && backgroundImage !== "none") return true;
+  const inlineStyle = (layer as HTMLElement).style;
+  const inlineSize = normalize(inlineStyle?.backgroundSize);
+  const inlineImage = normalize(inlineStyle?.backgroundImage);
+  return inlineSize === "contain" && inlineImage !== "" && inlineImage !== "none";
+}
+
+/**
+ * The horizontal box of the picture actually drawn inside an image element. For a
+ * confirmed `contain` image whose natural size is loaded, the picture is scaled to fit
+ * (the smaller of both ratios) and centred in the element's box. The reply line aligns
+ * its left edge to the drawn left edge while its right limit stays the reply column's
+ * right edge, so a narrow picture never truncates the line. Unloaded, zero-size or
+ * unmeasurable images keep the element's own box.
+ */
+function drawnImageBox(element: Element, box: { left: number; right: number }, view: Window | null): { left: number; right: number } {
+  if (!imageDrawsContained(element, view)) return box;
+  const image = element as HTMLImageElement;
+  const naturalWidth = Number(image.naturalWidth);
+  const naturalHeight = Number(image.naturalHeight);
+  if (!Number.isFinite(naturalWidth) || !Number.isFinite(naturalHeight) || !(naturalWidth > 0) || !(naturalHeight > 0)) return box;
+  let rect: ReturnType<Element["getBoundingClientRect"]>;
+  try {
+    rect = element.getBoundingClientRect();
+  } catch {
+    return box;
+  }
+  const width = rect && Number.isFinite(rect.width) ? rect.width : box.right - box.left;
+  const height = rect && Number.isFinite(rect.height) ? rect.height : 0;
+  if (!(width > 0) || !(height > 0)) return box;
+  const scale = Math.min(width / naturalWidth, height / naturalHeight);
+  if (!(scale > 0) || !Number.isFinite(scale)) return box;
+  const drawnWidth = naturalWidth * scale;
+  const inset = (width - drawnWidth) / 2;
+  if (!Number.isFinite(inset)) return box;
+  return { left: box.left + Math.max(0, inset), right: box.right };
+}
+
+/**
  * The bounding box of the reply body inside one row: the first visible block-level element
  * that owns reply text (a table cell uses the whole table), or, when the reply has no text,
- * the first visible image. Our own line is ignored. Returns null when nothing is measurable.
+ * the first visible image aligned to the picture actually drawn inside its box. Our own
+ * line is ignored. Returns null when nothing is measurable.
  */
 export function replyBodyBox(row: HTMLElement, lineElement: HTMLElement): { left: number; right: number } | null {
   const doc = row.ownerDocument;
@@ -781,7 +862,7 @@ export function replyBodyBox(row: HTMLElement, lineElement: HTMLElement): { left
     if ((element.tagName ?? "").toUpperCase() !== "IMG") continue;
     if (lineElement.contains(element)) continue;
     const box = visibleElementBox(element, view);
-    if (box) return box;
+    if (box) return drawnImageBox(element, box, view);
   }
   return null;
 }
@@ -1378,7 +1459,18 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
   discovery.observe(doc.documentElement ?? doc.body, { childList: true, subtree: true });
   const onScroll = (): void => { schedule(); };
   const onResize = (): void => { schedule(); };
+  // An image-only reply falls back to the column until its picture reports a natural
+  // size; the load event does not bubble, so a capture listener on the document catches
+  // every image load and schedules one more (throttled) pass to align to the drawn picture.
+  const onImageLoad = (event?: Event): void => {
+    const target = event?.target as Element | null | undefined;
+    const tagName = target && typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+    if (tagName && tagName !== "IMG") return;
+    if (target && typeof target.closest === "function" && !target.closest(CHAT_SELECTOR)) return;
+    schedule();
+  };
   doc.addEventListener("scroll", onScroll, true);
+  doc.addEventListener("load", onImageLoad, true);
   doc.defaultView?.addEventListener("resize", onResize);
   const stopStore = subscribeCardContexts(schedule);
   schedule();
@@ -1399,6 +1491,7 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
     rootSizes.clear();
     rootStates.clear();
     try { doc.removeEventListener("scroll", onScroll, true); } catch { /* already gone */ }
+    try { doc.removeEventListener("load", onImageLoad, true); } catch { /* already gone */ }
     try { doc.defaultView?.removeEventListener("resize", onResize); } catch { /* already gone */ }
     stopStore();
     clearLines();
