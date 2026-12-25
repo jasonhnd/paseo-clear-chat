@@ -524,6 +524,103 @@ function writeTurnTps(): void {
   }
 }
 
+/**
+ * The newest turn of a conversation that ended without a reading (failed, canceled,
+ * completed with no usable numbers, or a Hermes ledger miss). The composer's last-turn line
+ * reads the readings table; when this marker exists the newest reading older than the
+ * marker is not that turn's reading and the line stays hidden. One marker per conversation,
+ * keyed by the turn id and the end instant, kept under its own key so the saved readings
+ * keep their format.
+ */
+export interface TurnTpsGap {
+  turnId: string;
+  endedAt: number;
+}
+const TPS_GAP_STORAGE_KEY = "paseo/clear-chat/turn-tps-missing/v1";
+const turnTpsGapByAgent = new Map<string, TurnTpsGap>();
+let turnTpsGapLoaded = false;
+
+function loadTurnTpsGap(): void {
+  if (turnTpsGapLoaded) return;
+  turnTpsGapLoaded = true;
+  let raw: string | null = null;
+  try { raw = tpsStorage()?.getItem(TPS_GAP_STORAGE_KEY) ?? null; } catch { return; }
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as { gaps?: unknown } | null;
+    if (!parsed || !Array.isArray(parsed.gaps)) return;
+    for (const entry of parsed.gaps) {
+      if (!entry || typeof entry !== "object") continue;
+      const record = entry as Record<string, unknown>;
+      if (typeof record.agentId !== "string" || !record.agentId) continue;
+      if (typeof record.turnId !== "string" || !record.turnId) continue;
+      if (typeof record.endedAt !== "number" || !Number.isFinite(record.endedAt)) continue;
+      const previous = turnTpsGapByAgent.get(record.agentId);
+      if (!previous || record.endedAt >= previous.endedAt) {
+        turnTpsGapByAgent.set(record.agentId, { turnId: record.turnId, endedAt: record.endedAt });
+      }
+    }
+    pruneTurnTpsGaps();
+  } catch {
+    // A corrupt marker is ignored; the line falls back to the saved readings.
+  }
+}
+
+function pruneTurnTpsGaps(): void {
+  if (turnTpsGapByAgent.size <= PERSISTED_TPS_TOTAL) return;
+  const entries = [...turnTpsGapByAgent.entries()].sort((left, right) => left[1].endedAt - right[1].endedAt);
+  for (const [agentId] of entries.slice(0, turnTpsGapByAgent.size - PERSISTED_TPS_TOTAL)) turnTpsGapByAgent.delete(agentId);
+}
+
+function writeTurnTpsGaps(): void {
+  const storage = tpsStorage();
+  if (!storage) return;
+  const gaps: { agentId: string; turnId: string; endedAt: number }[] = [];
+  for (const [agentId, gap] of turnTpsGapByAgent) gaps.push({ agentId, turnId: gap.turnId, endedAt: gap.endedAt });
+  try {
+    storage.setItem(TPS_GAP_STORAGE_KEY, JSON.stringify({ version: 1, gaps }));
+  } catch {
+    // Storage full or unavailable: the in-memory marker still serves this page.
+  }
+}
+
+function publishTurnTpsGapChange(agentId: string): void {
+  latestTpsSnapshots.delete(agentId);
+  for (const listener of listeners) {
+    try { listener(); } catch { /* One subscriber must not block the rest. */ }
+  }
+}
+
+/** Records that this conversation's newest turn ended without a reading. */
+export function noteTurnTpsMissing(agentId: string, turnId: string, endedAt: number): void {
+  if (!agentId || !turnId || !Number.isFinite(endedAt)) return;
+  loadTurnTpsGap();
+  const existing = turnTpsGapByAgent.get(agentId);
+  if (existing && existing.turnId === turnId && existing.endedAt === endedAt) return;
+  if (existing && existing.turnId !== turnId && existing.endedAt > endedAt) return;
+  turnTpsGapByAgent.set(agentId, { turnId, endedAt });
+  pruneTurnTpsGaps();
+  writeTurnTpsGaps();
+  publishTurnTpsGapChange(agentId);
+}
+
+/**
+ * A reading arrived: withdraw the marker when it is for that same turn (a late ledger
+ * reading) or when a newer turn has a reading of its own. A reading for an earlier turn
+ * than the marker leaves the marker in place.
+ */
+export function clearTurnTpsMissing(agentId: string, turnId: string, readingFrom?: number): void {
+  loadTurnTpsGap();
+  const existing = turnTpsGapByAgent.get(agentId);
+  if (!existing) return;
+  const sameTurn = !!turnId && existing.turnId === turnId;
+  const newer = typeof readingFrom === "number" && Number.isFinite(readingFrom) && readingFrom > existing.endedAt;
+  if (!sameTurn && !newer) return;
+  turnTpsGapByAgent.delete(agentId);
+  writeTurnTpsGaps();
+  publishTurnTpsGapChange(agentId);
+}
+
 /** One reply's reading, whether or not that reply has a card context block. */
 export function getTurnTps(agentId: string, at: number): TurnTps | null {
   loadTurnTps();
@@ -781,12 +878,19 @@ export interface LatestTurnTps extends TurnTps {
 export function latestTurnTps(agentId: string): LatestTurnTps | null {
   let best: LatestTurnTps | null = null;
   loadTurnTps();
+  loadTurnTpsGap();
   const readings = turnTpsByAgent.get(agentId);
   if (readings) {
     for (const [at, tps] of readings) {
       if (!best || at > best.at) best = { at, tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond };
     }
   }
+  // A newer turn ended without a reading: the newest saved reading is an earlier turn's
+  // and must not be shown as the last turn. The marker sits at that turn's end instant,
+  // which is never earlier than its own reply row, so a reading from a newer turn (row
+  // time after the marker) still shows.
+  const gap = turnTpsGapByAgent.get(agentId);
+  if (best && gap && best.at <= gap.endedAt) best = null;
   const cached = latestTpsSnapshots.get(agentId) ?? null;
   if (cached && best) {
     if (cached.at === best.at && cached.tokens === best.tokens && cached.tokensPerSecond === best.tokensPerSecond) return cached;
