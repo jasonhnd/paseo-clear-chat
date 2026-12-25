@@ -3,7 +3,7 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
 import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
-import { attachTurnTps, buildCardContexts, clearCardContexts, clearTurnTpsMissing, contextEntryFromTimeline, hasTurnTpsReading, latestTurnTps, noteAssistantMessageTimes, noteTurnTpsMissing, publishCardContexts, removeTurnTps, withdrawTurnTpsMissingOnStart } from "./answer-context";
+import { attachTurnTps, buildCardContexts, clearCardContexts, clearTurnTpsMissing, contextEntryFromTimeline, hasTurnTpsReading, latestTurnTpsForScan, noteAssistantMessageTimes, noteTurnTpsMissing, publishCardContexts, removeTurnTps, withdrawTurnTpsMissingOnStart } from "./answer-context";
 import { computeTurnTps } from "./turn-tps";
 import { reportsCumulativeUsage } from "../shared/turn-tps";
 import { turnLedgerRpc } from "../shared/turn-ledger";
@@ -246,22 +246,32 @@ function latestAssistantEntryAtForTurn(
 
 /** Turn row types a page can hold; plugin rows and other foreign rows never move a turn. */
 const OFFLINE_TURN_ROW_TYPES = new Set(["user_message", "assistant_message", "reasoning", "tool_call", "provider_switch"]);
+/** Rows that answer a turn: an assistant reply, a host error notice, a tool call or reasoning. */
+const OFFLINE_RESPONSE_ROW_TYPES = new Set(["assistant_message", "reasoning", "tool_call"]);
 
 interface OfflineTurnGap {
   turnId: string | null;
   endedAt: number;
+  /** True when the newer turn shows only user messages and no response row at all. */
+  unanswered: boolean;
 }
 
 /**
- * A newer turn that ended while nobody was watching this conversation. The newest saved
- * reading's reply row must still exist on the page with the same instant (a host replay
- * that rewrote row times gives no proof, so nothing changes). After that row there must be
- * a user message or an assistant reply row starting a different turn: plugin rows, system
- * envelopes and host notices do not count, and tool or reasoning rows after the reading row
+ * A newer turn after the newest saved reading's reply row. The reply row must still exist
+ * on the page with the same instant (a host replay that rewrote row times gives no proof,
+ * so nothing changes). After that row there must be a user message or an assistant reply
+ * row starting a different turn: plugin rows, system envelopes and host notices do not
+ * count as the first row of a newer turn, and tool or reasoning rows after the reading row
  * inside its own turn do not start a newer turn. A later row that carries the same known
  * turn id as the reading row is still that same turn. When neither row carries a turn id,
- * only a human user message starts a newer turn. The marker's ended instant is the newer
- * turn's last row on the page; its turn id is used when a row carries one.
+ * only a human user message starts a newer turn.
+ *
+ * Rows after that point split into newer turns whenever a human user message follows a turn
+ * that already has a response row. A turn with any response row (assistant reply, host
+ * notice, tool, reasoning) is answered: its last row gives the marker. When the page ends
+ * with a turn that shows only user messages, that turn is not answered yet and never moves
+ * the marker: the marker stays on the answered part. Only a page whose newer turn has no
+ * response row at all is provisional (`unanswered`).
  */
 function offlineTurnWithoutReading(entries: readonly TimelineEntry[], readingAt: number): OfflineTurnGap | null {
   const ordered = [...entries].sort((left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp) || left.seqStart - right.seqStart);
@@ -283,42 +293,71 @@ function offlineTurnWithoutReading(entries: readonly TimelineEntry[], readingAt:
     const turnId = turnIdOf(entry);
     return readingTurnId !== null && turnId !== null && turnId === readingTurnId;
   };
+  const isNewerUserMessage = (entry: TimelineEntry): boolean => {
+    const item = entry.item;
+    if (item.type !== "user_message") return false;
+    const text = item.text ?? "";
+    if (isEmptyMessageText(text) || isSystemEnvelope(text)) return false;
+    if (sameKnownTurn(entry)) return false;
+    if (readingTurnId === null && turnIdOf(entry) === null) {
+      // No turn id on either row: only a human message proves a newer turn.
+      const message = classifyUserMessage(text);
+      if (message.kind !== "human" || isEmptyMessageText(message.text)) return false;
+    }
+    return true;
+  };
+  const startsNewerTurn = (entry: TimelineEntry): boolean => {
+    const item = entry.item;
+    if (item.type === "user_message") return isNewerUserMessage(entry);
+    if (item.type === "assistant_message") {
+      if (isHostAssistantNotice(item.text)) return false;
+      if (sameKnownTurn(entry)) return false;
+      if (readingTurnId === null && turnIdOf(entry) === null) return false;
+      return true;
+    }
+    return false;
+  };
   let evidenceIndex = -1;
   for (let i = readingIndex + 1; i < ordered.length; i += 1) {
-    const entry = ordered[i]!;
-    const item = entry.item;
-    if (item.type === "user_message") {
-      const text = item.text ?? "";
-      if (isEmptyMessageText(text) || isSystemEnvelope(text)) continue;
-      if (sameKnownTurn(entry)) continue;
-      if (readingTurnId === null && turnIdOf(entry) === null) {
-        // No turn id on either row: only a human message proves a newer turn.
-        const message = classifyUserMessage(text);
-        if (message.kind !== "human" || isEmptyMessageText(message.text)) continue;
-      }
-      evidenceIndex = i;
-      break;
-    }
-    if (item.type === "assistant_message") {
-      if (isHostAssistantNotice(item.text)) continue;
-      if (sameKnownTurn(entry)) continue;
-      if (readingTurnId === null && turnIdOf(entry) === null) continue;
+    if (startsNewerTurn(ordered[i]!)) {
       evidenceIndex = i;
       break;
     }
   }
   if (evidenceIndex < 0) return null;
-  let endedAt: number | null = null;
-  let turnId: string | null = null;
+  interface NewerTurnSpan {
+    turnId: string | null;
+    endedAt: number | null;
+    answered: boolean;
+  }
+  const spans: NewerTurnSpan[] = [];
+  let current: NewerTurnSpan = { turnId: null, endedAt: null, answered: false };
   for (let i = evidenceIndex; i < ordered.length; i += 1) {
     const entry = ordered[i]!;
-    if (!OFFLINE_TURN_ROW_TYPES.has(entry.item.type)) continue;
+    const item = entry.item;
+    if (!OFFLINE_TURN_ROW_TYPES.has(item.type)) continue;
+    // A newer user message after a turn that already has a response row starts the next
+    // turn; whatever comes after stays out of the answered part.
+    if (current.answered && item.type === "user_message" && isNewerUserMessage(entry)) {
+      spans.push(current);
+      current = { turnId: null, endedAt: null, answered: false };
+    }
     const at = Date.parse(entry.timestamp);
-    if (Number.isFinite(at) && (endedAt === null || at > endedAt)) endedAt = at;
-    if (typeof entry.turnId === "string" && entry.turnId) turnId = entry.turnId;
+    if (Number.isFinite(at) && (current.endedAt === null || at > current.endedAt)) current.endedAt = at;
+    if (typeof entry.turnId === "string" && entry.turnId) current.turnId = entry.turnId;
+    if (OFFLINE_RESPONSE_ROW_TYPES.has(item.type)) current.answered = true;
   }
-  if (endedAt === null) return null;
-  return { turnId, endedAt };
+  spans.push(current);
+  let answeredSpan: NewerTurnSpan | null = null;
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    if (spans[i]!.answered && spans[i]!.endedAt !== null) {
+      answeredSpan = spans[i]!;
+      break;
+    }
+  }
+  const span = answeredSpan ?? spans[spans.length - 1] ?? null;
+  if (!span || span.endedAt === null) return null;
+  return { turnId: span.turnId, endedAt: span.endedAt, unanswered: answeredSpan === null };
 }
 
 /**
@@ -429,7 +468,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   const appliedLedger = new Map<string, { at: number; signature: string }>();
   // A newer turn found on the page while nobody watched this conversation, waiting for the
   // Hermes ledger answer before deciding whether it has a reading of its own.
-  let pendingOfflineGap: { readingAt: number; turnId: string | null; endedAt: number } | null = null;
+  let pendingOfflineGap: { readingAt: number; turnId: string | null; endedAt: number; unanswered: boolean } | null = null;
   const timestampOf = (message: PaseoAgentTimelineEvent): number | null => {
     const raw = (message as { timestamp?: unknown }).timestamp;
     const at = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
@@ -511,7 +550,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // when that answer already arrived, the stored ledger results settle it now.
   const evaluateOfflineGap = (snapshotIdle: boolean, snapshotProvider: string | null): void => {
     if (!snapshotIdle) { pendingOfflineGap = null; return; }
-    const latest = latestTurnTps(input.agentId);
+    const latest = latestTurnTpsForScan(input.agentId);
     if (!latest) { pendingOfflineGap = null; return; }
     const candidate = offlineTurnWithoutReading(latestEntries, latest.at);
     if (!candidate) { pendingOfflineGap = null; return; }
@@ -523,19 +562,19 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     if (reportsCumulativeUsage(snapshotProvider ?? feedProvider)) {
       if (ledgerBackfillAnswered) {
         pendingOfflineGap = null;
-        const latestNow = latestTurnTps(input.agentId);
+        const latestNow = latestTurnTpsForScan(input.agentId);
         const filledByTurn = candidate.turnId ? hasTurnTpsReading(input.agentId, candidate.turnId) : false;
         const filledByNewerReading = latestNow !== null && latestNow.at > latest.at;
         if (!filledByTurn && !filledByNewerReading) {
-          noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, "offline");
+          noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, candidate.unanswered);
         }
         return;
       }
-      pendingOfflineGap = { readingAt: latest.at, turnId: candidate.turnId, endedAt: candidate.endedAt };
+      pendingOfflineGap = { readingAt: latest.at, turnId: candidate.turnId, endedAt: candidate.endedAt, unanswered: candidate.unanswered };
       return;
     }
     pendingOfflineGap = null;
-    noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, "offline");
+    noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, candidate.unanswered);
   };
   let chain: Promise<void> = Promise.resolve();
   let resubscribeAttempt = 0;
@@ -642,11 +681,11 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
           // the line; an answer without one marks the newer turn as having no reading.
           const candidate = pendingOfflineGap;
           pendingOfflineGap = null;
-          const latestNow = latestTurnTps(input.agentId);
+          const latestNow = latestTurnTpsForScan(input.agentId);
           const filledByTurn = candidate.turnId ? hasTurnTpsReading(input.agentId, candidate.turnId) : false;
           const filledByNewerReading = latestNow !== null && latestNow.at > candidate.readingAt;
           if (!filledByTurn && !filledByNewerReading) {
-            noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, "offline");
+            noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, candidate.unanswered);
           }
         }
       }).catch(() => {
