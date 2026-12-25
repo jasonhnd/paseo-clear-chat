@@ -185,15 +185,22 @@ type Agents = PaseoApi["agents"];
  */
 interface DayRecord {
   hostId: string;
+  generation: number;
   baseline: number;
   detail: CalendarDetailSnapshot;
   conversations: CalendarConversationExtra;
   reusable: boolean;
 }
 
-/** The cache key the rules ask for: one host, one day, one version of that day's count. */
-function recordKey(hostId: string, day: DayKey, baseline: number): string {
-  return `${hostId}\u0000${day}\u0000${baseline}`;
+/**
+ * The cache key the rules ask for: one host, one day, one version of that day's count, one
+ * generation of the screen. A new open or a refresh is a new generation: the host only
+ * reports counts, so a day whose count stayed the same may still hold messages from another
+ * conversation or only changed text. Only a record read in the current generation may be
+ * reused or counted.
+ */
+function recordKey(hostId: string, generation: number, day: DayKey, baseline: number): string {
+  return `${hostId}\u0000${generation}\u0000${day}\u0000${baseline}`;
 }
 
 /** The host's own count for a day. A day it did not count is a baseline of zero. */
@@ -211,6 +218,11 @@ interface CalendarMount {
 
 interface CalendarSession extends CalendarMount {
   snapshot: MyMessagesCalendarSnapshot;
+  /**
+   * Which open or refresh this session is serving. Every mount and every refresh takes a new
+   * generation; records from an older one are never reused or counted.
+   */
+  generation: number;
   daysToken: number;
   detailToken: number;
   /** The latest read of each day; only that read may settle the day. */
@@ -361,11 +373,19 @@ export function displayedDayCount(
 }
 
 export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
-  /** One record per day per host, keyed by the count the read was taken against. */
+  /** One record per day per host per generation, keyed by the count the read was taken against. */
   const dayRecords = new Map<string, DayRecord>();
   let cacheHost: string | null = null;
   let active: CalendarSession | null = null;
   let cancelDelay: (() => void) | null = null;
+  let nextGeneration = 0;
+
+  /** Drops every record that belongs to an older generation of the screen. */
+  function keepGeneration(generation: number): void {
+    for (const [key, record] of dayRecords) {
+      if (record.generation !== generation) dayRecords.delete(key);
+    }
+  }
 
   function isDaysCurrent(session: CalendarSession, token: number): boolean {
     return active === session && session.daysToken === token && !session.stopped;
@@ -389,6 +409,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     const extraConversations: Record<DayKey, CalendarConversationExtra> = {};
     for (const record of dayRecords.values()) {
       if (record.hostId !== session.hostId) continue;
+      if (record.generation !== session.generation) continue;
       if (record.baseline !== baselineOf(next.days, record.detail.day)) continue;
       let delta = 0;
       for (const entry of Object.values(record.conversations)) delta += entry.count;
@@ -442,10 +463,11 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     }
   }
 
-  /** Drops records for another host, or for a count the host no longer reports. */
+  /** Drops records for another host, for an older generation, or for a count the host no longer reports. */
   function pruneRecords(session: CalendarSession, days: Readonly<Record<DayKey, number>>): void {
     for (const [key, record] of dayRecords) {
-      if (record.hostId !== session.hostId || record.baseline !== baselineOf(days, record.detail.day)) {
+      if (record.hostId !== session.hostId || record.generation !== session.generation
+        || record.baseline !== baselineOf(days, record.detail.day)) {
         dayRecords.delete(key);
       }
     }
@@ -465,14 +487,16 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
   function settleDay(
     session: CalendarSession, day: DayKey, token: number,
     settlement: DaySettlement, patch: Partial<MyMessagesCalendarSnapshot> = {},
+    generation: number = session.generation,
   ): void {
     if (active !== session || session.stopped) return;
+    if (generation !== session.generation) return;
     if ((session.dayReads.get(day) ?? 0) !== token) return;
     forgetDay(session, day);
     if (settlement.record !== null) {
       const baseline = baselineOf(session.snapshot.days, day);
-      dayRecords.set(recordKey(session.hostId, day, baseline), {
-        hostId: session.hostId, baseline,
+      dayRecords.set(recordKey(session.hostId, session.generation, day, baseline), {
+        hostId: session.hostId, generation: session.generation, baseline,
         detail: settlement.record.detail, conversations: settlement.record.conversations,
         reusable: settlement.record.reusable,
       });
@@ -593,14 +617,17 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
   async function loadDetail(session: CalendarSession, day: DayKey, token: number): Promise<CalendarDetailSnapshot | null> {
     const isOpen = () => isDetailCurrent(session, token);
     if (session.snapshot.mode !== "calendar") return null;
+    // The generation this read belongs to: a refresh before it settles makes the read stale,
+    // and nothing it brings back may touch the new generation.
+    const generation = session.generation;
     // This read owns the day from here on; a read that started earlier can no longer settle it.
     session.dayReads.set(day, token);
 
-    // The record is looked up under the host, the day and the count in force: a day already
-    // read cleanly against today's number is not read again, and a record from an older
-    // count of that day is never used.
+    // The record is looked up under the host, the day, the generation and the count in force:
+    // a day already read cleanly in this generation against today's number is not read again,
+    // and a record from an older generation or count of that day is never used.
     const cached = session.snapshot.daysStatus === "ready"
-      ? dayRecords.get(recordKey(session.hostId, day, baselineOf(session.snapshot.days, day)))
+      ? dayRecords.get(recordKey(session.hostId, generation, day, baselineOf(session.snapshot.days, day)))
       : undefined;
     if (cached?.reusable) {
       commit(session, { selectedDay: day, detail: cached.detail });
@@ -661,7 +688,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     // else: the reader may open another day before this one finishes, and the month's warning
     // must not go with it.
     if (!fromRpc || directoryPartial || archiveError || !countedKnown) {
-      settleDay(session, day, token, { record: null, uncertain: true });
+      settleDay(session, day, token, { record: null, uncertain: true }, {}, generation);
     }
     if (!isOpen()) return null;
     if (fromRpc) {
@@ -688,7 +715,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         };
         settleDay(session, day, token, {
           record: { detail: ready, conversations: {}, reusable: true }, uncertain: false, detail: ready,
-        });
+        }, {}, generation);
         return ready;
       }
       // A short directory may have missed conversations the answer never named, so the
@@ -707,7 +734,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         rpcRows: rpcRows.length, directoryFailed: true, directoryPartial, archiveError,
         unreconciled: fromRpc && !countedKnown,
       };
-      settleDay(session, day, token, { record: null, uncertain: true, detail: failed }, { notices });
+      settleDay(session, day, token, { record: null, uncertain: true, detail: failed }, { notices }, generation);
       return failed;
     }
     if (!isOpen()) return null;
@@ -795,7 +822,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       record: adds ? { detail: ready, conversations: settled.extras, reusable: complete } : null,
       uncertain: !complete,
       detail: ready,
-    }, { notices });
+    }, { notices }, generation);
     return ready;
   }
 
@@ -892,8 +919,10 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         cacheHost = input.hostId;
       }
       const selected = input.initialDay ?? localDateKey(now());
+      const generation = ++nextGeneration;
+      keepGeneration(generation);
       const session: CalendarSession = {
-        ...input, daysToken: 0, detailToken: 0, dayReads: new Map(), directory: null, stopped: false,
+        ...input, generation, daysToken: 0, detailToken: 0, dayReads: new Map(), directory: null, stopped: false,
         dayRpcSucceeded: false, errorAutoRetried: false,
         snapshot: emptyCalendarSnapshot(selected, input.history.timeZone),
       };
@@ -913,6 +942,11 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
           if (active !== session) return;
           session.directory = null;
           session.detailToken += 1;
+          // A refresh is a new generation: old reads in flight can no longer settle a day,
+          // and no record from the previous generation may be reused or counted.
+          session.generation = ++nextGeneration;
+          session.dayReads.clear();
+          keepGeneration(session.generation);
           void loadDays(session);
         },
         retry() {
