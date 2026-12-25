@@ -535,8 +535,12 @@ function writeTurnTps(): void {
 export interface TurnTpsGap {
   turnId: string;
   endedAt: number;
-  /** Set when the marker came from an offline page scan (a turn nobody watched). */
-  source?: "offline";
+  /**
+   * Set when the marker comes from an offline page scan that only saw user messages after
+   * the last reading: no reply row proves that turn has ended. A marker without this field
+   * is definite (an end event, a ledger answer, or a page scan that saw a response row).
+   */
+  unanswered?: true;
 }
 const TPS_GAP_STORAGE_KEY = "paseo/clear-chat/turn-tps-missing/v1";
 const turnTpsGapByAgent = new Map<string, TurnTpsGap>();
@@ -584,10 +588,14 @@ function loadTurnTpsGap(): void {
       if (typeof record.agentId !== "string" || !record.agentId) continue;
       if (typeof record.turnId !== "string" || !record.turnId) continue;
       if (typeof record.endedAt !== "number" || !Number.isFinite(record.endedAt)) continue;
-      const source = record.source === "offline" ? "offline" as const : undefined;
+      const unanswered = record.unanswered === true;
       const previous = turnTpsGapByAgent.get(record.agentId);
       if (!previous || record.endedAt >= previous.endedAt) {
-        turnTpsGapByAgent.set(record.agentId, { turnId: record.turnId, endedAt: record.endedAt, ...(source ? { source } : {}) });
+        turnTpsGapByAgent.set(record.agentId, {
+          turnId: record.turnId,
+          endedAt: record.endedAt,
+          ...(unanswered ? { unanswered: true as const } : {}),
+        });
       }
     }
     pruneTurnTpsGaps();
@@ -605,9 +613,14 @@ function pruneTurnTpsGaps(): void {
 function writeTurnTpsGaps(): void {
   const storage = tpsStorage();
   if (!storage) return;
-  const gaps: { agentId: string; turnId: string; endedAt: number; source?: "offline" }[] = [];
+  const gaps: { agentId: string; turnId: string; endedAt: number; unanswered?: true }[] = [];
   for (const [agentId, gap] of turnTpsGapByAgent) {
-    gaps.push({ agentId, turnId: gap.turnId, endedAt: gap.endedAt, ...(gap.source ? { source: gap.source } : {}) });
+    gaps.push({
+      agentId,
+      turnId: gap.turnId,
+      endedAt: gap.endedAt,
+      ...(gap.unanswered === true ? { unanswered: true as const } : {}),
+    });
   }
   try {
     storage.setItem(TPS_GAP_STORAGE_KEY, JSON.stringify({ version: 1, gaps }));
@@ -623,34 +636,72 @@ function publishTurnTpsGapChange(agentId: string): void {
   }
 }
 
-/** Records that this conversation's newest turn ended without a reading. */
-export function noteTurnTpsMissing(agentId: string, turnId: string, endedAt: number, source?: "offline"): void {
+/**
+ * Whether a stored reading is old enough that this marker hides it from the composer line.
+ * A marker for a newer turn than every reading currently has nothing to hide.
+ */
+function gapStillHidesReading(agentId: string, gap: TurnTpsGap): boolean {
+  if (gap.unanswered === true) return false;
+  loadTurnTps();
+  const readings = turnTpsByAgent.get(agentId);
+  if (!readings) return false;
+  for (const at of readings.keys()) {
+    if (at <= gap.endedAt) return true;
+  }
+  return false;
+}
+
+/**
+ * Records that this conversation's newest turn ended without a reading. A definite marker
+ * names a turn that really ended (end event, ledger answer, or a page scan with a response
+ * row); a provisional one (`unanswered`) rests only on user messages with no response row.
+ * A provisional marker never replaces a definite marker that still hides a reading, and the
+ * same turn never goes from definite to provisional; a provisional marker upgrades to a
+ * definite one for the same turn (even when nothing else changes).
+ */
+export function noteTurnTpsMissing(agentId: string, turnId: string, endedAt: number, unanswered?: boolean): void {
   if (!agentId || !turnId || !Number.isFinite(endedAt)) return;
   // A turn that already has a reading is never a turn without one, whoever asks (the other
   // subscription may lack its own start or ledger answer for the same turn).
   if (hasTurnTpsReading(agentId, turnId)) return;
   loadTurnTpsGap();
+  const incomingProvisional = unanswered === true;
   const existing = turnTpsGapByAgent.get(agentId);
-  if (existing && existing.turnId === turnId && existing.endedAt === endedAt && existing.source === source) return;
-  if (existing && existing.turnId !== turnId && existing.endedAt > endedAt) return;
-  turnTpsGapByAgent.set(agentId, { turnId, endedAt, ...(source ? { source } : {}) });
+  if (existing) {
+    const existingProvisional = existing.unanswered === true;
+    if (existing.turnId === turnId) {
+      if (!existingProvisional && incomingProvisional) return;
+      if (existing.endedAt === endedAt && existingProvisional === incomingProvisional) return;
+    } else {
+      if (existing.endedAt > endedAt) return;
+      if (!existingProvisional && incomingProvisional && gapStillHidesReading(agentId, existing)) return;
+    }
+  }
+  turnTpsGapByAgent.set(agentId, {
+    turnId,
+    endedAt,
+    ...(incomingProvisional ? { unanswered: true as const } : {}),
+  });
   pruneTurnTpsGaps();
   writeTurnTpsGaps();
   publishTurnTpsGapChange(agentId);
 }
 
 /**
- * A turn is starting in this conversation: a marker that named this same turn was premature
- * (the turn was only being started when the page was scanned), so it is withdrawn and the
- * reading shows again. A marker with no turn id that came from an offline page scan is also
- * withdrawn when any new turn starts; the turn's own end decides whether it has a reading.
+ * A turn is starting in this conversation: only a provisional marker (`unanswered`) can be
+ * withdrawn, because the page only saw user messages when it was written. The condition is
+ * the same as before: a marker naming this turn, or an untagged `end:` marker for any new
+ * turn. A definite marker is kept until a reading clears it: a late duplicate start event
+ * for a turn that already ended, or any other new turn starting, must not bring an older
+ * reading back.
  */
 export function withdrawTurnTpsMissingOnStart(agentId: string, turnId: string | null): void {
   loadTurnTpsGap();
   const existing = turnTpsGapByAgent.get(agentId);
   if (!existing) return;
+  if (existing.unanswered !== true) return;
   const sameTurn = !!turnId && existing.turnId === turnId;
-  const offlineEnded = existing.source === "offline" && existing.turnId.startsWith("end:");
+  const offlineEnded = existing.turnId.startsWith("end:");
   if (!sameTurn && !offlineEnded) return;
   turnTpsGapByAgent.delete(agentId);
   writeTurnTpsGaps();
@@ -933,21 +984,26 @@ export interface LatestTurnTps extends TurnTps {
   at: number;
 }
 
+function newestTurnTps(agentId: string): LatestTurnTps | null {
+  loadTurnTps();
+  const readings = turnTpsByAgent.get(agentId);
+  let best: LatestTurnTps | null = null;
+  if (readings) {
+    for (const [at, tps] of readings) {
+      if (!best || at > best.at) best = { at, tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond };
+    }
+  }
+  return best;
+}
+
 /**
  * Newest turn reading for one conversation: the composer pill's "last turn" line and any
  * other per-agent surface read this same table. Returns a stable object while the reading
  * is unchanged, so `useSyncExternalStore` does not rerender forever.
  */
 export function latestTurnTps(agentId: string): LatestTurnTps | null {
-  let best: LatestTurnTps | null = null;
-  loadTurnTps();
+  let best = newestTurnTps(agentId);
   loadTurnTpsGap();
-  const readings = turnTpsByAgent.get(agentId);
-  if (readings) {
-    for (const [at, tps] of readings) {
-      if (!best || at > best.at) best = { at, tokens: tps.tokens, tokensPerSecond: tps.tokensPerSecond };
-    }
-  }
   // A newer turn ended without a reading: the newest saved reading is an earlier turn's
   // and must not be shown as the last turn. The marker sits at that turn's end instant,
   // which is never earlier than its own reply row, so a reading from a newer turn (row
@@ -961,6 +1017,19 @@ export function latestTurnTps(agentId: string): LatestTurnTps | null {
     return null;
   }
   latestTpsSnapshots.set(agentId, best);
+  return best;
+}
+
+/**
+ * The reading an offline page scan measures against. A provisional marker (`unanswered`)
+ * is ignored here so a later scan can still find the reply row it points past and upgrade
+ * it to a definite marker; the display (`latestTurnTps`) keeps hiding behind either kind.
+ */
+export function latestTurnTpsForScan(agentId: string): LatestTurnTps | null {
+  loadTurnTpsGap();
+  const best = newestTurnTps(agentId);
+  const gap = turnTpsGapByAgent.get(agentId);
+  if (best && gap && gap.unanswered !== true && best.at <= gap.endedAt) return null;
   return best;
 }
 
