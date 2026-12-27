@@ -175,3 +175,378 @@ test("the detail cache keeps at most 120 days and re-reads the evicted day", asy
   assert.equal(dayCalls, afterAll + 1, "the oldest day was evicted and read again");
   feed.stop();
 });
+
+const feedFlush = async () => { for (let step = 0; step < 10; step += 1) await settle(); };
+
+function feedDaysWith(entries, extras = {}) {
+  return { ...feedDays(entries), ...extras };
+}
+
+function feedDayResult(rows, extras = {}) {
+  return { rows, counted: [], directoryPartial: false, fromCache: 0, ...extras };
+}
+
+function feedAgent(id, title, lastAt) {
+  return {
+    id, title, updatedAt: new Date(lastAt).toISOString(),
+    lastUserMessageAt: new Date(lastAt).toISOString(), labels: {},
+  };
+}
+
+function feedTimeline(text, time, seq) {
+  return { timestamp: new Date(time).toISOString(), seqStart: seq, item: { type: "user_message", text } };
+}
+
+function feedAgents(directory, histories) {
+  return {
+    async list() {
+      return { entries: directory().map(entry => ({ agent: entry })), pageInfo: { hasMore: false, nextCursor: null } };
+    },
+    ref(id) {
+      return { timeline: { async refetch() {
+        const history = histories.get(id);
+        const entries = typeof history === "function" ? await history() : history;
+        return { entries: entries ?? [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null };
+      } } };
+    },
+  };
+}
+
+function feedRanking(snapshot, day, month) {
+  const extras = [];
+  for (const [date, perConversation] of Object.entries(snapshot.extraConversations)) {
+    if (date !== day) continue;
+    for (const [agentId, extra] of Object.entries(perConversation)) {
+      extras.push({ agentId, title: extra.title, count: extra.count, lastAt: extra.lastAt });
+    }
+  }
+  return calendar.mergeConversationMonths(snapshot.conversationMonths[month] ?? [], extras);
+}
+
+test("reopening the screen starts a new generation and re-reads a moved same-count day", async () => {
+  const day = "2026-03-14";
+  const today = "2026-03-15";
+  const oldBase = new Date(2026, 2, 14, 10).getTime();
+  const newBase = new Date(2026, 2, 14, 11).getTime();
+  let moved = false;
+  let dayCalls = 0;
+  const histories = new Map([
+    ["a", [
+      feedTimeline("old alpha one", oldBase, 1),
+      feedTimeline("old alpha two", oldBase + 1000, 2),
+      feedTimeline("old alpha three", oldBase + 2000, 3),
+    ]],
+  ]);
+  const directory = () => (moved
+    ? [feedAgent("b", "Beta conversation", newBase + 2000)]
+    : [feedAgent("a", "Alpha conversation", oldBase + 2000)]);
+  const monthEntries = () => (moved
+    ? [{ month: "2026-03", agentId: "b", title: "Beta conversation", count: 3, lastAt: newBase + 2000 }]
+    : [{ month: "2026-03", agentId: "a", title: "Alpha conversation", count: 3, lastAt: oldBase + 2000 }]);
+  const history = {
+    available: true,
+    timeZone: "UTC",
+    days: async () => ({
+      status: "ready",
+      snapshot: feedDaysWith({ [today]: 1, [day]: 3 }, {
+        slowConversationIds: moved ? [] : ["a"],
+        conversationMonths: monthEntries(),
+      }),
+    }),
+    day: async input => {
+      if (input !== day) return { status: "ready", snapshot: feedDayResult([]) };
+      dayCalls += 1;
+      if (!moved) return { status: "ready", snapshot: feedDayResult([]) };
+      return {
+        status: "ready",
+        snapshot: feedDayResult([
+          { agentId: "b", at: newBase, text: "new beta one" },
+          { agentId: "b", at: newBase + 1000, text: "new beta two" },
+          { agentId: "b", at: newBase + 2000, text: "new beta three" },
+        ]),
+      };
+    },
+  };
+  const feed = feedModule.createMyMessagesCalendarFeed(() => new Date(2026, 2, 15, 12).getTime());
+  const snapshots = [];
+  const mountIt = () => feed.mount({
+    hostId: "host", agents: feedAgents(directory, histories), history,
+    publish: state => snapshots.push(state),
+  });
+
+  const first = mountIt();
+  await first.ready;
+  first.select(day);
+  await feedFlush();
+  let snap = snapshots.at(-1);
+  assert.deepEqual(snap.detail.rows.map(row => row.text), ["old alpha three", "old alpha two", "old alpha one"]);
+  assert.equal(snap.extraDays[day], 3);
+  assert.equal(feedModule.displayedDayCount(snap.days, snap.extraDays, day), 6);
+  first.stop();
+
+  moved = true;
+  dayCalls = 0;
+  const second = mountIt();
+  await second.ready;
+  snap = snapshots.at(-1);
+  assert.equal(snap.extraDays[day], undefined, "old generation extras are gone before the day is read again");
+  assert.equal(feedModule.displayedDayCount(snap.days, snap.extraDays, day), 3, "the cell uses the host count");
+  second.select(day);
+  await feedFlush();
+  snap = snapshots.at(-1);
+  assert.deepEqual(snap.detail.rows.map(row => row.text), ["new beta three", "new beta two", "new beta one"]);
+  assert.deepEqual(snap.detail.rows.map(row => row.agentId), ["b", "b", "b"]);
+  assert.equal(snap.extraDays[day], undefined);
+  assert.equal(feedModule.displayedDayCount(snap.days, snap.extraDays, day), 3);
+  assert.deepEqual(feedRanking(snap, day, "2026-03").map(entry => [entry.agentId, entry.count]), [["b", 3]]);
+  feed.stop();
+});
+
+test("refresh starts a new generation: unread days drop old extras and the day is read once per generation", async () => {
+  const day = "2026-03-14";
+  const today = "2026-03-15";
+  const oldBase = new Date(2026, 2, 14, 10).getTime();
+  const newBase = new Date(2026, 2, 14, 11).getTime();
+  let moved = false;
+  let dayCalls = 0;
+  const histories = new Map([
+    ["a", [
+      feedTimeline("old alpha one", oldBase, 1),
+      feedTimeline("old alpha two", oldBase + 1000, 2),
+      feedTimeline("old alpha three", oldBase + 2000, 3),
+    ]],
+  ]);
+  const directory = () => (moved
+    ? [feedAgent("b", "Beta conversation", newBase + 2000)]
+    : [feedAgent("a", "Alpha conversation", oldBase + 2000)]);
+  const monthEntries = () => (moved
+    ? [{ month: "2026-03", agentId: "b", title: "Beta conversation", count: 3, lastAt: newBase + 2000 }]
+    : [{ month: "2026-03", agentId: "a", title: "Alpha conversation", count: 3, lastAt: oldBase + 2000 }]);
+  const history = {
+    available: true,
+    timeZone: "UTC",
+    days: async () => ({
+      status: "ready",
+      snapshot: feedDaysWith({ [today]: 1, [day]: 3 }, {
+        slowConversationIds: moved ? [] : ["a"],
+        conversationMonths: monthEntries(),
+      }),
+    }),
+    day: async input => {
+      if (input !== day) return { status: "ready", snapshot: feedDayResult([]) };
+      dayCalls += 1;
+      if (!moved) return { status: "ready", snapshot: feedDayResult([]) };
+      return {
+        status: "ready",
+        snapshot: feedDayResult([
+          { agentId: "b", at: newBase, text: "new beta one" },
+          { agentId: "b", at: newBase + 1000, text: "new beta two" },
+          { agentId: "b", at: newBase + 2000, text: "new beta three" },
+        ]),
+      };
+    },
+  };
+  const feed = feedModule.createMyMessagesCalendarFeed(() => new Date(2026, 2, 15, 12).getTime());
+  const snapshots = [];
+  const session = feed.mount({
+    hostId: "host", agents: feedAgents(directory, histories), history,
+    publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  session.select(day);
+  await feedFlush();
+  let snap = snapshots.at(-1);
+  assert.equal(snap.extraDays[day], 3);
+  assert.equal(feedModule.displayedDayCount(snap.days, snap.extraDays, day), 6);
+  session.select(today);
+  await feedFlush();
+
+  moved = true;
+  const callsBeforeRefresh = dayCalls;
+  session.refresh();
+  await feedFlush();
+  snap = snapshots.at(-1);
+  assert.equal(dayCalls, callsBeforeRefresh, "refresh reads only the selected day");
+  assert.equal(snap.extraDays[day], undefined, "the unread day drops the old generation's extras");
+  assert.equal(feedModule.displayedDayCount(snap.days, snap.extraDays, day), 3);
+
+  session.select(day);
+  await feedFlush();
+  snap = snapshots.at(-1);
+  assert.equal(dayCalls, callsBeforeRefresh + 1);
+  assert.deepEqual(snap.detail.rows.map(row => row.text), ["new beta three", "new beta two", "new beta one"]);
+  assert.equal(snap.extraDays[day], undefined);
+  assert.equal(feedModule.displayedDayCount(snap.days, snap.extraDays, day), 3);
+  assert.deepEqual(feedRanking(snap, day, "2026-03").map(entry => [entry.agentId, entry.count]), [["b", 3]]);
+
+  session.select(today);
+  await feedFlush();
+  session.select(day);
+  await feedFlush();
+  assert.equal(dayCalls, callsBeforeRefresh + 1, "going back to the day inside one generation uses the record");
+  feed.stop();
+});
+
+test("a same-count day with only its text changed shows the new text after reopening", async () => {
+  const day = "2026-03-14";
+  const today = "2026-03-15";
+  const at = new Date(2026, 2, 14, 10).getTime();
+  let body = "first body";
+  let dayCalls = 0;
+  const history = {
+    available: true,
+    timeZone: "UTC",
+    days: async () => ({ status: "ready", snapshot: feedDaysWith({ [today]: 1, [day]: 1 }) }),
+    day: async input => {
+      if (input !== day) return { status: "ready", snapshot: feedDayResult([]) };
+      dayCalls += 1;
+      return { status: "ready", snapshot: feedDayResult([{ agentId: "f", at, text: body }]) };
+    },
+  };
+  const directory = () => [feedAgent("f", "Fast conversation", at)];
+  const feed = feedModule.createMyMessagesCalendarFeed(() => new Date(2026, 2, 15, 12).getTime());
+  const snapshots = [];
+  const mountIt = () => feed.mount({
+    hostId: "host", agents: feedAgents(directory, new Map()), history,
+    publish: state => snapshots.push(state),
+  });
+
+  const first = mountIt();
+  await first.ready;
+  first.select(day);
+  await feedFlush();
+  assert.deepEqual(snapshots.at(-1).detail.rows.map(row => row.text), ["first body"]);
+  first.select(today);
+  await feedFlush();
+  first.select(day);
+  await feedFlush();
+  assert.equal(dayCalls, 1, "one generation reads a day once");
+  assert.deepEqual(snapshots.at(-1).detail.rows.map(row => row.text), ["first body"]);
+  first.stop();
+
+  body = "second body";
+  const second = mountIt();
+  await second.ready;
+  second.select(day);
+  await feedFlush();
+  const snap = snapshots.at(-1);
+  assert.equal(dayCalls, 2, "the new generation reads the day again");
+  assert.deepEqual(snap.detail.rows.map(row => row.text), ["second body"]);
+  feed.stop();
+});
+
+test("a stale day read settling after refresh never marks the new generation", async () => {
+  const today = "2026-03-15";
+  const staleDay = "2026-03-14";
+  let releaseStale;
+  const staleGate = new Promise(resolve => { releaseStale = resolve; });
+  let staleAsked = false;
+  let daysRound = 0;
+  const history = {
+    available: true,
+    timeZone: "UTC",
+    days: async () => {
+      daysRound += 1;
+      return {
+        status: "ready",
+        snapshot: feedDaysWith({ [today]: 1, [staleDay]: 2 }, {
+          skippedDatabases: daysRound === 1 ? ["old-db"] : ["new-db"],
+        }),
+      };
+    },
+    day: async input => {
+      if (input === staleDay && !staleAsked) {
+        staleAsked = true;
+        return staleGate;
+      }
+      return { status: "ready", snapshot: feedDayResult([]) };
+    },
+  };
+  const directory = () => [feedAgent("f", "Fast conversation", new Date(2026, 2, 14, 10).getTime())];
+  const feed = feedModule.createMyMessagesCalendarFeed(() => new Date(2026, 2, 15, 12).getTime());
+  const snapshots = [];
+  const session = feed.mount({
+    hostId: "host", agents: feedAgents(directory, new Map()), history,
+    publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  session.select(staleDay);
+  await feedFlush();
+  session.select(today);
+  await feedFlush();
+  session.refresh();
+  await feedFlush();
+  let snap = snapshots.at(-1);
+  assert.deepEqual(snap.notices.skippedDatabases, ["new-db"]);
+
+  releaseStale({ status: "error" });
+  await feedFlush();
+  snap = snapshots.at(-1);
+  assert.equal(snap.uncertainDays[staleDay], undefined, "the stale failure does not mark the day");
+  assert.deepEqual(snap.notices.skippedDatabases, ["new-db"]);
+  assert.equal(snap.detail.day, today);
+  assert.equal(snap.extraDays[staleDay], undefined);
+  feed.stop();
+});
+
+test("a stale directory failure arriving after refresh cannot restore old notices", async () => {
+  const today = "2026-03-15";
+  const staleDay = "2026-03-14";
+  let rejectDirectory;
+  let directoryAsked = false;
+  let daysRound = 0;
+  const directoryGate = new Promise((_, reject) => { rejectDirectory = reject; });
+  const agents = {
+    async list() {
+      if (!directoryAsked) {
+        directoryAsked = true;
+        return directoryGate;
+      }
+      return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+    },
+    ref() {
+      return { timeline: { async refetch() {
+        return { entries: [], hasOlder: false, error: null, gap: false, staleCursor: false, startCursor: null };
+      } } };
+    },
+  };
+  const history = {
+    available: true,
+    timeZone: "UTC",
+    days: async () => {
+      daysRound += 1;
+      return {
+        status: "ready",
+        snapshot: feedDaysWith({ [today]: 1, [staleDay]: 2 }, {
+          skippedDatabases: daysRound === 1 ? ["old-db"] : ["new-db"],
+        }),
+      };
+    },
+    day: async input => (input === staleDay
+      ? { status: "ready", snapshot: feedDayResult([{ agentId: "f", at: new Date(2026, 2, 14, 10).getTime(), text: "row" }]) }
+      : { status: "ready", snapshot: feedDayResult([]) }),
+  };
+  const feed = feedModule.createMyMessagesCalendarFeed(() => new Date(2026, 2, 15, 12).getTime());
+  const snapshots = [];
+  const session = feed.mount({
+    hostId: "host", agents, history,
+    publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  session.select(staleDay);
+  await feedFlush();
+  assert.equal(directoryAsked, true);
+  session.select(today);
+  await feedFlush();
+  session.refresh();
+  await feedFlush();
+  assert.deepEqual(snapshots.at(-1).notices.skippedDatabases, ["new-db"]);
+
+  rejectDirectory(new Error("the old directory read failed"));
+  await feedFlush();
+  const snap = snapshots.at(-1);
+  assert.deepEqual(snap.notices.skippedDatabases, ["new-db"], "the stale failure cannot restore old notices");
+  assert.equal(snap.uncertainDays[staleDay], undefined);
+  assert.equal(snap.extraDays[staleDay], undefined);
+  feed.stop();
+});

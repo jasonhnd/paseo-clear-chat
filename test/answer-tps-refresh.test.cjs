@@ -13,6 +13,7 @@ const BASE = Date.parse("2026-12-20T12:00:00.000Z");
 const iso = ms => new Date(BASE + ms).toISOString();
 const STORAGE_KEY = "paseo/clear-chat/turn-tps/v2";
 const LEGACY_STORAGE_KEY = "paseo/clear-chat/turn-tps/v1";
+const GAP_STORAGE_KEY = "paseo/clear-chat/turn-tps-missing/v1";
 const byId = (h, tree, id) => h.nodes(tree, node => node.props.testID === id)[0];
 
 async function settle() {
@@ -47,6 +48,7 @@ const readCall = (atMs, turnId) => entry("tool_call", { detail: { type: "read", 
 const reply = (atMs, turnId) => entry("assistant_message", { text: one }, atMs, turnId);
 
 async function fixture(t, options = {}) {
+  const agentId = options.agentId ?? "a";
   const h = createToolHarness("web", {
     globals: options.globals,
     presentationHost: { rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true, answerDrafts: {} } }) },
@@ -55,8 +57,11 @@ async function fixture(t, options = {}) {
   const feed = h.load("client/answer-feed.ts");
   const contexts = h.load("client/answer-context.ts");
   const state = {
+    provider: options.provider ?? "mock",
+    status: options.status ?? "idle",
+    nextTurnPending: options.nextTurnPending ?? false,
     outputTokens: options.outputTokens ?? null,
-    activeTurn: null,
+    activeTurn: options.activeTurn ?? null,
     recent: options.recent ?? [user("Go", 100, "t0")],
     subscribeCount: 0,
   };
@@ -65,8 +70,13 @@ async function fixture(t, options = {}) {
     async refresh() {
       return {
         agent: {
-          id: "a",
-          activeTurn: state.activeTurn ? { turnId: state.activeTurn, startedAt: iso(0) } : null,
+          id: agentId,
+          provider: state.provider,
+          status: state.status,
+          ...(state.nextTurnPending ? { nextTurnPending: true } : {}),
+          activeTurn: state.activeTurn
+            ? { turnId: state.activeTurn, startedAt: "startedAt" in options ? options.startedAt : iso(0) }
+            : null,
           ...(state.outputTokens === null ? {} : { lastUsage: { outputTokens: state.outputTokens } }),
         },
       };
@@ -74,7 +84,7 @@ async function fixture(t, options = {}) {
     timeline: {
       async refetch() {
         return {
-          requestId: "r", agentId: "a", agent: null, direction: "tail", projection: "projected",
+          requestId: "r", agentId, agent: null, direction: "tail", projection: "projected",
           epoch: "e1", reset: false, staleCursor: false, gap: false,
           window: { minSeq: 0, maxSeq: 1000, nextSeq: 1001 }, startCursor: null, endCursor: { epoch: "e1", seq: 1000 },
           hasOlder: false, hasNewer: false, entries: state.recent, error: null,
@@ -91,29 +101,57 @@ async function fixture(t, options = {}) {
       },
     },
   };
+  const client = { agents: { ref: () => handle } };
   const watched = feed.startAnswerFeed({
-    serverId: "srv", agentId: "a", client: { agents: { ref: () => handle } },
+    serverId: "srv", agentId, client,
     history: options.history ?? "full",
+    ...(options.rpc ? { rpc: options.rpc } : {}),
   });
   t.after(() => watched.stop());
+  let second = null;
+  if (options.secondFeed) {
+    second = feed.startAnswerFeed({
+      serverId: "srv", agentId, client,
+      history: options.secondFeed,
+      ...(options.rpc ? { rpc: options.rpc } : {}),
+    });
+    t.after(() => second.stop());
+  }
   await watched.ready;
+  if (second) await second.ready;
   await settle();
+  const extraFeeds = [];
+  t.after(() => { for (const extra of extraFeeds) extra.stop(); });
+  const startAnother = (history = "tail", rpc = options.rpc) => {
+    const extra = feed.startAnswerFeed({
+      serverId: "srv", agentId, client, history,
+      ...(rpc ? { rpc } : {}),
+    });
+    extraFeeds.push(extra);
+    return extra;
+  };
   const emit = (event, atMs) => {
     for (const handler of [...subscribers]) {
-      handler({ agentId: "a", event, ...(atMs === undefined ? {} : { timestamp: iso(atMs) }) });
+      handler({ agentId, event, ...(atMs === undefined ? {} : { timestamp: iso(atMs) }) });
     }
   };
-  return { h, feed, contexts, state, watched, emit };
+  return { h, feed, contexts, state, watched, emit, agentId, startAnother };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
 }
 
 async function runTurn(agent, opts) {
   const { turnId, startAt, replyAt, outputTokens, usage } = opts;
   if (outputTokens !== undefined) agent.state.outputTokens = outputTokens;
   agent.state.activeTurn = turnId;
-  agent.emit({ type: "turn_started", provider: "mock", turnId }, startAt);
+  agent.emit({ type: "turn_started", provider: agent.state.provider, turnId }, startAt);
   agent.state.activeTurn = null;
   agent.state.recent = [...agent.state.recent, reply(replyAt, turnId)];
-  agent.emit({ type: "turn_completed", provider: "mock", turnId, ...(usage ? { usage } : {}) }, replyAt + 1);
+  agent.emit({ type: "turn_completed", provider: agent.state.provider, turnId, ...(usage ? { usage } : {}) }, replyAt + 1);
   await settle();
 }
 
@@ -374,4 +412,728 @@ test("a visible agent's composer pill item retains one shared tail feed and rele
   h.unmount();
   await settle();
   assert.equal(calls.stopped, 1, "the shared feed stops when the last surface leaves");
+});
+
+// The composer's last-turn line reads the newest saved reading. When the newest turn ends
+// without a reading (failed, canceled, completed with no usable numbers, or a Hermes ledger
+// miss), that line must hide instead of showing an earlier turn's numbers. The earlier
+// reading stays available to the answer card, the per-reply line and the turn panel.
+
+async function endWithoutReading(agent, opts) {
+  const { turnId, startAt, endAt, type } = opts;
+  agent.emit({ type: "turn_started", provider: agent.state.provider, turnId }, startAt);
+  agent.emit({ type, provider: agent.state.provider, turnId }, endAt);
+  await settle();
+}
+
+test("a failed turn hides the previous reading above the composer as soon as it ends", async t => {
+  const agent = await fixture(t);
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2999, tokens: 1600, tokensPerSecond: 800 });
+
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 4000);
+  agent.emit({ type: "turn_failed", provider: "mock", turnId: "t2" }, 5000);
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the line hides at the failure event");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2999), { tokens: 1600, tokensPerSecond: 800 },
+    "the earlier reading stays on the card and panel surfaces");
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+
+  const Pill = agent.h.load("client/components/turn-tps-pill.tsx").TurnTpsPill;
+  const pillProps = {
+    workspaceId: "w1", agentId: "a", openScreen: () => {}, openPopover: () => {},
+    theme: { colors: { foregroundMuted: "#8a8a8a", foreground: "#111111" }, fontSize: { sm: 12, base: 14 } },
+    host: { id: "h", label: "Host" }, layout: { compact: false, platform: "web" },
+  };
+  assert.equal(agent.h.draw({ type: Pill, props: pillProps }), null, "the composer line is not drawn");
+
+  await runTurn(agent, { turnId: "t3", startAt: 8000, replyAt: 9000, outputTokens: 1001, usage: { outputTokens: 1001 } });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 9000, tokens: 1001, tokensPerSecond: 1000 });
+  assert.ok(agent.h.draw({ type: Pill, props: pillProps }), "the line comes back with the next reading");
+});
+
+test("a canceled turn hides the previous reading above the composer as soon as it ends", async t => {
+  const agent = await fixture(t);
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600);
+  await endWithoutReading(agent, { turnId: "t2", startAt: 4000, endAt: 5000, type: "turn_canceled" });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2999), { tokens: 1600, tokensPerSecond: 800 });
+});
+
+test("a completed turn with no usable tokens hides the previous reading only after its read settles", async t => {
+  const agent = await fixture(t);
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600);
+
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 4000);
+  agent.state.activeTurn = null;
+  agent.state.outputTokens = null;
+  agent.state.recent = [...agent.state.recent, reply(6000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2" }, 7000);
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600, "the line does not flicker before the post-end read");
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "completed without a reading hides the old line");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2999), { tokens: 1600, tokensPerSecond: 800 });
+});
+
+test("a Hermes turn whose ledger has no number hides the previous reading only after the RPC answers", async t => {
+  const held = deferred();
+  let waiting = false;
+  const rpc = async (_contract, input) => {
+    if (input.waitTurnId === "t1") return { turns: [{ turnId: "t1", tokens: 1600, durationMs: 2000 }] };
+    if (input.waitTurnId === "t2") { waiting = true; return held.promise; }
+    return { turns: [] };
+  };
+  const agent = await fixture(t, { provider: "hermes-test", rpc });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2999, tokens: 1600, tokensPerSecond: 800 });
+
+  await runTurn(agent, { turnId: "t2", startAt: 5000, replyAt: 5999, outputTokens: 1900, usage: { outputTokens: 1900 } });
+  assert.equal(waiting, true, "the ledger RPC for t2 was requested");
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600, "the line waits for the ledger answer without flashing");
+
+  held.resolve({ turns: [] });
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the ledger answered without a number for t2");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2999), { tokens: 1600, tokensPerSecond: 800 });
+});
+
+test("a failed Hermes ledger RPC hides the previous reading after it rejects", async t => {
+  const rpc = async (_contract, input) => {
+    if (input.waitTurnId === "t1") return { turns: [{ turnId: "t1", tokens: 1600, durationMs: 2000 }] };
+    if (input.waitTurnId === "t2") throw new Error("ledger unavailable");
+    return { turns: [] };
+  };
+  const agent = await fixture(t, { provider: "hermes-test", rpc });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600);
+  await runTurn(agent, { turnId: "t2", startAt: 5000, replyAt: 5999, outputTokens: 1900, usage: { outputTokens: 1900 } });
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+});
+
+test("a late ledger reading for the marked turn withdraws the marker; an earlier turn's reading does not", async t => {
+  let extra = [];
+  const rpc = async (_contract, input) => {
+    if (input.waitTurnId === "t1") return { turns: [{ turnId: "t1", tokens: 1600, durationMs: 2000 }] };
+    if (input.waitTurnId === "t2") return { turns: [] };
+    return { turns: extra };
+  };
+  const agent = await fixture(t, { provider: "hermes-test", rpc });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  await runTurn(agent, { turnId: "t2", startAt: 5000, replyAt: 5999, outputTokens: 1900, usage: { outputTokens: 1900 } });
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "t2 has no ledger number");
+
+  // An earlier turn's reading arriving later does not withdraw t2's marker.
+  extra = [{ turnId: "t1", tokens: 1700, durationMs: 1700 }];
+  agent.emit({ type: "replacement" });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2999), { tokens: 1700, tokensPerSecond: 1000 });
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "an earlier turn's late reading leaves the marker");
+
+  // The ledger later writes t2: its own reading shows and the marker is withdrawn.
+  extra = [{ turnId: "t1", tokens: 1700, durationMs: 1700 }, { turnId: "t2", tokens: 1900, durationMs: 1900 }];
+  agent.emit({ type: "replacement" });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 5999), { tokens: 1900, tokensPerSecond: 1000 });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 5999, tokens: 1900, tokensPerSecond: 1000 });
+});
+
+test("a turn without a reading stays hidden after a reload with the same storage and the next reading shows", async t => {
+  const storage = memoryStorage();
+  const agent = await fixture(t, { globals: { localStorage: storage } });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 4000);
+  agent.emit({ type: "turn_failed", provider: "mock", turnId: "t2" }, 5000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.equal(saved.gaps.length, 1);
+  assert.equal(saved.gaps[0].agentId, "a");
+  assert.equal(saved.gaps[0].turnId, "t2");
+  assert.equal(saved.gaps[0].endedAt, BASE + 5000);
+
+  const reloaded = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2999, "t1")],
+  });
+  assert.equal(reloaded.contexts.latestTurnTps("a"), null, "the marker survives a reload");
+  assert.deepEqual(reloaded.contexts.getTurnTps("a", BASE + 2999), { tokens: 1600, tokensPerSecond: 800 });
+
+  await runTurn(reloaded, { turnId: "t3", startAt: 8000, replyAt: 9000, outputTokens: 1001, usage: { outputTokens: 1001 } });
+  assert.deepEqual(reloaded.contexts.latestTurnTps("a"), { at: BASE + 9000, tokens: 1001, tokensPerSecond: 1000 });
+});
+
+test("switching conversations keeps each conversation's own hidden reading", async t => {
+  const storage = memoryStorage();
+  const a = await fixture(t, { globals: { localStorage: storage } });
+  await runTurn(a, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  await endWithoutReading(a, { turnId: "t2", startAt: 4000, endAt: 5000, type: "turn_canceled" });
+  assert.equal(a.contexts.latestTurnTps("a"), null);
+
+  const b = await fixture(t, { globals: { localStorage: storage }, agentId: "b" });
+  await runTurn(b, { turnId: "b1", startAt: 1000, replyAt: 2999, outputTokens: 700, usage: { outputTokens: 700 } });
+  assert.deepEqual(b.contexts.latestTurnTps("b"), { at: BASE + 2999, tokens: 700, tokensPerSecond: 350 });
+  assert.equal(b.contexts.latestTurnTps("a"), null, "conversation a stays hidden");
+
+  await runTurn(a, { turnId: "t3", startAt: 8000, replyAt: 9000, outputTokens: 1001, usage: { outputTokens: 1001 } });
+  assert.equal(a.contexts.latestTurnTps("a").tokens, 1001);
+  assert.equal(b.contexts.latestTurnTps("b").tokens, 700, "conversation b keeps its own reading");
+});
+
+test("two feeds on one conversation (tail and full) hide the line once without duplicate markers", async t => {
+  const storage = memoryStorage();
+  const agent = await fixture(t, { globals: { localStorage: storage }, history: "tail", secondFeed: "full" });
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600);
+  await endWithoutReading(agent, { turnId: "t2", startAt: 4000, endAt: 5000, type: "turn_failed" });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.equal(saved.gaps.length, 1, "one marker for the conversation");
+});
+
+test("a corrupt marker snapshot is ignored and saved readings keep working", async t => {
+  const raws = [
+    "not json",
+    JSON.stringify({ gaps: [{ agentId: "a", turnId: 5, endedAt: "x" }] }),
+    JSON.stringify({ version: 1, gaps: [null, { agentId: "", turnId: "t", endedAt: 1 }] }),
+  ];
+  for (const raw of raws) {
+    const storage = memoryStorage();
+    storage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 2,
+      readings: [{ agentId: "a", at: BASE + 2999, tokens: 1600, tokensPerSecond: 800 }],
+    }));
+    storage.setItem(GAP_STORAGE_KEY, raw);
+    const agent = await fixture(t, {
+      globals: { localStorage: storage },
+      recent: [user("Go", 100, "t0"), reply(2999, "t1")],
+    });
+    assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2999, tokens: 1600, tokensPerSecond: 800 });
+  }
+});
+
+// A turn that already has a reading is never marked as having none: the two subscriptions
+// for one conversation judge independently, and one of them may lack its own start or get
+// a failed ledger answer for the same turn.
+
+test("two feeds on one conversation: a reading attached by one is not marked missing by the other", async t => {
+  const agent = await fixture(t, { startedAt: null, history: "tail" });
+  agent.state.activeTurn = "t2";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 4000);
+  await settle();
+  // The second feed attaches mid-turn: its snapshot has no usable start.
+  const second = agent.startAnother("full");
+  await second.ready;
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.outputTokens = null;
+  agent.state.recent = [...agent.state.recent, reply(23000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: { outputTokens: 900 } }, 24000);
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 23000), { tokens: 900, tokensPerSecond: 45 });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 23000, tokens: 900, tokensPerSecond: 45 },
+    "the second feed's missing start must not hide the reading");
+});
+
+test("two Hermes feeds: a failed ledger RPC in one does not mark the turn the other read", async t => {
+  const goodRpc = async (_contract, input) => ({
+    turns: input.waitTurnId === "t2" ? [{ turnId: "t2", tokens: 1600, durationMs: 2000 }] : [],
+  });
+  const badRpc = async (_contract, input) => {
+    if (input.waitTurnId === "t2") {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      throw new Error("ledger unavailable");
+    }
+    return { turns: [] };
+  };
+  const agent = await fixture(t, { provider: "hermes-test", rpc: goodRpc });
+  const second = agent.startAnother("full", badRpc);
+  await second.ready;
+  await settle();
+  agent.state.recent = [...agent.state.recent, reply(5999, "t2")];
+  agent.state.activeTurn = null;
+  agent.emit({ type: "turn_started", provider: "hermes-test", turnId: "t2" }, 5000);
+  agent.emit({ type: "turn_completed", provider: "hermes-test", turnId: "t2", usage: { outputTokens: 1600 } }, 6000);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 5999), { tokens: 1600, tokensPerSecond: 800 });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 5999, tokens: 1600, tokensPerSecond: 800 },
+    "the failed ledger answer must not hide the reading");
+});
+
+// A completed turn whose post-end read is still pending when the next turn starts must still
+// leave its marker behind.
+
+test("a completed turn with no usage followed immediately by the next turn hides the earlier line", async t => {
+  const agent = await fixture(t);
+  await runTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2999, outputTokens: 1600, usage: { outputTokens: 1600 } });
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600);
+
+  agent.state.outputTokens = null;
+  agent.state.recent = [...agent.state.recent, reply(5999, "t2")];
+  agent.state.activeTurn = null;
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 4000);
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2" }, 6000);
+  // The next turn starts before t2's post-end read could consume its pending end.
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t3" }, 7000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the completed turn without a reading hides the earlier line");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2999), { tokens: 1600, tokensPerSecond: 800 });
+});
+
+// Turns that ended while the user was looking at another conversation leave no end event.
+// The reopened page carries the last reading's own reply row and a newer turn after it.
+
+function seedReading(storage) {
+  storage.setItem(STORAGE_KEY, JSON.stringify({
+    version: 2,
+    readings: [{ agentId: "a", at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 }],
+  }));
+}
+
+test("a turn that failed while the conversation was closed hides the last reading when it reopens", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 100, "t0"), reply(2000, "t1"),
+      user("Next", 5000, "t2"),
+      entry("assistant_message", { text: "[System Error] failed" }, 6000, "t2"),
+    ],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("a turn that finished with no reading while the conversation was closed hides the last reading", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 100, "t0"), reply(2000, "t1"),
+      user("Next", 5000, "t2"), reply(6000, "t2"),
+    ],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("rewritten page times leave the last reading untouched", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 90000, "t0"), reply(91000, "t1"),
+      user("Next", 92000, "t2"), reply(93000, "t2"),
+    ],
+  });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("tool rows, plugin rows and system envelopes after the reading row do not start a newer turn", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const recent = [
+    user("Go", 100, "t1"), reply(2000, "t1"),
+    entry("tool_call", { detail: { type: "read", filePath: "src/a.ts" } }, 2500, "t1"),
+    entry("plugin", { id: "x", pluginId: "clear-chat", kind: "turn-tps", version: 1, data: {} }, 2600),
+    user("<system-notice>ping</system-notice>", 2700, "t2"),
+    entry("assistant_message", { text: "[System Error] failed" }, 2800, "t2"),
+  ];
+  const agent = await fixture(t, { globals: { localStorage: storage }, recent });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("Hermes: a newer turn whose ledger number arrives on reopening shows that number", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async (_contract, input) => ({
+    turns: input.waitTurnId ? [] : [{ turnId: "t2", tokens: 1900, durationMs: 1900 }],
+  });
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 6000, tokens: 1900, tokensPerSecond: 1000 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("Hermes: a newer turn the ledger has no number for hides the last reading after the backfill", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async () => ({ turns: [] });
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("Hermes: a failed backfill RPC does not mark a newer turn from the page scan", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async () => { throw new Error("ledger unavailable"); };
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+// A running or queued turn that has no active turn yet must not be taken for a finished
+// turn; only a truly idle snapshot lets the offline page scan hide the previous reading.
+
+test("a running, initializing or queued snapshot with no active turn does not hide the last reading", async t => {
+  const cases = [
+    { name: "running", status: "running", nextTurnPending: false },
+    { name: "initializing", status: "initializing", nextTurnPending: false },
+    { name: "queued", status: "idle", nextTurnPending: true },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async t2 => {
+      const storage = memoryStorage();
+      seedReading(storage);
+      const agent = await fixture(t2, {
+        globals: { localStorage: storage },
+        status: scenario.status,
+        nextTurnPending: scenario.nextTurnPending,
+        recent: [user("Go", 100, "t0"), reply(2000, "t1"), user("Next", 5000, "t2")],
+      });
+      assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+      assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+    });
+  }
+});
+
+test("an error status still lets the idle page scan hide a turn that ended without a reading", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    status: "error",
+    recent: [user("Go", 100, "t0"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+});
+
+test("a marker made from a stale idle snapshot is withdrawn when that turn starts", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2000, "t1")],
+  });
+  agent.state.recent = [...agent.state.recent, user("Next", 5000, "t2")];
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } }, 5000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the idle page scan marked the just-sent turn");
+
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 5100);
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 },
+    "the marker is withdrawn once the turn is seen running");
+
+  agent.emit({ type: "turn_failed", provider: "mock", turnId: "t2" }, 6000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the real end marks the turn again");
+});
+
+test("a marker is withdrawn when a later snapshot names that turn as active", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2000, "t1"), user("Next", 5000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  agent.state.activeTurn = "t2";
+  agent.state.activeTurnStartedAt = iso(4000);
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "more" } }, 5200);
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+});
+
+test("a later reply with the same known turn id as the reading row is not a newer turn", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), reply(3000, "t1")],
+  });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("an untagged offline marker is withdrawn when a new turn starts", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      entry("user_message", { text: "Go" }, 100),
+      entry("assistant_message", { text: one }, 2000),
+      entry("assistant_message", { text: one }, 3000),
+    ],
+  });
+  // Both reading row and later row have no turn id: a later reply alone is not a new turn.
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+
+  // A human user message after the reading row does start a newer untagged turn.
+  agent.state.recent = [...agent.state.recent, entry("user_message", { text: "Next" }, 4000)];
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } }, 4000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: `end:${BASE + 4000}`, endedAt: BASE + 4000, unanswered: true }]);
+
+  agent.state.activeTurn = "t9";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t9" }, 4100);
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+});
+
+test("a later reply without a turn id still starts a newer turn after a tagged reading row", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 100, "t1"), reply(2000, "t1"),
+      entry("assistant_message", { text: one }, 3000),
+    ],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: `end:${BASE + 3000}`, endedAt: BASE + 3000 }]);
+});
+
+test("Hermes: an answered backfill that arrives before the page scan still marks a missing newer turn", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async () => ({ turns: [] });
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1")],
+  });
+  agent.state.recent = [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")];
+  agent.emit({ type: "subscription_restored" });
+  await settle();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("Hermes: a page scan that arrives before the backfill waits for it and then marks a missing newer turn", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const held = deferred();
+  let backfills = 0;
+  const rpc = async (_contract, input) => {
+    if (input.waitTurnId) return { turns: [] };
+    backfills += 1;
+    if (backfills === 1) return { turns: [] };
+    return held.promise;
+  };
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1")],
+  });
+  agent.state.recent = [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")];
+  agent.emit({ type: "subscription_restored" });
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 },
+    "the line waits for the backfill answer");
+  held.resolve({ turns: [] });
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("Hermes: a backfill that fills the newer turn shows its reading", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async (_contract, input) => ({
+    turns: input.waitTurnId ? [] : [{ turnId: "t2", tokens: 1900, durationMs: 1900 }],
+  });
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1")],
+  });
+  agent.state.recent = [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")];
+  agent.emit({ type: "subscription_restored" });
+  await settle();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 6000, tokens: 1900, tokensPerSecond: 1000 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("an answered background turn without a turn id stays hidden across the next turn", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 100, "t1"), reply(2000, "t1"),
+      entry("assistant_message", { text: "background reply" }, 3000),
+    ],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  let saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: `end:${BASE + 3000}`, endedAt: BASE + 3000 }]);
+
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t9" }, 9000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the finished background turn stays hidden");
+  saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: `end:${BASE + 3000}`, endedAt: BASE + 3000 }]);
+
+  await runTurn(agent, { turnId: "t9", startAt: 9000, replyAt: 10000, outputTokens: 1001, usage: { outputTokens: 1001 } });
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 10000, tokens: 1001, tokensPerSecond: 1000 });
+  assert.deepEqual(JSON.parse(storage.getItem(GAP_STORAGE_KEY)).gaps, []);
+});
+
+test("a late duplicate turn_started does not withdraw a failed turn's marker", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1")],
+  });
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 4000);
+  agent.emit({ type: "turn_failed", provider: "mock", turnId: "t2" }, 5000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  let saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 5000 }]);
+
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 6000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the definite marker stays when the same turn starts again");
+  saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 5000 }]);
+});
+
+test("an answered turn's marker stays when a trailing user-only turn starts", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      user("Go", 100, "t1"), reply(2000, "t1"),
+      user("Next", 5000, "t2"), reply(6000, "t2"),
+      user("Later", 7000, "t3"),
+    ],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  let saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }],
+    "the trailing user-only turn does not move the marker");
+
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t3" }, 7100);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("a provisional offline marker upgrades to definite once the page shows that turn's reply", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  storage.setItem(GAP_STORAGE_KEY, JSON.stringify({
+    version: 1, gaps: [{ agentId: "a", turnId: "t2", endedAt: BASE + 5000, unanswered: true }],
+  }));
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  let saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }],
+    "the page scan upgraded the provisional marker to definite");
+
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t9" }, 7000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "a definite marker stays across the next turn");
+  saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("a provisional marker with the same turn and end still upgrades to definite", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  storage.setItem(GAP_STORAGE_KEY, JSON.stringify({
+    version: 1, gaps: [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000, unanswered: true }],
+  }));
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }],
+    "the same turn and end upgrade when only the provisional flag differs");
+});
+
+test("a provisional marker cannot replace a definite marker that still hides a reading", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1"), user("Next", 5000, "t2"), reply(6000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  agent.contexts.noteTurnTpsMissing("a", "t2", BASE + 6000, true);
+  agent.contexts.noteTurnTpsMissing("a", `end:${BASE + 7000}`, BASE + 7000, true);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+test("Hermes: a definite ledger-miss marker stays hidden when a new turn starts", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const rpc = async () => ({ turns: [] });
+  const agent = await fixture(t, {
+    provider: "hermes-test", rpc,
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t1"), reply(2000, "t1")],
+  });
+  agent.emit({ type: "turn_started", provider: "hermes-test", turnId: "t2" }, 4000);
+  agent.state.recent = [...agent.state.recent, user("Next", 5000, "t2"), reply(6000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "hermes-test", turnId: "t2", usage: { outputTokens: 100 } }, 7000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  let saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 7000 }]);
+
+  agent.emit({ type: "turn_started", provider: "hermes-test", turnId: "t3" }, 8000);
+  await settle();
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 7000 }]);
 });

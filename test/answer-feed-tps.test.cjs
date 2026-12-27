@@ -218,3 +218,250 @@ test("whole-turn math: 10,909 tokens over 166.2 s ~= 66 tokens/s, 1,600 over ~3.
   await runTurn(agent, { turnId: "t3", startAt: 200000, replyAt: 203799, outputTokens: 12609 });
   assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 203799), { tokens: 1600, tokensPerSecond: 421 });
 });
+
+// A turn already running when a feed attaches has no `turn_started` event on this page. The
+// refresh snapshot's `activeTurn` carries the same start instant the host put on that event
+// (`startedAt`, possibly null). It is used only for the turn the snapshot names, and only
+// while no live start event for that turn was received.
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function snapshotFixture(t, opts = {}) {
+  const h = createToolHarness("web", {
+    presentationHost: { rpc: async () => ({ status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true, answerDrafts: {} } }) },
+  });
+  t.after(() => { h.unmount(); h.dispose(); });
+  const feed = h.load("client/answer-feed.ts");
+  const contexts = h.load("client/answer-context.ts");
+  const state = {
+    provider: opts.provider ?? "mock",
+    outputTokens: opts.outputTokens ?? null,
+    activeTurn: opts.activeTurn ?? null,
+    activeTurnStartedAt: "activeTurnStartedAt" in opts ? opts.activeTurnStartedAt : iso(0),
+    recent: opts.recent ?? [entry("user_message", "Go", 100, "t0")],
+    subscribeCount: 0,
+    hold: null,
+  };
+  const snapshot = () => ({
+    agent: {
+      id: "a",
+      provider: state.provider,
+      activeTurn: state.activeTurn ? { turnId: state.activeTurn, startedAt: state.activeTurnStartedAt } : null,
+      ...(state.outputTokens === null ? {} : { lastUsage: { outputTokens: state.outputTokens } }),
+    },
+  });
+  const subscribers = [];
+  const handle = {
+    async refresh() {
+      // The host samples the snapshot when the request is made.
+      const sampled = snapshot();
+      if (state.hold) {
+        const held = state.hold;
+        state.hold = null;
+        await held;
+      }
+      return sampled;
+    },
+    timeline: {
+      async refetch() {
+        return {
+          requestId: "r", agentId: "a", agent: null, direction: "tail", projection: "projected",
+          epoch: "e1", reset: false, staleCursor: false, gap: false,
+          window: { minSeq: 0, maxSeq: 1000, nextSeq: 1001 }, startCursor: null, endCursor: { epoch: "e1", seq: 1000 },
+          hasOlder: false, hasNewer: false, entries: state.recent, error: null,
+        };
+      },
+      subscribe(handler) {
+        state.subscribeCount += 1;
+        subscribers.push(handler);
+        const stop = () => {
+          const index = subscribers.indexOf(handler);
+          if (index >= 0) subscribers.splice(index, 1);
+        };
+        return Object.assign(stop, { ready: Promise.resolve(), async release() { stop(); } });
+      },
+    },
+  };
+  const watched = feed.startAnswerFeed({
+    serverId: "srv", agentId: "a", client: { agents: { ref: () => handle } },
+    history: "tail",
+    ...(opts.rpc ? { rpc: opts.rpc } : {}),
+  });
+  t.after(() => watched.stop());
+  if (!opts.holdReady) {
+    await watched.ready;
+    await settle();
+  }
+  const emit = (event, atMs) => {
+    for (const handler of [...subscribers]) {
+      handler({ agentId: "a", event, ...(atMs === undefined ? {} : { timestamp: iso(atMs) }) });
+    }
+  };
+  return { h, feed, contexts, state, watched, emit };
+}
+
+test("a turn already running when the feed attaches uses the snapshot start for its reading", async t => {
+  const agent = await snapshotFixture(t, {
+    activeTurn: "t1", activeTurnStartedAt: iso(1000),
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  // Mounted mid-turn: no turn_started event is delivered; the turn completes 20 s after the
+  // snapshot's start with its own output usage.
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 20000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: { outputTokens: 900 } }, 21000);
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 20000), { tokens: 900, tokensPerSecond: 45 });
+});
+
+test("a snapshot start that is missing, empty, malformed or after the end yields no reading", async t => {
+  const cases = [
+    { name: "missing", startedAt: null },
+    { name: "empty", startedAt: "" },
+    { name: "malformed", startedAt: "not-a-time" },
+    { name: "after the end", startedAt: iso(21001) },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async t2 => {
+      const agent = await snapshotFixture(t2, {
+        activeTurn: "t1", activeTurnStartedAt: scenario.startedAt,
+        recent: [entry("user_message", "Go", 100, "t1")],
+      });
+      agent.state.activeTurn = null;
+      agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 20000, "t1")];
+      agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: { outputTokens: 900 } }, 21000);
+      await settle();
+      assert.equal(agent.contexts.getTurnTps("a", BASE + 20000) ?? null, null);
+      assert.equal(agent.contexts.latestTurnTps("a") ?? null, null);
+    });
+  }
+});
+
+test("a live turn_started event wins over the snapshot start", async t => {
+  const agent = await snapshotFixture(t, { activeTurn: null });
+  agent.state.activeTurn = "t1";
+  agent.state.activeTurnStartedAt = iso(500);
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t1" }, 5000);
+  // A refresh triggered while the turn runs returns a different snapshot start.
+  agent.emit({ type: "timeline", provider: "mock", turnId: "t1", item: { type: "user_message", text: "more" } }, 6000);
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 10000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: { outputTokens: 500 } }, 15000);
+  await settle();
+  // Event start 5000 -> end 15000 = 10 s; 500 tokens -> 50 tokens/s (snapshot 500 would read 34).
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 10000), { tokens: 500, tokensPerSecond: 50 });
+});
+
+test("two consecutive snapshot-started turns keep their own starts", async t => {
+  const agent = await snapshotFixture(t, {
+    activeTurn: "t1", activeTurnStartedAt: iso(1000),
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 20000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: { outputTokens: 900 } }, 21000);
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 20000), { tokens: 900, tokensPerSecond: 45 });
+
+  // The next turn is already running in the next snapshot; no live start event is delivered.
+  agent.state.activeTurn = "t2";
+  agent.state.activeTurnStartedAt = iso(30000);
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Again" } }, 29000);
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 49000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: { outputTokens: 400 } }, 50000);
+  await settle();
+  // Own start 30000 -> end 50000 = 20 s; 400 tokens -> 20 tokens/s (carrying t1's start reads 8).
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 49000), { tokens: 400, tokensPerSecond: 20 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 20000), { tokens: 900, tokensPerSecond: 45 });
+});
+
+test("a refresh that sampled the running turn before it ended may supply its start only for that turn", async t => {
+  const agent = await snapshotFixture(t, {
+    activeTurn: "t1", activeTurnStartedAt: null,
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  agent.state.activeTurnStartedAt = iso(1000);
+  const held = deferred();
+  agent.state.hold = held.promise;
+  agent.emit({ type: "timeline", provider: "mock", turnId: "t1", item: { type: "user_message", text: "more" } }, 5000);
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 20000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: { outputTokens: 900 } }, 21000);
+  await settle();
+  held.resolve();
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 20000), { tokens: 900, tokensPerSecond: 45 });
+});
+
+test("a refresh that sampled another turn may not supply the ended turn's start", async t => {
+  const agent = await snapshotFixture(t, {
+    activeTurn: "t1", activeTurnStartedAt: null,
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  agent.state.activeTurn = "other";
+  agent.state.activeTurnStartedAt = iso(1000);
+  const held = deferred();
+  agent.state.hold = held.promise;
+  agent.emit({ type: "timeline", provider: "mock", turnId: "t1", item: { type: "user_message", text: "more" } }, 5000);
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 20000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: { outputTokens: 900 } }, 21000);
+  await settle();
+  held.resolve();
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 20000) ?? null, null);
+});
+
+test("a reconnect drops the previous turn's snapshot start", async t => {
+  const agent = await snapshotFixture(t, {
+    activeTurn: "t1", activeTurnStartedAt: iso(1000),
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  agent.emit({ type: "error", error: "socket closed" });
+  agent.state.activeTurn = "t2";
+  agent.state.activeTurnStartedAt = null;
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 30000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: { outputTokens: 900 } }, 31000);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 30000) ?? null, null);
+});
+
+test("Hermes readings still come from the ledger and ignore the snapshot start", async t => {
+  const rpc = async (_contract, input) => ({
+    turns: input.waitTurnId === "t1" ? [{ turnId: "t1", tokens: 1600, durationMs: 2000 }] : [],
+  });
+  const agent = await snapshotFixture(t, {
+    provider: "hermes-test", activeTurn: "t1", activeTurnStartedAt: iso(1000), rpc,
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 20000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "hermes-test", turnId: "t1", usage: { outputTokens: 1600 } }, 21000);
+  await settle();
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 20000), { tokens: 1600, tokensPerSecond: 800 });
+});
+
+test("a Hermes turn with no ledger number stays blank despite the snapshot start and usage", async t => {
+  const rpc = async () => ({ turns: [] });
+  const agent = await snapshotFixture(t, {
+    provider: "hermes-test", activeTurn: "t1", activeTurnStartedAt: iso(1000), rpc,
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 20000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "hermes-test", turnId: "t1", usage: { outputTokens: 900 } }, 21000);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 20000) ?? null, null);
+});

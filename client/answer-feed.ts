@@ -2,7 +2,8 @@ import { useCallback, useSyncExternalStore } from "react";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
-import { attachTurnTps, buildCardContexts, clearCardContexts, contextEntryFromTimeline, noteAssistantMessageTimes, publishCardContexts, removeTurnTps } from "./answer-context";
+import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
+import { attachTurnTps, buildCardContexts, clearCardContexts, clearTurnTpsMissing, contextEntryFromTimeline, hasTurnTpsReading, latestTurnTpsForScan, noteAssistantMessageTimes, noteTurnTpsMissing, publishCardContexts, removeTurnTps, withdrawTurnTpsMissingOnStart } from "./answer-context";
 import { computeTurnTps } from "./turn-tps";
 import { reportsCumulativeUsage } from "../shared/turn-tps";
 import { turnLedgerRpc } from "../shared/turn-ledger";
@@ -243,6 +244,122 @@ function latestAssistantEntryAtForTurn(
   return latest;
 }
 
+/** Turn row types a page can hold; plugin rows and other foreign rows never move a turn. */
+const OFFLINE_TURN_ROW_TYPES = new Set(["user_message", "assistant_message", "reasoning", "tool_call", "provider_switch"]);
+/** Rows that answer a turn: an assistant reply, a host error notice, a tool call or reasoning. */
+const OFFLINE_RESPONSE_ROW_TYPES = new Set(["assistant_message", "reasoning", "tool_call"]);
+
+interface OfflineTurnGap {
+  turnId: string | null;
+  endedAt: number;
+  /** True when the newer turn shows only user messages and no response row at all. */
+  unanswered: boolean;
+}
+
+/**
+ * A newer turn after the newest saved reading's reply row. The reply row must still exist
+ * on the page with the same instant (a host replay that rewrote row times gives no proof,
+ * so nothing changes). After that row there must be a user message or an assistant reply
+ * row starting a different turn: plugin rows, system envelopes and host notices do not
+ * count as the first row of a newer turn, and tool or reasoning rows after the reading row
+ * inside its own turn do not start a newer turn. A later row that carries the same known
+ * turn id as the reading row is still that same turn. When neither row carries a turn id,
+ * only a human user message starts a newer turn.
+ *
+ * Rows after that point split into newer turns whenever a human user message follows a turn
+ * that already has a response row. A turn with any response row (assistant reply, host
+ * notice, tool, reasoning) is answered: its last row gives the marker. When the page ends
+ * with a turn that shows only user messages, that turn is not answered yet and never moves
+ * the marker: the marker stays on the answered part. Only a page whose newer turn has no
+ * response row at all is provisional (`unanswered`).
+ */
+function offlineTurnWithoutReading(entries: readonly TimelineEntry[], readingAt: number): OfflineTurnGap | null {
+  const ordered = [...entries].sort((left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp) || left.seqStart - right.seqStart);
+  const turnIdOf = (entry: TimelineEntry): string | null =>
+    typeof entry.turnId === "string" && entry.turnId ? entry.turnId : null;
+  let readingIndex = -1;
+  let readingTurnId: string | null = null;
+  for (let i = 0; i < ordered.length; i += 1) {
+    const item = ordered[i]!.item;
+    if (item.type !== "assistant_message") continue;
+    if (isHostAssistantNotice(item.text)) continue;
+    if (Date.parse(ordered[i]!.timestamp) === readingAt) {
+      readingIndex = i;
+      readingTurnId = turnIdOf(ordered[i]!);
+    }
+  }
+  if (readingIndex < 0) return null;
+  const sameKnownTurn = (entry: TimelineEntry): boolean => {
+    const turnId = turnIdOf(entry);
+    return readingTurnId !== null && turnId !== null && turnId === readingTurnId;
+  };
+  const isNewerUserMessage = (entry: TimelineEntry): boolean => {
+    const item = entry.item;
+    if (item.type !== "user_message") return false;
+    const text = item.text ?? "";
+    if (isEmptyMessageText(text) || isSystemEnvelope(text)) return false;
+    if (sameKnownTurn(entry)) return false;
+    if (readingTurnId === null && turnIdOf(entry) === null) {
+      // No turn id on either row: only a human message proves a newer turn.
+      const message = classifyUserMessage(text);
+      if (message.kind !== "human" || isEmptyMessageText(message.text)) return false;
+    }
+    return true;
+  };
+  const startsNewerTurn = (entry: TimelineEntry): boolean => {
+    const item = entry.item;
+    if (item.type === "user_message") return isNewerUserMessage(entry);
+    if (item.type === "assistant_message") {
+      if (isHostAssistantNotice(item.text)) return false;
+      if (sameKnownTurn(entry)) return false;
+      if (readingTurnId === null && turnIdOf(entry) === null) return false;
+      return true;
+    }
+    return false;
+  };
+  let evidenceIndex = -1;
+  for (let i = readingIndex + 1; i < ordered.length; i += 1) {
+    if (startsNewerTurn(ordered[i]!)) {
+      evidenceIndex = i;
+      break;
+    }
+  }
+  if (evidenceIndex < 0) return null;
+  interface NewerTurnSpan {
+    turnId: string | null;
+    endedAt: number | null;
+    answered: boolean;
+  }
+  const spans: NewerTurnSpan[] = [];
+  let current: NewerTurnSpan = { turnId: null, endedAt: null, answered: false };
+  for (let i = evidenceIndex; i < ordered.length; i += 1) {
+    const entry = ordered[i]!;
+    const item = entry.item;
+    if (!OFFLINE_TURN_ROW_TYPES.has(item.type)) continue;
+    // A newer user message after a turn that already has a response row starts the next
+    // turn; whatever comes after stays out of the answered part.
+    if (current.answered && item.type === "user_message" && isNewerUserMessage(entry)) {
+      spans.push(current);
+      current = { turnId: null, endedAt: null, answered: false };
+    }
+    const at = Date.parse(entry.timestamp);
+    if (Number.isFinite(at) && (current.endedAt === null || at > current.endedAt)) current.endedAt = at;
+    if (typeof entry.turnId === "string" && entry.turnId) current.turnId = entry.turnId;
+    if (OFFLINE_RESPONSE_ROW_TYPES.has(item.type)) current.answered = true;
+  }
+  spans.push(current);
+  let answeredSpan: NewerTurnSpan | null = null;
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    if (spans[i]!.answered && spans[i]!.endedAt !== null) {
+      answeredSpan = spans[i]!;
+      break;
+    }
+  }
+  const span = answeredSpan ?? spans[spans.length - 1] ?? null;
+  if (!span || span.endedAt === null) return null;
+  return { turnId: span.turnId, endedAt: span.endedAt, unanswered: answeredSpan === null };
+}
+
 /**
  * One bounded tail read for a surface that must confirm the newest reply before acting.
  * It follows the feed's page rules and publication, but never subscribes and never retries.
@@ -314,16 +431,31 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // Consecutive failed backfill attempts for one subscription; retried a few times.
   let ledgerBackfillFailures = 0;
   let ledgerBackfillFailureSubscription = -1;
+  // Set once this subscription and data generation got a successful ledger backfill answer;
+  // cleared when the subscription or generation changes. A page scan then settles a Hermes
+  // candidate from the stored ledger results instead of waiting for another answer.
+  let ledgerBackfillAnswered = false;
+  // Turn-end ledger requests still in flight for this subscription: their own answer decides
+  // whether that turn has a reading, so an offline page scan must not mark it meanwhile.
+  const pendingLedgerTurns = new Set<string>();
   let ledgerClaimToken = 0;
   const MAX_LEDGER_BACKFILL_RETRIES = 3;
-  // Wall-clock start of the tracked turn (its `turn_started` timestamp); the whole-turn
-  // average uses the span from here to the terminal event as its denominator.
+  // Wall-clock start of the tracked turn (its `turn_started` timestamp, or the refresh
+  // snapshot's `activeTurn.startedAt` while no live start event was received for it); the
+  // whole-turn average uses the span from here to the terminal event as its denominator.
   let turnStartedAt: number | null = null;
+  // A live `turn_started` event owns the start instant of its turn: a snapshot can fill in
+  // a missing start from a snapshot but must never override the event's timestamp.
+  let turnStartedFromEvent = false;
   // Set when a turn ends and consumed by the first refresh requested after it.
   let pendingTurnEnd: {
     completed: boolean;
     usageTokens: number | null;
     turnDurationMs: number | null;
+    endAt: number | null;
+    // Whether this turn's start instant came from a live `turn_started` event. A snapshot
+    // that arrives after the end may supply a missing start only when no event did.
+    startFromEvent: boolean;
     provider: string | null;
     turnId: string | null;
   } | null = null;
@@ -334,24 +466,115 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   let latestPageTurnId: string | null = null;
   const ledgerResults = new Map<string, { tokens: number; durationMs: number }>();
   const appliedLedger = new Map<string, { at: number; signature: string }>();
+  // A newer turn found on the page while nobody watched this conversation, waiting for the
+  // Hermes ledger answer before deciding whether it has a reading of its own.
+  let pendingOfflineGap: { readingAt: number; turnId: string | null; endedAt: number; unanswered: boolean } | null = null;
   const timestampOf = (message: PaseoAgentTimelineEvent): number | null => {
     const raw = (message as { timestamp?: unknown }).timestamp;
     const at = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
+    return Number.isFinite(at) ? at : null;
+  };
+  // A turn start from a snapshot is only usable when it is a parseable timestamp string;
+  // a missing, empty or malformed value never gets replaced by another instant.
+  const parseTurnStartedAt = (raw: unknown): number | null => {
+    if (typeof raw !== "string" || raw === "") return null;
+    const at = Date.parse(raw);
     return Number.isFinite(at) ? at : null;
   };
   const eventProvider = (event: PaseoAgentTimelineEvent["event"]): string | null => {
     const raw = (event as { provider?: unknown }).provider;
     return typeof raw === "string" && raw ? raw : null;
   };
+  const turnGapKey = (turnId: string | null, endedAt: number): string =>
+    turnId && turnId.length > 0 ? turnId : `end:${endedAt}`;
+  // The composer's last-turn line hides behind a marker keyed by turn id and end instant.
+  // A turn without an event timestamp still gets a marker so an earlier reading cannot show.
+  const noteTurnMissing = (turnId: string | null, endAt: number | null): void => {
+    const endedAt = endAt ?? Date.now();
+    noteTurnTpsMissing(input.agentId, turnGapKey(turnId, endedAt), endedAt);
+  };
+  const clearTurnMissing = (turnId: string | null, evidence: number | null): void => {
+    const endedAt = evidence ?? Date.now();
+    clearTurnTpsMissing(
+      input.agentId,
+      turnGapKey(turnId, endedAt),
+      evidence ?? undefined,
+    );
+  };
+  // A completed non-Hermes turn whose end is dropped before the post-end read consumed it
+  // still has no reading: mark it first (a turn that already has a reading is ignored).
+  const dropPendingTurnEnd = (): void => {
+    const dropped = pendingTurnEnd;
+    pendingTurnEnd = null;
+    if (!dropped || !dropped.completed) return;
+    if (reportsCumulativeUsage(dropped.provider ?? feedProvider)) return;
+    noteTurnMissing(dropped.turnId, dropped.endAt);
+  };
   const resetTurnTps = () => {
     prevOutputTokens = null;
     currentTurnProvider = null;
     turnStartedAt = null;
-    pendingTurnEnd = null;
+    turnStartedFromEvent = false;
+    dropPendingTurnEnd();
+    pendingOfflineGap = null;
+    ledgerBackfillAnswered = false;
+    pendingLedgerTurns.clear();
     latestEntries = [];
     latestPageTurnId = null;
     ledgerResults.clear();
     tpsEndStamp += 1;
+  };
+  // A snapshot may supply the start instant of the tracked turn only while no live
+  // `turn_started` event for that turn has been received, and only for the turn the
+  // snapshot itself names. A snapshot sampled while the turn was running and delivered
+  // after its end can fill the pending end only under the same proof (same turn id, no
+  // event, no start yet); otherwise nothing is shown.
+  const fillTurnStartFromSnapshot = (turnId: string, snapshotStartedAt: number | null): void => {
+    if (snapshotStartedAt === null) return;
+    if (streamingTurnId !== turnId) return;
+    if (!streamingTurnEnded) {
+      if (turnStartedAt === null && !turnStartedFromEvent) turnStartedAt = snapshotStartedAt;
+      return;
+    }
+    if (turnStartedAt !== null || pendingTurnEnd === null) return;
+    if (pendingTurnEnd.turnId !== turnId || pendingTurnEnd.startFromEvent) return;
+    if (pendingTurnEnd.turnDurationMs !== null || pendingTurnEnd.endAt === null) return;
+    pendingTurnEnd.turnDurationMs = pendingTurnEnd.endAt >= snapshotStartedAt
+      ? pendingTurnEnd.endAt - snapshotStartedAt
+      : null;
+  };
+  // A turn that finished while this conversation had no live subscription leaves no end
+  // event: the page must carry the last reading's own reply row and a newer turn after it.
+  // Only a truly idle snapshot qualifies (a running or queued turn with no active turn yet
+  // must not hide the previous reading). Hermes waits for this generation's ledger backfill;
+  // when that answer already arrived, the stored ledger results settle it now.
+  const evaluateOfflineGap = (snapshotIdle: boolean, snapshotProvider: string | null): void => {
+    if (!snapshotIdle) { pendingOfflineGap = null; return; }
+    const latest = latestTurnTpsForScan(input.agentId);
+    if (!latest) { pendingOfflineGap = null; return; }
+    const candidate = offlineTurnWithoutReading(latestEntries, latest.at);
+    if (!candidate) { pendingOfflineGap = null; return; }
+    // A live turn whose ledger answer is still in flight settles through that answer.
+    if (candidate.turnId && pendingLedgerTurns.has(candidate.turnId)) {
+      pendingOfflineGap = null;
+      return;
+    }
+    if (reportsCumulativeUsage(snapshotProvider ?? feedProvider)) {
+      if (ledgerBackfillAnswered) {
+        pendingOfflineGap = null;
+        const latestNow = latestTurnTpsForScan(input.agentId);
+        const filledByTurn = candidate.turnId ? hasTurnTpsReading(input.agentId, candidate.turnId) : false;
+        const filledByNewerReading = latestNow !== null && latestNow.at > latest.at;
+        if (!filledByTurn && !filledByNewerReading) {
+          noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, candidate.unanswered);
+        }
+        return;
+      }
+      pendingOfflineGap = { readingAt: latest.at, turnId: candidate.turnId, endedAt: candidate.endedAt, unanswered: candidate.unanswered };
+      return;
+    }
+    pendingOfflineGap = null;
+    noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, candidate.unanswered);
   };
   let chain: Promise<void> = Promise.resolve();
   let resubscribeAttempt = 0;
@@ -382,15 +605,24 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       if (applied && applied.signature === signature) continue;
       if (applied && applied.at !== replyAt) removeTurnTps(input.agentId, applied.at);
       appliedLedger.set(turnId, { at: replyAt, signature });
-      attachTurnTps(input.agentId, replyAt, reading);
+      attachTurnTps(input.agentId, replyAt, reading, turnId);
+      // A ledger reading can arrive for a turn whose end had already hidden the composer
+      // line; that turn now has a reading, so its marker is withdrawn.
+      clearTurnMissing(turnId, replyAt);
     }
   };
 
   // Detached from the timeline read chain: a slow or failing ledger RPC never delays or
   // blocks the page queue, and a result from a retired subscription never lands.
-  const requestLedgerSync = (waitTurnId: string | null, at: ReadBinding): void => {
+  const requestLedgerSync = (waitTurnId: string | null, at: ReadBinding, turnEndAt: number | null = null): void => {
     const rpc = input.rpc ?? sharedTurnLedgerRpc;
-    if (!rpc || stopped || !bindingIsCurrent(at)) return;
+    if (stopped || !bindingIsCurrent(at)) return;
+    if (!rpc) {
+      // No ledger to ask: a completed Hermes turn cannot get a reading.
+      if (waitTurnId) noteTurnMissing(waitTurnId, turnEndAt);
+      else pendingOfflineGap = null;
+      return;
+    }
     const previousClaim = ledgerBackfillSubscription;
     const claimToken = ++ledgerClaimToken;
     ledgerBackfillSubscription = subscriptionId;
@@ -413,13 +645,20 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       ledgerBackfillFailureSubscription = subscriptionId;
       ledgerBackfillFailures = 0;
     };
+    const ledgerMissed = (): void => {
+      if (waitTurnId) noteTurnMissing(waitTurnId, turnEndAt);
+    };
     try {
+      if (waitTurnId) pendingLedgerTurns.add(waitTurnId);
       const reply = rpc(turnLedgerRpc, waitTurnId ? { agentId: input.agentId, waitTurnId } : { agentId: input.agentId });
       void Promise.resolve(reply).then(result => {
         recordSuccess();
+        if (waitTurnId) pendingLedgerTurns.delete(waitTurnId);
         if (stopped || !bindingIsCurrent(at)) return;
+        // This subscription and data generation now has its ledger answer; a later page scan
+        // can settle a Hermes candidate from the stored results without another request.
+        if (isBackfill) ledgerBackfillAnswered = true;
         const turns = result && Array.isArray(result.turns) ? result.turns : [];
-        let changed = false;
         for (const turn of turns) {
           if (!turn || typeof turn.turnId !== "string" || !turn.turnId) continue;
           if (typeof turn.tokens !== "number" || !Number.isFinite(turn.tokens) || turn.tokens <= 0) continue;
@@ -427,16 +666,44 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
           const existing = ledgerResults.get(turn.turnId);
           if (existing && existing.tokens === turn.tokens && existing.durationMs === turn.durationMs) continue;
           ledgerResults.set(turn.turnId, { tokens: turn.tokens, durationMs: turn.durationMs });
-          changed = true;
         }
-        if (changed) applyLedgerResults(at);
+        applyLedgerResults(at);
+        if (waitTurnId) {
+          const entry = ledgerResults.get(waitTurnId);
+          const hasReading = !!entry
+            && computeTurnTps({ tokens: entry.tokens, turnDurationMs: entry.durationMs }) !== null;
+          // The ledger answered for this turn and has no usable number: hide the earlier
+          // reading. When it has a number, applyLedgerResults attaches it as soon as the
+          // turn's reply row is on the page (and withdraws the marker then).
+          if (!hasReading) ledgerMissed();
+        } else if (pendingOfflineGap) {
+          // The backfill answered: a number for the newer turn (or any newer reading) keeps
+          // the line; an answer without one marks the newer turn as having no reading.
+          const candidate = pendingOfflineGap;
+          pendingOfflineGap = null;
+          const latestNow = latestTurnTpsForScan(input.agentId);
+          const filledByTurn = candidate.turnId ? hasTurnTpsReading(input.agentId, candidate.turnId) : false;
+          const filledByNewerReading = latestNow !== null && latestNow.at > candidate.readingAt;
+          if (!filledByTurn && !filledByNewerReading) {
+            noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, candidate.unanswered);
+          }
+        }
       }).catch(() => {
         recordFailure();
+        if (waitTurnId) pendingLedgerTurns.delete(waitTurnId);
         // A failed ledger read shows no number and must not disturb the timeline feed.
+        if (stopped || !bindingIsCurrent(at)) return;
+        if (waitTurnId) ledgerMissed();
+        else pendingOfflineGap = null;
       });
     } catch {
       recordFailure();
+      if (waitTurnId) pendingLedgerTurns.delete(waitTurnId);
       // A synchronous RPC failure is the same silent miss.
+      if (bindingIsCurrent(at)) {
+        if (waitTurnId) ledgerMissed();
+        else pendingOfflineGap = null;
+      }
     }
   };
   // The first ledger backfill is sent once per subscription, as soon as the provider is
@@ -458,7 +725,11 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     const endStampAtRequest = turnEndStamp;
     const tpsStampAtRequest = tpsEndStamp;
     const refreshed = await handle.refresh();
-    const activeTurnId = refreshed?.agent.activeTurn?.turnId ?? null;
+    const activeTurn = refreshed?.agent.activeTurn ?? null;
+    const activeTurnId = activeTurn?.turnId ?? null;
+    const snapshotStartedAt = parseTurnStartedAt(activeTurn?.startedAt);
+    const snapshotStatus = typeof refreshed?.agent?.status === "string" ? refreshed.agent.status : null;
+    const snapshotNextTurnPending = refreshed?.agent?.nextTurnPending === true;
     const refreshedOutput = refreshed?.agent?.lastUsage?.outputTokens;
     const outputTokens = typeof refreshedOutput === "number" && Number.isFinite(refreshedOutput) ? refreshedOutput : null;
     if (typeof refreshed?.agent?.provider === "string" && refreshed.agent.provider) {
@@ -468,18 +739,34 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     // while this read is in flight then belongs to that turn and can queue its own read.
     // The binding is checked first, so a superseded read cannot adopt the live timeline.
     if (!bindingIsCurrent(at)) return VOID;
+    // A snapshot that names the marked turn proves that turn was running, not finished: the
+    // premature marker is withdrawn and the reading shows again. A stale snapshot that
+    // predates an end/failure event that arrived during this read cannot withdraw anything.
+    if (activeTurnId !== null && startStampAtRequest === turnStartStamp && tpsStampAtRequest === tpsEndStamp) {
+      withdrawTurnTpsMissingOnStart(input.agentId, activeTurnId);
+    }
     if (startStampAtRequest === turnStartStamp) {
       if (activeTurnId !== null && activeTurnId === streamingTurnId && streamingTurnEnded) {
         // A refresh cannot make a turn active again after a matching completion; only a
-        // newer start event can.
+        // newer start event can. The snapshot was sampled while that turn was running, so
+        // it may supply the turn's start when no live start event did.
+        fillTurnStartFromSnapshot(activeTurnId, snapshotStartedAt);
       } else if (activeTurnId !== null && activeTurnId === lastEndedTurnId && endStampAtRequest !== turnEndStamp) {
         // The response sampled this turn before its completion was delivered: the page this
         // read returns is requested afterwards, so its finished row must not be withheld.
         streamingTurnId = activeTurnId;
         streamingTurnEnded = true;
+        fillTurnStartFromSnapshot(activeTurnId, snapshotStartedAt);
       } else {
+        if (activeTurnId !== streamingTurnId) {
+          // A different turn (or no turn) is now tracked: the previous turn's start never
+          // belongs to it.
+          turnStartedAt = null;
+          turnStartedFromEvent = false;
+        }
         streamingTurnId = activeTurnId;
         streamingTurnEnded = false;
+        if (activeTurnId !== null) fillTurnStartFromSnapshot(activeTurnId, snapshotStartedAt);
       }
     }
     // These pages are judged against the turn that is current now, not a stale snapshot.
@@ -513,7 +800,15 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
           turnDurationMs: ended.turnDurationMs,
         });
         const at = reading ? latestAssistantEntryAt(entries, pageTurnId) : null;
-        if (reading && at !== null) attachTurnTps(input.agentId, at, reading);
+        if (reading && at !== null) {
+          attachTurnTps(input.agentId, at, reading, turnGapKey(ended.turnId, ended.endAt ?? at));
+          // This turn has its own reading: it replaces an earlier turn's hidden marker.
+          clearTurnMissing(ended.turnId, ended.endAt ?? at);
+        } else {
+          // Completed without usable numbers (or with no reply row): the composer's
+          // last-turn line must not keep showing an earlier turn's reading.
+          noteTurnMissing(ended.turnId, ended.endAt);
+        }
       } else if (outputTokens !== null) {
         // A failed or canceled turn can still have spent tokens; move the baseline to its end.
         prevOutputTokens = outputTokens;
@@ -532,6 +827,11 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       }
     }
     applyLedgerResults(at);
+    const snapshotIdle = activeTurn === null
+      && snapshotNextTurnPending !== true
+      && snapshotStatus !== "running"
+      && snapshotStatus !== "initializing";
+    evaluateOfflineGap(snapshotIdle, refreshed?.agent?.provider ?? null);
     requestLedgerBackfillOnce(at);
     return latestAssistantEntryAt(entries, pageTurnId);
   };
@@ -614,15 +914,20 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   const dispatchData = (message: PaseoAgentTimelineEvent): void => {
     const event = message.event;
     if (event.type === "turn_started") {
+      // The turn is running, not finished: a premature marker for this same turn (or an
+      // offline marker with no turn id) is withdrawn; its real end decides again.
+      withdrawTurnTpsMissingOnStart(input.agentId, event.turnId ?? null);
       if (event.turnId) {
         streamingTurnId = event.turnId;
         streamingTurnEnded = false;
         turnStartStamp += 1;
         // A new turn starts: remember its wall-clock start and drop the previous turn's end.
         turnStartedAt = timestampOf(message);
+        turnStartedFromEvent = true;
         currentTurnProvider = eventProvider(event);
         requestLedgerBackfillOnce(binding(), currentTurnProvider ?? feedProvider);
-        pendingTurnEnd = null;
+        dropPendingTurnEnd();
+        pendingOfflineGap = null;
         tpsEndStamp += 1;
       }
       return;
@@ -638,24 +943,34 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       }
       const completedUsage = event.type === "turn_completed" ? event.usage?.outputTokens : undefined;
       const endAt = timestampOf(message);
-      const turnDurationMs = turnStartedAt !== null && endAt !== null ? Math.max(0, endAt - turnStartedAt) : null;
+      const turnDurationMs = turnStartedAt !== null && endAt !== null && endAt >= turnStartedAt ? endAt - turnStartedAt : null;
       const endedProvider = eventProvider(event) ?? currentTurnProvider ?? feedProvider;
+      const endedTurnId = event.turnId ?? streamingTurnId;
+      dropPendingTurnEnd();
+      pendingOfflineGap = null;
       pendingTurnEnd = {
         completed: event.type === "turn_completed",
         usageTokens: typeof completedUsage === "number" && Number.isFinite(completedUsage) ? completedUsage : null,
         turnDurationMs,
+        endAt,
+        startFromEvent: turnStartedFromEvent,
         provider: endedProvider,
-        turnId: streamingTurnId,
+        turnId: endedTurnId,
       };
-      const endedTurnId = event.turnId ?? streamingTurnId;
       currentTurnProvider = null;
       turnStartedAt = null;
+      turnStartedFromEvent = false;
       tpsEndStamp += 1;
+      if (event.type !== "turn_completed") {
+        // A failed or canceled turn has no reading: the composer's last-turn line hides as
+        // soon as the end event arrives.
+        noteTurnMissing(endedTurnId, endAt);
+      }
       enqueue(false, binding());
       if (reportsCumulativeUsage(endedProvider)) {
         // The turn ended: ask the server for its ledger reading. The request stays off
         // the timeline read chain and only publishes while this subscription is current.
-        requestLedgerSync(endedTurnId, binding());
+        requestLedgerSync(endedTurnId, binding(), endAt);
       }
       return;
     }

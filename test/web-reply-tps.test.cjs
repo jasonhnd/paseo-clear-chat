@@ -1706,3 +1706,424 @@ test("an earlier reply stays under its own body after a new user message starts 
   assert.equal(row1.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 1);
   assert.equal(byAttr("r3").parentElement, footer3.container);
 });
+
+// react-native-web's Image is an outer view holding a background layer (the drawn picture,
+// background-size from resizeMode) and a full-size, invisible <img> that carries the
+// natural size. The <img> box is the whole column, so a contain picture sits centred in a
+// box wider than the picture. Methods read `this` the way real DOM methods do.
+const makeImageReplyRig = () => {
+  const rect = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height });
+  const zero = rect(0, 0, 0, 0);
+  const matchesSelector = (element, selector) => {
+    const testid = /^\[data-testid="([^"]+)"\]$/.exec(selector);
+    if (testid) return element.attrs["data-testid"] === testid[1];
+    if (selector === "[data-history-row-id]") return element.attrs["data-history-row-id"] !== undefined;
+    if (selector === "[data-web-reply-tps]") return element.attrs["data-web-reply-tps"] !== undefined;
+    return false;
+  };
+  const listeners = [];
+  const doc = {};
+  const make = (tag, attrs = {}, box = zero) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attrs: { ...attrs },
+    children: [],
+    childNodes: [],
+    parentElement: null,
+    style: {},
+    display: "block",
+    visibility: "visible",
+    ownStyle: {},
+    textContent: "",
+    naturalWidth: 0,
+    naturalHeight: 0,
+    ownerDocument: doc,
+    offsetParent: null,
+    box,
+    getBoundingClientRect() { return this.box; },
+    getComputedStyle() {
+      // Browser defaults: object-fit is fill, opacity is 1, background-size is auto and
+      // background-image is none unless something sets them.
+      return {
+        display: this.display,
+        visibility: this.visibility,
+        paddingLeft: "0px",
+        paddingRight: "0px",
+        opacity: this.ownStyle.opacity ?? "1",
+        objectFit: this.ownStyle.objectFit ?? "fill",
+        backgroundSize: this.ownStyle.backgroundSize ?? "auto",
+        backgroundImage: this.ownStyle.backgroundImage ?? "none",
+      };
+    },
+    getAttribute(name) { return this.attrs[name] ?? null; },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    closest(selector) {
+      let node = this;
+      while (node) {
+        if (matchesSelector(node, selector)) return node;
+        node = node.parentElement;
+      }
+      return null;
+    },
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if (matchesSelector(child, selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
+    contains(other) {
+      let node = other;
+      while (node) {
+        if (node === this) return true;
+        node = node.parentElement;
+      }
+      return false;
+    },
+    compareDocumentPosition() { return 0; },
+    appendChild(child) {
+      if (child.parentElement) child.parentElement.removeChild(child);
+      child.parentElement = this;
+      this.children.push(child);
+      this.childNodes.push(child);
+      return child;
+    },
+    appendText(value) {
+      this.childNodes.push({ nodeType: 3, textContent: value, parentElement: this });
+    },
+    insertBefore(child, ref) {
+      if (child.parentElement) child.parentElement.removeChild(child);
+      child.parentElement = this;
+      const index = ref ? this.children.indexOf(ref) : -1;
+      if (index >= 0) this.children.splice(index, 0, child); else this.children.push(child);
+      this.childNodes.push(child);
+      return child;
+    },
+    removeChild(child) {
+      for (const list of [this.children, this.childNodes]) {
+        const index = list.indexOf(child);
+        if (index >= 0) list.splice(index, 1);
+      }
+      child.parentElement = null;
+      return child;
+    },
+    remove() { if (this.parentElement) this.parentElement.removeChild(this); },
+    get previousElementSibling() {
+      if (!this.parentElement) return null;
+      const siblings = this.parentElement.children;
+      const index = siblings.indexOf(this);
+      return index > 0 ? siblings[index - 1] : null;
+    },
+    get nextElementSibling() {
+      if (!this.parentElement) return null;
+      const siblings = this.parentElement.children;
+      const index = siblings.indexOf(this);
+      return index >= 0 ? siblings[index + 1] ?? null : null;
+    },
+  });
+  const body = make("body", {});
+  doc.body = body;
+  doc.documentElement = body;
+  doc.defaultView = {
+    addEventListener() {},
+    removeEventListener() {},
+    getComputedStyle(element) { return element.getComputedStyle(); },
+  };
+  doc.addEventListener = (type, fn, capture) => { listeners.push({ type, fn, capture: !!capture }); };
+  doc.removeEventListener = (type, fn, capture) => {
+    const index = listeners.findIndex(item => item.type === type && item.fn === fn && item.capture === !!capture);
+    if (index >= 0) listeners.splice(index, 1);
+  };
+  doc.contains = node => {
+    let current = node;
+    while (current) {
+      if (current === body) return true;
+      current = current.parentElement;
+    }
+    return false;
+  };
+  doc.createTreeWalker = (rootNode, whatToShow) => {
+    const list = [];
+    const matches = node => (whatToShow === 4 ? node.nodeType === 3 : whatToShow === 1 ? node.nodeType === 1 : true);
+    const visit = node => {
+      for (const child of node.childNodes ?? []) {
+        if (matches(child)) list.push(child);
+        if (child.nodeType === 1) visit(child);
+      }
+    };
+    visit(rootNode);
+    let index = 0;
+    return { nextNode: () => list[index++] ?? null };
+  };
+  doc.createRange = () => {
+    let target = null;
+    return {
+      selectNodeContents(element) { target = element; },
+      getClientRects() { return target && target.glyphRect ? [target.glyphRect] : []; },
+    };
+  };
+  doc.createElement = tag => {
+    const element = make(tag, {}, rect(0, 0, 186.2, 16));
+    element.offsetParent = { getBoundingClientRect: () => rect(390, 0, 820, 56) };
+    return element;
+  };
+  const root = make("div", { "data-testid": "agent-chat-scroll" }, rect(380, 0, 840, 600));
+  body.appendChild(root);
+  doc.querySelectorAll = function (selector) {
+    if (selector === '[data-testid="agent-chat-scroll"]') return [root];
+    const out = [];
+    const walk = node => {
+      for (const child of node.children) {
+        if (matchesSelector(child, selector)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(body);
+    return out;
+  };
+  doc.querySelector = function (selector) { return this.querySelectorAll(selector)[0] ?? null; };
+  const makeRow = (rowId, messageId, attach = true) => {
+    const row = make("div", { "data-history-row-id": rowId, "data-message-id": messageId, "data-testid": "assistant-message" }, rect(380, 0, 840, 400));
+    row.display = "flex";
+    if (attach) root.appendChild(row);
+    return row;
+  };
+  const addImage = (parent, spec) => {
+    const outer = make("div", {}, spec.box);
+    const layer = make("div", {}, spec.box);
+    layer.ownStyle.backgroundSize = spec.backgroundSize ?? "auto";
+    const sized = spec.backgroundSize !== undefined && spec.backgroundSize !== "auto";
+    layer.ownStyle.backgroundImage = spec.backgroundImage ?? (sized ? 'url("https://example.test/diagram.png")' : "none");
+    const img = make("img", { alt: spec.alt ?? "" }, spec.box);
+    img.display = "inline-block";
+    img.ownStyle.opacity = spec.opacity ?? "1";
+    img.naturalWidth = spec.naturalWidth ?? 0;
+    img.naturalHeight = spec.naturalHeight ?? 0;
+    if (spec.objectFit !== undefined) img.ownStyle.objectFit = spec.objectFit;
+    outer.appendChild(layer);
+    outer.appendChild(img);
+    parent.appendChild(outer);
+    return { outer, layer, img };
+  };
+  return {
+    doc,
+    root,
+    rect,
+    make,
+    makeRow,
+    addImage,
+    listenersFor: (type, capture) => listeners.filter(item => item.type === type && item.capture === !!capture).length,
+    fire: (type, event) => {
+      for (const item of [...listeners]) if (item.type === type) item.fn(event);
+    },
+  };
+};
+
+test("a contain image's left edge follows the centred drawn image inside its box", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const rig = makeImageReplyRig();
+  const line = { contains: () => false };
+
+  // 800px box, 320px high, square 320x320 picture: scale 1, drawn 320px centred => +240.
+  const squareRow = rig.makeRow("r-square", "m-square", false);
+  rig.addImage(squareRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "contain" });
+  assert.deepEqual(mod.replyBodyBox(squareRow, line), { left: 640, right: 1200 });
+
+  // Same aspect as the box: the drawn image fills the box, no inset.
+  const matchedRow = rig.makeRow("r-matched", "m-matched", false);
+  rig.addImage(matchedRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 1600, naturalHeight: 640, backgroundSize: "contain" });
+  assert.deepEqual(mod.replyBodyBox(matchedRow, line), { left: 400, right: 1200 });
+
+  // Narrow 350px box, 2:1 picture limited by width: drawn width equals the box width.
+  const narrowRow = rig.makeRow("r-narrow", "m-narrow", false);
+  rig.addImage(narrowRow, { box: rig.rect(0, 20, 350, 320), naturalWidth: 1600, naturalHeight: 800, backgroundSize: "contain" });
+  assert.deepEqual(mod.replyBodyBox(narrowRow, line), { left: 0, right: 350 });
+
+  // The object-fit route works the same when no background layer is involved.
+  const fitRow = rig.makeRow("r-fit", "m-fit", false);
+  const fit = rig.addImage(fitRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "cover", objectFit: "contain" });
+  assert.deepEqual(mod.replyBodyBox(fitRow, line), { left: 640, right: 1200 });
+  assert.equal(fit.img.ownStyle.objectFit, "contain");
+
+  // Cover, and an unloaded image, keep the whole box.
+  const coverRow = rig.makeRow("r-cover", "m-cover", false);
+  rig.addImage(coverRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "cover" });
+  assert.deepEqual(mod.replyBodyBox(coverRow, line), { left: 400, right: 1200 });
+
+  // object-fit cover wins over its own cover background: the whole box is kept.
+  const coverFitRow = rig.makeRow("r-cover-fit", "m-cover-fit", false);
+  rig.addImage(coverFitRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "cover", objectFit: "cover" });
+  assert.deepEqual(mod.replyBodyBox(coverFitRow, line), { left: 400, right: 1200 });
+
+  const loadingRow = rig.makeRow("r-loading", "m-loading", false);
+  rig.addImage(loadingRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 0, naturalHeight: 0, backgroundSize: "contain" });
+  assert.deepEqual(mod.replyBodyBox(loadingRow, line), { left: 400, right: 1200 });
+  h.unmount(); h.dispose();
+});
+
+test("a reply with text keeps the text box; an image-only reply uses the first visible contained image", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const rig = makeImageReplyRig();
+  const line = { contains: () => false };
+
+  // A picture inside a link with alt text is still an image; the text below it wins.
+  const linkRow = rig.makeRow("r-link", "m-link", false);
+  const anchor = rig.make("a", { href: "https://example.test" }, rig.rect(400, 20, 800, 320));
+  linkRow.appendChild(anchor);
+  rig.addImage(anchor, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "contain", alt: "diagram" });
+  const caption = rig.make("p", {}, rig.rect(400, 350, 420, 20));
+  caption.display = "block";
+  caption.appendText("caption");
+  linkRow.appendChild(caption);
+  assert.deepEqual(mod.replyBodyBox(linkRow, line), { left: 400, right: 820 });
+
+  // Without text, the linked contained picture is measured at its drawn left edge.
+  const imageOnlyRow = rig.makeRow("r-anchor-only", "m-anchor-only", false);
+  const anchorOnly = rig.make("a", { href: "https://example.test" }, rig.rect(400, 20, 800, 320));
+  imageOnlyRow.appendChild(anchorOnly);
+  rig.addImage(anchorOnly, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "contain", alt: "diagram" });
+  assert.deepEqual(mod.replyBodyBox(imageOnlyRow, line), { left: 640, right: 1200 });
+
+  // Two visible pictures: the first one decides the drawn left edge.
+  const twoRow = rig.makeRow("r-two", "m-two", false);
+  rig.addImage(twoRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "contain" });
+  rig.addImage(twoRow, { box: rig.rect(0, 20, 800, 320), naturalWidth: 800, naturalHeight: 800, backgroundSize: "contain" });
+  assert.deepEqual(mod.replyBodyBox(twoRow, line), { left: 640, right: 1200 });
+  h.unmount(); h.dispose();
+});
+
+test("a host image layer with a hidden fill img aligns to its contained background picture", () => {
+  const h = createToolHarness("ios", {});
+  const mod = h.load("client/web-reply-tps.ts");
+  const rig = makeImageReplyRig();
+  const line = { contains: () => false };
+
+  // The host shape: an 800x320 box, a contain background layer with a background-image,
+  // and an invisible helper <img> (opacity 0) whose computed object-fit is the browser
+  // default fill. The drawn picture is the centred 320x320 image => left 400 + 240.
+  const hostRow = rig.makeRow("r-host", "m-host", false);
+  const host = rig.addImage(hostRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "contain", backgroundImage: 'url("https://example.test/diagram.png")', opacity: "0" });
+  assert.equal(host.img.ownStyle.opacity, "0");
+  assert.deepEqual(mod.replyBodyBox(hostRow, line), { left: 640, right: 1200 });
+
+  // A plain image with the default object-fit fill and no background layer keeps the box.
+  const bareRow = rig.makeRow("r-bare", "m-bare", false);
+  const bare = rig.make("img", { alt: "" }, rig.rect(400, 20, 800, 320));
+  bare.display = "inline-block";
+  bare.naturalWidth = 320;
+  bare.naturalHeight = 320;
+  bareRow.appendChild(bare);
+  assert.deepEqual(mod.replyBodyBox(bareRow, line), { left: 400, right: 1200 });
+
+  // A cover background layer keeps the box even though it has a background-image.
+  const coverRow = rig.makeRow("r-host-cover", "m-host-cover", false);
+  rig.addImage(coverRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "cover", backgroundImage: 'url("https://example.test/diagram.png")', opacity: "0" });
+  assert.deepEqual(mod.replyBodyBox(coverRow, line), { left: 400, right: 1200 });
+
+  // A contain background-size without a real background-image does not draw a picture.
+  const emptyRow = rig.makeRow("r-host-empty", "m-host-empty", false);
+  rig.addImage(emptyRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "contain", backgroundImage: "none", opacity: "0" });
+  assert.deepEqual(mod.replyBodyBox(emptyRow, line), { left: 400, right: 1200 });
+
+  // A visible helper image with object-fit contain counts on its own.
+  const visibleFitRow = rig.makeRow("r-host-visible-fit", "m-host-visible-fit", false);
+  rig.addImage(visibleFitRow, { box: rig.rect(400, 20, 800, 320), naturalWidth: 320, naturalHeight: 320, backgroundSize: "auto", backgroundImage: "none", objectFit: "contain" });
+  assert.deepEqual(mod.replyBodyBox(visibleFitRow, line), { left: 640, right: 1200 });
+  h.unmount(); h.dispose();
+});
+
+const setupImageRuntimeTest = (t, rig) => {
+  const h = createToolHarness("web", {});
+  const previous = { document: globalThis.document, MutationObserver: globalThis.MutationObserver, ResizeObserver: globalThis.ResizeObserver };
+  const mutationObservers = [];
+  const resizeObservers = [];
+  class FakeMutationObserver {
+    constructor(callback) { this.callback = callback; this.options = null; mutationObservers.push(this); }
+    observe(target, options) { this.target = target; this.options = options; }
+    disconnect() { this.disconnected = true; }
+  }
+  class FakeResizeObserver {
+    constructor(callback) { this.callback = callback; this.targets = []; resizeObservers.push(this); }
+    observe(target) { this.targets.push(target); }
+    disconnect() { this.disconnected = true; }
+  }
+  globalThis.document = rig.doc;
+  globalThis.MutationObserver = FakeMutationObserver;
+  globalThis.ResizeObserver = FakeResizeObserver;
+  let stop = null;
+  t.after(() => {
+    if (stop) { stop(); stop = null; }
+    h.unmount();
+    h.dispose();
+    globalThis.document = previous.document;
+    globalThis.MutationObserver = previous.MutationObserver;
+    globalThis.ResizeObserver = previous.ResizeObserver;
+  });
+  const contexts = h.load("client/answer-context.ts");
+  const mod = h.load("client/web-reply-tps.ts");
+  const start = (options = { locale: "zh-CN" }) => { stop = mod.startWebReplyTps(options); };
+  const teardown = () => { if (stop) { const fn = stop; stop = null; fn(); } };
+  return { h, contexts, mod, start, teardown };
+};
+
+test("an unloaded image-only reply uses the column and re-aligns once the image loads", async t => {
+  const rig = makeImageReplyRig();
+  const env = setupImageRuntimeTest(t, rig);
+  const row = rig.makeRow("r-img", "m-img");
+  const image = rig.addImage(row, { box: rig.rect(400, 20, 800, 320), naturalWidth: 0, naturalHeight: 0, backgroundSize: "contain" });
+  env.contexts.noteAssistantMessageTimes("agent-img", [{ messageId: "m-img", at: 1000 }]);
+  env.contexts.attachTurnTps("agent-img", 1000, { tokens: 1600, tokensPerSecond: 425 });
+  env.start();
+  await sleepMs(800);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  const line = lines()[0];
+  assert.equal(line.parentElement, row);
+  assert.equal(line.style.position, "static");
+  assert.equal(line.style.marginLeft, "20px");
+  assert.equal(line.style.maxWidth, "800px");
+  // The image finishes loading: the capture-phase load listener schedules one more pass.
+  image.img.naturalWidth = 320;
+  image.img.naturalHeight = 320;
+  rig.fire("load", { type: "load", target: image.img });
+  await sleepMs(250);
+  assert.equal(lines().length, 1);
+  assert.equal(lines()[0], line, "the line is re-laid out, not rebuilt");
+  assert.equal(line.style.marginLeft, "260px");
+  assert.equal(line.style.maxWidth, "560px");
+  // No oscillation: another wait keeps the same values.
+  await sleepMs(250);
+  assert.equal(line.style.marginLeft, "260px");
+  assert.equal(line.style.maxWidth, "560px");
+});
+
+test("the image load listener uses capture phase and is removed when the plugin stops", async t => {
+  const rig = makeImageReplyRig();
+  const env = setupImageRuntimeTest(t, rig);
+  const row = rig.makeRow("r-unbind", "m-unbind");
+  const image = rig.addImage(row, { box: rig.rect(400, 20, 800, 320), naturalWidth: 0, naturalHeight: 0, backgroundSize: "contain" });
+  env.contexts.noteAssistantMessageTimes("agent-stop", [{ messageId: "m-unbind", at: 1000 }]);
+  env.contexts.attachTurnTps("agent-stop", 1000, { tokens: 1600, tokensPerSecond: 425 });
+  env.start();
+  await sleepMs(800);
+  assert.equal(rig.listenersFor("load", true), 1);
+  assert.equal(rig.listenersFor("load", false), 0);
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  assert.equal(lines().length, 1);
+  env.teardown();
+  assert.equal(rig.listenersFor("load", true), 0);
+  assert.equal(lines().length, 0);
+  // A load after teardown cannot schedule another pass or put the line back.
+  image.img.naturalWidth = 320;
+  image.img.naturalHeight = 320;
+  rig.fire("load", { type: "load", target: image.img });
+  await sleepMs(250);
+  assert.equal(lines().length, 0);
+});
