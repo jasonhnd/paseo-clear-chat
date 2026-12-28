@@ -359,3 +359,356 @@ test("the feed passes command, exit code, diff and read paths into the context",
   assert.deepEqual(context.commands, [{ command: "npm test", exitCode: 1 }]);
   assert.ok(!JSON.stringify(context).includes("hidden"));
 });
+
+test("the latest ended turn keeps its last-row key, object identity and clears with the context", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const entries = [
+    user("Fix it", 1),
+    tool({ type: "edit", filePath: "src/a.ts" }, 2),
+    tool({ type: "shell", command: "npm test", exitCode: 1 }, 5),
+  ];
+  const firstScan = contexts.buildTurnContextScan(entries, null);
+  assert.equal(firstScan.contexts.size, 0, "a stopped turn with no reply row published a reply context");
+  assert.equal(firstScan.latest.answered.at, 5);
+  assert.equal(firstScan.latest.answered.replyAt, null);
+  contexts.publishCardContexts("a", firstScan.contexts, firstScan.latest);
+  const first = contexts.latestEndedTurn("a");
+  assert.equal(first.at, 5);
+  assert.equal(first.context.fileDetails[0].path, "src/a.ts");
+  assert.equal(contexts.latestTurnEntry("a"), first, "the entry does not return the stored object");
+  const secondScan = contexts.buildTurnContextScan(entries, null);
+  contexts.publishCardContexts("a", secondScan.contexts, secondScan.latest);
+  assert.equal(contexts.latestEndedTurn("a"), first, "an unchanged latest turn lost its identity");
+  contexts.clearCardContexts("a");
+  assert.equal(contexts.latestEndedTurn("a"), null, "clearCardContexts kept the latest ended turn");
+  assert.equal(contexts.latestTurnEntry("a"), null);
+  h.unmount(); h.dispose();
+});
+
+test("latest ended turns across conversations stay under the total cap", () => {
+  const h = createToolHarness("ios", { agents: {} });
+  const contexts = h.load("client/answer-context.ts");
+  const scan = contexts.buildTurnContextScan([
+    user("Task", 1),
+    tool({ type: "edit", filePath: "src/a.ts" }, 2),
+  ], null);
+  const total = contexts.CONTEXT_TOTAL_LIMIT;
+  for (let i = 0; i <= total; i += 1) contexts.publishCardContexts(`a${i}`, scan.contexts, scan.latest);
+  assert.equal(contexts.latestEndedTurn("a0"), null, "the oldest conversation was not dropped");
+  assert.ok(contexts.latestEndedTurn(`a${total}`), "the newest conversation has no latest turn");
+  contexts.clearCardContexts(`a${total}`);
+  assert.equal(contexts.latestEndedTurn(`a${total}`), null);
+  h.unmount(); h.dispose();
+});
+
+test("a late older user-only page leaves a stored answered turn in place, marked or not", () => {
+  for (const withMarker of [false, true]) {
+    const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+    const contexts = h.load("client/answer-context.ts");
+    const publish = entries => {
+      const scan = contexts.buildTurnContextScan(entries, null);
+      contexts.publishCardContexts("a", scan.contexts, scan.latest);
+    };
+    publish([
+      { at: 10, type: "user_message", text: "New task", turnId: "t2" },
+      { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/new.ts" }, turnId: "t2" },
+      { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+    ]);
+    if (withMarker) contexts.noteTurnTpsMissing("a", "t2", 30);
+    const stored = contexts.latestTurnEntry("a");
+    assert.ok(stored && stored.at === 22, `no stored entry before the late page (marker=${withMarker})`);
+    publish([{ at: 8, type: "user_message", text: "Old prompt" }]);
+    const after = contexts.latestTurnEntry("a");
+    assert.ok(after && after.at === 22, `a late older user-only page moved the entry (marker=${withMarker})`);
+    assert.equal(after, stored, `a late older user-only page replaced the entry object (marker=${withMarker})`);
+    h.unmount(); h.dispose();
+  }
+});
+
+test("a late older trailing page leaves a stored trailing turn in place", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = entries => {
+    const scan = contexts.buildTurnContextScan(entries, null);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish([
+    { at: 10, type: "user_message", text: "Second", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/second.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+    { at: 30, type: "user_message", text: "Third", turnId: "t3" },
+  ]);
+  contexts.noteTurnTpsMissing("a", "t3", 30);
+  const stored = contexts.latestTurnEntry("a");
+  assert.ok(stored && stored.at === 30 && stored.context.asked === "Third", "no stored trailing entry");
+  publish([{ at: 8, type: "user_message", text: "Old prompt" }]);
+  const after = contexts.latestTurnEntry("a");
+  assert.ok(after && after.at === 30, "a late older trailing page moved the stored trailing entry");
+  assert.equal(after, stored, "a late older trailing page replaced the stored trailing object");
+  h.unmount(); h.dispose();
+});
+
+test("a failed user-only turn survives a page that only knows turn two, then the next answer moves the entry", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = (entries, streamingTurnId = null) => {
+    const scan = contexts.buildTurnContextScan(entries, streamingTurnId);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  const turnTwo = [
+    { at: 10, type: "user_message", text: "Second", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/second.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+  ];
+  const turnThree = { at: 30, type: "user_message", text: "Third", turnId: "t3" };
+  publish([...turnTwo, turnThree]);
+  contexts.noteTurnTpsMissing("a", "t3", 30);
+  const third = contexts.latestTurnEntry("a");
+  assert.ok(third && third.at === 30 && third.context.asked === "Third", "no entry for the failed third turn");
+
+  // The fourth turn is running and the page that arrives recognizes only the second turn.
+  const stale = contexts.buildTurnContextScan(turnTwo, "t4");
+  contexts.publishCardContexts("a", stale.contexts, stale.latest);
+  const kept = contexts.latestTurnEntry("a");
+  assert.ok(kept && kept.at === 30, "a page that only knows turn two moved the entry off the failed third turn");
+  assert.equal(kept, third, "the stale page replaced the stored trailing object");
+  assert.equal(kept.context.asked, "Third");
+
+  // The fourth turn answers: the entry moves to it.
+  publish([
+    ...turnTwo,
+    turnThree,
+    { at: 40, type: "user_message", text: "Fourth", turnId: "t4" },
+    { at: 41, type: "tool_call", detail: { type: "edit", filePath: "src/fourth.ts" }, turnId: "t4" },
+    { at: 50, type: "assistant_message", text: "Done.", turnId: "t4" },
+  ]);
+  const fourth = contexts.latestTurnEntry("a");
+  assert.ok(fourth && fourth.at === 50, "the entry did not move to the answered fourth turn");
+  assert.equal(fourth.context.asked, "Fourth");
+  assert.equal(fourth.context.fileDetails[0].path, "src/fourth.ts");
+  h.unmount(); h.dispose();
+});
+
+test("when a third message is sent and its turn runs, the entry stays on the marked second turn", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = (entries, streamingTurnId = null) => {
+    const scan = contexts.buildTurnContextScan(entries, streamingTurnId);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  const turnTwo = [
+    { at: 10, type: "user_message", text: "Second", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/second.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+  ];
+  publish(turnTwo);
+  contexts.noteTurnTpsMissing("a", "t2", 22);
+  const stored = contexts.latestTurnEntry("a");
+  assert.ok(stored && stored.at === 22 && stored.context.asked === "Second");
+
+  publish([
+    ...turnTwo,
+    { at: 30, type: "user_message", text: "Third", turnId: "t3" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/third.ts" }, turnId: "t3" },
+  ], "t3");
+  const running = contexts.latestTurnEntry("a");
+  assert.ok(running && running.at === 22, "the entry followed the running third turn");
+  assert.equal(running.context.asked, "Second");
+  assert.equal(running, stored, "the running page replaced the stored entry object");
+  h.unmount(); h.dispose();
+});
+
+test("after a mark, the same late older page replaces the stored entry as before", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = entries => {
+    const scan = contexts.buildTurnContextScan(entries, null);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish([
+    { at: 10, type: "user_message", text: "New task", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/new.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+  ]);
+  assert.equal(contexts.latestTurnEntry("a").at, 22);
+  contexts.noteTurnTpsMissing("a", "end:8", 8);
+  contexts.invalidateLatestTurn("a");
+  publish([{ at: 8, type: "user_message", text: "Old prompt" }]);
+  const after = contexts.latestTurnEntry("a");
+  assert.ok(after && after.at === 8, "a marked older page did not replace the stored turn");
+  assert.equal(after.context.asked, "Old prompt");
+  h.unmount(); h.dispose();
+});
+
+const replylessTurnTwo = [
+  { at: 10, type: "user_message", text: "Second", turnId: "t2" },
+  { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/second.ts" }, turnId: "t2" },
+  { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+];
+const replylessThird = { at: 30, type: "user_message", text: "Third", turnId: "t3" };
+const replylessFourth = { at: 40, type: "user_message", text: "Fourth", turnId: "t4" };
+
+test("a reply-less third turn keeps the entry while the fourth message is sent and runs", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = (entries, streamingTurnId = null) => {
+    const scan = contexts.buildTurnContextScan(entries, streamingTurnId);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish([...replylessTurnTwo, replylessThird]);
+  contexts.noteTurnTpsMissing("a", "t3", 30);
+  const third = contexts.latestTurnEntry("a");
+  assert.ok(third && third.at === 30 && third.context.asked === "Third", "no entry for the failed third turn");
+
+  // The fourth message is sent: the page ends in two user-only turns and no turn runs.
+  publish([...replylessTurnTwo, replylessThird, replylessFourth]);
+  const sent = contexts.latestTurnEntry("a");
+  assert.ok(sent && sent.at === 30, "the page right after sending the fourth message moved the entry");
+  assert.equal(sent.context.asked, "Third");
+  assert.equal(sent, third);
+
+  // The fourth turn starts running.
+  publish([...replylessTurnTwo, replylessThird, replylessFourth], "t4");
+  const running = contexts.latestTurnEntry("a");
+  assert.ok(running && running.at === 30, "the running fourth turn moved the entry");
+  assert.equal(running.context.asked, "Third");
+  assert.equal(running, third);
+
+  // A refresh while the fourth turn runs only recognizes the second turn.
+  const stale = contexts.buildTurnContextScan(replylessTurnTwo, "t4");
+  contexts.publishCardContexts("a", stale.contexts, stale.latest);
+  const refreshed = contexts.latestTurnEntry("a");
+  assert.ok(refreshed && refreshed.at === 30, "a refresh that only knows turn two moved the entry");
+  assert.equal(refreshed.context.asked, "Third");
+  assert.equal(refreshed, third);
+  h.unmount(); h.dispose();
+});
+
+test("an answered fourth turn moves the entry off the failed third turn", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = entries => {
+    const scan = contexts.buildTurnContextScan(entries, null);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish([...replylessTurnTwo, replylessThird]);
+  contexts.noteTurnTpsMissing("a", "t3", 30);
+  publish([
+    ...replylessTurnTwo,
+    replylessThird,
+    replylessFourth,
+    { at: 41, type: "tool_call", detail: { type: "edit", filePath: "src/fourth.ts" }, turnId: "t4" },
+    { at: 50, type: "assistant_message", text: "Done.", turnId: "t4" },
+  ]);
+  const fourth = contexts.latestTurnEntry("a");
+  assert.ok(fourth && fourth.at === 50, "the entry did not move to the answered fourth turn");
+  assert.equal(fourth.context.asked, "Fourth");
+  assert.equal(fourth.context.fileDetails[0].path, "src/fourth.ts");
+  h.unmount(); h.dispose();
+});
+
+test("a reply-less fourth turn ending with its own marker moves the entry to it", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = entries => {
+    const scan = contexts.buildTurnContextScan(entries, null);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish([...replylessTurnTwo, replylessThird]);
+  contexts.noteTurnTpsMissing("a", "t3", 30);
+  publish([...replylessTurnTwo, replylessThird, replylessFourth]);
+  contexts.noteTurnTpsMissing("a", "t4", 40);
+  const fourth = contexts.latestTurnEntry("a");
+  assert.ok(fourth && fourth.at === 40, "the entry did not move to the failed fourth turn");
+  assert.equal(fourth.context.asked, "Fourth");
+  h.unmount(); h.dispose();
+});
+
+test("two user messages in a row under the second turn's marker keep the entry on that turn", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = entries => {
+    const scan = contexts.buildTurnContextScan(entries, null);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish(replylessTurnTwo);
+  contexts.noteTurnTpsMissing("a", "t2", 22);
+  const second = contexts.latestTurnEntry("a");
+  assert.ok(second && second.at === 22 && second.context.asked === "Second", "no entry for the answered second turn");
+  publish([
+    ...replylessTurnTwo,
+    { at: 30, type: "user_message", text: "Third", turnId: "t3" },
+    { at: 40, type: "user_message", text: "Fourth", turnId: "t4" },
+  ]);
+  const after = contexts.latestTurnEntry("a");
+  assert.ok(after && after.at === 22, "an unclaimed user-only turn became the entry");
+  assert.equal(after.context.asked, "Second");
+  assert.equal(after, second);
+  h.unmount(); h.dispose();
+});
+
+test("a provisional marker on the reply-less third turn draws no entry", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const scan = contexts.buildTurnContextScan([...replylessTurnTwo, replylessThird], null);
+  contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  contexts.noteTurnTpsMissing("a", "t3", 30, true);
+  assert.equal(contexts.latestTurnEntry("a"), null, "a provisional marker drew an entry");
+  h.unmount(); h.dispose();
+});
+
+test("two identical pages that end in unanswered turns keep the same entry object", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = entries => {
+    const scan = contexts.buildTurnContextScan(entries, null);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish([...replylessTurnTwo, replylessThird]);
+  contexts.noteTurnTpsMissing("a", "t3", 30);
+  const page = [...replylessTurnTwo, replylessThird, replylessFourth];
+  publish(page);
+  const first = contexts.latestTurnEntry("a");
+  assert.ok(first && first.at === 30, "no entry for the failed third turn after the fourth message");
+  publish(page);
+  assert.equal(contexts.latestTurnEntry("a"), first, "an identical page replaced the entry object");
+  h.unmount(); h.dispose();
+});
+
+test("only the newest eight reply-less turns are kept after the answered turn", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const publish = entries => {
+    const scan = contexts.buildTurnContextScan(entries, null);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish(replylessTurnTwo);
+  const many = [...replylessTurnTwo];
+  for (let index = 0; index < 9; index += 1) {
+    many.push({ at: 30 + index, type: "user_message", text: `Note ${index}`, turnId: `u${index}` });
+  }
+  publish(many);
+  contexts.noteTurnTpsMissing("a", "u0", 30);
+  const entry = contexts.latestTurnEntry("a");
+  assert.ok(entry && entry.at === 22, "a dropped older user-only turn was still counted");
+  assert.equal(entry.context.asked, "Second");
+  h.unmount(); h.dispose();
+});
+
+test("a running final turn still collects an earlier reply-less turn from the same page", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const scan = contexts.buildTurnContextScan([
+    ...replylessTurnTwo,
+    replylessThird,
+    replylessFourth,
+    { at: 41, type: "tool_call", detail: { type: "edit", filePath: "src/fourth.ts" }, turnId: "t4" },
+  ], "t4");
+  contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  contexts.noteTurnTpsMissing("a", "t3", 30);
+  const entry = contexts.latestTurnEntry("a");
+  assert.ok(entry && entry.at === 30, "the earlier reply-less turn was not collected while the last turn runs");
+  assert.equal(entry.context.asked, "Third");
+  h.unmount(); h.dispose();
+});

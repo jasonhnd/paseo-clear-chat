@@ -13,6 +13,7 @@ import { backfillStatus } from "./decision-backfill";
 import { listHistoryConversations } from "./history-conversations";
 import { readHistoryData, zoneDayKey } from "./history-reader";
 import { rememberPaseo } from "./paseo-handle";
+import { callerCacheKey } from "./cache-keys";
 import { normalizeProjectlessAgents } from "../shared/projectless-report";
 import { rememberProjectlessAgents } from "./projectless-report-cache";
 import { collectTimelineSearchMessages, type TimelinePartialConversation } from "./search-timeline";
@@ -66,6 +67,8 @@ export function registerHistorySearch(
   try {
     server.handle(historySearchRpc, async (input, context): Promise<HistorySearchResult> => {
       rememberPaseo(context.paseo);
+      // Names this call's handle for the caller-keyed caches the directory read keeps.
+      callerCacheKey(context);
       if (searchQueryLength(input.query) < SEARCH_MIN_CHARS) {
         return emptyAnswer(0);
       }

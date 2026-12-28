@@ -3,10 +3,11 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import { isHostAssistantNotice, isSystemEnvelope } from "../shared/envelope";
 import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
-import { attachTurnTps, buildCardContexts, clearCardContexts, clearTurnTpsMissing, contextEntryFromTimeline, hasTurnTpsReading, latestTurnTpsForScan, noteAssistantMessageTimes, noteTurnTpsMissing, publishCardContexts, removeTurnTps, withdrawTurnTpsMissingOnStart } from "./answer-context";
+import { attachTurnTps, buildTurnContextScan, clearCardContexts, clearLiveUserMessage, clearTurnTpsMissing, contextEntryFromTimeline, hasLiveUserMessage, hasTurnTpsReading, invalidateLatestTurn, latestTurnTpsForScan, noteAssistantMessageTimes, noteLiveUserMessage, noteTurnTpsMissing, publishCardContexts, removeTurnTps, withdrawTurnTpsMissingOnStart } from "./answer-context";
 import { computeTurnTps } from "./turn-tps";
 import { reportsCumulativeUsage } from "../shared/turn-tps";
 import { turnLedgerRpc } from "../shared/turn-ledger";
+import { readBackwardPages } from "../shared/timeline-pages";
 import {
   hasNewerAnswerCard,
   isCurrentAnswerReply,
@@ -95,6 +96,23 @@ type TimelineEntry = TimelinePage["entries"][number];
 type Unsubscribe = ReturnType<AgentHandle["timeline"]["subscribe"]>;
 type ReadBinding = { subscription: number; epoch: number };
 
+interface PendingTurnEnd {
+  completed: boolean;
+  usageTokens: number | null;
+  turnDurationMs: number | null;
+  endAt: number | null;
+  // Whether this turn's start instant came from a live `turn_started` event. A snapshot
+  // that arrives after the end may supply a missing start only when no event did.
+  startFromEvent: boolean;
+  provider: string | null;
+  turnId: string | null;
+  /** Stamp of this turn's end event; a read requested before it may not settle it. */
+  endStamp: number;
+  /** True once a later turn start or end has arrived after this turn. */
+  superseded: boolean;
+}
+const MAX_PENDING_TURN_ENDS = 8;
+
 export interface AnswerCardSummary {
   agentId: string;
   at: number;
@@ -160,7 +178,8 @@ export function useCurrentAnswerCard(agentId: string): AnswerCardSummary | null 
 function publishEntries(agentId: string, entries: readonly TimelineEntry[], streamingTurnId: string | null, epoch?: string): void {
   const ordered = [...entries].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.seqStart - b.seqStart);
   // Publish the context first, so a card that appears on this pass already has its lines.
-  publishCardContexts(agentId, buildCardContexts(ordered.map(contextEntryFromTimeline)));
+  const scan = buildTurnContextScan(ordered.map(contextEntryFromTimeline), streamingTurnId);
+  publishCardContexts(agentId, scan.contexts, scan.latest);
   const assistantTimes: { messageId: string; at: number }[] = [];
   for (const entry of ordered) {
     const at = Date.parse(entry.timestamp);
@@ -183,30 +202,61 @@ function publishEntries(agentId: string, entries: readonly TimelineEntry[], stre
   if (assistantTimes.length) noteAssistantMessageTimes(agentId, assistantTimes);
 }
 
+// A bounded host page (200 rows / 512 KiB since Paseo 0.23.0) need not hold the newest
+// turn from its start; the non-full read walks back to its turn boundary within these
+// limits. An ordinary conversation still reads one page.
+const LAST_TURN_MAX_PAGES = 12;
+const LAST_TURN_PAGE_BUDGET_MS = 3_000;
+
+/** The newest tagged turn id on a page, or null when the host tagged no turn. */
+function newestTurnId(entries: readonly TimelineEntry[]): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const turnId = entries[index]!.turnId;
+    if (typeof turnId === "string" && turnId.length > 0) return turnId;
+  }
+  return null;
+}
+
 async function readPages(handle: AgentHandle, full: boolean): Promise<{ entries: TimelineEntry[]; epoch?: string; maxSeq?: number }> {
-  const collected: TimelineEntry[] = [];
-  const seen = new Set<string>();
-  let page = await handle.timeline.refetch({
+  const firstPage = await handle.timeline.refetch({
     direction: "tail",
     projection: "projected",
     ...(full ? {} : { wholeTurns: true }),
   });
-  const epoch = page.epoch;
-  const maxSeq = page.window?.maxSeq;
-  let first = true;
+  const epoch = firstPage.epoch;
+  const maxSeq = firstPage.window?.maxSeq;
+  // `hasNewer` on the tail page means the host knows of rows this page omitted, so its
+  // newest reply is not proof of the conversation's newest reply. Older pages may carry
+  // the flag by construction; only the first (tail) page is judged by it.
+  if (firstPage.error || firstPage.gap || firstPage.staleCursor || firstPage.hasNewer) {
+    throw new Error(firstPage.error || "Timeline page is incomplete");
+  }
+  if (!full) {
+    const tailTurnId = newestTurnId(firstPage.entries);
+    if (!tailTurnId) return { entries: [...firstPage.entries], epoch, maxSeq };
+    const read = await readBackwardPages({
+      first: firstPage,
+      before: cursor => handle.timeline.refetch({ direction: "before", cursor, projection: "projected" }),
+      maxPages: LAST_TURN_MAX_PAGES,
+      deadline: Date.now() + LAST_TURN_PAGE_BUDGET_MS,
+      enough: entries => entries.some(entry =>
+        typeof entry.turnId === "string" && entry.turnId.length > 0 && entry.turnId !== tailTurnId),
+    });
+    if (read.stop === "invalid") throw new Error("Timeline page is incomplete");
+    return { entries: read.entries, epoch, maxSeq };
+  }
+  const collected: TimelineEntry[] = [...firstPage.entries];
+  const seen = new Set<string>();
+  let page = firstPage;
   for (;;) {
-    // `hasNewer` on the tail page means the host knows of rows this page omitted, so its
-    // newest reply is not proof of the conversation's newest reply. Older pages may carry
-    // the flag by construction; only the first (tail) page is judged by it.
-    if (page.error || page.gap || page.staleCursor || (first && page.hasNewer)) throw new Error(page.error || "Timeline page is incomplete");
-    first = false;
-    collected.unshift(...page.entries);
-    if (!full || !page.hasOlder || !page.startCursor) break;
+    if (!page.hasOlder || !page.startCursor) break;
     const cursor = page.startCursor;
     const key = `${cursor.epoch}:${cursor.seq}`;
     if (seen.has(key)) break;
     seen.add(key);
     page = await handle.timeline.refetch({ direction: "before", cursor, projection: "projected" });
+    if (page.error || page.gap || page.staleCursor) throw new Error(page.error || "Timeline page is incomplete");
+    collected.unshift(...page.entries);
   }
   return { entries: collected, epoch, maxSeq };
 }
@@ -447,18 +497,13 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // A live `turn_started` event owns the start instant of its turn: a snapshot can fill in
   // a missing start from a snapshot but must never override the event's timestamp.
   let turnStartedFromEvent = false;
-  // Set when a turn ends and consumed by the first refresh requested after it.
-  let pendingTurnEnd: {
-    completed: boolean;
-    usageTokens: number | null;
-    turnDurationMs: number | null;
-    endAt: number | null;
-    // Whether this turn's start instant came from a live `turn_started` event. A snapshot
-    // that arrives after the end may supply a missing start only when no event did.
-    startFromEvent: boolean;
-    provider: string | null;
-    turnId: string | null;
-  } | null = null;
+  // Set when a turn ends and consumed by the next refresh requested after it. A queue of
+  // per-turn entries: a later start or end marks earlier entries superseded instead of
+  // dropping them, so consecutive turns can still settle their own reading. Each entry
+  // keeps the stamp of its end event, so a page read requested before that end never
+  // settles it. Bounded; the oldest entry is settled as a miss when the queue overflows.
+  let pendingTurnEnds: PendingTurnEnd[] = [];
+  let firstReadSettled = false;
   let tpsEndStamp = 0;
   // Latest successful page snapshot, so a settled ledger reading can find its reply row
   // even when the RPC answers before or after the timeline read.
@@ -501,21 +546,31 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       evidence ?? undefined,
     );
   };
-  // A completed non-Hermes turn whose end is dropped before the post-end read consumed it
-  // still has no reading: mark it first (a turn that already has a reading is ignored).
-  const dropPendingTurnEnd = (): void => {
-    const dropped = pendingTurnEnd;
-    pendingTurnEnd = null;
-    if (!dropped || !dropped.completed) return;
+  // Drops pending entries that will never settle. A completed turn still has no reading:
+  // mark it first (a turn that already has a reading is ignored). Hermes turns settle
+  // through the ledger request issued on their end event and keep that path untouched.
+  const noteDroppedPendingTurnEnd = (dropped: PendingTurnEnd): void => {
+    if (dropped.completed) {
+      if (!reportsCumulativeUsage(dropped.provider ?? feedProvider)) noteTurnMissing(dropped.turnId, dropped.endAt);
+    }
     if (reportsCumulativeUsage(dropped.provider ?? feedProvider)) return;
-    noteTurnMissing(dropped.turnId, dropped.endAt);
+    // A dropped entry leaves no trustworthy snapshot baseline for the next turn's
+    // difference, whether or not it carried its own usage.
+    prevOutputTokens = null;
+  };
+  const clearPendingTurnEnds = (): void => {
+    const dropped = pendingTurnEnds;
+    pendingTurnEnds = [];
+    for (const entry of dropped) noteDroppedPendingTurnEnd(entry);
   };
   const resetTurnTps = () => {
     prevOutputTokens = null;
     currentTurnProvider = null;
     turnStartedAt = null;
     turnStartedFromEvent = false;
-    dropPendingTurnEnd();
+    clearPendingTurnEnds();
+    clearLiveUserMessage(input.agentId);
+    firstReadSettled = false;
     pendingOfflineGap = null;
     ledgerBackfillAnswered = false;
     pendingLedgerTurns.clear();
@@ -536,11 +591,15 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       if (turnStartedAt === null && !turnStartedFromEvent) turnStartedAt = snapshotStartedAt;
       return;
     }
-    if (turnStartedAt !== null || pendingTurnEnd === null) return;
-    if (pendingTurnEnd.turnId !== turnId || pendingTurnEnd.startFromEvent) return;
-    if (pendingTurnEnd.turnDurationMs !== null || pendingTurnEnd.endAt === null) return;
-    pendingTurnEnd.turnDurationMs = pendingTurnEnd.endAt >= snapshotStartedAt
-      ? pendingTurnEnd.endAt - snapshotStartedAt
+    if (turnStartedAt !== null) return;
+    let pending: PendingTurnEnd | undefined;
+    for (let i = pendingTurnEnds.length - 1; i >= 0; i -= 1) {
+      if (pendingTurnEnds[i]!.turnId === turnId) { pending = pendingTurnEnds[i]; break; }
+    }
+    if (!pending || pending.startFromEvent) return;
+    if (pending.turnDurationMs !== null || pending.endAt === null) return;
+    pending.turnDurationMs = pending.endAt >= snapshotStartedAt
+      ? pending.endAt - snapshotStartedAt
       : null;
   };
   // A turn that finished while this conversation had no live subscription leaves no end
@@ -548,17 +607,28 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // Only a truly idle snapshot qualifies (a running or queued turn with no active turn yet
   // must not hide the previous reading). Hermes waits for this generation's ledger backfill;
   // when that answer already arrived, the stored ledger results settle it now.
-  const evaluateOfflineGap = (snapshotIdle: boolean, snapshotProvider: string | null): void => {
+  const evaluateOfflineGap = (snapshotIdle: boolean, snapshotProvider: string | null, firstSuccessfulRead: boolean): void => {
     if (!snapshotIdle) { pendingOfflineGap = null; return; }
     const latest = latestTurnTpsForScan(input.agentId);
     if (!latest) { pendingOfflineGap = null; return; }
     const candidate = offlineTurnWithoutReading(latestEntries, latest.at);
     if (!candidate) { pendingOfflineGap = null; return; }
+    // A turn still waiting in the pending queue has not settled yet: this scan may not
+    // judge it, and an untagged candidate cannot be matched against a non-empty queue.
+    if (pendingTurnEnds.length > 0 && (candidate.turnId === null || pendingTurnEnds.some(entry => entry.turnId === candidate.turnId))) {
+      pendingOfflineGap = null;
+      return;
+    }
     // A live turn whose ledger answer is still in flight settles through that answer.
     if (candidate.turnId && pendingLedgerTurns.has(candidate.turnId)) {
       pendingOfflineGap = null;
       return;
     }
+    // A provisional marker is written only by the first successful page read of this
+    // subscription/data generation, and never while a live user message is still waiting
+    // for its turn to start or end.
+    const provisionalAllowed = firstSuccessfulRead && !hasLiveUserMessage(input.agentId);
+    if (candidate.unanswered && !provisionalAllowed) return;
     if (reportsCumulativeUsage(snapshotProvider ?? feedProvider)) {
       if (ledgerBackfillAnswered) {
         pendingOfflineGap = null;
@@ -684,7 +754,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
           const latestNow = latestTurnTpsForScan(input.agentId);
           const filledByTurn = candidate.turnId ? hasTurnTpsReading(input.agentId, candidate.turnId) : false;
           const filledByNewerReading = latestNow !== null && latestNow.at > candidate.readingAt;
-          if (!filledByTurn && !filledByNewerReading) {
+          if (!filledByTurn && !filledByNewerReading && !(candidate.unanswered && hasLiveUserMessage(input.agentId))) {
             noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, candidate.unanswered);
           }
         }
@@ -776,16 +846,49 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     // Work queued before an error or a generation change keeps its original binding: it
     // cannot adopt the newer generation and publish under a subscription it never saw.
     if (!bindingIsCurrent(at)) return VOID;
+    const firstSuccessfulRead = !firstReadSettled;
     publishEntries(input.agentId, entries, pageTurnId, pageEpoch);
     noteTimelineWindow(input.agentId, pageEpoch, maxSeq);
     latestEntries = entries;
     latestPageTurnId = pageTurnId;
-    if (pendingTurnEnd !== null && tpsStampAtRequest === tpsEndStamp) {
-      const ended = pendingTurnEnd;
-      pendingTurnEnd = null;
-      const snapshotProvider = typeof refreshed?.agent?.provider === "string" ? refreshed.agent.provider : null;
-      const provider = ended.provider ?? snapshotProvider;
-      if (reportsCumulativeUsage(provider)) {
+    const snapshotProvider = typeof refreshed?.agent?.provider === "string" ? refreshed.agent.provider : null;
+    let settledAnyTurnEnd = false;
+    const remaining: PendingTurnEnd[] = [];
+    for (const ended of pendingTurnEnds) {
+      // A read requested before this turn ended cannot settle it; a later read does.
+      if (ended.endStamp > tpsStampAtRequest) { remaining.push(ended); continue; }
+      settledAnyTurnEnd = true;
+      if (ended.superseded) {
+        // A superseded turn may only use the usage its own end event carried and its own
+        // reply row found by turn id: the snapshot total may already include the next turn.
+        if (ended.completed && ended.usageTokens !== null) {
+          if (ended.turnId) {
+            const reading = computeTurnTps({
+              tokens: ended.usageTokens,
+              turnDurationMs: ended.turnDurationMs,
+            });
+            const at = reading ? latestAssistantEntryAtForTurn(entries, ended.turnId, pageTurnId) : null;
+            if (reading && at !== null) {
+              attachTurnTps(input.agentId, at, reading, ended.turnId);
+              clearTurnMissing(ended.turnId, ended.endAt ?? at);
+            } else {
+              noteTurnMissing(ended.turnId, ended.endAt);
+            }
+          } else {
+            // Without a turn id the reply row cannot be matched: it stays a miss.
+            noteTurnMissing(ended.turnId, ended.endAt);
+          }
+        } else if (ended.completed) {
+          // No own usage for a superseded turn: it stays a miss.
+          noteTurnMissing(ended.turnId, ended.endAt);
+        }
+        // A superseded settlement never leaves the snapshot total as the next turn's
+        // baseline, whatever the turn's outcome or own usage: the snapshot may already
+        // include part of the next turn and would make its difference too small.
+        prevOutputTokens = null;
+        continue;
+      }
+      if (reportsCumulativeUsage(ended.provider ?? snapshotProvider)) {
         // Hermes family readings come from the session ledger RPC, never from the
         // cumulative provider counter; that request is issued on the turn-end event.
       } else if (ended.completed) {
@@ -813,8 +916,9 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         // A failed or canceled turn can still have spent tokens; move the baseline to its end.
         prevOutputTokens = outputTokens;
       }
-    } else if (pendingTurnEnd === null && tpsStampAtRequest === tpsEndStamp) {
-      const snapshotProvider = typeof refreshed?.agent?.provider === "string" ? refreshed.agent.provider : null;
+    }
+    pendingTurnEnds = remaining;
+    if (!settledAnyTurnEnd && pendingTurnEnds.length === 0 && tpsStampAtRequest === tpsEndStamp) {
       // The idle host's snapshot total becomes the baseline for the next turn. A turn that
       // was running at the refresh (or started while the snapshot was in flight) yields no
       // baseline, so its end cannot be mistaken for a whole turn's output.
@@ -831,8 +935,9 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       && snapshotNextTurnPending !== true
       && snapshotStatus !== "running"
       && snapshotStatus !== "initializing";
-    evaluateOfflineGap(snapshotIdle, refreshed?.agent?.provider ?? null);
+    evaluateOfflineGap(snapshotIdle, refreshed?.agent?.provider ?? null, firstSuccessfulRead);
     requestLedgerBackfillOnce(at);
+    firstReadSettled = true;
     return latestAssistantEntryAt(entries, pageTurnId);
   };
 
@@ -916,23 +1021,26 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     if (event.type === "turn_started") {
       // The turn is running, not finished: a premature marker for this same turn (or an
       // offline marker with no turn id) is withdrawn; its real end decides again.
+      clearLiveUserMessage(input.agentId);
+      for (const pending of pendingTurnEnds) pending.superseded = true;
       withdrawTurnTpsMissingOnStart(input.agentId, event.turnId ?? null);
       if (event.turnId) {
         streamingTurnId = event.turnId;
         streamingTurnEnded = false;
         turnStartStamp += 1;
-        // A new turn starts: remember its wall-clock start and drop the previous turn's end.
+        // A new turn starts: remember its wall-clock start. Earlier pending ends stay in
+        // the queue, marked superseded, so they can still settle their own reading.
         turnStartedAt = timestampOf(message);
         turnStartedFromEvent = true;
         currentTurnProvider = eventProvider(event);
         requestLedgerBackfillOnce(binding(), currentTurnProvider ?? feedProvider);
-        dropPendingTurnEnd();
         pendingOfflineGap = null;
         tpsEndStamp += 1;
       }
       return;
     }
     if (event.type === "turn_completed" || event.type === "turn_failed" || event.type === "turn_canceled") {
+      clearLiveUserMessage(input.agentId);
       if (streamingTurnId && event.turnId !== streamingTurnId) return;
       if (event.type === "turn_completed" && streamingTurnId) {
         // A completed turn is no longer streaming: its committed row may publish even if a
@@ -946,21 +1054,29 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       const turnDurationMs = turnStartedAt !== null && endAt !== null && endAt >= turnStartedAt ? endAt - turnStartedAt : null;
       const endedProvider = eventProvider(event) ?? currentTurnProvider ?? feedProvider;
       const endedTurnId = event.turnId ?? streamingTurnId;
-      dropPendingTurnEnd();
       pendingOfflineGap = null;
-      pendingTurnEnd = {
-        completed: event.type === "turn_completed",
-        usageTokens: typeof completedUsage === "number" && Number.isFinite(completedUsage) ? completedUsage : null,
-        turnDurationMs,
-        endAt,
-        startFromEvent: turnStartedFromEvent,
-        provider: endedProvider,
-        turnId: endedTurnId,
-      };
+      for (const pending of pendingTurnEnds) pending.superseded = true;
+      const endStamp = ++tpsEndStamp;
+      if (!reportsCumulativeUsage(endedProvider)) {
+        if (pendingTurnEnds.length >= MAX_PENDING_TURN_ENDS) {
+          const oldest = pendingTurnEnds.shift();
+          if (oldest) noteDroppedPendingTurnEnd(oldest);
+        }
+        pendingTurnEnds.push({
+          completed: event.type === "turn_completed",
+          usageTokens: typeof completedUsage === "number" && Number.isFinite(completedUsage) ? completedUsage : null,
+          turnDurationMs,
+          endAt,
+          startFromEvent: turnStartedFromEvent,
+          provider: endedProvider,
+          turnId: endedTurnId,
+          endStamp,
+          superseded: false,
+        });
+      }
       currentTurnProvider = null;
       turnStartedAt = null;
       turnStartedFromEvent = false;
-      tpsEndStamp += 1;
       if (event.type !== "turn_completed") {
         // A failed or canceled turn has no reading: the composer's last-turn line hides as
         // soon as the end event arrives.
@@ -976,8 +1092,10 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     }
     if (event.type === "timeline") {
       const item = event.item;
-      if (item.type === "user_message") enqueue(false, binding());
-      else if (item.type === "assistant_message" && streamingTurnId === null) enqueue(false, binding());
+      if (item.type === "user_message") {
+        noteLiveUserMessage(input.agentId);
+        enqueue(false, binding());
+      } else if (item.type === "assistant_message" && streamingTurnId === null) enqueue(false, binding());
     }
   };
 
@@ -999,6 +1117,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       dataEpoch += 1;
       queued.length = 0;
       resetTurnTps();
+      invalidateLatestTurn(input.agentId);
       noteAgentTimelineInvalidation(input.agentId);
       if (accepting) {
         enqueue(event.type === "subscription_restored" ? false : historyFull, binding());
@@ -1011,6 +1130,9 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       return;
     }
     if (!accepting) {
+      // A user message buffered while the first read is in flight still counts as seen
+      // live: that turn has not started or ended yet, so the scan must not mark it.
+      if (event.type === "timeline" && event.item.type === "user_message") noteLiveUserMessage(input.agentId);
       queued.push({ subscription, epoch: dataEpoch, message });
       return;
     }

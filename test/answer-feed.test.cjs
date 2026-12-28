@@ -917,3 +917,246 @@ test("a reply row on a page returned while its turn is still streaming stays wit
   await settle();
   assert.equal(watched.currentCard()?.at, 30, "the finished row publishes after its completion");
 });
+
+test("the latest ended turn entry follows the feed through a completed turn and a running turn", async t => {
+  const { h, feed, host } = await fixture(t);
+  const contexts = h.load("client/answer-context.ts");
+  const agent = host.agent("a");
+  const edit = (filePath, at, turnId) => ({
+    provider: "mock",
+    item: { type: "tool_call", detail: { type: "edit", filePath } },
+    turnId,
+    timestamp: new Date(at).toISOString(),
+    seqStart: at, seqEnd: at,
+    sourceSeqRanges: [{ startSeq: at, endSeq: at }],
+    collapsed: [],
+  });
+  agent.state.recent = [
+    entry("user_message", "Previous task", 10, "t1"),
+    edit("src/prev.ts", 11, "t1"),
+    entry("assistant_message", one, 12, "t1"),
+  ];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+  await settle();
+  assert.equal(contexts.latestTurnTps("a"), null, "a turn finished without usage produced a reading");
+  const first = contexts.latestTurnEntry("a");
+  assert.ok(first, "a completed turn with no reading produced no entry");
+  assert.equal(first.at, 12);
+  assert.equal(first.context.asked, "Previous task");
+  assert.equal(first.context.fileDetails[0].path, "src/prev.ts");
+
+  // The next turn is running: its user message (no turn id) and tool row are excluded.
+  agent.state.activeTurn = "t2";
+  agent.handle.emit({ type: "turn_started", provider: "mock", turnId: "t2" });
+  agent.state.recent = [
+    ...agent.state.recent,
+    entry("user_message", "Next task", 20),
+    edit("src/next.ts", 21, "t2"),
+  ];
+  agent.handle.emit({ type: "timeline", item: { type: "user_message", text: "Next task" } });
+  await settle();
+  const running = contexts.latestTurnEntry("a");
+  assert.ok(running, "the entry disappeared while the next turn was running");
+  assert.equal(running.at, 12, "the entry followed the running turn or an earlier turn");
+  assert.equal(running.context.fileDetails[0].path, "src/prev.ts");
+
+  // The running turn completes without usage: it becomes the latest ended turn.
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 50, "t2")];
+  agent.handle.emit({ type: "turn_completed", provider: "mock", turnId: "t2" });
+  await settle();
+  assert.equal(contexts.latestTurnTps("a"), null);
+  const completed = contexts.latestTurnEntry("a");
+  assert.ok(completed, "the completed turn with no reading produced no entry");
+  assert.equal(completed.at, 50, "the entry stayed on the previous turn after the next one ended");
+  assert.equal(completed.context.asked, "Next task");
+  assert.equal(completed.context.fileDetails[0].path, "src/next.ts");
+});
+
+const latestFeedEdit = (filePath, at, turnId) => ({
+  provider: "mock",
+  item: { type: "tool_call", detail: { type: "edit", filePath } },
+  turnId,
+  timestamp: new Date(at).toISOString(),
+  seqStart: at, seqEnd: at,
+  sourceSeqRanges: [{ startSeq: at, endSeq: at }],
+  collapsed: [],
+});
+
+test("rewind replaces the latest turn entry with the remaining turn and clears an empty page", async t => {
+  const { h, feed, host } = await fixture(t);
+  const contexts = h.load("client/answer-context.ts");
+  const agent = host.agent("a");
+  const earlier = [
+    entry("user_message", "Earlier task", 8, "t1"),
+    latestFeedEdit("src/old.ts", 9, "t1"),
+    entry("assistant_message", one, 10, "t1"),
+  ];
+  agent.state.recent = [
+    ...earlier,
+    entry("user_message", "Latest task", 18, "t2"),
+    latestFeedEdit("src/new.ts", 19, "t2"),
+    entry("assistant_message", one, 20, "t2"),
+  ];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+  await settle();
+  const before = contexts.latestTurnEntry("a");
+  assert.equal(before.at, 20);
+  assert.equal(before.context.fileDetails[0].path, "src/new.ts");
+  assert.equal(before.context.asked, "Latest task");
+
+  agent.state.recent = earlier;
+  agent.handle.emit({ type: "rewind" });
+  await settle();
+  const after = contexts.latestTurnEntry("a");
+  assert.ok(after, "rewind to the earlier turn left no entry");
+  assert.equal(after.at, 10, "the entry kept the rewound-away turn");
+  assert.equal(after.context.asked, "Earlier task");
+  assert.equal(after.context.fileDetails[0].path, "src/old.ts");
+
+  agent.state.recent = [];
+  agent.handle.emit({ type: "rewind" });
+  await settle();
+  assert.equal(contexts.latestTurnEntry("a"), null, "rewind to an empty timeline kept the entry");
+  assert.equal(contexts.latestEndedTurn("a"), null);
+});
+
+test("timeline replacement updates the entry to the new page and clears an empty page", async t => {
+  const { h, feed, host } = await fixture(t);
+  const contexts = h.load("client/answer-context.ts");
+  const agent = host.agent("a");
+  const earlier = [
+    entry("user_message", "Earlier task", 8, "t1"),
+    latestFeedEdit("src/old.ts", 9, "t1"),
+    entry("assistant_message", one, 10, "t1"),
+  ];
+  agent.state.recent = [
+    ...earlier,
+    entry("user_message", "Latest task", 18, "t2"),
+    latestFeedEdit("src/new.ts", 19, "t2"),
+    entry("assistant_message", one, 20, "t2"),
+  ];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+  await settle();
+  assert.equal(contexts.latestTurnEntry("a").at, 20);
+
+  agent.state.recent = earlier;
+  agent.handle.emit({ type: "replacement" });
+  await settle();
+  const replaced = contexts.latestTurnEntry("a");
+  assert.ok(replaced, "replacement with the earlier turn left no entry");
+  assert.equal(replaced.at, 10, "the entry kept the replaced-away turn");
+  assert.equal(replaced.context.asked, "Earlier task");
+  assert.equal(replaced.context.fileDetails[0].path, "src/old.ts");
+
+  agent.state.recent = [];
+  agent.handle.emit({ type: "replacement" });
+  await settle();
+  assert.equal(contexts.latestTurnEntry("a"), null, "replacement with an empty page kept the entry");
+});
+
+test("a reconnect with the same page keeps the entry object and does not notify", async t => {
+  const { h, feed, host } = await fixture(t);
+  const contexts = h.load("client/answer-context.ts");
+  const agent = host.agent("a");
+  agent.state.recent = [
+    entry("user_message", "Task", 10, "t1"),
+    latestFeedEdit("src/a.ts", 11, "t1"),
+    entry("assistant_message", one, 12, "t1"),
+  ];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+  await settle();
+  const entryBefore = contexts.latestTurnEntry("a");
+  assert.ok(entryBefore);
+  let notifications = 0;
+  const stop = contexts.subscribeCardContexts(() => { notifications += 1; });
+  t.after(stop);
+  agent.handle.emit({ type: "subscription_restored" });
+  await settle();
+  assert.equal(contexts.latestTurnEntry("a"), entryBefore, "a reconnect with the same page changed the entry object");
+  assert.equal(notifications, 0, "a reconnect with the same page notified listeners");
+});
+
+test("after a reply-less third turn fails, sending and running the fourth keeps the entry on the third", async t => {
+  const { h, feed, host } = await fixture(t);
+  const contexts = h.load("client/answer-context.ts");
+  const agent = host.agent("a");
+  agent.state.recent = [
+    entry("user_message", "Second", 10, "t2"),
+    latestFeedEdit("src/second.ts", 11, "t2"),
+    entry("assistant_message", one, 22, "t2"),
+    entry("user_message", "Third", 30, "t3"),
+  ];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+  await settle();
+  contexts.noteTurnTpsMissing("a", "t3", 30);
+  const third = contexts.latestTurnEntry("a");
+  assert.ok(third && third.at === 30 && third.context.asked === "Third", "no entry for the failed third turn");
+
+  agent.state.recent = [...agent.state.recent, entry("user_message", "Fourth", 40, "t4")];
+  agent.handle.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Fourth" } });
+  await settle();
+  const sent = contexts.latestTurnEntry("a");
+  assert.ok(sent && sent.at === 30, "the page read after sending the fourth message moved the entry");
+  assert.equal(sent.context.asked, "Third");
+
+  agent.state.activeTurn = "t4";
+  agent.state.recent = [...agent.state.recent, latestFeedEdit("src/fourth.ts", 41, "t4")];
+  agent.handle.emit({ type: "turn_started", provider: "mock", turnId: "t4" });
+  agent.handle.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Fourth" } });
+  await settle();
+  const running = contexts.latestTurnEntry("a");
+  assert.ok(running && running.at === 30, "the running fourth turn moved the entry off the third turn");
+  assert.equal(running.context.asked, "Third");
+});
+
+test("a failed turn keeps the entry after the host appends its untagged error row", async t => {
+  const { h, feed, host } = await fixture(t);
+  const contexts = h.load("client/answer-context.ts");
+  const agent = host.agent("a");
+  agent.state.recent = [
+    entry("user_message", "Fix the build", 10, "t1"),
+    latestFeedEdit("src/a.ts", 11, "t1"),
+    entry("assistant_message", "Done.", 12, "t1"),
+  ];
+  const watched = feed.startAnswerFeed({ serverId: "srv", agentId: "a", client: host.client, history: "tail" });
+  t.after(() => watched.stop());
+  await watched.ready;
+  await settle();
+  assert.equal(contexts.latestTurnEntry("a")?.at, 12);
+
+  agent.state.recent = [
+    ...agent.state.recent,
+    entry("assistant_message", "[System Error] ACP agent exited unexpectedly (1)", 20),
+  ];
+  agent.handle.emit({ type: "turn_failed", provider: "mock", turnId: "t1" });
+  await settle();
+  const failed = contexts.latestTurnEntry("a");
+  assert.ok(failed, "a failed turn with its untagged error row produced no entry");
+  assert.equal(failed.at, 20, "the entry did not take the error row's instant");
+  assert.equal(failed.context.asked, "Fix the build");
+  assert.equal(failed.context.fileDetails[0].path, "src/a.ts");
+
+  agent.state.activeTurn = "t2";
+  agent.state.recent = [
+    ...agent.state.recent,
+    entry("user_message", "Next", 30, "t2"),
+    latestFeedEdit("src/b.ts", 31, "t2"),
+  ];
+  agent.handle.emit({ type: "turn_started", provider: "mock", turnId: "t2" });
+  agent.handle.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } });
+  await settle();
+  const running = contexts.latestTurnEntry("a");
+  assert.ok(running && running.at === 20, "the running next turn moved the entry off the failed turn");
+  assert.equal(running.context.asked, "Fix the build");
+});

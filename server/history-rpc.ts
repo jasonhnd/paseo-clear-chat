@@ -21,6 +21,7 @@ import { registerDecisionRecall } from "./decision-recall";
 import type { DecisionLedger } from "./decision-recall";
 import { registerDecisionsForAgent } from "./decisions-for-agent";
 import { rememberPaseo } from "./paseo-handle";
+import { callerCacheKey } from "./cache-keys";
 import { listHistoryConversations } from "./history-conversations";
 import { normalizeProjectlessAgents } from "../shared/projectless-report";
 import { rememberProjectlessAgents } from "./projectless-report-cache";
@@ -104,6 +105,9 @@ export function registerHistoryHandlers(
     server.handle(historyDaysRpc, async (input, context) => {
       requireCompleteRegistration(registration);
       rememberPaseo(context.paseo);
+      // Names this call's handle for the caches the directory read keeps per caller (the
+      // project-less verification); the read itself still uses context.paseo.
+      callerCacheKey(context);
       // A client on Paseo 0.22 reports the project-less agents its app connection sees. The
       // report is only a list of ids: the directory read verifies each with the host's
       // exact-id timeline read, and only the accepted rows are cached for the background pass.
@@ -159,6 +163,7 @@ export function registerHistoryHandlers(
     server.handle(historyDayRpc, async (input, context) => {
       requireCompleteRegistration(registration);
       rememberPaseo(context.paseo);
+      callerCacheKey(context);
       const rawReport = input?.projectlessAgents;
       const { conversations, directoryPartial, verifiedProjectless, rejectedProjectlessIds } = await listHistoryConversations(context.paseo, {
         projectlessAgents: normalizeProjectlessAgents(rawReport),

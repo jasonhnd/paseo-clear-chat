@@ -1076,3 +1076,137 @@ test("a tagged turn's untagged reply waits 30 s before a new automatic turn", t 
   assert.equal(background.toolCalls, 1);
   assert.deepEqual(background.commands.map(command => command.command), ["bg job"]);
 });
+
+test("an untagged system-error row after a tagged reply stays in the turn it ends", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const built = contexts.buildTurnContextScan([
+    user("Fix the build", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    shell("npm test", 3, "t1", 1),
+    reply(4, "t1", "Done."),
+    reply(10, undefined, "[System Error] ACP agent exited unexpectedly (1)"),
+  ], null);
+  contexts.publishCardContexts("a", built.contexts, built.latest);
+  const entry = contexts.latestTurnEntry("a");
+  assert.ok(entry, "a turn ending in a host error notice produced no entry");
+  assert.equal(entry.at, 10, "the entry did not take the notice's instant");
+  assert.equal(entry.replyAt, 4, "the notice became the formal reply instant");
+  assert.equal(entry.context.asked, "Fix the build");
+  assert.equal(entry.context.fileDetails[0].path, "src/a.ts");
+  assert.deepEqual(entry.context.commands.map(command => command.command), ["npm test"]);
+  assert.equal(built.latest.unansweredTurns.length, 0);
+  assert.equal(built.contexts.has(10), false, "the notice stored a reply-keyed context");
+  h.unmount(); h.dispose();
+});
+
+test("an untagged system-error row after tool rows without a reply keeps their turn", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const built = contexts.buildTurnContextScan([
+    user("Run it", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    shell("npm test", 3, "t1", 1),
+    reply(10, undefined, "[System Error] provider crashed"),
+  ], null);
+  contexts.publishCardContexts("a", built.contexts, built.latest);
+  const entry = contexts.latestTurnEntry("a");
+  assert.ok(entry, "a turn with tools and a host error notice produced no entry");
+  assert.equal(entry.at, 10);
+  assert.equal(entry.replyAt, null, "a host notice became a reply instant");
+  assert.equal(entry.context.asked, "Run it");
+  assert.equal(entry.context.fileDetails[0].path, "src/a.ts");
+  assert.deepEqual(entry.context.commands.map(command => command.command), ["npm test"]);
+  assert.equal(built.contexts.has(10), false, "the notice stored a reply-keyed context");
+  h.unmount(); h.dispose();
+});
+
+test("an untagged system-error row after a user-only turn keeps that turn", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const built = contexts.buildTurnContextScan([
+    user("Just words", 1, "t1"),
+    reply(10, undefined, "[System Error] provider crashed"),
+  ], null);
+  contexts.publishCardContexts("a", built.contexts, built.latest);
+  const entry = contexts.latestTurnEntry("a");
+  assert.ok(entry, "a user-only turn ending in a host error notice produced no entry");
+  assert.equal(entry.at, 10);
+  assert.equal(entry.context.asked, "Just words");
+  assert.equal(entry.replyAt, null);
+  assert.equal(built.contexts.has(10), false, "the notice stored a reply-keyed context");
+  h.unmount(); h.dispose();
+});
+
+test("an untagged error row after an answered turn keeps the entry on that turn", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const built = contexts.buildTurnContextScan([
+    user("Ship it", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    reply(3, "t1", "Done."),
+    reply(10, undefined, "[Error] plugin command failed"),
+  ], null);
+  contexts.publishCardContexts("a", built.contexts, built.latest);
+  const entry = contexts.latestTurnEntry("a");
+  assert.ok(entry, "an answered turn followed by an error row produced no entry");
+  assert.equal(entry.at, 10);
+  assert.equal(entry.replyAt, 3);
+  assert.equal(entry.context.asked, "Ship it");
+  assert.equal(entry.context.fileDetails[0].path, "src/a.ts");
+  assert.equal(built.contexts.has(10), false, "the error row stored a reply-keyed context");
+  h.unmount(); h.dispose();
+});
+
+test("a background round after an untagged host notice still starts its own turn", () => {
+  const built = scan([
+    user("Tagged task", 1_000, "t1"),
+    edit("src/a.ts", 2_000, "t1"),
+    reply(3_000, "t1", "Done."),
+    reply(10_000, undefined, "[System Error] failed"),
+    reasoning(30_000),
+    shell("echo bg", 31_000),
+    reply(32_000, undefined, "Background reply"),
+  ]);
+  assert.equal(built.has(10_000), false, "the notice stored a reply-keyed context");
+  assert.equal(built.get(3_000)?.asked, "Tagged task");
+  assert.equal(built.get(3_000)?.files, 1);
+  const background = built.get(32_000);
+  assert.ok(background, "the background round recorded no context");
+  assert.equal(background.asked, null, "the background round joined the tagged turn");
+  assert.equal(background.files, null, "the tagged turn's file leaked into the background round");
+  assert.deepEqual(background.commands.map(command => command.command), ["echo bg"]);
+});
+
+test("a running next turn after an untagged failure notice keeps the entry on the failed turn", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const built = contexts.buildTurnContextScan([
+    user("Fix the build", 1, "t1"),
+    edit("src/a.ts", 2, "t1"),
+    reply(3, "t1", "Done."),
+    reply(10, undefined, "[System Error] provider crashed"),
+    user("Next task", 20, "t2"),
+    edit("src/b.ts", 21, "t2"),
+  ], "t2");
+  contexts.publishCardContexts("a", built.contexts, built.latest);
+  const entry = contexts.latestTurnEntry("a");
+  assert.ok(entry, "the failed turn lost its entry while the next turn ran");
+  assert.equal(entry.at, 10);
+  assert.equal(entry.context.asked, "Fix the build");
+  assert.equal(entry.context.fileDetails[0].path, "src/a.ts");
+  h.unmount(); h.dispose();
+});
+
+test("a host notice with no earlier turn follows the normal turn rule", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const built = contexts.buildTurnContextScan([
+    reply(10, undefined, "[System Error] provider crashed"),
+  ], null);
+  contexts.publishCardContexts("a", built.contexts, built.latest);
+  assert.equal(built.latest.answered?.at, 10);
+  assert.equal(built.latest.answered?.context.asked, null);
+  assert.equal(contexts.latestTurnEntry("a"), null, "a lone host notice drew an entry");
+  h.unmount(); h.dispose();
+});

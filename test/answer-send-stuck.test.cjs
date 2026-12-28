@@ -320,21 +320,20 @@ test("a long conversation reaches a page that starts before the send and misses"
   assert.equal(f.current().liveSendCheck, "missed", "the second page covers the send window");
 });
 
-test("three long pages that never reach the send start are an incomplete check", async t => {
+test("twenty long pages that never reach the send start are an incomplete check", async t => {
   const f = fixture(t);
   f.state.windowMax = 7;
   f.s.noteTimelineWindow("a", "e1", 7);
   await f.startNeverSend();
   await f.tick(15_000);
-  f.state.pages = [
-    { agentId: "a", entries: [entry(NOW + 3_000, "row 3", 10)], hasOlder: true, hasNewer: false, startCursor: { epoch: "e1", seq: 10 } },
-    { agentId: "a", entries: [entry(NOW + 2_000, "row 2", 9)], hasOlder: true, hasNewer: true, startCursor: { epoch: "e1", seq: 9 } },
-    { agentId: "a", entries: [entry(NOW + 1_000, "row 1", 8)], hasOlder: true, hasNewer: true, startCursor: { epoch: "e1", seq: 8 } },
-  ];
+  f.state.pages = Array.from({ length: 20 }, (_, index) => ({
+    agentId: "a", entries: [entry(NOW + 30_000 - index * 1_000, `row ${20 - index}`, 30 - index)],
+    hasOlder: true, hasNewer: index > 0, startCursor: { epoch: "e1", seq: 30 - index },
+  }));
   f.press("option-send-check");
   await flush();
   await flush();
-  assert.equal(f.refetches.length, 3);
+  assert.equal(f.refetches.length, 20);
   assert.equal(f.current().liveSendCheck, "failed");
   assert.notEqual(f.current().sendUnconfirmed, true);
   assert.equal(f.find("option-send-again"), undefined);

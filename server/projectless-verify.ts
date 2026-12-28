@@ -1,6 +1,7 @@
 import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import { PARENT_AGENT_ID_LABEL } from "../shared/pending-approvals";
 import { normalizeProjectlessAgents, type ProjectlessReportAgent } from "../shared/projectless-report";
+import { cacheKeyOf } from "./cache-keys";
 
 /**
  * Host verification of a client's project-less agent report.
@@ -22,6 +23,12 @@ import { normalizeProjectlessAgents, type ProjectlessReportAgent } from "../shar
  * module therefore verifies at most `PROJECTLESS_VERIFY_LIMIT` ids per call, a few at a
  * time, each with its own timeout, and remembers the snapshot for a minute so the rest of
  * that open reuses it. Ids past the cap are left unverified, not treated as failures.
+ *
+ * The remembered snapshots are keyed by the caller (see `cache-keys.ts`): on Paseo 0.23.0 the
+ * handle a call was handed is disposed with the call, so a cache keyed by it would never be
+ * hit again. One account and session share one key and nothing else does — what an id may
+ * read depends on the caller's permissions. The reads themselves always go through the
+ * handle the caller passed in.
  */
 
 /**
@@ -57,7 +64,13 @@ interface VerifyOutcome {
   definitive: boolean;
 }
 
+/** Snapshots by caller key: the account+session key, or the handle when there is none. */
 const snapshots = new WeakMap<object, Map<string, VerifyCacheSlot>>();
+/**
+ * Reads in flight, per handle. A read belongs to the handle that started it: an RPC call's
+ * handle is disposed when its handler returns, so one call never waits on a read a previous
+ * call left behind (see `cache-keys.ts`).
+ */
 const inflight = new WeakMap<object, Map<string, Promise<VerifyOutcome>>>();
 
 function bucket<T>(store: WeakMap<object, Map<string, T>>, paseo: object): Map<string, T> {
@@ -94,19 +107,19 @@ function hostReportAgent(agent: PaseoAgent): ProjectlessReportAgent | null {
 }
 
 function remembered(
-  paseo: object,
+  key: object,
   id: string,
   now: () => number,
 ): VerifyOutcome | undefined {
-  const hit = bucket(snapshots, paseo).get(id);
+  const hit = bucket(snapshots, key).get(id);
   if (!hit) return undefined;
   const age = now() - hit.at;
   if (age < 0 || age > PROJECTLESS_VERIFY_CACHE_MS) return undefined;
   return { row: hit.row, definitive: true };
 }
 
-function remember(paseo: object, id: string, now: () => number, row: ProjectlessReportAgent | null): void {
-  bucket(snapshots, paseo).set(id, { at: now(), row });
+function remember(key: object, id: string, now: () => number, row: ProjectlessReportAgent | null): void {
+  bucket(snapshots, key).set(id, { at: now(), row });
 }
 
 /**
@@ -133,12 +146,13 @@ async function verifyProjectlessAgentOutcome(
   if (!paseo || !agents || typeof agents.ref !== "function" || typeof id !== "string" || !id) {
     return { row: null, definitive: true };
   }
-  const cached = remembered(paseo, id, now);
+  const cacheKey = cacheKeyOf(paseo) ?? paseo;
+  const cached = remembered(cacheKey, id, now);
   if (cached) return cached;
   const pending = bucket(inflight, paseo);
   const existing = pending.get(id);
   if (existing) return existing;
-  const work = readHostSnapshot(paseo, agents, id, now);
+  const work = readHostSnapshot(paseo, cacheKey, agents, id, now);
   pending.set(id, work);
   try {
     return await work;
@@ -149,6 +163,7 @@ async function verifyProjectlessAgentOutcome(
 
 async function readHostSnapshot(
   paseo: object,
+  cacheKey: object,
   agents: NonNullable<PaseoApi["agents"]>,
   id: string,
   now: () => number,
@@ -184,19 +199,23 @@ async function readHostSnapshot(
     // has to ask the host again rather than adopt a snapshot from an abandoned read.
     if (timedOut || page == null) return { row: null, definitive: false };
     if (page.error) {
-      remember(paseo, id, now, null);
+      remember(cacheKey, id, now, null);
       return { row: null, definitive: true };
     }
     const agent = page.agent;
     if (!agent || agent.id !== id) {
-      remember(paseo, id, now, null);
+      remember(cacheKey, id, now, null);
       return { row: null, definitive: true };
     }
     const row = hostReportAgent(agent);
-    remember(paseo, id, now, row);
+    remember(cacheKey, id, now, row);
     return { row, definitive: true };
   } catch {
     if (timedOut) return { row: null, definitive: false };
+    // A read that threw is not proof the agent is gone: when a call ends, the host disposes
+    // the call-scoped handle and the read it still had in flight rejects with the closed
+    // client's error. Keep that answer under the handle it was read with, never under the
+    // shared account+session key, so one call's teardown cannot hide the agent from the next.
     remember(paseo, id, now, null);
     return { row: null, definitive: true };
   } finally {

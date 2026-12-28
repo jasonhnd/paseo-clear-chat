@@ -6,6 +6,7 @@ import {
   answerOutcomePathSchema, safeAnswerFailure,
   type AnswerOutcomeEvent, type AnswerTurnOutcome,
 } from "../shared/answer-outcome";
+import { readBackwardPages } from "../shared/timeline-pages";
 
 type TurnStarted = PluginHookEvents["agent.turn.before"];
 type TurnEnded = PluginHookEvents["agent.turn.after"];
@@ -18,8 +19,30 @@ const MAX_PENDING = 512;
 const MAX_PENDING_PER_AGENT = 16;
 const MAX_PENDING_EXPIRATIONS = 8;
 const MAX_CONCURRENT_READS = 16;
+// A single turn can span several bounded host pages (200 rows / 512 KiB each since Paseo
+// 0.23.0). Walk back to its opener within these limits; an unproven opener publishes nothing.
+const ANSWER_OUTCOME_MAX_PAGES = 20;
+const ANSWER_OUTCOME_PAGE_BUDGET_MS = 5_000;
 
 const keyFor = (agentId: string, id: string) => `${agentId}\u0000${id}`;
+
+/**
+ * True once the read proves the turn's opener is in view: a tagged row of an earlier turn
+ * sits before every row of this turn, or the turn is no longer the tail (nothing to attribute).
+ */
+function turnOpenerReached(
+  entries: readonly { turnId?: string; seqStart?: number }[],
+  turnId: string,
+): boolean {
+  const own = entries.filter(entry => entry.turnId === turnId
+    && typeof entry.seqStart === "number" && Number.isFinite(entry.seqStart));
+  if (own.length === 0) return true;
+  const firstSeq = Math.min(...own.map(entry => entry.seqStart as number));
+  return entries.some(entry =>
+    typeof entry.turnId === "string" && entry.turnId.length > 0 && entry.turnId !== turnId
+    && typeof entry.seqStart === "number" && Number.isFinite(entry.seqStart)
+    && entry.seqStart < firstSeq);
+}
 
 function patchPaths(item: ToolItem): string[] | null {
   // Some projections keep the structured input, others keep only the first edit
@@ -185,11 +208,28 @@ export function createAnswerOutcomes() {
       if (!pendingCounts.has(agentId) || reading.has(turnKey) || reading.size >= MAX_CONCURRENT_READS) return;
       reading.add(turnKey);
       try {
-        const page = await paseo.agents.ref(agentId).timeline.refetch({
+        const timeline = paseo.agents.ref(agentId).timeline;
+        const page = await timeline.refetch({
           direction: "tail", limit: 1, wholeTurns: true, projection: "projected",
         });
         if (stopped || page.error || page.gap || page.staleCursor) return;
-        const entries = page.entries.filter(entry => entry.turnId === turnId).sort((a, b) => a.seqStart - b.seqStart);
+        // A whole-turn page from any host stops at the turn start, so one tiny peek at the
+        // row before it proves the boundary for an ordinary turn without a full extra page.
+        let peek = true;
+        const read = await readBackwardPages({
+          first: page,
+          before: cursor => {
+            const limit = peek ? { limit: 1 } : {};
+            peek = false;
+            return timeline.refetch({ direction: "before", cursor, projection: "projected", ...limit });
+          },
+          maxPages: ANSWER_OUTCOME_MAX_PAGES,
+          deadline: Date.now() + ANSWER_OUTCOME_PAGE_BUDGET_MS,
+          cancelled: () => stopped,
+          enough: entries => turnOpenerReached(entries, turnId),
+        });
+        if (stopped || !read.complete) return;
+        const entries = read.entries.filter(entry => entry.turnId === turnId).sort((a, b) => a.seqStart - b.seqStart);
         const opener = entries[0];
         if (opener?.item.type !== "user_message") return;
         // Prefer the client ID. Some host projections carry the ID only in messageId.

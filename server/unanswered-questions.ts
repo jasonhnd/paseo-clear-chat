@@ -29,13 +29,15 @@ import {
   type UnansweredAgentPlacement,
 } from "./history-conversations";
 import type { HistoryConversation } from "./history-reader";
-import { rememberPaseo } from "./paseo-handle";
+import { hasStartupPaseo, rememberPaseo } from "./paseo-handle";
+import { cacheKeyOf, callerCacheKey, clearCallerCacheKeys } from "./cache-keys";
 import {
   normalizeProjectlessAgents,
   projectlessReportKey,
   type ProjectlessReportAgent,
 } from "../shared/projectless-report";
 import { rememberProjectlessAgents, dropRejectedProjectlessAgents } from "./projectless-report-cache";
+import { readBackwardPages } from "../shared/timeline-pages";
 
 /**
  * The `history.unanswered` method.
@@ -43,11 +45,12 @@ import { rememberProjectlessAgents, dropRejectedProjectlessAgents } from "./proj
  * The rules are the header comment of `shared/unanswered-questions.ts`; this module is the
  * host side of them. It reads the same conversation directory the history reader walks,
  * keeps the conversations whose latest activity is inside the seven-day window, and reads
- * exactly one latest timeline page per candidate. No older page is ever fetched: a question
- * is waiting when its asking reply is on that page, nothing the person wrote follows it, and
- * later prose replies do not hide it. The waiting row's identity hashes the asking reply's
- * own text (`at === reply.at`), never the page's last text, so a later prose reply leaves
- * the notification identity, reminder clock and snooze identity unchanged.
+ * one latest timeline page per candidate. An undecided page (no card and no human reply,
+ * older rows exist) may read a few older pages, because since Paseo 0.23.0 a page holds at
+ * most 200 rows and 512 KiB; an ordinary poll still costs one page. The waiting row's
+ * identity hashes the asking reply's own text (`at === reply.at`), never the page's last
+ * text, so a later prose reply leaves the notification identity, reminder clock and snooze
+ * identity unchanged.
  *
  * The cache keeps the last answer per conversation keyed by the page fingerprint - the last
  * row's host identity and timestamp, the page's row count, the host timeline epoch and the
@@ -55,6 +58,11 @@ import { rememberProjectlessAgents, dropRejectedProjectlessAgents } from "./proj
  * unchanged fingerprint reuses the answer and does not parse the reply again; any other
  * change recomputes it. The cache is bounded and process-wide, like the search cache, and
  * does not outlive the plugin.
+ *
+ * The directory and whole-answer caches are keyed by the caller, not by the handle the call
+ * was handed: on Paseo 0.23.0 every RPC call gets its own `context.paseo` that dies with the
+ * handler (see `cache-keys.ts`). Reading still goes through that call's own handle, never
+ * the plugin's background one, so a call can only ever see what its caller may see.
  */
 
 type Agents = PaseoApi["agents"];
@@ -88,12 +96,21 @@ interface Fingerprint {
   epoch: string | null;
   /** Hash of the page's last assistant text; an in-place rewrite invalidates the entry. */
   replyHash: string | null;
+  /** Identity of a question row found on an older page; 0/0/null when the tail page held it. */
+  questionSeq: number;
+  questionAt: number;
+  questionHash: string | null;
 }
 
 interface CacheEntry {
   fingerprint: Fingerprint;
   reply: ReturnType<typeof unansweredQuestionIn>;
+  /** The asking reply's own text, kept so a cache hit can answer without reading older pages. */
+  askedText: string | null;
 }
+
+/** Older pages an undecided read may walk back; ordinary polls still read one page. */
+const UNANSWERED_EXTRA_PAGES = 3;
 
 interface PendingRead {
   conversationId: string;
@@ -103,10 +120,34 @@ interface PendingRead {
 }
 
 const cache = new Map<string, CacheEntry>();
+/**
+ * Reads still in flight, keyed per handle and conversation (see `inflightKey`). A read
+ * belongs to the handle that started it: an RPC call's handle is disposed when its handler
+ * returns, so a later call must not wait on a read that handle can no longer finish.
+ */
 const inflight = new Map<string, PendingRead>();
 /** Conversations whose last read hit its cap; the next scans read them last (rule 6). */
 const readCooldown = new Map<string, number>();
 let computed = 0;
+
+let handleIds = new WeakMap<object, number>();
+let handleSeq = 0;
+
+/**
+ * One key per handle and conversation. On a host whose calls share one handle (before Paseo
+ * 0.23.0) this is the conversation id alone, as it always was: the second poll waits on the
+ * read the first one gave up on. On a host that scopes a handle to each call, the later call
+ * starts a read of its own instead.
+ */
+function inflightKey(handle: object, conversationId: string): string {
+  let id = handleIds.get(handle);
+  if (id === undefined) {
+    handleSeq += 1;
+    id = handleSeq;
+    handleIds.set(handle, id);
+  }
+  return `${id}\u0000${conversationId}`;
+}
 
 /**
  * The process-wide read lanes (rule 6). The screen's RPC and the notification scan share
@@ -185,10 +226,15 @@ function acquireLane(
  */
 const DIRECTORY_REUSE_MS = 5_000;
 let directoryEpoch = 0;
-let directoryCache = new WeakMap<PaseoApi, {
+let directoryCache = new WeakMap<object, {
   epoch: number; at: number; list: UnansweredDirectory; projectlessKey: string | null;
 }>();
-let approvalRevisions = new WeakMap<PaseoApi, number>();
+/**
+ * Bumped by every invalidation (see `invalidateUnansweredAnswerCache` and its siblings). A
+ * scan that started before one must not store the answer it read before it: the counters are
+ * process-wide because a hook no longer shares a cache key with the calls it invalidates.
+ */
+let approvalRevision = 0;
 
 /**
  * The whole screen answer is reused for a moment too. Several windows or surfaces can ask
@@ -202,7 +248,7 @@ let approvalRevisions = new WeakMap<PaseoApi, number>();
  * started, so an older scan that finishes later never overwrites a newer answer.
  */
 export const UNANSWERED_ANSWER_REUSE_MS = 30_000;
-let answerCache = new WeakMap<PaseoApi, {
+let answerCache = new WeakMap<object, {
   at: number; generatedAt: number; result: UnansweredQuestionsResult; projectlessKey: string | null;
 }>();
 
@@ -304,25 +350,35 @@ export interface UnansweredScanResult {
 }
 
 /**
- * Drop the reused whole answer for one daemon. A turn ending or a person sending a message
- * makes the cached answer stale at once: the next poll must scan instead of serving the
- * pre-turn copy.
+ * Drop the reused whole answers. A turn ending or a person sending a message makes the cached
+ * answer stale at once: the next poll must scan instead of serving the pre-turn copy.
+ *
+ * The invalidation comes from a lifecycle hook, which holds the plugin's own handle
+ * (`server.paseo` on Paseo 0.23.0) while the answers are stored under their callers'
+ * account+session keys. It therefore drops every caller's copy.
+ *
+ * On such a host the counter a scan compares before it stores an answer is bumped too: a scan
+ * that started before the hook must not store what it read before it. An older host keeps the
+ * counter's old meaning (only a permission hook moves it), so a turn hook that merely crossed
+ * a scan never stops that scan's answer from being kept.
  */
 export function invalidateUnansweredAnswerCache(paseo: PaseoApi | null | undefined): void {
-  if (paseo) answerCache.delete(paseo);
+  answerCache = new WeakMap();
+  if (hasStartupPaseo()) approvalRevision += 1;
 }
 
 /** A permission hook also invalidates the directory and any pre-hook cache writes. */
 export function invalidatePendingApprovals(paseo: PaseoApi): void {
-  approvalRevisions.set(paseo, (approvalRevisions.get(paseo) ?? 0) + 1);
-  directoryCache.delete(paseo);
-  invalidateUnansweredAnswerCache(paseo);
+  approvalRevision += 1;
+  directoryCache = new WeakMap();
+  answerCache = new WeakMap();
 }
 
 /** An archived or detached parent changes what the directory lists. */
 export function invalidateUnansweredDirectory(paseo: PaseoApi): void {
-  directoryCache.delete(paseo);
-  invalidateUnansweredAnswerCache(paseo);
+  directoryCache = new WeakMap();
+  answerCache = new WeakMap();
+  if (hasStartupPaseo()) approvalRevision += 1;
 }
 
 /** Test hook: drop every cached conversation, cached answer and in-flight read. */
@@ -333,10 +389,12 @@ export function clearUnansweredCache(): void {
   computed = 0;
   directoryEpoch += 1;
   directoryCache = new WeakMap();
-  approvalRevisions = new WeakMap();
+  approvalRevision = 0;
   answerCache = new WeakMap();
   laneWaiters = [];
   lanesInUse = 0;
+  handleIds = new WeakMap();
+  clearCallerCacheKeys();
 }
 
 /** Test hook: how many conversations the cache holds and how many pages were parsed. */
@@ -370,11 +428,18 @@ function entryAt(entry: PageEntry): number {
  * and the page's last assistant text hash, so an in-place rewrite of the last text is parsed
  * again. The waiting row's own identity is hashed separately from the asking reply's text.
  */
-function pageFingerprint(page: Page, replyText: string | null): Fingerprint {
+function pageFingerprint(
+  page: Page,
+  replyText: string | null,
+  question?: { seq: number; at: number; hash: string } | null,
+): Fingerprint {
   const epoch = typeof page.epoch === "string" && page.epoch.length > 0 ? page.epoch : null;
   const last = page.entries[page.entries.length - 1];
   const replyHash = replyText === null ? null : textHash(replyText);
-  if (!last) return { id: null, seq: 0, at: 0, count: 0, epoch, replyHash };
+  const questionSeq = question?.seq ?? 0;
+  const questionAt = question?.at ?? 0;
+  const questionHash = question?.hash ?? null;
+  if (!last) return { id: null, seq: 0, at: 0, count: 0, epoch, replyHash, questionSeq, questionAt, questionHash };
   return {
     id: itemMessageId(last.item),
     seq: Number.isFinite(last.seqStart) ? last.seqStart : 0,
@@ -382,6 +447,9 @@ function pageFingerprint(page: Page, replyText: string | null): Fingerprint {
     count: page.entries.length,
     epoch,
     replyHash,
+    questionSeq,
+    questionAt,
+    questionHash,
   };
 }
 
@@ -427,7 +495,10 @@ function sameFingerprint(left: Fingerprint, right: Fingerprint): boolean {
     && left.at === right.at
     && left.count === right.count
     && left.epoch === right.epoch
-    && left.replyHash === right.replyHash;
+    && left.replyHash === right.replyHash
+    && left.questionSeq === right.questionSeq
+    && left.questionAt === right.questionAt
+    && left.questionHash === right.questionHash;
 }
 
 function cachePut(agentId: string, entry: CacheEntry): void {
@@ -449,6 +520,8 @@ async function loadConversation(
   conversation: HistoryConversation,
   useCache: boolean,
   readState: { abandoned: boolean },
+  now: () => number,
+  deadline: number,
 ): Promise<Loaded> {
   const unchecked: Loaded = { reply: null, replyFingerprint: null, checked: false };
   let timeline: Timeline;
@@ -483,7 +556,7 @@ async function loadConversation(
       // Re-insert so the bounded eviction drops the least recently used conversation.
       cache.delete(conversation.id);
       cache.set(conversation.id, cached);
-      const askedText = cached.reply ? askingReplyText(entries, cached.reply.at) : replyText;
+      const askedText = cached.askedText;
       return {
         reply: cached.reply,
         replyFingerprint: askedText === null ? cached.fingerprint.replyHash : textHash(askedText),
@@ -500,8 +573,60 @@ async function loadConversation(
     // A malformed page or a parser failure costs this conversation, not the whole answer.
     return unchecked;
   }
-  if (useCache && !readState.abandoned) cachePut(conversation.id, { fingerprint, reply });
+  const provesHumanReply = (mapped: readonly ReturnType<typeof unansweredTimelineEntry>[]) =>
+    mapped.some(entry => entry.kind === "user" && entry.human !== false);
+  if (!reply && !provesHumanReply(entries)) {
+    if (page.hasOlder !== true && page.hasOlder !== false) return unchecked;
+    if (page.hasOlder === true) {
+      // An undecided page: no card, no human reply, older rows exist. Since Paseo 0.23.0 a
+      // default page holds at most 200 rows and 512 KiB, so the waiting card may sit just
+      // behind it. Walk a few older pages inside this read's own deadline; a bad page or a
+      // parser failure is "not verified" (unchecked), never a thrown read or a 60 s cooldown.
+      try {
+        const read = await readBackwardPages({
+          first: page,
+          before: cursor => timeline.refetch({ direction: "before", cursor, projection: "projected" }),
+          maxPages: 1 + UNANSWERED_EXTRA_PAGES,
+          deadline,
+          now,
+          // A host that scopes the handle to the call disposes it when the handler returns,
+          // so a read it gave up on must stop paging at once. An older host's handle lives on:
+          // that read finishes and the next poll shares its answer.
+          cancelled: () => readState.abandoned && hasStartupPaseo(),
+          enough: raw => {
+            const mapped = raw.map(unansweredTimelineEntry);
+            return unansweredQuestionIn(mapped, previewQuestionOptions) !== null || provesHumanReply(mapped);
+          },
+        });
+        // Pages left without a decision are "not verified", never "no question". Whether the
+        // answer may be cached is decided where the cache is written (an abandoned read never
+        // writes): an old host's abandoned read still answers the poll that shares it.
+        if (!read.complete) return unchecked;
+        entries = read.entries.map(unansweredTimelineEntry);
+        reply = unansweredQuestionIn(entries, previewQuestionOptions);
+        const olderReply = reply;
+        if (olderReply && !page.entries.some(entry =>
+          entry.item.type === "assistant_message" && Date.parse(entry.timestamp) === olderReply.at)) {
+          // The question row lives on an older page: its identity joins the fingerprint so a
+          // changed question row can never be answered from a stale cache entry.
+          const questionRaw = read.entries.find(entry =>
+            entry.item.type === "assistant_message" && Date.parse(entry.timestamp) === olderReply.at);
+          if (questionRaw) {
+            const questionText = askingReplyText(entries, olderReply.at);
+            fingerprint = pageFingerprint(page, replyText, {
+              seq: Number.isFinite(questionRaw.seqStart) ? questionRaw.seqStart : 0,
+              at: olderReply.at,
+              hash: questionText === null ? "" : textHash(questionText),
+            });
+          }
+        }
+      } catch {
+        return unchecked;
+      }
+    }
+  }
   const askedText = reply ? askingReplyText(entries, reply.at) : replyText;
+  if (useCache && !readState.abandoned) cachePut(conversation.id, { fingerprint, reply, askedText });
   return {
     reply,
     replyFingerprint: askedText === null ? fingerprint.replyHash : textHash(askedText),
@@ -511,28 +636,36 @@ async function loadConversation(
 }
 
 /**
- * Share one timeline read between polls of the same conversation. The lane belongs to the
- * host read, so a read a scan gave up on is still shared: a second read would put two
- * requests on the same conversation and could push the daemon past four. The host's own
- * request timeout ends a read that truly never answers, and the next scan starts fresh.
+ * Share one timeline read between polls of the same conversation and handle. The lane belongs
+ * to the host read, so a read a scan gave up on is still shared with a poll through the same
+ * handle: a second read would put two requests on the same conversation and could push the
+ * daemon past four. A poll through another handle gets its own read: the handle that started
+ * this one may already be disposed, and its read would then fail for that reason alone. The
+ * host's own request timeout ends a read that truly never answers.
  */
 function sharedLoad(
   agents: Agents,
   conversation: HistoryConversation,
   useCache: boolean,
+  key: string,
+  now: () => number,
 ): PendingRead {
-  const existing = inflight.get(conversation.id);
+  const existing = inflight.get(key);
   if (existing) return existing;
   const pending: PendingRead = {
     conversationId: conversation.id,
     abandoned: false,
     promise: Promise.resolve({ reply: null, replyFingerprint: null, checked: false }),
   };
-  pending.promise = loadConversation(agents, conversation, useCache, pending)
+  // The read's own cap, never the first caller's deadline: a caller that gives up stops
+  // waiting through its own deadline race, and the read goes on for the poll that shares it.
+  pending.promise = loadConversation(
+    agents, conversation, useCache, pending, now, now() + UNANSWERED_READ_CAP_MS,
+  )
     .finally(() => {
-      if (inflight.get(conversation.id) === pending) inflight.delete(conversation.id);
+      if (inflight.get(key) === pending) inflight.delete(key);
     });
-  inflight.set(conversation.id, pending);
+  inflight.set(key, pending);
   return pending;
 }
 
@@ -859,12 +992,15 @@ export async function scanUnansweredQuestions(
   const budgetMs = options.budgetMs;
   const started = now();
   const deadline = started + budgetMs;
-  const approvalRevision = approvalRevisions.get(paseo);
+  const revisionAtStart = approvalRevision;
+  // The caller's key: one object per account+session on Paseo 0.23.0, the handle itself on an
+  // older host or for the background run. The reads below still go through `paseo`.
+  const cacheKey = cacheKeyOf(paseo);
   // The directory listing is part of the answer's ceiling too. If it loses the race, the
   // candidate list is unknown, which the screen already reports as a partial directory.
   // Archived conversations are out of scope and an activity window cannot reach them, so
   // the host is not asked to page through them.
-  const cachedDirectory = directoryCache.get(paseo);
+  const cachedDirectory = cacheKey === null ? undefined : directoryCache.get(cacheKey);
   // A turn-end scan lists again: the reused answer may predate the person's message whose
   // instant is part of the reply identity (see `DIRECTORY_REUSE_MS`). The screen's RPC asks
   // for neither and keeps the reuse.
@@ -893,11 +1029,11 @@ export async function scanUnansweredQuestions(
     );
     if (listed !== null && (!listed.approvals || listed.approvals.checked.length > 0 || !listed.directoryPartial)) {
       listedAt = started;
-      if (!recheckIds && !options.queue && !(listed.approvals && listed.directoryPartial) && approvalRevision === approvalRevisions.get(paseo)) {
-        const current = directoryCache.get(paseo);
+      if (cacheKey !== null && !recheckIds && !options.queue && !(listed.approvals && listed.directoryPartial) && revisionAtStart === approvalRevision) {
+        const current = directoryCache.get(cacheKey);
         // Do not replace a concurrent full directory with a question-only listing.
         if (!current?.list.approvals || listed.approvals || cachedDirectory === current) {
-          directoryCache.set(paseo, { epoch: directoryEpoch, at: listedAt, list: listed, projectlessKey });
+          directoryCache.set(cacheKey, { epoch: directoryEpoch, at: listedAt, list: listed, projectlessKey });
         }
       }
     }
@@ -955,6 +1091,7 @@ export async function scanUnansweredQuestions(
   const unchecked: UnansweredConversation[] = [];
   /** One candidate's outcome; a candidate with no entry was never attempted. */
   const outcomes = new Map<string, { checked: boolean; row: UnansweredScanRow | null }>();
+  const readKey = (conversationId: string): string => inflightKey(paseo as object, conversationId);
   const attempt = async (conversation: HistoryConversation): Promise<void> => {
     const left = deadline - now();
     if (left <= 0) return;
@@ -962,7 +1099,8 @@ export async function scanUnansweredQuestions(
     // spent queued for a shared lane counts against this same deadline.
     const readDeadline = Math.min(deadline, now() + Math.min(UNANSWERED_READ_CAP_MS, left));
     let release: (() => void) | null = null;
-    const existing = inflight.get(conversation.id);
+    const key = readKey(conversation.id);
+    const existing = inflight.get(key);
     if (existing === undefined) {
       release = await acquireLane(readDeadline, now, timers);
       if (release === null) {
@@ -970,9 +1108,9 @@ export async function scanUnansweredQuestions(
         outcomes.set(conversation.id, { checked: false, row: null });
         return;
       }
-      // Another scan may have started the same read while this one waited for a lane; that
-      // read already owns a lane, so this one gives its own lane back.
-      const started = inflight.get(conversation.id);
+      // Another scan through this same handle may have started the read while this one
+      // waited for a lane; that read already owns a lane, so this one gives its own back.
+      const started = inflight.get(key);
       if (started !== undefined) {
         release();
         release = null;
@@ -983,7 +1121,7 @@ export async function scanUnansweredQuestions(
         outcomes.set(conversation.id, { checked: false, row: null });
         return;
       }
-      const pending = sharedLoad(agents, conversation, options.cache);
+      const pending = sharedLoad(agents, conversation, options.cache, key, now);
       // The lane belongs to the host read, not to this answer. A read this answer gave up on
       // still occupies its lane until the host settles it, so two overlapping scans can never
       // put more than four reads on the daemon; the host's own request timeout bounds the wait.
@@ -1143,6 +1281,9 @@ export function registerUnansweredQuestions(
   try {
     server.handle(historyUnansweredRpc, async (input, context): Promise<UnansweredQuestionsResult> => {
       rememberPaseo(context.paseo);
+      // The key this caller's answers are stored under: one per account and session on Paseo
+      // 0.23.0, the call's own handle before that. The scan below reads with context.paseo.
+      const cacheKey = callerCacheKey(context);
       // The report is validated before the reuse check: a changed report must scan again.
       // It is only a list of ids; the scan verifies each with the host's exact-id read and
       // caches nothing the host did not confirm (see the remember call after the scan).
@@ -1152,7 +1293,7 @@ export function registerUnansweredQuestions(
       // The instant this answer's scan starts is its freshness stamp. A caller receives the
       // stamp and a cache hit keeps the stamp of the scan it reuses.
       const startedAt = now();
-      const approvalRevision = approvalRevisions.get(context.paseo);
+      const revisionAtStart = approvalRevision;
       const fresh = input?.fresh === true;
       const recheckAgentIds = input?.recheckAgentIds;
       const rechecking = recheckAgentIds !== undefined;
@@ -1161,8 +1302,8 @@ export function registerUnansweredQuestions(
       const queueRecheckIds = rechecking ? undefined : input?.queueRecheckAgentIds;
       const queueRechecking = queueRecheckIds !== undefined;
       const queue = !rechecking && (input?.queue === true || queueRechecking);
-      if (useCache && !fresh && !queue && !rechecking) {
-        const cached = answerCache.get(context.paseo);
+      if (useCache && !fresh && !queue && !rechecking && cacheKey !== null) {
+        const cached = answerCache.get(cacheKey);
         if (cached && cached.projectlessKey === projectlessKey
           && now() - cached.at <= UNANSWERED_ANSWER_REUSE_MS) return cached.result;
       }
@@ -1223,12 +1364,12 @@ export function registerUnansweredQuestions(
       if (useCache && rechecking && recheckAgentIds.length > 0) {
         // A subset cannot be served as a full answer. Retire any full copy the recheck
         // just bypassed so another poll does not restore its older unchecked state.
-        const previous = answerCache.get(context.paseo);
+        const previous = cacheKey === null ? undefined : answerCache.get(cacheKey);
         if (previous && previous.generatedAt <= startedAt) invalidateUnansweredAnswerCache(context.paseo);
-      } else if (useCache && !rechecking && !queue && !result.directoryPartial && approvalRevision === approvalRevisions.get(context.paseo)) {
-        const previous = answerCache.get(context.paseo);
+      } else if (useCache && cacheKey !== null && !rechecking && !queue && !result.directoryPartial && revisionAtStart === approvalRevision) {
+        const previous = answerCache.get(cacheKey);
         if (!previous || previous.generatedAt <= startedAt) {
-          answerCache.set(context.paseo, { at: now(), generatedAt: startedAt, result, projectlessKey });
+          answerCache.set(cacheKey, { at: now(), generatedAt: startedAt, result, projectlessKey });
         }
       }
       return result;

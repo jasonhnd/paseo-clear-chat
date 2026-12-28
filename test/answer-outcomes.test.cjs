@@ -44,7 +44,7 @@ function fixture(t) {
     return hooks.get("agent.turn.after")({ agent, turnId, outcome }, { paseo: { agents: { ref: agentId => ({ timeline: {
       async refetch(options) {
         reads.push({ agentId, options });
-        return refetch ? await refetch() : { entries, ...page };
+        return refetch ? await refetch() : { entries, hasOlder: false, ...page };
       },
     } }) } } });
   };
