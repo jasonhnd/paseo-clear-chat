@@ -64,11 +64,13 @@ async function fixture(t, options = {}) {
     activeTurn: options.activeTurn ?? null,
     recent: options.recent ?? [user("Go", 100, "t0")],
     subscribeCount: 0,
+    hold: options.initialHold ?? null,
+    readHold: options.initialReadHold ?? null,
   };
   const subscribers = [];
   const handle = {
     async refresh() {
-      return {
+      const snapshot = {
         agent: {
           id: agentId,
           provider: state.provider,
@@ -80,14 +82,26 @@ async function fixture(t, options = {}) {
           ...(state.outputTokens === null ? {} : { lastUsage: { outputTokens: state.outputTokens } }),
         },
       };
+      if (state.hold) {
+        const held = state.hold;
+        state.hold = null;
+        await held;
+      }
+      return snapshot;
     },
     timeline: {
       async refetch() {
+        const entries = state.recent;
+        if (state.readHold) {
+          const held = state.readHold;
+          state.readHold = null;
+          await held;
+        }
         return {
           requestId: "r", agentId, agent: null, direction: "tail", projection: "projected",
           epoch: "e1", reset: false, staleCursor: false, gap: false,
           window: { minSeq: 0, maxSeq: 1000, nextSeq: 1001 }, startCursor: null, endCursor: { epoch: "e1", seq: 1000 },
-          hasOlder: false, hasNewer: false, entries: state.recent, error: null,
+          hasOlder: false, hasNewer: false, entries, error: null,
         };
       },
       subscribe(handler) {
@@ -117,9 +131,11 @@ async function fixture(t, options = {}) {
     });
     t.after(() => second.stop());
   }
-  await watched.ready;
-  if (second) await second.ready;
-  await settle();
+  if (!options.holdReady) {
+    await watched.ready;
+    if (second) await second.ready;
+    await settle();
+  }
   const extraFeeds = [];
   t.after(() => { for (const extra of extraFeeds) extra.stop(); });
   const startAnother = (history = "tail", rpc = options.rpc) => {
@@ -844,16 +860,17 @@ test("a marker made from a stale idle snapshot is withdrawn when that turn start
   agent.state.recent = [...agent.state.recent, user("Next", 5000, "t2")];
   agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } }, 5000);
   await settle();
-  assert.equal(agent.contexts.latestTurnTps("a"), null, "the idle page scan marked the just-sent turn");
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 },
+    "sending a message does not hide the previous reading while its turn has not started");
 
   agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 5100);
   await settle();
   assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 },
-    "the marker is withdrawn once the turn is seen running");
+    "the previous reading stays while the turn is running");
 
   agent.emit({ type: "turn_failed", provider: "mock", turnId: "t2" }, 6000);
   await settle();
-  assert.equal(agent.contexts.latestTurnTps("a"), null, "the real end marks the turn again");
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the real end hides the previous reading");
 });
 
 test("a marker is withdrawn when a later snapshot names that turn as active", async t => {
@@ -882,7 +899,7 @@ test("a later reply with the same known turn id as the reading row is not a newe
   assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
 });
 
-test("an untagged offline marker is withdrawn when a new turn starts", async t => {
+test("a later reply with no turn id after an untagged reading row is not a newer turn", async t => {
   const storage = memoryStorage();
   seedReading(storage);
   const agent = await fixture(t, {
@@ -896,11 +913,21 @@ test("an untagged offline marker is withdrawn when a new turn starts", async t =
   // Both reading row and later row have no turn id: a later reply alone is not a new turn.
   assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
   assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
 
-  // A human user message after the reading row does start a newer untagged turn.
-  agent.state.recent = [...agent.state.recent, entry("user_message", { text: "Next" }, 4000)];
-  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } }, 4000);
-  await settle();
+test("an untagged offline marker is withdrawn when a new turn starts", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [
+      entry("user_message", { text: "Go" }, 100),
+      entry("assistant_message", { text: one }, 2000),
+      entry("user_message", { text: "Next" }, 4000),
+    ],
+  });
+  // The first page read saw a human user message after the reading row with no reply yet:
+  // an unanswered marker without a turn id.
   assert.equal(agent.contexts.latestTurnTps("a"), null);
   const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
   assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: `end:${BASE + 4000}`, endedAt: BASE + 4000, unanswered: true }]);
@@ -1136,4 +1163,106 @@ test("Hermes: a definite ledger-miss marker stays hidden when a new turn starts"
   assert.equal(agent.contexts.latestTurnTps("a"), null);
   saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
   assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 7000 }]);
+});
+
+// A sent message that is still waiting for its turn must not make the composer line
+// disappear. Only the first page read of a subscription/data generation may write a
+// provisional marker, and never while a live message is waiting.
+
+test("sending a message into an idle snapshot keeps the previous reading shown", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2000, "t1")],
+  });
+  agent.state.recent = [...agent.state.recent, user("Next", 5000, "t2")];
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } }, 5000);
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null, "no provisional marker was written for the waiting turn");
+});
+
+test("a second subscription attached while the sent message waits keeps the reading shown", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2000, "t1")],
+  });
+  agent.state.recent = [...agent.state.recent, user("Next", 5000, "t2")];
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } }, 5000);
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+
+  const second = agent.startAnother("full");
+  await second.ready;
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 },
+    "a newly attached full subscription must not mark the waiting turn");
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null);
+});
+
+test("a later idle page read that only shows a user message keeps the previous reading shown", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2000, "t1")],
+  });
+  agent.state.recent = [...agent.state.recent, user("Next", 5000, "t2")];
+  // A read that is not the first successful read of its subscription: no live user event.
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "assistant_message", text: "" } }, 5100);
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null, "a later scan may not write a provisional marker");
+});
+
+test("a user message buffered while the first read is in flight keeps the saved reading shown", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2000, "t1"), user("Next", 5000, "t2")],
+    initialHold: held,
+    holdReady: true,
+  });
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } }, 5000);
+  release();
+  await agent.watched.ready;
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null, "the buffered user message blocked the provisional marker");
+});
+
+test("offline reopen with only a user message hides provisionally and returns when the turn starts", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2000, "t1"), user("Next", 5000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 5000, unanswered: true }]);
+
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 5100);
+  await settle();
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 2000, tokens: 1600, tokensPerSecond: 800 });
+  assert.deepEqual(JSON.parse(storage.getItem(GAP_STORAGE_KEY)).gaps, [],
+    "the provisional marker is withdrawn on start");
+});
+
+test("offline reopen with an answered turn that has no reading hides the earlier reading", async t => {
+  const storage = memoryStorage();
+  seedReading(storage);
+  const agent = await fixture(t, {
+    globals: { localStorage: storage },
+    recent: [user("Go", 100, "t0"), reply(2000, "t1"), user("Next", 5000, "t2"), readCall(6000, "t2")],
+  });
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
 });

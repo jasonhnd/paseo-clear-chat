@@ -46,6 +46,8 @@ export const WEB_REPLY_TPS_TESTID = "web-reply-tps-line";
 const LINE_ATTRIBUTE = "data-web-reply-tps";
 const ROW_SELECTOR = "[data-history-row-id]";
 const CHAT_SELECTOR = '[data-testid="agent-chat-scroll"]';
+/** Suffix the host appends to every later DOM row of a reply split by a queued user message. */
+const SEGMENT_MARKER = ":segment:";
 const RENDER_THROTTLE_MS = 150;
 /** Cap on remembered earlier-reply message ids; the oldest entries are dropped first. */
 const LATER_REPLY_MEMORY_LIMIT = 500;
@@ -79,8 +81,27 @@ export function classifyReplyRow(element: Element, id: string): ReplyRowInfo {
   const user = testid === "user-message" || !!element.querySelector('[data-testid="user-message"]');
   if (user) return { id, messageId, user: true, reply: false };
   const hostReply = testid === "assistant-message" || !!element.querySelector('[data-testid="assistant-message"]');
-  const knownReply = !!agentIdForAssistantMessage(messageId);
+  const knownReply = !!knownReplyMessageId(messageId);
   return { id, messageId, user: false, reply: hostReply || knownReply };
+}
+
+/**
+ * The assistant message id the reply bridge knows for one DOM row message id. A reply that a
+ * queued user message split across two DOM rows keeps its original message id on the first
+ * row, while the host suffixes every later row with `:segment:<time>` (plus `:<n>` when the
+ * same suffix is taken). The bridge only records the original id, so a segment row resolves
+ * through its base id; an unknown id resolves to null.
+ */
+export function knownReplyMessageId(messageId: string): string | null {
+  if (!messageId) return null;
+  if (agentIdForAssistantMessage(messageId)) return messageId;
+  let cut = messageId.lastIndexOf(SEGMENT_MARKER);
+  while (cut > 0) {
+    const base = messageId.slice(0, cut);
+    if (agentIdForAssistantMessage(base)) return base;
+    cut = messageId.lastIndexOf(SEGMENT_MARKER, cut - 1);
+  }
+  return null;
 }
 
 /**
@@ -1248,7 +1269,8 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
           const id = element.getAttribute("data-history-row-id") ?? "";
           if (!id) return [];
           const messageId = element.getAttribute("data-message-id") ?? "";
-          const knownAgent = agentIdForAssistantMessage(messageId);
+          const replyMessageId = knownReplyMessageId(messageId);
+          const knownAgent = replyMessageId ? agentIdForAssistantMessage(replyMessageId) : null;
           const signature = replyRowSignature({
             messageId,
             testid: element.getAttribute("data-testid") ?? "",
@@ -1268,15 +1290,30 @@ export function startWebReplyTps(options: { locale?: string | null } = {}): () =
       let agentId: string | null = null;
       for (const row of rows) {
         if (!row.info.reply) continue;
-        agentId = agentIdForAssistantMessage(row.info.messageId);
+        const replyMessageId = knownReplyMessageId(row.info.messageId);
+        agentId = replyMessageId ? agentIdForAssistantMessage(replyMessageId) : null;
         if (agentId) break;
       }
       if (!agentId) continue;
       const byId = new Map(rows.map(row => [row.info.id, row.element]));
+      // One logical reply can span several DOM rows when a queued user message splits it: the
+      // host keeps the original message id on the first row and suffixes every later row with
+      // `:segment:`. Only the last row of such a reply carries the line, so the split reply
+      // still draws once, under its last piece.
+      const lastRowByReply = new Map<string, string>();
+      for (const row of rows) {
+        if (!row.info.reply) continue;
+        const replyMessageId = knownReplyMessageId(row.info.messageId);
+        if (replyMessageId) lastRowByReply.set(replyMessageId, row.info.id);
+      }
+      const lastPieceRowIds = new Set(lastRowByReply.values());
       for (const turn of turnReplyRows(rows.map(row => row.info))) {
-        for (const picked of chooseTurnAnchors(turn, row => (
-          agentIdForAssistantMessage(row.messageId) === agentId ? getReplyTps(agentId, row.messageId) : null
-        ))) {
+        for (const picked of chooseTurnAnchors(turn, row => {
+          if (!lastPieceRowIds.has(row.id)) return null;
+          const replyMessageId = knownReplyMessageId(row.messageId);
+          if (!replyMessageId) return null;
+          return agentIdForAssistantMessage(replyMessageId) === agentId ? getReplyTps(agentId, replyMessageId) : null;
+        })) {
           const element = byId.get(picked.row.id);
           if (!element) continue;
           if (picked.hasLaterReply && picked.row.messageId) {

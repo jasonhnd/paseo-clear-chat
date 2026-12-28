@@ -27,7 +27,10 @@ import type { ProjectlessReportAgent } from "../shared/projectless-report";
 export interface BackgroundArchiveOptions {
   archive: HistoryArchive;
   decisionTurns?: DecisionTurns;
-  /** The host API remembered from an RPC call or a lifecycle hook; null before either. */
+  /**
+   * The host API: `server.paseo` on hosts that provide it, otherwise the handle remembered
+   * from an RPC call or a lifecycle hook; null before either.
+   */
   paseo: PaseoApi | null;
   /** Hermes root, defaulted from `~/.hermes` by the reader when absent. */
   root?: string;

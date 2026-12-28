@@ -19,7 +19,7 @@ import {
 } from "./server/unanswered-questions";
 import type { UnansweredAgentPlacement } from "./server/history-conversations";
 import { forgetArchivedAgentPlacement, noteAgentPlacement } from "./server/agent-placements";
-import { currentPaseo, forgetPaseo, rememberPaseo } from "./server/paseo-handle";
+import { currentPaseo, forgetPaseo, rememberPaseo, rememberStartupPaseo } from "./server/paseo-handle";
 import { createQuestionNotifications, questionNotificationSettings } from "./server/question-notifications";
 import { questionNotificationLanguage } from "./shared/question-notifications";
 import { workspaceArchiveWarnings } from "./server/archive-warning";
@@ -46,6 +46,11 @@ export default function contribute(server: PluginServerContext) {
 }
 
 function registerServer(server: PluginServerContext) {
+  // Paseo 0.23.0 hands the plugin its own long-lived API as `server.paseo`, and scopes every
+  // RPC call's `context.paseo` to that call. Remember the plugin's own handle now, before any
+  // call can come in; on a host without one, the first call or hook still remembers its
+  // handle as before (see paseo-handle.ts).
+  rememberStartupPaseo(server);
   migrateHostSettings();
   const settings = server.registerSettings(presentationSettings);
   const outcomes = createAnswerOutcomes();
@@ -106,9 +111,11 @@ function registerServer(server: PluginServerContext) {
     // directory; absent or expired means the scan sees only the server directory.
     projectlessFile: projectlessReportFile(),
   });
-  // A turn is the other place the host hands the plugin its API. Remembering it lets the
-  // background run archive without a screen having been opened; a host without lifecycle
-  // hooks simply starts the background run after the first history call instead.
+  // A turn is the other place the host hands the plugin its API. On a host with no
+  // `server.paseo` the first one seen is remembered, which lets the background run archive
+  // without a screen having been opened; a host without lifecycle hooks simply starts the
+  // background run after the first history call instead. (With `server.paseo` the startup
+  // handle above is already the one the background run uses.)
   //
   // The same hooks drop the reused `history.unanswered` answer: a message the person sends
   // or a turn that ends changes what is waiting, so the next poll must scan rather than

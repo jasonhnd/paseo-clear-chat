@@ -1328,6 +1328,73 @@ test("every reply with a reading is picked, and only rows with a later reply are
   h.unmount(); h.dispose();
 });
 
+test("a reply split by a queued user message draws once under its last segment, not under the first piece", async t => {
+  const rig = makeReplyGroupRig();
+  const env = setupReplyGroupTest(t, rig);
+  const makePluginReplyRow = (rowId, messageId) => {
+    const row = rig.make("div", { "data-history-row-id": rowId, "data-message-id": messageId, "data-plugin-row": "true" }, rig.rect(380, 0, 840, 148));
+    row.display = "flex";
+    const body = rig.make("div", {}, rig.rect(398, 20, 804, 80));
+    body.display = "block";
+    body.appendText("reply body");
+    row.appendChild(body);
+    rig.root.appendChild(row);
+    return row;
+  };
+  const addOwnTurnFooter = (row, timingText) => {
+    const turnFooter = rig.make("div", { "data-testid": "turn-footer" }, rig.rect(390, 0, 820, 56));
+    const container = rig.make("div", {}, rig.rect(398, 0, 804, 24));
+    const pressable = rig.make("button", {}, rig.rect(454, 0, 553.8, 24));
+    const duration = rig.make("div", { "data-testid": "turn-footer-timing-label", "aria-hidden": "false" }, rig.rect(454, 0, 553.8, 24), rig.rect(454, 5.5, 58.19, 15));
+    duration.textContent = timingText;
+    pressable.appendChild(duration);
+    container.appendChild(pressable);
+    turnFooter.appendChild(container);
+    row.appendChild(turnFooter);
+    return { turnFooter, container, pressable };
+  };
+  const lines = () => rig.doc.querySelectorAll('[data-testid="web-reply-tps-line"]');
+  const byAttr = name => lines().find(line => line.getAttribute("data-web-reply-tps") === name);
+  rig.addUserRow("u1");
+  const piece1 = makePluginReplyRow("r1", "m1");
+  addOwnTurnFooter(piece1, "工作了 0s");
+  env.start();
+  await sleepMs(300);
+  assert.equal(lines().length, 0, "a streaming reply has no reading yet");
+  // The queued second message lands mid-reply: its user row sits between the two DOM rows the
+  // host gives the same logical reply, and the later row carries the host's segment suffix.
+  const user2 = rig.addUserRow("u2");
+  const piece2 = makePluginReplyRow("r2", "m1:segment:lq3k9x");
+  addOwnTurnFooter(piece2, "8:31");
+  env.contexts.noteAssistantMessageTimes("agent-split", [{ messageId: "m1", at: 1000 }]);
+  env.contexts.attachTurnTps("agent-split", 1000, { tokens: 1100, tokensPerSecond: 145 });
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [user2, piece2], removedNodes: [] }]);
+  await sleepMs(800);
+  assert.equal(lines().length, 1);
+  const firstLine = lines()[0];
+  assert.equal(firstLine.getAttribute("data-web-reply-tps"), "r2");
+  assert.equal(firstLine.parentElement, piece2);
+  assert.equal(firstLine.style.position, "static");
+  assert.equal(firstLine.textContent, "本轮 1,100 token · 约 145 token/秒");
+  assert.equal(piece1.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 0, "the first piece never draws the line");
+  // The next turn's reply and its shared footer arrive: round two keeps its own footer line.
+  const row3 = makePluginReplyRow("r3", "m2");
+  const footer = rig.addFooter(row3);
+  env.contexts.noteAssistantMessageTimes("agent-split", [{ messageId: "m2", at: 2000 }]);
+  env.contexts.attachTurnTps("agent-split", 2000, { tokens: 2100, tokensPerSecond: 572 });
+  env.rootObserver().callback([{ type: "childList", target: rig.root, addedNodes: [row3, footer.toolbar, footer.turnFooter], removedNodes: [] }]);
+  await sleepMs(500);
+  assert.equal(lines().length, 2);
+  assert.equal(byAttr("r2").textContent, "本轮 1,100 token · 约 145 token/秒");
+  assert.equal(byAttr("r2").parentElement, piece2);
+  assert.equal(byAttr("r2").style.position, "static");
+  assert.equal(byAttr("r3").textContent, "本轮 2,100 token · 约 572 token/秒");
+  assert.equal(byAttr("r3").parentElement, footer.container);
+  assert.equal(byAttr("r3").style.position, "absolute");
+  assert.equal(piece1.querySelectorAll('[data-testid="web-reply-tps-line"]').length, 0);
+  assert.equal(lines().filter(line => line.textContent.includes("1,100")).length, 1, "the split reply draws its line once");
+});
+
 test("an earlier reply with its own reading waits 600ms then draws in flow under its own body", async t => {
   const rig = makeReplyGroupRig();
   const env = setupReplyGroupTest(t, rig);

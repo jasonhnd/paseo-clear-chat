@@ -68,10 +68,16 @@ function pillFixture(t, options = {}) {
   return { h, contexts, session, Pill, props, draw, one, press };
 }
 
+function publishTurn(contexts, agentId, entries, streamingTurnId = null) {
+  const scan = contexts.buildTurnContextScan(entries, streamingTurnId);
+  contexts.publishCardContexts(agentId, scan.contexts, scan.latest);
+  return scan;
+}
+
 function seedTurn(contexts, options = {}) {
   const agentId = options.agentId ?? "a";
   const entries = options.entries ?? baseEntries;
-  contexts.publishCardContexts(agentId, contexts.buildCardContexts(entries));
+  publishTurn(contexts, agentId, entries);
   contexts.attachTurnTps(agentId, options.at ?? 20, options.tps ?? { tokens: 1600, tokensPerSecond: 425 });
 }
 
@@ -391,16 +397,36 @@ test("a turn with no context block opens with its speed and the empty details li
   });
 });
 
-test("no speed reading hides the line even when the conversation has context", t => {
+test("a completed turn with no reading keeps a plain This turn entry and opens its panel", t => {
   const f = pillFixture(t);
-  f.contexts.publishCardContexts("a", f.contexts.buildCardContexts(baseEntries));
+  publishTurn(f.contexts, "a", baseEntries);
   assert.ok(f.contexts.getCardContext("a", 20), "the fixture has no context");
-  const none = f.draw();
-  assert.equal(none, null, "the line drew without a speed reading");
-  assert.equal(f.h.nodes(none, node => node.props.testID === "turn-tps-pill").length, 0);
-  f.contexts.attachTurnTps("a", 20, { tokens: 1600, tokensPerSecond: 425 });
+  assert.equal(f.contexts.latestTurnTps("a"), null);
   const tree = f.draw();
-  assert.ok(f.one("turn-tps-pill", tree), "the line did not appear once a reading existed");
+  const pill = f.one("turn-tps-pill", tree);
+  assert.ok(pill, "the entry is missing without a reading");
+  assert.equal(pill.props.accessibilityRole, "button");
+  assert.equal(pill.props.accessibilityLabel, "This turn");
+  assert.equal(pill.props.accessibilityHint, "Show this turn's files and commands");
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "This turn");
+  assert.ok(!/\d/.test(f.h.text(f.one("turn-tps-pill-line", tree))), "the entry shows a number");
+  assert.equal(pill.props.style[0].paddingHorizontal, 6);
+  assert.equal(pill.props.style[0].paddingVertical, 2);
+  const opened = f.press("turn-tps-pill", tree);
+  assert.equal(f.h.nodes(opened, node => node.type === "SDK.Modal")[0].props.title, "This turn");
+  assert.equal(f.h.text(f.one("option-turn-asked", opened)), "Your last message: Ship the parser change");
+  assert.equal(f.h.text(f.one("option-turn-file-0", opened)), "client/answer-queue.ts +2 −1");
+  assert.equal(f.h.text(f.one("option-turn-command-0", opened)), "npm test · exit 1");
+  assert.equal(f.one("option-turn-tps", opened), undefined, "a speed line appeared without a reading");
+  f.h.nodes(opened, node => node.type === "SDK.Modal")[0].props.onOpenChange(false);
+  const closed = f.draw();
+  assert.equal(f.one("option-turn-details", closed), undefined, "the entry panel did not close");
+  assert.equal(f.one("turn-tps-pill", closed).props.accessibilityState.expanded, false);
+
+  f.contexts.attachTurnTps("a", 20, { tokens: 1600, tokensPerSecond: 425 });
+  const withReading = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", withReading)), "Last turn 1,600 tokens · ~425 tokens/s",
+    "the entry did not switch back to the reading line");
 });
 
 test("the panel lists every file and command and expands the rest from the pill", t => {
@@ -647,16 +673,19 @@ test("closing a panel with no reading does not move focus and stays closed when 
   assert.equal(f.one("turn-tps-pill", tree).props.accessibilityState.expanded, false);
 });
 
-test("no reading and no open panel draws nothing", t => {
+test("no reading and a turn with nothing to show draws nothing", t => {
   const f = pillFixture(t);
-  seedTurn(f.contexts);
-  const reading = latestReadingControl(f.contexts);
-  reading.hide();
+  publishTurn(f.contexts, "a", []);
+  assert.equal(f.draw(), null, "something drew without a turn");
+  publishTurn(f.contexts, "a", [
+    { at: 1, type: "user_message", text: "【通知】请继续" },
+    { at: 20, type: "assistant_message", text: "Done." },
+  ]);
+  assert.equal(f.contexts.latestTurnTps("a"), null);
+  assert.equal(f.contexts.latestTurnEntry("a"), null, "an automatic turn with no details produced an entry");
   const tree = f.draw();
-  assert.equal(tree, null, "something drew with no reading and no open panel");
+  assert.equal(tree, null, "something drew with no reading and no turn details");
   assert.equal(f.h.nodes(tree, node => node.props.testID === "turn-tps-pill" || node.props.testID === "option-turn-details").length, 0);
-  reading.show();
-  assert.ok(f.one("turn-tps-pill", f.draw()), "the line did not come back");
 });
 
 test("switching conversations still closes a panel kept without a reading", t => {
@@ -684,4 +713,401 @@ test("switching conversations still closes a panel kept without a reading", t =>
   tree = f.draw(pillProps("a"));
   assert.equal(f.one("option-turn-details", tree), undefined, "the panel reopened on returning");
   assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "Last turn 1,600 tokens · ~425 tokens/s");
+});
+
+test("a stopped turn with no reply row still opens its files, commands and copy summary", async t => {
+  const entries = [
+    { at: 1, type: "user_message", text: "Fix the build" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/a.ts" } },
+    { at: 3, type: "tool_call", detail: { type: "shell", command: "npm run build", exitCode: 1 } },
+  ];
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", entries);
+  assert.equal(f.contexts.latestTurnTps("a"), null);
+  const ended = f.contexts.latestEndedTurn("a");
+  assert.equal(ended.at, 3, "the latest turn is keyed by its last row instant");
+  assert.equal(ended.replyAt, null, "a turn with no reply row has no reply instant");
+  assert.equal(ended.context.asked, "Fix the build");
+  assert.equal(ended.context.fileDetails[0].path, "src/a.ts");
+  const tree = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "This turn");
+  const opened = f.press("turn-tps-pill", tree);
+  assert.equal(f.h.text(f.one("option-turn-asked", opened)), "Your last message: Fix the build");
+  assert.equal(f.h.text(f.one("option-turn-file-0", opened)), "src/a.ts");
+  assert.equal(f.h.text(f.one("option-turn-command-0", opened)), "npm run build · exit 1");
+  assert.equal(f.one("option-turn-tps", opened), undefined, "a speed line appeared without a reading");
+  assert.equal(f.one("option-turn-empty", opened), undefined, "the panel showed the empty line with details");
+  f.press("option-turn-copy", opened);
+  await settle();
+  assert.equal(f.h.copies.length, 1);
+  assert.ok(f.h.copies[0].includes("src/a.ts"));
+  assert.ok(f.h.copies[0].includes("npm run build · exit 1"));
+  assert.equal(f.h.copies[0].includes("token"), false, "the copy summary invented a speed line");
+});
+
+test("a failed turn with a host error notice opens its details from the entry", t => {
+  const entries = [
+    { at: 1, type: "user_message", text: "Run the migration" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/db.ts" } },
+    { at: 20, type: "assistant_message", text: "[System Error] provider crashed" },
+  ];
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", entries);
+  assert.equal(f.contexts.latestTurnTps("a"), null);
+  const ended = f.contexts.latestEndedTurn("a");
+  assert.equal(ended.at, 20);
+  assert.equal(ended.replyAt, null, "a host notice is not a formal reply instant");
+  const tree = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "This turn");
+  const opened = f.press("turn-tps-pill", tree);
+  assert.equal(f.h.text(f.one("option-turn-asked", opened)), "Your last message: Run the migration");
+  assert.equal(f.h.text(f.one("option-turn-file-0", opened)), "src/db.ts");
+  assert.equal(f.one("option-turn-tps", opened), undefined);
+});
+
+test("a trailing user-only turn is not switched to until it ends", t => {
+  const entries = [
+    { at: 1, type: "user_message", text: "First task" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/a.ts" } },
+    { at: 3, type: "assistant_message", text: "Done." },
+    { at: 10, type: "user_message", text: "Just sent" },
+  ];
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", entries);
+  assert.equal(f.contexts.latestEndedTurn("a").at, 3, "a fresh user message became the latest ended turn");
+  const before = f.draw();
+  const openedBefore = f.press("turn-tps-pill", before);
+  assert.equal(f.h.text(f.one("option-turn-asked", openedBefore)), "Your last message: First task");
+  assert.equal(f.h.text(f.one("option-turn-file-0", openedBefore)), "src/a.ts");
+  f.h.nodes(openedBefore, node => node.type === "SDK.Modal")[0].props.onOpenChange(false);
+
+  f.contexts.noteTurnTpsMissing("a", "end:200", 200);
+  assert.equal(f.contexts.latestEndedTurn("a").at, 10, "a definite marker ending after the message did not count it");
+  const after = f.draw();
+  const openedAfter = f.press("turn-tps-pill", after);
+  assert.equal(f.h.text(f.one("option-turn-asked", openedAfter)), "Your last message: Just sent");
+  assert.equal(f.h.text(f.one("option-turn-empty", openedAfter)), "No file or command details for this turn.");
+  assert.equal(f.one("option-turn-tps", openedAfter), undefined);
+});
+
+test("a definite marker matches a trailing user-only turn by its turn id", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [{ at: 10, type: "user_message", text: "Only words", turnId: "t9" }]);
+  assert.equal(f.contexts.latestTurnEntry("a"), null, "a just-sent turn without a marker produced an entry");
+  assert.equal(f.draw(), null);
+  f.contexts.noteTurnTpsMissing("a", "t9", 5);
+  const ended = f.contexts.latestEndedTurn("a");
+  assert.equal(ended !== null && ended.at, 10);
+  const tree = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "This turn");
+  const opened = f.press("turn-tps-pill", tree);
+  assert.equal(f.h.text(f.one("option-turn-asked", opened)), "Your last message: Only words");
+  assert.equal(f.h.text(f.one("option-turn-empty", opened)), "No file or command details for this turn.");
+});
+
+test("a provisional missing-reading marker keeps the entry hidden", t => {
+  const entries = [
+    { at: 1, type: "user_message", text: "Ship it" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/a.ts" } },
+  ];
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", entries);
+  assert.ok(f.contexts.latestTurnEntry("a"), "the entry is missing before the marker");
+  f.contexts.noteTurnTpsMissing("a", "end:500", 500, true);
+  assert.equal(f.contexts.latestTurnTps("a"), null);
+  assert.equal(f.contexts.latestTurnEntry("a"), null, "the entry showed behind a provisional marker");
+  assert.equal(f.draw(), null, "something drew behind a provisional marker");
+});
+
+test("a newer turn ending without a reading shows the ended turn entry instead of older numbers", t => {
+  const f = pillFixture(t);
+  seedTurn(f.contexts);
+  assert.ok(f.one("turn-tps-pill-line", f.draw()));
+  f.contexts.noteTurnTpsMissing("a", "t2", 1000);
+  assert.equal(f.contexts.latestTurnTps("a"), null);
+  const tree = f.draw();
+  const line = f.h.text(f.one("turn-tps-pill-line", tree));
+  assert.equal(line, "This turn", "the older reading stayed in the line");
+  assert.ok(!/\d/.test(line), "the entry shows a number");
+  const opened = f.press("turn-tps-pill", tree);
+  assert.equal(f.h.text(f.one("option-turn-file-0", opened)), "client/answer-queue.ts +2 −1");
+});
+
+test("while a new turn is running the entry keeps pointing at the previous ended turn", t => {
+  const entries = [
+    { at: 1, type: "user_message", text: "Older task", turnId: "t1" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/old.ts" }, turnId: "t1" },
+    { at: 3, type: "assistant_message", text: "Done.", turnId: "t1" },
+    { at: 10, type: "user_message", text: "Previous task", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/prev.ts" }, turnId: "t2" },
+    { at: 12, type: "assistant_message", text: "Done.", turnId: "t2" },
+    { at: 20, type: "user_message", text: "Running task" },
+    { at: 21, type: "tool_call", detail: { type: "edit", filePath: "src/run.ts" }, turnId: "t3" },
+  ];
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", entries, "t3");
+  const ended = f.contexts.latestEndedTurn("a");
+  assert.equal(ended.at, 12, "the entry followed the running turn or an earlier turn");
+  assert.equal(ended.context.fileDetails[0].path, "src/prev.ts");
+  const tree = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "This turn");
+  const opened = f.press("turn-tps-pill", tree);
+  assert.equal(f.h.text(f.one("option-turn-asked", opened)), "Your last message: Previous task");
+  assert.equal(f.h.text(f.one("option-turn-file-0", opened)), "src/prev.ts");
+  assert.equal(f.one("option-turn-file-1", opened), undefined, "the running turn's file appeared in the panel");
+});
+
+test("a reading arriving while the entry panel is open switches the line and adds its speed line", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", baseEntries);
+  assert.equal(f.contexts.latestTurnTps("a"), null);
+  let tree = f.press("turn-tps-pill");
+  assert.equal(f.h.text(f.one("option-turn-asked", tree)), "Your last message: Ship the parser change");
+  assert.equal(f.h.text(f.one("option-turn-file-0", tree)), "client/answer-queue.ts +2 −1");
+  assert.equal(f.one("option-turn-tps", tree), undefined);
+  f.contexts.attachTurnTps("a", 20, { tokens: 1600, tokensPerSecond: 425 });
+  tree = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "Last turn 1,600 tokens · ~425 tokens/s");
+  assert.ok(f.one("option-turn-details", tree), "the open panel closed when the reading arrived");
+  assert.equal(f.h.text(f.one("option-turn-tps", tree)), "1,600 tokens this turn · ~425 tokens/s");
+  assert.equal(f.h.text(f.one("option-turn-file-0", tree)), "client/answer-queue.ts +2 −1");
+  assert.equal(f.h.text(f.one("option-turn-asked", tree)), "Your last message: Ship the parser change");
+});
+
+test("a new turn arriving while an entry panel is open leaves the opened turn on screen", t => {
+  const first = [
+    { at: 1, type: "user_message", text: "Old task" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/old.ts" } },
+  ];
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", first);
+  let tree = f.press("turn-tps-pill");
+  assert.equal(f.h.text(f.one("option-turn-asked", tree)), "Your last message: Old task");
+  assert.equal(f.h.text(f.one("option-turn-file-0", tree)), "src/old.ts");
+  const second = [
+    ...first,
+    { at: 10, type: "user_message", text: "New task" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/new.ts" } },
+    { at: 20, type: "assistant_message", text: questions },
+  ];
+  publishTurn(f.contexts, "a", second);
+  f.contexts.attachTurnTps("a", 20, { tokens: 700, tokensPerSecond: 10 });
+  tree = f.draw();
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "Last turn 700 tokens · ~10 tokens/s");
+  assert.ok(f.one("option-turn-details", tree), "the entry panel closed when a new turn arrived");
+  assert.equal(f.h.text(f.one("option-turn-asked", tree)), "Your last message: Old task");
+  assert.equal(f.h.text(f.one("option-turn-file-0", tree)), "src/old.ts");
+  assert.equal(f.one("option-turn-file-1", tree), undefined, "the newer turn's file appeared in the open panel");
+  assert.equal(f.one("option-turn-tps", tree), undefined, "the newer reading appeared in the opened turn");
+});
+
+test("switching conversations closes an entry panel and does not reopen it on return", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 1, type: "user_message", text: "Chat a" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/a.ts" } },
+  ]);
+  publishTurn(f.contexts, "b", [
+    { at: 30, type: "user_message", text: "Chat b" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/b.ts" } },
+  ]);
+  let tree = f.press("turn-tps-pill");
+  assert.ok(f.one("option-turn-details", tree));
+  tree = f.draw(pillProps("b"));
+  assert.equal(f.one("option-turn-details", tree), undefined, "the entry panel stayed open across a switch");
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "This turn");
+  assert.equal(f.one("turn-tps-pill", tree).props.accessibilityState.expanded, false);
+  tree = f.draw(pillProps("a"));
+  assert.equal(f.one("option-turn-details", tree), undefined, "the entry panel reopened on returning");
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), "This turn");
+});
+
+test("keyboard Enter and Space open an entry panel and closing returns focus to the entry", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 1, type: "user_message", text: "Stop here" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/a.ts" } },
+  ]);
+  let tree = f.draw();
+  const pill = f.one("turn-tps-pill", tree);
+  assert.equal(pill.props.tabIndex, 0, "the entry is not in the Tab order");
+  const focused = [];
+  pill.props.ref({
+    isConnected: true, hidden: false, getClientRects: () => [{}], focus: options => focused.push(options),
+  });
+  const key = name => ({ key: name, nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} });
+  pill.props.onKeyDown(key("Enter"));
+  tree = f.draw();
+  assert.ok(f.one("option-turn-details", tree), "Enter did not open the entry panel");
+  assert.equal(f.one("turn-tps-pill", tree).props.accessibilityState.expanded, true);
+  f.h.nodes(tree, node => node.type === "SDK.Modal")[0].props.onOpenChange(false);
+  tree = f.draw();
+  assert.equal(f.one("option-turn-details", tree), undefined);
+  t.mock.timers.tick(0);
+  assert.deepEqual(focused, [{ preventScroll: true }], "the entry did not get focus back");
+  f.one("turn-tps-pill", tree).props.onKeyDown(key(" "));
+  assert.ok(f.one("option-turn-details", f.draw()), "Space did not open the entry panel");
+});
+
+test("the entry speaks English, Simplified Chinese and Japanese", t => {
+  const copy = {
+    en: { title: "This turn", hint: "Show this turn's files and commands", asked: "Your last message: Ship it" },
+    "zh-CN": { title: "这一轮", hint: "查看这一轮改的文件和命令", asked: "你最后说：Ship it" },
+    ja: { title: "このターン", hint: "このターンのファイルとコマンドを表示", asked: "最後に送ったメッセージ：Ship it" },
+  };
+  for (const [locale, expected] of Object.entries(copy)) {
+    const f = pillFixture(t, { locale });
+    publishTurn(f.contexts, "a", [
+      { at: 1, type: "user_message", text: "Ship it" },
+      { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/a.ts" } },
+    ]);
+    const tree = f.draw();
+    const pill = f.one("turn-tps-pill", tree);
+    assert.ok(pill, `${locale}: entry missing`);
+    assert.equal(f.h.text(f.one("turn-tps-pill-line", tree)), expected.title, `${locale}: line`);
+    assert.equal(pill.props.accessibilityLabel, expected.title, `${locale}: accessible name`);
+    assert.equal(pill.props.accessibilityHint, expected.hint, `${locale}: hint`);
+    const opened = f.press("turn-tps-pill", tree);
+    assert.equal(f.h.nodes(opened, node => node.type === "SDK.Modal")[0].props.title, expected.title, `${locale}: title`);
+    assert.equal(f.h.text(f.one("option-turn-asked", opened)), expected.asked, `${locale}: asked line`);
+    assert.equal(f.h.text(f.one("option-turn-file-0", opened)), "src/a.ts", `${locale}: file`);
+  }
+});
+
+test("an older page read does not move the entry backwards", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 10, type: "user_message", text: "Newer task", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/new.ts" }, turnId: "t2" },
+    { at: 20, type: "assistant_message", text: "Done.", turnId: "t2" },
+  ]);
+  const entry = f.contexts.latestTurnEntry("a");
+  assert.equal(entry.at, 20);
+  publishTurn(f.contexts, "a", [
+    { at: 1, type: "user_message", text: "Older task", turnId: "t1" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/old.ts" }, turnId: "t1" },
+    { at: 5, type: "assistant_message", text: "Done.", turnId: "t1" },
+  ]);
+  assert.equal(f.contexts.latestTurnEntry("a"), entry, "an older page replaced the entry");
+  assert.equal(f.contexts.latestEndedTurn("a").at, 20);
+});
+
+test("an untagged running turn keeps the stored previous entry and never falls back to an older one", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 10, type: "user_message", text: "Previous task", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/prev.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+  ]);
+  const stored = f.contexts.latestTurnEntry("a");
+  publishTurn(f.contexts, "a", [
+    { at: 10, type: "user_message", text: "Previous task", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/prev.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+    { at: 30, type: "user_message", text: "Running task" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/run.ts" } },
+  ], "t3");
+  assert.equal(f.contexts.latestTurnEntry("a"), stored, "the untagged running turn changed the entry");
+  assert.equal(f.contexts.latestEndedTurn("a").at, 22);
+  assert.equal(f.contexts.latestEndedTurn("a").context.fileDetails[0].path, "src/prev.ts");
+
+  // A stored newer turn is kept when an older page arrives with an untagged running turn.
+  const older = [
+    { at: 1, type: "user_message", text: "Older task", turnId: "t1" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/old.ts" }, turnId: "t1" },
+    { at: 5, type: "assistant_message", text: "Done.", turnId: "t1" },
+    { at: 30, type: "user_message", text: "Running task" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/run.ts" } },
+  ];
+  publishTurn(f.contexts, "a", older, "t3");
+  assert.equal(f.contexts.latestEndedTurn("a").at, 22, "an older page with an untagged running turn moved the entry back");
+});
+
+test("an untagged running turn with no earlier turn draws nothing", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 30, type: "user_message", text: "Running task" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/run.ts" } },
+  ], "t3");
+  assert.equal(f.contexts.latestEndedTurn("a"), null);
+  assert.equal(f.contexts.latestTurnEntry("a"), null);
+  assert.equal(f.draw(), null, "an untagged running turn with no earlier turn drew an entry");
+});
+
+test("a tagged previous turn with the new turn not on the page still counts as ended", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 10, type: "user_message", text: "Previous task", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/prev.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+  ], "t3");
+  const ended = f.contexts.latestEndedTurn("a");
+  assert.ok(ended, "a tagged earlier turn was treated as the running turn");
+  assert.equal(ended.at, 22);
+  assert.equal(ended.context.asked, "Previous task");
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", f.draw())), "This turn");
+});
+
+test("a page with only the running turn keeps the stored previous entry", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 10, type: "user_message", text: "Previous task", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/prev.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+  ]);
+  const stored = f.contexts.latestTurnEntry("a");
+  assert.equal(stored.at, 22);
+  publishTurn(f.contexts, "a", [
+    { at: 30, type: "user_message", text: "Running task" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/run.ts" }, turnId: "t3" },
+  ], "t3");
+  assert.equal(f.contexts.latestTurnEntry("a"), stored, "a page with only the running turn dropped the stored entry");
+  assert.equal(f.contexts.latestEndedTurn("a").at, 22);
+  assert.equal(f.h.text(f.one("turn-tps-pill-line", f.draw())), "This turn");
+});
+
+test("a marked conversation clears an uncertain page, keeps the mark, then follows a clear page", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 1, type: "user_message", text: "Old task", turnId: "t1" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/old.ts" }, turnId: "t1" },
+    { at: 3, type: "assistant_message", text: "Done.", turnId: "t1" },
+  ]);
+  assert.ok(f.contexts.latestTurnEntry("a"));
+  f.contexts.invalidateLatestTurn("a");
+  publishTurn(f.contexts, "a", [
+    { at: 1, type: "user_message", text: "Old task", turnId: "t1" },
+    { at: 2, type: "tool_call", detail: { type: "edit", filePath: "src/old.ts" }, turnId: "t1" },
+    { at: 3, type: "assistant_message", text: "Done.", turnId: "t1" },
+    { at: 30, type: "user_message", text: "Running task" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/run.ts" } },
+  ], "t3");
+  assert.equal(f.contexts.latestEndedTurn("a"), null, "a marked uncertain page kept a stored turn");
+  assert.equal(f.contexts.latestTurnEntry("a"), null);
+  assert.equal(f.draw(), null, "a marked uncertain page drew an entry");
+  publishTurn(f.contexts, "a", [
+    { at: 50, type: "user_message", text: "Correct task", turnId: "t4" },
+    { at: 51, type: "tool_call", detail: { type: "edit", filePath: "src/right.ts" }, turnId: "t4" },
+    { at: 60, type: "assistant_message", text: "Done.", turnId: "t4" },
+  ]);
+  const entry = f.contexts.latestTurnEntry("a");
+  assert.ok(entry, "the clear page after the held mark left no entry");
+  assert.equal(entry.at, 60);
+  assert.equal(entry.context.asked, "Correct task");
+  assert.equal(entry.context.fileDetails[0].path, "src/right.ts");
+});
+
+test("an uncertain running page with an earlier turn but no stored entry draws nothing", t => {
+  const f = pillFixture(t);
+  publishTurn(f.contexts, "a", [
+    { at: 10, type: "user_message", text: "Previous task", turnId: "t2" },
+    { at: 11, type: "tool_call", detail: { type: "edit", filePath: "src/prev.ts" }, turnId: "t2" },
+    { at: 22, type: "assistant_message", text: "Done.", turnId: "t2" },
+    { at: 30, type: "user_message", text: "Running task" },
+    { at: 31, type: "tool_call", detail: { type: "edit", filePath: "src/run.ts" } },
+  ], "t3");
+  assert.equal(f.contexts.latestEndedTurn("a"), null, "the scan gave the second-to-last turn as answered");
+  assert.equal(f.contexts.latestTurnEntry("a"), null);
+  assert.equal(f.draw(), null, "an uncertain running page with no stored entry drew an entry");
 });

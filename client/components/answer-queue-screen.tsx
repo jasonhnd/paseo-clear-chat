@@ -1546,7 +1546,7 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
         const restoring = pending?.sendState === "queued" && (row.replyText === undefined || pending.replyText === row.replyText);
         let reply = restoring
           ? { at: askedAt, text: pending.replyText, running: false }
-          : await readQueueReply(handle, true);
+          : await readQueueReply(handle, true, row.askedAt);
         if (restoring) {
           // This path has no verification page to seed the handle's permission snapshot.
           void handle.refresh?.().then(result => {
@@ -1596,7 +1596,7 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
     void (async () => {
       try {
         const supported = rawBlock === "running" && await checkAnswerQueueSupport(load.handle);
-        const fresh = await readQueueReply(load.handle, supported);
+        const fresh = await readQueueReply(load.handle, supported, row.askedAt);
         if (cancelled || lifecycle.retired || lifecycle.dispatching || getOptionSessionAt(agentId, askedAt)?.sendState === "queued") return;
         if (!fresh || fresh.at !== load.reply.at || fresh.text !== load.reply.text) { retire("changed"); return; }
         if (supported) return;
@@ -1624,7 +1624,7 @@ function QueueCard({ row, title, tokens, compact, hostId, openAgent, agents, adv
     const revision = lifecycle.revision;
     let fresh: QueueReply | null;
     try {
-      fresh = await readQueueReply(handle, true);
+      fresh = await readQueueReply(handle, true, row.askedAt);
       if (fresh?.running && !canQueueAnswer(handle) && !await checkAnswerQueueSupport(handle)) fresh = null;
     }
     catch { throw checkFailure(); }

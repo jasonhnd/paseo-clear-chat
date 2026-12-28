@@ -182,12 +182,17 @@ type Agents = PaseoApi["agents"];
  * `reusable` is true only for a read that was complete and certain. A short read still sets
  * the day's value, because the rows it did read are what the reader has seen and none of
  * them can be counted twice, but it is never replayed: opening the day asks again.
+ *
+ * `detail` may be dropped when the detail cache is full. The record keeps its day, baseline
+ * and per-conversation extra rows, so the grid, the month summary and the ranking keep its
+ * value; without a detail it can no longer be replayed and opening the day reads it again.
  */
 interface DayRecord {
   hostId: string;
   generation: number;
+  day: DayKey;
   baseline: number;
-  detail: CalendarDetailSnapshot;
+  detail: CalendarDetailSnapshot | null;
   conversations: CalendarConversationExtra;
   reusable: boolean;
 }
@@ -243,6 +248,8 @@ interface DaySettlement {
   uncertain: boolean;
   /** What the open list shows, when this read is still the selected day's latest. */
   detail?: CalendarDetailSnapshot;
+  /** Keep an already stored record for this day when `record` is null. */
+  keepRecord?: boolean;
 }
 
 function emptyDetail(day: DayKey): CalendarDetailSnapshot {
@@ -410,12 +417,12 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     for (const record of dayRecords.values()) {
       if (record.hostId !== session.hostId) continue;
       if (record.generation !== session.generation) continue;
-      if (record.baseline !== baselineOf(next.days, record.detail.day)) continue;
+      if (record.baseline !== baselineOf(next.days, record.day)) continue;
       let delta = 0;
       for (const entry of Object.values(record.conversations)) delta += entry.count;
       if (delta <= 0) continue;
-      extraDays[record.detail.day] = delta;
-      extraConversations[record.detail.day] = record.conversations;
+      extraDays[record.day] = delta;
+      extraConversations[record.day] = record.conversations;
     }
     session.snapshot = { ...next, extraDays, extraConversations };
     session.publish(session.snapshot);
@@ -446,20 +453,27 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
    */
   function directory(session: CalendarSession) {
     const isLive = () => active === session && !session.stopped;
-    session.directory ??= listAllConversations(session.agents, isLive).then(listing => {
-      if (listing.directoryPartial) session.directory = null;
-      return listing;
-    }, error => {
-      session.directory = null;
-      throw error;
-    });
+    if (!session.directory) {
+      let pending: Promise<{ conversations: Conversation[]; directoryPartial: boolean }>;
+      pending = listAllConversations(session.agents, isLive).then(listing => {
+        // A failure or a short listing only clears this session's slot when it still holds
+        // this read. A refresh or a retry may have started a newer listing that this one
+        // must not take away.
+        if (listing.directoryPartial && session.directory === pending) session.directory = null;
+        return listing;
+      }, error => {
+        if (session.directory === pending) session.directory = null;
+        throw error;
+      });
+      session.directory = pending;
+    }
     return session.directory;
   }
 
   /** Forgets every record this host may hold for a day, whatever count it was read against. */
   function forgetDay(session: CalendarSession, day: DayKey): void {
     for (const [key, record] of dayRecords) {
-      if (record.hostId === session.hostId && record.detail.day === day) dayRecords.delete(key);
+      if (record.hostId === session.hostId && record.day === day) dayRecords.delete(key);
     }
   }
 
@@ -467,9 +481,29 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
   function pruneRecords(session: CalendarSession, days: Readonly<Record<DayKey, number>>): void {
     for (const [key, record] of dayRecords) {
       if (record.hostId !== session.hostId || record.generation !== session.generation
-        || record.baseline !== baselineOf(days, record.detail.day)) {
+        || record.baseline !== baselineOf(days, record.day)) {
         dayRecords.delete(key);
       }
+    }
+  }
+
+  /**
+   * Keeps at most DETAIL_CACHE_LIMIT day records with their full detail. Records past the
+   * limit drop their detail and keep their light values, so the grid, the month summary and
+   * the ranking still use them; the day is read again when it is opened. The open day and
+   * the day that just settled keep their detail.
+   */
+  function trimDetailCache(session: CalendarSession, settledDay: DayKey): void {
+    let kept = 0;
+    for (const record of dayRecords.values()) if (record.detail !== null) kept += 1;
+    if (kept <= DETAIL_CACHE_LIMIT) return;
+    for (const record of dayRecords.values()) {
+      if (kept <= DETAIL_CACHE_LIMIT) break;
+      if (record.detail === null) continue;
+      if (record.day === settledDay || record.day === session.snapshot.selectedDay) continue;
+      record.detail = null;
+      record.reusable = false;
+      kept -= 1;
     }
   }
 
@@ -492,21 +526,29 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     if (active !== session || session.stopped) return;
     if (generation !== session.generation) return;
     if ((session.dayReads.get(day) ?? 0) !== token) return;
-    forgetDay(session, day);
+    if (!settlement.keepRecord) forgetDay(session, day);
     if (settlement.record !== null) {
       const baseline = baselineOf(session.snapshot.days, day);
       dayRecords.set(recordKey(session.hostId, session.generation, day, baseline), {
-        hostId: session.hostId, generation: session.generation, baseline,
+        hostId: session.hostId, generation: session.generation, day, baseline,
         detail: settlement.record.detail, conversations: settlement.record.conversations,
         reusable: settlement.record.reusable,
       });
-      if (dayRecords.size > DETAIL_CACHE_LIMIT) {
-        const oldest = dayRecords.keys().next().value;
-        if (oldest !== undefined) dayRecords.delete(oldest);
+      trimDetailCache(session, day);
+    } else if (settlement.keepRecord) {
+      // The rows an earlier read of this day proved under the same count stay; opening the
+      // day again must read it again so a complete answer can clear the mark.
+      const baseline = baselineOf(session.snapshot.days, day);
+      for (const [key, record] of dayRecords) {
+        if (record.hostId !== session.hostId || record.generation !== session.generation
+          || record.day !== day) continue;
+        if (record.baseline === baseline) record.reusable = false;
+        else dayRecords.delete(key);
       }
     }
     commit(session, {
       ...patch,
+      ...(patch.notices ? { notices: mergeNotices(session.snapshot.notices, patch.notices) } : {}),
       uncertainDays: uncertainState(session.snapshot.uncertainDays, day, settlement.uncertain),
       ...(settlement.detail && isDetailCurrent(session, token) ? { detail: settlement.detail } : {}),
     });
@@ -622,6 +664,11 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     const generation = session.generation;
     // This read owns the day from here on; a read that started earlier can no longer settle it.
     session.dayReads.set(day, token);
+    // True while this read is still the latest read of its day in this session and generation.
+    // Another day may be opened before this read settles: it still settles its own day, but it
+    // must never touch the detail or the selection of the day that is open now.
+    const ownsDay = () => active === session && !session.stopped
+      && session.generation === generation && session.dayReads.get(day) === token;
 
     // The record is looked up under the host, the day, the generation and the count in force:
     // a day already read cleanly in this generation against today's number is not read again,
@@ -629,7 +676,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     const cached = session.snapshot.daysStatus === "ready"
       ? dayRecords.get(recordKey(session.hostId, generation, day, baselineOf(session.snapshot.days, day)))
       : undefined;
-    if (cached?.reusable) {
+    if (cached?.reusable && cached.detail !== null) {
       commit(session, { selectedDay: day, detail: cached.detail });
       return cached.detail;
     }
@@ -687,20 +734,28 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     // A read that already knows it is short of its answer says so before it waits on anything
     // else: the reader may open another day before this one finishes, and the month's warning
     // must not go with it.
-    if (!fromRpc || directoryPartial || archiveError || !countedKnown) {
+    const knownShort = !fromRpc || directoryPartial || archiveError || !countedKnown;
+    if (knownShort) {
       settleDay(session, day, token, { record: null, uncertain: true }, {}, generation);
     }
-    if (!isOpen()) return null;
+    if (!isOpen() && knownShort) {
+      // The day's own answer already settled it as possibly incomplete; there is nothing the
+      // directory could change, so a read whose day is no longer open stops here.
+      return null;
+    }
+    if (!ownsDay()) return null;
     if (fromRpc) {
-      commit(session, {
-        notices,
-        detail: {
-          ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown, decisions, decisionsKnown,
-          excludedDecisions, excludedKnown,
-          conversations: countConversations(rpcRows), fromRpc, rpcRows: rpcRows.length,
-          directoryPartial, archiveError,
-        },
-      });
+      if (isOpen()) {
+        commit(session, {
+          notices: mergeNotices(session.snapshot.notices, notices),
+          detail: {
+            ...emptyDetail(day), rows: rpcRows, countedRows, countedKnown, decisions, decisionsKnown,
+            excludedDecisions, excludedKnown,
+            conversations: countConversations(rpcRows), fromRpc, rpcRows: rpcRows.length,
+            directoryPartial, archiveError,
+          },
+        });
+      }
       // A short directory has not seen every conversation, so zero rows here cannot be
       // proven to be a settled empty day: it takes the slow path and stays uncached.
       if (!rpcRows.length && !session.snapshot.slowConversationIds.length
@@ -737,7 +792,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       settleDay(session, day, token, { record: null, uncertain: true, detail: failed }, { notices }, generation);
       return failed;
     }
-    if (!isOpen()) return null;
+    if (!ownsDay()) return null;
     directoryPartial = directoryPartial || listing.directoryPartial;
     notices = mergeNotices(notices, { directoryPartial: listing.directoryPartial });
     const titles = new Map(listing.conversations.map(conversation => [conversation.id, conversation.title]));
@@ -753,20 +808,47 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       progress: candidates.length ? { done: 0, total: candidates.length } : null,
       fromTimeline, fromRpc, rpcRows: rpcRows.length, directoryPartial, archiveError,
     };
-    commit(session, { notices, detail });
+    if (isOpen()) commit(session, { notices: mergeNotices(session.snapshot.notices, notices), detail });
+
+    if (!isOpen()) {
+      // The reader moved to another day: this read stops at the directory answer. A short
+      // directory leaves the day without a record and marks it; a complete directory with
+      // conversations still to read stops without reading them and keeps what the day had.
+      if (directoryPartial) {
+        settleDay(session, day, token, { record: null, uncertain: true }, { notices }, generation);
+        return null;
+      }
+      if (candidates.length > 0) {
+        settleDay(session, day, token,
+          { record: null, uncertain: true, keepRecord: true }, { notices }, generation);
+        return null;
+      }
+    }
 
     const timelineRows: MyMessagesScreenRow[] = [];
     const partial: string[] = [];
     const failed: string[] = [];
     const unavailable: string[] = [];
     for (const [index, conversation] of candidates.entries()) {
-      if (!isOpen()) return null;
+      if (!isOpen()) {
+        if (ownsDay()) {
+          settleDay(session, day, token,
+            { record: null, uncertain: true, keepRecord: true }, { notices }, generation);
+        }
+        return null;
+      }
       const read = await readWithRetries(
         () => readConversation(session.agents, conversation, fromMs, until, TIMELINE_BUDGET, isOpen),
         isOpen,
         waitToRetry,
       );
-      if (!isOpen()) return null;
+      if (!isOpen()) {
+        if (ownsDay()) {
+          settleDay(session, day, token,
+            { record: null, uncertain: true, keepRecord: true }, { notices }, generation);
+        }
+        return null;
+      }
       if (!read) failed.push(conversation.id);
       else {
         if (read.partial) partial.push(conversation.id);
@@ -787,7 +869,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         progress: { done: index + 1, total: candidates.length },
         partial, failed, unavailable, fromTimeline,
       };
-      commit(session, { notices, detail: next });
+      commit(session, { notices: mergeNotices(session.snapshot.notices, notices), detail: next });
     }
 
     const merged = mergeCalendarRows(rpcRows, timelineRows);

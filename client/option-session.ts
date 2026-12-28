@@ -3129,6 +3129,8 @@ type QueueWatch = {
 const queueWatches = new Map<string, QueueWatch>();
 const QUEUE_POLL_MS = 2_000;
 const QUEUE_RECHECK_MS = 10_000;
+// 20 bounded host pages (200 rows / 512 KiB each since Paseo 0.23.0) cover up to 4,000
+// rows or about 10 MiB of rows written after the send baseline: enough for a send's echo.
 const QUEUED_ANSWER_PAGE_CAP = 20;
 
 function stopQueueWatch(key: string): void {
@@ -3586,6 +3588,9 @@ function checkPageReachesBaseline(
 }
 
 const LIVE_CHECK_TIMEOUT_MS = 5_000;
+// Three pages (600 rows / 1.5 MiB since Paseo 0.23.0) could not cover one long turn;
+// twenty match the queue-echo walk and stay inside the card's 5 s timer.
+const LIVE_CHECK_PAGE_CAP = 20;
 let liveCheckTimeoutMs = LIVE_CHECK_TIMEOUT_MS;
 
 /** Test-only: shorten the card-level cap on one Check now read; returns the previous value. */
@@ -3597,7 +3602,7 @@ export function __setLiveCheckTimeoutForTests(ms: number): number {
 
 /**
  * Check now for a live send that passed its window. It reads the projected tail page and
- * walks back at most three pages. Only a `user_message` row with the recorded epoch, a
+ * walks back at most twenty bounded pages. Only a `user_message` row with the recorded epoch, a
  * number after the send baseline, and the exact snapshot text is the send's echo; a
  * replayed older answer keeps its old number and cannot match. A page reaches the send
  * when it holds a row at or before the baseline, or when `hasOlder === false`. A covered
@@ -3652,7 +3657,7 @@ export async function checkStuckLiveSend(agentId: string, at: number): Promise<v
     }
     let request: PaseoAgentTimelineRefetchOptions = { direction: "tail", projection: "projected", wholeTurns: true };
     let previousCursor: { epoch: string; seq: number } | undefined;
-    for (let pageNumber = 0; pageNumber < 3; pageNumber++) {
+    for (let pageNumber = 0; pageNumber < LIVE_CHECK_PAGE_CAP; pageNumber++) {
       let page;
       try {
         page = await handle.timeline.refetch(request);
