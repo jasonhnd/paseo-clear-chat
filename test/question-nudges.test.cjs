@@ -4,6 +4,7 @@ const os = require("node:os");
 const { join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -138,7 +139,7 @@ function temporaryStateFile(t, name = "question-notifications.json") {
   const directory = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-nudge-"));
   assert.equal(resolve(directory).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary state directory must live outside the repository");
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  teardown(t, directory);
   return join(directory, name);
 }
 
@@ -359,7 +360,7 @@ test("nudge: an upgraded state file with no reminder clock does not burst", asyn
     laterStopped = true;
     later.instance.stop();
   };
-  t.after(stopLater);
+  teardown(t, null, stopLater);
   await later.instance.runOnce();
   assert.equal(later.sent.length, 1, "a new reply is a first notification");
   await later.instance.flushState();
@@ -696,7 +697,7 @@ test("nudge: an ACP replay that restamps the page does not restart the reminder 
     secondStopped = true;
     second.instance.stop();
   };
-  t.after(stopSecond);
+  teardown(t, null, stopSecond);
   await second.instance.runOnce();
   assert.equal(second.sent.length, 0, "20 minutes of real waiting is not 30");
   stopSecond();

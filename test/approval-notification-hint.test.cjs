@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const HINT = "my-messages-approval-notification-hint";
 const LINK = "my-messages-approval-notification-settings";
@@ -62,18 +63,7 @@ function fixture(t, {
     addComposerPill() { return { update() {}, remove() {} }; },
     composers: () => [],
   });
-  t.after(async () => {
-    const errors = [];
-    for (const step of [() => h.unmount(), () => stop()]) {
-      try {
-        await step();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
-  });
+  teardown(t, null, () => h.unmount(), () => stop());
   const draw = (screenId = "my-messages-today") => h.draw({ type: screens.get(screenId).Component, props: {
     host: { id: "host" }, theme: { colors: {} }, layout: { compact: fallback, platform: "web" }, params: {},
     navigation: { openAgent: input => opened.push(input) },

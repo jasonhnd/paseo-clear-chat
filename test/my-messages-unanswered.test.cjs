@@ -3,6 +3,7 @@ const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
@@ -1531,24 +1532,12 @@ function screenFixture(t, options = {}) {
     set(callback, ms) { timers.scheduled.push({ callback, ms }); return timers.scheduled.length; },
     clear(handle) { timers.cleared.push(handle); },
   });
-  t.after(async () => {
-    const errors = [];
-    for (const step of [
-      () => h.unmount(),
-      () => h.dispose(),
-      () => clock.setMyMessagesClock(null),
-      () => clock.setMyMessagesTimers(null),
-      () => stop?.(),
-    ]) {
-      try {
-        await step();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
-  });
+  teardown(t, null,
+    () => h.unmount(),
+    () => h.dispose(),
+    () => clock.setMyMessagesClock(null),
+    () => clock.setMyMessagesTimers(null),
+    () => stop?.());
   const screens = new Map();
   const registrationHost = {
     addScreen(screen) { screens.set(screen.id, screen); registered.push(screen); return () => {}; },

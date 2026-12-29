@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 /** A host whose settings file lives in memory; revision checks work as the real one. */
 function host(initial = {}) {
@@ -229,18 +230,7 @@ test("a client that only connects does not rewrite the stored language", async t
   const h = createToolHarness("web", { locale: "en-US", presentationHost: { rpc: server.rpc } });
   const writes = [];
   let stop;
-  t.after(async () => {
-    const errors = [];
-    for (const step of [() => stop?.(), () => h.dispose()]) {
-      try {
-        await step();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
-  });
+  teardown(t, null, () => stop?.(), () => h.dispose());
   stop = h.load("index.client.tsx").default({
     i18n: h.translations.runtime,
     paseo: { agents: {} },

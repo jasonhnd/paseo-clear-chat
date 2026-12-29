@@ -5,6 +5,7 @@ const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -396,28 +397,15 @@ test("the registered open hook survives a missing payload and refuses an incompl
   const originalClearTimeout = globalThis.clearTimeout;
   const originalWarn = console.warn;
   let cleanup;
-  t.after(async () => {
-    const errors = [];
-    for (const step of [
-      () => { if (cleanup) cleanup(); },
-      () => { globalThis.setTimeout = originalSetTimeout; },
-      () => { globalThis.clearTimeout = originalClearTimeout; },
-      () => { console.warn = originalWarn; },
-      () => {
-        if (previousHome === undefined) delete process.env.PASEO_HOME;
-        else process.env.PASEO_HOME = previousHome;
-      },
-      () => fs.rmSync(home, { recursive: true, force: true }),
-    ]) {
-      try {
-        await step();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
-  });
+  teardown(t, home,
+    () => { if (cleanup) cleanup(); },
+    () => { globalThis.setTimeout = originalSetTimeout; },
+    () => { globalThis.clearTimeout = originalClearTimeout; },
+    () => { console.warn = originalWarn; },
+    () => {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    });
   // The plugin schedules its background timers at start; a test never runs them.
   globalThis.setTimeout = () => ({ stub: 1 });
   globalThis.clearTimeout = () => {};
@@ -811,7 +799,7 @@ test("a trailing separator on the cwd is normalized before the ledger lookup", a
 
 test("a symlinked workspace root asks the ledger for the resolved directory", async t => {
   const parent = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-tool-root-"));
-  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  teardown(t, parent);
   const real = join(parent, "shop");
   fs.mkdirSync(real);
   const link = join(parent, "shop-link");

@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const at = (day, hour = 0, minute = 0) => new Date(2026, 2, 15 + day, hour, minute).getTime();
 const iso = time => new Date(time).toISOString();
@@ -95,13 +96,12 @@ function harness(t, host, { allowRetryTimers = false, ...options } = {}) {
     },
     clear(id) { assert.ok(pending.delete(id), "Only pending timers may be cleared"); },
   });
-  t.after(() => {
-    h.unmount();
-    h.dispose();
-    clock.setMyMessagesClock(null);
-    clock.setMyMessagesTimers(null);
-    assert.equal(pending.size, 0, "No retry timers remain");
-  });
+  teardown(t, null,
+    () => h.unmount(),
+    () => h.dispose(),
+    () => clock.setMyMessagesClock(null),
+    () => clock.setMyMessagesTimers(null),
+    () => assert.equal(pending.size, 0, "No retry timers remain"));
   return {
     h, now: () => now, setNow: value => { now = value; },
     retryTimers: {
@@ -122,7 +122,7 @@ function feedCase(t, host, options) {
   const { h, now, setNow, retryTimers } = harness(t, host, options);
   const { createMyMessagesScreenFeed } = h.load("client/my-messages-screen-feed.ts");
   const feed = createMyMessagesScreenFeed(now);
-  t.after(() => feed.stop());
+  teardown(t, null, () => feed.stop());
   const mount = (source = host, hostId = "host") => {
     const snapshots = [];
     const session = feed.mount({ agents: source.paseo.agents, hostId, publish: state => snapshots.push(state) });
@@ -153,7 +153,7 @@ function register(t, h) {
     },
   };
   const stop = h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen(host);
-  t.after(() => stop());
+  teardown(t, null, () => stop());
   return { screens, sidebar, removed, stop };
 }
 
@@ -269,7 +269,7 @@ test("timeline reads are serial and each finished conversation publishes sorted 
   const ids = ["newest-activity", "b", "a"];
   const host = fakeHost([[agent("a", at(0, 10)), agent("newest-activity", at(0, 12)), agent("b", at(0, 11))]]);
   const gates = ids.map(() => gate());
-  t.after(() => gates.forEach(g => g.open()));
+  teardown(t, null, () => gates.forEach(g => g.open()));
   const results = [
     [message("oldest row", at(0, 8), 8)],
     [message("lower seq", at(0, 10), 1), message("second id", at(0, 10), 2)],
@@ -473,7 +473,7 @@ test("partial and failed agents do not stop the run, and retry grows only their 
 test("Refresh during a run queues exactly one follow-up", async t => {
   const host = fakeHost([[agent("a", at(0, 9))]]);
   const held = gate();
-  t.after(() => held.open());
+  teardown(t, null, () => held.open());
   host.histories.set("a", async index => {
     await held.wait;
     return timelinePage([machineMessage(at(0, 9))], index, 1);
@@ -493,7 +493,7 @@ test("Refresh during a run queues exactly one follow-up", async t => {
 test("unmount suppresses in-flight results and keeps a remount behind the old read", async t => {
   const host = fakeHost([[agent("a", at(0, 11)), agent("b", at(0, 10))]]);
   const held = gate();
-  t.after(() => held.open());
+  teardown(t, null, () => held.open());
   host.histories.set("a", async index => {
     await held.wait;
     return timelinePage([message("discard me", at(0, 10), 1)], index, 2);
@@ -553,7 +553,7 @@ test("the next local day drops a cache entry even if its directory timestamp is 
 test("the screen shows loading without a summary while the directory is pending", async t => {
   const host = fakeHost();
   const held = gate();
-  t.after(() => held.open());
+  teardown(t, null, () => held.open());
   host.listGate = held;
   const { h, draw, node } = screenCase(t, host);
   const initial = draw();
@@ -629,8 +629,8 @@ test("the screen renders progressive rows and queues Try again for an incomplete
   const host = fakeHost([[agent("long", at(0, 11)), agent("next", at(0, 10))]]);
   const first = gate();
   const held = gate();
-  t.after(() => first.open());
-  t.after(() => held.open());
+  teardown(t, null, () => first.open());
+  teardown(t, null, () => held.open());
   host.histories.set("long", async index => {
     await first.wait;
     return timelinePage(index === 0 ? [message("visible before the next conversation", at(0, 11), 1)] : [], index, 42);
@@ -775,7 +775,7 @@ test("the client entry registers the localized screen and SidebarRow and removes
     stopped = true;
     await stop();
   };
-  t.after(stopOnce);
+  teardown(t, null, stopOnce);
   assert.equal(screens.size, 2);
   assert.equal(sidebar.size, 1);
   const screen = screens.get("my-messages-today");
@@ -807,7 +807,7 @@ test("missing either host method registers nothing and warns only once", t => {
   const warnings = [];
   const original = console.warn;
   console.warn = (...args) => warnings.push(args.join(" "));
-  t.after(() => { console.warn = original; });
+  teardown(t, null, () => { console.warn = original; });
   const { h } = harness(t, fakeHost());
   const { registerMyMessagesScreen } = h.load("client/my-messages-screen-registration.tsx");
   const never = () => assert.fail("A missing API must skip both registrations");

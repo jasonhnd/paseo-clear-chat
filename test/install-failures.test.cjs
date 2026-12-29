@@ -3,6 +3,7 @@ const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const root = resolve(__dirname, "..");
 const privateError = new Error("Sensitive host details\n    at internal/file.js:12:3");
@@ -157,7 +158,7 @@ for (const platform of ["web", "ios", "android"]) {
       if (fails) throw privateError;
       return { status: "ready", revision: "0", values: { preferences: {}, legacyMigrated: true } };
     } } });
-    t.after(() => { h.unmount(); h.dispose(); });
+    teardown(t, null, () => h.unmount(), () => h.dispose());
     await settle();
     const p = h.load("client/preferences.ts");
     assert.equal(p.areEnhancerPreferencesReady(), false);
@@ -201,7 +202,7 @@ test("healthy startup displays no diagnostic", async t => {
     revision += 1;
     return { status: "saved", revision: String(revision), values: input.values };
   } } });
-  t.after(() => { h.unmount(); h.dispose(); });
+  teardown(t, null, () => h.unmount(), () => h.dispose());
   await settle();
   const Page = h.load("client/settings-page.tsx").ClearChatSettingsPage;
   assert.equal(h.nodes(h.draw({ type: Page, props: { theme: { colors: {} } } }), node => node.props.accessibilityRole === "alert").length, 0);

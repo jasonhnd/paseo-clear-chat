@@ -5,6 +5,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { dirname, join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -26,7 +27,7 @@ function createHome(t) {
   const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-background-"));
   assert.equal(resolve(home).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Paseo home must live outside the repository");
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  teardown(t, home);
   return home;
 }
 
@@ -35,7 +36,7 @@ function createRoot(t, instants = [ANSWER_AT]) {
   const root = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-background-hermes-"));
   assert.equal(resolve(root).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Hermes root must live outside the repository");
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  teardown(t, root);
   const hermes = join(root, "hermes");
   const path = join(hermes, "state.db");
   fs.mkdirSync(dirname(path), { recursive: true });

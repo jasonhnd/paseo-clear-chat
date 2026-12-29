@@ -5,6 +5,7 @@ const { join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -153,7 +154,7 @@ function temporaryStateFile(t, name = "question-notifications.json") {
   const directory = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-notify-"));
   assert.equal(resolve(directory).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary state directory must live outside the repository");
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  teardown(t, directory);
   return join(directory, name);
 }
 

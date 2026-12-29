@@ -37,7 +37,8 @@ const pendingByTest = new WeakMap();
  * last-registered first, so a second startServer's restore puts back the first server's
  * home before the first group restores the original value. Every group's steps (stop the
  * plugin, restore the environment) run before any directory is removed; a throwing step
- * does not skip the others. Errors are reported together at the end.
+ * does not skip the others. Errors are reported together at the end. Pass a null home for
+ * a steps-only teardown: no directory is removed.
  */
 function teardown(t, home, ...steps) {
   let entry = pendingByTest.get(t);
@@ -58,6 +59,8 @@ function teardown(t, home, ...steps) {
       }
       const deadline = Date.now() + REMOVE_TOTAL_BUDGET_MS;
       for (const group of groups) {
+        // A steps-only group (null home) has no directory to remove.
+        if (group.home == null) continue;
         try {
           await removeTree(group.home, deadline);
         } catch (error) {

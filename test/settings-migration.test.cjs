@@ -7,6 +7,7 @@ const { dirname, join, resolve } = require("node:path");
 const test = require("node:test");
 const { runInThisContext } = require("node:vm");
 const ts = require("typescript");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const LEGACY_PLUGIN_ID = "beautiful-chat";
 const PLUGIN_ID = "clear-chat";
@@ -18,9 +19,9 @@ const oldRaw = JSON.stringify({
   },
 });
 
-function fixture(t, { env = {}, fsOverrides = {} } = {}) {
+function fixture(t, { env = {}, fsOverrides = {}, remove = true } = {}) {
   const root = fs.mkdtempSync(join(tmpdir(), "clear-chat-migration-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  if (remove) t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cache = new Map();
   const errors = [];
   const environment = { PASEO_HOME: root, ...env };
@@ -351,10 +352,9 @@ test("disk full while copying leaves old settings and removes the partial tempor
 
 test("server startup still registers presentation settings after migration fails", (t) => {
   let cleanup;
-  // Stop the plugin before the fixture's own after hook removes the temporary home.
-  t.after(() => cleanup?.());
   const denied = Object.assign(new Error("Source unreadable"), { code: "EACCES" });
-  const h = fixture(t, { fsOverrides: { readFileSync() { throw denied; } } });
+  const h = fixture(t, { fsOverrides: { readFileSync() { throw denied; } }, remove: false });
+  teardown(t, h.root, () => cleanup?.());
   const old = h.seed(LEGACY_PLUGIN_ID);
   const registered = [];
   assert.doesNotThrow(() => {
@@ -377,9 +377,8 @@ test("server startup still registers presentation settings after migration fails
 
 test("server startup migrates before registering the SDK settings", (t) => {
   let cleanup;
-  // Stop the plugin before the fixture's own after hook removes the temporary home.
-  t.after(() => cleanup?.());
-  const h = fixture(t);
+  const h = fixture(t, { remove: false });
+  teardown(t, h.root, () => cleanup?.());
   h.seed(LEGACY_PLUGIN_ID);
   let registered = false;
   cleanup = h.load("index.server.ts").default({
