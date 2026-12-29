@@ -343,18 +343,18 @@ test("edits made before initial storage load are saved", async () => {
   assert.equal(p.getEnhancerPreferences().accent, "amber");
 });
 
-test("server registers an SDK settings schema without platform-dependent defaults", () => {
+test("server registers an SDK settings schema without platform-dependent defaults", t => {
   const h = harness();
   let definition;
   const cleanup = h.load("index.server.ts").default({
     registerSettings(value) { if (value.id === "presentation") definition = value; },
     handle() {},
   });
+  t.after(cleanup);
   assert.equal(definition.id, "presentation");
   assert.equal(definition.scope, "host");
   assert.deepEqual(definition.schema.parse({}), { preferences: {}, legacyMigrated: false });
   assert.equal(definition.schema.safeParse({ preferences: { assistantMarkdown: "true" } }).success, false);
-  cleanup();
 });
 
 test("failed migration is retried rather than marked complete", async () => {

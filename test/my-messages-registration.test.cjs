@@ -1,10 +1,10 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 test("What I said opens the registered Answer queue without another sidebar item", async t => {
   const h = createToolHarness("web", { locale: "en" });
-  t.after(h.dispose);
   const screens = [];
   const removed = [];
   const sidebarItems = [];
@@ -26,6 +26,13 @@ test("What I said opens the registered Answer queue without another sidebar item
     addHeaderButton: registerHeaderButton,
     openPanel() {},
   });
+  let stopped = false;
+  const stopOnce = async () => {
+    if (stopped) return;
+    stopped = true;
+    await stop();
+  };
+  teardown(t, null, stopOnce, () => h.dispose());
 
   await new Promise(setImmediate);
   assert.deepEqual(screens.map(screen => screen.id), ["my-messages-today", "answer-queue"]);
@@ -41,6 +48,6 @@ test("What I said opens the registered Answer queue without another sidebar item
   row.props.onPress();
   assert.deepEqual(openScreen.mock.calls[0].arguments, [{ screenId: "answer-queue" }]);
   h.unmount();
-  await stop();
+  await stopOnce();
   assert.deepEqual(removed, ["my-messages-today", "answer-queue"]);
 });

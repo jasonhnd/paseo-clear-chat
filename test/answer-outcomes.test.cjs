@@ -1,9 +1,10 @@
 const assert = require("node:assert/strict");
-const { mkdtempSync, rmSync } = require("node:fs");
+const { mkdtempSync } = require("node:fs");
 const os = require("node:os");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const root = resolve(__dirname, "..");
 const agentId = "00000000-0000-4000-8000-000000000001";
@@ -26,12 +27,12 @@ function fixture(t) {
     handle: (contract, handler) => handlers.set(contract.name, handler),
     addHook: (name, handler) => { hooks.set(name, handler); return () => hooks.delete(name); },
   });
-  t.after(() => {
-    stop();
-    rmSync(home, { recursive: true, force: true });
-    if (previous === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previous;
-  });
+  teardown(t, home,
+    () => stop(),
+    () => {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+    });
 
   const reads = [];
   // The client names the card send before the message leaves; the turn hook reads only

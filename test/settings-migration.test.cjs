@@ -7,6 +7,7 @@ const { dirname, join, resolve } = require("node:path");
 const test = require("node:test");
 const { runInThisContext } = require("node:vm");
 const ts = require("typescript");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const LEGACY_PLUGIN_ID = "beautiful-chat";
 const PLUGIN_ID = "clear-chat";
@@ -18,9 +19,9 @@ const oldRaw = JSON.stringify({
   },
 });
 
-function fixture(t, { env = {}, fsOverrides = {} } = {}) {
+function fixture(t, { env = {}, fsOverrides = {}, remove = true } = {}) {
   const root = fs.mkdtempSync(join(tmpdir(), "clear-chat-migration-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  if (remove) t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cache = new Map();
   const errors = [];
   const environment = { PASEO_HOME: root, ...env };
@@ -350,11 +351,12 @@ test("disk full while copying leaves old settings and removes the partial tempor
 });
 
 test("server startup still registers presentation settings after migration fails", (t) => {
+  let cleanup;
   const denied = Object.assign(new Error("Source unreadable"), { code: "EACCES" });
-  const h = fixture(t, { fsOverrides: { readFileSync() { throw denied; } } });
+  const h = fixture(t, { fsOverrides: { readFileSync() { throw denied; } }, remove: false });
+  teardown(t, h.root, () => cleanup?.());
   const old = h.seed(LEGACY_PLUGIN_ID);
   const registered = [];
-  let cleanup;
   assert.doesNotThrow(() => {
     cleanup = h.load("index.server.ts").default({
       registerSettings(definition) {
@@ -371,14 +373,15 @@ test("server startup still registers presentation settings after migration fails
   assert.equal(typeof cleanup, "function");
   assert.equal(fs.readFileSync(old, "utf8"), oldRaw);
   assert.equal(fs.existsSync(h.path(PLUGIN_ID)), false);
-  cleanup();
 });
 
 test("server startup migrates before registering the SDK settings", (t) => {
-  const h = fixture(t);
+  let cleanup;
+  const h = fixture(t, { remove: false });
+  teardown(t, h.root, () => cleanup?.());
   h.seed(LEGACY_PLUGIN_ID);
   let registered = false;
-  const cleanup = h.load("index.server.ts").default({
+  cleanup = h.load("index.server.ts").default({
     registerSettings(definition) {
       if (definition.id !== "presentation") return;
       assert.equal(definition.id, "presentation");
@@ -389,7 +392,6 @@ test("server startup migrates before registering the SDK settings", (t) => {
   });
   assert.equal(registered, true);
   assert.equal(typeof cleanup, "function");
-  cleanup();
 });
 
 test("a stored document with removed-feature keys still loads answer-card values", async (t) => {

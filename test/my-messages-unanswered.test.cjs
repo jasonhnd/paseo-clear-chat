@@ -3,6 +3,7 @@ const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
@@ -1531,18 +1532,19 @@ function screenFixture(t, options = {}) {
     set(callback, ms) { timers.scheduled.push({ callback, ms }); return timers.scheduled.length; },
     clear(handle) { timers.cleared.push(handle); },
   });
-  t.after(() => {
-    h.unmount();
-    h.dispose();
-    clock.setMyMessagesClock(null);
-    clock.setMyMessagesTimers(null);
-  });
+  teardown(t, null,
+    () => h.unmount(),
+    () => h.dispose(),
+    () => clock.setMyMessagesClock(null),
+    () => clock.setMyMessagesTimers(null),
+    () => stop?.());
   const screens = new Map();
   const registrationHost = {
     addScreen(screen) { screens.set(screen.id, screen); registered.push(screen); return () => {}; },
     addSidebarHeaderItem: () => () => {},
   };
-  const stop = clientHost
+  let stop;
+  stop = clientHost
     ? h.load("index.client.tsx").default({
       ...registrationHost,
       i18n: h.translations.runtime,
@@ -1552,7 +1554,6 @@ function screenFixture(t, options = {}) {
       ...clientHost,
     })
     : h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen(registrationHost);
-  t.after(stop);
   const screen = [...screens.values()][0];
   const draw = () => h.draw({
     type: screen.Component,

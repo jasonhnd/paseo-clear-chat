@@ -4,34 +4,36 @@ const os = require("node:os");
 const { join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 
-function createHome(t) {
+function createHome() {
   const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-index-"));
   assert.equal(resolve(home).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Paseo home must live outside the repository");
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   return home;
 }
 
 test("the creation hook links a foreground child even when the agent list has no parent label", async t => {
-  const home = createHome(t);
+  const home = createHome();
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
-  t.after(() => {
-    if (previousHome === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previousHome;
-  });
+  let cleanup = null;
+  teardown(t, home,
+    () => cleanup?.(),
+    () => {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    });
   const server = createTsModules().load(join(repositoryRoot, "index.server.ts"));
   const handlers = new Map();
   const hooks = new Map();
-  const cleanup = server.default({
+  cleanup = server.default({
     registerSettings: () => ({ read: async () => ({ status: "invalid" }) }),
     handle(contract, handler) { handlers.set(contract.name, handler); },
     addHook(name, handler) { hooks.set(name, handler); return () => {}; },
   });
-  t.after(cleanup);
   const at = new Date(Date.now() - 60_000).toISOString();
   const agent = (id, workspaceId, status) => ({
     agent: { id, workspaceId, status, title: id, updatedAt: at, labels: {} },
@@ -64,21 +66,24 @@ test("the creation hook links a foreground child even when the agent list has no
 });
 
 test("archiving a parent keeps a detached child's hidden-workspace question as a top-level row", async t => {
+  const home = createHome();
   const previousHome = process.env.PASEO_HOME;
-  process.env.PASEO_HOME = createHome(t);
-  t.after(() => {
-    if (previousHome === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previousHome;
-  });
+  process.env.PASEO_HOME = home;
+  let cleanup = null;
+  teardown(t, home,
+    () => cleanup?.(),
+    () => {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    });
   const server = createTsModules().load(join(repositoryRoot, "index.server.ts"));
   const handlers = new Map();
   const hooks = new Map();
-  const cleanup = server.default({
+  cleanup = server.default({
     registerSettings: () => ({ read: async () => ({ status: "invalid" }) }),
     handle(contract, handler) { handlers.set(contract.name, handler); },
     addHook(name, handler) { hooks.set(name, handler); return () => {}; },
   });
-  t.after(cleanup);
 
   const at = new Date(Date.now() - 60_000).toISOString();
   const parent = { id: "parent", workspaceId: "parent-workspace", status: "running", updatedAt: at };
@@ -147,13 +152,9 @@ test("the placement map keeps only the newest entries within its limit", () => {
 });
 
 test("stopping the plugin removes the hook, clears the timer and forgets the handle", async t => {
-  const home = createHome(t);
+  const home = createHome();
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
-  t.after(() => {
-    if (previousHome === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previousHome;
-  });
   const tsModules = createTsModules();
   const server = tsModules.load(join(repositoryRoot, "index.server.ts"));
   const handle = tsModules.load(join(repositoryRoot, "server/paseo-handle.ts"));
@@ -163,11 +164,20 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;
   const originalWarn = console.warn;
-  t.after(() => {
-    globalThis.setTimeout = originalSetTimeout;
-    globalThis.clearTimeout = originalClearTimeout;
-    console.warn = originalWarn;
-  });
+  let cleanup = null;
+  // The plugin clears its timers through clearTimeout while it stops, so it must stop before
+  // the globals are restored; calling cleanup() twice is safe.
+  teardown(t, home,
+    () => cleanup?.(),
+    () => {
+      globalThis.setTimeout = originalSetTimeout;
+      globalThis.clearTimeout = originalClearTimeout;
+      console.warn = originalWarn;
+    },
+    () => {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    });
   globalThis.setTimeout = (callback, delay) => {
     scheduled.push(delay);
     return { stub: scheduled.length };
@@ -179,7 +189,7 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
   let removed = 0;
   const hooks = [];
   const hookHandlers = new Map();
-  const cleanup = server.default({
+  cleanup = server.default({
     registerSettings: () => ({
       read: async () => ({ status: "invalid", revision: "0", error: "not read here" }),
     }),
@@ -225,22 +235,25 @@ test("stopping the plugin removes the hook, clears the timer and forgets the han
 });
 
 test("each lifecycle hook drops the reused answer, so the next plain poll rescans", async t => {
-  const home = createHome(t);
+  const home = createHome();
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
-  t.after(() => {
-    if (previousHome === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previousHome;
-  });
   const originalWarn = console.warn;
-  t.after(() => { console.warn = originalWarn; });
+  let cleanup = null;
+  teardown(t, home,
+    () => cleanup?.(),
+    () => { console.warn = originalWarn; },
+    () => {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    });
   console.warn = () => {};
   const tsModules = createTsModules();
   const server = tsModules.load(join(repositoryRoot, "index.server.ts"));
 
   const handlers = new Map();
   const hookHandlers = new Map();
-  const cleanup = server.default({
+  cleanup = server.default({
     registerSettings: () => ({
       read: async () => ({ status: "invalid", revision: "0", error: "not read here" }),
     }),
@@ -248,7 +261,6 @@ test("each lifecycle hook drops the reused answer, so the next plain poll rescan
     notifications: { send: async () => "sent" },
     addHook(name, handler) { hookHandlers.set(name, handler); return () => {}; },
   });
-  t.after(() => cleanup());
   const rpc = handlers.get("history.unanswered");
   assert.equal(typeof rpc, "function");
 

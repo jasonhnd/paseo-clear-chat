@@ -13,6 +13,7 @@ jobs:
   checks:
     name: Install, typecheck, and test
     runs-on: instabox-medium
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

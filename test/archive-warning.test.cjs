@@ -5,6 +5,7 @@ const { join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -12,11 +13,10 @@ const tsModules = createTsModules();
 const MINUTE = 60_000;
 const QUESTION = "**1) Deploy now?**\nA. Yes\nB. No\n\nRecommended: B";
 
-function createHome(t) {
+function createHome() {
   const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-archive-warning-"));
   assert.equal(resolve(home).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Paseo home must live outside the repository");
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   return home;
 }
 
@@ -92,18 +92,23 @@ function clockPaseo(clock, entries, pages) {
 }
 
 function startServer(t, options = {}) {
-  const home = createHome(t);
+  const home = createHome();
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
-  t.after(() => {
-    if (previousHome === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previousHome;
-  });
+  let cleanup = null;
+  // Stop the plugin first (its timers write into the home), then restore the environment,
+  // then remove the directory; a failing step does not skip the steps after it.
+  teardown(t, home,
+    () => cleanup?.(),
+    () => {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    });
   const handlers = new Map();
   const hooks = new Map();
   const server = tsModules.load(join(repositoryRoot, "index.server.ts"));
   const preferences = { notificationLanguage: options.language ?? "zh-CN" };
-  const cleanup = server.default({
+  cleanup = server.default({
     registerSettings: () => ({
       read: options.readSettings ?? (async () => ({ status: "ready", values: { preferences } })),
     }),
@@ -116,7 +121,6 @@ function startServer(t, options = {}) {
       return () => {};
     },
   });
-  t.after(cleanup);
   return { hooks, handlers };
 }
 

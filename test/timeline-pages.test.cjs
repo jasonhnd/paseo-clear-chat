@@ -2,12 +2,13 @@
 // wholeTurns no longer guarantees a whole turn. These tests use a fake host with those
 // limits and require each reader to walk back within its own caps.
 const assert = require("node:assert/strict");
-const { mkdtempSync, rmSync } = require("node:fs");
+const { mkdtempSync } = require("node:fs");
 const os = require("node:os");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createToolHarness } = require("./helpers/tool-harness.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const root = resolve(__dirname, "..");
 const MAX_ROWS = 200;
@@ -128,16 +129,16 @@ function outcomeFixture(t) {
     handle: (contract, handler) => handlers.set(contract.name, handler),
     addHook: (name, handler) => { hooks.set(name, handler); return () => hooks.delete(name); },
   });
-  t.after(() => {
-    stop();
-    rmSync(home, { recursive: true, force: true });
-    if (previous === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previous;
-  });
   const updates = [];
   const controller = new AbortController();
+  teardown(t, home,
+    () => stop(),
+    () => {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+    },
+    () => controller.abort());
   handlers.get("answers.outcomes")({}, { signal: controller.signal, push: async update => updates.push(update) });
-  t.after(() => controller.abort());
   handlers.get("answers.sent")({ agentId, messageId: cardMessageId });
   const agent = { id: agentId };
   const run = async (timeline, turnId = "t1") => {
@@ -420,7 +421,7 @@ function feedAgent(rows) {
 
 test("page walk: the tail read walks back when the newest turn was cut at the page start", async t => {
   const h = createToolHarness("web", {});
-  t.after(() => { h.unmount(); h.dispose(); });
+  teardown(t, null, () => h.unmount(), () => h.dispose());
   const feed = h.load("client/answer-feed.ts");
   const session = h.load("client/option-session.ts");
   const base = Date.parse(openedAt);
@@ -438,7 +439,7 @@ test("page walk: the tail read walks back when the newest turn was cut at the pa
   const watched = feed.startAnswerFeed({
     serverId: "srv", agentId, client: { agents: { ref: () => handle } }, history: "tail",
   });
-  t.after(() => watched.stop());
+  teardown(t, null, () => watched.stop());
   await watched.ready;
   for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length, 2, "the cut tail page was completed by one older page");
@@ -449,7 +450,7 @@ test("page walk: the tail read walks back when the newest turn was cut at the pa
 
 test("page walk: an ordinary tail read with an earlier turn on its page reads one page", async t => {
   const h = createToolHarness("web", {});
-  t.after(() => { h.unmount(); h.dispose(); });
+  teardown(t, null, () => h.unmount(), () => h.dispose());
   const feed = h.load("client/answer-feed.ts");
   const rows = [
     row(1, { type: "assistant_message", text: "older turn reply" }, "t0"),
@@ -460,7 +461,7 @@ test("page walk: an ordinary tail read with an earlier turn on its page reads on
   const watched = feed.startAnswerFeed({
     serverId: "srv", agentId, client: { agents: { ref: () => handle } }, history: "tail",
   });
-  t.after(() => watched.stop());
+  teardown(t, null, () => watched.stop());
   await watched.ready;
   for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length, 1, "the newest turn's start was already on the page");
