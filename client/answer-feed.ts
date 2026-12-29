@@ -99,6 +99,8 @@ type ReadBinding = { subscription: number; epoch: number };
 interface PendingTurnEnd {
   completed: boolean;
   usageTokens: number | null;
+  /** True when the completion repeated the previous turn's four usage fields (a resend). */
+  usageNotReported: boolean;
   turnDurationMs: number | null;
   endAt: number | null;
   // Whether this turn's start instant came from a live `turn_started` event. A snapshot
@@ -112,6 +114,41 @@ interface PendingTurnEnd {
   superseded: boolean;
 }
 const MAX_PENDING_TURN_ENDS = 8;
+
+/** The four per-turn usage fields compared when a completion may resent stale usage. */
+interface TurnUsageFields {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  totalCostUsd: number | null;
+}
+
+function usageField(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** The compared fields of a usage object, or null when it carries none of them. */
+function turnUsageFields(usage: unknown): TurnUsageFields | null {
+  if (!usage || typeof usage !== "object") return null;
+  const raw = usage as Record<string, unknown>;
+  const fields: TurnUsageFields = {
+    inputTokens: usageField(raw.inputTokens),
+    outputTokens: usageField(raw.outputTokens),
+    cachedInputTokens: usageField(raw.cachedInputTokens),
+    totalCostUsd: usageField(raw.totalCostUsd),
+  };
+  if (fields.inputTokens === null && fields.outputTokens === null
+    && fields.cachedInputTokens === null && fields.totalCostUsd === null) return null;
+  return fields;
+}
+
+/** Missing equals only missing; context-window fields are never compared. */
+function sameTurnUsage(a: TurnUsageFields, b: TurnUsageFields): boolean {
+  return a.inputTokens === b.inputTokens
+    && a.outputTokens === b.outputTokens
+    && a.cachedInputTokens === b.cachedInputTokens
+    && a.totalCostUsd === b.totalCostUsd;
+}
 
 export interface AnswerCardSummary {
   agentId: string;
@@ -472,6 +509,34 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // as the baseline when the host is idle, so the next turn shows at once. Hermes-family
   // agents never touch this baseline: their readings come from the session ledger RPC.
   let prevOutputTokens: number | null = null;
+  // Per-subscription memory of the last reported per-turn usage. ACP hosts resend the
+  // previous turn's usage when a turn reports none: a completion whose inputTokens,
+  // outputTokens, cachedInputTokens and totalCostUsd all repeat this memory is judged not
+  // reported. Context-window fields change on their own and are not compared. Two turns
+  // whose real usage is identical are therefore read as a resend (an accepted tradeoff).
+  // Hermes-family turns never read or write this memory. Kept across resets on purpose:
+  // a stale memory can only hide a number that repeats the previous turn.
+  let lastCompletedUsage: TurnUsageFields | null = null;
+  // Arrival number of every turn event: assigned in onMessage before queueing, kept while
+  // queued, never reset on error or reconnect. A snapshot read is qualified only when no
+  // turn event arrived between its request and its response.
+  let turnEventArrival = 0;
+  // A qualified idle snapshot's lastUsage with the arrival number of its refresh request.
+  let snapshotUsage: { fields: TurnUsageFields; arrival: number } | null = null;
+  // Verdicts for the last 16 completed turn ids (true when judged not reported); a
+  // completion arriving again keeps its first verdict and changes nothing.
+  const completedVerdicts = new Map<string, boolean>();
+  const startArrivals = new Map<string, number>();
+  const MAX_REMEMBERED_TURNS = 16;
+  const remember = <K, V>(table: Map<K, V>, key: K, value: V): void => {
+    table.delete(key);
+    table.set(key, value);
+    while (table.size > MAX_REMEMBERED_TURNS) {
+      const oldest = table.keys().next().value;
+      if (oldest === undefined) break;
+      table.delete(oldest);
+    }
+  };
   // Provider of the tracked turn, from its stream event; the snapshot's provider is the fallback.
   let currentTurnProvider: string | null = null;
   // Provider named by the latest agent snapshot; Hermes triggers the ledger RPC.
@@ -545,6 +610,49 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       turnGapKey(turnId, endedAt),
       evidence ?? undefined,
     );
+  };
+  const numericOutputTokens = (usage: unknown): number | null => {
+    const value = usage && typeof usage === "object" ? (usage as { outputTokens?: unknown }).outputTokens : undefined;
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  };
+  // Runs when a completion arrives, not at settlement: a completion that repeats the
+  // previous turn's four usage fields is the host resending stale usage, so the turn has no
+  // number of its own. The same applies when this turn's own start arrived after a qualified
+  // idle snapshot and repeats that snapshot's usage: the snapshot is the previous turn. A
+  // turn whose start was never seen never compares against the snapshot. Turn ids already
+  // judged keep their verdict and change nothing; completions without a turn id compare by
+  // arrival order.
+  const judgeCompletedUsage = (rawTurnId: string | null, usage: unknown): { usageTokens: number | null; usageNotReported: boolean } => {
+    const turnId = typeof rawTurnId === "string" && rawTurnId.length > 0 ? rawTurnId : null;
+    if (turnId !== null) {
+      const remembered = completedVerdicts.get(turnId);
+      if (remembered !== undefined) {
+        if (remembered) return { usageTokens: null, usageNotReported: true };
+        return { usageTokens: numericOutputTokens(usage), usageNotReported: false };
+      }
+    }
+    const fields = turnUsageFields(usage);
+    let usageNotReported = false;
+    const startArrival = turnId !== null ? startArrivals.get(turnId) : undefined;
+    if (fields !== null) {
+      if (lastCompletedUsage !== null && sameTurnUsage(fields, lastCompletedUsage)) {
+        usageNotReported = true;
+      } else if (turnId !== null && snapshotUsage !== null && startArrival !== undefined
+        && startArrival > snapshotUsage.arrival && sameTurnUsage(fields, snapshotUsage.fields)) {
+        usageNotReported = true;
+      }
+    }
+    if (fields !== null && !usageNotReported) {
+      lastCompletedUsage = fields;
+      // This turn's own report is now the host's latest usage: an older snapshot baseline
+      // must not judge a later turn that happens to repeat it.
+      if (snapshotUsage !== null && startArrival !== undefined && startArrival > snapshotUsage.arrival) {
+        snapshotUsage = null;
+      }
+    }
+    if (turnId !== null) remember(completedVerdicts, turnId, usageNotReported);
+    if (usageNotReported) return { usageTokens: null, usageNotReported: true };
+    return { usageTokens: numericOutputTokens(usage), usageNotReported: false };
   };
   // Drops pending entries that will never settle. A completed turn still has no reading:
   // mark it first (a turn that already has a reading is ignored). Hermes turns settle
@@ -657,7 +765,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   // reads that sampled the previous timeline are void, even when they complete later.
   let dataEpoch = 0;
   let current: Unsubscribe | null = null;
-  const queued: { subscription: number; epoch: number; message: PaseoAgentTimelineEvent }[] = [];
+  const queued: { subscription: number; epoch: number; message: PaseoAgentTimelineEvent; arrival: number }[] = [];
 
   const binding = (): ReadBinding => ({ subscription: subscriptionId, epoch: dataEpoch });
   const bindingIsCurrent = (candidate: ReadBinding): boolean =>
@@ -794,12 +902,19 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     const startStampAtRequest = turnStartStamp;
     const endStampAtRequest = turnEndStamp;
     const tpsStampAtRequest = tpsEndStamp;
+    const arrivalAtRequest = turnEventArrival;
     const refreshed = await handle.refresh();
+    const arrivalAtResponse = turnEventArrival;
     const activeTurn = refreshed?.agent.activeTurn ?? null;
     const activeTurnId = activeTurn?.turnId ?? null;
     const snapshotStartedAt = parseTurnStartedAt(activeTurn?.startedAt);
     const snapshotStatus = typeof refreshed?.agent?.status === "string" ? refreshed.agent.status : null;
     const snapshotNextTurnPending = refreshed?.agent?.nextTurnPending === true;
+    const snapshotIdle = activeTurn === null
+      && snapshotNextTurnPending !== true
+      && snapshotStatus !== "running"
+      && snapshotStatus !== "initializing";
+    const snapshotUsageFields = turnUsageFields(refreshed?.agent?.lastUsage);
     const refreshedOutput = refreshed?.agent?.lastUsage?.outputTokens;
     const outputTokens = typeof refreshedOutput === "number" && Number.isFinite(refreshedOutput) ? refreshedOutput : null;
     if (typeof refreshed?.agent?.provider === "string" && refreshed.agent.provider) {
@@ -841,6 +956,17 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     }
     // These pages are judged against the turn that is current now, not a stale snapshot.
     // A turn already known to have completed is not streaming: its committed row publishes.
+    const snapshotProvider = typeof refreshed?.agent?.provider === "string" ? refreshed.agent.provider : null;
+    // A fresh page, a reconnect or an idle refresh replaces the remembered previous turn
+    // usage. The snapshot's lastUsage is qualified only when no turn event arrived between
+    // its request and its response, the host was idle and no turn is streaming.
+    if (!reportsCumulativeUsage(snapshotProvider)
+      && arrivalAtRequest === arrivalAtResponse
+      && snapshotIdle
+      && streamingTurnId === null
+      && snapshotUsageFields !== null) {
+      snapshotUsage = { fields: snapshotUsageFields, arrival: arrivalAtRequest };
+    }
     const pageTurnId = streamingTurnEnded ? null : streamingTurnId;
     const { entries, epoch: pageEpoch, maxSeq } = await readPages(handle, full);
     // Work queued before an error or a generation change keeps its original binding: it
@@ -851,7 +977,6 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     noteTimelineWindow(input.agentId, pageEpoch, maxSeq);
     latestEntries = entries;
     latestPageTurnId = pageTurnId;
-    const snapshotProvider = typeof refreshed?.agent?.provider === "string" ? refreshed.agent.provider : null;
     let settledAnyTurnEnd = false;
     const remaining: PendingTurnEnd[] = [];
     for (const ended of pendingTurnEnds) {
@@ -893,7 +1018,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         // cumulative provider counter; that request is issued on the turn-end event.
       } else if (ended.completed) {
         let tokens: number | null = ended.usageTokens;
-        if (tokens === null && outputTokens !== null) {
+        if (tokens === null && !ended.usageNotReported && outputTokens !== null) {
           // A lower counter means the agent was rebuilt: reset the baseline, show nothing.
           tokens = prevOutputTokens !== null && outputTokens >= prevOutputTokens ? outputTokens - prevOutputTokens : null;
         }
@@ -931,10 +1056,6 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       }
     }
     applyLedgerResults(at);
-    const snapshotIdle = activeTurn === null
-      && snapshotNextTurnPending !== true
-      && snapshotStatus !== "running"
-      && snapshotStatus !== "initializing";
     evaluateOfflineGap(snapshotIdle, refreshed?.agent?.provider ?? null, firstSuccessfulRead);
     requestLedgerBackfillOnce(at);
     firstReadSettled = true;
@@ -1016,11 +1137,12 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
   };
 
   /** Data events: only meaningful while the subscription that delivered them is live. */
-  const dispatchData = (message: PaseoAgentTimelineEvent): void => {
+  const dispatchData = (message: PaseoAgentTimelineEvent, arrival: number): void => {
     const event = message.event;
     if (event.type === "turn_started") {
       // The turn is running, not finished: a premature marker for this same turn (or an
       // offline marker with no turn id) is withdrawn; its real end decides again.
+      if (event.turnId) remember(startArrivals, event.turnId, arrival);
       clearLiveUserMessage(input.agentId);
       for (const pending of pendingTurnEnds) pending.superseded = true;
       withdrawTurnTpsMissingOnStart(input.agentId, event.turnId ?? null);
@@ -1049,7 +1171,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
         lastEndedTurnId = streamingTurnId;
         turnEndStamp += 1;
       }
-      const completedUsage = event.type === "turn_completed" ? event.usage?.outputTokens : undefined;
+      const completedUsage = event.type === "turn_completed" ? event.usage : undefined;
       const endAt = timestampOf(message);
       const turnDurationMs = turnStartedAt !== null && endAt !== null && endAt >= turnStartedAt ? endAt - turnStartedAt : null;
       const endedProvider = eventProvider(event) ?? currentTurnProvider ?? feedProvider;
@@ -1062,9 +1184,13 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
           const oldest = pendingTurnEnds.shift();
           if (oldest) noteDroppedPendingTurnEnd(oldest);
         }
+        const judged = event.type === "turn_completed"
+          ? judgeCompletedUsage(event.turnId ?? null, completedUsage)
+          : { usageTokens: null, usageNotReported: false };
         pendingTurnEnds.push({
           completed: event.type === "turn_completed",
-          usageTokens: typeof completedUsage === "number" && Number.isFinite(completedUsage) ? completedUsage : null,
+          usageTokens: judged.usageTokens,
+          usageNotReported: judged.usageNotReported,
           turnDurationMs,
           endAt,
           startFromEvent: turnStartedFromEvent,
@@ -1103,6 +1229,13 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
     // A callback delivered by a subscription this feed already retired cannot steer it.
     if (stopped || subscription !== subscriptionId || message.agentId !== input.agentId) return;
     const event = message.event;
+    // Every turn event gets an arrival number before any queueing or acceptance check; the
+    // number travels with the event and is never reset by errors or reconnects.
+    let arrival = 0;
+    if (event.type === "turn_started" || event.type === "turn_completed"
+      || event.type === "turn_failed" || event.type === "turn_canceled") {
+      arrival = ++turnEventArrival;
+    }
     // Terminal and generation-invalidating events steer the subscription itself, so they
     // are handled on arrival even while the first read is still pending. Buffering them
     // would let an older generation hide an error that followed a replacement.
@@ -1133,10 +1266,10 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       // A user message buffered while the first read is in flight still counts as seen
       // live: that turn has not started or ended yet, so the scan must not mark it.
       if (event.type === "timeline" && event.item.type === "user_message") noteLiveUserMessage(input.agentId);
-      queued.push({ subscription, epoch: dataEpoch, message });
+      queued.push({ subscription, epoch: dataEpoch, message, arrival });
       return;
     }
-    dispatchData(message);
+    dispatchData(message, arrival);
   };
 
   /**
@@ -1157,7 +1290,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       for (const item of buffered) {
         if (stopped || subscription !== subscriptionId) return;
         if (item.subscription !== subscription || item.epoch !== dataEpoch) continue;
-        dispatchData(item.message);
+        dispatchData(item.message, item.arrival);
       }
       await chain;
       return;

@@ -639,8 +639,13 @@ const TPS_STORAGE_KEY = "paseo/clear-chat/turn-tps/v2";
 // The previous release stored readings under v1; some of those numbers came from the
 // cumulative-difference path and cannot be trusted, so v1 is deleted rather than migrated.
 const LEGACY_TPS_STORAGE_KEY = "paseo/clear-chat/turn-tps/v1";
-const PERSISTED_TPS_PER_AGENT = 50;
-const PERSISTED_TPS_TOTAL = CONTEXT_TOTAL_LIMIT;
+const PERSISTED_TPS_PER_AGENT = 300;
+// The reading table has its own caps: the context table (tool details) keeps its own
+// smaller limits and must not bound the readings.
+const PERSISTED_TPS_TOTAL = 3_000;
+// A write that still fails at the caps (storage full) retries with the oldest entries
+// dropped until only the newest this many readings remain.
+const PERSISTED_TPS_MIN_ON_FULL = 50;
 const turnTpsByAgent = new Map<string, Map<number, TurnTps>>();
 let turnTpsLoaded = false;
 
@@ -718,6 +723,33 @@ function pruneTurnTps(): void {
   }
 }
 
+/**
+ * Persists one table snapshot whose entries are given oldest first. When storage is full,
+ * retries with the oldest half of the persisted copy dropped, down to the newest
+ * PERSISTED_TPS_MIN_ON_FULL entries; the in-memory table is never trimmed by a failed
+ * write, and a successful write keeps the table's own key and JSON shape.
+ */
+function writeTableSnapshot<T>(
+  storage: Storage,
+  key: string,
+  serialise: (entries: readonly T[]) => string,
+  sorted: readonly T[],
+): void {
+  let persisted = sorted;
+  for (;;) {
+    try {
+      storage.setItem(key, serialise(persisted));
+      return;
+    } catch {
+      // Storage full or unavailable. Drop the oldest half and retry, down to the newest
+      // PERSISTED_TPS_MIN_ON_FULL entries; when even that fails, the page keeps its own.
+      if (persisted.length <= PERSISTED_TPS_MIN_ON_FULL) return;
+      const keep = Math.max(PERSISTED_TPS_MIN_ON_FULL, Math.floor(persisted.length / 2));
+      persisted = persisted.slice(persisted.length - keep);
+    }
+  }
+}
+
 function writeTurnTps(): void {
   const storage = tpsStorage();
   if (!storage) return;
@@ -727,11 +759,9 @@ function writeTurnTps(): void {
       readings.push({ agentId: id, at: time, tokens: reading.tokens, tokensPerSecond: reading.tokensPerSecond });
     }
   }
-  try {
-    storage.setItem(TPS_STORAGE_KEY, JSON.stringify({ version: 2, readings }));
-  } catch {
-    // Storage full or unavailable: the in-memory reading still serves this page.
-  }
+  // Oldest first, so a reduced copy keeps the newest readings.
+  readings.sort((left, right) => left.at - right.at);
+  writeTableSnapshot(storage, TPS_STORAGE_KEY, persisted => JSON.stringify({ version: 2, readings: persisted }), readings);
 }
 
 /**
@@ -758,8 +788,10 @@ let turnTpsGapLoaded = false;
 // In-memory turn ids that already received a reading, per conversation, so a second
 // subscription's own missing start or failed ledger answer cannot mark that same turn as
 // having no reading. Bounded per conversation and across conversations.
-const TPS_READING_TURNS_PER_AGENT = 50;
-const TPS_READING_TURNS_TOTAL = CONTEXT_TOTAL_LIMIT;
+const TPS_READING_TURNS_PER_AGENT = 300;
+// Conversations whose reading turns are remembered: one list per conversation, so this
+// counts conversations (not readings) and keeps its own limit.
+const TPS_READING_TURNS_AGENTS = 500;
 const turnTpsReadingTurns = new Map<string, string[]>();
 
 function rememberTurnTpsReading(agentId: string, turnId: string | null | undefined): void {
@@ -770,7 +802,7 @@ function rememberTurnTpsReading(agentId: string, turnId: string | null | undefin
   if (index >= 0) list.splice(index, 1);
   list.push(turnId);
   if (list.length > TPS_READING_TURNS_PER_AGENT) list.splice(0, list.length - TPS_READING_TURNS_PER_AGENT);
-  while (turnTpsReadingTurns.size > TPS_READING_TURNS_TOTAL) {
+  while (turnTpsReadingTurns.size > TPS_READING_TURNS_AGENTS) {
     const oldest = turnTpsReadingTurns.keys().next().value;
     if (oldest === undefined || oldest === agentId) break;
     turnTpsReadingTurns.delete(oldest);
@@ -840,10 +872,13 @@ function loadTurnTpsGap(): void {
   }
 }
 
+// One marker per conversation, so this limit counts conversations and keeps its own 500.
+const TPS_GAP_AGENTS = 500;
+
 function pruneTurnTpsGaps(): void {
-  if (turnTpsGapByAgent.size <= PERSISTED_TPS_TOTAL) return;
+  if (turnTpsGapByAgent.size <= TPS_GAP_AGENTS) return;
   const entries = [...turnTpsGapByAgent.entries()].sort((left, right) => left[1].endedAt - right[1].endedAt);
-  for (const [agentId] of entries.slice(0, turnTpsGapByAgent.size - PERSISTED_TPS_TOTAL)) turnTpsGapByAgent.delete(agentId);
+  for (const [agentId] of entries.slice(0, turnTpsGapByAgent.size - TPS_GAP_AGENTS)) turnTpsGapByAgent.delete(agentId);
 }
 
 function writeTurnTpsGaps(): void {
@@ -988,8 +1023,8 @@ export function listTurnTps(agentId: string): LatestTurnTps[] {
 const assistantMessageTimes = new Map<string, Map<string, number>>();
 // Same caps as the reading table: the bridge is persisted beside it, so it must not take
 // more room than the readings it serves.
-const MESSAGE_TIMES_PER_AGENT = 50;
-const MESSAGE_TIMES_TOTAL = 500;
+const MESSAGE_TIMES_PER_AGENT = 300;
+const MESSAGE_TIMES_TOTAL = 3_000;
 const MESSAGE_TIMES_STORAGE_KEY = "paseo/clear-chat/reply-tps-map/v1";
 let assistantMessageTimesLoaded = false;
 
@@ -1023,7 +1058,9 @@ function writeAssistantMessageTimes(): void {
   for (const [agentId, stored] of assistantMessageTimes) {
     for (const [messageId, at] of stored) entries.push({ agentId, messageId, at });
   }
-  try { storage.setItem(MESSAGE_TIMES_STORAGE_KEY, JSON.stringify({ version: 1, entries })); } catch { /* storage full */ }
+  // Oldest first, so a reduced copy keeps the newest entries.
+  entries.sort((left, right) => left.at - right.at);
+  writeTableSnapshot(storage, MESSAGE_TIMES_STORAGE_KEY, persisted => JSON.stringify({ version: 1, entries: persisted }), entries);
 }
 
 function pruneAssistantMessageTimes(): void {

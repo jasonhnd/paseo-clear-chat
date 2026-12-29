@@ -30,6 +30,10 @@ const MAX_REMEMBERED_SESSIONS = 500;
 const MAX_REFS = 500;
 const MAX_SESSION_ACTIVITY = 500;
 const MAX_AGENTS_PER_SESSION = 50;
+/** Most `user`/`assistant` rows counted after a baseline before the evidence is refused. */
+const MAX_EVIDENCE_MESSAGES = 1000;
+/** Most baseline `user`/`assistant` rows inspected to split off rows written after a stop. */
+const BASELINE_TAIL_ROWS = 20;
 
 export interface TurnLedgerOptions {
   /** Hermes root; defaults to `<home>/.hermes` like the history reader. */
@@ -48,8 +52,70 @@ interface SessionRow {
   parentSessionId: string | null;
 }
 
+/** Why a turn ended unverified; only a canceled or failed turn may be allowed through later. */
+type UnverifiedReason = "stopped" | "other";
+
+interface UnverifiedMark {
+  at: number;
+  reason: UnverifiedReason;
+}
+
+/** How the session's `session_model_usage` table answers the MoA question. */
+type MoaUsage = "no" | "yes" | "missing" | "error";
+
+/** One session message row read at a baseline, as the stopped-turn proof sees it. */
+interface BaselineMessage {
+  role: "user" | "assistant";
+  /** Row timestamp in seconds; null when the value is not a number. */
+  timestamp: number | null;
+  /** Raw `finish_reason` when it is a string; null otherwise. */
+  finishReason: string | null;
+}
+
+/** Extra readings taken in the same read transaction as the session row. */
+interface ProbeEvidence {
+  /** `sessions.api_call_count`; null when the column is missing, unreadable or not a number. */
+  apiCallCount: number | null;
+  /** Highest `messages.id` for this session; null when the table is missing or unreadable. */
+  messagesMaxId: number | null;
+  /**
+   * `user`/`assistant` rows written after a baseline id, in id order; null when unreadable.
+   * `assistantsNormal` is true only when every assistant row has the shape of a normal model
+   * reply (see `isNormalAssistantRow`).
+   */
+  messagesAfter: {
+    users: number;
+    assistants: number;
+    assistantsBeforeFirstUser: number;
+    assistantsNormal: boolean;
+  } | null;
+  /**
+   * Up to the last 20 `user`/`assistant` rows in the session at the baseline, newest
+   * first: role, timestamp in seconds (null when not a number) and finish reason. Null
+   * when the rows could not be read (missing column or query error).
+   */
+  recentMessages: BaselineMessage[] | null;
+  moaUsage: MoaUsage;
+}
+
+type EvidenceRequest = "baseline" | { afterMessagesId: number; startedAt: number };
+
+interface StartEvidence {
+  apiCallCount: number;
+  messagesMaxId: number;
+  moaUsage: MoaUsage;
+  recentMessages: BaselineMessage[] | null;
+}
+
 type ProbeResult =
-  | { status: "found"; value: number; row: SessionRow; compression: boolean; entry: DatabaseEntry }
+  | {
+    status: "found";
+    value: number;
+    row: SessionRow;
+    compression: boolean;
+    entry: DatabaseEntry;
+    evidence: ProbeEvidence | null;
+  }
   | { status: "missing"; readable: number }
   | { status: "ambiguous" }
   | { status: "unknown"; readable: number; failed: number };
@@ -73,6 +139,10 @@ interface StartOutcome {
   newSession: boolean;
   m0: number | null;
   durationStartAt: number;
+  /** Baseline for the stopped-turn proof; null when the store cannot supply it. */
+  evidence: StartEvidence | null;
+  /** True only when the baseline was read synchronously inside the start hook. */
+  atHook: boolean;
 }
 
 interface ActiveTurn {
@@ -126,6 +196,35 @@ function parseTokenCount(value: unknown): number | null {
 }
 
 /**
+ * Whether one `messages` assistant row has the shape of a normal model reply: a finish
+ * reason of `stop` or `tool_calls`, no display kind, an active and uncompacted row that is
+ * not a compressed summary, and a numeric timestamp (seconds) that is not before the turn
+ * started. Any other assistant row after a baseline makes that turn unprovable.
+ */
+function isNormalAssistantRow(
+  row: {
+    finish_reason?: unknown;
+    display_kind?: unknown;
+    _compressed_summary?: unknown;
+    compacted?: unknown;
+    active?: unknown;
+    timestamp?: unknown;
+  },
+  startedAt: number,
+): boolean {
+  const finish = row.finish_reason;
+  if (finish !== "stop" && finish !== "tool_calls") return false;
+  const displayKind = row.display_kind;
+  if (displayKind !== null && displayKind !== undefined && displayKind !== "") return false;
+  if (toNumber(row._compressed_summary) !== 0) return false;
+  if (toNumber(row.compacted) !== 0) return false;
+  if (toNumber(row.active) !== 1) return false;
+  const timestamp = toNumber(row.timestamp);
+  if (timestamp === null) return false;
+  return timestamp * 1000 >= startedAt;
+}
+
+/**
  * Per-turn readings from the Hermes session ledger.
  *
  * The Hermes in-memory usage counter resets when the agent is rebuilt, so a turn's count
@@ -139,11 +238,24 @@ function parseTokenCount(value: unknown): number | null {
  * - after an unverified turn ended at least 8 s before this turn started: the difference
  *   from `max(B, ref.L)` matches the reference delta, the cumulative usage (rebuild) or
  *   the usage delta from this turn's start.
+ * - within 8 s of a turn that ended canceled or failed, and only then: the ledger difference
+ *   from this turn's own baseline is stored when the totals still reconcile against the
+ *   same-session reference AND Hermes's own bookkeeping shows only this turn in between —
+ *   exactly one opening user message (either one written after the baseline with no
+ *   assistant row ahead of it, or the newest row of a baseline tail that holds one user row,
+ *   where rows stamped before the stopped turn ended bound that tail), a matching
+ *   `sessions.api_call_count` increment per assistant row, no MoA usage on the session, and
+ *   every assistant row after the baseline shaped like a normal reply (`finish_reason`
+ *   `stop` or `tool_calls`, no `display_kind`, not a compressed summary, active, not
+ *   compacted, timestamp not before the turn start). Any other assistant row keeps the turn
+ *   empty.
  *
- * Any mismatch leaves the turn empty and records its end as unverified. Turns sharing one
- * session id with another agent are left empty when the other agent was active around this
- * turn. Background and turn-id-less turns verify and update the reference the same way but
- * never store a reading. Nothing here throws into the host.
+ * Any mismatch leaves the turn empty and records its end as unverified (carrying why it is
+ * unverified; when reasons stack the strictest one wins, and only a canceled/failed turn
+ * may ever be allowed through). Turns sharing one session id with another agent are left
+ * empty when the other agent was active around this turn. Background and turn-id-less
+ * turns verify and update the reference the same way but never store a reading. Nothing
+ * here throws into the host.
  */
 export function createTurnLedger(options: TurnLedgerOptions = {}) {
   const root = options.root ?? join(homedir(), ".hermes");
@@ -161,7 +273,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
   const sessionDbCache = new Map<string, DatabaseEntry>();
   const rememberedSessions = new Map<string, string>();
   const refs = new Map<string, RefRecord>();
-  const lastUnverifiedEnd = new Map<string, number>();
+  const lastUnverifiedEnd = new Map<string, UnverifiedMark>();
   const sessionActivity = new Map<string, Map<string, number>>();
   const verifyChain = new Map<string, Promise<void>>();
   const activeDelays = new Set<{ cancel: () => void }>();
@@ -187,11 +299,15 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     }
   }
 
-  function markUnverified(agentId: string, at: number): void {
+  function markUnverified(agentId: string, at: number, reason: UnverifiedReason): void {
     const existing = lastUnverifiedEnd.get(agentId);
-    const next = existing !== undefined && existing > at ? existing : at;
+    const nextAt = existing !== undefined && existing.at > at ? existing.at : at;
+    // Stacked reasons take the strictest one: anything beyond a stopped turn blocks the allowance.
+    const nextReason: UnverifiedReason = existing === undefined
+      ? reason
+      : existing.reason === "stopped" && reason === "stopped" ? "stopped" : "other";
     lastUnverifiedEnd.delete(agentId);
-    lastUnverifiedEnd.set(agentId, next);
+    lastUnverifiedEnd.set(agentId, { at: nextAt, reason: nextReason });
     while (lastUnverifiedEnd.size > MAX_REFS) {
       const oldest = lastUnverifiedEnd.keys().next().value;
       if (oldest === undefined) break;
@@ -201,7 +317,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
 
   function clearUnverifiedUpTo(agentId: string, at: number): void {
     const existing = lastUnverifiedEnd.get(agentId);
-    if (existing !== undefined && existing <= at) lastUnverifiedEnd.delete(agentId);
+    if (existing !== undefined && existing.at <= at) lastUnverifiedEnd.delete(agentId);
   }
 
   function recordSessionActivity(sessionId: string | null, agentId: string, at: number): void {
@@ -340,12 +456,18 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     }
   }
 
-  function probeSession(sessionId: string): ProbeResult {
+  function probeSession(sessionId: string, evidenceRequest?: EvidenceRequest): ProbeResult {
     const cached = sessionDbCache.get(sessionId);
     const entries = cached ? [cached] : discoverDatabases(root);
     let readable = 0;
     let failed = 0;
-    const hits: { value: number; row: SessionRow; compression: boolean; entry: DatabaseEntry }[] = [];
+    const hits: {
+      value: number;
+      row: SessionRow;
+      compression: boolean;
+      entry: DatabaseEntry;
+      evidence: ProbeEvidence | null;
+    }[] = [];
     for (const entry of entries) {
       const sqlite = loadSqlite();
       if (!sqlite) {
@@ -353,9 +475,20 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
         continue;
       }
       let db: DatabaseSync | null = null;
+      let readTransaction = false;
       try {
         db = openReadOnlyDatabase(sqlite, entry.path, openTarget(entry.path));
         openHandles += 1;
+        if (evidenceRequest) {
+          // One read transaction keeps the session row, the call count and the message rows
+          // on the same snapshot; separate statements could straddle a commit.
+          try {
+            db.exec("BEGIN");
+            readTransaction = true;
+          } catch {
+            // Without the transaction the extra readings are not trustworthy; the base read goes on.
+          }
+        }
         const raw = db.prepare(
           "SELECT output_tokens, started_at, end_reason, parent_session_id FROM sessions WHERE id = ?",
         ).get(sessionId) as Record<string, unknown> | undefined;
@@ -374,8 +507,11 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
           endReason: typeof raw.end_reason === "string" ? raw.end_reason : null,
           parentSessionId: typeof raw.parent_session_id === "string" ? raw.parent_session_id : null,
         };
+        const evidence = evidenceRequest && readTransaction
+          ? readEvidence(db, sessionId, evidenceRequest)
+          : null;
         const compression = isCompressionRow(db, sessionId, row);
-        hits.push({ value, row, compression, entry });
+        hits.push({ value, row, compression, entry, evidence });
         readable += 1;
       } catch {
         failed += 1;
@@ -398,6 +534,122 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     }
     if (failed > 0 || readable === 0) return { status: "unknown", readable, failed };
     return { status: "missing", readable };
+  }
+
+  /**
+   * Extra readings for the stopped-turn proof, taken on the caller's open connection inside
+   * its read transaction. A field that cannot be read stays null (the MoA question answers
+   * `error`): such a store proves nothing and the old behavior carries on.
+   */
+  function readEvidence(db: DatabaseSync, sessionId: string, request: EvidenceRequest): ProbeEvidence {
+    const evidence: ProbeEvidence = {
+      apiCallCount: null,
+      messagesMaxId: null,
+      messagesAfter: null,
+      recentMessages: null,
+      moaUsage: "error",
+    };
+    try {
+      const raw = db.prepare("SELECT api_call_count FROM sessions WHERE id = ?").get(sessionId) as
+        { api_call_count?: unknown } | undefined;
+      const value = toNumber(raw?.api_call_count);
+      if (value !== null && Number.isInteger(value) && value >= 0) evidence.apiCallCount = value;
+    } catch {
+      // A store without the column: the call count stays unavailable.
+    }
+    if (request === "baseline") {
+      try {
+        const raw = db.prepare("SELECT MAX(id) AS max_id FROM messages WHERE session_id = ?").get(sessionId) as
+          { max_id?: unknown } | undefined;
+        const maximum = raw?.max_id === null || raw?.max_id === undefined ? 0 : toNumber(raw.max_id);
+        if (maximum !== null && Number.isInteger(maximum) && maximum >= 0) evidence.messagesMaxId = maximum;
+      } catch {
+        // No messages table: the baseline id stays unavailable.
+      }
+      try {
+        const raw = db.prepare(
+          `SELECT role, timestamp, finish_reason FROM messages
+           WHERE session_id = ? AND role IN ('user', 'assistant')
+           ORDER BY id DESC LIMIT ${BASELINE_TAIL_ROWS}`,
+        ).all(sessionId) as { role?: unknown; timestamp?: unknown; finish_reason?: unknown }[];
+        const rows: BaselineMessage[] = [];
+        for (const row of raw) {
+          if (row.role !== "user" && row.role !== "assistant") continue;
+          rows.push({
+            role: row.role,
+            timestamp: toNumber(row.timestamp),
+            finishReason: typeof row.finish_reason === "string" ? row.finish_reason : null,
+          });
+        }
+        evidence.recentMessages = rows;
+      } catch {
+        // A missing column or unreadable rows: the baseline tail cannot be inspected.
+      }
+    } else {
+      try {
+        const rows = db.prepare(
+          `SELECT role, finish_reason, display_kind, _compressed_summary, compacted, active, timestamp
+           FROM messages
+           WHERE session_id = ? AND id > ? AND role IN ('user', 'assistant')
+           ORDER BY id LIMIT ${MAX_EVIDENCE_MESSAGES + 1}`,
+        ).all(sessionId, request.afterMessagesId) as {
+          role?: unknown;
+          finish_reason?: unknown;
+          display_kind?: unknown;
+          _compressed_summary?: unknown;
+          compacted?: unknown;
+          active?: unknown;
+          timestamp?: unknown;
+        }[];
+        if (rows.length <= MAX_EVIDENCE_MESSAGES) {
+          let users = 0;
+          let assistants = 0;
+          let assistantsBeforeFirstUser = 0;
+          let assistantsNormal = true;
+          let seenUser = false;
+          for (const row of rows) {
+            if (row.role === "user") {
+              users += 1;
+              seenUser = true;
+            } else if (row.role === "assistant") {
+              assistants += 1;
+              if (!seenUser) assistantsBeforeFirstUser += 1;
+              if (!isNormalAssistantRow(row, request.startedAt)) assistantsNormal = false;
+            }
+          }
+          evidence.messagesAfter = { users, assistants, assistantsBeforeFirstUser, assistantsNormal };
+        }
+      } catch {
+        // No messages table or a missing shape column: the rows stay unavailable.
+      }
+    }
+    try {
+      const table = db.prepare(
+        "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'session_model_usage'",
+      ).get();
+      if (!table) {
+        evidence.moaUsage = "missing";
+      } else {
+        const hit = db.prepare(
+          "SELECT 1 AS hit FROM session_model_usage WHERE session_id = ? AND billing_provider = 'moa' LIMIT 1",
+        ).get(sessionId);
+        evidence.moaUsage = hit ? "yes" : "no";
+      }
+    } catch {
+      evidence.moaUsage = "error";
+    }
+    return evidence;
+  }
+
+  function startEvidence(evidence: ProbeEvidence | null): StartEvidence | null {
+    if (!evidence) return null;
+    if (evidence.apiCallCount === null || evidence.messagesMaxId === null) return null;
+    return {
+      apiCallCount: evidence.apiCallCount,
+      messagesMaxId: evidence.messagesMaxId,
+      moaUsage: evidence.moaUsage,
+      recentMessages: evidence.recentMessages,
+    };
   }
 
   /**
@@ -489,7 +741,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
           notifyWaiters(previousActive.key);
         }
         if (activeByAgent.get(agent.id) === previousActive) activeByAgent.delete(agent.id);
-        markUnverified(agent.id, hookAt);
+        markUnverified(agent.id, hookAt, "other");
       }
       // Read synchronously first with the last known session id: a slow refresh must not
       // let the first model call land in the ledger before the start baseline is read.
@@ -497,7 +749,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
       let rememberedProbe: { sessionId: string; probe: ProbeResult; readAt: number } | null = null;
       if (rememberedSessionId) {
         recordSessionActivity(rememberedSessionId, agent.id, hookAt);
-        const probe = probeSession(rememberedSessionId);
+        const probe = probeSession(rememberedSessionId, "baseline");
         rememberedProbe = { sessionId: rememberedSessionId, probe, readAt: now() };
       }
       const key = turnId !== null ? keyOf(agent.id, turnId) : null;
@@ -523,10 +775,12 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
           recordSessionActivity(sessionId, agent.id, hookAt);
           if (active.endedAt !== null) recordSessionActivity(sessionId, agent.id, active.endedAt);
           let probe: ProbeResult;
+          let atHook = false;
           if (rememberedProbe && rememberedProbe.sessionId === sessionId) {
             probe = rememberedProbe.probe;
+            atHook = true;
           } else {
-            probe = probeSession(sessionId);
+            probe = probeSession(sessionId, "baseline");
           }
           const baseline = baselineFromProbe(probe);
           if (baseline.kind !== "known") return null;
@@ -538,6 +792,8 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
             newSession: baseline.newSession,
             m0: info.outputTokens,
             durationStartAt,
+            evidence: probe.status === "found" ? startEvidence(probe.evidence) : null,
+            atHook,
           };
         } catch {
           return null;
@@ -578,7 +834,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
       if (outcome.kind !== "completed") {
         // Failed and canceled turns have no reading; release any RPC waiting on this turn.
         if (active.key) notifyWaiters(active.key);
-        markUnverified(agent.id, endedAt);
+        markUnverified(agent.id, endedAt, "stopped");
         return;
       }
       let pending: PendingTurn | null = null;
@@ -591,7 +847,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
         try {
           await verifyCompleted(active, endInfoPromise, pending);
         } catch {
-          markUnverified(agent.id, endedAt);
+          markUnverified(agent.id, endedAt, "other");
           finishTurn(active, pending, null);
         }
       });
@@ -607,20 +863,26 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
   interface UnverifiedState {
     dirty: boolean;
     unverifiedAt: number | null;
+    reason: UnverifiedReason | null;
   }
 
   function unverifiedState(active: ActiveTurn, start: StartOutcome): UnverifiedState {
     const ref = refs.get(active.agentId) ?? null;
     const raw = lastUnverifiedEnd.get(active.agentId);
     let unverifiedAt: number | null = null;
+    let reason: UnverifiedReason | null = null;
     if (raw !== undefined) {
-      if (raw <= active.startedAt) unverifiedAt = raw;
+      if (raw.at <= active.startedAt) {
+        unverifiedAt = raw.at;
+        reason = raw.reason;
+      }
     } else if (!ref && !start.newSession) {
       // The plugin was just loaded and no reference exists yet: an old session's first
       // turn within 8 s of load stays empty; a brand-new session is exempt.
       unverifiedAt = loadedAt;
+      reason = "other";
     }
-    return { dirty: unverifiedAt !== null, unverifiedAt };
+    return { dirty: unverifiedAt !== null, unverifiedAt, reason };
   }
 
   function evaluateTurn(
@@ -662,6 +924,116 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     return { kind: "wait" };
   }
 
+  interface StoppedAttempt {
+    ref: RefRecord;
+    apiCallCount: number;
+    messagesMaxId: number;
+    /** True when the baseline tail is a single user row, the newest row, written after the stop. */
+    baselineUserOpening: boolean;
+  }
+
+  /**
+   * Whether the rows written after the stopped turn ended open this turn, reading the
+   * baseline rows newest first. Returns null when that cannot be proven: the baseline could
+   * not be read, all 20 rows are written after the stop (earlier rows may exist), a tail row
+   * has no numeric timestamp, a user row has rows after it, the tail holds two or more user
+   * rows, or an assistant-only tail holds a normal reply shape (it may be this turn's first
+   * reply). An empty tail, or an assistant-only tail of abnormal rows, leaves the opening to
+   * be found after the baseline.
+   */
+  function baselineOpening(rows: BaselineMessage[] | null, unverifiedAt: number): boolean | null {
+    if (rows === null) return null;
+    if (rows.length === 0) return false;
+    let boundary = -1;
+    for (let index = 0; index < rows.length; index += 1) {
+      const timestamp = rows[index]!.timestamp;
+      if (timestamp !== null && timestamp * 1000 < unverifiedAt) {
+        boundary = index;
+        break;
+      }
+    }
+    if (boundary === 0) return false;
+    if (boundary < 0) return null;
+    let users = 0;
+    for (let index = 0; index < boundary; index += 1) {
+      const row = rows[index]!;
+      if (row.timestamp === null) return null;
+      if (row.role !== "user") continue;
+      users += 1;
+      // A user row with rows after it cannot be the single opening row.
+      if (index !== 0) return null;
+    }
+    if (users === 0) {
+      // Late assistant rows of the stopped turn are harmless; a normal reply shape may be
+      // this turn's first reply.
+      for (let index = 0; index < boundary; index += 1) {
+        const finish = rows[index]!.finishReason;
+        if (finish === "stop" || finish === "tool_calls") return null;
+      }
+      return false;
+    }
+    return users === 1;
+  }
+
+  /**
+   * Whether this turn may still earn a reading through the stopped-turn proof. Anything else
+   * keeps the old behavior: a turn in the 8 s window after an unverified turn is empty.
+   */
+  function stoppedAttempt(active: ActiveTurn, start: StartOutcome, state: UnverifiedState): StoppedAttempt | null {
+    if (!state.dirty || state.reason !== "stopped") return null;
+    if (state.unverifiedAt === null || active.startedAt - state.unverifiedAt >= UNVERIFIED_WINDOW_MS) return null;
+    if (!start.atHook || !start.evidence) return null;
+    // A session that ever used MoA cannot rule out uncounted late advisor usage.
+    if (start.evidence.moaUsage === "yes" || start.evidence.moaUsage === "error") return null;
+    const ref = refs.get(active.agentId) ?? null;
+    if (!ref || ref.sessionId !== start.sessionId) return null;
+    // The stopped turn's own user row is stamped before it ended and never qualifies.
+    const baselineUserOpening = baselineOpening(start.evidence.recentMessages, state.unverifiedAt);
+    if (baselineUserOpening === null) return null;
+    return {
+      ref,
+      apiCallCount: start.evidence.apiCallCount,
+      messagesMaxId: start.evidence.messagesMaxId,
+      baselineUserOpening,
+    };
+  }
+
+  /**
+   * The stopped-turn reading, or null when any of its conditions is not proven: totals
+   * reconcile with the same-session reference, the ledger grew from this turn's own baseline,
+   * exactly one user row opened the turn (after the baseline, or the baseline tail's single
+   * user row when it is the newest baseline row written after the stopped turn ended), every
+   * assistant row after the baseline is a normal reply shape, and the call count grew by
+   * exactly the assistant rows after the opening.
+   */
+  function stoppedReading(
+    attempt: StoppedAttempt,
+    start: StartOutcome,
+    probe: Extract<ProbeResult, { status: "found" }>,
+    m1: number,
+  ): number | null {
+    const evidence = probe.evidence;
+    if (!evidence) return null;
+    if (evidence.moaUsage !== "no" && evidence.moaUsage !== "missing") return null;
+    if (probe.value - attempt.ref.ledger !== m1 - attempt.ref.usage) return null;
+    const delta = probe.value - start.baseline;
+    if (delta <= 0) return null;
+    const { apiCallCount, messagesAfter } = evidence;
+    if (apiCallCount === null || messagesAfter === null) return null;
+    // Exactly one opening user row: the baseline's own last row, or one after the baseline,
+    // but never both and never neither.
+    if (attempt.baselineUserOpening) {
+      if (messagesAfter.users !== 0) return null;
+    } else {
+      if (messagesAfter.users !== 1) return null;
+      if (messagesAfter.assistantsBeforeFirstUser !== 0) return null;
+    }
+    if (messagesAfter.assistants < 1) return null;
+    if (!messagesAfter.assistantsNormal) return null;
+    if (apiCallCount - attempt.apiCallCount !== messagesAfter.assistants) return null;
+    return delta;
+  }
+
   async function verifyCompleted(
     active: ActiveTurn,
     endInfoPromise: Promise<RefreshedAgent>,
@@ -670,7 +1042,7 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
     const startedAt = active.startedAt;
     const endedAt = active.endedAt ?? now();
     const fail = () => {
-      markUnverified(active.agentId, endedAt);
+      markUnverified(active.agentId, endedAt, "other");
       finishTurn(active, pending, null);
     };
     const start = await active.startReady;
@@ -696,9 +1068,13 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
       return;
     }
     const initialUnverified = unverifiedState(active, start);
-    if (initialUnverified.dirty && startedAt - initialUnverified.unverifiedAt! < UNVERIFIED_WINDOW_MS) {
+    const recentUnverified = initialUnverified.dirty
+      && startedAt - initialUnverified.unverifiedAt! < UNVERIFIED_WINDOW_MS;
+    const stoppedProof = recentUnverified ? stoppedAttempt(active, start, initialUnverified) : null;
+    if (recentUnverified && !stoppedProof) {
       // This turn stays empty, but its RPC waiter is released now; the verification keeps
-      // polling so a catch-up can re-establish the reference for the next turn.
+      // polling so a catch-up can re-establish the reference for the next turn. A turn that
+      // may still prove itself through the stopped-turn evidence keeps its waiter waiting.
       finishTurn(active, pending, null);
     }
     for (;;) {
@@ -710,11 +1086,27 @@ export function createTurnLedger(options: TurnLedgerOptions = {}) {
         fail();
         return;
       }
-      const probe = probeSession(sessionId);
+      const probe = probeSession(
+        sessionId,
+        stoppedProof ? { afterMessagesId: stoppedProof.messagesMaxId, startedAt } : undefined,
+      );
       if (probe.status === "missing" && start.newSession) {
         // A new conversation's row may not have been written yet; keep waiting for it.
       } else if (probe.status === "found" && !probe.compression) {
         const ledgerValue = probe.value;
+        if (stoppedProof) {
+          const tokens = stoppedReading(stoppedProof, start, probe, m1);
+          if (tokens !== null) {
+            storeRef(active.agentId, { sessionId, ledger: ledgerValue, usage: m1 });
+            clearUnverifiedUpTo(active.agentId, endedAt);
+            const durationMs = endedAt - start.durationStartAt;
+            const reading = active.displayEligible && active.turnId && tokens > 0 && durationMs > 0
+              ? { tokens, durationMs }
+              : null;
+            finishTurn(active, pending, reading);
+            return;
+          }
+        }
         const verdict = evaluateTurn(active, start, ledgerValue, m1);
         if (verdict.kind === "match") {
           storeRef(active.agentId, { sessionId, ledger: ledgerValue, usage: m1 });

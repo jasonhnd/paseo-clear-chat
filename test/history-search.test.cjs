@@ -575,13 +575,24 @@ test("20,000 random strings never count a hit without drawing its row", () => {
     const query = chars.slice(start, start + size).join("");
     if (query !== query.trim()) continue;
     if ([...query.trim()].length < 2) continue;
-    if ([...contracts.foldSearchQuery(query)].length < 2) continue;
+    const foldedWords = contracts.foldSearchQuery(query);
+    if ([...contracts.foldSearchValue(query)].length < 2) continue;
     if ([...query].length >= [...text].length) continue;
     // A query that starts inside a composition cluster (a lone combining mark, half-width
     // voiced mark or trailing jamo) is not a standalone search term; skip those draws.
     if (/^[\p{M}\uff9e\uff9f\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u.test(query)) continue;
     const after = text.slice(text.indexOf(query) + query.length);
     if (/^[\p{M}\uff9e\uff9f\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u.test(after)) continue;
+    // A word that starts or ends inside a composition cluster is not a standalone search
+    // term; the highlight keeps the whole cluster. Skip those draws, as above.
+    const folded = contracts.foldSearchText(text);
+    const firstIndex = folded.value.indexOf(foldedWords[0]);
+    if (firstIndex >= 0) {
+      const start = folded.starts[firstIndex];
+      const end = folded.ends[firstIndex + foldedWords[0].length - 1];
+      if (start === undefined || end === undefined
+        || contracts.foldSearchValue(text.slice(start, end)) !== foldedWords[0]) continue;
+    }
     assert.equal(contracts.foldSearchValue(text), contracts.foldSearchText(text).value,
       `fold mismatch for ${JSON.stringify(text)}`);
     const result = collect([{ agentId: "a", at: 1, text }], [], new Map(), query);
@@ -593,8 +604,8 @@ test("20,000 random strings never count a hit without drawing its row", () => {
     assert.ok(hit.matchLength > 0);
     assert.ok(hit.matchStart + hit.matchLength <= hit.snippet.length);
     const highlighted = hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength);
-    assert.equal(contracts.foldSearchValue(highlighted), contracts.foldSearchQuery(query),
-      `highlight ${JSON.stringify(highlighted)} is not the query ${JSON.stringify(query)}`);
+    assert.equal(contracts.foldSearchValue(highlighted), foldedWords[0],
+      `highlight ${JSON.stringify(highlighted)} is not the first query word ${JSON.stringify(foldedWords[0])}`);
   }
   assert.ok(checked > 10_000, `only ${checked} random queries checked`);
 });
@@ -1274,13 +1285,14 @@ test("every exact substring query around capital sigma still matches (167 cases)
         for (let length = 2; length <= 4 && start + length <= text.length; length += 1) {
           const query = text.slice(start, start + length);
           if (!query.trim()) continue;
-          if ([...contracts.foldSearchQuery(query)].length < 2) continue;
+          const foldedWords = contracts.foldSearchQuery(query);
+          if ([...contracts.foldSearchValue(query.trim())].length < 2) continue;
           checked += 1;
           const result = collect([{ agentId: "a", at: 1, text }], [], new Map(), query);
           assert.equal(result.total, 1, `query ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
           const hit = result.results[0];
           const highlighted = hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength);
-          assert.equal(contracts.foldSearchValue(highlighted), contracts.foldSearchQuery(query));
+          assert.equal(contracts.foldSearchValue(highlighted), foldedWords[0]);
         }
       }
     }
@@ -1379,4 +1391,265 @@ test("the decision ledger's old wording is never searched as a message", async t
   );
   assert.equal(result.total, 0);
   assert.equal(result.timelinePartial, true);
+});
+
+test("every query word must appear in the message, in any order", () => {
+  const messages = [
+    { agentId: "a", at: 30, text: "the deployment plan is ready" },
+    { agentId: "a", at: 20, text: "plan only here" },
+    { agentId: "a", at: 10, text: "deployment only here" },
+  ];
+  const titles = new Map([["a", "Log"]]);
+  const both = collect(messages, [], titles, "plan deployment");
+  assert.equal(both.total, 1, "both words in one message");
+  assert.equal(both.results[0].at, 30);
+  const reversed = collect(messages, [], titles, "deployment plan");
+  assert.equal(reversed.total, 1, "word order does not matter");
+  assert.equal(reversed.results[0].at, 30);
+  assert.equal(collect(messages, [], titles, "plan missing").total, 0,
+    "one missing word matches nothing");
+  assert.equal(collect([
+    { agentId: "a", at: 2, text: "alpha one" },
+    { agentId: "a", at: 1, text: "omega two" },
+  ], [], titles, "alpha omega").total, 0, "words split across two messages do not combine");
+});
+
+test("words far apart in the text still match together", () => {
+  const text = `alpha ${"x".repeat(120)} omega`;
+  const result = collect([{ agentId: "a", at: 1, text }], [], new Map(), "omega alpha");
+  assert.equal(result.total, 1);
+  const hit = result.results[0];
+  assert.equal(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength), "omega",
+    "the highlight is the first query word even when a later word comes first in the text");
+});
+
+test("full-width spaces, repeated spaces and surrounding spaces all separate words", () => {
+  const messages = [{ agentId: "a", at: 1, text: "Deploy the plan on Friday" }];
+  for (const query of ["plan\u3000Friday", "plan   Friday", "  plan Friday  ", "\tplan\nFriday\t"]) {
+    const result = collect(messages, [], new Map(), query);
+    assert.equal(result.total, 1, JSON.stringify(query));
+  }
+  assert.deepEqual(contracts.foldSearchQuery("plan\u3000Friday"), ["plan", "friday"]);
+  assert.deepEqual(contracts.foldSearchQuery("  plan   plan  "), ["plan"]);
+});
+
+test("full-width, half-width and letter case fold on both sides of a word query", () => {
+  const messages = [{ agentId: "a", at: 1, text: "ＰＬＡＮ the ＦＲＩＤＡＹ rollout" }];
+  for (const query of ["plan friday", "ＰＬＡＮ　ＦＲＩＤＡＹ", "Plan\u3000Friday"]) {
+    assert.equal(collect(messages, [], new Map(), query).total, 1, JSON.stringify(query));
+  }
+  assert.equal(collect([{ agentId: "a", at: 1, text: "plain plan" }], [], new Map(), "plan friday").total, 0);
+});
+
+test("punctuation and regex characters inside a word are literal", () => {
+  const messages = [
+    { agentId: "a", at: 2, text: "version 1.2 (note) x.*y [a]" },
+    { agentId: "a", at: 1, text: "version 1x2 note" },
+  ];
+  const result = collect(messages, [], new Map(), "x.*y (note)");
+  assert.equal(result.total, 1);
+  assert.equal(result.results[0].at, 2);
+  assert.equal(collect([{ agentId: "a", at: 1, text: "abc" }], [], new Map(), "a.c").total, 0,
+    "a dot inside a word is not a wildcard");
+});
+
+test("a query without spaces still searches Chinese and Japanese as one whole word", () => {
+  const messages = [
+    { agentId: "a", at: 3, text: "今天我说话很多" },
+    { agentId: "a", at: 2, text: "今日の発言ログを確認した" },
+    { agentId: "a", at: 1, text: "别的话" },
+  ];
+  assert.equal(collect(messages, [], new Map(), "说话很多").total, 1);
+  assert.equal(collect(messages, [], new Map(), "発言ログ").total, 1);
+  assert.equal(collect(messages, [], new Map(), "我说话").total, 1);
+  assert.equal(collect(messages, [], new Map(), "ログ 発言").total, 1,
+    "a space splits the query into words even inside Japanese text");
+});
+
+test("repeated query words are searched once and a one-character word needs a longer query", () => {
+  const messages = [
+    { agentId: "a", at: 2, text: "x marks the plan" },
+    { agentId: "a", at: 1, text: "plan only" },
+  ];
+  assert.deepEqual(contracts.foldSearchQuery("plan plan PLAN"), ["plan"]);
+  const repeated = collect([{ agentId: "a", at: 1, text: "plan and plan again" }], [], new Map(), "plan plan");
+  assert.equal(repeated.total, 1);
+  const mixed = collect(messages, [], new Map(), "x plan");
+  assert.equal(mixed.total, 1, "the whole query is long enough and every word must still appear");
+  assert.equal(mixed.results[0].at, 2);
+  assert.equal(collect(messages, [], new Map(), "x").total, 0, "a one-character query alone stays too short");
+  assert.equal(collect([{ agentId: "a", at: 1, text: "a b" }], [], new Map(), "a b").total, 1,
+    "a two-word query of single characters is searchable");
+});
+
+test("the query is split on whitespace before folding, so a fold that yields a space stays in its word", () => {
+  // U+00B4 ACUTE ACCENT folds to a space plus a combining acute accent.
+  assert.equal("\u00b4".normalize("NFKC").startsWith(" "), true);
+  assert.deepEqual(contracts.foldSearchQuery("a\u00b4b"), ["a \u0301b"]);
+  const contiguous = collect([{ agentId: "a", at: 1, text: "note a\u00b4b here" }], [], new Map(), "a\u00b4b");
+  assert.equal(contiguous.total, 1);
+  const hit = contiguous.results[0];
+  assert.equal(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength), "a\u00b4b");
+  // Folding before splitting would turn the query into the separate words "a" and "́b",
+  // which this text has apart from each other.
+  const apart = collect([{ agentId: "a", at: 1, text: "a e\u0301b" }], [], new Map(), "a\u00b4b");
+  assert.equal(apart.total, 0);
+});
+
+test("the snippet marks both cut ends with an ellipsis around the first word", () => {
+  const text = `${"p".repeat(50)}needle ${"q".repeat(100)} word ${"r".repeat(100)}`;
+  const hit = collect([{ agentId: "a", at: 1, text }], [], new Map(), "needle word").results[0];
+  assert.equal(hit.snippet.startsWith("…"), true, "text before the window is marked");
+  assert.equal(hit.snippet.endsWith("…"), true, "text after the window is marked");
+  assert.equal(hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength), "needle");
+  assert.equal(hit.matchStart, 31, "the leading ellipsis counts in the snippet offset");
+  assert.equal(hit.matchLength, 6);
+
+  const atStart = collect([{ agentId: "a", at: 1, text: "needle word at the front" }], [], new Map(), "needle word").results[0];
+  assert.equal(atStart.snippet.startsWith("…"), false, "nothing is cut off before the window");
+  assert.equal(atStart.snippet.endsWith("…"), false);
+  assert.equal(atStart.matchStart, 0);
+
+  const atEnd = collect([{ agentId: "a", at: 1, text: "word at the end needle" }], [], new Map(), "needle word").results[0];
+  assert.equal(atEnd.snippet.startsWith("…"), false);
+  assert.equal(atEnd.snippet.endsWith("…"), false, "nothing is cut off after the window");
+  assert.equal(atEnd.snippet.slice(atEnd.matchStart, atEnd.matchStart + atEnd.matchLength), "needle");
+});
+
+test("a decision matches when every word is in its title or all words are in its option", async t => {
+  const hermes = createRoot(t, []);
+  const home = createHome(t);
+  writeDecisions(home, "2026-03", [decisionRecord({
+    questionTitle: "Choose the deployment plan",
+    optionText: "Roll out on Friday",
+  })]);
+  const handlers = register(t, { root: hermes, home });
+
+  const byTitle = await search(handlers, "plan deployment");
+  assert.equal(byTitle.total, 1);
+  assert.equal(byTitle.results[0].kind, "decision");
+  assert.equal(byTitle.results[0].matchedField, "questionTitle");
+  assert.equal((await search(handlers, "deployment choose")).total, 1, "title words in any order");
+
+  const byOption = await search(handlers, "friday out");
+  assert.equal(byOption.total, 1);
+  assert.equal(byOption.results[0].matchedField, "optionText");
+
+  const split = await search(handlers, "choose friday");
+  assert.equal(split.total, 0, "words from the title and the option do not combine across fields");
+});
+
+test("two-word hits come from the Hermes source, the archive and a slow timeline", async t => {
+  const at = Date.UTC(2026, 2, 20, 3, 0, 0);
+  const hermes = createRoot(t, [
+    { sessionId: "s1", text: "source alpha omega", at },
+  ]);
+  const home = createHome(t);
+  writeMonth(home, "2026-02", [
+    { key: "d000000000000001", sessionId: "gone-1", agentId: "agent-a", at: at - 1000, text: "archive omega alpha" },
+  ]);
+  const slowAt = Date.UTC(2026, 2, 15, 0, 30, 0);
+  const entries = [
+    agentEntry(),
+    agentEntry({
+      id: "claude-agent", title: "Claude build", provider: "claude",
+      runtimeInfo: { sessionId: null },
+      updatedAt: new Date(slowAt).toISOString(), lastUserMessageAt: new Date(slowAt).toISOString(),
+    }),
+  ];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("slow omega alpha", slowAt)], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: hermes, home });
+  const result = await search(handlers, "alpha omega", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 3, "source, archive and timeline each answer");
+  assert.deepEqual(
+    result.results.map(hit => hit.text).sort(),
+    ["archive omega alpha", "slow omega alpha", "source alpha omega"],
+  );
+});
+
+test("random multi-word queries match exactly when every word is a folded substring", () => {
+  let seed = 0x51a7c3d;
+  const random = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const alphabet = [
+    "a", "b", "c", "e", "σ", "Σ", "α", "가", "ᆨ", "각", "\u0301",
+    "か", "\u3099", "ｶ", "ﾞ", "👩", "🏽", " ", "\u3000", "1", "日", "本", "語", "。", ".",
+  ];
+  const separators = [" ", "\u3000", "  ", "\t", " \n "];
+  let hits = 0;
+  let misses = 0;
+  let cleanHighlights = 0;
+  for (let round = 0; round < 20_000; round += 1) {
+    const length = 6 + Math.floor(random() * 12);
+    let text = "";
+    for (let index = 0; index < length; index += 1) {
+      text += alphabet[Math.floor(random() * alphabet.length)];
+    }
+    const tokens = [];
+    const count = 1 + Math.floor(random() * 3);
+    for (let index = 0; index < count; index += 1) {
+      if (random() < 0.65) {
+        const start = Math.floor(random() * (text.length - 1));
+        const size = 1 + Math.floor(random() * Math.min(3, text.length - start));
+        tokens.push(text.slice(start, start + size));
+      } else {
+        const size = 1 + Math.floor(random() * 2);
+        let token = "";
+        for (let unit = 0; unit < size; unit += 1) {
+          token += alphabet[Math.floor(random() * alphabet.length)];
+        }
+        tokens.push(token);
+      }
+    }
+    const query = tokens.join(separators[Math.floor(random() * separators.length)]);
+    if (!query.trim()) continue;
+    const words = [];
+    for (const part of query.trim().split(/\s+/)) {
+      const word = contracts.foldSearchValue(part);
+      if (word && !words.includes(word)) words.push(word);
+    }
+    if (words.length === 0) continue;
+    const usable = [...contracts.foldSearchValue(query.trim())].length >= 2;
+    const foldedText = contracts.foldSearchValue(text);
+    const expected = usable && words.every(word => foldedText.includes(word));
+    const folded = contracts.foldSearchText(text);
+    const firstIndex = folded.value.indexOf(words[0]);
+    let cleanHighlight = false;
+    if (firstIndex >= 0) {
+      const start = folded.starts[firstIndex];
+      const end = folded.ends[firstIndex + words[0].length - 1];
+      cleanHighlight = start !== undefined && end !== undefined
+        && contracts.foldSearchValue(text.slice(start, end)) === words[0];
+    }
+    const result = collect([{ agentId: "a", at: 1, text }], [], new Map(), query);
+    if (!expected) {
+      misses += 1;
+      assert.equal(result.total, 0,
+        `expected no hit for ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
+      continue;
+    }
+    hits += 1;
+    assert.equal(result.total, 1,
+      `expected a hit for ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
+    assert.equal(result.results.length, 1);
+    const hit = result.results[0];
+    assert.ok(hit.matchLength > 0);
+    assert.ok(hit.matchStart + hit.matchLength <= hit.snippet.length);
+    const highlighted = hit.snippet.slice(hit.matchStart, hit.matchStart + hit.matchLength);
+    // Words that stay on composition-cluster boundaries must highlight exactly; a word
+    // ending inside a cluster keeps the whole cluster, so the exact check skips those draws.
+    if (cleanHighlight) {
+      cleanHighlights += 1;
+      assert.equal(contracts.foldSearchValue(highlighted), words[0],
+        `highlight ${JSON.stringify(highlighted)} is not the first word ${JSON.stringify(words[0])}`);
+    }
+  }
+  assert.ok(hits > 5_000, `only ${hits} random queries hit`);
+  assert.ok(misses > 1_000, `only ${misses} random queries missed`);
+  assert.ok(cleanHighlights > 3_000, `only ${cleanHighlights} highlights checked`);
 });
