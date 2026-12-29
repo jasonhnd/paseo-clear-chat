@@ -191,21 +191,45 @@ function loadPlugin(options = {}) {
   return { handlers, hooks, sent, cleanup };
 }
 
-function temporaryHome(t) {
+function temporaryHome(t, remove = true) {
   const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-scoped-paseo-"));
   assert.equal(resolve(home).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Paseo home must live outside the repository");
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  if (remove) {
+    // A stopped plugin may still finish one write; retry briefly on ENOTEMPTY.
+    t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }));
+  }
   return home;
 }
 
 function withPaseoHome(t) {
   const previous = process.env.PASEO_HOME;
-  process.env.PASEO_HOME = temporaryHome(t);
-  t.after(() => {
-    if (previous === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previous;
+  const home = temporaryHome(t, false);
+  process.env.PASEO_HOME = home;
+  let stopPlugin = () => {};
+  // Stop the plugin first (its timers write into the home), then restore the environment,
+  // then remove the directory; a failing step does not skip the steps after it.
+  t.after(async () => {
+    const errors = [];
+    for (const step of [
+      () => stopPlugin(),
+      () => {
+        if (previous === undefined) delete process.env.PASEO_HOME;
+        else process.env.PASEO_HOME = previous;
+      },
+      // A stopped plugin may still finish one write; retry briefly on ENOTEMPTY.
+      () => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }),
+    ]) {
+      try {
+        await step();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "plugin teardown failed");
   });
+  return stop => { stopPlugin = stop; };
 }
 
 /** A Hermes database holding one user message per instant, under session `s1`. */
@@ -257,7 +281,7 @@ async function until(ready, limitMs = 5000) {
 test.beforeEach(() => unanswered.clearUnansweredCache());
 
 test("a web read through a scoped handle leaves the background reminder and archive working", async t => {
-  withPaseoHome(t);
+  const stopPlugin = withPaseoHome(t);
   const askedAt = Date.now() - MINUTE;
   const host = scopedHost({
     entries: [conversation("agent-a", {
@@ -267,7 +291,7 @@ test("a web read through a scoped handle leaves the background reminder and arch
     pages: new Map([["agent-a", tail([assistantRow(SINGLE, askedAt)])]]),
   });
   const plugin = loadPlugin({ paseo: host.background });
-  t.after(plugin.cleanup);
+  stopPlugin(plugin.cleanup);
   const read = plugin.handlers.get("history.unanswered");
 
   // The screen reads once, through the call-scoped handle the host just opened.
@@ -310,12 +334,12 @@ test("a web read through a scoped handle leaves the background reminder and arch
 });
 
 test("the plugin's own reminder scan reads through the background handle", async t => {
-  withPaseoHome(t);
+  const stopPlugin = withPaseoHome(t);
   let entries = [];
   let page = tail([]);
   const host = scopedHost({ entries: () => entries, pages: () => page });
   const plugin = loadPlugin({ paseo: host.background, preferences: {} });
-  t.after(plugin.cleanup);
+  stopPlugin(plugin.cleanup);
   // The question arrives after the plugin started, so it is not an install baseline.
   await new Promise(resolveTick => setTimeout(resolveTick, 20));
   const askedAt = Date.now();
@@ -360,7 +384,7 @@ test("a second read from the same account and session reuses the cached answer",
 });
 
 test("an ended turn or an approval makes the next read of the same caller fresh", async t => {
-  withPaseoHome(t);
+  const stopPlugin = withPaseoHome(t);
   const askedAt = Date.now() - MINUTE;
   let page = tail([assistantRow(SINGLE, askedAt)]);
   const host = scopedHost({
@@ -368,7 +392,7 @@ test("an ended turn or an approval makes the next read of the same caller fresh"
     pages: () => page,
   });
   const plugin = loadPlugin({ paseo: host.background });
-  t.after(plugin.cleanup);
+  stopPlugin(plugin.cleanup);
   const read = plugin.handlers.get("history.unanswered");
   const caller = { account: "acct-1", session: "session-1" };
 
@@ -401,7 +425,7 @@ test("an ended turn or an approval makes the next read of the same caller fresh"
 });
 
 test("an old host keeps the answer a scan finished after a turn ended", async t => {
-  withPaseoHome(t);
+  const stopPlugin = withPaseoHome(t);
   const askedAt = Date.now() - MINUTE;
   let releaseGate;
   const gate = new Promise(resolve => { releaseGate = resolve; });
@@ -425,7 +449,7 @@ test("an old host keeps the answer a scan finished after a turn ended", async t 
     },
   };
   const plugin = loadPlugin();
-  t.after(plugin.cleanup);
+  stopPlugin(plugin.cleanup);
   const read = plugin.handlers.get("history.unanswered");
 
   const pending = read({}, { paseo });
@@ -448,7 +472,7 @@ test("an old host keeps the answer a scan finished after a turn ended", async t 
 });
 
 test("a scoped host drops the answer a scan read before a turn ended", async t => {
-  withPaseoHome(t);
+  const stopPlugin = withPaseoHome(t);
   const askedAt = Date.now() - MINUTE;
   let releaseGate;
   const gate = new Promise(resolve => { releaseGate = resolve; });
@@ -458,7 +482,7 @@ test("a scoped host drops the answer a scan read before a turn ended", async t =
     gate,
   });
   const plugin = loadPlugin({ paseo: host.background });
-  t.after(plugin.cleanup);
+  stopPlugin(plugin.cleanup);
   const read = plugin.handlers.get("history.unanswered");
   const caller = { account: "acct-1", session: "session-1" };
 
@@ -584,7 +608,7 @@ test("a call never waits on a read the call before it gave up on", async t => {
 });
 
 test("an old host without server.paseo keeps one handle for every call", async t => {
-  withPaseoHome(t);
+  const stopPlugin = withPaseoHome(t);
   const askedAt = Date.now() - MINUTE;
   const paseo = {
     info: { lists: 0, reads: 0 },
@@ -610,7 +634,7 @@ test("an old host without server.paseo keeps one handle for every call", async t
     },
   };
   const plugin = loadPlugin();
-  t.after(plugin.cleanup);
+  stopPlugin(plugin.cleanup);
   const read = plugin.handlers.get("history.unanswered");
 
   const first = await read({}, { paseo });
@@ -637,14 +661,14 @@ test("an old host without server.paseo keeps one handle for every call", async t
 });
 
 test("a call reads through its own handle, never the background handle", async t => {
-  withPaseoHome(t);
+  const stopPlugin = withPaseoHome(t);
   const askedAt = Date.now() - MINUTE;
   const host = scopedHost({
     entries: [],
     pages: new Map(),
   });
   const plugin = loadPlugin({ paseo: host.background });
-  t.after(plugin.cleanup);
+  stopPlugin(plugin.cleanup);
   const read = plugin.handlers.get("history.unanswered");
 
   const before = host.info.lists.length;
@@ -724,11 +748,11 @@ test("an old host lets an abandoned read finish for the poll that shares it", as
 });
 
 test("a scoped host stops an abandoned read at its current page", async t => {
-  withPaseoHome(t);
+  const stopPlugin = withPaseoHome(t);
   const askedAt = Date.now() - MINUTE;
   const host = scopedHost({ entries: [], pages: new Map() });
   const plugin = loadPlugin({ paseo: host.background });
-  t.after(plugin.cleanup);
+  stopPlugin(plugin.cleanup);
 
   let releaseBefore;
   const beforeGate = new Promise(resolve => { releaseBefore = resolve; });
