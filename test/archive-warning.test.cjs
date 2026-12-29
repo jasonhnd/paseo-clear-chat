@@ -5,6 +5,7 @@ const { join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
 const { createVirtualClock } = require("./helpers/virtual-clock.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 const tsModules = createTsModules();
@@ -97,26 +98,12 @@ function startServer(t, options = {}) {
   let cleanup = null;
   // Stop the plugin first (its timers write into the home), then restore the environment,
   // then remove the directory; a failing step does not skip the steps after it.
-  t.after(async () => {
-    const errors = [];
-    for (const step of [
-      () => cleanup?.(),
-      () => {
-        if (previousHome === undefined) delete process.env.PASEO_HOME;
-        else process.env.PASEO_HOME = previousHome;
-      },
-      // A stopped plugin may still finish one write; retry briefly on ENOTEMPTY.
-      () => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }),
-    ]) {
-      try {
-        await step();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, "server teardown failed");
-  });
+  teardown(t, home,
+    () => cleanup?.(),
+    () => {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    });
   const handlers = new Map();
   const hooks = new Map();
   const server = tsModules.load(join(repositoryRoot, "index.server.ts"));

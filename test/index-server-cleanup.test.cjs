@@ -4,6 +4,7 @@ const os = require("node:os");
 const { join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 const repositoryRoot = resolve(__dirname, "..");
 
@@ -12,29 +13,6 @@ function createHome() {
   assert.equal(resolve(home).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Paseo home must live outside the repository");
   return home;
-}
-
-/**
- * Stop the plugin first (its timers write into the home), run the restorations, then remove
- * the directory; a failing step does not skip the steps after it.
- */
-function teardown(t, home, ...steps) {
-  t.after(async () => {
-    const errors = [];
-    for (const step of [
-      ...steps,
-      // A stopped plugin may still finish one write; retry briefly on ENOTEMPTY.
-      () => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }),
-    ]) {
-      try {
-        await step();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
-  });
 }
 
 test("the creation hook links a foreground child even when the agent list has no parent label", async t => {

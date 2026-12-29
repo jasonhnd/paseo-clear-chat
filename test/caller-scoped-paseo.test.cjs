@@ -5,6 +5,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { dirname, join, resolve, sep } = require("node:path");
 const test = require("node:test");
 const { createTsModules } = require("./helpers/ts-modules.cjs");
+const { teardown } = require("./helpers/teardown.cjs");
 
 // Paseo 0.23.0 hands a plugin two kinds of handle. `server.paseo` is the plugin's own
 // connection and lives as long as the plugin; lifecycle hooks receive that same object. An
@@ -195,10 +196,7 @@ function temporaryHome(t, remove = true) {
   const home = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-scoped-paseo-"));
   assert.equal(resolve(home).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Paseo home must live outside the repository");
-  if (remove) {
-    // A stopped plugin may still finish one write; retry briefly on ENOTEMPTY.
-    t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }));
-  }
+  if (remove) teardown(t, home);
   return home;
 }
 
@@ -209,26 +207,12 @@ function withPaseoHome(t) {
   let stopPlugin = () => {};
   // Stop the plugin first (its timers write into the home), then restore the environment,
   // then remove the directory; a failing step does not skip the steps after it.
-  t.after(async () => {
-    const errors = [];
-    for (const step of [
-      () => stopPlugin(),
-      () => {
-        if (previous === undefined) delete process.env.PASEO_HOME;
-        else process.env.PASEO_HOME = previous;
-      },
-      // A stopped plugin may still finish one write; retry briefly on ENOTEMPTY.
-      () => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }),
-    ]) {
-      try {
-        await step();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, "plugin teardown failed");
-  });
+  teardown(t, home,
+    () => stopPlugin(),
+    () => {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+    });
   return stop => { stopPlugin = stop; };
 }
 
