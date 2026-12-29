@@ -37,10 +37,13 @@ import { projectlessAgentsInputSchema } from "./projectless-report";
  * are both searched on the daemon; no message text crosses the plugin boundary for the
  * search itself.
  *
- * Matching is literal: the query is folded with NFKC and lower case and then looked up as a
- * substring. It is never compiled into a regular expression, so punctuation, `*`, `(` and
- * `.` are ordinary characters. The fold keeps a map back to the original text so a snippet
- * can highlight the original characters (a full-width letter or a ligature has a different
+ * Matching is by word: the query is split on whitespace in its original form, each word is
+ * folded with NFKC and lower case, and a text matches when every word occurs in it as a
+ * literal substring, in any order. A word is never compiled into a regular expression, so
+ * punctuation, `*`, `(` and `.` are ordinary characters. A one-word query behaves exactly
+ * like a plain folded substring search. The snippet and the highlight follow the first
+ * word's first occurrence. The fold keeps a map back to the original text so a snippet can
+ * highlight the original characters (a full-width letter or a ligature has a different
  * length after NFKC).
  */
 
@@ -132,9 +135,20 @@ export function searchQueryLength(query: string): number {
   return [...query.trim()].length;
 }
 
-/** The query and the text share this fold; sigma is unified so context cannot disagree. */
-export function foldSearchQuery(query: string): string {
-  return foldSearchValue(query.trim());
+/**
+ * The folded words of a query. The query is split on whitespace in its original form and
+ * each word is folded after that: NFKC can turn one character into a space plus a combining
+ * mark (U+00B4 ACUTE ACCENT does), so folding first would cut a word in two. Empty words and
+ * repeated words are dropped; the order is kept, so the first word stays first.
+ */
+export function foldSearchQuery(query: string): string[] {
+  const words: string[] = [];
+  for (const part of query.trim().split(/\s+/)) {
+    const word = foldSearchValue(part);
+    if (!word || words.includes(word)) continue;
+    words.push(word);
+  }
+  return words;
 }
 
 /**
@@ -251,25 +265,33 @@ export function foldSearchValue(text: string): string {
   return foldSearch(text, false).value;
 }
 
-/** The original range of the first literal occurrence, or null. */
+/**
+ * The original range of the first query word's first literal occurrence, or null. The
+ * snippet and the highlight are placed around the first word of the query.
+ */
 export function findSearchMatch(
   text: string,
-  foldedQuery: string,
+  foldedWords: readonly string[],
 ): { start: number; end: number } | null {
-  if (!foldedQuery) return null;
+  const first = foldedWords[0];
+  if (!first) return null;
   const folded = foldSearchText(text);
-  const index = folded.value.indexOf(foldedQuery);
+  const index = folded.value.indexOf(first);
   if (index < 0) return null;
   const start = folded.starts[index];
-  const end = folded.ends[index + foldedQuery.length - 1];
+  const end = folded.ends[index + first.length - 1];
   if (start === undefined || end === undefined) return null;
   return { start, end };
 }
 
-/** True when the folded query occurs anywhere in the text. */
-export function textMatches(text: string, foldedQuery: string): boolean {
-  if (!foldedQuery) return false;
-  return foldSearchValue(text).includes(foldedQuery);
+/** True when every folded word occurs anywhere in the folded text; order does not matter. */
+export function textMatches(text: string, foldedWords: readonly string[]): boolean {
+  if (foldedWords.length === 0) return false;
+  const folded = foldSearchValue(text);
+  for (const word of foldedWords) {
+    if (!word || !folded.includes(word)) return false;
+  }
+  return true;
 }
 
 const CONTEXT_BEFORE = 30;
@@ -282,9 +304,9 @@ const ELLIPSIS = "…";
  */
 export function searchSnippet(
   text: string,
-  foldedQuery: string,
+  foldedWords: readonly string[],
 ): { snippet: string; matchStart: number; matchLength: number } | null {
-  const match = findSearchMatch(text, foldedQuery);
+  const match = findSearchMatch(text, foldedWords);
   if (!match) return null;
   let from = Math.max(0, match.start - CONTEXT_BEFORE);
   let until = Math.min(text.length, match.end + CONTEXT_AFTER);
@@ -354,8 +376,10 @@ export function createSearchCollector(
   titles: ReadonlyMap<string, string | null>,
   limit: number = SEARCH_RESULT_LIMIT,
 ): SearchCollector {
-  const foldedQuery = foldSearchQuery(query);
-  const usable = [...foldedQuery].length >= SEARCH_MIN_CHARS;
+  const foldedWords = foldSearchQuery(query);
+  // The length rule counts the whole query, not one word: "a b" is searchable.
+  const usable = foldedWords.length > 0
+    && [...foldSearchValue(query.trim())].length >= SEARCH_MIN_CHARS;
   let total = 0;
   let matchTime = 0;
   const top: RankedHit[] = [];
@@ -411,7 +435,7 @@ export function createSearchCollector(
         for (const field of ["questionTitle", "optionText"] as const) {
           const value = decision[field];
           if (!value) continue;
-          if (!textMatches(value, foldedQuery)) continue;
+          if (!textMatches(value, foldedWords)) continue;
           matchedField = field;
           matchedText = value;
           break;
@@ -460,7 +484,7 @@ export function createSearchCollector(
         instantOrdinals.set(instant, ordinal + 1);
         const key = idKey ?? `${instant}\u0000${ordinal}`;
         if (messageKeys.has(key)) return;
-        if (!textMatches(message.text, foldedQuery)) return;
+        if (!textMatches(message.text, foldedWords)) return;
         if (prior) ambiguousAnswerKeys.add(textKey);
         messageKeys.add(key);
         if (!textToMessageKey.has(textKey)) textToMessageKey.set(textKey, key);
@@ -489,17 +513,17 @@ export function createSearchCollector(
       const candidates = new Map<string, RankedHit>();
       if (cardDecisions?.length) for (const hit of top) {
         if (!ambiguousAnswerKeys.has(utteranceTextKey(hit.agentId, hit.at, hit.text))
-          && (hit.kind === "message" || textMatches(hit.text, foldedQuery))) {
+          && (hit.kind === "message" || textMatches(hit.text, foldedWords))) {
           candidates.set(historyUtteranceKey(hit), hit);
         }
       }
       const cardAnswers = indexPlainCardAnswers([...candidates.values()], cardDecisions ?? []);
       for (const entry of top) {
-        let matched = searchSnippet(entry.matchedText, foldedQuery);
+        let matched = searchSnippet(entry.matchedText, foldedWords);
         if (!matched) {
           // A counted hit must always have a row. If the snippet fold cannot place the
-          // match, show the beginning of the text with the shown range highlighted; tests
-          // assert the exact query text, so this path cannot hide a fold mismatch.
+          // first word, show the beginning of the text with the shown range highlighted;
+          // tests assert the first query word, so this path cannot hide a fold mismatch.
           const snippet = [...entry.matchedText].slice(0, 120).join("");
           matched = snippet.length > 0
             ? { snippet, matchStart: 0, matchLength: snippet.length }

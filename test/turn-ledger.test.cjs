@@ -1425,6 +1425,1457 @@ test("the shared RPC contract validates its input and output strictly", t => {
 });
 
 // ---------------------------------------------------------------------------
+// Stopped-turn readings: a turn right after a canceled or failed turn may still store a
+// reading when Hermes's own bookkeeping proves only this turn is in the ledger difference.
+
+function createEvidenceDatabase(root, profile, options = {}) {
+  const {
+    apiCallColumn = true,
+    messagesTable = true,
+    modelUsageTable = true,
+    modelUsageBroken = false,
+    omitMessageColumns = [],
+  } = options;
+  const omitted = new Set(omitMessageColumns);
+  const messageColumns = [
+    "id INTEGER PRIMARY KEY AUTOINCREMENT",
+    "session_id TEXT NOT NULL",
+    "role TEXT NOT NULL",
+    "content TEXT",
+    "timestamp REAL NOT NULL DEFAULT 0",
+    "tool_calls TEXT",
+    "finish_reason TEXT",
+    "display_kind TEXT",
+    "_compressed_summary INTEGER NOT NULL DEFAULT 0",
+    "active INTEGER NOT NULL DEFAULT 1",
+    "compacted INTEGER NOT NULL DEFAULT 0",
+  ].filter(column => !omitted.has(column.split(" ")[0]));
+  const path = dbPath(root, profile);
+  fs.mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        output_tokens INTEGER DEFAULT 0,
+        started_at REAL NOT NULL DEFAULT 0,
+        end_reason TEXT,
+        parent_session_id TEXT,
+        source TEXT,
+        model_config TEXT${apiCallColumn ? ",\n        api_call_count INTEGER NOT NULL DEFAULT 0" : ""}
+      );
+    `);
+    if (messagesTable) {
+      db.exec(`
+        CREATE TABLE messages (
+          ${messageColumns.join(",\n          ")}
+        );
+      `);
+    }
+    if (modelUsageTable) {
+      db.exec(modelUsageBroken
+        ? "CREATE TABLE session_model_usage (session_id TEXT NOT NULL, model TEXT NOT NULL)"
+        : `
+          CREATE TABLE session_model_usage (
+            session_id TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '',
+            billing_provider TEXT NOT NULL DEFAULT '',
+            billing_base_url TEXT NOT NULL DEFAULT '',
+            billing_mode TEXT NOT NULL DEFAULT '',
+            task TEXT NOT NULL DEFAULT '',
+            api_call_count INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+          );
+        `);
+    }
+  } finally {
+    db.close();
+  }
+  return path;
+}
+
+function insertEvidenceSession(path, row) {
+  const db = new DatabaseSync(path);
+  try {
+    db.prepare(`
+      INSERT INTO sessions (id, output_tokens, started_at, end_reason, parent_session_id, source, model_config, api_call_count)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      row.id,
+      row.outputTokens ?? 0,
+      row.startedAt ?? 1000,
+      row.endReason ?? null,
+      row.parentSessionId ?? null,
+      row.source ?? "local",
+      row.modelConfig ?? null,
+      row.apiCallCount ?? 0,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function insertMessage(path, sessionId, role, content = "", options = {}) {
+  const row = {
+    session_id: sessionId,
+    role,
+    content,
+    timestamp: "timestamp" in options ? options.timestamp : Date.now() / 1000,
+    finish_reason: "finishReason" in options ? options.finishReason : (role === "assistant" ? "stop" : null),
+    display_kind: options.displayKind ?? null,
+    _compressed_summary: options.compressedSummary ?? 0,
+    active: options.active ?? 1,
+    compacted: options.compacted ?? 0,
+  };
+  const db = new DatabaseSync(path);
+  try {
+    const present = new Set(db.prepare("PRAGMA table_info(messages)").all().map(column => column.name));
+    const columns = Object.keys(row).filter(name => present.has(name));
+    const result = db.prepare(
+      `INSERT INTO messages (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+    ).run(...columns.map(name => row[name]));
+    return Number(result.lastInsertRowid);
+  } finally {
+    db.close();
+  }
+}
+
+function insertModelUsage(path, sessionId, provider) {
+  const db = new DatabaseSync(path);
+  try {
+    db.prepare("INSERT INTO session_model_usage (session_id, model, billing_provider) VALUES (?, ?, ?)")
+      .run(sessionId, "model-test", provider);
+  } finally {
+    db.close();
+  }
+}
+
+function dropMessagesTable(path) {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("DROP TABLE messages");
+  } finally {
+    db.close();
+  }
+}
+
+// A verified first turn on a brand-new session leaves a reference at `tokens` with `calls`
+// API calls and the seed's user/assistant rows already in `messages`.
+async function seedEvidenceRef(f, db, { tokens = 1000, calls = 1 } = {}) {
+  f.startTurn("seed");
+  await settleServer(f.clock);
+  f.setUsage(tokens);
+  insertEvidenceSession(db, { id: f.session.sessionId, outputTokens: tokens, apiCallCount: calls });
+  insertMessage(db, f.session.sessionId, "user", "seed", { timestamp: f.clock.now() / 1000 });
+  insertMessage(db, f.session.sessionId, "assistant", "seed", { timestamp: f.clock.now() / 1000 });
+  f.endTurn("seed");
+  await settleServer(f.clock);
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function seedEvidenceRefReal(f, db, { tokens = 1000, calls = 1 } = {}) {
+  f.startTurn("seed");
+  await pause(15);
+  f.setUsage(tokens);
+  insertEvidenceSession(db, { id: f.session.sessionId, outputTokens: tokens, apiCallCount: calls });
+  insertMessage(db, f.session.sessionId, "user", "seed");
+  insertMessage(db, f.session.sessionId, "assistant", "seed");
+  f.endTurn("seed");
+  await pause(30);
+}
+
+test("a turn right after a stopped turn that wrote nothing stores its own ledger difference", async t => {
+  for (const kind of ["canceled", "failed"]) {
+    await t.test(kind, async t2 => {
+      const clock = manualClock(200_000);
+      const f = serverFixture(t2, { clock });
+      const db = createEvidenceDatabase(f.root, null);
+      await seedEvidenceRef(f, db);
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.endTurn("c1", kind);
+      await settleServer(clock);
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(200);
+      insertMessage(db, f.session.sessionId, "user", "question");
+      insertMessage(db, f.session.sessionId, "assistant", "answer");
+      writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+      f.setUsage(1300);
+      f.endTurn("t1");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+      assert.equal(f.module.openLedgerHandlesForTests(), 0);
+
+      // The next turn is a clean turn again.
+      f.startTurn("t2");
+      await settleServer(clock);
+      clock.advance(100);
+      insertMessage(db, f.session.sessionId, "user", "again");
+      insertMessage(db, f.session.sessionId, "assistant", "answer");
+      writeSession(db, f.session.sessionId, { output_tokens: 1400, api_call_count: 3 });
+      f.setUsage(1400);
+      f.endTurn("t2");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), [
+        { turnId: "t1", tokens: 300, durationMs: 200 },
+        { turnId: "t2", tokens: 100, durationMs: 100 },
+      ]);
+    });
+  }
+});
+
+test("a turn right after a stopped turn that already wrote its ledger stores only its own difference", async t => {
+  for (const kind of ["canceled", "failed"]) {
+    await t.test(kind, async t2 => {
+      const clock = manualClock(201_000);
+      const f = serverFixture(t2, { clock });
+      const db = createEvidenceDatabase(f.root, null);
+      await seedEvidenceRef(f, db);
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      insertMessage(db, f.session.sessionId, "user", "stopped", { timestamp: (clock.now() - 50) / 1000 });
+      insertMessage(db, f.session.sessionId, "assistant", "partial", { timestamp: (clock.now() - 50) / 1000 });
+      writeSession(db, f.session.sessionId, { output_tokens: 1250, api_call_count: 2 });
+      f.setUsage(1250);
+      f.endTurn("c1", kind);
+      await settleServer(clock);
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(200);
+      insertMessage(db, f.session.sessionId, "user", "question");
+      insertMessage(db, f.session.sessionId, "assistant", "answer");
+      writeSession(db, f.session.sessionId, { output_tokens: 1550, api_call_count: 3 });
+      f.setUsage(1550);
+      f.endTurn("t1");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+    });
+  }
+});
+
+test("a stopped turn's usage that lands during the next turn keeps the next turn empty", async t => {
+  for (const kind of ["canceled", "failed"]) {
+    await t.test(kind, async t2 => {
+      const clock = manualClock(202_000);
+      const f = serverFixture(t2, { clock });
+      const db = createEvidenceDatabase(f.root, null);
+      await seedEvidenceRef(f, db);
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.endTurn("c1", kind);
+      await settleServer(clock);
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(200);
+      insertMessage(db, f.session.sessionId, "user", "question");
+      insertMessage(db, f.session.sessionId, "assistant", "answer");
+      // The stopped turn's receipt lands during this turn: its tokens and its call.
+      writeSession(db, f.session.sessionId, { output_tokens: 1600, api_call_count: 3 });
+      f.setUsage(1600);
+      f.endTurn("t1");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), []);
+    });
+  }
+});
+
+test("a late stopped row ahead of the next user row keeps the next turn empty", async t => {
+  for (const kind of ["canceled", "failed"]) {
+    await t.test(kind, async t2 => {
+      const clock = manualClock(203_000);
+      const f = serverFixture(t2, { clock });
+      const db = createEvidenceDatabase(f.root, null);
+      await seedEvidenceRef(f, db);
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.endTurn("c1", kind);
+      await settleServer(clock);
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(200);
+      // The stopped turn's late assistant row and its usage land after this turn's baseline
+      // but ahead of this turn's user row, so the call count and the row count agree.
+      insertMessage(db, f.session.sessionId, "assistant", "late partial");
+      insertMessage(db, f.session.sessionId, "user", "question");
+      insertMessage(db, f.session.sessionId, "assistant", "answer");
+      writeSession(db, f.session.sessionId, { output_tokens: 1600, api_call_count: 3 });
+      f.setUsage(1600);
+      f.endTurn("t1");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), []);
+    });
+  }
+});
+
+test("a turn with three calls after a stopped turn stores its whole difference", async t => {
+  const clock = manualClock(204_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(300);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  for (let call = 0; call < 3; call += 1) {
+    insertMessage(db, f.session.sessionId, "assistant", `step ${call}`);
+    insertMessage(db, f.session.sessionId, "tool", `result ${call}`);
+  }
+  writeSession(db, f.session.sessionId, { output_tokens: 1450, api_call_count: 4 });
+  f.setUsage(1450);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 450, durationMs: 300 }]);
+});
+
+test("a usage-less call after a stopped turn still matches the call count", async t => {
+  const clock = manualClock(205_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answered with usage");
+  insertMessage(db, f.session.sessionId, "assistant", "answered without usage");
+  // The usage-less call still counts in api_call_count and leaves its assistant row.
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 3 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+});
+
+test("an interjection with a second user row after a stopped turn stays empty", async t => {
+  const clock = manualClock(206_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "first part");
+  insertMessage(db, f.session.sessionId, "user", "interjection");
+  insertMessage(db, f.session.sessionId, "assistant", "second part");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 3 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("two stopped turns in a row still allow the next turn its own reading", async t => {
+  const clock = manualClock(207_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(50);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("c2");
+  await settleServer(clock);
+  clock.advance(50);
+  f.endTurn("c2", "failed");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1400, api_call_count: 2 });
+  f.setUsage(1400);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 400, durationMs: 200 }]);
+});
+
+test("an unverified reason stacked on a stopped turn blocks the allowance", async t => {
+  await t.test("a turn that started and never ended", async t2 => {
+    const clock = manualClock(208_000);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null);
+    await seedEvidenceRef(f, db);
+    f.startTurn("orphan");
+    await settleServer(clock);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    insertMessage(db, f.session.sessionId, "user", "question");
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+
+  await t.test("a completed turn that never verified", async t2 => {
+    const clock = manualClock(209_000);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null);
+    await seedEvidenceRef(f, db);
+    f.startTurn("bad");
+    await settleServer(clock);
+    clock.advance(100);
+    f.setUsage(999_999);
+    f.endTurn("bad");
+    await settleServer(clock);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    insertMessage(db, f.session.sessionId, "user", "question");
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    writeSession(db, f.session.sessionId, { output_tokens: 1400, api_call_count: 2 });
+    f.setUsage(1400);
+    f.endTurn("t1");
+    await settleServer(clock);
+    await clock.pump({ maxSteps: 30 });
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+});
+
+test("a turn within eight seconds of loading stays empty even with full evidence", async t => {
+  const clock = manualClock(210_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  insertEvidenceSession(db, { id: f.session.sessionId, outputTokens: 1000, apiCallCount: 1 });
+  insertMessage(db, f.session.sessionId, "user", "old");
+  insertMessage(db, f.session.sessionId, "assistant", "old");
+  f.setUsage(1000);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("another conversation on the same session keeps a stopped turn's successor empty", async t => {
+  const clock = manualClock(211_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.addAgent("agent-b", { sessionId: f.session.sessionId });
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.startTurn("b1", { id: "agent-b" });
+  await settleServer(clock);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("a stopped turn's successor stays empty without a reference", async t => {
+  const clock = manualClock(212_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  insertEvidenceSession(db, { id: f.session.sessionId, outputTokens: 1000, apiCallCount: 1 });
+  insertMessage(db, f.session.sessionId, "user", "old");
+  insertMessage(db, f.session.sessionId, "assistant", "old");
+  f.setUsage(1000);
+  clock.advance(8_100);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("missing columns, missing tables or unreadable rows keep the stopped successor empty without throwing", async t => {
+  await t.test("no api_call_count column", async t2 => {
+    const clock = manualClock(213_000);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null, { apiCallColumn: false });
+    await seedRef(f, db, 1000);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    insertMessage(db, f.session.sessionId, "user", "question");
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    writeSession(db, f.session.sessionId, { output_tokens: 1300 });
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+
+  await t.test("no messages table", async t2 => {
+    const clock = manualClock(213_500);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null, { messagesTable: false });
+    f.startTurn("seed");
+    await settleServer(clock);
+    f.setUsage(1000);
+    insertEvidenceSession(db, { id: f.session.sessionId, outputTokens: 1000, apiCallCount: 1 });
+    f.endTurn("seed");
+    await settleServer(clock);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+
+  await t.test("messages cannot be read at the end", async t2 => {
+    const clock = manualClock(214_000);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null);
+    await seedEvidenceRef(f, db);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    dropMessagesTable(db);
+    writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+    assert.equal(f.module.openLedgerHandlesForTests(), 0);
+  });
+
+  await t.test("session_model_usage cannot be read", async t2 => {
+    const clock = manualClock(214_500);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null, { modelUsageBroken: true });
+    await seedEvidenceRef(f, db);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    insertMessage(db, f.session.sessionId, "user", "question");
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+});
+
+test("a session that used MoA stays empty after a stopped turn", async t => {
+  await t.test("MoA usage recorded before the turn", async t2 => {
+    const clock = manualClock(215_000);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null);
+    await seedEvidenceRef(f, db);
+    insertModelUsage(db, f.session.sessionId, "moa");
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    insertMessage(db, f.session.sessionId, "user", "question");
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+
+  await t.test("MoA usage recorded during the turn", async t2 => {
+    const clock = manualClock(215_500);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null);
+    await seedEvidenceRef(f, db);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    insertMessage(db, f.session.sessionId, "user", "question");
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+    insertModelUsage(db, f.session.sessionId, "moa");
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+
+  await t.test("a store without session_model_usage still allows the reading", async t2 => {
+    const clock = manualClock(216_000);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null, { modelUsageTable: false });
+    await seedEvidenceRef(f, db);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    insertMessage(db, f.session.sessionId, "user", "question");
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+  });
+});
+
+test("a reading whose ledger write lands late is waited for and reaches the RPC", async t => {
+  const f = serverFixture(t, { ledger: { pollIntervalMs: 10, settleMaxWaitMs: 400, rpcWaitMs: 1_000 } });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRefReal(f, db);
+  f.startTurn("c1");
+  await pause(20);
+  f.endTurn("c1", "canceled");
+  await pause(20);
+  f.startTurn("t1");
+  await pause(20);
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await pause(40);
+  const waitStart = Date.now();
+  const waiting = f.ledger.read({ agentId: "agent-a", waitTurnId: "t1" });
+  await pause(60);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  const result = await waiting;
+  const waited = Date.now() - waitStart;
+  const reading = result.turns.find(turn => turn.turnId === "t1");
+  assert.ok(reading, "the verified turn was delivered");
+  assert.equal(reading.tokens, 300);
+  assert.ok(reading.durationMs > 0);
+  assert.ok(waited >= 40, `the RPC waited for the ledger write (${waited} ms)`);
+  assert.ok(waited < 1_000, `the RPC did not time out first (${waited} ms)`);
+  assert.equal(f.ledger.pendingWaitersForTests(), 0);
+});
+
+test("a stopped turn whose evidence never proves stays empty at the deadline without timing out the RPC", async t => {
+  const f = serverFixture(t, { ledger: { pollIntervalMs: 10, settleMaxWaitMs: 150, rpcWaitMs: 600 } });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRefReal(f, db);
+  f.startTurn("c1");
+  await pause(20);
+  f.endTurn("c1", "canceled");
+  await pause(20);
+  f.startTurn("t1");
+  await pause(20);
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await pause(20);
+  const waitStart = Date.now();
+  const result = await f.ledger.read({ agentId: "agent-a", waitTurnId: "t1" });
+  const waited = Date.now() - waitStart;
+  assert.equal(result.turns.some(turn => turn.turnId === "t1"), false);
+  assert.ok(waited >= 100, `the RPC waited for the settle deadline (${waited} ms)`);
+  assert.ok(waited < 600, `the RPC did not time out first (${waited} ms)`);
+  assert.equal(f.ledger.pendingWaitersForTests(), 0);
+  assert.equal(f.ledger.pendingDelaysForTests(), 0);
+  assert.equal(f.ledger.stateForTests().unverified, 1);
+});
+
+test("a late counted receipt and an uncounted assistant row do not add up to a reading", async t => {
+  const clock = manualClock(300_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "step", { finishReason: "tool_calls" });
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  // The stopped turn left a receipt that counted one call and no row; this turn left one
+  // synthetic final row that never counted. The two errors cancel in the plain counts.
+  insertMessage(db, f.session.sessionId, "assistant", "synthetic", { finishReason: null });
+  writeSession(db, f.session.sessionId, { output_tokens: 1500, api_call_count: 4 });
+  f.setUsage(1500);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("an assistant row that is not a normal reply keeps the stopped successor empty", async t => {
+  const shapes = [
+    ["missing finish_reason", { finishReason: null }],
+    ["interrupted finish_reason", { finishReason: "interrupted" }],
+    ["incomplete finish_reason", { finishReason: "incomplete" }],
+    ["display kind set", { displayKind: "hidden" }],
+    ["compressed summary row", { compressedSummary: 1 }],
+    ["compacted row", { compacted: 1 }],
+    ["inactive row", { active: 0 }],
+    ["non-numeric timestamp", { timestamp: "soon" }],
+  ];
+  for (const [label, options] of shapes) {
+    await t.test(label, async t2 => {
+      const clock = manualClock(301_000);
+      const f = serverFixture(t2, { clock });
+      const db = createEvidenceDatabase(f.root, null);
+      await seedEvidenceRef(f, db);
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.endTurn("c1", "canceled");
+      await settleServer(clock);
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(200);
+      insertMessage(db, f.session.sessionId, "user", "question");
+      insertMessage(db, f.session.sessionId, "assistant", "step", { finishReason: "tool_calls" });
+      insertMessage(db, f.session.sessionId, "assistant", "odd", options);
+      writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 3 });
+      f.setUsage(1300);
+      f.endTurn("t1");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), []);
+    });
+  }
+});
+
+test("an assistant row timestamped before the turn start after the user row stays empty", async t => {
+  const clock = manualClock(302_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "step", { finishReason: "tool_calls" });
+  insertMessage(db, f.session.sessionId, "assistant", "stale", { timestamp: (clock.now() - 1000) / 1000 });
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 3 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("a missing message shape column keeps the stopped successor empty without throwing", async t => {
+  const columns = ["finish_reason", "display_kind", "_compressed_summary", "compacted", "active", "timestamp"];
+  for (const column of columns) {
+    await t.test(`without ${column}`, async t2 => {
+      const clock = manualClock(303_000);
+      const f = serverFixture(t2, { clock });
+      const db = createEvidenceDatabase(f.root, null, { omitMessageColumns: [column] });
+      await seedEvidenceRef(f, db);
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.endTurn("c1", "canceled");
+      await settleServer(clock);
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(200);
+      insertMessage(db, f.session.sessionId, "user", "question");
+      insertMessage(db, f.session.sessionId, "assistant", "answer");
+      writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+      f.setUsage(1300);
+      f.endTurn("t1");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), []);
+      assert.equal(f.module.openLedgerHandlesForTests(), 0);
+    });
+  }
+});
+
+test("normal tool-call replies and a final stop after a stopped turn still store the reading", async t => {
+  const clock = manualClock(304_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(300);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "step 1", { finishReason: "tool_calls" });
+  insertMessage(db, f.session.sessionId, "tool", "result 1");
+  insertMessage(db, f.session.sessionId, "assistant", "step 2", { finishReason: "tool_calls" });
+  insertMessage(db, f.session.sessionId, "tool", "result 2");
+  insertMessage(db, f.session.sessionId, "assistant", "final", { finishReason: "stop" });
+  writeSession(db, f.session.sessionId, { output_tokens: 1450, api_call_count: 4 });
+  f.setUsage(1450);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 450, durationMs: 300 }]);
+});
+
+test("a user row already in the baseline opens the turn after a stopped turn", async t => {
+  for (const kind of ["canceled", "failed"]) {
+    await t.test(kind, async t2 => {
+      const clock = manualClock(305_000);
+      const f = serverFixture(t2, { clock });
+      const db = createEvidenceDatabase(f.root, null);
+      await seedEvidenceRef(f, db);
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.endTurn("c1", kind);
+      await settleServer(clock);
+      // The host sends the message before the start hook: the user row is already stored.
+      clock.advance(20);
+      insertMessage(db, f.session.sessionId, "user", "question", { timestamp: clock.now() / 1000 });
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(200);
+      insertMessage(db, f.session.sessionId, "assistant", "step", { finishReason: "tool_calls" });
+      insertMessage(db, f.session.sessionId, "assistant", "answer");
+      writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 3 });
+      f.setUsage(1300);
+      f.endTurn("t1");
+      await settleServer(clock);
+      assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+    });
+  }
+});
+
+test("a stopped turn that wrote only its user row leaves the next turn readable", async t => {
+  const clock = manualClock(305_500);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(50);
+  insertMessage(db, f.session.sessionId, "user", "stopped question", { timestamp: clock.now() / 1000 });
+  clock.advance(50);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+});
+
+test("a stopped turn that wrote only its user row leaves the next turn empty when no user row follows", async t => {
+  const clock = manualClock(306_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(50);
+  insertMessage(db, f.session.sessionId, "user", "stopped question", { timestamp: clock.now() / 1000 });
+  clock.advance(50);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("a baseline user opening with a later interjection stays empty", async t => {
+  const clock = manualClock(306_500);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(20);
+  insertMessage(db, f.session.sessionId, "user", "question", { timestamp: clock.now() / 1000 });
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "interjection");
+  insertMessage(db, f.session.sessionId, "assistant", "first part");
+  insertMessage(db, f.session.sessionId, "assistant", "second part");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 3 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("under a baseline user opening a late stopped receipt keeps the turn empty", async t => {
+  const setup = async (t2, stopTime) => {
+    const clock = manualClock(stopTime);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null);
+    await seedEvidenceRef(f, db);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    clock.advance(20);
+    insertMessage(db, f.session.sessionId, "user", "question", { timestamp: clock.now() / 1000 });
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    return { clock, f, db };
+  };
+
+  await t.test("without its row", async t2 => {
+    const { f, db } = await setup(t2, 307_000);
+    insertMessage(db, f.session.sessionId, "assistant", "step", { finishReason: "tool_calls" });
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    // Late receipt from the stopped turn: tokens and one call, no assistant row.
+    writeSession(db, f.session.sessionId, { output_tokens: 1500, api_call_count: 4 });
+    f.setUsage(1500);
+    f.endTurn("t1");
+    await settleServer(f.clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+
+  await t.test("with its row", async t2 => {
+    const { f, db } = await setup(t2, 307_500);
+    insertMessage(db, f.session.sessionId, "assistant", "step", { finishReason: "tool_calls" });
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    insertMessage(db, f.session.sessionId, "assistant", "partial", { finishReason: "interrupted" });
+    writeSession(db, f.session.sessionId, { output_tokens: 1500, api_call_count: 4 });
+    f.setUsage(1500);
+    f.endTurn("t1");
+    await settleServer(f.clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+
+  await t.test("with a normal row stamped before the turn", async t2 => {
+    const { clock, f, db } = await setup(t2, 308_000);
+    insertMessage(db, f.session.sessionId, "assistant", "step", { finishReason: "tool_calls" });
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    insertMessage(db, f.session.sessionId, "assistant", "late", { timestamp: (clock.now() - 5000) / 1000 });
+    writeSession(db, f.session.sessionId, { output_tokens: 1500, api_call_count: 4 });
+    f.setUsage(1500);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), []);
+  });
+});
+
+test("two stopped turns then a baseline user opening still give the next turn its reading", async t => {
+  const clock = manualClock(309_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(50);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(50);
+  f.startTurn("c2");
+  await settleServer(clock);
+  clock.advance(50);
+  f.endTurn("c2", "failed");
+  await settleServer(clock);
+  clock.advance(20);
+  insertMessage(db, f.session.sessionId, "user", "question", { timestamp: clock.now() / 1000 });
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1400, api_call_count: 2 });
+  f.setUsage(1400);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 400, durationMs: 200 }]);
+});
+
+test("a baseline user row stamped at the stopped end opens the turn, one millisecond earlier does not", async t => {
+  const run = async (t2, stampSeconds, expected) => {
+    const clock = manualClock(299_900);
+    const f = serverFixture(t2, { clock });
+    const db = createEvidenceDatabase(f.root, null);
+    await seedEvidenceRef(f, db);
+    f.startTurn("c1");
+    await settleServer(clock);
+    clock.advance(100);
+    f.endTurn("c1", "canceled");
+    await settleServer(clock);
+    assert.equal(clock.now(), 300_000, "the stopped turn ends at a round instant");
+    insertMessage(db, f.session.sessionId, "user", "question", { timestamp: stampSeconds });
+    f.startTurn("t1");
+    await settleServer(clock);
+    clock.advance(200);
+    insertMessage(db, f.session.sessionId, "assistant", "answer");
+    writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+    f.setUsage(1300);
+    f.endTurn("t1");
+    await settleServer(clock);
+    assert.deepEqual(await readTurns(f.ledger), expected);
+  };
+
+  await t.test("exactly at the stopped instant", async t2 => {
+    await run(t2, 300, [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+  });
+
+  await t.test("one millisecond earlier", async t2 => {
+    await run(t2, 299.999, []);
+  });
+});
+
+test("a first reply stored before the baseline and a later interjection keep the turn empty", async t => {
+  const clock = manualClock(310_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(20);
+  // This turn's user row and its first reply (row, usage and call) are stored before the
+  // baseline read; a later user row follows it and another reply lands after the baseline.
+  insertMessage(db, f.session.sessionId, "user", "question", { timestamp: clock.now() / 1000 });
+  insertMessage(db, f.session.sessionId, "assistant", "first", { finishReason: "stop", timestamp: clock.now() / 1000 });
+  writeSession(db, f.session.sessionId, { output_tokens: 1200, api_call_count: 2 });
+  f.setUsage(1200);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "interjection");
+  insertMessage(db, f.session.sessionId, "assistant", "second", { finishReason: "stop" });
+  writeSession(db, f.session.sessionId, { output_tokens: 1500, api_call_count: 3 });
+  f.setUsage(1500);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("a first reply and an interjection both stored before the baseline keep the turn empty", async t => {
+  const clock = manualClock(311_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(20);
+  insertMessage(db, f.session.sessionId, "user", "question", { timestamp: clock.now() / 1000 });
+  insertMessage(db, f.session.sessionId, "assistant", "first", { finishReason: "stop", timestamp: clock.now() / 1000 });
+  insertMessage(db, f.session.sessionId, "user", "interjection", { timestamp: clock.now() / 1000 });
+  writeSession(db, f.session.sessionId, { output_tokens: 1200, api_call_count: 2 });
+  f.setUsage(1200);
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "assistant", "second", { finishReason: "stop" });
+  writeSession(db, f.session.sessionId, { output_tokens: 1500, api_call_count: 3 });
+  f.setUsage(1500);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("a late interrupted assistant row after the stop still lets the next turn store its reading", async t => {
+  const clock = manualClock(312_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(20);
+  insertMessage(db, f.session.sessionId, "assistant", "residual", {
+    finishReason: "interrupted",
+    timestamp: clock.now() / 1000,
+  });
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+});
+
+test("a residual assistant row before the stop then a baseline user row still stores the reading", async t => {
+  const clock = manualClock(313_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(20);
+  insertMessage(db, f.session.sessionId, "assistant", "residual", {
+    finishReason: "interrupted",
+    timestamp: (clock.now() - 100) / 1000,
+  });
+  insertMessage(db, f.session.sessionId, "user", "question", { timestamp: clock.now() / 1000 });
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 200 }]);
+});
+
+test("a stop-shaped assistant row written after the stop keeps the next turn empty", async t => {
+  const clock = manualClock(314_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(20);
+  insertMessage(db, f.session.sessionId, "assistant", "late", {
+    finishReason: "stop",
+    timestamp: clock.now() / 1000,
+  });
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("two baseline user rows written after the stop keep the next turn empty", async t => {
+  const clock = manualClock(315_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(20);
+  insertMessage(db, f.session.sessionId, "user", "one", { timestamp: clock.now() / 1000 });
+  insertMessage(db, f.session.sessionId, "user", "two", { timestamp: clock.now() / 1000 });
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+test("twenty baseline rows all written after the stop keep the next turn empty", async t => {
+  const clock = manualClock(316_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  f.startTurn("c1");
+  await settleServer(clock);
+  clock.advance(100);
+  f.endTurn("c1", "canceled");
+  await settleServer(clock);
+  clock.advance(20);
+  for (let row = 0; row < 20; row += 1) {
+    insertMessage(db, f.session.sessionId, "assistant", `late ${row}`, {
+      finishReason: "interrupted",
+      timestamp: clock.now() / 1000,
+    });
+  }
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(200);
+  insertMessage(db, f.session.sessionId, "user", "question");
+  insertMessage(db, f.session.sessionId, "assistant", "answer");
+  writeSession(db, f.session.sessionId, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), []);
+});
+
+function mulberry32(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+test("randomized stopped turns never produce a wrong reading", async t => {
+  const clock = manualClock(500_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  const rand = mulberry32(0x51ee7);
+  const int = (min, max) => min + Math.floor(rand() * (max - min + 1));
+  const pick = values => values[int(0, values.length - 1)];
+  let readings = 0;
+  let readingsBefore = 0;
+  let readingsAfter = 0;
+  let empties = 0;
+  let firstBeforeEmpties = 0;
+  const iterations = 400;
+  for (let iteration = 0; iteration < iterations; iteration += 1) {
+    const agentId = `random-${iteration}`;
+    const sessionId = `random-session-${iteration}`;
+    f.addAgent(agentId, { sessionId });
+    f.startTurn("seed", { id: agentId });
+    await settleServer(clock);
+    f.setUsage(1000, agentId);
+    insertEvidenceSession(db, { id: sessionId, outputTokens: 1000, apiCallCount: 1 });
+    insertMessage(db, sessionId, "user", "seed", { timestamp: clock.now() / 1000 });
+    insertMessage(db, sessionId, "assistant", "seed", { timestamp: clock.now() / 1000 });
+    f.endTurn("seed", "completed", { id: agentId });
+    await settleServer(clock);
+
+    const lateTokens = pick([0, 0, 120, 250]);
+    const lateCall = lateTokens > 0 ? 1 : 0;
+    // A late receipt either leaves its assistant row or counts a call with no row at all.
+    const lateRow = lateTokens > 0 && pick(["row", "no-row"]) === "row";
+    const when = pick(["before-baseline", "before-user", "during-settle", "after-end", "never"]);
+    const calls = int(1, 3);
+    const tokens = int(1, 12) * 25;
+    const extraUser = rand() < 0.12;
+    // An assistant row that never counted in api_call_count (missing finish reason).
+    const extraUncounted = rand() < 0.25;
+    // Whether this turn's user row is already stored before the start hook reads its baseline.
+    const userBeforeBaseline = rand() < 0.45;
+    // Whether this turn's first reply (row, usage and call) is already stored before that read.
+    const firstBeforeBaseline = rand() < 0.3;
+    const kind = pick(["canceled", "failed"]);
+
+    f.startTurn("stop", { id: agentId });
+    await settleServer(clock);
+    clock.advance(50);
+    f.endTurn("stop", kind, { id: agentId });
+    const stoppedAt = clock.now();
+    await settleServer(clock);
+
+    let usage = 1000;
+    let ledger = 1000;
+    let apiCalls = 1;
+    const writeLate = () => {
+      ledger += lateTokens;
+      apiCalls += lateCall;
+      // A late row was written during the stopped turn, so its timestamp predates this turn.
+      if (lateRow && (when === "before-user" || when === "before-baseline")) {
+        insertMessage(db, sessionId, "assistant", "late", { timestamp: stoppedAt / 1000 });
+      }
+      writeSession(db, sessionId, { output_tokens: ledger, api_call_count: apiCalls });
+    };
+    if (when === "before-baseline") {
+      writeLate();
+      usage += lateTokens;
+    }
+    f.setUsage(usage, agentId);
+    clock.advance(20);
+    if (userBeforeBaseline) {
+      insertMessage(db, sessionId, "user", "question", { timestamp: clock.now() / 1000 });
+    }
+    const firstTokens = firstBeforeBaseline ? int(1, tokens / 25) * 25 : 0;
+    if (firstBeforeBaseline) {
+      // This turn's first reply lands before the baseline read: its row, its usage and its call.
+      insertMessage(db, sessionId, "assistant", "step 0", {
+        finishReason: "stop",
+        timestamp: clock.now() / 1000,
+      });
+      ledger += firstTokens;
+      apiCalls += 1;
+      usage += firstTokens;
+      writeSession(db, sessionId, { output_tokens: ledger, api_call_count: apiCalls });
+      f.setUsage(usage, agentId);
+    }
+    f.startTurn("next", { id: agentId });
+    await settleServer(clock);
+    clock.advance(10);
+    if (when === "before-user") {
+      writeLate();
+      usage += lateTokens;
+    }
+    if (!userBeforeBaseline) insertMessage(db, sessionId, "user", "question");
+    if (extraUser) insertMessage(db, sessionId, "user", "interjection");
+    for (let call = 0; call < calls; call += 1) {
+      insertMessage(db, sessionId, "assistant", `step ${call}`);
+      if (rand() < 0.3) insertMessage(db, sessionId, "tool", "result");
+    }
+    if (extraUncounted) {
+      insertMessage(db, sessionId, "assistant", "synthetic", { finishReason: null });
+    }
+    const restTokens = tokens - firstTokens;
+    ledger += restTokens;
+    apiCalls += calls;
+    usage += restTokens;
+    f.setUsage(usage, agentId);
+    const settleOwnWrite = when !== "during-settle";
+    if (settleOwnWrite) writeSession(db, sessionId, { output_tokens: ledger, api_call_count: apiCalls });
+    f.endTurn("next", "completed", { id: agentId });
+    await settleServer(clock);
+
+    if (when === "during-settle") {
+      const delay = int(1, 4) * 400;
+      const endAt = clock.now();
+      let wrote = false;
+      await clock.pump({
+        maxSteps: 30,
+        before: time => {
+          if (wrote || time < endAt + delay) return;
+          wrote = true;
+          writeSession(db, sessionId, { output_tokens: ledger, api_call_count: apiCalls });
+        },
+      });
+    } else if (when === "after-end") {
+      const delay = int(1, 4) * 400;
+      const endAt = clock.now();
+      let wrote = false;
+      await clock.pump({
+        maxSteps: 30,
+        before: time => {
+          if (wrote || time < endAt + delay) return;
+          wrote = true;
+          writeLate();
+        },
+      });
+    }
+
+    const turns = await readTurns(f.ledger, agentId);
+    assert.equal(turns.some(turn => turn.turnId === "stop"), false,
+      `iteration ${iteration}: a stopped turn never stores a reading`);
+    const reading = turns.find(turn => turn.turnId === "next");
+    if (reading) {
+      readings += 1;
+      if (userBeforeBaseline) readingsBefore += 1;
+      else readingsAfter += 1;
+      assert.equal(reading.tokens, tokens,
+        `iteration ${iteration}: a reading must equal this turn's own usage (${tokens})`);
+    } else {
+      empties += 1;
+      if (firstBeforeBaseline) firstBeforeEmpties += 1;
+    }
+  }
+  assert.ok(readings > 20, `some stopped successors stored a reading (${readings})`);
+  assert.ok(readingsBefore > 20, `baseline user openings stored a reading (${readingsBefore})`);
+  assert.ok(readingsAfter > 20, `user rows after the baseline stored a reading (${readingsAfter})`);
+  assert.ok(empties > 20, `some stopped successors stayed empty (${empties})`);
+  assert.ok(firstBeforeEmpties > 20,
+    `first replies stored before the baseline kept the turn empty (${firstBeforeEmpties})`);
+});
+
+// ---------------------------------------------------------------------------
 // Client answer-feed tests
 
 const one = "1) Pick?\nA One\nB Two\n\nReply: A";

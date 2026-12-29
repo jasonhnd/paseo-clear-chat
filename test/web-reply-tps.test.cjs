@@ -170,33 +170,34 @@ test("a plugin row classified before the bridge learns its id is reclassified wh
   h.unmount(); h.dispose();
 });
 
-test("the message bridge keeps the same 50/500 caps as the reading table and evicts by instant", () => {
+test("the message bridge keeps the same 300/3000 caps as the reading table and evicts by instant", () => {
   const h = createToolHarness("ios", {});
   const contexts = h.load("client/answer-context.ts");
-  // 60 ids for one agent, inserted newest-first: the oldest instants must be dropped,
+  // 360 ids for one agent, inserted newest-first: the oldest instants must be dropped,
   // not the first inserted.
   const entries = [];
-  for (let i = 59; i >= 0; i -= 1) entries.push({ messageId: `m-${i}`, at: 10_000 + i });
+  for (let i = 359; i >= 0; i -= 1) entries.push({ messageId: `m-${i}`, at: 10_000 + i });
   contexts.noteAssistantMessageTimes("agent-cap", entries);
   assert.equal(contexts.agentIdForAssistantMessage("m-0"), null);
-  assert.equal(contexts.agentIdForAssistantMessage("m-59"), "agent-cap");
-  assert.equal(contexts.agentIdForAssistantMessage("m-10"), "agent-cap");
-  assert.equal(contexts.agentIdForAssistantMessage("m-9"), null);
+  assert.equal(contexts.agentIdForAssistantMessage("m-59"), null);
+  assert.equal(contexts.agentIdForAssistantMessage("m-60"), "agent-cap");
+  assert.equal(contexts.agentIdForAssistantMessage("m-359"), "agent-cap");
   h.unmount(); h.dispose();
 });
 
-test("the message bridge keeps at most 500 entries across conversations", () => {
+test("the message bridge keeps at most 3000 entries across conversations", () => {
   const h = createToolHarness("ios", {});
   const contexts = h.load("client/answer-context.ts");
-  // 11 conversations x 50 = 550: the 50 oldest instants (all of agent-0) are evicted.
-  for (let a = 0; a < 11; a += 1) {
+  // 33 conversations x 100 = 3300: the 300 oldest instants (all of agents 0, 1 and 2) are evicted.
+  for (let a = 0; a < 33; a += 1) {
     const entries = [];
-    for (let i = 0; i < 50; i += 1) entries.push({ messageId: `a${a}-m${i}`, at: a * 1000 + i });
+    for (let i = 0; i < 100; i += 1) entries.push({ messageId: `a${a}-m${i}`, at: a * 1000 + i });
     contexts.noteAssistantMessageTimes(`agent-${a}`, entries);
   }
-  assert.equal(contexts.agentIdForAssistantMessage("a0-m49"), null);
-  assert.equal(contexts.agentIdForAssistantMessage("a1-m0"), "agent-1");
-  assert.equal(contexts.agentIdForAssistantMessage("a10-m49"), "agent-10");
+  assert.equal(contexts.agentIdForAssistantMessage("a0-m99"), null);
+  assert.equal(contexts.agentIdForAssistantMessage("a2-m99"), null);
+  assert.equal(contexts.agentIdForAssistantMessage("a3-m0"), "agent-3");
+  assert.equal(contexts.agentIdForAssistantMessage("a32-m99"), "agent-32");
   h.unmount(); h.dispose();
 });
 

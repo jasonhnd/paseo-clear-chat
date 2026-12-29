@@ -226,29 +226,210 @@ test("readings loaded from storage are trimmed to the per-agent and total caps",
     readings: [{ agentId: "a", at: BASE + 77777, tokens: 888, tokensPerSecond: 88 }],
   }));
   const readings = [];
-  for (let i = 1; i <= 60; i += 1) {
-    readings.push({ agentId: "a", at: BASE + i * 1000, tokens: 100 + i, tokensPerSecond: 10 + i });
+  for (let i = 1; i <= 360; i += 1) {
+    readings.push({ agentId: "a", at: BASE + i * 1000, tokens: 100 + i, tokensPerSecond: 10.5 });
   }
-  for (let i = 0; i < 460; i += 1) {
-    readings.push({ agentId: `b${i}`, at: BASE + 100000 + i, tokens: 5, tokensPerSecond: 1 });
+  // 55 conversations x 50 readings: together with agent a's capped 300 the load is 3050.
+  for (let i = 0; i < 2750; i += 1) {
+    readings.push({ agentId: `b${Math.floor(i / 50)}`, at: BASE + 1_000_000 + i, tokens: 5, tokensPerSecond: 1 });
   }
   storage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, readings }));
   const agent = await fixture(t, {
     globals: { localStorage: storage },
-    recent: [user("Go", 100, "t0"), reply(20000, "t1"), reply(21000, "t2"), reply(60000, "t3"), reply(90000, "t4")],
+    recent: [
+      user("Go", 100, "t0"), reply(60000, "t1"), reply(110000, "t2"),
+      reply(111000, "t3"), reply(360000, "t4"), reply(900000, "t5"),
+    ],
   });
   assert.equal(agent.contexts.getTurnTps("a", BASE + 77777) ?? null, null, "a v1 reading is never restored");
   assert.equal(storage.getItem(LEGACY_STORAGE_KEY), null, "the old v1 key is deleted on load");
-  // Per-agent cap: 60 -> 50 (oldest 10 dropped), then total cap 510 -> 500 (next 10 oldest dropped).
-  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 60000), { tokens: 160, tokensPerSecond: 70 });
-  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 21000), { tokens: 121, tokensPerSecond: 31 });
-  assert.equal(agent.contexts.getTurnTps("a", BASE + 20000) ?? null, null,
-    "readings beyond the caps are dropped on load, not only on write");
-  agent.contexts.attachTurnTps("a", BASE + 90000, { tokens: 7, tokensPerSecond: 3 });
+  // Per-agent cap: 360 -> 300 (oldest 60 dropped), then total cap 3050 -> 3000 (oldest 50 dropped).
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 360000), { tokens: 460, tokensPerSecond: 10.5 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 111000), { tokens: 211, tokensPerSecond: 10.5 });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 110000) ?? null, null,
+    "readings beyond the total cap are dropped on load, not only on write");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 60000) ?? null, null,
+    "readings beyond the per-agent cap are dropped on load, not only on write");
+  assert.equal(agent.contexts.listTurnTps("a").length, 250);
+  assert.deepEqual(agent.contexts.getTurnTps("b0", BASE + 1_000_000), { tokens: 5, tokensPerSecond: 1 });
+  assert.deepEqual(agent.contexts.getTurnTps("b54", BASE + 1_002_749), { tokens: 5, tokensPerSecond: 1 });
+  agent.contexts.attachTurnTps("a", BASE + 900000, { tokens: 7, tokensPerSecond: 3 });
   const saved = JSON.parse(storage.getItem(STORAGE_KEY));
-  assert.equal(saved.readings.length, 500, "a write after an over-cap load stays within the total cap");
-  assert.ok(!saved.readings.some(reading => reading.at === BASE + 21000), "the oldest kept reading is trimmed first");
-  assert.ok(saved.readings.some(reading => reading.at === BASE + 90000), "the new reading is saved");
+  assert.equal(saved.readings.length, 3000, "a write after an over-cap load stays within the total cap");
+  assert.ok(!saved.readings.some(reading => reading.at === BASE + 111000), "the oldest kept reading is trimmed first");
+  assert.ok(saved.readings.some(reading => reading.at === BASE + 900000), "the new reading is saved");
+});
+
+test("the tenth reply of an eighty-turn conversation keeps its reading and its reply line after a reload", async t => {
+  const storage = memoryStorage();
+  const first = await fixture(t, { globals: { localStorage: storage } });
+  const times = [];
+  for (let i = 1; i <= 80; i += 1) {
+    first.contexts.attachTurnTps("a", BASE + i * 1000, { tokens: 100 + i, tokensPerSecond: 50.5 }, `t${i}`);
+    times.push({ messageId: `m${i}`, at: BASE + i * 1000 });
+  }
+  first.contexts.noteAssistantMessageTimes("a", times);
+  assert.equal(first.contexts.listTurnTps("a").length, 80, "eighty turns fit in one conversation");
+  assert.deepEqual(first.contexts.getTurnTps("a", BASE + 10000), { tokens: 110, tokensPerSecond: 50.5 });
+  assert.deepEqual(first.contexts.getReplyTps("a", "m10"), { at: BASE + 10000, tokens: 110, tokensPerSecond: 50.5 },
+    "the tenth reply's line reads its reading before any reload");
+
+  const reloaded = await fixture(t, { globals: { localStorage: storage } });
+  assert.deepEqual(reloaded.contexts.getTurnTps("a", BASE + 10000), { tokens: 110, tokensPerSecond: 50.5 },
+    "the tenth turn's reading is still there after a reload");
+  assert.deepEqual(reloaded.contexts.getReplyTps("a", "m10"), { at: BASE + 10000, tokens: 110, tokensPerSecond: 50.5 },
+    "the line under the tenth reply is drawn again after a reload");
+  assert.deepEqual(reloaded.contexts.getReplyTps("a", "m80"), { at: BASE + 80000, tokens: 180, tokensPerSecond: 50.5 });
+  assert.deepEqual(reloaded.contexts.latestTurnTps("a"), { at: BASE + 80000, tokens: 180, tokensPerSecond: 50.5 });
+});
+
+test("a 301st reading in one conversation drops only its oldest reading", async t => {
+  const storage = memoryStorage();
+  const agent = await fixture(t, { globals: { localStorage: storage } });
+  for (let i = 1; i <= 301; i += 1) {
+    agent.contexts.attachTurnTps("a", BASE + i * 1000, { tokens: 1000 + i, tokensPerSecond: 42.25 });
+  }
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 1000) ?? null, null, "the earliest reading is dropped");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2000), { tokens: 1002, tokensPerSecond: 42.25 },
+    "the second reading stays");
+  assert.equal(agent.contexts.listTurnTps("a").length, 300);
+  const saved = JSON.parse(storage.getItem(STORAGE_KEY));
+  assert.equal(saved.readings.length, 300);
+});
+
+test("readings across conversations are capped at 3000 and the globally oldest go first", async t => {
+  const storage = memoryStorage();
+  const readings = [];
+  for (let a = 0; a < 10; a += 1) {
+    for (let i = 0; i < 300; i += 1) {
+      readings.push({ agentId: `c${a}`, at: BASE + a * 100000 + i, tokens: 100 + i, tokensPerSecond: 10.5 });
+    }
+  }
+  storage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, readings }));
+  const agent = await fixture(t, { globals: { localStorage: storage } });
+  assert.equal(agent.contexts.listTurnTps("c0").length, 300);
+  agent.contexts.attachTurnTps("c10", BASE + 900000, { tokens: 1, tokensPerSecond: 2.5 });
+  assert.equal(agent.contexts.getTurnTps("c0", BASE) ?? null, null, "the globally oldest reading goes first");
+  assert.deepEqual(agent.contexts.getTurnTps("c0", BASE + 1), { tokens: 101, tokensPerSecond: 10.5 });
+  assert.equal(agent.contexts.listTurnTps("c0").length, 299);
+  assert.deepEqual(agent.contexts.getTurnTps("c10", BASE + 900000), { tokens: 1, tokensPerSecond: 2.5 });
+  assert.equal(JSON.parse(storage.getItem(STORAGE_KEY)).readings.length, 3000);
+});
+
+test("a failed write retries with the oldest half dropped and leaves memory untouched", async t => {
+  const storage = memoryStorage();
+  const seeded = [];
+  for (let i = 1; i <= 200; i += 1) {
+    seeded.push({ agentId: "a", at: BASE + i * 1000, tokens: 100 + i, tokensPerSecond: 20.5 });
+  }
+  storage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, readings: seeded }));
+  const originalSetItem = storage.setItem;
+  let failures = 1;
+  let attempts = 0;
+  storage.setItem = (key, value) => {
+    if (key === STORAGE_KEY) {
+      attempts += 1;
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error("QuotaExceededError");
+      }
+    }
+    originalSetItem(key, value);
+  };
+  const agent = await fixture(t, { globals: { localStorage: storage } });
+  agent.contexts.attachTurnTps("a", BASE + 300000, { tokens: 999, tokensPerSecond: 99.5 });
+  assert.equal(attempts, 2, "the failed write was retried once with a smaller copy");
+  assert.equal(agent.contexts.listTurnTps("a").length, 201, "memory keeps every reading");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 1000), { tokens: 101, tokensPerSecond: 20.5 });
+  const saved = JSON.parse(storage.getItem(STORAGE_KEY));
+  assert.equal(saved.readings.length, 100, "the persisted copy holds the newest half");
+  assert.ok(!saved.readings.some(reading => reading.at === BASE + 1000));
+  assert.ok(saved.readings.some(reading => reading.at === BASE + 300000));
+
+  const reloaded = await fixture(t, { globals: { localStorage: storage } });
+  assert.equal(reloaded.contexts.getTurnTps("a", BASE + 1000) ?? null, null,
+    "the reading the reduced copy left out is not restored");
+  assert.deepEqual(reloaded.contexts.getTurnTps("a", BASE + 300000), { tokens: 999, tokensPerSecond: 99.5 },
+    "the newest readings are still there after a reload");
+  assert.equal(reloaded.contexts.listTurnTps("a").length, 100);
+});
+
+test("a storage that always rejects writes still leaves the page's readings readable", async t => {
+  const storage = memoryStorage();
+  const originalSetItem = storage.setItem;
+  let attempts = 0;
+  let lastCount = -1;
+  storage.setItem = (key, value) => {
+    if (key === STORAGE_KEY) {
+      attempts += 1;
+      lastCount = JSON.parse(value).readings.length;
+      throw new Error("QuotaExceededError");
+    }
+    originalSetItem(key, value);
+  };
+  const agent = await fixture(t, { globals: { localStorage: storage } });
+  assert.doesNotThrow(() => {
+    for (let i = 1; i <= 80; i += 1) {
+      agent.contexts.attachTurnTps("a", BASE + i * 1000, { tokens: 100 + i, tokensPerSecond: 30.5 });
+    }
+  });
+  assert.ok(attempts > 1);
+  assert.equal(agent.contexts.listTurnTps("a").length, 80, "memory keeps all readings");
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 1000), { tokens: 101, tokensPerSecond: 30.5 });
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 80000), { tokens: 180, tokensPerSecond: 30.5 });
+  assert.equal(lastCount, 50, "the last attempted copy held only the newest 50 readings");
+  assert.equal(storage.getItem(STORAGE_KEY), null, "nothing was saved");
+});
+
+test("a late reading for a marked turn still withdraws the marker after eighty readings", async t => {
+  const storage = memoryStorage();
+  const agent = await fixture(t, { globals: { localStorage: storage } });
+  for (let i = 1; i <= 80; i += 1) {
+    agent.contexts.attachTurnTps("a", BASE + i * 1000, { tokens: 100 + i, tokensPerSecond: 40.5 }, `t${i}`);
+  }
+  assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 1000), { tokens: 101, tokensPerSecond: 40.5 },
+    "all eighty readings stay in memory before the marker");
+  agent.contexts.noteTurnTpsMissing("a", "t90", BASE + 90000);
+  let saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t90", endedAt: BASE + 90000 }]);
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the marker hides the earlier reading");
+
+  agent.contexts.attachTurnTps("a", BASE + 90000, { tokens: 500, tokensPerSecond: 55.5 }, "t90");
+  saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
+  assert.deepEqual(saved.gaps, [], "the late reading withdrew the marker");
+  assert.equal(agent.contexts.listTurnTps("a").length, 81);
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 90000, tokens: 500, tokensPerSecond: 55.5 });
+});
+
+test("a failed ledger answer for a turn sixty rounds back is not marked as having no reading", async t => {
+  const storage = memoryStorage();
+  const goodRpc = async (_contract, input) => (input.waitTurnId
+    ? { turns: [{ turnId: input.waitTurnId, tokens: 1000, durationMs: 1000 }] }
+    : { turns: [] });
+  const agent = await fixture(t, { provider: "hermes-test", rpc: goodRpc, globals: { localStorage: storage } });
+  for (let i = 1; i <= 80; i += 1) {
+    await runTurn(agent, { turnId: `t${i}`, startAt: i * 1000 - 500, replyAt: i * 1000, outputTokens: 100 });
+  }
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 80000, tokens: 1000, tokensPerSecond: 1000 });
+
+  const badRpc = async (_contract, input) => {
+    if (input.waitTurnId === "t20") {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      throw new Error("ledger unavailable");
+    }
+    return { turns: [] };
+  };
+  const second = agent.startAnother("tail", badRpc);
+  await second.ready;
+  await settle();
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null, "the second feed's own setup wrote no marker");
+
+  agent.emit({ type: "turn_completed", provider: "hermes-test", turnId: "t20" }, 20000);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await settle();
+  assert.equal(storage.getItem(GAP_STORAGE_KEY), null,
+    "the failed ledger answer for a turn with a reading wrote no marker");
+  assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 80000, tokens: 1000, tokensPerSecond: 1000 });
 });
 
 test("a machine-envelope turn with no context block still shows its reading on the card, panel, copy and pill", async t => {
@@ -1265,4 +1446,143 @@ test("offline reopen with an answered turn that has no reading hides the earlier
   assert.equal(agent.contexts.latestTurnTps("a"), null);
   const saved = JSON.parse(storage.getItem(GAP_STORAGE_KEY));
   assert.deepEqual(saved.gaps, [{ agentId: "a", turnId: "t2", endedAt: BASE + 6000 }]);
+});
+
+const REPLY_MAP_STORAGE_KEY = "paseo/clear-chat/reply-tps-map/v1";
+
+function longId(tag, index) {
+  return `${tag}-${String(index).padStart(6, "0")}`.padEnd(36, "0");
+}
+
+// A browser-like storage with one budget shared by every key; a rewrite first frees the
+// value it replaces.
+function quotaStorage(limitBytes) {
+  const entries = new Map();
+  const used = () => {
+    let total = 0;
+    for (const [key, value] of entries) total += key.length + value.length;
+    return total;
+  };
+  const storage = {
+    entries,
+    limit: limitBytes,
+    getItem(key) { return entries.has(key) ? entries.get(key) : null; },
+    setItem(key, value) {
+      const next = String(value);
+      const previous = entries.has(key) ? key.length + entries.get(key).length : 0;
+      if (used() - previous + key.length + next.length > storage.limit) throw new Error("QuotaExceededError");
+      entries.set(key, next);
+    },
+    removeItem(key) { entries.delete(key); },
+  };
+  return storage;
+}
+
+test("a tight storage quota keeps the latest reply's reading and message id together after a reload", async t => {
+  for (const kib of [12, 13, 14]) {
+    const storage = quotaStorage(kib * 1024);
+    const id = longId("agent", kib);
+    const messages = Array.from({ length: 80 }, (_unused, index) => longId(`msg${kib}`, index));
+    const first = await fixture(t, { globals: { localStorage: storage }, agentId: id });
+    for (let i = 1; i <= 80; i += 1) {
+      first.contexts.attachTurnTps(id, BASE + i * 1000, { tokens: 100 + i, tokensPerSecond: 50.5 }, `t${i}`);
+      first.contexts.noteAssistantMessageTimes(id, [{ messageId: messages[i - 1], at: BASE + i * 1000 }]);
+    }
+    assert.ok(JSON.parse(storage.getItem(STORAGE_KEY)).readings.length < 80, `${kib} KiB: the reading table was reduced`);
+    assert.ok(JSON.parse(storage.getItem(REPLY_MAP_STORAGE_KEY)).entries.length < 80, `${kib} KiB: the bridge was reduced`);
+    const reloaded = await fixture(t, { globals: { localStorage: storage }, agentId: id });
+    assert.deepEqual(reloaded.contexts.getReplyTps(id, messages[79]), { at: BASE + 80000, tokens: 180, tokensPerSecond: 50.5 },
+      `${kib} KiB: the latest reply keeps its speed line after a reload`);
+    assert.deepEqual(reloaded.contexts.getReplyTps(id, messages[78]), { at: BASE + 79000, tokens: 179, tokensPerSecond: 50.5 },
+      `${kib} KiB: the reply before it keeps its speed line too`);
+  }
+});
+
+test("a storage that never accepts writes keeps both tables readable in memory", async t => {
+  const storage = quotaStorage(0);
+  const id = longId("agent", 0);
+  const messages = Array.from({ length: 80 }, (_unused, index) => longId("msg", index));
+  const agent = await fixture(t, { globals: { localStorage: storage }, agentId: id });
+  assert.doesNotThrow(() => {
+    for (let i = 1; i <= 80; i += 1) {
+      agent.contexts.attachTurnTps(id, BASE + i * 1000, { tokens: 100 + i, tokensPerSecond: 50.5 }, `t${i}`);
+      agent.contexts.noteAssistantMessageTimes(id, [{ messageId: messages[i - 1], at: BASE + i * 1000 }]);
+    }
+  });
+  assert.equal(storage.getItem(STORAGE_KEY), null);
+  assert.equal(storage.getItem(REPLY_MAP_STORAGE_KEY), null);
+  assert.equal(agent.contexts.listTurnTps(id).length, 80, "memory keeps every reading");
+  assert.deepEqual(agent.contexts.getReplyTps(id, messages[79]), { at: BASE + 80000, tokens: 180, tokensPerSecond: 50.5 });
+  assert.deepEqual(agent.contexts.getReplyTps(id, messages[0]), { at: BASE + 1000, tokens: 101, tokensPerSecond: 50.5 },
+    "memory keeps every message id");
+});
+
+test("a later turn after storage space returns persists both tables in full", async t => {
+  const storage = quotaStorage(0);
+  const id = longId("agent", 0);
+  const messages = Array.from({ length: 81 }, (_unused, index) => longId("msg", index));
+  const agent = await fixture(t, { globals: { localStorage: storage }, agentId: id });
+  for (let i = 1; i <= 80; i += 1) {
+    agent.contexts.attachTurnTps(id, BASE + i * 1000, { tokens: 100 + i, tokensPerSecond: 50.5 }, `t${i}`);
+    agent.contexts.noteAssistantMessageTimes(id, [{ messageId: messages[i - 1], at: BASE + i * 1000 }]);
+  }
+  assert.equal(storage.getItem(STORAGE_KEY), null);
+  assert.equal(storage.getItem(REPLY_MAP_STORAGE_KEY), null);
+
+  storage.limit = 1024 * 1024;
+  agent.contexts.attachTurnTps(id, BASE + 81000, { tokens: 181, tokensPerSecond: 50.5 }, "t81");
+  agent.contexts.noteAssistantMessageTimes(id, [{ messageId: messages[80], at: BASE + 81000 }]);
+  assert.equal(JSON.parse(storage.getItem(STORAGE_KEY)).readings.length, 81, "every reading is saved once space returns");
+  assert.equal(JSON.parse(storage.getItem(REPLY_MAP_STORAGE_KEY)).entries.length, 81, "every message id is saved once space returns");
+
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, agentId: id });
+  assert.deepEqual(reloaded.contexts.getReplyTps(id, messages[80]), { at: BASE + 81000, tokens: 181, tokensPerSecond: 50.5 });
+  assert.deepEqual(reloaded.contexts.getReplyTps(id, messages[0]), { at: BASE + 1000, tokens: 101, tokensPerSecond: 50.5 });
+});
+
+test("both tables at their caps under a half-size quota keep the latest rounds in both after a reload", async t => {
+  const storage = quotaStorage(4 * 1024 * 1024);
+  const readings = [];
+  const entries = [];
+  for (let a = 0; a < 10; a += 1) {
+    const agentId = longId("agent", a);
+    for (let i = 0; i < 300; i += 1) {
+      const at = BASE + a * 1_000_000 + i * 1000;
+      readings.push({ agentId, at, tokens: 100 + i, tokensPerSecond: 10.5 });
+      entries.push({ agentId, messageId: longId(`msg${a}`, i), at });
+    }
+  }
+  storage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, readings }));
+  storage.setItem(REPLY_MAP_STORAGE_KEY, JSON.stringify({ version: 1, entries }));
+  const fullBytes = storage.entries.get(STORAGE_KEY).length + STORAGE_KEY.length
+    + storage.entries.get(REPLY_MAP_STORAGE_KEY).length + REPLY_MAP_STORAGE_KEY.length;
+  storage.limit = Math.floor(fullBytes / 2);
+  const id = longId("agent", 9);
+  const agent = await fixture(t, { globals: { localStorage: storage }, agentId: id });
+  assert.equal(agent.contexts.listTurnTps(id).length, 300);
+
+  // Two new rounds: the first write frees room for the pair; the second persists both.
+  for (let step = 1; step <= 2; step += 1) {
+    const at = BASE + 9_000_000 + (299 + step) * 1000;
+    agent.contexts.attachTurnTps(id, at, { tokens: 500 + step, tokensPerSecond: 60.5 }, `late-${step}`);
+    agent.contexts.noteAssistantMessageTimes(id, [{ messageId: longId("msg9", 299 + step), at }]);
+  }
+  const savedReadings = JSON.parse(storage.getItem(STORAGE_KEY)).readings;
+  const savedEntries = JSON.parse(storage.getItem(REPLY_MAP_STORAGE_KEY)).entries;
+  assert.ok(savedReadings.length + savedEntries.length < 6000, "the quota forced the persisted copies below the caps");
+  for (let step = 1; step <= 2; step += 1) {
+    const at = BASE + 9_000_000 + (299 + step) * 1000;
+    const messageId = longId("msg9", 299 + step);
+    assert.ok(savedReadings.some(reading => reading.agentId === id && reading.at === at),
+      `round ${step}: its reading was persisted`);
+    assert.ok(savedEntries.some(entry => entry.agentId === id && entry.messageId === messageId),
+      `round ${step}: its message id was persisted`);
+  }
+
+  const reloaded = await fixture(t, { globals: { localStorage: storage }, agentId: id });
+  for (let step = 1; step <= 2; step += 1) {
+    const at = BASE + 9_000_000 + (299 + step) * 1000;
+    assert.deepEqual(reloaded.contexts.getReplyTps(id, longId("msg9", 299 + step)),
+      { at, tokens: 500 + step, tokensPerSecond: 60.5 }, `round ${step} keeps its speed line after a reload`);
+  }
 });

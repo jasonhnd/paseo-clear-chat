@@ -241,6 +241,7 @@ async function snapshotFixture(t, opts = {}) {
   const state = {
     provider: opts.provider ?? "mock",
     outputTokens: opts.outputTokens ?? null,
+    lastUsage: opts.lastUsage ?? null,
     activeTurn: opts.activeTurn ?? null,
     activeTurnStartedAt: "activeTurnStartedAt" in opts ? opts.activeTurnStartedAt : iso(0),
     recent: opts.recent ?? [entry("user_message", "Go", 100, "t0")],
@@ -254,7 +255,8 @@ async function snapshotFixture(t, opts = {}) {
       id: "a",
       provider: state.provider,
       activeTurn: state.activeTurn ? { turnId: state.activeTurn, startedAt: state.activeTurnStartedAt } : null,
-      ...(state.outputTokens === null ? {} : { lastUsage: { outputTokens: state.outputTokens } }),
+      ...(state.lastUsage !== null ? { lastUsage: state.lastUsage }
+        : state.outputTokens === null ? {} : { lastUsage: { outputTokens: state.outputTokens } }),
     },
   });
   const subscribers = [];
@@ -820,4 +822,444 @@ test("Hermes: two consecutive turns each take their own ledger reading", async t
   assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 2000), { tokens: 1600, tokensPerSecond: 800 });
   assert.deepEqual(agent.contexts.getTurnTps("a", BASE + 6000), { tokens: 900, tokensPerSecond: 300 });
   assert.deepEqual(agent.contexts.latestTurnTps("a"), { at: BASE + 6000, tokens: 900, tokensPerSecond: 300 });
+});
+
+// An ACP host keeps the last turn usage and resends it when the next turn reports none
+// (mapACPUsage(response.usage) ?? currentTurnUsage). A completion whose four usage fields
+// all repeat the previous turn is therefore judged not reported: no reading, no snapshot
+// difference fallback, and the next reported usage shows again.
+
+const usage4 = (outputTokens, extra = {}) => ({
+  inputTokens: 500,
+  outputTokens,
+  cachedInputTokens: 100,
+  totalCostUsd: 0.01,
+  ...extra,
+});
+
+async function runUsageTurn(agent, opts) {
+  const { turnId, startAt, replyAt, usage, outputTokens } = opts;
+  const provider = opts.provider ?? "mock";
+  if (outputTokens !== undefined) agent.state.outputTokens = outputTokens;
+  agent.state.activeTurn = turnId;
+  agent.emit({ type: "turn_started", provider, turnId }, startAt);
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, replyAt, turnId)];
+  agent.emit({ type: "turn_completed", provider, turnId, ...(usage !== undefined ? { usage } : {}) }, replyAt + 1);
+  await settle();
+}
+
+function pillProps(agentId = "a") {
+  return {
+    workspaceId: "w1", agentId, openScreen: () => {}, openPopover: () => {},
+    theme: { colors: { foregroundMuted: "#8a8a8a", foreground: "#111111" }, fontSize: { sm: 12, base: 14 } },
+    host: { id: "h", label: "Host" }, layout: { compact: false, platform: "web" },
+  };
+}
+
+test("a completion repeating the previous turn's four usage fields is no report and recovers on a new usage", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 1000, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000).tokens, 800, "the first reported turn shows its own tokens");
+
+  // The host resends t1's usage when t2 reports none. The snapshot total moved (1600), so the
+  // snapshot-difference fallback would have produced 600 tokens; it must not be used.
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, outputTokens: 1600, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000) ?? null, null, "a resent usage is not this turn's reading");
+  assert.equal(agent.contexts.latestTurnTps("a"), null, "the last-turn line hides for a turn with no reading");
+  const Pill = agent.h.load("client/components/turn-tps-pill.tsx").TurnTpsPill;
+  assert.equal(agent.h.draw({ type: Pill, props: pillProps() }), null, "the composer line is not drawn");
+
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, outputTokens: 2000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000).tokens, 900, "a later reported usage shows again");
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 900);
+  assert.ok(agent.h.draw({ type: Pill, props: pillProps() }), "the composer line comes back");
+});
+
+test("two consecutive completions repeating the previous usage both stay empty", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, usage: usage4(800) });
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000) ?? null, null);
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null);
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  await runUsageTurn(agent, { turnId: "t4", startAt: 7000, replyAt: 8000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 8000).tokens, 900);
+});
+
+test("a completion differing only in inputTokens keeps its reading while an exact repeat stays empty", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, usage: usage4(800, { inputTokens: 501 }) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 800, "one changed field is a reported usage");
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(800, { inputTokens: 501 }) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null);
+});
+
+test("a repeated outputTokens-only usage is still treated as no report", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: { outputTokens: 800 } });
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, usage: { outputTokens: 800 } });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000) ?? null, null);
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: { outputTokens: 801 } });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000).tokens, 801);
+});
+
+test("failed and canceled turns in between leave the previous usage for comparison", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  agent.state.activeTurn = "t2";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 3000);
+  agent.state.activeTurn = null;
+  agent.emit({ type: "turn_failed", provider: "mock", turnId: "t2" }, 3500);
+  await settle();
+  await runUsageTurn(agent, { turnId: "t3", startAt: 4000, replyAt: 5000, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 5000) ?? null, null, "compared with the last reported turn across the failure");
+  agent.state.activeTurn = "t4";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t4" }, 6000);
+  agent.state.activeTurn = null;
+  agent.emit({ type: "turn_canceled", provider: "mock", turnId: "t4" }, 6500);
+  await settle();
+  await runUsageTurn(agent, { turnId: "t5", startAt: 7000, replyAt: 8000, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 8000) ?? null, null, "compared across the canceled turn too");
+  await runUsageTurn(agent, { turnId: "t6", startAt: 9000, replyAt: 10000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 10000).tokens, 900);
+});
+
+test("a not-reported turn stays empty when the next turn starts before it settles", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  agent.state.activeTurn = "t2";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 3000);
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 4000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: usage4(800) }, 4001);
+  // The next turn starts before the read that would settle t2.
+  agent.state.activeTurn = "t3";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t3" }, 5000);
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 6000, "t3")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t3", usage: usage4(900) }, 6001);
+  await settleMore();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000) ?? null, null, "the superseded resend stays empty");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000).tokens, 900);
+});
+
+test("two subscriptions judge the same completions independently without comparing a turn to itself", async t => {
+  const agent = await snapshotFixture(t);
+  const second = agent.startAnother("full");
+  await second.ready;
+  await settle();
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000).tokens, 800, "the first turn is reported in both feeds");
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 800);
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000) ?? null, null, "the resent usage is judged in both feeds");
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000).tokens, 900);
+});
+
+test("a repeated completion for the same turn keeps its first verdict", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 900);
+  // A reconnect resends t2's completion with the same usage.
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: usage4(900) }, 4001);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 900, "the repeated event keeps the reported reading");
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 900);
+
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null);
+  // The same repeat for a turn judged not reported must not turn it into a reading.
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t3", usage: usage4(900) }, 6001);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null);
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+});
+
+test("a not-reported turn still moves the snapshot baseline for the next difference", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, outputTokens: 1000, usage: usage4(800) });
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, outputTokens: 1600, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000) ?? null, null);
+  // t3 carries no usage: only the snapshot difference 2000 - 1600 = 400 may show, never
+  // 2000 - 1000 (both t2 and t3 merged into one number).
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, outputTokens: 2000 });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000).tokens, 400, "the baseline moved at the not-reported turn");
+});
+
+test("an idle snapshot's lastUsage is the previous usage for the first turn; a mid-turn snapshot is not", async t => {
+  const idle = await snapshotFixture(t, { lastUsage: usage4(800) });
+  await runUsageTurn(idle, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  assert.equal(idle.contexts.getTurnTps("a", BASE + 2000) ?? null, null, "the first turn resending the snapshot usage has no reading");
+  await runUsageTurn(idle, { turnId: "t2", startAt: 3000, replyAt: 4000, usage: usage4(900) });
+  assert.equal(idle.contexts.getTurnTps("a", BASE + 4000).tokens, 900);
+
+  // A snapshot sampled while the turn was running may already hold this turn's usage.
+  const mid = await snapshotFixture(t, {
+    activeTurn: "t1", activeTurnStartedAt: iso(1000), lastUsage: usage4(800),
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  mid.state.activeTurn = null;
+  mid.state.recent = [...mid.state.recent, entry("assistant_message", one, 20000, "t1")];
+  mid.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: usage4(800) }, 21000);
+  await settle();
+  assert.equal(mid.contexts.getTurnTps("a", BASE + 20000).tokens, 800, "a mid-turn snapshot is never the previous turn");
+});
+
+test("a mid-turn usage_updated carrying the same completion usage does not blank the turn", async t => {
+  const agent = await snapshotFixture(t);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  agent.state.activeTurn = "t2";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 3000);
+  agent.state.activeTurn = null;
+  // Claude-style: usage_updated carries this turn's own real usage before the completion.
+  agent.emit({ type: "usage_updated", provider: "mock", usage: usage4(900) }, 3500);
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 4000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: usage4(900) }, 4001);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 900, "the completion's own usage is a real reading");
+  // A later turn repeating it is still judged a resend.
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null);
+});
+
+test("Hermes turns keep their ledger readings even when consecutive usages repeat", async t => {
+  const rpc = async (_contract, input) => ({
+    turns: input.waitTurnId ? [{ turnId: input.waitTurnId, tokens: 1600, durationMs: 2000 }] : [],
+  });
+  const agent = await snapshotFixture(t, { provider: "hermes-test", rpc });
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, provider: "hermes-test", usage: { outputTokens: 1600 } });
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, provider: "hermes-test", usage: { outputTokens: 1600 } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000).tokens, 1600);
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 1600);
+  assert.equal(agent.contexts.latestTurnTps("a").tokens, 1600);
+});
+
+// A reconnecting page keeps its previous usage memory, while the host's lastUsage moved on
+// during the disconnect. A qualified idle snapshot after the reconnect replaces the snapshot
+// baseline so the next completion that repeats it is recognised as a resend.
+
+async function reconnectAfterMissedTurn(t, missed) {
+  const agent = await snapshotFixture(t, { lastUsage: usage4(800) });
+  agent.emit({ type: "error", error: "socket closed" });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await settle();
+  // The turn completed while disconnected: the host lastUsage moved, no end event arrived.
+  agent.state.lastUsage = missed;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 3000, "t2")];
+  // A timeline row makes the resubscribed feed read its idle snapshot again.
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "next" } }, 3500);
+  await settle();
+  return agent;
+}
+
+test("P1: a reconnect snapshot after a missed turn makes the next resend empty and a new usage shows", async t => {
+  const agent = await reconnectAfterMissedTurn(t, usage4(900));
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null, "the resent reconnect usage is not this turn's reading");
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  await runUsageTurn(agent, { turnId: "t4", startAt: 7000, replyAt: 8000, usage: usage4(700) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 8000).tokens, 700);
+});
+
+test("P1: a reconnect snapshot after a missed turn still shows a really reported usage", async t => {
+  const agent = await reconnectAfterMissedTurn(t, usage4(900));
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(950) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000).tokens, 950, "a different usage is a real reading");
+});
+
+test("P1b: a first page read in flight whose snapshot was sampled after the turn ended still shows its own usage", async t => {
+  const agent = await snapshotFixture(t, { lastUsage: usage4(900), holdReady: true });
+  // The first read is still in flight; the start and the real completion (900) arrive
+  // already and wait in the queue, and the snapshot also carries 900.
+  agent.state.activeTurn = "t1";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t1" }, 1000);
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 2000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: usage4(900) }, 2001);
+  await agent.watched.ready;
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000).tokens, 900, "the turn's own reported usage must not be blanked");
+});
+
+test("a first page read in flight that only saw a start with a non-idle snapshot does not use the snapshot", async t => {
+  const agent = await snapshotFixture(t, {
+    lastUsage: usage4(900), activeTurn: "t1", activeTurnStartedAt: iso(1000), holdReady: true,
+    recent: [entry("user_message", "Go", 100, "t1")],
+  });
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t1" }, 1000);
+  await agent.watched.ready;
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 20000, "t1")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: usage4(900) }, 21000);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 20000).tokens, 900);
+});
+
+test("a refresh interrupted by a turn start does not update the snapshot baseline", async t => {
+  const agent = await snapshotFixture(t);
+  agent.state.lastUsage = usage4(900);
+  const held = deferred();
+  agent.state.hold = held.promise;
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "x" } }, 1500);
+  await settle();
+  // The snapshot sampled 900 at request; the turn start arrives before its response.
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 3000);
+  held.resolve();
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 4000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: usage4(900) }, 4001);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 900, "the interrupted snapshot is not the previous usage");
+});
+
+test("a refresh interrupted by a turn end does not update the snapshot baseline", async t => {
+  const agent = await snapshotFixture(t);
+  agent.state.lastUsage = usage4(900);
+  const held = deferred();
+  agent.state.hold = held.promise;
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "x" } }, 1500);
+  await settle();
+  // Both the start and the completion arrive before the held refresh responds.
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 3000);
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 4000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: usage4(900) }, 4001);
+  held.resolve();
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 900);
+});
+
+test("a reconnect in the middle of a turn whose start was never seen does not compare against the snapshot", async t => {
+  const agent = await snapshotFixture(t, { lastUsage: usage4(800) });
+  agent.emit({ type: "error", error: "socket closed" });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await settle();
+  // The turn is running when the resubscribed feed reads its (non-idle) snapshot.
+  agent.state.activeTurn = "t2";
+  agent.state.lastUsage = usage4(900);
+  agent.state.recent = [...agent.state.recent, entry("user_message", "Next", 2500, "t2")];
+  agent.emit({ type: "timeline", provider: "mock", item: { type: "user_message", text: "Next" } }, 2500);
+  await settle();
+  agent.state.activeTurn = null;
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 6000, "t2")];
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: usage4(900) }, 6001);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000).tokens, 900, "without a seen start the snapshot is not used");
+});
+
+test("P3: a repeated older completion leaves the records unchanged and the next resend stays empty", async t => {
+  const agent = await snapshotFixture(t, { lastUsage: usage4(700) });
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(800) });
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 900);
+  // The older turn's completion arrives again after an idle refresh cleared the streaming turn.
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t1", usage: usage4(800) }, 4100);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000).tokens, 800, "t1 keeps its own reading");
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 900, "t2 keeps its own reading");
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null, "t3 repeating t2's usage is a resend");
+});
+
+test("more than sixteen judged turn ids keep working and the most recent verdicts still apply", async t => {
+  const agent = await snapshotFixture(t);
+  let recent = [...agent.state.recent];
+  for (let i = 1; i <= 17; i += 1) {
+    const turnId = `t${i}`;
+    agent.state.activeTurn = turnId;
+    agent.emit({ type: "turn_started", provider: "mock", turnId }, i * 2000 - 1000);
+    agent.state.activeTurn = null;
+    recent = [...recent, entry("assistant_message", one, i * 2000, turnId)];
+    agent.state.recent = recent;
+    agent.emit({ type: "turn_completed", provider: "mock", turnId, usage: usage4(100 + i) }, i * 2000 + 1);
+    await settle();
+  }
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 34000).tokens, 117);
+  // The most recent turn's repeated completion keeps its verdict.
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t17", usage: usage4(117) }, 34001);
+  await settle();
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 34000).tokens, 117);
+  // The next turn resending t17's usage is still recognised.
+  await runUsageTurn(agent, { turnId: "t18", startAt: 35000, replyAt: 36000, usage: usage4(117) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 36000) ?? null, null);
+});
+
+test("P4: a mid-turn disconnect whose turn ended at 900 hides the next resend and recovers at 700", async t => {
+  const agent = await snapshotFixture(t, { lastUsage: usage4(800) });
+  agent.state.lastUsage = usage4(600);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(600) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000).tokens, 600);
+  // t2 starts on the live page, then the connection drops while it is streaming.
+  agent.state.activeTurn = "t2";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 3000);
+  agent.emit({ type: "error", error: "socket closed" });
+  // While offline the host finishes t2 with 900.
+  agent.state.activeTurn = null;
+  agent.state.lastUsage = usage4(900);
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 4000, "t2")];
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await settle();
+  // The reconnect's idle snapshot carries 900; the next turn resends it.
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null, "the resent 900 is not t3's reading");
+  assert.equal(agent.contexts.latestTurnTps("a"), null);
+  await runUsageTurn(agent, { turnId: "t4", startAt: 7000, replyAt: 8000, usage: usage4(700) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 8000).tokens, 700);
+});
+
+test("P4: a mid-turn disconnect still shows a really reported usage after the reconnect snapshot", async t => {
+  const agent = await snapshotFixture(t, { lastUsage: usage4(800) });
+  agent.state.lastUsage = usage4(600);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(600) });
+  agent.state.activeTurn = "t2";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 3000);
+  agent.emit({ type: "error", error: "socket closed" });
+  agent.state.activeTurn = null;
+  agent.state.lastUsage = usage4(900);
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 4000, "t2")];
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await settle();
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(950) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000).tokens, 950);
+});
+
+test("P4 variant: a mid-turn disconnect whose completion arrives after reconnect is not judged not reported", async t => {
+  const agent = await snapshotFixture(t, { lastUsage: usage4(800) });
+  agent.state.lastUsage = usage4(600);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(600) });
+  agent.state.activeTurn = "t2";
+  agent.emit({ type: "turn_started", provider: "mock", turnId: "t2" }, 3000);
+  agent.emit({ type: "error", error: "socket closed" });
+  // The host finished t2 with 900 while offline; its completion event arrives after reconnect.
+  agent.state.activeTurn = null;
+  agent.state.lastUsage = usage4(900);
+  agent.state.recent = [...agent.state.recent, entry("assistant_message", one, 4000, "t2")];
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await settle();
+  agent.emit({ type: "turn_completed", provider: "mock", turnId: "t2", usage: usage4(900) }, 4001);
+  await settle();
+  // t2's own reading can be blank because its start instant was cleared by the disconnect;
+  // what matters is that t2 was not judged not reported, so t3's resend is still hidden.
+  await runUsageTurn(agent, { turnId: "t3", startAt: 5000, replyAt: 6000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 6000) ?? null, null);
+});
+
+test("P8: a reported turn newer than the snapshot retires it so a later real repeat shows", async t => {
+  const agent = await snapshotFixture(t, { lastUsage: usage4(800) });
+  agent.state.lastUsage = usage4(900);
+  await runUsageTurn(agent, { turnId: "t1", startAt: 1000, replyAt: 2000, usage: usage4(900) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 2000).tokens, 900);
+  agent.state.lastUsage = usage4(800);
+  await runUsageTurn(agent, { turnId: "t2", startAt: 3000, replyAt: 4000, usage: usage4(800) });
+  assert.equal(agent.contexts.getTurnTps("a", BASE + 4000).tokens, 800, "a real 800 after t1's 900 is not a resend");
 });

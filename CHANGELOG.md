@@ -1,3 +1,38 @@
+## [0.23.0.2] - 2026-12-29
+
+### Changed
+
+- **The version is 0.23.0.2.** The minimum host is unchanged at Paseo 0.18.0.
+
+### Fixed
+
+- **Searching What I said with several words finds messages that contain all of them, in any order.** Before, the search looked for the whole query as one piece of text, so two words found a message only when they stood next to each other in the same order with the same space. Now the query is split at spaces, including the full-width space, and every word must appear in the same message; the first word of the query is highlighted. For a decision, all the words must be in its question or all in its chosen option; a match is not pieced together from both. A single word works as before. On a real page, `脚本 回滚`, `回滚 脚本` and the same two words with a full-width space each found the 2 messages that contain both words; the previous release found none.
+
+- **On Hermes, a turn sent right after you stop a turn, or after one fails, can now show its token count and speed.** Before, a turn sent within 8 seconds of a stopped or failed turn always stayed blank, because late usage from the earlier turn could be mixed into it. Clear Chat now also checks Hermes's own session records: exactly one message from you in the turn, as many model calls as reply rows, and reply rows of the normal shape. When these prove that nothing from the earlier turn is mixed in, the turn shows its reading; otherwise it stays blank rather than guess. The stopped or failed turn itself still shows no reading. On a real page with a synthetic Hermes agent, the turn sent after a stop and the turn sent after a failure each showed the right 500 tokens in 5 of 5 runs, and in 3 of 3 runs with the machine's processors kept busy.
+
+- **Long conversations keep the speed line under earlier replies for longer.** The browser now keeps up to 300 readings per conversation and 3,000 in total, up from 50 and 500. When the browser has no room left, the oldest are dropped first and at least the latest 50 are kept. On a real page with a 60-turn conversation, scrolling back to turn 10 showed its line, also after a page reload; on the previous release it was gone. Lines that were already dropped before the update do not come back.
+
+- **With a provider other than Hermes connected over ACP, a turn that reports no usage no longer shows the previous turn's numbers.** Paseo sends the previous turn's usage again when such a turn reports none, so the line showed the old token count with a new speed. Clear Chat now treats a turn whose four usage numbers are all the same as the previous turn's as having reported none, and leaves it blank. On a real page, a turn with no usage after an 800-token turn showed no line; the previous release showed `800 tokens` for it.
+
+**What this release's checks covered.** The interface under check was Simplified Chinese; labels are given here as the English interface shows them. These checks ran on Paseo 0.23.0 in the web interface with better-paseo 1.9.0 installed, with synthetic agents that did not call a real model; page errors and plugin log errors were 0. On the final build, at 1280 wide: the two-word searches in **What I said** each found the 2 messages with both words, `脚本` alone found 3, and a word that is not there found none; after a stopped turn and after a failed turn, the next Hermes turn showed 500 tokens in all three places (the answer card, the line under the reply and the last-turn line above the message box) in 5 of 5 runs each, and 3 of 3 with the processors kept busy; a turn that reported no usage stayed blank between an 800-token and a 900-token turn, and again after a page reload. The 60-turn conversation was read at 1280 and 390 wide, and the 390-wide checks of the other three changes were run, on the build just before the final one; after it only the Hermes ledger check on the plugin server changed. The full suite passed 4,079 of 4,079 automated tests with no type errors.
+
+**Not checked**
+
+- A real model: the checks used synthetic agents and a synthetic Hermes ledger, not a real Claude, Codex or Hermes conversation.
+- The turn after a stopped or failed Hermes turn at 390 wide on the final build.
+- Usage from a stopped Hermes turn that arrives while the next turn is still running; this rests on automated tests only.
+- A real phone: the mobile app still has no line under a reply.
+- The desktop app on a real device.
+- Safari.
+- A real screen reader.
+- The four changes in the English and Japanese interfaces.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.23.0.2 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.0.2`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host. Both the client and the plugin server changed in this release. `paseo plugin update` stops and starts the running plugin as it installs the new version, so the new plugin server starts; if it is not running afterwards, `paseo plugin reload clear-chat` starts it again. No Paseo restart is needed. After the update, refresh the page so the new client code loads.
+- Clear Chat 0.23.0.2 declares a Paseo 0.18.0 minimum, the same floor as the release before it. Host checks for this release: checked on Paseo 0.23.0 in the web interface, with better-paseo 1.9.0 installed, in the Simplified Chinese interface, with synthetic agents that did not call a real model (readings under "What this release's checks covered" above).
+- This release changes no settings and adds no data file. Existing settings, saved drafts and the decision ledger can still be read.
+
 ## [0.23.0.1] - 2026-12-29
 
 ### Changed
@@ -2248,6 +2283,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.23.0.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.23.0.1...v0.23.0.2
 [0.23.0.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.4.2...v0.23.0.1
 [0.22.4.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.4.1...v0.22.4.2
 [0.22.4.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.1.5...v0.22.4.1
