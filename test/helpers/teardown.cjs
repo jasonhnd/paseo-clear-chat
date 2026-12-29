@@ -33,12 +33,14 @@ async function removeTree(home, deadline = Date.now() + REMOVE_TOTAL_BUDGET_MS) 
 const pendingByTest = new WeakMap();
 
 /**
- * Register one after hook for this test context (later calls join it). Groups are handled
+ * Register one after hook for this test context (later calls join it). Pass a null home for
+ * a steps-only group: no directory is removed. Steps-only groups run first, in the order
+ * they were registered, as separate after hooks would: a leak check in an early group must
+ * run before a later group's stop can clear what it looks for. Groups with a home then run
  * last-registered first, so a second startServer's restore puts back the first server's
  * home before the first group restores the original value. Every group's steps (stop the
  * plugin, restore the environment) run before any directory is removed; a throwing step
- * does not skip the others. Errors are reported together at the end. Pass a null home for
- * a steps-only teardown: no directory is removed.
+ * does not skip the others. Errors are reported together at the end.
  */
 function teardown(t, home, ...steps) {
   let entry = pendingByTest.get(t);
@@ -47,7 +49,10 @@ function teardown(t, home, ...steps) {
     pendingByTest.set(t, entry);
     t.after(async () => {
       const errors = [];
-      const groups = entry.groups.slice().reverse();
+      const groups = [
+        ...entry.groups.filter(group => group.home == null),
+        ...entry.groups.filter(group => group.home != null).reverse(),
+      ];
       for (const group of groups) {
         for (const step of group.steps) {
           try {
