@@ -62,7 +62,18 @@ function fixture(t, {
     addComposerPill() { return { update() {}, remove() {} }; },
     composers: () => [],
   });
-  t.after(async () => { h.unmount(); await stop(); });
+  t.after(async () => {
+    const errors = [];
+    for (const step of [() => h.unmount(), () => stop()]) {
+      try {
+        await step();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
+  });
   const draw = (screenId = "my-messages-today") => h.draw({ type: screens.get(screenId).Component, props: {
     host: { id: "host" }, theme: { colors: {} }, layout: { compact: fallback, platform: "web" }, params: {},
     navigation: { openAgent: input => opened.push(input) },

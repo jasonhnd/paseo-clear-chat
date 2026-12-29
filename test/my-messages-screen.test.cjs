@@ -769,6 +769,13 @@ test("the client entry registers the localized screen and SidebarRow and removes
     addScreen(value) { screens.set(value.id, value); return () => screens.delete(value.id); },
     addSidebarHeaderItem(value) { sidebar.set(value.id, value); return () => sidebar.delete(value.id); },
   });
+  let stopped = false;
+  const stopOnce = async () => {
+    if (stopped) return;
+    stopped = true;
+    await stop();
+  };
+  t.after(stopOnce);
   assert.equal(screens.size, 2);
   assert.equal(sidebar.size, 1);
   const screen = screens.get("my-messages-today");
@@ -791,7 +798,7 @@ test("the client entry registers the localized screen and SidebarRow and removes
   const active = draw({ screenId: screen.id, params: {} });
   assert.equal(active.props.active, true);
   assert.equal(active.props.label, "自分の発言");
-  await stop();
+  await stopOnce();
   assert.equal(screens.size, 0);
   assert.equal(sidebar.size, 0);
 });

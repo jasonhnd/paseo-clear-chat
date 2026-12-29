@@ -128,16 +128,29 @@ function outcomeFixture(t) {
     handle: (contract, handler) => handlers.set(contract.name, handler),
     addHook: (name, handler) => { hooks.set(name, handler); return () => hooks.delete(name); },
   });
-  t.after(() => {
-    stop();
-    rmSync(home, { recursive: true, force: true });
-    if (previous === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previous;
-  });
   const updates = [];
   const controller = new AbortController();
+  t.after(async () => {
+    const errors = [];
+    for (const step of [
+      () => stop(),
+      () => rmSync(home, { recursive: true, force: true }),
+      () => {
+        if (previous === undefined) delete process.env.PASEO_HOME;
+        else process.env.PASEO_HOME = previous;
+      },
+      () => controller.abort(),
+    ]) {
+      try {
+        await step();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
+  });
   handlers.get("answers.outcomes")({}, { signal: controller.signal, push: async update => updates.push(update) });
-  t.after(() => controller.abort());
   handlers.get("answers.sent")({ agentId, messageId: cardMessageId });
   const agent = { id: agentId };
   const run = async (timeline, turnId = "t1") => {

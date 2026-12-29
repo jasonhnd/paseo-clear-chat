@@ -396,14 +396,27 @@ test("the registered open hook survives a missing payload and refuses an incompl
   const originalClearTimeout = globalThis.clearTimeout;
   const originalWarn = console.warn;
   let cleanup;
-  t.after(() => {
-    if (cleanup) cleanup();
-    globalThis.setTimeout = originalSetTimeout;
-    globalThis.clearTimeout = originalClearTimeout;
-    console.warn = originalWarn;
-    if (previousHome === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previousHome;
-    fs.rmSync(home, { recursive: true, force: true });
+  t.after(async () => {
+    const errors = [];
+    for (const step of [
+      () => { if (cleanup) cleanup(); },
+      () => { globalThis.setTimeout = originalSetTimeout; },
+      () => { globalThis.clearTimeout = originalClearTimeout; },
+      () => { console.warn = originalWarn; },
+      () => {
+        if (previousHome === undefined) delete process.env.PASEO_HOME;
+        else process.env.PASEO_HOME = previousHome;
+      },
+      () => fs.rmSync(home, { recursive: true, force: true }),
+    ]) {
+      try {
+        await step();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
   });
   // The plugin schedules its background timers at start; a test never runs them.
   globalThis.setTimeout = () => ({ stub: 1 });

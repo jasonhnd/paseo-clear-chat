@@ -224,11 +224,24 @@ test("a language write leaves the legacy browser import open", async () => {
   h.dispose();
 });
 
-test("a client that only connects does not rewrite the stored language", async () => {
+test("a client that only connects does not rewrite the stored language", async t => {
   const server = host({ preferences: { notificationLanguage: "ja" } });
   const h = createToolHarness("web", { locale: "en-US", presentationHost: { rpc: server.rpc } });
   const writes = [];
-  const stop = h.load("index.client.tsx").default({
+  let stop;
+  t.after(async () => {
+    const errors = [];
+    for (const step of [() => stop?.(), () => h.dispose()]) {
+      try {
+        await step();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
+  });
+  stop = h.load("index.client.tsx").default({
     i18n: h.translations.runtime,
     paseo: { agents: {} },
     rpc: async (contract, input) => {
@@ -246,8 +259,6 @@ test("a client that only connects does not rewrite the stored language", async (
   await new Promise(setImmediate);
   assert.deepEqual(writes, [], "connecting alone must not write the language");
   assert.equal(server.values.preferences.notificationLanguage, "ja", "the stored value is untouched");
-  stop();
-  h.dispose();
 });
 
 test("a connecting client seeds a missing language with its own", async () => {

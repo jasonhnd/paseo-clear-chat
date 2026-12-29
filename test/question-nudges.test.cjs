@@ -353,10 +353,17 @@ test("nudge: an upgraded state file with no reminder clock does not burst", asyn
   const later = service(fakePaseo(entries, pages), {
     now: () => START + 51 * MINUTE, startedAt: START, stateFile: file,
   });
+  let laterStopped = false;
+  const stopLater = () => {
+    if (laterStopped) return;
+    laterStopped = true;
+    later.instance.stop();
+  };
+  t.after(stopLater);
   await later.instance.runOnce();
   assert.equal(later.sent.length, 1, "a new reply is a first notification");
   await later.instance.flushState();
-  later.instance.stop();
+  stopLater();
   const at = START + 51 * MINUTE + 30 * MINUTE;
   const reminder = service(fakePaseo(entries, pages), { now: () => at, startedAt: START, stateFile: file });
   await reminder.instance.runOnce();
@@ -683,9 +690,16 @@ test("nudge: an ACP replay that restamps the page does not restart the reminder 
   const second = service(fakePaseo(entries, replayed), {
     now: () => restartAt, startedAt: restartAt, stateFile: file,
   });
+  let secondStopped = false;
+  const stopSecond = () => {
+    if (secondStopped) return;
+    secondStopped = true;
+    second.instance.stop();
+  };
+  t.after(stopSecond);
   await second.instance.runOnce();
   assert.equal(second.sent.length, 0, "20 minutes of real waiting is not 30");
-  second.instance.stop();
+  stopSecond();
 
   // The original notification was sent at START+10m, so the reminder is due at START+40m.
   const due = service(fakePaseo(entries, replayed), {

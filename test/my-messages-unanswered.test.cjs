@@ -1531,18 +1531,31 @@ function screenFixture(t, options = {}) {
     set(callback, ms) { timers.scheduled.push({ callback, ms }); return timers.scheduled.length; },
     clear(handle) { timers.cleared.push(handle); },
   });
-  t.after(() => {
-    h.unmount();
-    h.dispose();
-    clock.setMyMessagesClock(null);
-    clock.setMyMessagesTimers(null);
+  t.after(async () => {
+    const errors = [];
+    for (const step of [
+      () => h.unmount(),
+      () => h.dispose(),
+      () => clock.setMyMessagesClock(null),
+      () => clock.setMyMessagesTimers(null),
+      () => stop?.(),
+    ]) {
+      try {
+        await step();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "test teardown failed");
   });
   const screens = new Map();
   const registrationHost = {
     addScreen(screen) { screens.set(screen.id, screen); registered.push(screen); return () => {}; },
     addSidebarHeaderItem: () => () => {},
   };
-  const stop = clientHost
+  let stop;
+  stop = clientHost
     ? h.load("index.client.tsx").default({
       ...registrationHost,
       i18n: h.translations.runtime,
@@ -1552,7 +1565,6 @@ function screenFixture(t, options = {}) {
       ...clientHost,
     })
     : h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen(registrationHost);
-  t.after(stop);
   const screen = [...screens.values()][0];
   const draw = () => h.draw({
     type: screen.Component,
