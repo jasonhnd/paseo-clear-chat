@@ -350,11 +350,13 @@ test("disk full while copying leaves old settings and removes the partial tempor
 });
 
 test("server startup still registers presentation settings after migration fails", (t) => {
+  let cleanup;
+  // Stop the plugin before the fixture's own after hook removes the temporary home.
+  t.after(() => cleanup?.());
   const denied = Object.assign(new Error("Source unreadable"), { code: "EACCES" });
   const h = fixture(t, { fsOverrides: { readFileSync() { throw denied; } } });
   const old = h.seed(LEGACY_PLUGIN_ID);
   const registered = [];
-  let cleanup;
   assert.doesNotThrow(() => {
     cleanup = h.load("index.server.ts").default({
       registerSettings(definition) {
@@ -371,14 +373,16 @@ test("server startup still registers presentation settings after migration fails
   assert.equal(typeof cleanup, "function");
   assert.equal(fs.readFileSync(old, "utf8"), oldRaw);
   assert.equal(fs.existsSync(h.path(PLUGIN_ID)), false);
-  cleanup();
 });
 
 test("server startup migrates before registering the SDK settings", (t) => {
+  let cleanup;
+  // Stop the plugin before the fixture's own after hook removes the temporary home.
+  t.after(() => cleanup?.());
   const h = fixture(t);
   h.seed(LEGACY_PLUGIN_ID);
   let registered = false;
-  const cleanup = h.load("index.server.ts").default({
+  cleanup = h.load("index.server.ts").default({
     registerSettings(definition) {
       if (definition.id !== "presentation") return;
       assert.equal(definition.id, "presentation");
@@ -389,7 +393,6 @@ test("server startup migrates before registering the SDK settings", (t) => {
   });
   assert.equal(registered, true);
   assert.equal(typeof cleanup, "function");
-  cleanup();
 });
 
 test("a stored document with removed-feature keys still loads answer-card values", async (t) => {
