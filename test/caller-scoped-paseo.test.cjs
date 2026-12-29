@@ -221,7 +221,7 @@ function createHermesRoot(t, instants) {
   const root = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-scoped-paseo-hermes-"));
   assert.equal(resolve(root).startsWith(`${repositoryRoot}${sep}`), false,
     "a temporary Hermes root must live outside the repository");
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  teardown(t, root);
   const hermes = join(root, "hermes");
   const path = join(hermes, "state.db");
   fs.mkdirSync(dirname(path), { recursive: true });
