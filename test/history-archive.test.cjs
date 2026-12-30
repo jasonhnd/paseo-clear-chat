@@ -257,6 +257,124 @@ function register(t, options) {
   return handlers;
 }
 
+test("stored compaction summary rows are skipped on read without touching the file", async t => {
+  const home = createHome(t);
+  const END = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+  const summary = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.";
+  const prior = "[PRIOR CONTEXT — for reference only; not a new message]\nkept tail\n\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n\nsummary\n\n" + END;
+  const tailMerged = `[CONTEXT COMPACTION — REFERENCE ONLY] summary\n\n${END}\n\nwords after the marker`;
+  const rows = [
+    message("s1", "agent-a", T, "first words"),
+    message("s1", "agent-a", T + 1000, summary),
+    message("s1", "agent-a", T + 2000, prior),
+    message("s1", "agent-a", T + 2500, tailMerged),
+    message("s1", "agent-a", T + 3000, "I saw [CONTEXT COMPACTION] in the log"),
+  ];
+  await merge(archive(home), rows);
+  const before = fs.readFileSync(archivePath(home, `messages-${MONTH}.json`), "utf8");
+  // The merge stores rows as given; the old summary rows are already on disk.
+  assert.equal(monthRecords(home).length, 5);
+  const read = await archive(home).read([MONTH]);
+  assert.deepEqual(read.messages.map(record => record.text), [
+    "first words",
+    "kept tail",
+    "words after the marker",
+    "I saw [CONTEXT COMPACTION] in the log",
+  ]);
+  const seen = [];
+  const scan = await archive(home).scanMessages(record => seen.push(record.text));
+  assert.equal(scan.cacheError, false);
+  assert.deepEqual(seen, [
+    "first words",
+    "kept tail",
+    "words after the marker",
+    "I saw [CONTEXT COMPACTION] in the log",
+  ]);
+  assert.equal(fs.readFileSync(archivePath(home, `messages-${MONTH}.json`), "utf8"), before,
+    "reading never rewrites the stored archive");
+  assert.equal(archiveModule.archivedRecordHumanText({ text: summary }), null);
+  assert.equal(archiveModule.archivedRecordHumanText({ text: prior }), "kept tail");
+  assert.equal(archiveModule.archivedRecordHumanText({ text: tailMerged }), "words after the marker");
+  assert.equal(archiveModule.archivedRecordHumanText({ text: "typed words" }), "typed words");
+  // A stored body is already the person's words even when it opens with a machine prefix.
+  assert.equal(archiveModule.archivedRecordHumanText({ text: "【提醒】记得带伞" }), "【提醒】记得带伞");
+  assert.equal(archiveModule.archivedRecordHumanText({ text: "CONTEXT: my own note" }), "CONTEXT: my own note");
+});
+
+test("a stored body that opens with a machine prefix stays in the calendar and search", async t => {
+  const home = createHome(t);
+  const fixture = createHermes(t, []);
+  const row = message("s1", "agent-a", T, "【提醒】记得带伞");
+  await merge(archive(home), [row, message("s1", "agent-a", T + 1000, "CONTEXT: my own note")]);
+  const read = await archive(home).read([MONTH]);
+  assert.deepEqual(read.messages.map(record => record.text), ["【提醒】记得带伞", "CONTEXT: my own note"]);
+  const seen = [];
+  await archive(home).scanMessages(record => seen.push(record.text));
+  assert.deepEqual(seen, ["【提醒】记得带伞", "CONTEXT: my own note"]);
+  const handlers = register(t, { root: fixture.hermes, home });
+  const list = paseo([agent("agent-a", "s1")]);
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: list });
+  assert.deepEqual(days.days, [{ day: "2026-11-20", count: 2 }]);
+  assert.deepEqual(days.conversationMonths.map(entry => entry.count), [2]);
+  const detail = await handlers.get("history.day")({ day: "2026-11-20", timeZone: "Asia/Tokyo" }, { paseo: list });
+  assert.deepEqual(detail.rows.map(row => row.text), ["CONTEXT: my own note", "【提醒】记得带伞"]);
+});
+
+test("the same words sent twice in one millisecond stay two messages everywhere", async t => {
+  const home = createHome(t);
+  const fixture = createHermes(t, []);
+  const row = message("s1", "agent-a", T, "sent twice");
+  await merge(archive(home), [message("s1", "agent-a", T - 1000, "earlier words"), row, row]);
+  assert.equal(monthRecords(home).length, 3);
+  const read = await archive(home).read([MONTH]);
+  assert.deepEqual(read.messages.map(record => record.text), ["earlier words", "sent twice", "sent twice"]);
+  const seen = [];
+  await archive(home).scanMessages(record => seen.push(record.text));
+  assert.deepEqual(seen, ["earlier words", "sent twice", "sent twice"]);
+  const handlers = register(t, { root: fixture.hermes, home });
+  const list = paseo([agent("agent-a", "s1")]);
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: list });
+  assert.deepEqual(days.days, [{ day: "2026-11-20", count: 3 }]);
+  assert.deepEqual(days.conversationMonths.map(entry => entry.count), [3]);
+  const detail = await handlers.get("history.day")({ day: "2026-11-20", timeZone: "Asia/Tokyo" }, { paseo: list });
+  assert.deepEqual(detail.rows.map(row => row.text), ["sent twice", "sent twice", "earlier words"]);
+});
+
+test("a derived row is dropped only when a typed copy exists, whichever came first", async t => {
+  const home = createHome(t);
+  const END = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+  const tailMerged = `[CONTEXT COMPACTION — REFERENCE ONLY] summary\n\n${END}\n\nmy real words`;
+  // Derived row first, typed row second.
+  await merge(archive(home), [message("s1", "agent-a", T, tailMerged)]);
+  await archive(home).mergeRecent([message("s1", "agent-a", T, "my real words")]);
+  assert.deepEqual((await archive(home).read([MONTH])).messages.map(record => record.text), ["my real words"]);
+  // Typed row first, derived row second.
+  const home2 = createHome(t);
+  await merge(archive(home2), [message("s1", "agent-a", T, "my real words")]);
+  await archive(home2).mergeRecent([message("s1", "agent-a", T, tailMerged)]);
+  const seen = [];
+  await archive(home2).scanMessages(record => seen.push(record.text));
+  assert.deepEqual(seen, ["my real words"]);
+});
+
+test("old archive rows merge with the real message read at the same key or instant", async t => {
+  const home = createHome(t);
+  const END = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+  const tailMerged = `[CONTEXT COMPACTION — REFERENCE ONLY] summary\n\n${END}\n\nmy real words`;
+  // An archive written by the previous release kept the whole merged row.
+  await merge(archive(home), [message("s1", "agent-a", T, tailMerged)]);
+  // The next read stores the unpacked words at the same instant, without removing the old row.
+  const recent = await archive(home).mergeRecent([message("s1", "agent-a", T, "my real words")]);
+  assert.equal(recent.cacheError, false);
+  assert.equal(monthRecords(home).length, 2, "the old row is kept on disk");
+  const read = await archive(home).read([MONTH]);
+  assert.deepEqual(read.messages.map(record => record.text), ["my real words"],
+    "the person's message shows once, unpacked");
+  const seen = [];
+  await archive(home).scanMessages(record => seen.push(record.text));
+  assert.deepEqual(seen, ["my real words"]);
+});
+
 test("the first merge writes a version 2 month file and meta with private permissions", async t => {
   const home = createHome(t);
   const rows = [
@@ -571,6 +689,25 @@ test("a database that fails mid-read keeps its archived sessions", async t => {
   const second = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: list });
   assert.deepEqual(second.days, [{ day: "2026-11-20", count: 1 }]);
   assert.equal(second.fromCache, 1);
+});
+
+test("history.days and the month ranking leave out stored compaction summaries", async t => {
+  const home = createHome(t);
+  const END = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+  const fixture = createHermes(t, [{ sessionId: "s1", at: T, text: "a real message" }]);
+  const handlers = register(t, { root: fixture.hermes, home });
+  const list = paseo([agent("agent-a", "s1")]);
+  await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: list });
+  fs.rmSync(fixture.databasePath);
+  await archive(home).mergeRecent([
+    message("s1", "agent-a", T + 1000, "[CONTEXT COMPACTION — REFERENCE ONLY] pure summary"),
+    message("s1", "agent-a", T + 2000, `[CONTEXT COMPACTION — REFERENCE ONLY] summary\n\n${END}\n\nwords in the merged row`),
+  ]);
+  const days = await handlers.get("history.days")({ timeZone: "Asia/Tokyo" }, { paseo: list });
+  assert.deepEqual(days.days, [{ day: "2026-11-20", count: 2 }]);
+  assert.deepEqual(days.conversationMonths.map(entry => entry.count), [2]);
+  const detail = await handlers.get("history.day")({ day: "2026-11-20", timeZone: "Asia/Tokyo" }, { paseo: list });
+  assert.deepEqual(detail.rows.map(row => row.text), ["words in the merged row", "a real message"]);
 });
 
 test("a corrupt meta does not stop the read-only day answer", async t => {

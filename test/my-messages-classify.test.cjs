@@ -10,7 +10,10 @@ const { createToolHarness } = require("./helpers/tool-harness.cjs");
 const EXPECTED_PREFIXES = [
   "【",
   "[ASYNC DELEGATION",
+  "[CONTEXT COMPACTION",
+  "[CONTEXT SUMMARY",
   "[IMPORTANT",
+  "[PRIOR CONTEXT",
   "[System:",
   "[T3 Code",
   "<t3_code_instructions>",
@@ -48,6 +51,77 @@ test("host envelopes and process lines are machine messages", () => {
   for (const text of machine) {
     assert.equal(kind.classifyUserMessage(text).kind, "machine", JSON.stringify(text));
   }
+  h.dispose();
+});
+
+test("Hermes compaction summaries are machine messages; a sentence mentioning them stays human", () => {
+  const { h, kind } = load();
+  const END = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+  const machine = [
+    "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.",
+    "[CONTEXT SUMMARY]: the old summary format",
+    `[CONTEXT COMPACTION — REFERENCE ONLY] summary body\n\n${END}`,
+    `[CONTEXT COMPACTION — REFERENCE ONLY] summary body\n\n${END}\n\n[STILL IN PROGRESS — this is the active request, restated]`,
+    "[PRIOR CONTEXT — for reference only; not a new message]\n\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n\nsummary",
+    "[CONTEXT SUMMARY]: old summary\n\n" + END + "\n\n[STILL IN PROGRESS — restated]",
+    "  [CONTEXT COMPACTION] indented, still Hermes",
+  ];
+  for (const text of machine) {
+    assert.equal(kind.classifyUserMessage(text).kind, "machine", JSON.stringify(text));
+  }
+  const human = [
+    "I saw [CONTEXT COMPACTION] in the log",
+    "my note [PRIOR CONTEXT] about the doc",
+    "[CONTEXT] a bracketed label I typed",
+    "[1a] ok",
+  ];
+  for (const text of human) {
+    assert.deepEqual(kind.classifyUserMessage(text), { kind: "human", text }, JSON.stringify(text));
+  }
+  h.dispose();
+});
+
+test("a merged compaction row keeps the words the person typed and only those words", () => {
+  const { h, kind } = load();
+  const END = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+  // Prior tail kept ahead of the summary (Hermes merge-into-tail).
+  const priorMerged = [
+    "[PRIOR CONTEXT — for reference only; not a new message]",
+    "the words I typed",
+    "",
+    "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]",
+    "",
+    "[CONTEXT COMPACTION — REFERENCE ONLY] summary body",
+    "",
+    END,
+  ].join("\n");
+  assert.deepEqual(kind.classifyUserMessage(priorMerged), { kind: "human", text: "the words I typed" });
+  // Forced user-leading: the summary leads and the real request follows the last marker.
+  const tailMerged = `[CONTEXT COMPACTION — REFERENCE ONLY] summary body\n\n${END}\n\nthe words I typed`;
+  assert.deepEqual(kind.classifyUserMessage(tailMerged), { kind: "human", text: "the words I typed" });
+  // Two markers: only text after the last one counts.
+  const twoMarkers = `[CONTEXT COMPACTION — REFERENCE ONLY] a\n\n${END}\n\nmid\n\n${END}\n\nthe words I typed`;
+  assert.deepEqual(kind.classifyUserMessage(twoMarkers), { kind: "human", text: "the words I typed" });
+  // Nested carriers are unwrapped up to three levels.
+  const nested = `[PRIOR CONTEXT — for reference only; not a new message]\n${tailMerged}\n\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n\nsummary`;
+  assert.deepEqual(kind.classifyUserMessage(nested), { kind: "human", text: "the words I typed" });
+  // An exact marker decides the boundary even when a lookalike line that only starts and
+  // ends like the marker follows it.
+  const quoted = [
+    "[CONTEXT COMPACTION — REFERENCE ONLY] summary body",
+    END,
+    "the words I typed",
+    "--- END OF CONTEXT SUMMARY of the earlier window ---",
+  ].join("\n");
+  const quotedResult = kind.classifyUserMessage(quoted);
+  assert.equal(quotedResult.kind, "human");
+  assert.ok(quotedResult.text.startsWith("the words I typed"));
+  // With no exact marker at all, the looser line shape still bounds an older summary.
+  const legacy = `[CONTEXT COMPACTION — REFERENCE ONLY] summary body\n--- END OF CONTEXT SUMMARY ---\n\nthe words I typed`;
+  assert.deepEqual(kind.classifyUserMessage(legacy), { kind: "human", text: "the words I typed" });
+  // A carried body that is itself a machine message stays machine.
+  const carriedMachine = `[CONTEXT COMPACTION — REFERENCE ONLY] a\n\n${END}\n\n[System: notice]`;
+  assert.equal(kind.classifyUserMessage(carriedMachine).kind, "machine");
   h.dispose();
 });
 

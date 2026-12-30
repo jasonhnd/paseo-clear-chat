@@ -12,7 +12,9 @@ import {
 } from "../my-messages-screen-feed";
 import { useEnhancerPreferences } from "../preferences";
 import { isEmptyMessageText } from "../../shared/user-message-kind";
+import { foldRepeatedMessages, type MyMessagesDisplayItem } from "../my-messages-repeat-fold";
 import { MyMessagesRow } from "./my-messages-row";
+import { MyMessagesRepeatRow } from "./my-messages-repeat-row";
 import { buildThemeTokens } from "./theme-tokens";
 import { AnswerQueueEntry } from "./answer-queue-entry";
 import { MyMessagesStatusStrip } from "./my-messages-status-strip";
@@ -43,6 +45,26 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
   const [state, setState] = React.useState(emptyMessagesScreen);
   const [, observeDay] = React.useState(() => localDateKey(nowMs()));
   const session = React.useRef<ReturnType<Feed["mount"]> | null>(null);
+  const foldRepeats = preferences.foldRepeatedMessages !== false;
+  const [expandedRepeats, setExpandedRepeats] = React.useState<ReadonlySet<string>>(() => new Set());
+  const repeatDay = state.day;
+  const repeatKey = (text: string) => `${repeatDay}\u0000${text}`;
+  // An expanded group stays open while its day and words stay the same, so a new
+  // occurrence only raises the count. Another day starts with every group folded.
+  React.useEffect(() => { setExpandedRepeats(new Set()); }, [repeatDay]);
+  const displayItems: MyMessagesDisplayItem[] = React.useMemo(() => foldRepeats
+    ? foldRepeatedMessages(state.rows)
+    : state.rows.map(row => ({ kind: "single" as const, key: `${row.agentId}:${row.at}:${row.seq}`, row })),
+  [foldRepeats, state.rows]);
+  function toggleRepeat(text: string) {
+    const key = repeatKey(text);
+    setExpandedRepeats(current => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
 
   React.useEffect(() => {
     const mounted = feed.mount({ hostId: host.id, agents: agentsRef.current, publish: setState });
@@ -137,11 +159,29 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
         style={{ flex: 1 }}
         ListHeaderComponent={layout.compact ? controls : undefined}
         contentContainerStyle={{ paddingHorizontal: padding, paddingBottom: padding, gap: 8 }}
-        data={state.rows}
-        keyExtractor={row => `${row.agentId}:${row.at}:${row.seq}`}
+        data={displayItems}
+        keyExtractor={item => item.kind === "repeat" ? item.key : `${item.row.agentId}:${item.row.at}:${item.row.seq}`}
         onScroll={checkDay}
         scrollEventThrottle={250}
-        renderItem={({ item: row }) => {
+        renderItem={({ item }) => {
+          if (item.kind === "repeat") {
+            return <MyMessagesRepeatRow item={item} tokens={tokens} t={t} compact={layout.compact}
+              wideWeb={layout.platform === "web" && !layout.compact}
+              expanded={expandedRepeats.has(repeatKey(item.text))}
+              onToggle={() => { checkDay(); toggleRepeat(item.text); }}
+              onOpen={openAgent ? row => {
+                checkDay();
+                openAgent({ agentId: row.agentId, serverId: host.id });
+              } : undefined}
+              onCopy={row => { void copyRow(row); }}
+              onQuote={row => {
+                const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
+                checkDay();
+                void quote(row.text, row.agentId, openConversation);
+              }}
+            />;
+          }
+          const row = item.row;
           const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
           return <MyMessagesRow row={row} tokens={tokens} t={t} compact={layout.compact}
             wideWeb={layout.platform === "web" && !layout.compact}

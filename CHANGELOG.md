@@ -1,3 +1,45 @@
+## [0.23.2.1] - 2026-12-30
+
+### Changed
+
+- **The version is 0.23.2.1.** The minimum host is unchanged at Paseo 0.18.0.
+
+- **The guide now says that a Hermes turn that compacts the conversation can show its token count and speed.** Current Hermes compacts within the same session, and such a turn already showed the right numbers; the guide and README listed it as blank. New automated tests keep it that way.
+
+### Added
+
+- **In What I said, the same words sent several times on one day fold into one line with a count.** For example, 30 messages that all say `继续` show as one line, `继续 ×30`, with the number of conversations and the latest time. Press it to see every occurrence with its own time and conversation, and press again to fold. Only messages that are the same character for character, apart from spaces at the ends, fold together; upper and lower case, and full-width and half-width, stay apart. **Copy** on the folded line copies the words once; **Quote** is on each occurrence. Totals, the calendar and the ranking still count every message, search results are not folded, and answers sent from the answer card are left to **Fold answer-card answers**. A message that is just one capital letter is not folded, because it can be an answer. **Fold repeated messages** at the top of the page is on unless you turn it off, and the choice is kept.
+
+### Fixed
+
+- **On Paseo 0.23.0 and later, What I said, its search and the decision record read long conversations back much further.** These hosts return at most 200 rows or 512 KiB per page, so a conversation with large tool output gave only about 25 rows per page, and Clear Chat stopped after a fixed number of pages. It now counts the rows it has read and keeps going, up to the number of rows the old page limit was meant to cover and at most 4 times as many pages, never more than 320. On a real page with a 1,302-row conversation, the previous release stopped after 40 pages, did not show the first message of the day and said the list may be incomplete; this release read all 52 pages and showed it. An ordinary short conversation still takes one page, and older hosts are read exactly as before. Search still stops after 1.5 seconds: it reads every conversation as far as before first, and only uses the time left for long ones.
+
+- **On a protected shared host, a collaborator without the daemon.manage permission now sees why Clear Chat shows no data.** Before, the answer queue showed `Waiting (0)` with a loading error, and **What I said** fell back to an older page that listed the owner's messages of the day. Now both say that Clear Chat needs the daemon.manage permission and to ask the host's owner for it. The collaborator can still answer from the card and send. Clear Chat asks for no wider access than before. When the owner grants the permission, open pages recover by themselves after the page reconnects; while access is refused, Clear Chat asks again when the connection returns, when the page becomes visible again, or every five minutes.
+
+- **Summaries that Hermes writes when it compacts a conversation are no longer listed as your messages.** They could appear in **What I said** as a long message starting with `[CONTEXT COMPACTION`, and were counted. They are now left out of the list, the totals, the calendar, the ranking and search, including summaries already kept in Clear Chat's own archive; the summaries stay in the archive file and are only left out when it is read. When Hermes puts your own words in the same record as a summary, only your words are shown. A message of yours with exactly the same time as a summary, which the summary could hide, is shown again.
+
+**What this release's checks covered.** The interface under check was Simplified Chinese unless noted; labels are given here as the English interface shows them. These checks ran in the web interface with synthetic agents that did not call a real model, without better-paseo; page errors were 0 for the host's owner, and the plugin log had no error. On the final build, on Paseo 0.23.2 and 0.23.1 side by side at 1280 wide: a 1,302-row conversation was read to its first message in 52 pages, and a short one took 1 page; summaries were found 0 times in search, and the month total and the calendar cell agreed (64 and 64); a sentence kept after the summary in the same record, and a message with the same time as a summary, each appeared once; the turns before, during and after a compaction showed the right token counts. On the final build on Paseo 0.23.2: an answer sent from the card reached the agent, docking and undocking worked, and a collaborator without the permission saw only the explanation, could still answer, and got the calendar about 5 seconds after the permission was granted and the host restarted. Folding was checked in full on the build just before the final one, on both hosts: 30 messages became one line, opened to 30, stayed open after **Refresh**, and went to 10 when one conversation was chosen; after it only the handling of summaries changed. On earlier builds on Paseo 0.23.0, folding and the long conversation were also read at 390 wide, and restarting the host three times and dropping the network once never showed the owner's messages to a collaborator without the permission. The settings page, the answer card and the answer queue were checked in English, Simplified Chinese and Japanese on Paseo 0.23.2 on an earlier build. The full suite passed 4,175 of 4,175 automated tests with no type errors.
+
+**Not checked**
+
+- A real model: the checks used synthetic agents and a synthetic Hermes ledger, not a real Claude, Codex or Hermes conversation.
+- Leaving compaction summaries out, on a real page on Paseo 0.23.0 or earlier; there it rests on automated tests only.
+- On a real page, records where Hermes puts your words before the summary, and the older summary format; these rest on automated tests only.
+- Folding and the long conversation at 390 wide on the final build.
+- For a collaborator without the permission: search and the week's decisions inside the page, and waiting for the five-minute retry.
+- These changes together with better-paseo.
+- A real phone.
+- The desktop app on a real device.
+- Safari.
+- A real screen reader.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.23.2.1 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.2.1`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host. Both the client and the plugin server changed in this release. `paseo plugin update` stops and starts the running plugin as it installs the new version, so the new plugin server starts; if it is not running afterwards, `paseo plugin reload clear-chat` starts it again. No Paseo restart is needed. After the update, refresh the page so the new client code loads.
+- Clear Chat 0.23.2.1 declares a Paseo 0.18.0 minimum, the same floor as the release before it. Host checks for this release: checked on Paseo 0.23.2 and 0.23.1 in the web interface, without better-paseo, with synthetic agents that did not call a real model (readings under "What this release's checks covered" above).
+- This release adds one setting, **Fold repeated messages**, which is on by default, and no data file. Existing settings, saved drafts, the message archive and the decision ledger can still be read.
+- If Hermes has compacted some of your conversations, the totals of those days can go down after the update, because summaries are no longer counted.
+
 ## [0.23.0.2] - 2026-12-30
 
 ### Changed
@@ -2283,6 +2325,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.23.2.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.23.0.2...v0.23.2.1
 [0.23.0.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.23.0.1...v0.23.0.2
 [0.23.0.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.4.2...v0.23.0.1
 [0.22.4.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.4.1...v0.22.4.2

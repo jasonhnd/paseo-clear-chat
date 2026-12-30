@@ -16,12 +16,14 @@ import type { MyMessagesComposerHost } from "./my-messages-actions";
 import { createMyMessagesCalendarFeed } from "./my-messages-calendar-feed";
 import { createMyMessagesScreenFeed } from "./my-messages-screen-feed";
 import type { FocusedWorkspaceStore } from "./answer-pill";
+import { useAccessDeniedReconnect } from "./access-denied-state";
 
 const SCREEN_ID = "my-messages-today";
 let warnedMissingApis = false;
 
-export function MyMessagesSidebarItem({ openScreen, currentScreen, theme }: PluginSidebarItemProps) {
+export function MyMessagesSidebarItem({ openScreen, currentScreen, theme, host }: PluginSidebarItemProps) {
   const { t } = useTranslation(messages);
+  useAccessDeniedReconnect(host?.id);
   return (
     <SidebarRow icon="MessageSquare" label={t("myMessages.title")}
       active={currentScreen?.screenId === SCREEN_ID}

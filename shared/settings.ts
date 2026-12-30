@@ -122,6 +122,8 @@ export const preferenceOverridesSchema = z.object({
   /** Sidebar unanswered counts; on unless stored off. */
   showUnansweredCounts: z.boolean().optional(),
   foldAnswerCardAnswers: z.boolean().optional(),
+  /** Fold identical messages sent more than once on a day; on unless stored off. */
+  foldRepeatedMessages: z.boolean().optional(),
   /** Two grey lines above the card; on unless stored off. */
   showAnswerContext: z.boolean().optional(),
   /** The interface language the notification text follows; written by a connected client. */

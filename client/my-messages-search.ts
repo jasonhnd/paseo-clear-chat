@@ -4,6 +4,7 @@ import {
   type HistorySearchHit,
 } from "../shared/history-search";
 import type { HistorySource } from "./history-source";
+import { isAccessDeniedError } from "../shared/access-denied";
 import { currentTimers, type FeedTimers } from "./my-messages-clock";
 
 /**
@@ -20,6 +21,7 @@ export type MyMessagesSearchStatus =
   | "waiting"
   | "searching"
   | "ready"
+  | "denied"
   | "error"
   | "unsupported";
 
@@ -108,9 +110,9 @@ export function createMyMessagesSearch(
     let answer;
     try {
       answer = await search(query);
-    } catch {
+    } catch (error) {
       if (current !== ticket) return;
-      emit({ status: "error", query });
+      emit({ status: isAccessDeniedError(error) ? "denied" : "error", query });
       return;
     }
     // The ticket is checked after the await as well: a slow answer to an older query must
@@ -133,7 +135,7 @@ export function createMyMessagesSearch(
       return;
     }
     emit({
-      status: answer.status === "unsupported" ? "unsupported" : "error",
+      status: answer.status === "unsupported" ? "unsupported" : answer.status === "denied" ? "denied" : "error",
       query,
       results: [],
       total: 0,

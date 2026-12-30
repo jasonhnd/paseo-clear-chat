@@ -17,6 +17,8 @@ import {
   useEnhancerPreferencesError,
 } from "./preferences";
 import { currentTimers, type FeedTimers } from "./my-messages-clock";
+import { isAccessDeniedError } from "../shared/access-denied";
+import { subscribeAccessDeniedRetry } from "./access-denied-state";
 
 /**
  * Sidebar "unanswered questions" counts (v1).
@@ -141,6 +143,8 @@ export interface UnansweredBadgeSnapshot {
   readonly stale: boolean;
   /** The host has no `history.unanswered` method. */
   readonly unsupported: boolean;
+  /** The host refused `history.unanswered` for lack of permission. */
+  readonly denied: boolean;
 }
 
 const EMPTY_SNAPSHOT: UnansweredBadgeSnapshot = Object.freeze({
@@ -152,6 +156,7 @@ const EMPTY_SNAPSHOT: UnansweredBadgeSnapshot = Object.freeze({
   workspaces: new Map<string, string>(),
   stale: false,
   unsupported: false,
+  denied: false,
 });
 
 export interface UnansweredBadgeCounts {
@@ -434,6 +439,17 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   /** The freshness stamp of the last answer this store accepted. */
   let lastAnswerAt = 0;
   let fullRefreshFailed = false;
+  let stopRetry: (() => void) | null = null;
+
+  /** While refused, the store listens to the shared low-frequency retry. */
+  function syncRetryListener(): void {
+    if (snapshot.denied && stopRetry === null && !stopped) {
+      stopRetry = subscribeAccessDeniedRetry(() => { if (!stopped) void refresh({ fresh: true }); });
+    } else if (!snapshot.denied && stopRetry !== null) {
+      stopRetry();
+      stopRetry = null;
+    }
+  }
 
   function emit(
     rows: readonly UnansweredQuestionRow[],
@@ -444,13 +460,16 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     unsupported: boolean,
     permissions: readonly PendingApprovalRow[] = snapshot.permissions,
     hasAnswer = snapshot.hasAnswer,
+    denied = snapshot.denied,
   ): void {
     if (rows === snapshot.rows && unchecked === snapshot.unchecked
       && permissions === snapshot.permissions
       && directoryPartial === snapshot.directoryPartial
       && workspaces === snapshot.workspaces
-      && stale === snapshot.stale && unsupported === snapshot.unsupported && hasAnswer === snapshot.hasAnswer) return;
-    snapshot = Object.freeze({ rows, permissions, unchecked, directoryPartial, workspaces, stale, unsupported, hasAnswer });
+      && stale === snapshot.stale && unsupported === snapshot.unsupported && hasAnswer === snapshot.hasAnswer
+      && denied === snapshot.denied) return;
+    snapshot = Object.freeze({ rows, permissions, unchecked, directoryPartial, workspaces, stale, unsupported, hasAnswer, denied });
+    syncRetryListener();
     for (const listener of [...listeners]) listener();
   }
 
@@ -466,7 +485,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   function resetForCatchUp(): void {
     scanActive = true;
     fullRefreshFailed = false;
-    emit([], [], false, snapshot.workspaces, false, snapshot.unsupported, [], false);
+    emit([], [], false, snapshot.workspaces, false, snapshot.unsupported, [], false, snapshot.denied);
   }
 
   function scheduleFreshScan(): void {
@@ -647,8 +666,23 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     let stale = false;
     let unsupported = snapshot.unsupported;
     let hasAnswer = snapshot.hasAnswer;
+    let denied = snapshot.denied;
     let refreshFailed = true;
+    if (answer.status === "rejected" && isAccessDeniedError(answer.reason)) {
+      // Refused for lack of permission: show nothing stale and stop the minute scan.
+      // A refresh, a visible page after reconnect or reopening the page asks again.
+      denied = true;
+      unsupported = false;
+      rows = [];
+      permissions = [];
+      unchecked = [];
+      directoryPartial = false;
+      stale = false;
+      hasAnswer = false;
+      clearTimer();
+    }
     if (answer.status === "fulfilled") {
+      denied = false;
       const result = answer.value as UnansweredQuestionsResult | null | undefined;
       if (result && Array.isArray(result.rows)) {
         const generatedAt = typeof result.generatedAt === "number" && Number.isFinite(result.generatedAt)
@@ -686,7 +720,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       stale = true;
     }
     fullRefreshFailed = refreshFailed;
-    emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported, permissions, hasAnswer);
+    emit(rows, unchecked, directoryPartial, workspaces, stale, unsupported, permissions, hasAnswer, denied);
   }
 
   async function runRecheck(agentIds: readonly string[], beforeEmit?: () => void, freshDirectory = false): Promise<void> {
@@ -709,8 +743,14 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
       beforeEmit?.();
       emit(rows, unchecked, snapshot.directoryPartial, snapshot.workspaces,
         fullRefreshFailed || snapshot.directoryPartial || unchecked.length > 0, snapshot.unsupported);
-    } catch {
+    } catch (error) {
       if (stopped) return;
+      if (isAccessDeniedError(error)) {
+        clearTimer();
+        beforeEmit?.();
+        emit([], [], false, snapshot.workspaces, false, false, [], false, true);
+        return;
+      }
       beforeEmit?.();
       emit(snapshot.rows, snapshot.unchecked, snapshot.directoryPartial, snapshot.workspaces, true, snapshot.unsupported);
     }
@@ -728,6 +768,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
         queuedFresh = false;
         if (!stopped && scanning()) void refresh(nextFresh ? { fresh: true } : undefined);
       }
+      if (!stopped && scanning() && !snapshot.denied) arm();
     });
     inFlight = run;
     recheckInFlight = recheck;
@@ -790,7 +831,7 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
   }
 
   function arm(): void {
-    if (timer !== null || !started || stopped || !scanning()) return;
+    if (timer !== null || !started || stopped || !scanning() || snapshot.denied) return;
     timer = timers.set(() => {
       timer = null;
       if (stopped) return;
@@ -916,6 +957,8 @@ export function createUnansweredBadgeStore(options: UnansweredBadgeStoreOptions)
     started = false;
     demand = 0;
     scanActive = false;
+    stopRetry?.();
+    stopRetry = null;
     clearTimer();
     if (turnEndTimer !== null) {
       timers.clear(turnEndTimer);

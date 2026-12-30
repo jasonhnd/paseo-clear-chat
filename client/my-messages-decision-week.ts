@@ -28,6 +28,7 @@ export interface DecisionWeekLoad {
   failedDays: readonly string[];
   unknownDays: readonly string[];
   unavailable: boolean;
+  denied: boolean;
   complete: boolean;
 }
 
@@ -52,7 +53,12 @@ export async function loadDecisionWeek(
   const failedDays: string[] = [];
   const unknownDays: string[] = [];
   let unavailable = false;
+  let denied = false;
   for (const { day, state } of answers) {
+    if (state.status === "denied") {
+      denied = true;
+      continue;
+    }
     if (state.status === "unsupported") {
       unavailable = true;
       continue;
@@ -73,6 +79,7 @@ export async function loadDecisionWeek(
     failedDays,
     unknownDays,
     unavailable,
-    complete: !unavailable && failedDays.length === 0 && unknownDays.length === 0,
+    denied,
+    complete: !denied && !unavailable && failedDays.length === 0 && unknownDays.length === 0,
   };
 }

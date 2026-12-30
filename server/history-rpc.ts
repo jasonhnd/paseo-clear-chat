@@ -6,6 +6,7 @@ import { historyDayRpc, historyDaysRpc } from "../shared/history-rpc";
 import { previousDayKey } from "../shared/local-day";
 import {
   HistoryArchive,
+  archiveHumanRecords,
   rowsOnDay,
   utcMonthOf,
   type ArchiveFileHooks,
@@ -126,8 +127,11 @@ export function registerHistoryHandlers(
       const presentSessions = new Set(authoritative);
       // One pass over the merged records answers both the day cells and the month ranking:
       // each message's local day is converted once and its month comes from that day key.
+      // Records the archive kept before compaction summaries were recognized are left out
+      // here too, so the counts, the ranking and the day rows share one definition.
+      const kept = archiveHumanRecords(merged.messages);
       const counts = countDaysAndConversationMonths(
-        merged.messages,
+        kept,
         input.timeZone,
         new Map(conversations.map(conversation => [conversation.id, conversation.title ?? null])),
       );
@@ -154,7 +158,7 @@ export function registerHistoryHandlers(
         skippedDatabases: fast.skippedDatabases,
         directoryPartial,
         readMs: fast.readMs,
-        fromCache: merged.messages.reduce(
+        fromCache: kept.reduce(
           (count, record) => count + (presentSessions.has(record.sessionId) ? 0 : 1), 0,
         ),
         ...archiveFlags(merged),

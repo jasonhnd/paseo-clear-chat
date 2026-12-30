@@ -180,6 +180,25 @@ function sha256(path) {
 
 const T = Date.UTC(2026, 10, 20, 3, 0, 0); // 2026-11-20 12:00 in Asia/Tokyo
 
+test("a live system row still absorbs a compacted human copy as before", t => {
+  const f = createFixture(t);
+  const db = f.database().session("s1");
+  db.add({ at: T, text: "[System: notice]", active: 1, compacted: 0 });
+  db.add({ at: T, text: "the person's old words", active: 0, compacted: 1 });
+  assert.equal(total(readDays(f, [conversation("agent-a", "s1")])), 0);
+});
+
+test("a live compaction summary with no words does not hide the compacted human copy", t => {
+  const f = createFixture(t);
+  const db = f.database().session("s1");
+  db.add({ at: T, text: "[CONTEXT COMPACTION — REFERENCE ONLY] summary", active: 1, compacted: 0 });
+  db.add({ at: T, text: "the person's old words", active: 0, compacted: 1 });
+  assert.equal(total(readDays(f, [conversation("agent-a", "s1")])), 1);
+  const detail = readDay(f, [conversation("agent-a", "s1")], "2026-11-20");
+  assert.deepEqual(detail.rows.map(row => row.text), ["the person's old words"],
+    "the person's message appears once and is not hidden by the summary row");
+});
+
 test("a live row absorbs a compacted copy at the same timestamp even when the text differs", t => {
   const f = createFixture(t);
   const db = f.database().session("s1");

@@ -13,6 +13,7 @@ import { dropRejectedProjectlessAgents } from "./projectless-report-cache";
 import type { HistoryConversation } from "./history-reader";
 import type { ProjectlessReportAgent } from "../shared/projectless-report";
 import { readWorkspaceRoots, workspaceProjectRoot, canonicalProjectPath, type WorkspaceRoots } from "./workspace-roots";
+import { countTimelinePageRows, newTimelineRowBudget, timelineBudgetLeft } from "../shared/timeline-page-rows";
 
 /**
  * Reads the last day or two of conversations and records what the person decided.
@@ -160,7 +161,9 @@ export async function readTurns(
   let oldest = Number.POSITIVE_INFINITY;
   let readFrom = from;
   let complete = false;
-  for (let page = 0; page < maxPages; page += 1) {
+  const rowBudget = newTimelineRowBudget();
+  for (let page = 0; ; page += 1) {
+    if (!timelineBudgetLeft(rowBudget, maxPages, page)) break;
     if (deadline !== undefined && Date.now() >= deadline) break;
     // The cursor this page is fetched with; resuming from it re-reads this page next time.
     const pageCursor = cursor;
@@ -188,6 +191,7 @@ export async function readTurns(
       stale = true;
       break;
     }
+    countTimelinePageRows(rowBudget, result);
     if (page === 0 && result.hasNewer) reachedTail = false;
     for (const entry of result.entries) {
       const { turnId } = entry;

@@ -4,7 +4,12 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { localDateKey } from "../shared/local-day";
-import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
+import {
+  classifyUserMessage,
+  compactionHumanText,
+  isEmptyMessageText,
+  isCompactionCarrier,
+} from "../shared/user-message-kind";
 import type { HistoryDayResult, HistoryDaysResult } from "../shared/history-rpc";
 
 /**
@@ -696,6 +701,10 @@ function* readDatabase(
       if (scope && zoneDayKey(at, timeZone) !== scope.day) continue;
       const text = flattenContent(raw.content);
       if (!text) continue;
+      // A compaction summary that carries no human words is dropped before grouping so it
+      // cannot count as a live row and hide the person's own row at this instant. Every
+      // other row groups exactly as before, so nothing else changes the dedupe outcome.
+      if (isCompactionCarrier(text) && compactionHumanText(text) === null) continue;
       const key = `${raw.sessionId}\u0000${raw.timestamp}`;
       let group = groups.get(key);
       if (!group) {

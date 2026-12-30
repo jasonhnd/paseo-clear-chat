@@ -14,6 +14,7 @@ import {
   type DecisionExclusionTable,
 } from "../shared/decision-exclusions";
 import { zoneDayKey, type HistoryMessageRow } from "./history-reader";
+import { classifyUserMessage, isEmptyMessageText, isCompactionCarrier } from "../shared/user-message-kind";
 
 /**
  * The plugin's own archive of the person's messages.
@@ -109,6 +110,57 @@ export interface ArchivedMessage {
   at: number;
   /** Absent on a count-only record written after its month file reached the size cap. */
   text?: string;
+}
+
+/**
+ * The words a stored record carries for the person, or null when it holds none. Only a
+ * record that opens with a Hermes compaction carrier is unpacked and judged; every other
+ * record was already classified before it was stored (an inserted message keeps its body
+ * with the wrapper removed, which may itself open with a machine prefix) and passes
+ * through unchanged. Nothing is written back: the stored file stays as it was written.
+ */
+export function archivedRecordHumanText(record: Pick<ArchivedMessage, "text">): string | null {
+  if (typeof record.text !== "string") return null;
+  if (!isCompactionCarrier(record.text)) return record.text;
+  const classified = classifyUserMessage(record.text);
+  return classified.kind === "human" && !isEmptyMessageText(classified.text) ? classified.text : null;
+}
+
+/**
+ * The records a reader shows and counts, in one pass independent of record order.
+ *
+ * A record stored as the person typed it is always kept, one per stored record, so the same
+ * words sent twice in the same millisecond stay two messages. A row kept as a whole merged
+ * compaction row yields the words the person typed inside it, and that derived row is
+ * shown only when no record at the same session and instant already holds those same words
+ * as typed. Rows that carry no human words drop out. Count-only records pass through.
+ * Nothing is written back: the stored file stays exactly as it was written.
+ */
+export function archiveHumanRecords(records: readonly ArchivedMessage[]): ArchivedMessage[] {
+  const typed = new Set<string>();
+  for (const record of records) {
+    if (typeof record.text !== "string") continue;
+    const text = archivedRecordHumanText(record);
+    if (text !== null && text === record.text) {
+      typed.add(`${record.sessionId}\u0000${record.at}\u0000${text}`);
+    }
+  }
+  const kept: ArchivedMessage[] = [];
+  for (const record of records) {
+    if (typeof record.text !== "string") {
+      kept.push(record);
+      continue;
+    }
+    const text = archivedRecordHumanText(record);
+    if (text === null) continue;
+    if (text !== record.text) {
+      if (typed.has(`${record.sessionId}\u0000${record.at}\u0000${text}`)) continue;
+      kept.push({ ...record, text });
+    } else {
+      kept.push(record);
+    }
+  }
+  return kept;
 }
 
 /** Injection points for tests that need a read to fail (EACCES, EMFILE, ...). */
@@ -370,7 +422,7 @@ export class HistoryArchive {
       const store = await this.readStore(
         directory, { repair: false, corruptIsError: true }, months ? new Set(months) : undefined,
       );
-      const messages = [...store.records.values()];
+      const messages = archiveHumanRecords([...store.records.values()]);
       // A failed shard must not take the readable shards' text with it: the caller keeps these
       // records and only reports that the answer may be incomplete.
       return {
@@ -415,6 +467,7 @@ export class HistoryArchive {
           continue;
         }
         let defective = false;
+        const kept: ArchivedMessage[] = [];
         for (const record of (parsed as { messages: unknown[] }).messages) {
           if (!isArchivedMessage(record)) {
             if (!defective) {
@@ -428,8 +481,9 @@ export class HistoryArchive {
             countOnly.add(month);
             continue;
           }
-          visit(record);
+          kept.push(record);
         }
+        for (const record of archiveHumanRecords(kept)) visit(record);
       }
       result.failedMonths = [...failed].sort();
       result.countOnlyMonths = [...countOnly].sort();

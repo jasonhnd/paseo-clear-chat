@@ -10,6 +10,7 @@ import { composerQueueAgent, getOptionSessionAt, latestAssistantReplyAt, useAnsw
 import { messages } from "../messages";
 import { useEnhancerPreferences } from "../preferences";
 import { dismissAnswerReceipt, formatReceiptTime, useAnswerReceipt, type AnswerReceipt } from "../answer-receipt";
+import { useAnyAccessDenied } from "../access-denied-state";
 import { answerOutcomeCopy } from "../answer-outcome-copy";
 import { buildThemeTokens } from "./theme-tokens";
 import { OptionCard } from "./option-card";
@@ -49,6 +50,7 @@ function AnswerReceiptPanel({ agentId, at, receipt, tokens, close }: {
     dismissAnswerReceipt(agentId, at);
     close();
   };
+  const accessDenied = useAnyAccessDenied();
   const outcomeCopy = receipt.outcome ? answerOutcomeCopy(receipt.outcome) : null;
   const label = outcomeCopy ? t(outcomeCopy[0], outcomeCopy[1]) : receipt.phase === "picked-up"
     ? t("answerCard.receiptPickedUp", { time: formatReceiptTime(receipt.pickedUpAt ?? at) })
@@ -59,7 +61,8 @@ function AnswerReceiptPanel({ agentId, at, receipt, tokens, close }: {
   return <View testID="option-receipt" style={{ paddingHorizontal: 12, paddingVertical: 10, gap: 6 }}>
     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
       <Text testID="option-receipt-status" accessibilityLiveRegion="polite" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(13), flexShrink: 1 }}>{label}</Text>
-      <Pressable testID="option-receipt-close" accessibilityRole="button" accessibilityLabel={t("answerCard.receiptDismiss")} onPress={dismiss} style={{ marginLeft: "auto", minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
+      {accessDenied && !receipt.outcome ? <Text testID="option-receipt-access-denied" style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) }}>{t("accessDenied.short")}</Text> : null}
+    <Pressable testID="option-receipt-close" accessibilityRole="button" accessibilityLabel={t("answerCard.receiptDismiss")} onPress={dismiss} style={{ marginLeft: "auto", minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
         <Text style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(18) }}>×</Text>
       </Pressable>
     </View>

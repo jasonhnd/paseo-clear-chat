@@ -1,7 +1,9 @@
 import type { UnansweredConversation, UnansweredQuestionRow, UnansweredQuestionsInput } from "../shared/unanswered-questions";
+import { isAccessDeniedError } from "../shared/access-denied";
 import { mergePendingApprovals, type PendingApprovalRow } from "../shared/pending-approvals";
 import type { HistoryUnansweredState } from "./history-source";
 import { currentTimers } from "./my-messages-clock";
+import { subscribeAccessDeniedRetry } from "./access-denied-state";
 import {
   activeUnansweredBadgeStore,
   holdConfirmedSend,
@@ -35,7 +37,7 @@ import { subscribeAnswerConfirmed } from "./option-session";
 export const UNANSWERED_REFRESH_MS = 60_000;
 
 export interface UnansweredSnapshot {
-  status: "reading" | "ready" | "error" | "unsupported";
+  status: "reading" | "ready" | "error" | "unsupported" | "denied";
   rows: readonly UnansweredQuestionRow[];
   permissions?: readonly PendingApprovalRow[];
   unchecked: readonly UnansweredConversation[];
@@ -50,6 +52,9 @@ export function emptyUnansweredSnapshot(): UnansweredSnapshot {
 
 /** The block's shape from the shared badge store's snapshot. */
 function fromBadgeSnapshot(snapshot: UnansweredBadgeSnapshot): UnansweredSnapshot {
+  if (snapshot.denied) {
+    return { status: "denied", rows: [], unchecked: [], directoryPartial: false, stale: false };
+  }
   if (snapshot.unsupported && snapshot.permissions.length === 0 && !snapshot.directoryPartial) {
     return { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
   }
@@ -149,6 +154,15 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       let inFlight: Promise<void> | undefined;
       let pollQueued = false;
       let freshQueued = false;
+      let stopRetry: (() => void) | null = null;
+      const syncRetry = (denied: boolean): void => {
+        if (denied && stopRetry === null && !session.stopped) {
+          stopRetry = subscribeAccessDeniedRetry(() => { if (!session.stopped) void run(true); });
+        } else if (!denied && stopRetry !== null) {
+          stopRetry();
+          stopRetry = null;
+        }
+      };
       let settleReady: () => void = () => {};
       const ready = new Promise<void>(resolve => { settleReady = resolve; });
 
@@ -205,13 +219,21 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
             };
             lastReady = next;
             if (answer.snapshot.generatedAt !== undefined) lastAnswerAt = answer.snapshot.generatedAt;
+          } else if (answer.status === "denied") {
+            lastReady = null;
+            next = { status: "denied", rows: [], unchecked: [], directoryPartial: false, stale: false };
           } else if (answer.status === "unsupported") {
             next = { status: "unsupported", rows: [], unchecked: [], directoryPartial: false, stale: false };
           } else {
             next = { status: "error", rows: [], unchecked: [], directoryPartial: false, stale: false };
           }
-        } catch {
-          next = { status: "error", rows: [], unchecked: [], directoryPartial: false, stale: false };
+        } catch (error) {
+          if (isAccessDeniedError(error)) {
+            lastReady = null;
+            next = { status: "denied", rows: [], unchecked: [], directoryPartial: false, stale: false };
+          } else {
+            next = { status: "error", rows: [], unchecked: [], directoryPartial: false, stale: false };
+          }
         }
         if (session.stopped) return;
         releaseHold?.();
@@ -223,7 +245,10 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
         } else {
           input.publish(next);
         }
-        if (!recheckAgentIds) schedule(Date.now() - startedAt);
+        // A refused caller does not retry every minute: the shared low-frequency retry,
+        // a refresh or a reopened page asks again.
+        syncRetry(next.status === "denied");
+        if (!recheckAgentIds && next.status !== "denied") schedule(Date.now() - startedAt);
       };
 
       const run = (fresh = false, recheckAgentIds?: string[], releaseHold?: () => void): Promise<void> => {
@@ -290,6 +315,8 @@ export function createMyMessagesUnansweredFeed(request: Request | null) {
       const stopConfirmed = subscribeAnswerConfirmed(recheckConfirmed);
       session.cleanup = () => {
         stopConfirmed();
+        stopRetry?.();
+        stopRetry = null;
         for (const release of [...heldReleases]) release();
         heldReleases.clear();
       };

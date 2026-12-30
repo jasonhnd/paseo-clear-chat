@@ -19,6 +19,8 @@ import { QUEUE_RECEIPT_MS, queueRowsWithVerifiedReplyText, readQueueReply, type 
 import { markAnswerQueueScreenMounted, markAnswerQueueScreenUnmounted } from "../answer-queue-presence";
 import { publishCardContexts } from "../answer-context";
 import { AnswerNotDispatchedError } from "../answer-send-error";
+import { isAccessDeniedError } from "../../shared/access-denied";
+import { subscribeAccessDeniedRetry, useAccessDeniedReconnect } from "../access-denied-state";
 import { formatWaitText } from "../answer-wait";
 import { canQueueAnswer, checkAnswerQueueSupport, useAnswerQueueSupport } from "../host-answer-queue";
 import { messages } from "../messages";
@@ -92,7 +94,7 @@ function parentTitleOf(row: UnansweredQuestionRow, t: Translate): string | null 
 type AdvanceReason = "sent" | "changed" | "dismissed" | "skipped";
 type QueueList = {
   rows: UnansweredQuestionRow[];
-  status: "loading" | "ready" | "partial" | "error";
+  status: "loading" | "ready" | "partial" | "error" | "denied";
   /** Conversations the last scan could not read, with the workspace the listing gave them. */
   unchecked: UnansweredConversation[];
   /** The directory listing itself was short; a scoped recheck cannot prove it complete. */
@@ -272,6 +274,7 @@ export function answerQueueBudget(windowHeight: number, compact: boolean, rowCou
 export function AnswerQueueScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
   const { t } = useTranslation(messages);
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();
+  useAccessDeniedReconnect(host.id);
   const { agents } = usePaseo();
   const requestRpc = useRpc(historyUnansweredRpc);
   // Project-less agents (Paseo 0.22) are only on the app connection; attach their report to
@@ -489,8 +492,12 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         return { rows: merged.rows, status: merged.stale ? "partial" : "ready",
           unchecked: [...merged.unchecked], directoryPartial: merged.directoryPartial };
       });
-    } catch {
-      if (scanToken.current === token) setList(previous => ({ ...previous, status: "error" }));
+    } catch (error) {
+      if (scanToken.current === token) {
+        setList(previous => isAccessDeniedError(error)
+          ? { ...previous, status: "denied", unchecked: [], directoryPartial: false }
+          : { ...previous, status: "error" });
+      }
     } finally {
       if (scanToken.current === token) {
         scanToken.current = null;
@@ -520,8 +527,12 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         const merged = mergeQueueRecheck(previous.rows, previous.unchecked, { ...result, rows: queueRowsWithVerifiedReplyText(result.rows) }, ids);
         return { ...previous, rows: merged.rows, unchecked: merged.unchecked };
       });
-    } catch {
-      setCoverageFailed(true);
+    } catch (error) {
+      if (isAccessDeniedError(error)) {
+        setList(previous => ({ ...previous, status: "denied", unchecked: [], directoryPartial: false }));
+      } else {
+        setCoverageFailed(true);
+      }
     } finally {
       setRecheckingCoverage(false);
     }
@@ -534,17 +545,26 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   // from the last good answer on an incomplete scan is never announced twice.
   React.useEffect(() => {
     const keys = list.rows.map(rowKey);
-    setFreshness(current => observeQueueScan(current, keys, list.status));
+    setFreshness(current => observeQueueScan(current, keys, list.status === "denied" ? "error" : list.status));
   }, [list]);
   // A visible queue asks again every minute. A hidden page stops the clock and scans once
   // when it comes back instead of waiting for the next minute. The open scan above already
   // ran, so this effect only starts the clock.
+  const queueDenied = list.status === "denied";
   React.useEffect(() => {
     let timer: ReturnType<typeof setInterval> | null = null;
     let visible = documentIsVisible();
     const stop = () => { if (timer !== null) { clearInterval(timer); timer = null; } };
-    const start = () => { stop(); timer = setInterval(() => { void refresh(true); }, QUEUE_SCAN_INTERVAL_MS); };
+    const start = () => {
+      stop();
+      // A refused caller does not poll every minute; becoming visible asks once again.
+      if (queueDenied) return;
+      timer = setInterval(() => { void refresh(true); }, QUEUE_SCAN_INTERVAL_MS);
+    };
     if (visible) start();
+    // A refused caller also listens to the shared low-frequency retry and the reconnect
+    // trigger, so the queue recovers without reopening the screen.
+    const stopRetry = queueDenied ? subscribeAccessDeniedRetry(() => { void refresh(true); }) : () => {};
     const unsubscribe = subscribeDocumentVisibility(() => {
       const next = documentIsVisible();
       if (next === visible) return;
@@ -552,8 +572,8 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       if (visible) { void refresh(true); start(); }
       else stop();
     });
-    return () => { stop(); unsubscribe(); };
-  }, [refresh]);
+    return () => { stop(); unsubscribe(); stopRetry(); };
+  }, [refresh, queueDenied]);
   React.useEffect(() => {
     const node = root.current;
     if (node && isVisibleFocusSurface(node) && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true });
@@ -1009,9 +1029,9 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     <View testID="answer-queue-column" onLayout={event => reportMeasured({ columnPx: event.nativeEvent.layout.height })} style={{ flex: 1, minHeight: 0, width: "100%", maxWidth: 680, padding: layout.compact ? 8 : 20, gap: 8 }}>
       <View testID="answer-queue-chrome" style={{ flexShrink: 0, gap: 8 }} onLayout={event => reportMeasured({ chromePx: event.nativeEvent.layout.height })}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
-        <Pressable testID="answer-queue-list-toggle" accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={touch}>
+        {queueDenied ? null : <Pressable testID="answer-queue-list-toggle" accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={touch}>
           <Text style={body}>{t(expanded ? "answerQueue.hideList" : "answerQueue.showList", { count: rows.length })}</Text>
-        </Pressable>
+        </Pressable>}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           {wideConversation ? <Pressable testID="answer-queue-conversation-toggle" accessibilityRole="button"
             accessibilityState={{ expanded: conversationOpen }} onPress={() => setConversationOpen(value => !value)} style={touch}>
@@ -1053,6 +1073,9 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         {list.status === "error" || list.status === "partial" ? <Text accessibilityRole="alert" style={muted}>
           {t(list.status === "error" ? "answerQueue.listError" : "answerQueue.listPartial")}
         </Text> : null}
+        {list.status === "denied" && active ? <Text testID="answer-queue-access-denied" accessibilityRole="alert" style={muted}>
+          {t("accessDenied.full")}
+        </Text> : null}
         {changedTitle !== null ? <Text testID="answer-queue-changed" accessibilityLiveRegion="polite" style={muted}>
           {t("answerQueue.changed", { title: changedTitle })}
         </Text> : null}
@@ -1077,6 +1100,9 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         focusOptionsOnOpen={!selection?.keepListFocus}
         missingFromScan={activeMissingFromScan} />
         : list.status === "loading" || refreshing ? <Text accessibilityLiveRegion="polite" style={muted}>{t("answerQueue.loading")}</Text>
+        : list.status === "denied" && !active ? <Text testID="answer-queue-access-denied" accessibilityRole="alert" style={muted}>
+          {t("accessDenied.full")}
+        </Text>
         : !next && skipped.length ? <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
           <Text testID="answer-queue-skipped" accessibilityLiveRegion="polite" style={body}>
             {skipped.length === 1 ? t("answerQueue.oneSkipped") : t("answerQueue.allSkipped", { count: skipped.length })}

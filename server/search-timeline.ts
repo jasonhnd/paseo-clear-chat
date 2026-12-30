@@ -1,5 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { classifyUserMessage, isEmptyMessageText } from "../shared/user-message-kind";
+import { countTimelinePageRows, newTimelineRowBudget, timelineBudgetLeft, type TimelineRowBudget } from "../shared/timeline-page-rows";
 import type { HistoryConversation } from "./history-reader";
 
 /**
@@ -119,6 +120,12 @@ interface Loaded {
   authoritative: boolean;
 }
 
+interface ConversationLoad {
+  loaded: Loaded;
+  /** Continues reading older pages with the rest of the search budget, when one is allowed. */
+  extend: (() => Promise<Loaded>) | null;
+}
+
 interface PageRead {
   page: Page | null;
   /** The host rejected the cursor because its timeline epoch changed. */
@@ -126,7 +133,7 @@ interface PageRead {
 }
 
 const cache = new Map<string, CacheEntry>();
-const inflight = new Map<string, Promise<Loaded>>();
+const inflight = new Map<string, Promise<ConversationLoad>>();
 let useTick = 0;
 let cachedMessages = 0;
 
@@ -328,6 +335,8 @@ async function readFull(
   maxPages: number,
   deadline: number,
   now: () => number,
+  rowBudget: TimelineRowBudget,
+  pageOnly: boolean,
 ): Promise<{
   messages: TimelineSearchMessage[];
   userInstants: number[];
@@ -335,6 +344,7 @@ async function readFull(
   complete: boolean;
   pages: number;
   staleCursor: boolean;
+  error: boolean;
 }> {
   let messages = pageMessages(agentId, tail);
   let userInstants = pageUserInstants(tail);
@@ -342,13 +352,19 @@ async function readFull(
   let complete = !tail.hasOlder;
   let pages = 1;
   let staleCursor = false;
-  while (!complete && cursor && pages < maxPages && now() < deadline) {
+  let error = false;
+  const allowed = (): boolean => (pageOnly
+    ? pages < maxPages
+    : timelineBudgetLeft(rowBudget, maxPages, pages));
+  while (!complete && cursor && allowed() && now() < deadline) {
     const read = await readPage(timeline, cursor);
     if (!read.page) {
       if (read.staleCursor) staleCursor = true;
+      else error = true;
       break;
     }
     const page = read.page;
+    countTimelinePageRows(rowBudget, page);
     pages += 1;
     messages = mergeMessages(messages, pageMessages(agentId, page));
     userInstants = mergeInstants(userInstants, pageUserInstants(page));
@@ -363,6 +379,7 @@ async function readFull(
     complete,
     pages,
     staleCursor,
+    error,
   };
 }
 
@@ -378,6 +395,7 @@ async function readAppend(
   agentId: string,
   now: () => number,
   deadline: number,
+  rowBudget: TimelineRowBudget,
 ): Promise<{ messages: TimelineSearchMessage[]; userInstants: number[]; fingerprint: Fingerprint } | null> {
   const collected: TimelineSearchMessage[] = [];
   const collectedInstants: number[] = [];
@@ -400,6 +418,7 @@ async function readAppend(
     if (!page.hasOlder || !page.startCursor) break;
     const read = await readPage(timeline, page.startCursor);
     if (!read.page) return null;
+    countTimelinePageRows(rowBudget, read.page);
     page = read.page;
     pages += 1;
   }
@@ -410,15 +429,20 @@ async function extendOlder(
   timeline: Timeline,
   agentId: string,
   entry: Pick<CacheEntry, "messages" | "userInstants" | "olderCursor" | "complete">,
-  pagesLeft: number,
+  maxPages: number,
+  pagesUsed: number,
   deadline: number,
   now: () => number,
+  rowBudget: TimelineRowBudget,
+  pageOnly: boolean,
 ): Promise<{
   messages: TimelineSearchMessage[];
   userInstants: number[];
   olderCursor: Cursor | null;
   complete: boolean;
   staleCursor: boolean;
+  error: boolean;
+  pages: number;
 }> {
   let messages = entry.messages;
   let userInstants = entry.userInstants;
@@ -426,13 +450,19 @@ async function extendOlder(
   let complete = entry.complete;
   let pages = 0;
   let staleCursor = false;
-  while (!complete && cursor && pages < pagesLeft && now() < deadline) {
+  let error = false;
+  const allowed = (): boolean => (pageOnly
+    ? pagesUsed + pages < maxPages
+    : timelineBudgetLeft(rowBudget, maxPages, pagesUsed + pages));
+  while (!complete && cursor && allowed() && now() < deadline) {
     const read = await readPage(timeline, cursor);
     if (!read.page) {
       if (read.staleCursor) staleCursor = true;
+      else error = true;
       break;
     }
     const page = read.page;
+    countTimelinePageRows(rowBudget, page);
     pages += 1;
     messages = mergeMessages(messages, pageMessages(agentId, page));
     userInstants = mergeInstants(userInstants, pageUserInstants(page));
@@ -446,6 +476,8 @@ async function extendOlder(
     olderCursor: complete || staleCursor ? null : cursor,
     complete,
     staleCursor,
+    error,
+    pages,
   };
 }
 
@@ -454,7 +486,7 @@ async function loadConversation(
   conversation: HistoryConversation,
   options: TimelineSearchOptions,
   deadline: number,
-): Promise<Loaded> {
+): Promise<ConversationLoad> {
   const now = options.now ?? Date.now;
   const maxPages = options.maxPages ?? SEARCH_TIMELINE_PAGES;
   const useCache = options.cache !== false;
@@ -464,15 +496,17 @@ async function loadConversation(
   try {
     timeline = agents.ref(conversation.id).timeline;
   } catch {
-    return { messages: [], userInstants: [], partial: true, authoritative: false };
+    return { loaded: { messages: [], userInstants: [], partial: true, authoritative: false }, extend: null };
   }
   const tailRead = await readPage(timeline);
   if (!tailRead.page) {
     // The latest page could not be read: do not return a cache that may have outlived a
     // rewind. The conversation is named as partial instead.
-    return { messages: [], userInstants: [], partial: true, authoritative: false };
+    return { loaded: { messages: [], userInstants: [], partial: true, authoritative: false }, extend: null };
   }
   const tail = tailRead.page;
+  const rowBudget = newTimelineRowBudget();
+  countTimelinePageRows(rowBudget, tail);
   const cached = useCache ? cacheGet(conversation.id) : undefined;
   let messages: TimelineSearchMessage[];
   let userInstants: number[];
@@ -481,21 +515,30 @@ async function loadConversation(
   let fingerprint = pageFingerprint(tail);
   let pagesUsed = 1;
   let cacheable = true;
+  // A page failure or a rejected cursor ends this conversation's read for the search; only a
+  // walk cut short by its own page budget may be continued once every conversation had a turn.
+  let stoppedByError = false;
 
   // A cursor rejected as stale belongs to an earlier timeline epoch. Drop the entry and
   // read the conversation again from its latest page instead of reporting it partial
   // forever. A second stale answer from a fresh tail is a host failure, not a cache state;
   // it is returned as partial without being cached.
-  const rereadFromTail = async (): Promise<boolean> => {
+  const rereadFromTail = async (pageOnly: boolean): Promise<boolean> => {
     const read = await readPage(timeline);
-    if (!read.page) return false;
-    const full = await readFull(timeline, read.page, conversation.id, maxPages, deadline, now);
+    if (!read.page) {
+      stoppedByError = true;
+      return false;
+    }
+    rowBudget.rows = 0;
+    countTimelinePageRows(rowBudget, read.page);
+    const full = await readFull(timeline, read.page, conversation.id, maxPages, deadline, now, rowBudget, pageOnly);
     fingerprint = pageFingerprint(read.page);
     messages = full.messages;
     userInstants = full.userInstants;
     olderCursor = full.olderCursor;
     complete = full.complete;
     pagesUsed = full.pages;
+    stoppedByError = full.staleCursor || full.error;
     if (full.staleCursor) {
       cacheable = false;
       return false;
@@ -509,7 +552,7 @@ async function loadConversation(
     olderCursor = cached.olderCursor;
     complete = cached.complete;
   } else if (cached && !epochChanged(fingerprint, cached.fingerprint)) {
-    const appended = await readAppend(timeline, tail, cached, conversation.id, now, deadline);
+    const appended = await readAppend(timeline, tail, cached, conversation.id, now, deadline, rowBudget);
     if (appended) {
       messages = appended.messages;
       userInstants = appended.userInstants;
@@ -519,42 +562,47 @@ async function loadConversation(
       pagesUsed += APPEND_PAGES;
     } else {
       // The cached newest turn is gone (rewind/retraction/rewrite): start over.
-      const full = await readFull(timeline, tail, conversation.id, maxPages, deadline, now);
+      rowBudget.rows = tail.entries.length;
+      const full = await readFull(timeline, tail, conversation.id, maxPages, deadline, now, rowBudget, true);
       messages = full.messages;
       userInstants = full.userInstants;
       olderCursor = full.olderCursor;
       complete = full.complete;
       pagesUsed = full.pages;
+      stoppedByError = full.staleCursor || full.error;
       if (full.staleCursor) {
         cache.delete(conversation.id);
-        if (!(await rereadFromTail())) cacheable = false;
+        if (!(await rereadFromTail(true))) cacheable = false;
       }
     }
   } else {
     // No entry, or the host rebuilt the timeline under a new epoch: read it whole.
-    const full = await readFull(timeline, tail, conversation.id, maxPages, deadline, now);
+    const full = await readFull(timeline, tail, conversation.id, maxPages, deadline, now, rowBudget, true);
     messages = full.messages;
     userInstants = full.userInstants;
     olderCursor = full.olderCursor;
     complete = full.complete;
     pagesUsed = full.pages;
+    stoppedByError = full.staleCursor || full.error;
     if (full.staleCursor) {
       cache.delete(conversation.id);
-      if (!(await rereadFromTail())) cacheable = false;
+      if (!(await rereadFromTail(true))) cacheable = false;
     }
   }
   if (!complete && olderCursor && pagesUsed < maxPages && now() < deadline) {
     const extended = await extendOlder(
       timeline, conversation.id, { messages, userInstants, olderCursor, complete },
-      maxPages - pagesUsed, deadline, now,
+      maxPages, pagesUsed, deadline, now, rowBudget, true,
     );
     messages = extended.messages;
     userInstants = extended.userInstants;
     olderCursor = extended.olderCursor;
     complete = extended.complete;
+    pagesUsed += extended.pages;
+    stoppedByError = extended.staleCursor || extended.error;
     if (extended.staleCursor) {
       cache.delete(conversation.id);
-      if (!(await rereadFromTail())) cacheable = false;
+      if (!(await rereadFromTail(true))) cacheable = false;
     }
   }
   if (useCache && cacheable) {
@@ -565,7 +613,42 @@ async function loadConversation(
       messageLimit,
     );
   }
-  return { messages, userInstants, partial: !complete, authoritative: true };
+  const loaded: Loaded = { messages, userInstants, partial: !complete, authoritative: true };
+  if (complete || !olderCursor || stoppedByError || !timelineBudgetLeft(rowBudget, maxPages, pagesUsed)) {
+    return { loaded, extend: null };
+  }
+  let extendPromise: Promise<Loaded> | null = null;
+  const extend = (): Promise<Loaded> => {
+    if (extendPromise) return extendPromise;
+    extendPromise = (async (): Promise<Loaded> => {
+      if (complete || !olderCursor) return { messages, userInstants, partial: !complete, authoritative: true };
+      const extended = await extendOlder(
+        timeline, conversation.id, { messages, userInstants, olderCursor, complete },
+        maxPages, pagesUsed, deadline, now, rowBudget, false,
+      );
+      messages = extended.messages;
+      userInstants = extended.userInstants;
+      olderCursor = extended.olderCursor;
+      complete = extended.complete;
+      pagesUsed += extended.pages;
+      stoppedByError = extended.staleCursor || extended.error;
+      if (extended.staleCursor) {
+        cache.delete(conversation.id);
+        if (!(await rereadFromTail(false))) cacheable = false;
+      }
+      if (useCache && cacheable) {
+        cachePut(
+          conversation.id,
+          { fingerprint, messages, userInstants, olderCursor, complete },
+          conversationLimit,
+          messageLimit,
+        );
+      }
+      return { messages, userInstants, partial: !complete, authoritative: true };
+    })();
+    return extendPromise;
+  };
+  return { loaded, extend };
 }
 
 export async function collectTimelineSearchMessages(
@@ -594,6 +677,7 @@ export async function collectTimelineSearchMessages(
     partialConversations.push({ agentId: conversation.id, title: conversation.title ?? null });
   };
 
+  const loads: Array<{ conversation: HistoryConversation; loaded: Loaded; extend: (() => Promise<Loaded>) | null }> = [];
   for (const conversation of ordered) {
     // Two searches started together share one timeline read for the same conversation.
     let pending = inflight.get(conversation.id);
@@ -602,10 +686,21 @@ export async function collectTimelineSearchMessages(
         .finally(() => inflight.delete(conversation.id));
       inflight.set(conversation.id, pending);
     }
-    const loaded = await pending;
-    messages.push(...loaded.messages);
-    for (const at of loaded.userInstants) userMessages.push({ agentId: conversation.id, at });
-    if (loaded.partial) markPartial(conversation);
+    const load = await pending;
+    loads.push({ conversation, loaded: load.loaded, extend: load.extend });
+  }
+  // Second pass: every conversation has now had its turn under the original page budget, so
+  // the time still left may extend conversations that budget cut short, within the row and
+  // page caps until the shared deadline. A walk stopped by a failure is never extended.
+  for (const item of loads) {
+    if (!item.extend) continue;
+    if (now() >= deadline) break;
+    item.loaded = await item.extend();
+  }
+  for (const item of loads) {
+    messages.push(...item.loaded.messages);
+    for (const at of item.loaded.userInstants) userMessages.push({ agentId: item.conversation.id, at });
+    if (item.loaded.partial) markPartial(item.conversation);
   }
   return { messages, userMessages, partial, partialConversations, unsupported: false };
 }

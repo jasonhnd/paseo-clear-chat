@@ -712,3 +712,24 @@ test("a running final turn still collects an earlier reply-less turn from the sa
   assert.equal(entry.context.asked, "Third");
   h.unmount(); h.dispose();
 });
+
+test("the asked line skips a compaction summary and keeps words carried in a merged row", () => {
+  const h = createToolHarness("ios", { agents: { a: { status: "idle" } } });
+  const contexts = h.load("client/answer-context.ts");
+  const END = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+  const publish = entries => {
+    const scan = contexts.buildTurnContextScan(entries, null);
+    contexts.publishCardContexts("a", scan.contexts, scan.latest);
+  };
+  publish([
+    { at: 10, type: "user_message", text: "[CONTEXT COMPACTION — REFERENCE ONLY] summary", turnId: "t1" },
+    { at: 11, type: "assistant_message", text: "Done.", turnId: "t1" },
+  ]);
+  assert.equal(contexts.latestTurnEntry("a")?.context.asked ?? null, null, "a standalone summary is not the asked line");
+  publish([
+    { at: 10, type: "user_message", text: `[CONTEXT COMPACTION — REFERENCE ONLY] s\n\n${END}\n\nthe real question`, turnId: "t2" },
+    { at: 11, type: "assistant_message", text: "Done.", turnId: "t2" },
+  ]);
+  assert.equal(contexts.latestTurnEntry("a")?.context.asked, "the real question");
+  h.unmount(); h.dispose();
+});
