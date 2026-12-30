@@ -3,6 +3,7 @@ import type {
   HistoryDayResult, HistoryDaysResult, HistoryDecision, HistoryDecisionBackfill,
 } from "../shared/history-rpc";
 import type { HistorySource } from "./history-source";
+import { isAccessDeniedError } from "../shared/access-denied";
 import { startOfNextLocalDay, localDateKey } from "../shared/local-day";
 import { DayKey, parseDayKey, type ConversationMonthCount, type MonthKey } from "./my-messages-calendar";
 import { currentTimers, nowMs } from "./my-messages-clock";
@@ -32,8 +33,8 @@ import {
  * previous today-only shape instead of drawing a calendar with no data.
  */
 
-export type CalendarDaysStatus = "reading" | "ready" | "error" | "unsupported";
-export type CalendarDetailStatus = "reading" | "ready" | "error";
+export type CalendarDaysStatus = "reading" | "ready" | "error" | "unsupported" | "denied";
+export type CalendarDetailStatus = "reading" | "ready" | "error" | "denied";
 
 export interface CalendarDetailSnapshot {
   day: DayKey;
@@ -122,7 +123,7 @@ export type CalendarConversationExtra = Readonly<Record<string, {
 }>>;
 
 export interface MyMessagesCalendarSnapshot {
-  mode: "calendar" | "fallback";
+  mode: "calendar" | "fallback" | "denied";
   daysStatus: CalendarDaysStatus;
   /** Local day key -> messages the fast path counted. */
   days: Readonly<Record<DayKey, number>>;
@@ -702,8 +703,13 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     let dayState;
     try {
       dayState = await session.history.day(day);
-    } catch {
-      dayState = { status: "error" as const };
+    } catch (error) {
+      dayState = isAccessDeniedError(error) ? { status: "denied" as const } : { status: "error" as const };
+    }
+    if (dayState.status === "denied") {
+      const deniedDetail: CalendarDetailSnapshot = { ...emptyDetail(day), status: "denied" };
+      if (isOpen()) commit(session, { detail: deniedDetail });
+      return deniedDetail;
     }
     if (dayState.status === "ready") {
       session.dayRpcSucceeded = true;
@@ -915,10 +921,23 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     let state;
     try {
       state = await session.history.days();
-    } catch {
-      state = { status: "error" as const };
+    } catch (error) {
+      state = isAccessDeniedError(error) ? { status: "denied" as const } : { status: "error" as const };
     }
     if (!isOpen()) return;
+    if (state.status === "denied") {
+      // The host refused the history RPC: the page explains why instead of drawing an
+      // empty calendar or silently falling back to the today-only page.
+      dayRecords.clear();
+      commit(session, {
+        mode: "denied", daysStatus: "denied", days: {}, decisionDays: {}, decisionsKnown: false,
+        decisionBackfill: null, decisionPartial: false, conversationMonths: {}, conversationMonthsKnown: false,
+        uncertainDays: {}, firstDay: null, lastDay: null, slowConversationIds: [],
+        detail: { ...emptyDetail(session.snapshot.selectedDay), status: "denied" },
+        notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
+      });
+      return;
+    }
     if (state.status === "unsupported") {
       // The host has no history RPC at all: keep the previous today-only page.
       dayRecords.clear();

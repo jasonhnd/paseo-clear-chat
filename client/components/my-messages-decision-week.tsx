@@ -72,6 +72,7 @@ export function MyMessagesDecisionWeek({
   );
   const loading = load === null;
   const unavailable = load?.unavailable === true;
+  const denied = load?.denied === true;
   const unknown = load !== null && load.unknownDays.length > 0;
   const partial = load !== null && load.failedDays.length > 0;
   const range = formatWeekRange(locale, weekDaysOf(weekStart));
@@ -79,8 +80,8 @@ export function MyMessagesDecisionWeek({
     && (load?.days ?? []).some(day => day.day >= backfill.fromDay && day.day <= backfill.pendingThroughDay!);
   // An unknown day and a day the sweep still covers are not an empty week: the panel says
   // what it does not know instead of calling the week settled.
-  const empty = !loading && !unavailable && !unknown && !partial && count === 0 && !backfillPending;
-  const copyDisabled = loading || unavailable || count === 0;
+  const empty = !loading && !denied && !unavailable && !unknown && !partial && count === 0 && !backfillPending;
+  const copyDisabled = loading || denied || unavailable || count === 0;
 
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
@@ -197,7 +198,7 @@ export function MyMessagesDecisionWeek({
           <Text style={body}>›</Text>
         </Pressable>
       </View>
-      <Text testID="my-messages-week-count" style={body}>{t("myMessages.decisions.weekCount", { count })}</Text>
+      {denied ? null : <Text testID="my-messages-week-count" style={body}>{t("myMessages.decisions.weekCount", { count })}</Text>}
       {count > 0 ? (
         <View
           testID="my-messages-week-project-chips"
@@ -234,7 +235,10 @@ export function MyMessagesDecisionWeek({
       {loading ? (
         <Text testID="my-messages-week-loading" style={muted}>{t("myMessages.decisions.weekLoading")}</Text>
       ) : null}
-      {unavailable || unknown ? (
+      {denied ? (
+        <Text testID="my-messages-week-denied" accessibilityRole="alert" style={warning}>{t("accessDenied.full")}</Text>
+      ) : null}
+      {!denied && (unavailable || unknown) ? (
         <Text testID="my-messages-week-unknown" style={muted}>{t("myMessages.decisions.unknown")}</Text>
       ) : null}
       {partial ? (

@@ -6,6 +6,8 @@ import * as PluginClient from "@getpaseo/plugin/client";
 import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import type { PaseoAgentUpdate } from "@getpaseo/client";
 import { requireHostMethods, STARTUP_MESSAGES } from "./shared/startup-diagnostics";
+import { isAccessDeniedError } from "./shared/access-denied";
+import { noteAccessDenied, noteAccessRestored, subscribeAccessDeniedRetry } from "./client/access-denied-state";
 import { ClearChatSettingsPage } from "./client/settings-page";
 import { setOptionSender, setAnswerDraftStore, setAnswerStatePublisher, abortSendHolds, receiveAnswerOutcome, composerQueueAgent, noteComposerAnswerStatus } from "./client/option-session";
 import { canQueueAnswer, checkAnswerQueueSupport, subscribeAnswerQueueSupport } from "./client/host-answer-queue";
@@ -320,22 +322,83 @@ function registerClient(client: PluginClientContext) {
 function subscribeAnswerOutcomes(client: PluginClientContext) {
   let handle: PluginSubscriptionHandle | undefined;
   let ready = false;
-  let closed = false;
-  const close = () => { closed = true; ready = false; };
-  try {
-    handle = client.subscribe?.(answerOutcomes, {}, event => {
-      if (!closed) receiveAnswerOutcome(event);
-    }, { onClosed: close });
-    const acknowledgement = handle?.ready;
-    if (typeof handle === "function" && typeof acknowledgement?.then === "function") {
-      void Promise.resolve(acknowledgement).then(() => { ready = !closed; }, close);
+  let stopped = false;
+  let denied = false;
+  let attemptId = 0;
+  let stopRetry: (() => void) | null = null;
+
+  const setDenied = (value: boolean): void => {
+    denied = value;
+    if (value) {
+      if (stopRetry === null) {
+        stopRetry = subscribeAccessDeniedRetry(() => { if (!stopped && denied) connect(); });
+      }
+    } else if (stopRetry !== null) {
+      stopRetry();
+      stopRetry = null;
     }
-  } catch { close(); }
+  };
+
+  const release = (): void => {
+    attemptId += 1;
+    const current = handle;
+    handle = undefined;
+    ready = false;
+    if (typeof current === "function") {
+      try { current(); } catch { /* The host may already have released it. */ }
+    }
+  };
+
+  const markDenied = (): void => {
+    setDenied(true);
+    noteAccessDenied("outcomes");
+  };
+
+  const connect = (): void => {
+    if (stopped) return;
+    release();
+    const attempt = ++attemptId;
+    const live = () => attempt === attemptId && !stopped;
+    let next: PluginSubscriptionHandle | undefined;
+    try {
+      next = client.subscribe?.(answerOutcomes, {}, event => {
+        if (live()) receiveAnswerOutcome(event);
+      }, { onClosed: ({ error }) => {
+        if (!live()) return;
+        if (handle === next) handle = undefined;
+        ready = false;
+        if (error && isAccessDeniedError(error)) markDenied();
+      } });
+      handle = next;
+      const acknowledgement = next?.ready;
+      if (typeof next === "function" && typeof acknowledgement?.then === "function") {
+        void Promise.resolve(acknowledgement).then(() => {
+          if (!live()) return;
+          ready = true;
+          setDenied(false);
+          noteAccessRestored("outcomes");
+        }, error => {
+          if (!live()) return;
+          if (handle === next) handle = undefined;
+          ready = false;
+          if (isAccessDeniedError(error)) markDenied();
+        });
+      }
+    } catch (error) {
+      if (handle === next) handle = undefined;
+      ready = false;
+      if (isAccessDeniedError(error)) markDenied();
+    }
+  };
+
+  connect();
   return {
     ready: () => ready,
     stop() {
-      close();
-      try { if (typeof handle === "function") handle(); } catch { /* The host may already have released it. */ }
+      stopped = true;
+      attemptId += 1;
+      if (stopRetry !== null) { stopRetry(); stopRetry = null; }
+      release();
     },
   };
 }
@@ -343,11 +406,15 @@ function subscribeAnswerOutcomes(client: PluginClientContext) {
 async function registerAnswerSend(client: PluginClientContext, agentId: string, messageId: string): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([
+    const accepted = await Promise.race([
       new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), ANSWER_REGISTRATION_TIMEOUT_MS); }),
       Promise.resolve(client.rpc(answerSentRpc, { agentId, messageId })).then(result => result?.accepted === true),
     ]);
-  } catch {
+    // Only a real success clears the refusal; a timeout or another failure leaves it alone.
+    if (accepted === true) noteAccessRestored("outcomes");
+    return accepted;
+  } catch (error) {
+    if (isAccessDeniedError(error)) noteAccessDenied("outcomes");
     return false;
   } finally {
     clearTimeout(timer);

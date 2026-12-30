@@ -89,7 +89,7 @@ const screenProps = {
 function fixture(t, options = {}) {
   const {
     historyRpc, locale = "en", compact = false, directory = [], histories = new Map(),
-    directoryFails = false, paseo = null, textScale = 1, width,
+    directoryFails = false, paseo = null, textScale = 1, width, preferences,
   } = options;
   const h = createToolHarness("web", {
     paseo: paseo ?? fakePaseo(directory, histories, { directoryFails }),
@@ -97,7 +97,7 @@ function fixture(t, options = {}) {
     historyRpc,
     locale,
     width,
-    preferences: { textScale },
+    preferences: { textScale, ...preferences },
   });
   const clock = h.load("client/my-messages-clock.ts");
   clock.setMyMessagesClock(() => FROZEN);
@@ -1079,7 +1079,9 @@ test("two identical messages in the same millisecond stay two rows", async t => 
     timelineMessage("same words", shared, 1),
     timelineMessage("same words", shared, 2),
   ]]]);
-  const { draw, all, one, h } = fixture(t, { historyRpc: history, directory, histories });
+  // The repeated-words fold is its own display switch; with it off, both rows are listed.
+  const { draw, all, one, h } = fixture(t, { historyRpc: history, directory, histories,
+    preferences: { foldRepeatedMessages: false } });
   draw();
   await flush();
   const view = draw();

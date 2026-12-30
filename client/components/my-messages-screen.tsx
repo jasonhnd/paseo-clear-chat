@@ -1,5 +1,6 @@
 import React from "react";
-import { usePaseo, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { Pressable, Text, View } from "react-native";
+import { usePaseo, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { localDateKey } from "../../shared/local-day";
 import type { HistorySource } from "../history-source";
 import { nowMs } from "../my-messages-clock";
@@ -10,6 +11,8 @@ import {
 } from "../my-messages-calendar-feed";
 import type { createMyMessagesScreenFeed } from "../my-messages-screen-feed";
 import { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
+import { messages } from "../messages";
+import { useAccessDeniedReconnect, subscribeAccessDeniedRetry } from "../access-denied-state";
 import type { MyMessagesComposerHost } from "../my-messages-actions";
 import { createMyMessagesSearch } from "../my-messages-search";
 import { MyMessagesCalendarScreen } from "./my-messages-calendar-screen";
@@ -45,6 +48,12 @@ type Props = PluginScreenProps & ScreenCapabilities & {
  */
 export function MyMessagesScreen(props: Props) {
   const { calendarFeed, history, host } = props;
+  const { t } = useTranslation(messages);
+  useAccessDeniedReconnect(host.id);
+  const [attempt, setAttempt] = React.useState(0);
+  // A refused page asking again keeps the permission sentence until the answer arrives:
+  // the new mount first reports a reading snapshot, which must not replace it.
+  const retryPending = React.useRef(false);
   const { agents } = usePaseo();
   const agentsRef = React.useRef(agents);
   agentsRef.current = agents;
@@ -68,26 +77,60 @@ export function MyMessagesScreen(props: Props) {
   );
   React.useEffect(() => () => unansweredFeed.stop(), [unansweredFeed]);
 
+  const publish = (next: MyMessagesCalendarSnapshot): void => {
+    if (retryPending.current && next.mode === "calendar" && next.daysStatus === "reading") return;
+    retryPending.current = false;
+    setSnapshot(next);
+  };
+
   React.useEffect(() => {
     if (!history.available) return;
     const mounted = calendarFeed.mount({
       hostId: host.id,
       agents: agentsRef.current,
       history,
-      publish: setSnapshot,
+      publish,
     });
     session.current = mounted;
     return () => {
       session.current = null;
       mounted.stop();
     };
-  }, [calendarFeed, history, host.id]);
+  }, [calendarFeed, history, host.id, attempt]);
 
   const actions = React.useMemo(() => ({
     select: (day: string) => session.current?.select(day),
     refresh: () => session.current?.refresh(),
     retry: () => session.current?.retry(),
   }), []);
+
+  /** One retry of a refused page: the same as pressing Refresh, never two in flight. */
+  const retryDenied = React.useCallback(() => {
+    if (retryPending.current) return;
+    retryPending.current = true;
+    setAttempt(value => value + 1);
+  }, []);
+  const deniedMode = snapshot.mode === "denied";
+  React.useEffect(() => {
+    if (!deniedMode) return;
+    return subscribeAccessDeniedRetry(retryDenied);
+  }, [deniedMode, retryDenied]);
+
+  if (deniedMode) {
+    return (
+      <ConversationProviderCatalog hostId={host.id}>
+        <View testID="my-messages-access-denied" style={{ flex: 1, padding: 16, gap: 10 }}>
+          <Text testID="my-messages-access-denied-text" accessibilityRole="alert" style={{ color: props.theme?.colors?.foreground ?? "#e6edf3", fontSize: 14 }}>
+            {t("accessDenied.full")}
+          </Text>
+          <Pressable testID="my-messages-access-denied-refresh" accessibilityRole="button" onPress={retryDenied}
+            style={{ alignSelf: "flex-start", paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: props.theme?.colors?.border ?? "#30363d" }}>
+            <Text style={{ color: props.theme?.colors?.foreground ?? "#e6edf3", fontSize: 14 }}>{t("myMessages.screenRefresh")}</Text>
+          </Pressable>
+        </View>
+      </ConversationProviderCatalog>
+    );
+  }
 
   return (
     <ConversationProviderCatalog hostId={host.id}>

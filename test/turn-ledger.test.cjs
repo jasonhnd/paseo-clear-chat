@@ -3366,3 +3366,243 @@ test("readings are stored under the v2 key and the v1 key is deleted", t => {
   assert.deepEqual(saved.readings, [{ agentId: "a", at: BASE + 30, tokens: 12, tokensPerSecond: 4 }]);
   assert.equal(storage.getItem(legacyKey), null);
 });
+
+// ---------------------------------------------------------------------------
+// In-place compaction (current Hermes): the session id stays the same. Every
+// active row is soft-archived (active=0, compacted=1) and the compacted set is
+// inserted under fresh ids: one summary row (role user or assistant,
+// `_compressed_summary=1`, finish_reason NULL or tool_calls, timestamp anchored
+// to the summarized span) plus verbatim clones of the carried tail whose
+// originals get active=0, compacted=0. `sessions.output_tokens` and
+// `sessions.api_call_count` are untouched, `sessions.end_reason` stays null and
+// the summary model call is recorded only in `session_model_usage` under
+// `task='compression'`.
+
+function compactSessionInPlace(path, sessionId, options = {}) {
+  const {
+    summaryRole = "assistant",
+    summaryTokens = 99_999,
+    tailCount = 1,
+    finishReason = null,
+  } = options;
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("BEGIN");
+    const active = db.prepare(
+      "SELECT id, role, content, timestamp, finish_reason, display_kind FROM messages WHERE session_id = ? AND active = 1 ORDER BY id",
+    ).all(sessionId);
+    const summaryTimestamp = active.length
+      ? Math.max(...active.map(row => (typeof row.timestamp === "number" ? row.timestamp : 0)))
+      : 0;
+    db.prepare("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ? AND active = 1").run(sessionId);
+    const tail = active.slice(-Math.max(0, tailCount));
+    for (const row of tail) {
+      db.prepare("UPDATE messages SET active = 0, compacted = 0 WHERE id = ?").run(row.id);
+    }
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, finish_reason, display_kind, _compressed_summary, active, compacted)
+      VALUES (?, ?, ?, ?, ?, NULL, 1, 1, 0)`).run(sessionId, summaryRole, "[compacted summary]", summaryTimestamp, finishReason);
+    for (const row of tail) {
+      db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, finish_reason, display_kind, _compressed_summary, active, compacted)
+        VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0)`).run(
+        sessionId, row.role, row.content, row.timestamp, row.finish_reason, row.display_kind);
+    }
+    db.prepare(`INSERT INTO session_model_usage (session_id, model, billing_provider, task, api_call_count, output_tokens)
+      VALUES (?, 'model-test', 'aux', 'compression', 1, ?)
+      ON CONFLICT(session_id, model, billing_provider, billing_base_url, billing_mode, task)
+      DO UPDATE SET api_call_count = api_call_count + 1, output_tokens = output_tokens + excluded.output_tokens`)
+      .run(sessionId, summaryTokens);
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
+function sessionCounters(path, sessionId) {
+  const db = new DatabaseSync(path);
+  try {
+    return db.prepare("SELECT output_tokens, api_call_count, end_reason FROM sessions WHERE id = ?").get(sessionId);
+  } finally {
+    db.close();
+  }
+}
+
+function summaryUsageRows(path, sessionId) {
+  const db = new DatabaseSync(path);
+  try {
+    return db.prepare("SELECT COALESCE(SUM(output_tokens), 0) AS tokens FROM session_model_usage WHERE session_id = ? AND task = 'compression'").get(sessionId);
+  } finally {
+    db.close();
+  }
+}
+
+test("an in-place compaction at the turn start keeps the turn's reading and skips the summary call", async t => {
+  const clock = manualClock(300_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  const sid = f.session.sessionId;
+
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(500);
+  insertMessage(db, sid, "user", "question", { timestamp: clock.now() / 1000 });
+  compactSessionInPlace(db, sid, { summaryRole: "user" });
+  // Compaction archives rows and records the summary call elsewhere; the session
+  // counters the ledger reads do not move until the main model call lands.
+  assert.deepEqual({ ...sessionCounters(db, sid) }, { output_tokens: 1000, api_call_count: 1, end_reason: null });
+  assert.equal(summaryUsageRows(db, sid).tokens, 99_999);
+  insertMessage(db, sid, "assistant", "answer", { timestamp: clock.now() / 1000 });
+  writeSession(db, sid, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 500 }]);
+
+  // The next turn after a compaction reads its own difference again.
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(100);
+  insertMessage(db, sid, "user", "again", { timestamp: clock.now() / 1000 });
+  insertMessage(db, sid, "assistant", "answer", { timestamp: clock.now() / 1000 });
+  writeSession(db, sid, { output_tokens: 1450, api_call_count: 3 });
+  f.setUsage(1450);
+  f.endTurn("t2");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [
+    { turnId: "t1", tokens: 300, durationMs: 500 },
+    { turnId: "t2", tokens: 150, durationMs: 100 },
+  ]);
+});
+
+test("an in-place compaction mid-turn keeps the whole turn's reading", async t => {
+  const clock = manualClock(310_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  const sid = f.session.sessionId;
+
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  insertMessage(db, sid, "user", "question", { timestamp: clock.now() / 1000 });
+  insertMessage(db, sid, "assistant", "tool step", { timestamp: clock.now() / 1000, finishReason: "tool_calls" });
+  writeSession(db, sid, { output_tokens: 1200, api_call_count: 2 });
+  compactSessionInPlace(db, sid, { summaryRole: "assistant", finishReason: "tool_calls", tailCount: 2 });
+  assert.deepEqual({ ...sessionCounters(db, sid) }, { output_tokens: 1200, api_call_count: 2, end_reason: null });
+  clock.advance(200);
+  insertMessage(db, sid, "assistant", "answer", { timestamp: clock.now() / 1000 });
+  writeSession(db, sid, { output_tokens: 1600, api_call_count: 3 });
+  f.setUsage(1600);
+  clock.advance(500);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 600, durationMs: 800 }]);
+});
+
+test("two in-place compactions in one turn store only the main calls' total", async t => {
+  const clock = manualClock(320_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  const sid = f.session.sessionId;
+
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  insertMessage(db, sid, "user", "question", { timestamp: clock.now() / 1000 });
+  compactSessionInPlace(db, sid, { summaryRole: "user" });
+  insertMessage(db, sid, "assistant", "tool step", { timestamp: clock.now() / 1000, finishReason: "tool_calls" });
+  writeSession(db, sid, { output_tokens: 1200, api_call_count: 2 });
+  clock.advance(200);
+  compactSessionInPlace(db, sid, { summaryRole: "assistant", finishReason: "tool_calls", tailCount: 2 });
+  insertMessage(db, sid, "assistant", "answer", { timestamp: clock.now() / 1000 });
+  writeSession(db, sid, { output_tokens: 1500, api_call_count: 3 });
+  f.setUsage(1500);
+  clock.advance(400);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 500, durationMs: 700 }]);
+  assert.equal(summaryUsageRows(db, sid).tokens, 199_998);
+});
+
+test("an in-place compaction between turns leaves the next turn's reading unchanged", async t => {
+  const clock = manualClock(330_000);
+  const f = serverFixture(t, { clock });
+  const db = createEvidenceDatabase(f.root, null);
+  await seedEvidenceRef(f, db);
+  const sid = f.session.sessionId;
+
+  f.startTurn("t1");
+  await settleServer(clock);
+  clock.advance(100);
+  insertMessage(db, sid, "user", "question", { timestamp: clock.now() / 1000 });
+  insertMessage(db, sid, "assistant", "answer", { timestamp: clock.now() / 1000 });
+  writeSession(db, sid, { output_tokens: 1300, api_call_count: 2 });
+  f.setUsage(1300);
+  f.endTurn("t1");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [{ turnId: "t1", tokens: 300, durationMs: 100 }]);
+
+  // A compaction between turns (manual /compress) rewrites messages only.
+  compactSessionInPlace(db, sid, { summaryRole: "assistant", finishReason: "tool_calls", tailCount: 2 });
+  assert.deepEqual({ ...sessionCounters(db, sid) }, { output_tokens: 1300, api_call_count: 2, end_reason: null });
+
+  f.startTurn("t2");
+  await settleServer(clock);
+  clock.advance(150);
+  insertMessage(db, sid, "user", "again", { timestamp: clock.now() / 1000 });
+  insertMessage(db, sid, "assistant", "answer", { timestamp: clock.now() / 1000 });
+  writeSession(db, sid, { output_tokens: 1400, api_call_count: 3 });
+  f.setUsage(1400);
+  f.endTurn("t2");
+  await settleServer(clock);
+  assert.deepEqual(await readTurns(f.ledger), [
+    { turnId: "t1", tokens: 300, durationMs: 100 },
+    { turnId: "t2", tokens: 100, durationMs: 150 },
+  ]);
+});
+
+test("an in-place compaction right after a stopped turn keeps its successor empty", async t => {
+  for (const variant of ["turn start", "turn start user summary", "mid turn"]) {
+    await t.test(variant, async t2 => {
+      const clock = manualClock(340_000);
+      const f = serverFixture(t2, { clock });
+      const db = createEvidenceDatabase(f.root, null);
+      await seedEvidenceRef(f, db);
+      const sid = f.session.sessionId;
+
+      f.startTurn("c1");
+      await settleServer(clock);
+      clock.advance(100);
+      f.endTurn("c1", "canceled");
+      await settleServer(clock);
+
+      f.startTurn("t1");
+      await settleServer(clock);
+      clock.advance(200);
+      insertMessage(db, sid, "user", "question", { timestamp: clock.now() / 1000 });
+      if (variant === "mid turn") {
+        insertMessage(db, sid, "assistant", "tool step", { timestamp: clock.now() / 1000, finishReason: "tool_calls" });
+        writeSession(db, sid, { output_tokens: 1200, api_call_count: 2 });
+        compactSessionInPlace(db, sid, { summaryRole: "assistant", finishReason: "tool_calls", tailCount: 2 });
+        insertMessage(db, sid, "assistant", "answer", { timestamp: clock.now() / 1000 });
+        writeSession(db, sid, { output_tokens: 1300, api_call_count: 3 });
+      } else {
+        compactSessionInPlace(db, sid, {
+          summaryRole: variant === "turn start user summary" ? "user" : "assistant",
+          finishReason: variant === "turn start user summary" ? null : "tool_calls",
+        });
+        insertMessage(db, sid, "assistant", "answer", { timestamp: clock.now() / 1000 });
+        writeSession(db, sid, { output_tokens: 1300, api_call_count: 2 });
+      }
+      f.setUsage(1300);
+      f.endTurn("t1");
+      await settleServer(clock);
+      await clock.pump({ maxSteps: 5 });
+      assert.deepEqual(await readTurns(f.ledger), []);
+    });
+  }
+});

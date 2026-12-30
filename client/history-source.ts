@@ -14,6 +14,8 @@ import {
   type HistorySearchResult,
 } from "../shared/history-search";
 import { decisionExclusionsSetRpc } from "../shared/decision-exclusions";
+import { isAccessDeniedError } from "../shared/access-denied";
+import { noteAccessDenied, noteAccessRestored } from "./access-denied-state";
 import type { ProjectlessReportAgent } from "../shared/projectless-report";
 
 /**
@@ -38,6 +40,8 @@ import type { ProjectlessReportAgent } from "../shared/projectless-report";
 export type HistoryStatus<Snapshot> =
   | { status: "ready"; snapshot: Snapshot }
   | { status: "unsupported" }
+  /** The host refused the call for lack of permission; the caller can explain why. */
+  | { status: "denied" }
   | { status: "error" };
 
 export type HistoryDaysState = HistoryStatus<HistoryDaysResult>;
@@ -212,7 +216,12 @@ async function request<Snapshot>(
   let value: unknown;
   try {
     value = await invoke(input as never);
+    noteAccessRestored("history");
   } catch (error) {
+    if (isAccessDeniedError(error)) {
+      noteAccessDenied("history");
+      return { status: "denied" };
+    }
     return isUnsupportedMethod(error) ? { status: "unsupported" } : { status: "error" };
   }
   const parsed = schema.safeParse(value);

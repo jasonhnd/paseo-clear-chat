@@ -157,7 +157,8 @@
     "settingsRead": "Clear Chat cannot read its host settings. Reconnect to the selected host, then select Retry. If it still fails, check the daemon's access to the plugin settings folder.",
     "settingsInvalid": "Clear Chat settings are invalid or use an unsupported format. Back up the plugin settings, restore a valid backup or repair the settings file on the daemon host, then select Retry.",
     "settingsWrite": "Clear Chat cannot save its host settings. Check the daemon's write access and available disk space, reconnect, then try the setting again.",
-    "settingsConflict": "Clear Chat settings keep changing in another client. Wait for other edits to finish, then try the setting again."
+    "settingsConflict": "Clear Chat settings keep changing in another client. Wait for other edits to finish, then try the setting again.",
+    "accessDenied": "On this shared host, Clear Chat needs the daemon.manage permission to read data. Ask the host’s owner to give you this permission."
   },
   "hub": {
     "unknown": "unknown"
@@ -518,6 +519,14 @@
       "expand": "Expand answer",
       "collapse": "Collapse answer"
     },
+    "repeat": {
+      "setting": "Fold repeated messages",
+      "conversations": "{{count}} conversations",
+      "conversationsOne": "1 conversation",
+      "expand": "Expand repeats",
+      "collapse": "Collapse repeats",
+      "accessibilityLabel": "{{text}}, {{count}} times, {{conversations}}, latest {{time}}"
+    },
     "search": {
       "placeholder": "Search what I said",
       "escapeHint": "Type at least 2 characters. Press Escape to go back to the calendar.",
@@ -665,5 +674,9 @@
     "workspaceOne": "1 conversation waiting",
     "sidebar": "{{count}} unanswered conversations",
     "sidebarOne": "1 unanswered conversation"
+  },
+  "accessDenied": {
+    "full": "On this shared host, Clear Chat needs the daemon.manage permission to read data. Ask the host’s owner to give you this permission.",
+    "short": "Clear Chat needs the daemon.manage permission on this shared host."
   }
 }

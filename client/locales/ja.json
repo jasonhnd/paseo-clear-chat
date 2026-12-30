@@ -157,7 +157,8 @@
     "settingsRead": "Clear Chat がホストの設定を読み込めません。選択中のホストにつなぎ直してから「再試行」を押してください。それでも直らない場合は、daemon がプラグインの設定フォルダーにアクセスできるか確認してください。",
     "settingsInvalid": "Clear Chat の設定が正しくないか、対応していない形式です。プラグインの設定をバックアップし、正しいバックアップから戻すか daemon のホストで設定ファイルを直してから、「再試行」を押してください。",
     "settingsWrite": "Clear Chat がホストに設定を保存できません。daemon の書き込み権限と空き容量を確認し、つなぎ直してから、もう一度設定を変えてください。",
-    "settingsConflict": "Clear Chat の設定がほかのクライアントで変更され続けています。ほかの変更が終わるのを待ってから、もう一度設定を変えてください。"
+    "settingsConflict": "Clear Chat の設定がほかのクライアントで変更され続けています。ほかの変更が終わるのを待ってから、もう一度設定を変えてください。",
+    "accessDenied": "この共有ホストでは、Clear Chat がデータを読むために daemon.manage 権限が必要です。ホストの所有者にこの権限を付けてください。"
   },
   "hub": {
     "unknown": "不明"
@@ -518,6 +519,14 @@
       "expand": "回答を展開",
       "collapse": "回答を折りたたむ"
     },
+    "repeat": {
+      "setting": "繰り返しの発言を折りたたむ",
+      "conversations": "{{count}} 件の会話",
+      "conversationsOne": "1 件の会話",
+      "expand": "繰り返しを展開",
+      "collapse": "繰り返しを折りたたむ",
+      "accessibilityLabel": "{{text}}、{{count}} 回、{{conversations}}、最新 {{time}}"
+    },
     "search": {
       "placeholder": "自分の発言を検索",
       "escapeHint": "2 文字以上入力してください。Esc でカレンダーに戻ります。",
@@ -665,5 +674,9 @@
     "workspaceOne": "1 件の会話が回答待ちです",
     "sidebar": "未回答の会話 {{count}} 件",
     "sidebarOne": "未回答の会話 1 件"
+  },
+  "accessDenied": {
+    "full": "この共有ホストでは、Clear Chat がデータを読むために daemon.manage 権限が必要です。ホストの所有者にこの権限を付けてください。",
+    "short": "この共有ホストでは Clear Chat に daemon.manage 権限が必要です。"
   }
 }

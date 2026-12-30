@@ -2,7 +2,12 @@ import { useSyncExternalStore } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { latestConfirmedAnswerChange, sameOriginalAnswer } from "../shared/answer-followup";
 import { STARTUP_MESSAGES } from "../shared/startup-diagnostics";
+import { isAccessDeniedError } from "../shared/access-denied";
+import { noteAccessDenied, noteAccessRestored } from "./access-denied-state";
 import { answerTurnOutcomeSchema, type AnswerTurnOutcome } from "../shared/answer-outcome";
+
+/** Fixed plugin-owned diagnostic; `translatedDiagnostic` maps it to `startup.accessDenied`. */
+const ACCESS_DENIED_SETTINGS = "On this shared host, Clear Chat needs the daemon.manage permission to read data. Ask the host’s owner to give you this permission.";
 import {
   addQueueTriageHash, emptyQueueTriageRecord, removeQueueTriageHashes,
   type QueueTriageKind, type QueueTriageRecord,
@@ -118,6 +123,8 @@ export interface EnhancerPreferences {
   showUnansweredCounts: boolean;
   /** Use compact rows for confirmed, plain card sends in What I said. */
   foldAnswerCardAnswers: boolean;
+  /** Fold identical messages sent more than once on the same day in What I said. */
+  foldRepeatedMessages: boolean;
   /** Two grey lines above the card: the last message sent and this turn's tool calls. */
   showAnswerContext: boolean;
   /** The language the notification text follows; written from the connected app's locale. */
@@ -182,6 +189,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   approvalNotificationHintSeen: false,
   showUnansweredCounts: true,
   foldAnswerCardAnswers: true,
+  foldRepeatedMessages: true,
   showAnswerContext: true,
   notificationLanguage: "en",
   questionNudgeAfter30Minutes: true,
@@ -237,7 +245,7 @@ function loadLegacyPreferences(): PreferenceOverrides | undefined {
     for (const [key, schema] of Object.entries(preferenceOverridesSchema.shape)) {
       // New host-only preferences must never come from a browser import snapshot.
       if (key === "pinnedOptionText") continue;
-      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "questionNotifyWithoutUserMessage", "showApprovalNotifications", "approvalNotificationHintSeen", "showUnansweredCounts", "foldAnswerCardAnswers", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerQueueTriage", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
+      if (["textScale", "foldFinishedSteps", "foldLongOutputAfter", "codeFontFamily", "customAccent", "customAccentEnabled", "collapsedStepAction", "delegatedTools", "delegatedCodeBlocks", "hiddenTools", "codeBlockOpen", "foldMessagePrefixes", "showAnswerCard", "sendHold", "cardIntroSeen", "showLastDecision", "allowProjectDecisionLookup", "showAnswerReceipt", "showQuestionNotifications", "questionNotifyWithoutUserMessage", "showApprovalNotifications", "approvalNotificationHintSeen", "showUnansweredCounts", "foldAnswerCardAnswers", "foldRepeatedMessages", "showAnswerContext", "notificationLanguage", "showJumpChips", "keepItemLineBreaks", "dismissedOptionReplies", "answerQueueTriage", "answerStyle", "savedReplies", "autoFillAnswer"].includes(key)) continue;
       const parsed = schema.safeParse((candidate as Record<string, unknown>)[key]);
       if (parsed.success && parsed.data !== undefined) valid[key] = parsed.data;
     }
@@ -304,9 +312,14 @@ export function getEnhancerPreferencesError(): string | null {
 }
 
 async function readHostSettings(rpc: PluginClientContext["rpc"]) {
-  const result = await rpc(presentationSettingsRpc.read, {}).catch(() => {
+  const result = await rpc(presentationSettingsRpc.read, {}).catch((error: unknown) => {
+    if (isAccessDeniedError(error)) {
+      noteAccessDenied("settings");
+      throw new SettingsFailure(ACCESS_DENIED_SETTINGS);
+    }
     throw new SettingsFailure(STARTUP_MESSAGES.settingsRead);
   });
+  noteAccessRestored("settings");
   if (result.status !== "ready") throw new SettingsFailure(STARTUP_MESSAGES.settingsInvalid);
   const values = parseSettings(result.values);
   confirmedPreferences = { ...DEFAULT_PREFERENCES, ...values.preferences };

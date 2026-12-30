@@ -135,9 +135,11 @@ export function MyMessagesSearchResults({
             ? t("myMessages.search.searching")
             : state.status === "error"
               ? t("myMessages.search.failed")
-              : state.status === "unsupported"
-                ? t("myMessages.search.unknown")
-                : ""}
+              : state.status === "denied"
+                ? t("accessDenied.full")
+                : state.status === "unsupported"
+                  ? t("myMessages.search.unknown")
+                  : ""}
       </Text>
       {state.status === "ready" && state.truncated ? (
         <Text testID="my-messages-search-truncated" style={warning}>{t("myMessages.search.truncated")}</Text>

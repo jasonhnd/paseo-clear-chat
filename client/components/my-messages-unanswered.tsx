@@ -201,7 +201,7 @@ export function MyMessagesUnanswered({
     return () => session.stop();
   }, [feed]);
 
-  const rows = snapshot.status === "unsupported" ? [] : countableUnansweredRows(snapshot.rows);
+  const rows = snapshot.status === "unsupported" || snapshot.status === "denied" ? [] : countableUnansweredRows(snapshot.rows);
   const approvals = snapshot.permissions ?? [];
   const waitingIds = new Set([...rows, ...approvals].map(row => row.agentId));
   const hasRows = waitingIds.size > 0;
@@ -257,6 +257,15 @@ export function MyMessagesUnanswered({
   const danger = { ...muted, color: tokens.danger };
   const button = { paddingVertical: compact ? 10 : 6, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: tokens.border };
   const blockStyle = { gap: 6, minWidth: 0 };
+  if (snapshot.status === "denied") {
+    return withHandoff(
+      <View testID="my-messages-unanswered" style={blockStyle}>
+        <Text testID="my-messages-unanswered-denied" accessibilityRole="alert" style={muted}>
+          {t("accessDenied.short")}
+        </Text>
+      </View>,
+    );
+  }
   if (!visible) {
     return withHandoff(<Text style={muted}>{t(snapshot.status === "unsupported" ? "myMessages.status.unavailable" : "myMessages.status.checking")}</Text>);
   }

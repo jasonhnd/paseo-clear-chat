@@ -7,6 +7,8 @@ import { attachTurnTps, buildTurnContextScan, clearCardContexts, clearLiveUserMe
 import { computeTurnTps } from "./turn-tps";
 import { reportsCumulativeUsage } from "../shared/turn-tps";
 import { turnLedgerRpc } from "../shared/turn-ledger";
+import { isAccessDeniedError } from "../shared/access-denied";
+import { noteAccessDenied, noteAccessRestored } from "./access-denied-state";
 import { readBackwardPages } from "../shared/timeline-pages";
 import {
   hasNewerAnswerCard,
@@ -831,6 +833,7 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
       const reply = rpc(turnLedgerRpc, waitTurnId ? { agentId: input.agentId, waitTurnId } : { agentId: input.agentId });
       void Promise.resolve(reply).then(result => {
         recordSuccess();
+        noteAccessRestored("ledger");
         if (waitTurnId) pendingLedgerTurns.delete(waitTurnId);
         if (stopped || !bindingIsCurrent(at)) return;
         // This subscription and data generation now has its ledger answer; a later page scan
@@ -866,16 +869,18 @@ export function startAnswerFeed(input: { serverId: string; agentId: string; clie
             noteTurnTpsMissing(input.agentId, turnGapKey(candidate.turnId, candidate.endedAt), candidate.endedAt, candidate.unanswered);
           }
         }
-      }).catch(() => {
+      }).catch((error: unknown) => {
         recordFailure();
+        if (isAccessDeniedError(error)) noteAccessDenied("ledger");
         if (waitTurnId) pendingLedgerTurns.delete(waitTurnId);
         // A failed ledger read shows no number and must not disturb the timeline feed.
         if (stopped || !bindingIsCurrent(at)) return;
         if (waitTurnId) ledgerMissed();
         else pendingOfflineGap = null;
       });
-    } catch {
+    } catch (error) {
       recordFailure();
+      if (isAccessDeniedError(error)) noteAccessDenied("ledger");
       if (waitTurnId) pendingLedgerTurns.delete(waitTurnId);
       // A synchronous RPC failure is the same silent miss.
       if (bindingIsCurrent(at)) {

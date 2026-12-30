@@ -28,6 +28,7 @@ import { ANSWER_QUESTION_COPY_MAX_LENGTH, ANSWER_QUESTION_COPY_STATUS_MS, answer
 import { answerCardStemParts, splitOptionExplanation, type OptionQuestion, type OptionQuestionDisplayPart, type OptionQuestionDisplayText } from "../../shared/option-questions";
 import { waitAge, waitIsLong } from "../answer-wait";
 import { lastActivityTime, observeAnswerReceipt } from "../answer-receipt";
+import { useAnyAccessDenied } from "../access-denied-state";
 import { withAlpha } from "./theme-tokens";
 import { optionCardSurfaces } from "./option-card-surfaces";
 import { optionShortName } from "../option-short-name";
@@ -316,6 +317,7 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
   const latestReplyAt = useLatestAssistantReplyAt(agentId);
   const context = useCardContext(agentId, at);
   const turnTps = useTurnTps(agentId, at);
+  const accessDenied = useAnyAccessDenied();
   useEffect(() => { if (session && !session.readOnly) initializeAnswerState(agentId, at); }, [agentId, at, !!session, session?.readOnly]);
   const agentActivity = useAgent(agentId, agent => ({ status: agent.status ?? null, lastActivityAt: agent.lastActivityAt ?? null }), sameAgentActivity);
   const status = agentActivity?.status ?? null;
@@ -2506,10 +2508,11 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
             <Text style={contextLine} numberOfLines={compact ? 1 : 2} ellipsizeMode="tail">{compact ? compactTurnLine : turnLine}</Text>
           </Pressable>}
           {turnTpsLine ? <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text> : null}
+          {!turnTpsLine && accessDenied ? <Text testID="option-context-access-denied" style={contextLine}>{t("accessDenied.short")}</Text> : null}
           {replyAvailable ? replyButton : null}
           {decisionLines}
         </View> : null}
-        {!showContext && turnTpsLine ? <View testID="option-context-standalone" style={{ gap: 2 }}>
+        {!showContext && (turnTpsLine || accessDenied) ? <View testID="option-context-standalone" style={{ gap: 2 }}>
           {context === null ? <Pressable
             ref={(node: View | null) => { turnEntry.current = node as unknown as HTMLElement | null; }}
             {...focusProps("option-context-turn")}
@@ -2522,7 +2525,8 @@ export function OptionCard({ agentId, at, tokens, surface = "timeline", compact 
           >
             <Text style={contextLine}>{t("answerCard.turnDetails.title")}</Text>
           </Pressable> : null}
-          <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text>
+          {turnTpsLine ? <Text testID="option-context-tps" style={contextLine}>{turnTpsLine}</Text> : null}
+          {!turnTpsLine && accessDenied ? <Text testID="option-context-access-denied" style={contextLine}>{t("accessDenied.short")}</Text> : null}
         </View> : null}
         {!showContext && replyAvailable ? <View testID="option-reply-entry">{replyButton}</View> : null}
         {!showContext && (showConversationDecisions || showProjectDecisions) ? <View testID="option-decisions-standalone" style={{ gap: 2 }}>{decisionLines}</View> : null}

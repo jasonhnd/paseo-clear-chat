@@ -42,6 +42,7 @@ export function formatTodayHandoff(
     stillWaiting.push(t("myMessages.unanswered.partial"));
   }
   if (waiting.stale) stillWaiting.push(t("myMessages.unanswered.stale"));
+  if (waiting.status === "denied") stillWaiting.push(t("accessDenied.short"));
   if (waiting.status === "error") stillWaiting.push(t("myMessages.unanswered.failed"));
   if (waiting.status === "unsupported") stillWaiting.push(t("myMessages.handoff.waitingUnavailable"));
 

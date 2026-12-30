@@ -1,5 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { localDateKey, startOfLocalDay, startOfNextLocalDay } from "../shared/local-day";
+import { countTimelinePageRows, newTimelineRowBudget, timelineBudgetLeft } from "../shared/timeline-page-rows";
 import { currentTimers, nowMs } from "./my-messages-clock";
 import { classifyUserMessage } from "../shared/user-message-kind";
 
@@ -149,6 +150,7 @@ export async function readConversation(
   const rows = new Map<number, Message>();
   let sawUserMessage = false;
   let cursor: Cursor | undefined;
+  const rowBudget = newTimelineRowBudget();
   const stopped = (): ConversationRead => ({
     rows: [...rows.values()], partial: false, failed: true, unavailable: false,
   });
@@ -162,6 +164,7 @@ export async function readConversation(
       return stopped();
     }
     if (page.error || page.gap || page.staleCursor) return stopped();
+    countTimelinePageRows(rowBudget, page);
     let crossedMidnight = false;
     for (const { item, timestamp, seqStart } of page.entries) {
       const at = Date.parse(timestamp);
@@ -172,7 +175,7 @@ export async function readConversation(
       if (classified.kind === "human") rows.set(seqStart, { at, seq: seqStart, text: classified.text });
     }
     const partial = page.hasOlder && !crossedMidnight;
-    if (!partial || pages >= budget) {
+    if (!partial || !timelineBudgetLeft(rowBudget, budget, pages)) {
       // Machine prompts also confirm that the host could read today's history.
       const unavailable = !partial && !sawUserMessage && agent.lastAt >= from && agent.lastAt < until;
       return { rows: [...rows.values()], partial, failed: false, unavailable };

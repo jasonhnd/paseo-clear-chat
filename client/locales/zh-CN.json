@@ -157,7 +157,8 @@
     "settingsRead": "Clear Chat 读不到主机上的设置。请重新连接所选主机，然后点“重试”。还不行的话，请检查 daemon 能不能访问插件设置文件夹。",
     "settingsInvalid": "Clear Chat 的设置无效或格式不支持。请先备份插件设置，用一份正常的备份恢复，或在 daemon 主机上修好设置文件，然后点“重试”。",
     "settingsWrite": "Clear Chat 保存不了主机上的设置。请检查 daemon 的写入权限和剩余磁盘空间，重新连接后再改一次设置。",
-    "settingsConflict": "Clear Chat 的设置正被另一个客户端不停改动。请等那边改完，再改一次设置。"
+    "settingsConflict": "Clear Chat 的设置正被另一个客户端不停改动。请等那边改完，再改一次设置。",
+    "accessDenied": "这台共享宿主上，Clear Chat 要 daemon.manage 权限才能读数据。请宿主的主人给你这个权限。"
   },
   "hub": {
     "unknown": "未知"
@@ -518,6 +519,14 @@
       "expand": "展开答案",
       "collapse": "收起答案"
     },
+    "repeat": {
+      "setting": "折叠重复的话",
+      "conversations": "{{count}} 个对话",
+      "conversationsOne": "1 个对话",
+      "expand": "展开重复的话",
+      "collapse": "收起重复的话",
+      "accessibilityLabel": "{{text}}，共 {{count}} 次，{{conversations}}，最近一次 {{time}}"
+    },
     "search": {
       "placeholder": "搜索我说过的话",
       "escapeHint": "输入至少 2 个字符；按 Esc 回到日历。",
@@ -665,5 +674,9 @@
     "workspaceOne": "1 个对话等待回答",
     "sidebar": "{{count}} 个对话未回答",
     "sidebarOne": "1 个对话未回答"
+  },
+  "accessDenied": {
+    "full": "这台共享宿主上，Clear Chat 要 daemon.manage 权限才能读数据。请宿主的主人给你这个权限。",
+    "short": "这台共享宿主上，Clear Chat 要 daemon.manage 权限。"
   }
 }

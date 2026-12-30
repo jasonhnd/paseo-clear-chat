@@ -40,7 +40,9 @@ import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill }
 import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
 import { DecisionCard, ExcludedDecisionCard } from "./my-messages-decision-card";
 import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
+import { foldRepeatedMessages, type MyMessagesDisplayItem, type MyMessagesRepeatedItem } from "../my-messages-repeat-fold";
 import { MyMessagesRow } from "./my-messages-row";
+import { MyMessagesRepeatRow } from "./my-messages-repeat-row";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
 import { MyMessagesStatusStrip } from "./my-messages-status-strip";
 import type { FocusedWorkspaceStore } from "../answer-pill";
@@ -522,9 +524,9 @@ export function MyMessagesCalendarScreen({
     ? detail.countedOnly
     : detail.countedOnly.filter(row => row.agentId === filterAgentId);
   const countOnly = countOnlyRecords.length;
-  const listRows = filterAgentId === null
+  const listRows = React.useMemo(() => filterAgentId === null
     ? detail.rows
-    : detail.rows.filter(row => row.agentId === filterAgentId);
+    : detail.rows.filter(row => row.agentId === filterAgentId), [detail.rows, filterAgentId]);
   // A conversation filter scopes the decisions too: the bar says one conversation is shown,
   // so a decision from another one must not sit under it.
   const decisionRows = filterAgentId === null
@@ -551,15 +553,40 @@ export function MyMessagesCalendarScreen({
       && (visibleMonth === monthKeyOfDay(today) || visibleMonth === monthKeyOfDay(addDays(today, -1))));
   const decisionPartial = snapshot.decisionPartial && detail.decisionsKnown;
   const foldAnswers = preferences.foldAnswerCardAnswers !== false;
+  const foldRepeats = preferences.foldRepeatedMessages !== false;
   // Neither a missing coverage report nor a day outside the sweep's window proves completeness.
   // A new month count can also arrive before the matching day detail.
   const ledgerSettled = snapshot.daysStatus === "ready" && snapshot.decisionsKnown
     && backfill !== null && detail.day >= backfill.fromDay && !backfillPending && !snapshot.decisionPartial
     && detail.status === "ready" && detail.decisionsKnown && !detail.directoryPartial
     && detail.decisions.length === (snapshot.decisionDays[detail.day] ?? 0);
-  const cardAnswers = React.useMemo(() => foldAnswers && ledgerSettled
+  // Answer-card rows never join the repeated-words fold, even with its own switch off:
+  // whether a row is an answer-card send is only known while the ledger is settled.
+  const plainCardAnswers = React.useMemo(() => ledgerSettled
     ? indexPlainCardAnswers(detail.rows, detail.decisions) : null,
-  [foldAnswers, ledgerSettled, detail.rows, detail.decisions]);
+  [ledgerSettled, detail.rows, detail.decisions]);
+  const cardAnswers = foldAnswers ? plainCardAnswers : null;
+  const [expandedRepeats, setExpandedRepeats] = React.useState<ReadonlySet<string>>(() => new Set());
+  const repeatDay = detail.day;
+  // The filter is part of the key so a filter change never paints a previously open group
+  // for a frame before the reset effect runs. Another day or another conversation filter
+  // starts with every group folded; a new occurrence of the same words on this day keeps
+  // its group open.
+  const repeatKey = (text: string) => `${repeatDay}\u0000${filterAgentId ?? ""}\u0000${text}`;
+  React.useEffect(() => { setExpandedRepeats(new Set()); }, [repeatDay, filterAgentId]);
+  const repeatItems: MyMessagesDisplayItem[] = React.useMemo(() => foldRepeats
+    ? foldRepeatedMessages(listRows, { isExcluded: row => plainCardAnswers?.has(historyUtteranceKey(row)) ?? false })
+    : listRows.map(row => ({ kind: "single" as const, key: `${row.agentId}:${row.at}:${row.seq}`, row })),
+  [foldRepeats, listRows, plainCardAnswers]);
+  function toggleRepeat(text: string) {
+    const key = repeatKey(text);
+    setExpandedRepeats(current => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
   const wideWeb = layout.platform === "web" && !layout.compact;
   const notice = snapshot.notices.directoryPartial || snapshot.notices.cacheError || snapshot.notices.skippedDatabases.length > 0;
   const noticeFull = snapshot.notices.cacheFull.length > 0;
@@ -712,6 +739,21 @@ export function MyMessagesCalendarScreen({
       onQuote={() => { void quote(row.text, row.agentId, openConversation); }}
     />;
   };
+  const renderRepeatItem = (item: MyMessagesRepeatedItem) => (
+    <MyMessagesRepeatRow item={item} tokens={tokens} t={t} compact={layout.compact} wideWeb={wideWeb}
+      expanded={expandedRepeats.has(repeatKey(item.text))}
+      onToggle={() => toggleRepeat(item.text)}
+      onOpen={openAgent ? row => openAgent({ agentId: row.agentId, serverId: host.id }) : undefined}
+      onCopy={row => { void copy(row.text, isEmptyMessageText(row.text)); }}
+      onQuote={row => {
+        const openConversation = openAgent && (() => openAgent({ agentId: row.agentId, serverId: host.id }));
+        void quote(row.text, row.agentId, openConversation);
+      }}
+    />
+  );
+  const renderDisplayItem = (item: MyMessagesDisplayItem) => item.kind === "repeat"
+    ? renderRepeatItem(item)
+    : renderRow(item.row);
 
   const searchPanel = (
     <MyMessagesSearchResults
@@ -863,6 +905,11 @@ export function MyMessagesCalendarScreen({
           {t("myMessages.calendar.dayFailed")}
         </Text>
       ) : null}
+      {detail.status === "denied" ? (
+        <Text testID="my-messages-calendar-day-denied" accessibilityRole="alert" style={warning}>
+          {t("accessDenied.full")}
+        </Text>
+      ) : null}
       {incomplete ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
           <Text testID="my-messages-screen-incomplete" style={warning}>{t("myMessages.screenIncomplete")}</Text>
@@ -960,9 +1007,9 @@ export function MyMessagesCalendarScreen({
         </View>
       ) : layout.compact ? (
         <View testID="my-messages-screen-list" style={{ gap: 8, paddingBottom: padding }}>
-          {listRows.map((row, index) => (
-            <React.Fragment key={`${row.agentId}:${row.at}:${row.seq}:${index}`}>
-              {renderRow(row)}
+          {repeatItems.map((item, index) => (
+            <React.Fragment key={item.kind === "repeat" ? item.key : `${item.row.agentId}:${item.row.at}:${item.row.seq}:${index}`}>
+              {renderDisplayItem(item)}
             </React.Fragment>
           ))}
         </View>
@@ -971,9 +1018,9 @@ export function MyMessagesCalendarScreen({
           testID="my-messages-screen-list"
           style={{ flex: 1 }}
           contentContainerStyle={{ paddingBottom: padding, gap: 8 }}
-          data={listRows}
-          keyExtractor={(row, index) => `${row.agentId}:${row.at}:${row.seq}:${index}`}
-          renderItem={({ item }) => renderRow(item)}
+          data={repeatItems}
+          keyExtractor={(item, index) => item.kind === "repeat" ? item.key : `${item.row.agentId}:${item.row.at}:${item.row.seq}:${index}`}
+          renderItem={({ item }) => renderDisplayItem(item)}
         />
       )}
     </View>
@@ -1016,6 +1063,14 @@ export function MyMessagesCalendarScreen({
           justifyContent: "center", borderColor: foldAnswers ? tokens.accent : tokens.border,
           backgroundColor: foldAnswers ? tokens.accentBg : "transparent" }}>
         <Text style={body}>{foldAnswers ? "✓ " : ""}{t("myMessages.fold.setting")}</Text>
+      </Pressable>
+      <Pressable testID="my-messages-fold-repeats" accessibilityRole="switch"
+        accessibilityLabel={t("myMessages.repeat.setting")} accessibilityState={{ checked: foldRepeats }}
+        onPress={() => { void updateEnhancerPreferences({ foldRepeatedMessages: !foldRepeats }); }}
+        style={{ ...button, alignSelf: "flex-start", minHeight: layout.compact ? 44 : 32,
+          justifyContent: "center", borderColor: foldRepeats ? tokens.accent : tokens.border,
+          backgroundColor: foldRepeats ? tokens.accentBg : "transparent" }}>
+        <Text style={body}>{foldRepeats ? "✓ " : ""}{t("myMessages.repeat.setting")}</Text>
       </Pressable>
       {layout.compact ? null : searchBox}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
