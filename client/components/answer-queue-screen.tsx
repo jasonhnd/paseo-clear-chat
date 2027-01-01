@@ -34,7 +34,10 @@ import {
   getStoredQueueTriage, rememberQueueTriage, subscribeEnhancerPreferences, useEnhancerPreferences,
 } from "../preferences";
 import type { Translate } from "../translation";
-import { mergeUnansweredAnswer, documentIsVisible, subscribeDocumentVisibility } from "../unanswered-badges";
+import {
+  activeUnansweredBadgeStore, mergeUnansweredAnswer, documentIsVisible, subscribeDocumentVisibility,
+  subscribeUnansweredBadgeStore, type UnansweredBadgeSnapshot, type UnansweredBadgeStore,
+} from "../unanswered-badges";
 import { cachedOptionPreviewText, retainOptionPreviewKeys } from "../../shared/option-preview";
 import {
   cachedQuestionSignature, retainQuestionIdentityKeys, sameQuestionSignature, type QuestionSignature,
@@ -53,12 +56,42 @@ import { isTextEditor, isVisibleFocusSurface } from "./web-focus";
 
 const rowKey = queueRowKey;
 /**
- * How often an open, visible queue asks the host again. The row timer inside `QueueRows`
- * only redraws wait ages; this clock spends a scan. The service keeps its own budget, so
- * this number is a user-visible latency, not a read budget: a new question can take up to
- * a minute to show up, and this is not a notification path.
+ * How often an open, visible queue falls back to asking the host again. The row timer
+ * inside `QueueRows` only redraws wait ages; this clock spends a scan. The service keeps
+ * its own budget, so this number is a user-visible fallback, not a read budget: a change
+ * in the shared unanswered store (a restored conversation, a new question, one answered
+ * elsewhere, an approval) already asks again within about a second, and this is not a
+ * notification path.
  */
 const QUEUE_SCAN_INTERVAL_MS = 60_000;
+/** The shared store coalesces its own scans for 400 ms; the queue waits the same to follow a change. */
+const QUEUE_STORE_CHANGE_DELAY_MS = 400;
+/** Two scans caused by shared-store changes stay about a second apart. */
+const QUEUE_STORE_SCAN_GAP_MS = 1_000;
+/** The store's own scan on a page return repeats what the return scan reads; absorb such an answer this long. */
+const QUEUE_STORE_RETURN_WINDOW_MS = 1_500;
+/** The questions and unchecked conversations of one scan, as the store content key spells them. */
+function unansweredQuestionKey(
+  rows: readonly { agentId: string; askedAt: number; replyText?: string }[],
+  unchecked: readonly { agentId: string }[],
+): string {
+  const rowKeys = rows.map(row => JSON.stringify([row.agentId, row.askedAt, row.replyText ?? null])).sort().join("\n");
+  const uncheckedKeys = unchecked.map(row => row.agentId).sort().join("\n");
+  return `${rowKeys}\u0002${uncheckedKeys}`;
+}
+/**
+ * The shared unanswered store's content the queue follows: the waiting questions (by
+ * conversation, reply time and reply text), the conversations a scan could not check and
+ * the pending approvals. A new snapshot object holding the same content is not a change.
+ */
+export function unansweredBadgeContentKey(
+  snapshot: Pick<UnansweredBadgeSnapshot, "rows" | "unchecked" | "permissions">,
+): string {
+  const permissions = snapshot.permissions
+    .map(row => JSON.stringify([row.agentId, row.toolName ?? null, row.since ?? null, row.parent?.agentId ?? null, row.request ?? null]))
+    .sort().join("\n");
+  return `${unansweredQuestionKey(snapshot.rows, snapshot.unchecked)}\u0002${permissions}`;
+}
 const touch = { minHeight: 44, minWidth: 44, paddingHorizontal: 10, justifyContent: "center" as const };
 /**
  * Columns one character takes on the row's second line. Han, kana, hangul, full-width forms
@@ -378,6 +411,22 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     if (wideConversation && conversationSheet) setConversationSheet(false);
   }, [wideConversation, conversationSheet]);
   const scanToken = React.useRef<object | null>(null);
+  // One follow-up scan is remembered while a scan runs; more requests in that time share it.
+  const rescanQueued = React.useRef(false);
+  // What the last successful scan read, to tell the store's return answer from a new change.
+  const scannedQuestionKey = React.useRef<string | null>(null);
+  // Set by the shared-store follower; called when a scan settles.
+  const scanSettled = React.useRef<(() => void) | null>(null);
+  // False once the screen unmounted; a scan or timer that settles later sends nothing.
+  const mountedRef = React.useRef(true);
+  // Written when a refusal is seen and cleared by a later success; the render below keeps it
+  // in step with the list. Read by background scans before any render has run.
+  const deniedRef = React.useRef(false);
+  /** One guard for every background rescan: mounted, page visible, caller not refused. */
+  const canBackgroundScan = React.useCallback(
+    () => mountedRef.current && documentIsVisible() && !deniedRef.current,
+    [],
+  );
   const unchecked = React.useRef<string[]>([]);
   const root = React.useRef<HTMLElement | null>(null);
   const reportReady = React.useCallback((row: UnansweredQuestionRow) => setVerifiedRow(row), []);
@@ -467,9 +516,12 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   }, []);
 
   const refresh = React.useCallback(async (background = false) => {
-    if (scanToken.current) return;
+    // A scan already running does not stack another one: it is remembered and runs once
+    // after the current scan settles.
+    if (scanToken.current) { rescanQueued.current = true; return; }
     const token = {};
     scanToken.current = token;
+    scannedQuestionKey.current = null;
     // A clock tick is not something the reader asked for: it must not trade the list or the
     // empty state for a loading line, and it must not take the Refresh button away.
     if (!background) setRefreshing(true);
@@ -479,12 +531,15 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         ...(unchecked.current.length ? { queueUnchecked: unchecked.current } : {}),
       });
       if (scanToken.current !== token) return;
+      // The host answered, so any earlier refusal no longer holds.
+      deniedRef.current = false;
       if (result.unsupported) throw new Error("Queue unavailable");
       // A scoped recheck that started after this scan already holds the newer view; an older
       // full scan must not put a card it re-read back into the unread list.
       if (result.generatedAt !== undefined && lastScanAt.current !== undefined && result.generatedAt < lastScanAt.current) return;
       if (result.generatedAt !== undefined) lastScanAt.current = result.generatedAt;
       unchecked.current = result.unchecked.map(row => row.agentId);
+      scannedQuestionKey.current = unansweredQuestionKey(result.rows, result.unchecked);
       const verified = { ...result, rows: queueRowsWithVerifiedReplyText(result.rows) };
       setList(previous => {
         const complete = !result.directoryPartial && result.unchecked.length === 0;
@@ -494,7 +549,10 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       });
     } catch (error) {
       if (scanToken.current === token) {
-        setList(previous => isAccessDeniedError(error)
+        const denied = isAccessDeniedError(error);
+        // Recorded before any render: the follow-up decision in finally runs first.
+        if (denied) deniedRef.current = true;
+        setList(previous => denied
           ? { ...previous, status: "denied", unchecked: [], directoryPartial: false }
           : { ...previous, status: "error" });
       }
@@ -502,9 +560,17 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
       if (scanToken.current === token) {
         scanToken.current = null;
         if (!background) setRefreshing(false);
+        scanSettled.current?.();
+        if (rescanQueued.current) {
+          rescanQueued.current = false;
+          // One follow-up is enough. A hidden page, a refused caller and an unmounted
+          // screen send nothing; the return scan on a visible page reads everything the
+          // remembered request would have read.
+          if (canBackgroundScan()) void refresh(true);
+        }
       }
     }
-  }, [request]);
+  }, [request, canBackgroundScan]);
   /**
    * Re-read only the unread conversations a workspace names. The list, the current card
    * and every other workspace stay as they are; a subset result is merged by its IDs and
@@ -518,6 +584,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     setCoverageFailed(false);
     try {
       const result = await request({ fresh: true, queue: true, queueRecheckAgentIds: ids });
+      deniedRef.current = false;
       if (result.unsupported) throw new Error("Queue unavailable");
       // A full scan that finished while this subset was in flight may have started later;
       // compare with the newest scan now, not with the one that was newest when we asked.
@@ -528,7 +595,10 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
         return { ...previous, rows: merged.rows, unchecked: merged.unchecked };
       });
     } catch (error) {
-      if (isAccessDeniedError(error)) {
+      const denied = isAccessDeniedError(error);
+      // Recorded before any render, as the full scan does.
+      if (denied) deniedRef.current = true;
+      if (denied) {
         setList(previous => ({ ...previous, status: "denied", unchecked: [], directoryPartial: false }));
       } else {
         setCoverageFailed(true);
@@ -538,8 +608,13 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     }
   }, [list.unchecked, recheckingCoverage, request]);
   React.useEffect(() => {
+    mountedRef.current = true;
     void refresh();
-    return () => { scanToken.current = null; };
+    return () => {
+      mountedRef.current = false;
+      scanToken.current = null;
+      rescanQueued.current = false;
+    };
   }, [refresh]);
   // What counts as new is decided from the rows the screen actually shows, so a row kept
   // from the last good answer on an incomplete scan is never announced twice.
@@ -551,6 +626,7 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
   // when it comes back instead of waiting for the next minute. The open scan above already
   // ran, so this effect only starts the clock.
   const queueDenied = list.status === "denied";
+  React.useEffect(() => { deniedRef.current = queueDenied; }, [queueDenied]);
   React.useEffect(() => {
     let timer: ReturnType<typeof setInterval> | null = null;
     let visible = documentIsVisible();
@@ -574,6 +650,114 @@ export function AnswerQueueScreen({ theme, host, layout, params, navigation }: P
     });
     return () => { stop(); unsubscribe(); stopRetry(); };
   }, [refresh, queueDenied]);
+  // The sidebar counts and this queue share one unanswered store. When its content
+  // changes — a conversation restored from the archive, a new question, one answered
+  // elsewhere, an approval — the queue rescans its own full rows as a background scan.
+  // A burst of changes shares one scan, two change-caused scans stay about a second
+  // apart, and the queue's scan never writes to the store, so the two cannot loop. While
+  // the queue is open it holds the store, so switching the sidebar counts off does not
+  // stop the data it follows. A hidden page waits for its return scan, a refused caller
+  // sends nothing extra, and a store registered or replaced later is followed too.
+  React.useEffect(() => {
+    const follow = {
+      key: null as string | null,
+      lastScanAt: null as number | null,
+      timer: null as ReturnType<typeof setTimeout> | null,
+      returning: false,
+      returnTimer: null as ReturnType<typeof setTimeout> | null,
+      pendingReturnKey: null as string | null,
+    };
+    let retained: UnansweredBadgeStore | null = null;
+    let release: (() => void) | null = null;
+    const clearTimer = (slot: "timer" | "returnTimer") => {
+      const handle = follow[slot];
+      if (handle === null) return;
+      clearTimeout(handle);
+      follow[slot] = null;
+    };
+    /** Point the hold at the active store; true when the store appeared or was replaced. */
+    const retainActive = (): boolean => {
+      const store = activeUnansweredBadgeStore();
+      if (store === retained) return false;
+      release?.();
+      release = store?.retain() ?? null;
+      retained = store;
+      return true;
+    };
+    const scanAfterChange = () => {
+      follow.timer = null;
+      if (!canBackgroundScan()) return;
+      const gap = follow.lastScanAt === null ? 0 : Math.max(0, QUEUE_STORE_SCAN_GAP_MS - (Date.now() - follow.lastScanAt));
+      if (gap > 0) { follow.timer = setTimeout(scanAfterChange, gap); return; }
+      follow.lastScanAt = Date.now();
+      void refresh(true);
+    };
+    const settleReturnAnswer = () => {
+      const pendingKey = follow.pendingReturnKey;
+      if (pendingKey === null) return;
+      follow.pendingReturnKey = null;
+      if (scannedQuestionKey.current !== null && pendingKey === scannedQuestionKey.current) return;
+      // A remembered follow-up reads fresh data; no separate scan is needed for this answer.
+      if (rescanQueued.current || !canBackgroundScan()) return;
+      clearTimer("timer");
+      follow.timer = setTimeout(scanAfterChange, QUEUE_STORE_CHANGE_DELAY_MS);
+    };
+    const onStoreChange = () => {
+      const store = activeUnansweredBadgeStore();
+      const key = store ? unansweredBadgeContentKey(store.getSnapshot()) : null;
+      if (retainActive()) {
+        // A store appearing or replacing another starts from what it holds now.
+        follow.key = key;
+        clearTimer("timer");
+        return;
+      }
+      if (key === null || key === follow.key) return;
+      follow.key = key;
+      // On a page return the store's own scan answers with what the return scan already
+      // read; that answer is not a second reason to scan. A genuinely new change still is.
+      if (follow.returning) {
+        follow.returning = false;
+        clearTimer("returnTimer");
+        const snapshot = store!.getSnapshot();
+        const questionKey = unansweredQuestionKey(snapshot.rows, snapshot.unchecked);
+        if (scanToken.current !== null) {
+          // The return scan is still running; settle with its answer when it finishes.
+          follow.pendingReturnKey = questionKey;
+          return;
+        }
+        if (scannedQuestionKey.current !== null && questionKey === scannedQuestionKey.current) return;
+      }
+      if (!canBackgroundScan()) return;
+      clearTimer("timer");
+      follow.timer = setTimeout(scanAfterChange, QUEUE_STORE_CHANGE_DELAY_MS);
+    };
+    retainActive();
+    const initial = activeUnansweredBadgeStore();
+    follow.key = initial ? unansweredBadgeContentKey(initial.getSnapshot()) : null;
+    scanSettled.current = settleReturnAnswer;
+    const stopStore = subscribeUnansweredBadgeStore(onStoreChange);
+    const stopVisibility = subscribeDocumentVisibility(() => {
+      // The return scan reads everything; a hidden page does not follow changes.
+      clearTimer("timer");
+      clearTimer("returnTimer");
+      follow.pendingReturnKey = null;
+      follow.returning = documentIsVisible();
+      if (follow.returning) {
+        follow.returnTimer = setTimeout(() => { follow.returnTimer = null; follow.returning = false; }, QUEUE_STORE_RETURN_WINDOW_MS);
+      }
+    });
+    return () => {
+      clearTimer("timer");
+      clearTimer("returnTimer");
+      follow.pendingReturnKey = null;
+      scanSettled.current = null;
+      stopStore();
+      stopVisibility();
+      release?.();
+      release = null;
+      retained = null;
+    };
+  }, [refresh, canBackgroundScan]);
   React.useEffect(() => {
     const node = root.current;
     if (node && isVisibleFocusSurface(node) && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true });

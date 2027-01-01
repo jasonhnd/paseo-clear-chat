@@ -112,6 +112,15 @@ export const historySearchResultSchema = z.object({
     agentId: z.string(),
     title: z.string().nullable(),
   })).default([]),
+  /**
+   * At least one unfinished conversation can be read further back by searching the same
+   * query again: it holds a cursor the host has not rejected, and its read stopped only at
+   * the search's page, row or time budget. A failed read, a rejected cursor, an older page
+   * with no cursor and a cursor that stopped moving are not continued by another search,
+   * and a coverage gap alone (a conversation already read to its beginning) never sets
+   * this. Absent on a host that does not report it.
+   */
+  timelineContinuable: z.boolean().optional(),
   /** Archive months whose messages were stored as counts without text. */
   countOnlyMonths: z.array(monthSchema).default([]),
   /** The decision sweep still has older days to record; decision hits may be short. */

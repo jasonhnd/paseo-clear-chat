@@ -15,6 +15,8 @@ export type AccessDeniedSource = "history" | "unanswered" | "ledger" | "outcomes
 
 /** How often a refused surface asks again while the page stays visible. */
 export const ACCESS_DENIED_RETRY_MS = 5 * 60_000;
+/** A refused page shown again asks again once the last ask finished this long ago. */
+export const ACCESS_DENIED_SHOWN_RETRY_MS = 10_000;
 
 const denied = new Set<AccessDeniedSource>();
 const listeners = new Set<() => void>();

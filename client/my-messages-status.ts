@@ -107,7 +107,15 @@ export function useMyMessagesStatus(agents: PaseoApi["agents"], hostId: string):
       unavailable();
       return;
     }
-    const stopUpdates = agents.subscribe(onUpdate);
+    let stopUpdates: (() => void) | undefined;
+    try {
+      stopUpdates = agents.subscribe(onUpdate);
+    } catch {
+      // The update stream cannot be opened: keep the existing unavailable picture and do
+      // not read a directory subscription that would only stay frozen.
+      unavailable();
+      return;
+    }
     void Promise.resolve().then(() => {
       if (!abort.signal.aborted) return agents.list({ ...query, page: { limit: pageSize }, subscribe: {} });
     }).then(first => {
@@ -127,7 +135,7 @@ export function useMyMessagesStatus(agents: PaseoApi["agents"], hostId: string):
       });
       stop = () => { unsubscribe(); release(); };
     }).catch(unavailable);
-    return () => { abort.abort(); stopUpdates(); stop?.(); };
+    return () => { abort.abort(); stopUpdates?.(); stop?.(); };
   }, [agents, hostId]);
   return status;
 }

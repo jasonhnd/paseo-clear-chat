@@ -1017,15 +1017,104 @@ test("a transient day-count failure keeps the calendar skeleton when the day RPC
   assert.equal(cell(recovered, "Mar 15 Sun").props.accessibilityLabel, "Mar 15 Sun, 1 message");
 });
 
-test("a host that rejects both history methods falls back to the today page after one retry", async t => {
+test("a host whose history methods both fail stays on the calendar error page without the timeline", async t => {
   const directory = [agent("alpha", "Alpha conversation", at(0, 9))];
-  const histories = new Map([["alpha", [timelineMessage("today through the timeline", at(0, 9), 1)]]]);
+  const histories = new Map([["alpha", [timelineMessage("owner message through the timeline", at(0, 9), 1)]]]);
   let daysCalls = 0;
   let dayCalls = 0;
-  const unavailable = async () => { throw Object.assign(new Error("handler failed"), { code: "handler_error" }); };
   const history = {
-    days: async () => { daysCalls += 1; return unavailable(); },
-    day: async () => { dayCalls += 1; return unavailable(); },
+    days: async () => { daysCalls += 1; throw Object.assign(new Error("handler failed"), { code: "handler_error" }); },
+    day: async () => { dayCalls += 1; throw Object.assign(new Error("handler failed"), { code: "handler_error" }); },
+  };
+  const { draw, one, all, h, paseo } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  draw();
+  await flush();
+  const view = draw();
+  assert.equal(one(view, "my-messages-access-denied"), undefined);
+  assert.ok(one(view, "my-messages-calendar-grid"), "the calendar stays");
+  assert.ok(one(view, "my-messages-calendar-days-failed"));
+  assert.equal(h.text(view).includes("owner message through the timeline"), false,
+    "the owner's timeline message is never listed");
+  assert.equal(h.text(view).includes("From you today"), false);
+  assert.equal(paseo.reads.length, 0, "the timeline is read zero times");
+  assert.equal(daysCalls, 2, "the days read is retried exactly once");
+  assert.equal(dayCalls, 2, "the day read is retried exactly once");
+  assert.equal(all(view, "my-messages-calendar-days-retry").length, 1, "exactly one retry button");
+  assert.equal(all(view, "my-messages-screen-retry").length, 0, "no second retry on the day block");
+});
+
+test("the error page retry restores the calendar and another day never reads the timeline", async t => {
+  const directory = [agent("alpha", "Alpha conversation", at(0, 9))];
+  const histories = new Map([["alpha", [timelineMessage("owner secret", at(0, 9), 1)]]]);
+  let failing = true;
+  const history = {
+    days: async () => {
+      if (failing) throw Object.assign(new Error("handler failed"), { code: "handler_error" });
+      return daysResult({ [dayKey(0)]: 1 });
+    },
+    day: async () => {
+      if (failing) throw Object.assign(new Error("handler failed"), { code: "handler_error" });
+      return dayResult([{ agentId: "alpha", at: at(0, 9), text: "rpc row" }]);
+    },
+  };
+  const { draw, one, all, cell, h, paseo } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  draw();
+  await flush();
+  let view = draw();
+  assert.ok(one(view, "my-messages-calendar-days-failed"));
+  cell(view, "Mar 14 Sat").props.onPress();
+  await flush();
+  view = draw();
+  assert.equal(paseo.reads.length, 0, "another day on the error page reads no timeline");
+  assert.ok(one(view, "my-messages-calendar-day-failed"));
+  assert.equal(all(view, "my-messages-calendar-days-retry").length, 1);
+  assert.equal(h.text(view).includes("owner secret"), false);
+  failing = false;
+  one(view, "my-messages-calendar-days-retry").props.onPress();
+  await flush();
+  await flush();
+  view = draw();
+  assert.equal(one(view, "my-messages-calendar-days-failed"), undefined);
+  assert.ok(h.text(view).includes("rpc row"), "the calendar day list comes back after the retry");
+});
+
+test("a retry from the error page that is refused shows the permission page", async t => {
+  const directory = [agent("alpha", "Alpha conversation", at(0, 9))];
+  const histories = new Map([["alpha", [timelineMessage("owner secret", at(0, 9), 1)]]]);
+  let refused = false;
+  const denied = () => Object.assign(new Error("Session is not authorized for plugin RPC clear-chat.history.days"), {
+    name: "DaemonRpcError", code: "access_denied",
+  });
+  const history = {
+    days: async () => { throw refused ? denied() : Object.assign(new Error("handler failed"), { code: "handler_error" }); },
+    day: async () => { throw Object.assign(new Error("handler failed"), { code: "handler_error" }); },
+  };
+  const { draw, one, h } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  draw();
+  await flush();
+  let view = draw();
+  assert.ok(one(view, "my-messages-calendar-days-failed"));
+  refused = true;
+  one(view, "my-messages-calendar-days-retry").props.onPress();
+  await flush();
+  await flush();
+  view = draw();
+  assert.ok(one(view, "my-messages-access-denied"), "the refusal shows the permission page");
+  assert.equal(h.text(view).includes("owner secret"), false);
+});
+
+test("a missing day method after a failed days read falls back to the today page", async t => {
+  const directory = [agent("alpha", "Alpha conversation", at(0, 9))];
+  const histories = new Map([["alpha", [timelineMessage("today through the timeline", at(0, 9), 1)]]]);
+  const history = {
+    days: async () => { throw Object.assign(new Error("handler failed"), { code: "handler_error" }); },
+    day: async () => { throw Object.assign(new Error("no such method"), { code: "METHOD_NOT_FOUND" }); },
   };
   const { draw, one, h } = fixture(t, { historyRpc: history, directory, histories });
   draw();
@@ -1033,10 +1122,73 @@ test("a host that rejects both history methods falls back to the today page afte
   draw();
   await flush();
   const view = draw();
-  assert.equal(one(view, "my-messages-calendar-grid"), undefined, "no dead calendar with an unusable Retry");
+  assert.equal(one(view, "my-messages-calendar-days-failed"), undefined);
   assert.match(h.text(one(view, "my-messages-screen-summary")), /From you today: 1/);
-  assert.equal(daysCalls, 2, "the days read is retried exactly once before falling back");
-  assert.equal(dayCalls, 2, "the day read is retried exactly once before falling back");
+  assert.match(h.text(view), /today through the timeline/);
+});
+
+test("a failed day read after a successful days read still fills the list from the timeline", async t => {
+  const today = dayKey(0);
+  const directory = [agent("alpha", "Alpha conversation", at(0, 9))];
+  const histories = new Map([["alpha", [timelineMessage("timeline supplement", at(0, 9), 1)]]]);
+  const history = {
+    days: async () => daysResult({ [today]: 1 }),
+    day: async () => { throw Object.assign(new Error("handler failed"), { code: "handler_error" }); },
+  };
+  const { draw, one, h, paseo } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  const view = draw();
+  assert.match(h.text(view), /timeline supplement/);
+  assert.ok(paseo.reads.length >= 1, "the timeline is read once permission is proven");
+  assert.equal(one(view, "my-messages-calendar-days-failed"), undefined);
+});
+
+test("a missing day method after a successful days read still fills the list from the timeline", async t => {
+  const directory = [agent("alpha", "Alpha conversation", at(0, 9))];
+  const histories = new Map([["alpha", [timelineMessage("timeline supplement", at(0, 9), 1)]]]);
+  const history = {
+    days: async () => daysResult({ [dayKey(0)]: 1 }),
+    day: async () => { throw Object.assign(new Error("no such method"), { code: "METHOD_NOT_FOUND" }); },
+  };
+  const { draw, one, h } = fixture(t, { historyRpc: history, directory, histories });
+  draw();
+  await flush();
+  const view = draw();
+  assert.ok(one(view, "my-messages-calendar-grid"));
+  assert.match(h.text(view), /timeline supplement/);
+});
+
+test("a day that fails on its own keeps its summary line and its own retry", async t => {
+  const history = {
+    days: async () => daysResult({ [dayKey(0)]: 1 }),
+    day: async () => { throw Object.assign(new Error("handler failed"), { code: "handler_error" }); },
+  };
+  const { draw, one, all, paseo } = fixture(t, { historyRpc: history, directory: [] });
+  paseo.agents.list = async () => { throw new Error("directory unavailable"); };
+  draw();
+  await flush();
+  const view = draw();
+  assert.ok(one(view, "my-messages-screen-summary"));
+  assert.equal(one(view, "my-messages-calendar-days-failed"), undefined);
+  assert.ok(all(view, "my-messages-screen-retry").length >= 1);
+});
+
+test("a failed days read with a working day RPC keeps the calendar skeleton", async t => {
+  const today = dayKey(0);
+  const directory = [agent("alpha", "Alpha conversation", at(0, 9))];
+  const history = {
+    days: async () => { throw Object.assign(new Error("handler failed"), { code: "handler_error" }); },
+    day: async () => dayResult([{ agentId: "alpha", at: at(0, 9), text: "rpc row" }]),
+  };
+  const { draw, one, h } = fixture(t, { historyRpc: history, directory });
+  draw();
+  await flush();
+  const view = draw();
+  assert.ok(one(view, "my-messages-calendar-grid"));
+  assert.ok(one(view, "my-messages-calendar-days-failed"));
+  assert.match(h.text(view), /rpc row/);
+  assert.equal(h.text(view).includes("From you today"), false);
 });
 
 test("a day RPC that answered before keeps the skeleton when both reads fail later", async t => {
@@ -3580,4 +3732,1189 @@ test("wide: a keyboard card above the left pane's visible box scrolls up by only
   tip.props.ref(pane.card);
   assert.deepEqual(pane.writes, [30], "the pane moves up by the 20 px the card is cut off at the top");
   assert.deepEqual(pane.focused, [], "the keyboard focus stays where it was");
+});
+
+
+test("the DOM observer reports a hidden page shown again once and disconnects on unmount", t => {
+  const { createToolHarness } = require("./helpers/tool-harness.cjs");
+  const h = createToolHarness("web", { locale: "en" });
+  t.after(() => h.dispose());
+  const listeners = new Map();
+  const doc = {
+    visibilityState: "visible",
+    addEventListener(type, handler) { listeners.set(type, handler); },
+    removeEventListener(type, handler) { if (listeners.get(type) === handler) listeners.delete(type); },
+  };
+  const priorDoc = globalThis.document;
+  const priorWin = globalThis.window;
+  const priorObserver = globalThis.MutationObserver;
+  globalThis.document = doc;
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  let instance = null;
+  globalThis.MutationObserver = class {
+    constructor(callback) { this.callback = callback; this.targets = []; this.disconnected = false; instance = this; }
+    observe(target, options) { this.targets.push({ target, options }); }
+    disconnect() { this.disconnected = true; }
+  };
+  t.after(() => {
+    if (priorDoc === undefined) delete globalThis.document; else globalThis.document = priorDoc;
+    if (priorWin === undefined) delete globalThis.window; else globalThis.window = priorWin;
+    if (priorObserver === undefined) delete globalThis.MutationObserver; else globalThis.MutationObserver = priorObserver;
+  });
+  const page = { hidden: true };
+  const hiddenNode = {};
+  const root = {
+    isConnected: true,
+    ownerDocument: doc,
+    parentElement: { parentElement: null },
+    closest: () => (page.hidden ? hiddenNode : null),
+    checkVisibility: () => !page.hidden,
+  };
+  const shown = [];
+  const stop = h.load("client/page-shown-refresh.ts").installShownRefresh({
+    onShown: reason => shown.push(reason),
+    getRoot: () => root,
+  });
+  assert.ok(instance, "a real observer watches the page's ancestors");
+  assert.equal(instance.targets.length, 2, "the root and its ancestor are watched");
+  assert.deepEqual(instance.targets[0].options.attributeFilter.includes("hidden"), true);
+
+  instance.callback();
+  assert.deepEqual(shown, [], "a hidden page reports nothing");
+  page.hidden = false;
+  instance.callback();
+  assert.deepEqual(shown, ["visible"], "the page showing again reports once");
+  instance.callback();
+  assert.deepEqual(shown, ["visible"], "an unrelated attribute change does not report again");
+  stop();
+  assert.equal(instance.disconnected, true, "unmounting disconnects the observer");
+  page.hidden = true;
+  page.hidden = false;
+  instance.callback();
+  assert.deepEqual(shown, ["visible"], "no report after unmount");
+});
+
+function shavingDocument(t, initial = "visible") {
+  const listeners = new Map();
+  const doc = {
+    visibilityState: initial,
+    addEventListener(type, handler) { listeners.set(type, handler); },
+    removeEventListener(type, handler) { if (listeners.get(type) === handler) listeners.delete(type); },
+  };
+  const winListeners = new Map();
+  const win = {
+    addEventListener(type, handler) { winListeners.set(type, handler); },
+    removeEventListener(type, handler) { if (winListeners.get(type) === handler) winListeners.delete(type); },
+  };
+  const priorDoc = globalThis.document;
+  const priorWin = globalThis.window;
+  globalThis.document = doc;
+  globalThis.window = win;
+  t.after(() => {
+    if (priorDoc === undefined) delete globalThis.document;
+    else globalThis.document = priorDoc;
+    if (priorWin === undefined) delete globalThis.window;
+    else globalThis.window = priorWin;
+  });
+  return {
+    doc, win, listeners, winListeners,
+    hide() { doc.visibilityState = "hidden"; listeners.get("visibilitychange")(); },
+    show() { doc.visibilityState = "visible"; listeners.get("visibilitychange")(); },
+    focus() { winListeners.get("focus")(); },
+  };
+}
+
+test("showing the calendar page again reads it quietly; focus waits ten seconds; unmounting clears the listeners", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  let version = "quiet old row";
+  const realDay = history.day;
+  let dayReads = 0;
+  let dayGate = null;
+  history.day = async input => {
+    dayReads += 1;
+    if (dayGate) await dayGate;
+    return dayResult([{ agentId: "alpha", at: at(0, 9), text: version }]);
+  };
+  const dom = shavingDocument(t);
+  const { draw, one, h, timers } = fixture(t, { historyRpc: history, clock: () => now });
+  draw();
+  await flush();
+  const daysCalls = () => history.calls.filter(([kind]) => kind === "days").length;
+  assert.equal(daysCalls(), 1);
+  assert.equal(dayReads, 1);
+  assert.ok(dom.listeners.has("visibilitychange"), "the page listens for visibility changes");
+  assert.ok(dom.winListeners.has("focus"), "the page listens for window focus");
+  assert.equal(h.text(draw()).includes("quiet old row"), true);
+
+  // Five seconds is too soon for a visible page and for a focus.
+  now += 5_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  assert.equal(daysCalls(), 1, "under ten seconds the page does not read");
+  dom.focus();
+  await flush();
+  assert.equal(daysCalls(), 1, "focus waits ten seconds");
+
+  // Two signals at once start one read, and the old day stays on screen until the new one is in.
+  version = "quiet new row";
+  now += 5_000;
+  let release;
+  dayGate = new Promise(resolve => { release = resolve; });
+  dom.hide();
+  dom.show();
+  dom.focus();
+  await flush();
+  assert.equal(daysCalls(), 2, "two signals at once read once");
+  const during = draw();
+  assert.equal(h.text(during).includes("quiet old row"), true, "the old day stays while the quiet read runs");
+  assert.equal(one(during, "my-messages-screen-progress"), undefined, "no reading line appears");
+  release();
+  dayGate = null;
+  await flush();
+  assert.equal(h.text(draw()).includes("quiet new row"), true);
+  assert.equal(timers.pending.size, 1, "no extra timer is armed by the quiet read");
+
+  // The window regains focus after ten seconds: one read.
+  now += 9_000;
+  dom.focus();
+  await flush();
+  assert.equal(daysCalls(), 2, "focus under ten seconds reads nothing");
+  now += 1_001;
+  dom.focus();
+  await flush();
+  assert.equal(daysCalls(), 3);
+
+  // Unmounting removes both listeners.
+  h.unmount();
+  assert.equal(dom.listeners.has("visibilitychange"), false);
+  assert.equal(dom.winListeners.has("focus"), false);
+});
+
+test("a quiet reread while searching leaves the query and results alone", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.search = async () => ({
+    total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false,
+    timelinePartial: false, timelinePartialConversations: [], countOnlyMonths: [],
+    decisionBackfillPending: false, matchMs: 1,
+  });
+  const dom = shavingDocument(t);
+  const { draw, one, h, timers } = fixture(t, { historyRpc: history, clock: () => now });
+  draw();
+  await flush();
+  one(draw(), "my-messages-search-input").props.onChangeText("plan");
+  const pause = [...timers.pending.entries()].find(([, entry]) => entry.ms < 1_000);
+  assert.ok(pause, "the search pause is armed");
+  timers.pending.delete(pause[0]);
+  pause[1].callback();
+  await flush();
+  assert.equal(one(draw(), "my-messages-search-input").props.value, "plan");
+  const before = history.calls.filter(([kind]) => kind === "days").length;
+
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  const tree = draw();
+  assert.equal(history.calls.filter(([kind]) => kind === "days").length, before + 1, "the page reread its days");
+  assert.equal(one(tree, "my-messages-search-input").props.value, "plan", "the search text stays");
+  assert.ok(one(tree, "my-messages-search-results"), "the search results stay on screen");
+});
+
+function weekDecision(overrides = {}) {
+  return {
+    at: at(-1, 9, 5),
+    agentId: "alpha",
+    title: "Plan talk",
+    question: 1,
+    questionTitle: "Which plan?",
+    letter: "A",
+    optionText: "Basic",
+    note: null,
+    source: "card",
+    unmatched: false,
+    text: "1A",
+    ...overrides,
+  };
+}
+
+const WEEK_DAYS = Array.from({ length: 7 }, (_, index) => dayKey(-6 + index));
+
+function countingHistory(dayDecisions) {
+  const dayCalls = new Map();
+  let daysCalls = 0;
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  const readDays = history.days;
+  history.days = async input => { daysCalls += 1; return readDays(input); };
+  history.day = async input => {
+    const day = input.day;
+    dayCalls.set(day, (dayCalls.get(day) ?? 0) + 1);
+    return dayResult([], { decisions: dayDecisions(day) });
+  };
+  return { history, dayCalls, daysCalls: () => daysCalls };
+}
+
+test("a quiet reread of the open week keeps the shown week until every day answers, then swaps once", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let version = "old";
+  let holdDay = null;
+  let holdGate = null;
+  const dayCalls = new Map();
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.day = async input => {
+    const day = input.day;
+    dayCalls.set(day, (dayCalls.get(day) ?? 0) + 1);
+    const decisions = day === dayKey(-1)
+      ? [version === "old"
+        ? weekDecision({ at: at(-1, 9), optionText: "Old pick" })
+        : weekDecision({ at: at(-1, 10), letter: "B", optionText: "New pick", text: "1B" })]
+      : [];
+    const gate = holdGate !== null && day === holdDay ? holdGate : null;
+    if (gate) { holdGate = null; await gate; }
+    return dayResult([], { decisions });
+  };
+  const dom = shavingDocument(t);
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-decision-week"));
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose A: Old pick"));
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 1"));
+
+  version = "new";
+  let release;
+  holdDay = dayKey(-2);
+  holdGate = new Promise(resolve => { release = resolve; });
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  tree = draw();
+  assert.equal(one(tree, "my-messages-week-loading"), undefined, "no loading line flashes during the quiet reread");
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose A: Old pick"),
+    "the shown week stays while one day is still reading");
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 1"),
+    "the count does not drop during the quiet reread");
+  one(tree, "my-messages-week-copy-markdown").props.onPress();
+  await flush();
+  assert.ok(String(h.copies.at(-1)).includes("Old pick"), "copy keeps working with the shown week");
+
+  release();
+  holdGate = null;
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose B: New pick"),
+    "the new week replaces the shown one once every day has answered");
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 1"));
+  assert.equal(one(tree, "my-messages-week-loading"), undefined);
+});
+
+// The host stores a new decision while it answers history.days; history.day only reads what is
+// already stored. A week read sent beside the days read therefore misses the newest decision.
+function storedByDaysHistory() {
+  const state = { stored: false, answered: false, gate: null, daysCalls: 0, weekReads: 0 };
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.days = async () => {
+    state.daysCalls += 1;
+    if (state.gate) await state.gate;
+    if (state.answered) state.stored = true;
+    return daysResult({ [dayKey(0)]: 1 });
+  };
+  history.day = async input => {
+    if (input.day === dayKey(-1)) state.weekReads += 1;
+    const decisions = input.day !== dayKey(-1) ? [] : state.stored
+      ? [weekDecision({ at: at(-1, 9), optionText: "Old pick" }),
+        weekDecision({ at: at(-1, 10), letter: "B", optionText: "New pick", text: "1B" })]
+      : [weekDecision({ at: at(-1, 9), optionText: "Old pick" })];
+    return dayResult([], { decisions });
+  };
+  return { history, state };
+}
+
+test("the week waits for the days answer, which is what stores a new decision", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const { history, state } = storedByDaysHistory();
+  const dom = shavingDocument(t);
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 1"));
+  const before = state.weekReads;
+
+  let release;
+  state.gate = new Promise(resolve => { release = resolve; });
+  state.answered = true;
+  dom.hide();
+  now += 20_000;
+  dom.show();
+  await flush();
+  assert.equal(state.daysCalls, 2);
+  assert.equal(state.weekReads, before, "the week is not read while the days answer is pending");
+  dom.focus();
+  await flush();
+  assert.equal(state.weekReads, before, "a second signal does not read the week early either");
+  release();
+  state.gate = null;
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before + 1, "the week is read once");
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 2"));
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("New pick"));
+});
+
+test("a week change while the days answer is pending sends no late week read", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const { history, state } = storedByDaysHistory();
+  const dom = shavingDocument(t);
+  const { draw, one } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  const before = state.weekReads;
+  let release;
+  state.gate = new Promise(resolve => { release = resolve; });
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  draw();
+  release();
+  await flush();
+  await flush();
+  assert.equal(state.weekReads, before, "a closed week is not read when the days answer arrives");
+});
+
+test("coming back under ten seconds leaves the open week alone; focus at ten seconds rereads it once", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const { history, dayCalls, daysCalls } = countingHistory(() => []);
+  const dom = shavingDocument(t);
+  const { draw, one } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-decision-week"));
+  assert.equal(daysCalls(), 1);
+  const before = new Map(dayCalls);
+  assert.equal(before.get(dayKey(0)), 2, "the shown day is read for the calendar and for the week");
+
+  now += 5_000;
+  dom.hide();
+  dom.show();
+  dom.focus();
+  await flush();
+  assert.equal(daysCalls(), 1, "under ten seconds the page does not read");
+  for (const day of WEEK_DAYS) {
+    assert.equal(dayCalls.get(day), before.get(day), `day ${day} is not read under ten seconds`);
+  }
+
+  now += 5_000;
+  dom.focus();
+  await flush();
+  assert.equal(daysCalls(), 2, "focus at ten seconds reads the calendar once");
+  for (const day of WEEK_DAYS) {
+    assert.equal(dayCalls.get(day), before.get(day) + (day === dayKey(0) ? 2 : 1),
+      `day ${day} was read once for the week and the shown day once more`);
+  }
+  await flush();
+  assert.equal(daysCalls(), 2, "no second read follows");
+});
+
+test("visible and focus arriving together reread the week once, counting the days and every day", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const { history, dayCalls, daysCalls } = countingHistory(() => []);
+  const dom = shavingDocument(t);
+  const { draw, one } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-decision-week"));
+  const beforeDays = daysCalls();
+  const before = new Map(dayCalls);
+
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  dom.focus();
+  await flush();
+  assert.equal(daysCalls(), beforeDays + 1, "the two signals start one read");
+  for (const day of WEEK_DAYS) {
+    assert.equal(dayCalls.get(day), before.get(day) + (day === dayKey(0) ? 2 : 1),
+      `day ${day} was read once for the week and the shown day once more`);
+  }
+  await flush();
+  assert.equal(daysCalls(), beforeDays + 1, "no second read follows");
+});
+
+test("an activity read taken over after coming back rereads the open week once; one while shown does not", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let version = "old";
+  const { history, dayCalls, daysCalls } = countingHistory(day => (day === dayKey(-1)
+    ? [version === "old"
+      ? weekDecision({ at: at(-1, 9), optionText: "Old pick" })
+      : weekDecision({ at: at(-1, 10), letter: "B", optionText: "New pick", text: "1B" })]
+    : []));
+  const dom = shavingDocument(t);
+  const { draw, one, h, timers, paseo } = fixture(t, { historyRpc: history, clock: () => now });
+  const subscribers = [];
+  paseo.agents.subscribe = handler => { subscribers.push(handler); return () => {}; };
+  const emit = update => { for (const handler of [...subscribers]) handler(update); };
+  const upsert = atIso => ({ kind: "upsert", agent: { id: "alpha", status: "idle", lastUserMessageAt: atIso, labels: {} } });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-decision-week"));
+  const before = new Map(dayCalls);
+
+  // A message arrives while the page is hidden; coming back lets the activity module own the read.
+  dom.hide();
+  now += 20_000;
+  emit(upsert("2026-03-15T01:00:00Z"));
+  emit(upsert("2026-03-15T02:00:00Z"));
+  await flush();
+  assert.equal(daysCalls(), 1, "a hidden page reads nothing");
+  version = "new";
+  dom.show();
+  await flush();
+  assert.equal(daysCalls(), 1, "the activity read waits for its debounce");
+  const activityTimer = [...timers.pending.entries()].find(([, entry]) => entry.ms === 1_000);
+  assert.ok(activityTimer, "the activity read armed its one-second debounce");
+  now += 1_000;
+  timers.pending.delete(activityTimer[0]);
+  activityTimer[1].callback();
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(daysCalls(), 2, "the activity read runs once");
+  for (const day of WEEK_DAYS) {
+    assert.equal(dayCalls.get(day), before.get(day) + (day === dayKey(0) ? 2 : 1),
+      `day ${day} followed the activity read once`);
+  }
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose B: New pick"));
+  await flush();
+  assert.equal(daysCalls(), 2, "the week followed that read only once");
+
+  // A message while the page stays open reads the calendar but leaves the week alone.
+  const beforeShown = new Map(dayCalls);
+  emit(upsert("2026-03-15T03:00:00Z"));
+  await flush();
+  const quietTimer = [...timers.pending.entries()].find(([, entry]) => entry.ms === 10_000);
+  assert.ok(quietTimer, "the shown-page activity read waits for the gap");
+  now += 10_000;
+  timers.pending.delete(quietTimer[0]);
+  quietTimer[1].callback();
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(daysCalls(), 3, "the calendar read again");
+  for (const day of WEEK_DAYS) {
+    assert.equal(dayCalls.get(day), beforeShown.get(day) + (day === dayKey(0) ? 1 : 0),
+      `day ${day} was not reread by an activity refresh while shown`);
+  }
+
+  // A desktop app switch leaves the page visible, so that read may be seconds old when the
+  // window regains focus. The calendar stays quiet, but the week has its own age.
+  const beforeFocus = new Map(dayCalls);
+  now += 5_000;
+  dom.focus();
+  await flush();
+  assert.equal(daysCalls(), 3, "the calendar was read five seconds ago");
+  for (const day of WEEK_DAYS) {
+    assert.equal(dayCalls.get(day), beforeFocus.get(day) + 1, `day ${day} was reread for the week alone`);
+  }
+  dom.focus();
+  await flush();
+  for (const day of WEEK_DAYS) {
+    assert.equal(dayCalls.get(day), beforeFocus.get(day) + 1, `day ${day} is not read twice in a row`);
+  }
+});
+
+test("a failed quiet week reread keeps the shown week; a failed first week is replaced once it reads cleanly", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let version = "old";
+  let failedDay = dayKey(-2);
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.day = async input => {
+    const day = input.day;
+    if (day === failedDay) throw new Error("day read failed");
+    const decisions = day === dayKey(-1)
+      ? [version === "old"
+        ? weekDecision({ at: at(-1, 9), optionText: "Old pick" })
+        : weekDecision({ at: at(-1, 10), letter: "B", optionText: "New pick", text: "1B" })]
+      : [];
+    return dayResult([], { decisions });
+  };
+  const dom = shavingDocument(t);
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-week-partial"), "the first week load shows its failed day");
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose A: Old pick"));
+
+  version = "new";
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose A: Old pick"),
+    "a quiet reread with a failed day keeps the shown week");
+  assert.equal(h.text(one(tree, "my-messages-decision-week")).includes("New pick"), false);
+  assert.ok(one(tree, "my-messages-week-partial"));
+
+  failedDay = null;
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose B: New pick"),
+    "a clean quiet reread replaces the failed first week");
+  assert.equal(one(tree, "my-messages-week-partial"), undefined, "the clean week clears the partial line");
+});
+
+test("a denied quiet week reread replaces the shown week with the permission line and no old rows", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let deniedDay = null;
+  let hideDecisions = false;
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.day = async input => {
+    const day = input.day;
+    if (day === deniedDay) {
+      throw Object.assign(new Error("Session is not authorized for plugin RPC clear-chat.history.day"), {
+        name: "DaemonRpcError", code: "access_denied", requestType: "plugin.rpc.invoke.request",
+      });
+    }
+    const decisions = hideDecisions
+      ? []
+      : day === dayKey(-1) ? [weekDecision({ at: at(-1, 9), optionText: "Old pick" })] : [];
+    return dayResult([], { decisions });
+  };
+  const dom = shavingDocument(t);
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose A: Old pick"));
+
+  deniedDay = dayKey(-2);
+  hideDecisions = true;
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-week-denied"), "the week panel explains the missing permission");
+  assert.equal(h.text(one(tree, "my-messages-decision-week")).includes("Old pick"), false,
+    "the denied answer does not keep the old week");
+});
+
+test("changing the week during a quiet reread drops the late answer", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let version = "old";
+  let gateDay = null;
+  let gate = null;
+  const dayCalls = new Map();
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.day = async input => {
+    const day = input.day;
+    dayCalls.set(day, (dayCalls.get(day) ?? 0) + 1);
+    let decisions = [];
+    if (day === dayKey(-1)) {
+      decisions = [version === "old"
+        ? weekDecision({ at: at(-1, 9), optionText: "Old pick" })
+        : weekDecision({ at: at(-1, 10), letter: "B", optionText: "Late pick", text: "1B" })];
+    }
+    if (day === "2026-03-04") {
+      decisions = [weekDecision({ at: new Date(2026, 2, 4, 9).getTime(), optionText: "Prev pick" })];
+    }
+    if (gate !== null && day === gateDay) { const hold = gate; gate = null; gateDay = null; await hold; }
+    return dayResult([], { decisions });
+  };
+  const dom = shavingDocument(t);
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("Old pick"));
+
+  version = "late";
+  let release;
+  gateDay = dayKey(-2);
+  gate = new Promise(resolve => { release = resolve; });
+  const beforeQuiet = new Map(dayCalls);
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  assert.equal(dayCalls.get(dayKey(-1)), beforeQuiet.get(dayKey(-1)) + 1,
+    "the quiet reread of the open week has started");
+  assert.equal(gateDay, null, "the quiet week reread waits for its gated day");
+  tree = draw();
+  one(tree, "my-messages-week-prev").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose A: Prev pick"),
+    "the week the reader moved to is shown");
+
+  release();
+  await flush();
+  tree = draw();
+  const text = h.text(one(tree, "my-messages-decision-week"));
+  assert.ok(text.includes("You chose A: Prev pick"), "the late answer never replaces the weeks the reader moved to");
+  assert.equal(text.includes("Late pick"), false, "the late answer is dropped");
+});
+
+test("pressing Refresh during a quiet week reread drops the late answer", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let version = "old";
+  let gateDay = null;
+  let gate = null;
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.day = async input => {
+    const day = input.day;
+    const decisions = day === dayKey(-1)
+      ? [version === "old"
+        ? weekDecision({ at: at(-1, 9), optionText: "Old pick" })
+        : version === "late"
+          ? weekDecision({ at: at(-1, 10), letter: "B", optionText: "Late pick", text: "1B" })
+          : weekDecision({ at: at(-1, 11), letter: "C", optionText: "Refreshed pick", text: "1C" })]
+      : [];
+    if (gate !== null && day === gateDay) { const hold = gate; gate = null; gateDay = null; await hold; }
+    return dayResult([], { decisions });
+  };
+  const dom = shavingDocument(t);
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("Old pick"));
+
+  version = "late";
+  let release;
+  gateDay = dayKey(-2);
+  gate = new Promise(resolve => { release = resolve; });
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  assert.equal(gateDay, null, "the quiet week reread waits for its gated day");
+  version = "refreshed";
+  tree = draw();
+  one(tree, "my-messages-screen-refresh").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("You chose C: Refreshed pick"),
+    "Refresh reads the week again after clearing it");
+
+  release();
+  await flush();
+  tree = draw();
+  const text = h.text(one(tree, "my-messages-decision-week"));
+  assert.ok(text.includes("You chose C: Refreshed pick"), "the refreshed week stays");
+  assert.equal(text.includes("Late pick"), false, "the late quiet answer is dropped");
+});
+
+test("an open search keeps the week from rereading when the page comes back", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const { history, dayCalls, daysCalls } = countingHistory(day => (day === dayKey(-1)
+    ? [weekDecision({ at: at(-1, 9), optionText: "Old pick" })]
+    : []));
+  history.search = async () => ({
+    total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false,
+    timelinePartial: false, timelinePartialConversations: [], countOnlyMonths: [],
+    decisionBackfillPending: false, matchMs: 1,
+  });
+  const dom = shavingDocument(t);
+  const { draw, one, timers } = fixture(t, { historyRpc: history, clock: () => now });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-decision-week"));
+  const firstBefore = new Map(dayCalls);
+  const firstDays = daysCalls();
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  assert.equal(daysCalls(), firstDays + 1, "the shown page rereads its days");
+  assert.equal(dayCalls.get(dayKey(-1)), firstBefore.get(dayKey(-1)) + 1,
+    "the quiet reread of the week follows the shown page");
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-search-input").props.onChangeText("plan");
+  const pause = [...timers.pending.entries()].find(([, entry]) => entry.ms < 1_000);
+  assert.ok(pause, "the search pause is armed");
+  timers.pending.delete(pause[0]);
+  pause[1].callback();
+  await flush();
+  tree = draw();
+  const before = new Map(dayCalls);
+  const beforeDays = daysCalls();
+
+  now += 20_000;
+  dom.hide();
+  dom.show();
+  await flush();
+  assert.equal(daysCalls(), beforeDays + 1, "the calendar quiet read still runs");
+  for (const day of WEEK_DAYS) {
+    assert.equal(dayCalls.get(day), before.get(day) + (day === dayKey(0) ? 1 : 0),
+      `no week read for ${day} while the search is open`);
+  }
+
+  const after = draw();
+  one(after, "my-messages-search-clear").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-decision-week"), "closing the search brings the week back");
+});
+
+function queuedDaysHistory() {
+  const state = { stored: false, answered: false, gates: [], daysCalls: 0, weekReads: 0 };
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.days = async () => {
+    state.daysCalls += 1;
+    const gate = state.gates.shift();
+    if (gate) await gate;
+    if (state.answered) state.stored = true;
+    return daysResult({ [dayKey(0)]: 1 });
+  };
+  history.day = async input => {
+    if (input.day === dayKey(-1)) state.weekReads += 1;
+    const decisions = input.day !== dayKey(-1) ? [] : state.stored
+      ? [weekDecision({ at: at(-1, 9), optionText: "Old pick" }),
+        weekDecision({ at: at(-1, 10), letter: "B", optionText: "New pick", text: "1B" })]
+      : [weekDecision({ at: at(-1, 9), optionText: "Old pick" })];
+    return dayResult([], { decisions });
+  };
+  return { history, state };
+}
+
+test("a Refresh while the week is open waits for the days answer before reading the week", async t => {
+  const { history, state } = storedByDaysHistory();
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => FROZEN });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 1"));
+  const before = state.weekReads;
+
+  let release;
+  state.gate = new Promise(resolve => { release = resolve; });
+  state.answered = true;
+  one(tree, "my-messages-screen-refresh").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before, "the week is not read while the refresh's days answer is pending");
+  assert.ok(one(tree, "my-messages-week-loading"), "the week panel says it is reading");
+  release();
+  state.gate = null;
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before + 1, "the week is read once the days answer arrives");
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 2"));
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("New pick"));
+  assert.equal(one(tree, "my-messages-week-loading"), undefined);
+});
+
+function exclusionHistory() {
+  const state = { excluded: false, answered: false, stored: false, gate: null, weekReads: 0, writes: [] };
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.exclusions = async input => {
+    state.writes.push({ key: input.key, excluded: input.excluded });
+    state.excluded = input.excluded;
+    return { key: input.key, excluded: input.excluded, changed: true };
+  };
+  history.days = async () => {
+    if (state.gate) await state.gate;
+    if (state.answered) state.stored = true;
+    return daysResult({ [dayKey(0)]: 1 });
+  };
+  history.day = async input => {
+    if (input.day === dayKey(-1)) state.weekReads += 1;
+    if (input.day === dayKey(0)) {
+      const row = weekDecision({ at: at(0, 9), key: "key-1", identified: true, text: "1A" });
+      return state.excluded
+        ? dayResult([], { decisions: [], excludedDecisions: [row] })
+        : dayResult([], { decisions: [row], excludedDecisions: [] });
+    }
+    const decisions = input.day === dayKey(-1) && state.stored
+      ? [weekDecision({ at: at(-1, 9), optionText: "Old pick" }),
+        weekDecision({ at: at(-1, 10), letter: "B", optionText: "New pick", text: "1B" })]
+      : [weekDecision({ at: at(-1, 9), optionText: "Old pick" })];
+    return dayResult([], { decisions });
+  };
+  return { history, state };
+}
+
+test("excluding or restoring a decision waits for the refresh's days answer before reading the week", async t => {
+  const { history, state } = exclusionHistory();
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => FROZEN });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-decisions-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-decision-exclude"), "the day offers the exclusion action");
+
+  let release;
+  state.gate = new Promise(resolve => { release = resolve; });
+  state.answered = true;
+  one(tree, "my-messages-decision-exclude").props.onPress();
+  tree = draw();
+  await one(tree, "my-messages-decision-exclude-apply").props.onPress();
+  await flush();
+  tree = draw();
+  assert.deepEqual(state.writes, [{ key: "key-1", excluded: true }]);
+  assert.equal(state.weekReads, 0);
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, 0, "the week is not read while the exclusion refresh's days answer is pending");
+  assert.ok(one(tree, "my-messages-week-loading"));
+  release();
+  state.gate = null;
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, 1, "the week is read once after the days answer");
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("New pick"));
+
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.ok(one(tree, "my-messages-decision-restore"), "the excluded row offers restore");
+  state.gate = new Promise(resolve => { release = resolve; });
+  await one(tree, "my-messages-decision-restore").props.onPress();
+  await flush();
+  tree = draw();
+  assert.deepEqual(state.writes[1], { key: "key-1", excluded: false });
+  assert.equal(state.weekReads, 1);
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, 1, "the week is not read while the restore refresh's days answer is pending");
+  assert.ok(one(tree, "my-messages-week-loading"));
+  release();
+  state.gate = null;
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, 2, "the week is read once after the restore answer");
+  assert.equal(one(tree, "my-messages-week-loading"), undefined);
+});
+
+function failingDaysHistory(failure) {
+  const state = { failing: false, gate: null, weekReads: 0 };
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.days = async () => {
+    if (state.gate) await state.gate;
+    if (state.failing) {
+      if (failure === "throw") throw new Error("days unavailable");
+      return {};
+    }
+    return daysResult({ [dayKey(0)]: 1 });
+  };
+  history.day = async input => {
+    if (input.day === dayKey(-1)) state.weekReads += 1;
+    const decisions = input.day === dayKey(-1)
+      ? [weekDecision({ at: at(-1, 9), optionText: "Old pick" })]
+      : [];
+    return dayResult([], { decisions });
+  };
+  return { history, state };
+}
+
+for (const failure of ["throw", "invalid"]) {
+  test(`the week still reads after a failed days answer (${failure})`, async t => {
+    const { history, state } = failingDaysHistory(failure);
+    const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => FROZEN });
+    let tree = draw();
+    await flush();
+    tree = draw();
+    one(tree, "my-messages-week-toggle").props.onPress();
+    tree = draw();
+    await flush();
+    tree = draw();
+    const before = state.weekReads;
+    assert.equal(before, 1, "the week was read when opened");
+
+    let release;
+    state.gate = new Promise(resolve => { release = resolve; });
+    state.failing = true;
+    one(tree, "my-messages-screen-refresh").props.onPress();
+    tree = draw();
+    await flush();
+    tree = draw();
+    assert.equal(state.weekReads, before, "the week is not read while the failing days call is pending");
+    assert.ok(one(tree, "my-messages-week-loading"));
+    release();
+    state.gate = null;
+    await flush();
+    await flush();
+    tree = draw();
+    assert.equal(state.weekReads, before + 1, "the week reads once the failed days answer is in");
+    assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("Old pick"));
+    assert.equal(one(tree, "my-messages-week-loading"), undefined);
+  });
+}
+
+test("two Refreshes in a row: the first days answer does not release the week early and the week reads once", async t => {
+  const { history, state } = queuedDaysHistory();
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => FROZEN });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  const before = state.weekReads;
+
+  let release1;
+  let release2;
+  state.gates.push(new Promise(resolve => { release1 = resolve; }));
+  state.gates.push(new Promise(resolve => { release2 = resolve; }));
+  state.answered = true;
+  one(tree, "my-messages-screen-refresh").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-screen-refresh").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(state.daysCalls, 3, "two refreshes ask days twice more");
+  assert.equal(state.weekReads, before, "no week read while both days calls are pending");
+  assert.ok(one(tree, "my-messages-week-loading"));
+
+  release1();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before, "the first answer does not release the week while the second refresh is pending");
+  assert.ok(one(tree, "my-messages-week-loading"));
+
+  release2();
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before + 1, "the week is read once after the second answer");
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 2"));
+  assert.equal(one(tree, "my-messages-week-loading"), undefined);
+});
+
+test("two Refreshes in a row: a late first days answer does not read the week again or leave it stuck", async t => {
+  const { history, state } = queuedDaysHistory();
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => FROZEN });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  const before = state.weekReads;
+
+  let release1;
+  let release2;
+  state.gates.push(new Promise(resolve => { release1 = resolve; }));
+  state.gates.push(new Promise(resolve => { release2 = resolve; }));
+  state.answered = true;
+  one(tree, "my-messages-screen-refresh").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-screen-refresh").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before);
+
+  release2();
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before + 1, "the later answer releases the week once");
+  assert.ok(h.text(one(tree, "my-messages-week-count")).includes("Decisions this week: 2"));
+
+  release1();
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before + 1, "the late first answer does not read the week again");
+  assert.equal(one(tree, "my-messages-week-loading"), undefined);
+});
+
+test("changing the week while a refresh's days answer is pending reads only the new week", async t => {
+  const state = { stored: false, answered: false, gate: null };
+  const dayCalls = new Map();
+  const history = historyFor(daysResult({ [dayKey(0)]: 1 }), {});
+  history.days = async () => {
+    if (state.gate) await state.gate;
+    if (state.answered) state.stored = true;
+    return daysResult({ [dayKey(0)]: 1 });
+  };
+  history.day = async input => {
+    dayCalls.set(input.day, (dayCalls.get(input.day) ?? 0) + 1);
+    let decisions = [];
+    if (input.day === dayKey(-1)) {
+      decisions = [state.stored
+        ? weekDecision({ at: at(-1, 10), letter: "B", optionText: "New pick", text: "1B" })
+        : weekDecision({ at: at(-1, 9), optionText: "Old pick" })];
+    }
+    if (input.day === "2026-03-04") {
+      decisions = [weekDecision({ at: new Date(2026, 2, 4, 9).getTime(), optionText: "Prev pick" })];
+    }
+    return dayResult([], { decisions });
+  };
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => FROZEN });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  const oldWeek = dayCalls.get(dayKey(-1)) ?? 0;
+  const prevWeek = dayCalls.get("2026-03-04") ?? 0;
+
+  let release;
+  state.gate = new Promise(resolve => { release = resolve; });
+  state.answered = true;
+  one(tree, "my-messages-screen-refresh").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-prev").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(dayCalls.get("2026-03-04") ?? 0, prevWeek, "the new week is not read while the days answer is pending");
+  assert.equal(dayCalls.get(dayKey(-1)) ?? 0, oldWeek);
+  assert.ok(one(tree, "my-messages-week-loading"));
+  release();
+  state.gate = null;
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(dayCalls.get("2026-03-04"), prevWeek + 1, "only the new week is read after the answer");
+  assert.equal(dayCalls.get(dayKey(-1)), oldWeek, "the week that was left is not read late");
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("Prev pick"));
+  assert.equal(one(tree, "my-messages-week-loading"), undefined);
+});
+
+test("closing the week while a refresh's days answer is pending sends no late week read", async t => {
+  const { history, state } = queuedDaysHistory();
+  const { draw, one } = fixture(t, { historyRpc: history, clock: () => FROZEN });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  const before = state.weekReads;
+
+  let release;
+  state.gates.push(new Promise(resolve => { release = resolve; }));
+  state.answered = true;
+  one(tree, "my-messages-screen-refresh").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before);
+  assert.ok(one(tree, "my-messages-week-loading"));
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  await flush();
+  tree = draw();
+  assert.equal(one(tree, "my-messages-decision-week"), undefined, "the week is closed");
+  release();
+  await flush();
+  await flush();
+  tree = draw();
+  assert.equal(state.weekReads, before, "a closed week is not read when the days answer arrives");
+  assert.equal(one(tree, "my-messages-decision-week"), undefined);
+});
+
+test("opening the week with no refresh in flight reads it without a wait", async t => {
+  const { history, dayCalls } = countingHistory(day => (day === dayKey(-1)
+    ? [weekDecision({ at: at(-1, 9), optionText: "Old pick" })]
+    : []));
+  const { draw, one, h } = fixture(t, { historyRpc: history, clock: () => FROZEN });
+  let tree = draw();
+  await flush();
+  tree = draw();
+  const before = dayCalls.get(dayKey(-1)) ?? 0;
+  one(tree, "my-messages-week-toggle").props.onPress();
+  tree = draw();
+  assert.equal(dayCalls.get(dayKey(-1)), before + 1, "the week read starts right away");
+  await flush();
+  tree = draw();
+  assert.ok(h.text(one(tree, "my-messages-decision-week")).includes("Old pick"));
 });

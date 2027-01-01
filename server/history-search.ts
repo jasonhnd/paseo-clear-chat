@@ -212,6 +212,10 @@ export function registerHistorySearch(
         if (!partialConversations.some(item => item.agentId === gap.agentId)) partialConversations.push(gap);
       }
       const timelinePartial = timeline.partial || coverageGaps.length > 0;
+      // A coverage gap is a conversation the timeline already read to its beginning; asking
+      // again returns the same rows. Only a conversation the timeline walk cut short with a
+      // cursor left keeps the search continuable.
+      const timelineContinuable = timeline.continuable;
       const unreadableMonths = [...new Set([
         ...(archiveScan?.failedMonths ?? []),
         ...(archiveDecisions?.failedMonths ?? []),
@@ -235,6 +239,7 @@ export function registerHistorySearch(
           || archiveDecisions?.cacheError === true,
         timelinePartial,
         timelinePartialConversations: partialConversations,
+        timelineContinuable,
         countOnlyMonths: archiveScan?.countOnlyMonths ?? [],
         decisionBackfillPending: backfill.pendingThroughDay !== null,
         matchMs,
@@ -256,6 +261,7 @@ export function emptyAnswer(matchMs = 0): HistorySearchResult {
     archiveError: false,
     timelinePartial: false,
     timelinePartialConversations: [],
+    timelineContinuable: false,
     countOnlyMonths: [],
     decisionBackfillPending: false,
     matchMs,

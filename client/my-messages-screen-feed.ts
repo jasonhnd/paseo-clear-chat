@@ -51,7 +51,14 @@ export const emptyMessagesScreen: MyMessagesScreenSnapshot = {
 type Agents = PaseoApi["agents"];
 type Timeline = ReturnType<Agents["ref"]>["timeline"];
 type Cursor = NonNullable<Awaited<ReturnType<Timeline["refetch"]>>["startCursor"]>;
-type Request = "refresh" | "retry";
+type Request = "refresh" | "retry" | "quiet";
+
+/** A visible page reads again once the last read finished this long ago. */
+export const SHOWN_VISIBLE_REFRESH_MS = 10_000;
+/** A window that regains focus reads again once the last read finished this long ago. */
+export const SHOWN_FOCUS_REFRESH_MS = 10_000;
+
+export type ShownRefreshReason = "visible" | "focus";
 
 interface ConversationRead {
   rows: readonly Message[];
@@ -75,6 +82,12 @@ interface Session extends ScreenMount {
   pending: Request | null;
   day: string;
   incompleteBudgets: Map<string, number>;
+  /** A run is in flight; a quiet read must not start a second one. */
+  reading: boolean;
+  /** When the last run finished, on the feed's clock. */
+  lastReadFinishedAt: number;
+  /** How long that last run took, on the feed's clock. */
+  lastReadDurationMs: number;
 }
 
 function compareIds(left: string, right: string): number {
@@ -242,6 +255,19 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
 
   async function run(session: Session, mode: Request): Promise<void> {
     const isOpen = () => active === session;
+    const quiet = mode === "quiet";
+    const startedAt = now();
+    session.reading = true;
+    try {
+      await runOnce(session, mode, isOpen, quiet);
+    } finally {
+      session.reading = false;
+      session.lastReadFinishedAt = now();
+      session.lastReadDurationMs = Math.max(0, session.lastReadFinishedAt - startedAt);
+    }
+  }
+
+  async function runOnce(session: Session, mode: Request, isOpen: () => boolean, quiet: boolean): Promise<void> {
     const startedAt = now();
     const day = localDateKey(startedAt);
     const from = startOfLocalDay(startedAt);
@@ -258,12 +284,14 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
       session.incompleteBudgets.clear();
     }
     let state = { ...emptyMessagesScreen, day };
-    session.publish(state);
+    if (!quiet) session.publish(state);
 
     let directory;
     try {
       directory = await listConversations(session.agents, from, isOpen);
     } catch {
+      // A quiet read that fails keeps the list already on screen.
+      if (quiet) return;
       if (isOpen()) session.publish({ ...state, status: "error" });
       return;
     }
@@ -271,7 +299,7 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
     const { conversations, directoryPartial } = directory;
     const total = conversations.length;
     state = { ...state, progress: { done: 0, total }, directoryPartial };
-    session.publish(state);
+    if (!quiet) session.publish(state);
 
     const previousBudgets = session.incompleteBudgets;
     session.incompleteBudgets = new Map();
@@ -311,14 +339,24 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
         failed: !entry || entry.failed ? [...state.failed, agent.id] : state.failed,
         unavailable: entry?.unavailable ? [...state.unavailable, agent.id] : state.unavailable,
       };
-      session.publish(state);
+      if (!quiet) session.publish(state);
     }
-    if (isOpen()) session.publish({ ...state, status: "ready" });
+    if (!isOpen()) return;
+    // A quiet read that met failures keeps the list already on screen instead of replacing
+    // it with a partial one; the next trigger reads again.
+    if (quiet && state.failed.length > 0) return;
+    session.publish({ ...state, status: "ready" });
   }
 
   function request(session: Session, mode: Request): Promise<void> {
     if (active !== session) return Promise.resolve();
-    if (mode === "retry" || session.pending === null) session.pending = mode;
+    if (mode === "quiet") {
+      if (session.pending === null) session.pending = "quiet";
+    } else if (mode === "retry") {
+      session.pending = mode;
+    } else if (session.pending === null || session.pending === "quiet") {
+      session.pending = mode;
+    }
     // A single drain owns the lock until the last in-flight request settles.
     running ??= Promise.resolve().then(async () => {
       try {
@@ -337,7 +375,10 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
 
   return {
     mount(input: ScreenMount) {
-      const session: Session = { ...input, pending: null, day: "", incompleteBudgets: new Map() };
+      const session: Session = {
+        ...input, pending: null, day: "", incompleteBudgets: new Map(), reading: false, lastReadFinishedAt: -Infinity,
+        lastReadDurationMs: 0,
+      };
       if (!stopped) {
         closeActiveSession();
         active = session;
@@ -346,6 +387,25 @@ export function createMyMessagesScreenFeed(now: () => number = nowMs) {
         ready: request(session, "refresh"),
         refresh: () => request(session, "refresh"),
         retry: () => request(session, "retry"),
+        refreshIfStale(reason: ShownRefreshReason) {
+          if (active !== session || session.reading || session.pending !== null) return;
+          const gap = now() - session.lastReadFinishedAt;
+          if (gap < (reason === "focus" ? SHOWN_FOCUS_REFRESH_MS : SHOWN_VISIBLE_REFRESH_MS)) return;
+          void request(session, "quiet");
+        },
+        /** One quiet read asked for by the activity stream; never stacks behind a read. */
+        quietRefreshNow(): Promise<void> {
+          if (active !== session) return Promise.resolve();
+          if (session.reading || session.pending !== null) return Promise.resolve();
+          return request(session, "quiet");
+        },
+        /** A read of any kind is queued or in flight. */
+        isReading(): boolean {
+          return active === session && (session.reading || session.pending !== null);
+        },
+        lastRead(): { finishedAt: number; durationMs: number } {
+          return { finishedAt: session.lastReadFinishedAt, durationMs: session.lastReadDurationMs };
+        },
         stop() { if (active === session) closeActiveSession(); },
       };
     },

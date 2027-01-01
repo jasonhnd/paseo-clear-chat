@@ -237,8 +237,25 @@ interface CalendarSession extends CalendarMount {
   stopped: boolean;
   /** The day RPC answered at least once; a later total failure keeps the calendar. */
   dayRpcSucceeded: boolean;
+  /** Either history method answered at least once during this open: permission is proven. */
+  historyReadSucceeded: boolean;
+  /** The day RPC reported the method itself missing on this host. */
+  dayUnsupported: boolean;
   /** The first both-methods failure already spent its one automatic retry. */
   errorAutoRetried: boolean;
+  /** Settles once the latest quiet read has its days answer, whatever that answer was. */
+  quietDays: Promise<void>;
+  /** Settles once the days answer of the refresh in flight arrives; null when none. */
+  refreshDays: Promise<void> | null;
+  /** When the last full read (days and the selected day) finished, on the feed's clock. */
+  lastReadFinishedAt: number;
+  /** How long that last read took, on the feed's clock. */
+  lastReadDurationMs: number;
+  /** The quiet read currently allowed to settle, or 0. */
+  quietOwner: number;
+  quietSeq: number;
+  /** Bumped by every user action; a quiet read from before it is dropped. */
+  actionMark: number;
 }
 
 /** What one read of a day settles: its whole value, its mark, and the open list. */
@@ -275,6 +292,42 @@ export function emptyCalendarSnapshot(day: DayKey, timeZone = "UTC"): MyMessages
     slowConversationIds: [], timeZone,
   };
 }
+
+/**
+ * Hosts whose history was refused during this page's lifetime. A refusal is remembered per
+ * host so a remount (a retry, or the screen rebuilt after a reconnect) keeps the permission
+ * sentence instead of showing an empty calendar or the older today-only page. Only a days
+ * answer that succeeds clears it.
+ */
+const refusedHosts = new Set<string>();
+
+export function historyRefusedForHost(hostId: string): boolean {
+  return refusedHosts.has(hostId);
+}
+
+export function noteHistoryRefused(hostId: string): void {
+  refusedHosts.add(hostId);
+}
+
+export function clearHistoryRefused(hostId: string): void {
+  refusedHosts.delete(hostId);
+}
+
+/** The page shown while this host refuses history: the permission sentence, no data. */
+export function refusedCalendarSnapshot(day: DayKey, timeZone = "UTC"): MyMessagesCalendarSnapshot {
+  return {
+    ...emptyCalendarSnapshot(day, timeZone),
+    mode: "denied", daysStatus: "denied",
+    detail: { ...emptyDetail(day), status: "denied" },
+  };
+}
+
+/** A visible page reads again once the last read finished this long ago. */
+export const SHOWN_VISIBLE_REFRESH_MS = 10_000;
+/** A window that regains focus reads again once the last read finished this long ago. */
+export const SHOWN_FOCUS_REFRESH_MS = 10_000;
+
+export type ShownRefreshReason = "visible" | "focus";
 
 function noticesFromDays(result: HistoryDaysResult): CalendarNotices {
   return {
@@ -429,6 +482,22 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     session.publish(session.snapshot);
   }
 
+  /**
+   * The host refused the history RPC: remember the refusal for this host and show only the
+   * permission sentence. Nothing about the calendar or the old today-only page may be drawn.
+   */
+  function commitRefused(session: CalendarSession): void {
+    noteHistoryRefused(session.hostId);
+    dayRecords.clear();
+    commit(session, {
+      mode: "denied", daysStatus: "denied", days: {}, decisionDays: {}, decisionsKnown: false,
+      decisionBackfill: null, decisionPartial: false, conversationMonths: {}, conversationMonthsKnown: false,
+      uncertainDays: {}, firstDay: null, lastDay: null, slowConversationIds: [],
+      detail: { ...emptyDetail(session.snapshot.selectedDay), status: "denied" },
+      notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
+    });
+  }
+
   function waitToRetry(): Promise<void> {
     const timers = currentTimers();
     return new Promise(resolve => {
@@ -523,13 +592,14 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     session: CalendarSession, day: DayKey, token: number,
     settlement: DaySettlement, patch: Partial<MyMessagesCalendarSnapshot> = {},
     generation: number = session.generation,
+    baselineDays?: Readonly<Record<DayKey, number>>,
   ): void {
     if (active !== session || session.stopped) return;
     if (generation !== session.generation) return;
     if ((session.dayReads.get(day) ?? 0) !== token) return;
     if (!settlement.keepRecord) forgetDay(session, day);
     if (settlement.record !== null) {
-      const baseline = baselineOf(session.snapshot.days, day);
+      const baseline = baselineOf(baselineDays ?? session.snapshot.days, day);
       dayRecords.set(recordKey(session.hostId, session.generation, day, baseline), {
         hostId: session.hostId, generation: session.generation, day, baseline,
         detail: settlement.record.detail, conversations: settlement.record.conversations,
@@ -539,7 +609,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     } else if (settlement.keepRecord) {
       // The rows an earlier read of this day proved under the same count stay; opening the
       // day again must read it again so a complete answer can clear the mark.
-      const baseline = baselineOf(session.snapshot.days, day);
+      const baseline = baselineOf(baselineDays ?? session.snapshot.days, day);
       for (const [key, record] of dayRecords) {
         if (record.hostId !== session.hostId || record.generation !== session.generation
           || record.day !== day) continue;
@@ -657,7 +727,15 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       && detail.partial.length === 0 && detail.failed.length === 0 && detail.unavailable.length === 0;
   }
 
-  async function loadDetail(session: CalendarSession, day: DayKey, token: number): Promise<CalendarDetailSnapshot | null> {
+  interface QuietStage {
+    days: Readonly<Record<DayKey, number>>;
+    slowConversationIds: readonly string[];
+    patch: Partial<MyMessagesCalendarSnapshot>;
+  }
+
+  async function loadDetail(
+    session: CalendarSession, day: DayKey, token: number, quiet = false, stage?: QuietStage,
+  ): Promise<CalendarDetailSnapshot | null> {
     const isOpen = () => isDetailCurrent(session, token);
     if (session.snapshot.mode !== "calendar") return null;
     // The generation this read belongs to: a refresh before it settles makes the read stale,
@@ -674,14 +752,17 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     // The record is looked up under the host, the day, the generation and the count in force:
     // a day already read cleanly in this generation against today's number is not read again,
     // and a record from an older generation or count of that day is never used.
-    const cached = session.snapshot.daysStatus === "ready"
+    // A quiet read never reuses a record for the day it reads: it must read the day again.
+    const cached = !quiet && session.snapshot.daysStatus === "ready"
       ? dayRecords.get(recordKey(session.hostId, generation, day, baselineOf(session.snapshot.days, day)))
       : undefined;
     if (cached?.reusable && cached.detail !== null) {
       commit(session, { selectedDay: day, detail: cached.detail });
       return cached.detail;
     }
-    commit(session, { selectedDay: day, detail: emptyDetail(day) });
+    // A quiet read keeps the day that is already on screen and its list until the new answer
+    // is ready: no empty "reading" detail is published over it.
+    if (!quiet) commit(session, { selectedDay: day, detail: emptyDetail(day) });
 
     const parts = parseDayKey(day);
     const fromMs = new Date(parts.year, parts.month - 1, parts.day).getTime();
@@ -708,11 +789,39 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     }
     if (dayState.status === "denied") {
       const deniedDetail: CalendarDetailSnapshot = { ...emptyDetail(day), status: "denied" };
-      if (isOpen()) commit(session, { detail: deniedDetail });
+      // Only the day's current read may mark the host refused: a read a Refresh or another
+      // selection already replaced must not turn a recovered calendar back into the
+      // permission page.
+      if (ownsDay()) {
+        noteHistoryRefused(session.hostId);
+        if (isOpen()) commitRefused(session);
+      }
       return deniedDetail;
+    }
+    // Nothing has answered yet and the host said the day method itself is missing: an older
+    // host keeps the today page. No directory or timeline read happens for it here; loadDays
+    // turns this into fallback.
+    if (dayState.status === "unsupported" && !session.historyReadSucceeded) {
+      session.dayUnsupported = true;
+      if (quiet) return null;
+      const unsupportedDetail: CalendarDetailSnapshot = { ...emptyDetail(day), status: "error" };
+      settleDay(session, day, token, { record: null, uncertain: true, detail: unsupportedDetail }, {}, generation);
+      return unsupportedDetail;
+    }
+    // A quiet read that did not get its day keeps what is shown; it never falls back to the
+    // timeline reader or publishes a failed list.
+    if (quiet && dayState.status !== "ready") return null;
+    // Before either history method has answered once in this open, permission is not proven:
+    // a failed day read must not read the directory or the timeline, which would list the
+    // owner's messages. The day shows its read failure with no rows.
+    if (dayState.status === "error" && !session.historyReadSucceeded) {
+      const failedDetail: CalendarDetailSnapshot = { ...emptyDetail(day), status: "error" };
+      settleDay(session, day, token, { record: null, uncertain: true, detail: failedDetail }, {}, generation);
+      return failedDetail;
     }
     if (dayState.status === "ready") {
       session.dayRpcSucceeded = true;
+      session.historyReadSucceeded = true;
       const result: HistoryDayResult = dayState.snapshot;
       // A shard this day needed could not be read: the day keeps its baseline and is marked
       // on its own, never through the all-history notice, so another month is not marked too.
@@ -741,17 +850,20 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     // else: the reader may open another day before this one finishes, and the month's warning
     // must not go with it.
     const knownShort = !fromRpc || directoryPartial || archiveError || !countedKnown;
-    if (knownShort) {
+    if (knownShort && !quiet) {
       settleDay(session, day, token, { record: null, uncertain: true }, {}, generation);
     }
-    if (!isOpen() && knownShort) {
-      // The day's own answer already settled it as possibly incomplete; there is nothing the
-      // directory could change, so a read whose day is no longer open stops here.
-      return null;
+    if (!isOpen()) {
+      if (quiet) return null;
+      if (knownShort) {
+        // The day's own answer already settled it as possibly incomplete; there is nothing the
+        // directory could change, so a read whose day is no longer open stops here.
+        return null;
+      }
     }
     if (!ownsDay()) return null;
     if (fromRpc) {
-      if (isOpen()) {
+      if (isOpen() && !quiet) {
         commit(session, {
           notices: mergeNotices(session.snapshot.notices, notices),
           detail: {
@@ -764,8 +876,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       }
       // A short directory has not seen every conversation, so zero rows here cannot be
       // proven to be a settled empty day: it takes the slow path and stays uncached.
-      if (!rpcRows.length && !session.snapshot.slowConversationIds.length
-        && countedKnown && !directoryPartial) {
+      const slowIdsNow = quiet && stage ? stage.slowConversationIds : session.snapshot.slowConversationIds;
+      if (!rpcRows.length && !slowIdsNow.length && countedKnown && !directoryPartial) {
         const ready: CalendarDetailSnapshot = {
           ...emptyDetail(day), status: "ready", fromRpc, countedKnown, rpcRows: 0, decisions, decisionsKnown,
           excludedDecisions, excludedKnown,
@@ -774,9 +886,10 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
           // read at all, so each of them is certainly without text on screen.
           countedRows, countedOnly: countedRows,
         };
+        if (quiet && stage) pruneRecords(session, stage.days);
         settleDay(session, day, token, {
           record: { detail: ready, conversations: {}, reusable: true }, uncertain: false, detail: ready,
-        }, {}, generation);
+        }, quiet && stage ? stage.patch : {}, generation, quiet && stage ? stage.days : undefined);
         return ready;
       }
       // A short directory may have missed conversations the answer never named, so the
@@ -788,6 +901,9 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     try {
       listing = await directory(session);
     } catch {
+      // A quiet read that fails (disconnect and the like) keeps the shown day: no empty
+      // list, no failed status and no error page.
+      if (quiet) return null;
       const failed: CalendarDetailSnapshot = {
         ...emptyDetail(day), status: rpcRows.length ? "ready" : "error", rows: rpcRows,
         countedRows, countedKnown, decisions, decisionsKnown, excludedDecisions, excludedKnown,
@@ -798,13 +914,14 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       settleDay(session, day, token, { record: null, uncertain: true, detail: failed }, { notices }, generation);
       return failed;
     }
+    if (quiet && !isOpen()) return null;
     if (!ownsDay()) return null;
     directoryPartial = directoryPartial || listing.directoryPartial;
     notices = mergeNotices(notices, { directoryPartial: listing.directoryPartial });
     const titles = new Map(listing.conversations.map(conversation => [conversation.id, conversation.title]));
     rpcRows = rpcRows.map(row => ({ ...row, title: titles.get(row.agentId) ?? row.title }));
 
-    const slowIds = new Set(session.snapshot.slowConversationIds);
+    const slowIds = new Set(quiet && stage ? stage.slowConversationIds : session.snapshot.slowConversationIds);
     const candidates = listing.conversations.filter(conversation => conversation.lastAt >= fromMs
       && (mode === "all" || slowIds.has(conversation.id)));
     const detail: CalendarDetailSnapshot = {
@@ -814,9 +931,10 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       progress: candidates.length ? { done: 0, total: candidates.length } : null,
       fromTimeline, fromRpc, rpcRows: rpcRows.length, directoryPartial, archiveError,
     };
-    if (isOpen()) commit(session, { notices: mergeNotices(session.snapshot.notices, notices), detail });
+    if (isOpen() && !quiet) commit(session, { notices: mergeNotices(session.snapshot.notices, notices), detail });
 
     if (!isOpen()) {
+      if (quiet) return null;
       // The reader moved to another day: this read stops at the directory answer. A short
       // directory leaves the day without a record and marks it; a complete directory with
       // conversations still to read stops without reading them and keeps what the day had.
@@ -837,6 +955,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     const unavailable: string[] = [];
     for (const [index, conversation] of candidates.entries()) {
       if (!isOpen()) {
+        if (quiet) return null;
         if (ownsDay()) {
           settleDay(session, day, token,
             { record: null, uncertain: true, keepRecord: true }, { notices }, generation);
@@ -849,6 +968,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         waitToRetry,
       );
       if (!isOpen()) {
+        if (quiet) return null;
         if (ownsDay()) {
           settleDay(session, day, token,
             { record: null, uncertain: true, keepRecord: true }, { notices }, generation);
@@ -875,7 +995,7 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         progress: { done: index + 1, total: candidates.length },
         partial, failed, unavailable, fromTimeline,
       };
-      commit(session, { notices: mergeNotices(session.snapshot.notices, notices), detail: next });
+      if (!quiet) commit(session, { notices: mergeNotices(session.snapshot.notices, notices), detail: next });
     }
 
     const merged = mergeCalendarRows(rpcRows, timelineRows);
@@ -906,39 +1026,79 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     // its list still shows what it read, keeps the day marked, and is opened again next time.
     const adds = mayAdd(ready, settled.unreconciled);
     const complete = isComplete(ready, settled.unreconciled);
+    // A quiet read is all or nothing: a failed conversation keeps the whole page as it was,
+    // and a reader's own action in the meantime drops the read. Hitting the page budget
+    // (`partial`) is a full answer and is still shown.
+    if (quiet) {
+      if (!isOpen()) return null;
+      if (failed.length > 0) return null;
+      if (stage) pruneRecords(session, stage.days);
+    }
+    const finalPatch = quiet && stage
+      ? { ...stage.patch, notices: mergeNotices(stage.patch.notices as CalendarNotices, notices) }
+      : { notices };
     settleDay(session, day, token, {
       record: adds ? { detail: ready, conversations: settled.extras, reusable: complete } : null,
       uncertain: !complete,
       detail: ready,
-    }, { notices }, generation);
+    }, finalPatch, generation, quiet && stage ? stage.days : undefined);
     return ready;
   }
 
-  async function loadDays(session: CalendarSession): Promise<void> {
+  /** Hosts that were refused before stay on the permission page until a days answer succeeds. */
+  function stateAfterRefusal(session: CalendarSession, refusedBefore: boolean): boolean {
+    if (!refusedBefore) return false;
+    commitRefused(session);
+    return true;
+  }
+
+  async function loadDays(session: CalendarSession, onAnswer?: () => void): Promise<void> {
+    try {
+      await readDays(session, onAnswer);
+    } finally {
+      // The early return without a history method still releases a refresh's wait.
+      onAnswer?.();
+    }
+  }
+
+  async function readDays(session: CalendarSession, onAnswer?: () => void): Promise<void> {
+    const startedAt = now();
     const token = ++session.daysToken;
     const isOpen = () => isDaysCurrent(session, token);
-    commit(session, { daysStatus: "reading" });
+    // While a refused host is asked again the permission sentence stays: no "reading" shell.
+    const refusedBefore = historyRefusedForHost(session.hostId);
+    // A client without both methods has no calendar at all: keep the older today-only page.
+    if (session.history.available === false) {
+      if (stateAfterRefusal(session, refusedBefore)) return;
+      dayRecords.clear();
+      commit(session, {
+        mode: "fallback", daysStatus: "unsupported", conversationMonths: {}, conversationMonthsKnown: false,
+        uncertainDays: {}, decisionDays: {}, decisionsKnown: false, decisionBackfill: null, decisionPartial: false,
+        detail: emptyDetail(session.snapshot.selectedDay),
+      });
+      return;
+    }
+    if (!refusedBefore) commit(session, { daysStatus: "reading" });
     let state;
     try {
       state = await session.history.days();
     } catch (error) {
       state = isAccessDeniedError(error) ? { status: "denied" as const } : { status: "error" as const };
     }
+    // A refresh's week view waits for this answer: the host stores a new decision while it
+    // answers days, whatever the answer says and even when a newer refresh replaced this one.
+    onAnswer?.();
     if (!isOpen()) return;
     if (state.status === "denied") {
       // The host refused the history RPC: the page explains why instead of drawing an
       // empty calendar or silently falling back to the today-only page.
-      dayRecords.clear();
-      commit(session, {
-        mode: "denied", daysStatus: "denied", days: {}, decisionDays: {}, decisionsKnown: false,
-        decisionBackfill: null, decisionPartial: false, conversationMonths: {}, conversationMonthsKnown: false,
-        uncertainDays: {}, firstDay: null, lastDay: null, slowConversationIds: [],
-        detail: { ...emptyDetail(session.snapshot.selectedDay), status: "denied" },
-        notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
-      });
+      commitRefused(session);
       return;
     }
     if (state.status === "unsupported") {
+      // A host that refused history earlier keeps the permission page when the method is
+      // reported missing; only a successful days answer leaves it.
+      if (stateAfterRefusal(session, refusedBefore)) return;
       // The host has no history RPC at all: keep the previous today-only page.
       dayRecords.clear();
       commit(session, {
@@ -949,6 +1109,9 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       return;
     }
     if (state.status === "error") {
+      // An error after a refusal keeps the permission page: no empty calendar shell, no
+      // automatic second try and no fallback to the older today-only page.
+      if (stateAfterRefusal(session, refusedBefore)) return;
       // A failed read is not an old host. Keep the calendar shape while the day still reads,
       // and give both methods one automatic second try before deciding the host is unusable.
       commit(session, {
@@ -962,6 +1125,19 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       const detailToken = ++session.detailToken;
       const detail = await loadDetail(session, session.snapshot.selectedDay, detailToken);
       if (!isOpen() || session.stopped || session.detailToken !== detailToken) return;
+      // The day method itself is missing: an older host keeps the today-only page.
+      if (session.dayUnsupported) {
+        dayRecords.clear();
+        commit(session, {
+          mode: "fallback", daysStatus: "error", days: {},
+          conversationMonths: {}, conversationMonthsKnown: false, uncertainDays: {},
+          decisionDays: {}, decisionsKnown: false, decisionBackfill: null, decisionPartial: false,
+          firstDay: null, lastDay: null,
+          slowConversationIds: [], detail: emptyDetail(session.snapshot.selectedDay),
+          notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
+        });
+        return;
+      }
       if (detail?.fromRpc || session.dayRpcSucceeded) return;
       if (!session.errorAutoRetried) {
         session.errorAutoRetried = true;
@@ -970,16 +1146,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
         await loadDays(session);
         return;
       }
-      // Neither method ever answered: the previous today-only page still reads the timeline.
-      dayRecords.clear();
-      commit(session, {
-        mode: "fallback", daysStatus: "error", days: {},
-        conversationMonths: {}, conversationMonthsKnown: false, uncertainDays: {},
-        decisionDays: {}, decisionsKnown: false, decisionBackfill: null, decisionPartial: false,
-        firstDay: null, lastDay: null,
-        slowConversationIds: [], detail: emptyDetail(session.snapshot.selectedDay),
-        notices: { directoryPartial: false, cacheError: false, skippedDatabases: [], cacheFull: [] },
-      });
+      // Both methods failed: stay on the calendar page with its read failure and retry. The
+      // timeline fallback is never shown, because it lists the owner's own messages.
       return;
     }
     const result = state.snapshot;
@@ -999,6 +1167,8 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
     }
     // A new count for a day is a new version of that day: the record read against the old
     // one can say nothing about it. The selected day is read again rather than replayed.
+    clearHistoryRefused(session.hostId);
+    session.historyReadSucceeded = true;
     pruneRecords(session, days);
     forgetDay(session, session.snapshot.selectedDay);
     commit(session, {
@@ -1011,6 +1181,109 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       timeZone: session.history.timeZone,
     });
     await loadDetail(session, session.snapshot.selectedDay, ++session.detailToken);
+    if (session.snapshot.mode === "calendar") {
+      session.lastReadFinishedAt = now();
+      session.lastReadDurationMs = Math.max(0, session.lastReadFinishedAt - startedAt);
+    }
+  }
+
+  /**
+   * Reads the calendar again without blanking anything: days first, then the selected day.
+   * The shown list, month grid and selection stay until the new answer is ready; a failed
+   * quiet read leaves them as they are. A refusal still shows the permission page.
+   */
+  async function quietRefresh(session: CalendarSession): Promise<void> {
+    const startedAt = now();
+    const token = ++session.quietSeq;
+    const finishRead = (): void => {
+      if (active === session && !session.stopped) {
+        session.lastReadFinishedAt = now();
+        session.lastReadDurationMs = Math.max(0, session.lastReadFinishedAt - startedAt);
+      }
+    };
+    session.quietOwner = token;
+    let daysAnswered = (): void => {};
+    session.quietDays = new Promise(resolve => { daysAnswered = resolve; });
+    const mark = session.actionMark;
+    const stale = (): boolean => active !== session || session.stopped
+      || session.quietOwner !== token || session.actionMark !== mark;
+    try {
+      let state;
+      try {
+        state = await session.history.days();
+      } catch (error) {
+        state = isAccessDeniedError(error) ? { status: "denied" as const } : { status: "error" as const };
+      }
+      daysAnswered();
+      if (stale()) return;
+      if (state.status === "denied") {
+        commitRefused(session);
+        finishRead();
+        return;
+      }
+      // A quiet read never clears the page, shows an error or falls back: it keeps what is
+      // shown, and a failed attempt still counts as a finished read so it waits ten seconds
+      // before trying again.
+      if (state.status !== "ready") {
+        finishRead();
+        return;
+      }
+      const result = state.snapshot;
+      // A days answer succeeded: that, and only that, clears the refusal mark. This is the
+      // same order as loadDays: clearing happens before the day detail read, so a refusal
+      // found by that read stays remembered.
+      clearHistoryRefused(session.hostId);
+      const days: Record<DayKey, number> = {};
+      for (const entry of result.days) if (entry.count > 0) days[entry.day] = entry.count;
+      const decisionDays: Record<DayKey, number> = {};
+      for (const entry of result.decisionDays ?? []) if (entry.count > 0) decisionDays[entry.day] = entry.count;
+      const conversationMonths: Record<MonthKey, ConversationMonthCount[]> = {};
+      for (const entry of result.conversationMonths ?? []) {
+        if (entry.count <= 0) continue;
+        (conversationMonths[entry.month] ??= []).push({
+          agentId: entry.agentId,
+          title: entry.title,
+          count: entry.count,
+          lastAt: entry.lastAt,
+        });
+      }
+      // The days answer is held back: the selected day is read against the new counts first,
+      // and only when that read succeeds do days, ranking, decision counts, notices and the
+      // day list change together in one publication. Nothing is published before that.
+      const patch: Partial<MyMessagesCalendarSnapshot> = {
+        mode: "calendar", daysStatus: "ready", days, decisionDays, decisionsKnown: result.decisionDays !== undefined,
+        decisionBackfill: result.decisionBackfill ?? null,
+        decisionPartial: result.decisionPartial === true,
+        conversationMonths, conversationMonthsKnown: result.conversationMonths !== undefined,
+        firstDay: result.firstDay, lastDay: result.lastDay,
+        slowConversationIds: result.slowConversationIds, notices: noticesFromDays(result),
+        timeZone: session.history.timeZone,
+      };
+      const detail = await loadDetail(session, session.snapshot.selectedDay, ++session.detailToken, true, {
+        days, slowConversationIds: result.slowConversationIds, patch,
+      });
+      if (stale()) return;
+      if (detail === null) {
+        // Any failure leaves the whole page as it was; the read still counts as finished.
+        finishRead();
+        return;
+      }
+      if (detail.status === "denied" || session.snapshot.mode === "denied") {
+        // The day detail was refused: the page is the permission page now and the mark stays.
+        finishRead();
+        return;
+      }
+      // Days that kept their old record keep contributing to the grid and month totals, but
+      // their text may be stale: opening one of them reads it again.
+      for (const record of dayRecords.values()) {
+        if (record.hostId !== session.hostId || record.generation !== session.generation) continue;
+        if (record.day !== detail.day) record.reusable = false;
+      }
+      finishRead();
+    } finally {
+      daysAnswered();
+      if (session.quietOwner === token) session.quietOwner = 0;
+    }
   }
 
   return {
@@ -1024,10 +1297,17 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
       keepGeneration(generation);
       const session: CalendarSession = {
         ...input, generation, daysToken: 0, detailToken: 0, dayReads: new Map(), directory: null, stopped: false,
-        dayRpcSucceeded: false, errorAutoRetried: false,
-        snapshot: emptyCalendarSnapshot(selected, input.history.timeZone),
+        dayRpcSucceeded: false, historyReadSucceeded: false, dayUnsupported: false, errorAutoRetried: false,
+        lastReadFinishedAt: -Infinity, lastReadDurationMs: 0, quietOwner: 0, quietSeq: 0, actionMark: 0,
+        quietDays: Promise.resolve(),
+        refreshDays: null,
+        snapshot: historyRefusedForHost(input.hostId)
+          ? refusedCalendarSnapshot(selected, input.history.timeZone)
+          : emptyCalendarSnapshot(selected, input.history.timeZone),
       };
       active = session;
+      // Releases the latest refresh's days wait, so stop never leaves a waiter hanging.
+      let releaseRefreshDays: () => void = () => {};
       const ready = loadDays(session);
       return {
         ready,
@@ -1036,11 +1316,19 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
           if (session.snapshot.mode !== "calendar") return;
           // Enter and the cell's onPress can both arrive for the same day; one read is enough.
           if (session.snapshot.selectedDay === day) return;
+          session.actionMark += 1;
           const token = ++session.detailToken;
-          void loadDetail(session, day, token);
+          const startedAt = now();
+          void loadDetail(session, day, token).then(() => {
+            if (active === session && !session.stopped) {
+              session.lastReadFinishedAt = now();
+              session.lastReadDurationMs = Math.max(0, session.lastReadFinishedAt - startedAt);
+            }
+          });
         },
         refresh() {
           if (active !== session) return;
+          session.actionMark += 1;
           session.directory = null;
           session.detailToken += 1;
           // A refresh is a new generation: old reads in flight can no longer settle a day,
@@ -1048,15 +1336,77 @@ export function createMyMessagesCalendarFeed(now: () => number = nowMs) {
           session.generation = ++nextGeneration;
           session.dayReads.clear();
           keepGeneration(session.generation);
-          void loadDays(session);
+          let resolveDays: () => void = () => {};
+          const refreshDays = new Promise<void>(resolve => { resolveDays = resolve; });
+          const settled = (): void => {
+            if (session.refreshDays === refreshDays) session.refreshDays = null;
+            resolveDays();
+          };
+          releaseRefreshDays = settled;
+          session.refreshDays = refreshDays;
+          void loadDays(session, settled);
         },
         retry() {
           if (active !== session) return;
+          session.actionMark += 1;
           session.directory = null;
-          void loadDetail(session, session.snapshot.selectedDay, ++session.detailToken);
+          const startedAt = now();
+          void loadDetail(session, session.snapshot.selectedDay, ++session.detailToken).then(() => {
+            if (active === session && !session.stopped) {
+              session.lastReadFinishedAt = now();
+              session.lastReadDurationMs = Math.max(0, session.lastReadFinishedAt - startedAt);
+            }
+          });
+        },
+        /** Starts a quiet read when the last one is old enough; true only when it started. */
+        refreshIfStale(reason: ShownRefreshReason): boolean {
+          if (active !== session || session.stopped) return false;
+          // Only a normal calendar page reads again on its own; the permission page and the
+          // older today-only page have their own retry paths.
+          if (session.snapshot.mode !== "calendar" || session.snapshot.daysStatus !== "ready") return false;
+          if (session.quietOwner !== 0) return false;
+          if (session.snapshot.detail.status === "reading") return false;
+          const gap = now() - session.lastReadFinishedAt;
+          if (gap < (reason === "focus" ? SHOWN_FOCUS_REFRESH_MS : SHOWN_VISIBLE_REFRESH_MS)) return false;
+          void quietRefresh(session);
+          return true;
+        },
+        /** One quiet read asked for by the activity stream; never stacks behind a read. */
+        quietRefreshNow(): Promise<void> {
+          if (active !== session || session.stopped) return Promise.resolve();
+          if (session.snapshot.mode !== "calendar" || session.snapshot.daysStatus !== "ready") return Promise.resolve();
+          if (session.quietOwner !== 0) return Promise.resolve();
+          return quietRefresh(session);
+        },
+        /**
+         * Waits for the days answer of the quiet read in flight; settled when there is none. The
+         * host stores new decisions while it answers that call, and a day read only names stored
+         * ones, so a reader of decisions must come after it.
+         */
+        quietDaysSettled(): Promise<void> {
+          return session.quietDays;
+        },
+        /**
+         * Waits for the days answer of the refresh in flight, or null when no refresh is running.
+         * The host stores a new decision while it answers that call, and a day read only names
+         * stored ones, so a reader of decisions must come after it.
+         */
+        refreshDaysSettled(): Promise<void> | null {
+          return session.refreshDays;
+        },
+        /** A read of any kind is in flight. */
+        isReading(): boolean {
+          if (active !== session || session.stopped) return false;
+          return session.quietOwner !== 0 || session.snapshot.daysStatus === "reading"
+            || session.snapshot.detail.status === "reading";
+        },
+        lastRead(): { finishedAt: number; durationMs: number } {
+          return { finishedAt: session.lastReadFinishedAt, durationMs: session.lastReadDurationMs };
         },
         stop() {
+          session.actionMark += 1;
           session.stopped = true;
+          releaseRefreshDays();
           cancelDelay?.();
           if (active === session) active = null;
         },

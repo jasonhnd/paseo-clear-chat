@@ -384,6 +384,21 @@ export function subscribeDocumentVisibility(listener: () => void): () => void {
 
 let activeStore: UnansweredBadgeStore | null = null;
 let activeReady: Promise<void> = Promise.resolve();
+/** Subscribers bound to whichever store is active; rebound when a registration replaces it. */
+const activeStoreFollowers = new Set<{ listener: () => void; detach: (() => void) | null }>();
+
+function bindActiveStoreFollower(follower: { listener: () => void; detach: (() => void) | null }): void {
+  follower.detach?.();
+  follower.detach = activeStore?.subscribe(follower.listener) ?? null;
+}
+
+/** Point every subscriber at the current store; a registration or removal is a change. */
+function noteActiveStoreChanged(): void {
+  for (const follower of [...activeStoreFollowers]) {
+    bindActiveStoreFollower(follower);
+    follower.listener();
+  }
+}
 
 /**
  * Create the client's one shared source. Every badge surface subscribes to this store;
@@ -1012,11 +1027,13 @@ export function startUnansweredBadges(options: UnansweredBadgeStoreOptions): () 
   const store = createUnansweredBadgeStore(options);
   activeStore = store;
   activeReady = store.start();
+  noteActiveStoreChanged();
   return () => {
     store.stop();
     if (activeStore === store) {
       activeStore = null;
       activeReady = Promise.resolve();
+      noteActiveStoreChanged();
     }
   };
 }
@@ -1036,9 +1053,20 @@ export function activeUnansweredBadgeStore(): UnansweredBadgeStore | null {
   return activeStore;
 }
 
-/** Subscribe to the active store; a no-op unsubscribe when no client is registered. */
+/**
+ * Subscribe to the active store; a no-op unsubscribe when no client is registered. The
+ * subscription follows the active store: a store registered after this call, or one
+ * replacing an earlier registration, delivers to the same listener from then on.
+ */
 export function subscribeUnansweredBadgeStore(listener: () => void): () => void {
-  return activeStore?.subscribe(listener) ?? (() => {});
+  const follower = { listener, detach: null as (() => void) | null };
+  activeStoreFollowers.add(follower);
+  bindActiveStoreFollower(follower);
+  return () => {
+    if (!activeStoreFollowers.delete(follower)) return;
+    follower.detach?.();
+    follower.detach = null;
+  };
 }
 
 /** The active store's snapshot; the empty snapshot when no client is registered. */

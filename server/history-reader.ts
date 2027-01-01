@@ -109,6 +109,14 @@ const MESSAGE_COLUMNS = [
 const SESSION_COLUMNS = ["id"] as const;
 const SESSION_BATCH = 500;
 /**
+ * Hermes's side table of rare rows: `(session_id, kind, id)`, with the row whose session id is
+ * the empty string holding the first id the backfill walk has covered (0 once it is done).
+ * Only `kind = 'user'` matters here.
+ */
+const RARE_ROWS_TABLE = "message_rare_rows";
+const RARE_ROWS_COLUMNS = ["session_id", "kind", "id"] as const;
+const MESSAGE_SESSION_INDEX = "idx_messages_session_id";
+/**
  * Busy timeout for the read-only open. SQLite's busy handler overshoots the budget (250 ms
  * waits about a second or more on the measured hosts, per locked database), so this stays
  * small: a locked database costs about that long, and the reader is synchronous.
@@ -600,19 +608,113 @@ function hasColumns(db: DatabaseSync, table: string, required: readonly string[]
   return required.every(column => present.has(column));
 }
 
-function* readUserRows(
-  db: DatabaseSync, sessionIds: readonly string[], scope: DayScope | undefined,
-): Generator<RawMessageRow> {
-  const window = scope ? " AND timestamp >= ? AND timestamp < ?" : "";
-  const sql = `SELECT id, session_id, content, timestamp, active, compacted FROM messages
+/**
+ * The first message id the rare-rows side table covers, or null when the table cannot be used
+ * (absent, missing columns, no coverage marker, or no session index for the uncovered part).
+ * A value of 0 means every row is listed there; rows below a larger value are not covered yet
+ * and must still be looked up in `messages`. Entries only say where to look: the row query
+ * repeats every predicate, so a stale entry is harmless.
+ */
+function rareRowsCoveredFrom(db: DatabaseSync): number | null {
+  const table = db.prepare(
+    "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?",
+  ).all(RARE_ROWS_TABLE)[0];
+  if (!table || !hasColumns(db, RARE_ROWS_TABLE, RARE_ROWS_COLUMNS)) return null;
+  const index = db.prepare(
+    "SELECT 1 AS found FROM sqlite_master WHERE type = 'index' AND name = ?",
+  ).all(MESSAGE_SESSION_INDEX)[0];
+  if (!index) return null;
+  const marker = db.prepare(`SELECT id FROM ${RARE_ROWS_TABLE} WHERE session_id = ''`).all()[0];
+  if (!marker) return null;
+  return typeof marker.id === "number" && Number.isSafeInteger(marker.id) && marker.id >= 0
+    ? marker.id
+    : null;
+}
+
+interface MessageQuery {
+  sql: string;
+  parameters: Array<string | number>;
+}
+
+/**
+ * The row query for one session chunk. With a usable side table a whole-database read takes
+ * its candidate ids from `message_rare_rows` (covered ids) plus `messages` by session index
+ * (ids below the covered mark), then looks each row up by primary key and filters it with the
+ * same predicate as before. Without the table the original session-index query runs
+ * unchanged. Numbered placeholders keep the parameter count at sessions + 1 even though the
+ * session list appears three times in the side-table form.
+ *
+ * A day-windowed read always keeps the original query: its `idx_messages_session(session_id,
+ * timestamp)` index already touches only the rows of the days asked for, and measured day
+ * reads were slower through the side table, so the side table serves whole-database reads only.
+ */
+function messageQuery(
+  sessionIds: readonly string[],
+  scope: { fromSeconds: number; untilSeconds: number } | undefined,
+  kind: "visible" | "removed", covered: number | null,
+): MessageQuery {
+  if (covered === null || scope !== undefined) {
+    const window = scope ? " AND timestamp >= ? AND timestamp < ?" : "";
+    const parameters: Array<string | number> = scope
+      ? [scope.fromSeconds, scope.untilSeconds, ...sessionIds]
+      : [...sessionIds];
+    if (kind === "visible") {
+      return {
+        sql: `SELECT id, session_id, content, timestamp, active, compacted FROM messages
     WHERE role = 'user' AND (active = 1 OR compacted = 1)
       AND COALESCE(json_extract(CASE WHEN json_valid(display_metadata) THEN display_metadata ELSE '{}' END, '$.model_only'), 0) = 0${window}
       AND session_id IN (${sessionIds.map(() => "?").join(",")})
-    ORDER BY session_id, id`;
-  const parameters: Array<string | number> = scope
-    ? [scope.fromSeconds, scope.untilSeconds, ...sessionIds]
-    : [...sessionIds];
-  for (const row of db.prepare(sql).iterate(...parameters)) {
+    ORDER BY session_id, id`,
+        parameters,
+      };
+    }
+    return {
+      sql: `SELECT id, session_id, content, timestamp, active, compacted FROM messages
+    WHERE role = 'user' AND active = 0 AND compacted = 0${window}
+      AND session_id IN (${sessionIds.map(() => "?").join(",")})
+    ORDER BY session_id, id`,
+      parameters,
+    };
+  }
+  const placeholders = sessionIds.map((_, index) => `?${index + 1}`).join(",");
+  const listed = `SELECT id FROM ${RARE_ROWS_TABLE} WHERE session_id IN (${placeholders}) AND kind = 'user'`;
+  const parameters: Array<string | number> = [...sessionIds];
+  let ids = listed;
+  if (covered > 0) {
+    parameters.push(covered);
+    ids = `${listed} UNION SELECT id FROM messages INDEXED BY ${MESSAGE_SESSION_INDEX}
+      WHERE session_id IN (${placeholders}) AND id < ?${parameters.length} AND role = 'user'`;
+  }
+  // CROSS JOIN keeps the id list as the outer loop whatever the statistics say, so every
+  // row is fetched by its primary key; a plain IN list can be planned as a full table scan
+  // with a bloom filter once ANALYZE reports a small table.
+  const rowPredicate = kind === "visible"
+    ? "m.role = 'user' AND (m.active = 1 OR m.compacted = 1) AND COALESCE(json_extract(CASE WHEN json_valid(m.display_metadata) THEN m.display_metadata ELSE '{}' END, '$.model_only'), 0) = 0"
+    : "m.role = 'user' AND m.active = 0 AND m.compacted = 0";
+  return {
+    sql: `SELECT m.id, m.session_id, m.content, m.timestamp, m.active, m.compacted
+    FROM (${ids}) AS ids CROSS JOIN messages AS m ON m.id = ids.id
+    WHERE ${rowPredicate}
+      AND m.session_id IN (${placeholders})
+    ORDER BY m.session_id, m.id`,
+    parameters,
+  };
+}
+
+/** Test hook: the SQL and bindings one session chunk's row query uses. */
+export function messageQueryForTests(
+  db: DatabaseSync, sessionIds: readonly string[],
+  scope: { fromSeconds: number; untilSeconds: number } | undefined,
+  kind: "visible" | "removed",
+): MessageQuery {
+  return messageQuery(sessionIds, scope, kind, scope ? null : rareRowsCoveredFrom(db));
+}
+
+function* readUserRows(
+  db: DatabaseSync, sessionIds: readonly string[], scope: DayScope | undefined, covered: number | null,
+): Generator<RawMessageRow> {
+  const query = messageQuery(sessionIds, scope, "visible", covered);
+  for (const row of db.prepare(query.sql).iterate(...query.parameters)) {
     const parsed = rawMessageRow(row);
     if (parsed) yield parsed;
   }
@@ -629,19 +731,12 @@ function* readUserRows(
  * from its content, not from the model-only flag.
  */
 function* readRemovedRows(
-  db: DatabaseSync, sessionIds: readonly string[], scope: DayScope | undefined,
+  db: DatabaseSync, sessionIds: readonly string[], scope: DayScope | undefined, covered: number | null,
 ): Generator<RawMessageRow> {
-  const window = scope ? " AND timestamp >= ? AND timestamp < ?" : "";
   for (let start = 0; start < sessionIds.length; start += SESSION_BATCH) {
     const chunk = sessionIds.slice(start, start + SESSION_BATCH);
-    const sql = `SELECT id, session_id, content, timestamp, active, compacted FROM messages
-      WHERE role = 'user' AND active = 0 AND compacted = 0${window}
-        AND session_id IN (${chunk.map(() => "?").join(",")})
-      ORDER BY session_id, id`;
-    const parameters: Array<string | number> = scope
-      ? [scope.fromSeconds, scope.untilSeconds, ...chunk]
-      : [...chunk];
-    for (const row of db.prepare(sql).iterate(...parameters)) {
+    const query = messageQuery(chunk, scope, "removed", covered);
+    for (const row of db.prepare(query.sql).iterate(...query.parameters)) {
       const parsed = rawMessageRow(row);
       if (parsed) yield parsed;
     }
@@ -678,10 +773,15 @@ function rawMessageRow(row: Record<string, unknown>): RawMessageRow | null {
 function* readDatabase(
   db: DatabaseSync, sessionIds: readonly string[], timeZone: string | null, scope: DayScope | undefined,
 ): Generator<DedupedRow> {
+  // A day-windowed read keeps the plain session-index query (it never consults the side
+  // table), so the coverage mark is only read for whole-database reads. It is read once per
+  // database, inside the same read transaction as the rows it points at, so the mark cannot
+  // move between them.
+  const covered = scope ? null : rareRowsCoveredFrom(db);
   // The newest removed copy of each (session, timestamp, text) identity. Removed rows never
   // add a message; they only hide a visible copy they are newer than.
   const removed = new Map<string, number>();
-  for (const raw of readRemovedRows(db, sessionIds, scope)) {
+  for (const raw of readRemovedRows(db, sessionIds, scope, covered)) {
     const at = Math.round(raw.timestamp * 1000);
     if (!Number.isFinite(at)) continue;
     if (scope && zoneDayKey(at, timeZone) !== scope.day) continue;
@@ -695,7 +795,7 @@ function* readDatabase(
   for (let start = 0; start < sessionIds.length; start += SESSION_BATCH) {
     const chunk = sessionIds.slice(start, start + SESSION_BATCH);
     const groups = new Map<string, { live: DedupedRow[]; compacted: Map<string, DedupedRow> }>();
-    for (const raw of readUserRows(db, chunk, scope)) {
+    for (const raw of readUserRows(db, chunk, scope, covered)) {
       const at = Math.round(raw.timestamp * 1000);
       if (!Number.isFinite(at)) continue;
       if (scope && zoneDayKey(at, timeZone) !== scope.day) continue;

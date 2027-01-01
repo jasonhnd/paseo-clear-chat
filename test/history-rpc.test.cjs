@@ -621,3 +621,102 @@ test("the client falls back to a usable zone and reads only explicit unknown-met
   assert.equal(sourceModule.isUnsupportedMethod(Object.assign(new Error("x"), { code: "handler_error" })), false);
   assert.equal(sourceModule.isUnsupportedMethod(null), false);
 });
+
+function countSqliteOpens(t) {
+  const original = process.getBuiltinModule;
+  let opens = 0;
+  process.getBuiltinModule = id => {
+    const mod = original.call(process, id);
+    if (id !== "node:sqlite" || mod === undefined) return mod;
+    return new Proxy(mod, {
+      get(target, prop, receiver) {
+        if (prop === "DatabaseSync") {
+          return function CountingDatabaseSync(...args) {
+            opens += 1;
+            return new mod.DatabaseSync(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  };
+  t.after(() => { process.getBuiltinModule = original; });
+  return () => opens;
+}
+
+function onePagePaseo() {
+  return fakePaseo([{ entries: [agentEntry()], pageInfo: { hasMore: false, nextCursor: null } }]);
+}
+
+test("two history.days calls arriving together with the same input share one database read", async t => {
+  const hermes = createRoot(t);
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers({ handle(contract, handler) { handlers.set(contract.name, handler); } }, {
+    root: hermes, home: createHome(t),
+  });
+  const opens = countSqliteOpens(t);
+  const days = handlers.get("history.days");
+  const [first, second] = await Promise.all([
+    days({ timeZone: "Asia/Tokyo" }, { paseo: onePagePaseo() }),
+    days({ timeZone: "Asia/Tokyo" }, { paseo: onePagePaseo() }),
+  ]);
+  assert.deepEqual(first.days, [{ day: "2026-11-20", count: 1 }]);
+  assert.deepEqual(second.days, first.days);
+  assert.equal(first.fastConversations, 1);
+  assert.equal(second.fastConversations, 1);
+  assert.equal(opens(), 1, "the whole-database read must run once for the pair");
+  // history.day is never merged into the share.
+  const detail = await handlers.get("history.day")({ day: "2026-11-20", timeZone: "Asia/Tokyo" }, { paseo: onePagePaseo() });
+  assert.deepEqual(detail.rows.map(row => row.text), ["a message from the person"]);
+  assert.equal(opens(), 2);
+});
+
+test("history.days reads again for a different input and for a later call", async t => {
+  const hermes = createRoot(t);
+  const handlers = new Map();
+  rpcModule.registerHistoryHandlers({ handle(contract, handler) { handlers.set(contract.name, handler); } }, {
+    root: hermes, home: createHome(t),
+  });
+  const opens = countSqliteOpens(t);
+  const days = handlers.get("history.days");
+  const [tokyo, shared, utc] = await Promise.all([
+    days({ timeZone: "Asia/Tokyo" }, { paseo: onePagePaseo() }),
+    days({ timeZone: "Asia/Tokyo" }, { paseo: onePagePaseo() }),
+    days({ timeZone: "UTC" }, { paseo: onePagePaseo() }),
+  ]);
+  assert.deepEqual(tokyo.days, shared.days);
+  assert.deepEqual(utc.days, [{ day: "2026-11-20", count: 1 }]);
+  assert.equal(opens(), 2, "the two Tokyo calls share; the UTC call reads for itself");
+  const later = await days({ timeZone: "Asia/Tokyo" }, { paseo: onePagePaseo() });
+  assert.deepEqual(later.days, tokyo.days);
+  assert.equal(opens(), 3, "a finished snapshot is not kept as a cache");
+});
+
+test("the read share reuses only reads that started after a call arrived, and drops failures", () => {
+  const share = rpcModule.createHistoryReadShare();
+  const first = share.arrive();
+  const second = share.arrive();
+  let loads = 0;
+  assert.throws(() => share.read(first, "k", () => { loads += 1; throw new Error("boom"); }), /boom/);
+  const own = share.read(second, "k", () => { loads += 1; return { messages: [] }; });
+  assert.deepEqual(own, { messages: [] });
+  assert.equal(loads, 2, "a failed load is not shared: the next caller loads for itself");
+
+  const waiting = share.arrive();
+  const reader = share.arrive();
+  const older = share.read(reader, "k", () => { loads += 1; return { messages: [1] }; });
+  assert.deepEqual(older, { messages: [1] });
+  // A call arriving after that read started must not reuse it even while another caller waits.
+  const late = share.arrive();
+  const fresh = share.read(late, "k", () => { loads += 1; return { messages: [2] }; });
+  assert.deepEqual(fresh, { messages: [2] });
+  assert.equal(loads, 4);
+  assert.deepEqual(share.read(waiting, "k", () => { loads += 100; return { messages: [3] }; }),
+    { messages: [2] }, "the waiting caller takes the fresher read");
+  assert.equal(loads, 4);
+  // With nobody waiting the last snapshot is gone: the next caller reads.
+  const after = share.arrive();
+  assert.deepEqual(share.read(after, "k", () => { loads += 1; return { messages: [4] }; }), { messages: [4] });
+  assert.equal(loads, 5);
+  share.release(after);
+});

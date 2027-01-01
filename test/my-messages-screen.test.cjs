@@ -838,3 +838,84 @@ test("all three locales have the new text with matching interpolation", () => {
   const { myMessages: japanese } = require("../client/locales/ja.json");
   assert.equal(japanese.screenUnavailable, "今日の会話のうち {{count}} 件は履歴を読めませんでした。");
 });
+
+test("a shown today page rereads its messages quietly after ten seconds and keeps them while it reads", async t => {
+  const host = fakeHost([[agent("a", FROZEN)]]);
+  host.histories.set("a", [[message("quiet old today", FROZEN - 60_000, 1)]]);
+  const { h, draw, setNow } = screenCase(t, host);
+  const listeners = new Map();
+  const doc = {
+    visibilityState: "visible",
+    addEventListener(type, handler) { listeners.set(type, handler); },
+    removeEventListener(type, handler) { if (listeners.get(type) === handler) listeners.delete(type); },
+  };
+  const prior = globalThis.document;
+  globalThis.document = doc;
+  t.after(() => {
+    if (prior === undefined) delete globalThis.document;
+    else globalThis.document = prior;
+  });
+  const hide = () => { doc.visibilityState = "hidden"; listeners.get("visibilitychange")(); };
+  const show = () => { doc.visibilityState = "visible"; listeners.get("visibilitychange")(); };
+  draw();
+  await settle(); await settle(); await settle();
+  assert.equal(host.lists.length, 1);
+  assert.equal(h.text(draw()).includes("quiet old today"), true);
+
+  // Five seconds is too soon.
+  setNow(FROZEN + 5_000);
+  hide(); show();
+  await settle(); await settle();
+  assert.equal(host.lists.length, 1, "under ten seconds the page does not read");
+
+  // A quiet read keeps the shown rows until the new answer is in.
+  setNow(FROZEN + 20_000);
+  const gate = { resolve: null };
+  gate.wait = new Promise(resolve => { gate.resolve = resolve; });
+  host.listGate = gate;
+  host.directory = [[agent("a", FROZEN + 10_000)]];
+  host.histories.set("a", [[message("quiet new today", FROZEN + 10_000, 2)]]);
+  hide(); show();
+  await settle(); await settle();
+  assert.equal(host.lists.length, 2, "the shown page reads again");
+  assert.equal(h.text(draw()).includes("quiet old today"), true, "the old rows stay while the quiet read runs");
+  gate.resolve();
+  host.listGate = null;
+  await settle(); await settle(); await settle(); await settle();
+  assert.equal(h.text(draw()).includes("quiet new today"), true);
+});
+
+test("the today feed offers a quiet read and read stats to the activity stream", async t => {
+  const host = fakeHost([[agent("a", at(0, 9))]]);
+  host.histories.set("a", [[message("hello", at(0, 10), 1)]]);
+  const { mount } = feedCase(t, host);
+  const session = mount();
+  await session.ready;
+  assert.equal(session.isReading(), false);
+  assert.equal(session.lastRead().durationMs, 0);
+  await session.quietRefreshNow();
+  assert.equal(host.lists.length, 2);
+  assert.deepEqual(texts(session.latest()), ["hello"]);
+  assert.ok(session.lastRead().finishedAt >= 0);
+});
+
+test("a focus after ten seconds rereads the today page quietly", async t => {
+  const host = fakeHost([[agent("a", FROZEN)]]);
+  host.histories.set("a", [[message("focus old today", FROZEN - 60_000, 1)]]);
+  const { mount, setNow } = feedCase(t, host);
+  const session = mount();
+  await session.ready;
+  assert.equal(host.lists.length, 1);
+  assert.deepEqual(texts(session.latest()), ["focus old today"]);
+
+  setNow(FROZEN + 9_999);
+  session.refreshIfStale("focus");
+  await settle(); await settle(); await settle();
+  assert.equal(host.lists.length, 1, "focus under ten seconds reads nothing");
+
+  setNow(FROZEN + 10_000);
+  session.refreshIfStale("focus");
+  await settle(); await settle(); await settle(); await settle();
+  assert.equal(host.lists.length, 2, "focus at ten seconds reads again once");
+  assert.deepEqual(texts(session.latest()), ["focus old today"]);
+});
