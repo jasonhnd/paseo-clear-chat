@@ -28,21 +28,25 @@ function fixture(t, options = {}) {
   const requests = [];
   const opened = [];
   let observer;
-  let update;
+  const listeners = new Set();
   let releases = 0;
   let catalogReads = 0;
   const snapshot = page(initial, options.nextCursor);
+  let daysReads = 0;
   const agents = {
     subscribe(listener) {
-      update = listener;
-      return () => { update = undefined; };
+      if (options.subscribeThrows) throw new Error("update stream unavailable");
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
     },
     async list(input) {
       requests.push(input);
+      const minimal = input?.page?.limit === 1;
       if (input?.page?.cursor) return options.followPage(input.page.cursor);
       if (!input?.subscribe) return snapshot;
       return { ...snapshot, subscription: {
         subscribe(next) {
+          if (options.subscribeOnMinimalThrows && minimal) throw new Error("subscribe failed");
           observer = next;
           next.snapshot(snapshot);
           return () => { observer = undefined; };
@@ -64,16 +68,36 @@ function fixture(t, options = {}) {
     paseo: { agents, providers: { async snapshot() { catalogReads++; return { entries: options.catalog ?? [] }; } } },
     historyRpc: {
       ...(options.fallback ? {} : {
-        days: async () => ({ days: [{ day, count: 1 }], firstDay: day, lastDay: day, fastConversations: 1,
-          slowConversationIds: [], skippedDatabases: [], directoryPartial: false, fromCache: 0, readMs: 1 }),
+        days: async () => { daysReads += 1; return { days: [{ day, count: 1 }], firstDay: day, lastDay: day, fastConversations: 1,
+          slowConversationIds: [], skippedDatabases: [], directoryPartial: false, fromCache: 0, readMs: 1 }; },
         day: async () => ({ rows: [], counted: [], directoryPartial: false, fromCache: 0 }),
+        ...(options.search ? { search: async () => ({ total: 0, results: [], truncated: false, unreadableMonths: [],
+          archiveError: false, timelinePartial: false, timelinePartialConversations: [], countOnlyMonths: [],
+          decisionBackfillPending: false, matchMs: 1 }) } : {}),
       }),
       unanswered,
     },
   });
   const clock = h.load("client/my-messages-clock.ts");
-  clock.setMyMessagesClock(() => now);
-  clock.setMyMessagesTimers({ set() { return 1; }, clear() {} });
+  let clockNow = now;
+  const timers = new Map();
+  let timerId = 0;
+  clock.setMyMessagesClock(() => clockNow);
+  clock.setMyMessagesTimers({
+    set(callback, ms) { const id = ++timerId; timers.set(id, { callback, at: clockNow + ms }); return id; },
+    clear(id) { timers.delete(id); },
+  });
+  const advanceClock = (ms) => {
+    const target = clockNow + ms;
+    for (;;) {
+      const due = [...timers.entries()].filter(([, entry]) => entry.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      clockNow = due[1].at;
+      due[1].callback();
+    }
+    clockNow = target;
+  };
   let Screen;
   let Sidebar;
   const stop = h.load("client/my-messages-screen-registration.tsx").registerMyMessagesScreen({
@@ -99,9 +123,10 @@ function fixture(t, options = {}) {
   const group = (tree, key) => one(tree, `my-messages-status-${key}`);
   const statusRows = tree => all(tree, "my-messages-status-row").map(node => node.props.accessibilityLabel);
   const icons = tree => h.nodes(tree, node => node.type === "Host.ProviderIcon");
-  const emit = payload => update(payload);
+  const emit = payload => { for (const listener of [...listeners]) listener(payload); };
   return { h, draw, settled, Sidebar, Queue, one, all, group, statusRows, icons, requests, opened, emit,
-    releases: () => releases, catalogReads: () => catalogReads, restore: agents => observer.snapshot(page(agents)), unanswered };
+    releases: () => releases, catalogReads: () => catalogReads, daysReads: () => daysReads,
+    advanceClock, restore: agents => observer.snapshot(page(agents)), unanswered };
 }
 
 test("the three screen groups keep questions and approvals separate from running and holding agents", async t => {
@@ -283,4 +308,90 @@ test("at 390 px the groups stack within the vertical page scroll and long titles
   const [approvalTitle] = f.h.nodes(approvalRow, node => node.type === "Text" && node.props.children === long);
   assert.equal(approvalTitle.props.numberOfLines, 1);
   assert.equal(f.one(strip, "my-messages-status-row").props.accessibilityLabel, long);
+});
+
+test("search unmounts the status strip: the page keeps one directory subscription and still reads quietly", async t => {
+  const f = fixture(t, { agents: [agent("a", "idle")], search: true });
+  let tree = await f.settled();
+  const subscribeRequests = () => f.requests.filter(input => input?.subscribe).length;
+  assert.equal(subscribeRequests(), 1, "the status strip holds the only directory subscription");
+  assert.equal(f.releases(), 0);
+
+  f.one(tree, "my-messages-search-input").props.onChangeText("hello");
+  await yieldTurn();
+  tree = f.draw();
+  await yieldTurn();
+  await yieldTurn();
+  tree = f.draw();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await yieldTurn();
+  tree = f.draw();
+  assert.equal(subscribeRequests(), 2, "the page takes one minimal subscription while searching");
+  assert.equal(f.requests.at(-1).page.limit, 1);
+  assert.equal(f.one(tree, "my-messages-status-strip"), undefined, "the status strip is unmounted while searching");
+  const beforeDays = f.daysReads();
+
+  f.emit({ kind: "upsert", agent: agent("a", "idle") });
+  f.emit({ kind: "upsert", agent: { ...agent("a", "idle"), lastUserMessageAt: new Date(now + 5_000).toISOString() } });
+  f.advanceClock(11_000);
+  await yieldTurn();
+  await yieldTurn();
+  assert.equal(f.daysReads(), beforeDays + 1, "sending a message still triggers one quiet read");
+  assert.ok(f.one(f.draw(), "my-messages-search-input"), "the search box stays open");
+
+  f.one(f.draw(), "my-messages-search-input").props.onChangeText("");
+  await yieldTurn();
+  tree = f.draw();
+  await yieldTurn();
+  await yieldTurn();
+  tree = f.draw();
+  assert.ok(f.one(tree, "my-messages-status-strip"), "the status strip is back after clearing the search");
+  assert.equal(f.releases(), 1, "the page released its own search subscription");
+  assert.equal(subscribeRequests() - f.releases(), 1, "only the status strip's subscription is alive");
+  f.h.unmount();
+  await yieldTurn();
+  await yieldTurn();
+  assert.equal(f.releases(), subscribeRequests(), "unmounting releases every subscription");
+});
+
+test("a throwing update stream leaves the calendar page working and quiet", async t => {
+  const f = fixture(t, { agents: [agent("a", "idle")], subscribeThrows: true });
+  let tree = await f.settled();
+  assert.ok(f.one(tree, "my-messages-screen-summary"), "the calendar list still draws");
+  assert.equal(f.requests.filter(input => input?.subscribe).length, 0, `no directory subscription is read: ${JSON.stringify(f.requests.filter(input => input?.subscribe))}`);
+  const before = f.daysReads();
+  f.one(tree, "my-messages-screen-refresh").props.onPress();
+  await yieldTurn();
+  await yieldTurn();
+  assert.equal(f.daysReads(), before + 1, "Refresh still reads the days");
+  f.h.unmount();
+  await yieldTurn();
+});
+
+test("a throwing update stream leaves the today-only page working and quiet", async t => {
+  const f = fixture(t, { fallback: true, compact: true, agents: [agent("a", "idle")], subscribeThrows: true });
+  let tree = await f.settled();
+  assert.ok(f.one(tree, "my-messages-screen-summary"), "the today list still draws");
+  assert.equal(f.requests.filter(input => input?.subscribe).length, 0);
+  const before = f.requests.length;
+  f.one(tree, "my-messages-screen-refresh").props.onPress();
+  await yieldTurn();
+  await yieldTurn();
+  assert.ok(f.requests.length > before, "Refresh still reads the directory");
+  f.h.unmount();
+  await yieldTurn();
+});
+
+test("a failing search subscription releases the minimal directory subscription", async t => {
+  const f = fixture(t, { agents: [agent("a", "idle")], search: true, subscribeOnMinimalThrows: true });
+  let tree = await f.settled();
+  f.one(tree, "my-messages-search-input").props.onChangeText("hello");
+  await yieldTurn();
+  await yieldTurn();
+  tree = f.draw();
+  await yieldTurn();
+  await yieldTurn();
+  assert.equal(f.requests.filter(input => input?.page?.limit === 1).length, 1, "the page asked for its minimal subscription");
+  assert.equal(f.releases(), 1, "the subscription whose subscribe threw is released");
+  assert.ok(f.one(f.draw(), "my-messages-search-input"), "the page stays usable");
 });

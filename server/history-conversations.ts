@@ -161,7 +161,8 @@ export async function listHistoryConversations(
       directoryPartial = true;
       break;
     }
-    for (const { agent } of result.entries) {
+    for (const entry of result.entries) {
+      const agent = entry.agent;
       if (agent?.id) seenIds.add(agent.id);
       if (approvals && agent?.id && !approvals.agents.has(agent.id)) {
         const placement = approvalDirectoryAgent(agent, options.unansweredAgents);
@@ -174,7 +175,8 @@ export async function listHistoryConversations(
       }
       if (!agent?.id || found.has(agent.id)) continue;
       const conversation = historyConversationFromAgent(agent, options);
-      if (conversation) found.set(agent.id, conversation);
+      // Paseo 0.23.3 also lists project-less agents on the plugin connection, marked `project: null`.
+      if (conversation) found.set(agent.id, entry.project === null ? { ...conversation, projectless: true } : conversation);
     }
     if (!result.pageInfo?.hasMore) break;
     if (!approvals && options.notBefore !== undefined && pageEndsBefore(result.entries, options.notBefore)) break;

@@ -1,6 +1,6 @@
 import React from "react";
 import { FlatList, Platform, Pressable, ScrollView, Text, View } from "react-native";
-import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { usePaseo, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { formatClock, localDateKey, startOfNextLocalDay } from "../../shared/local-day";
 import { formatDecisionCopy } from "../../shared/decision-ledger";
 import { historyUtteranceKey, indexPlainCardAnswers } from "../../shared/history-card-answer";
@@ -28,7 +28,7 @@ import {
   type DayKey,
   type MonthKey,
 } from "../my-messages-calendar";
-import { displayedDayCount, type MyMessagesCalendarSnapshot } from "../my-messages-calendar-feed";
+import { displayedDayCount, SHOWN_VISIBLE_REFRESH_MS, type MyMessagesCalendarSnapshot } from "../my-messages-calendar-feed";
 import { loadDecisionWeek, type DecisionWeekLoad } from "../my-messages-decision-week";
 import { resetLastDecisionCache } from "../last-decision";
 import { formatDayLabel, formatDecisionMonthLabel, formatMonthTitle, formatWeekRange } from "../my-messages-calendar-labels";
@@ -40,7 +40,7 @@ import { CalendarMonthView, CalendarYearView, buildLevelPalette, emptyCellFill }
 import { MonthPanel, type RankingState } from "./my-messages-calendar-month-panel";
 import { DecisionCard, ExcludedDecisionCard } from "./my-messages-decision-card";
 import { MyMessagesDecisionWeek } from "./my-messages-decision-week";
-import { foldRepeatedMessages, type MyMessagesDisplayItem, type MyMessagesRepeatedItem } from "../my-messages-repeat-fold";
+import { foldRepeatedMessages, myMessagesDisplayKeys, type MyMessagesDisplayItem, type MyMessagesRepeatedItem } from "../my-messages-repeat-fold";
 import { MyMessagesRow } from "./my-messages-row";
 import { MyMessagesRepeatRow } from "./my-messages-repeat-row";
 import { MyMessagesSearchBox, MyMessagesSearchResults } from "./my-messages-search";
@@ -50,11 +50,24 @@ import type { ApprovalAgents } from "../approval-actions";
 import { AnswerQueueEntry } from "./answer-queue-entry";
 import type { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
 import { buildThemeTokens } from "./theme-tokens";
+import { installShownRefresh, isPageShown } from "../page-shown-refresh";
+import { createActivityRefresh } from "../my-messages-activity-refresh";
+import type { ShownRefreshReason } from "../my-messages-calendar-feed";
 
 export interface CalendarScreenActions {
   select(day: DayKey): void;
   refresh(): void;
   retry(): void;
+  /** A quiet read when the page is shown again; the feed decides whether it is due. */
+  refreshIfStale(reason: ShownRefreshReason): boolean;
+  /** A quiet read asked for by the activity stream. */
+  quietRefreshNow(): Promise<void>;
+  /** Settles once the quiet read in flight has its days answer. */
+  quietDaysSettled(): Promise<void>;
+  /** Settles once the days answer of the refresh in flight arrives; null when none. */
+  refreshDaysSettled(): Promise<void> | null;
+  isReading(): boolean;
+  lastRead(): { finishedAt: number; durationMs: number };
 }
 
 type CalendarProps = PluginScreenProps & {
@@ -82,6 +95,7 @@ export function MyMessagesCalendarScreen({
   snapshot, actions, history, search, searchAvailable, unansweredFeed, approvalAgents, focusedWorkspace,
 }: CalendarProps) {
   const { t, locale } = useTranslation(messages);
+  const { agents } = usePaseo();
   const { copy, quote } = useMyMessageActions(t, composerHost);
   const preferences = useEnhancerPreferences();
   const tokens = React.useMemo(() => buildThemeTokens(theme.colors, preferences), [theme, preferences]);
@@ -92,9 +106,71 @@ export function MyMessagesCalendarScreen({
   // "Today" is recomputed on every render, so a page left open overnight needs one
   // redraw when the local day turns. A single timer at the next local midnight does
   // that; it re-arms from the current time, so a late wake (a sleeping laptop) still
-  // lands on the new day. Becoming visible re-checks the day and re-arms as well. No
-  // read is scheduled here: day reads still follow the selected day.
+  // lands on the new day. Becoming visible re-checks the day and re-arms as well, and a
+  // page shown again reads quietly once its data is old enough. No interval runs here.
   const [, setDayTick] = React.useState(0);
+  // Escape must work after focus leaves the input (Copy, Quote, a date, the calendar). The
+  // screen listens on the web root as well as on the input; the input path is the one a
+  // native host can deliver, the root path is what an unfocused web page sees.
+  const rootRef = React.useRef<HTMLElement | null>(null);
+  const activityRef = React.useRef<ReturnType<typeof createActivityRefresh> | null>(null);
+  // The open week follows a read caused by coming back to the page: the shown week stays
+  // until every day has answered, then the new answer replaces it in one step.
+  const weekQuietToken = React.useRef(0);
+  // The token of the quiet reread in flight (0 for none), and when the week was last read.
+  const weekRereading = React.useRef(0);
+  const weekReadAt = React.useRef(Number.NEGATIVE_INFINITY);
+  const weekFollowsActivity = React.useRef(false);
+  const weekSnapshot = React.useRef<{ showWeek: boolean; weekStart: string; today: string; history: HistorySource; hasWeek: boolean }>({
+    showWeek: false, weekStart: "", today: "", history, hasWeek: false,
+  });
+  const snapshotRef = React.useRef(snapshot);
+  snapshotRef.current = snapshot;
+  // Quiet refresh when any conversation sends or finishes a turn; only while this page is
+  // shown and the calendar is ready. The subscription is released on unmount or host change.
+  React.useEffect(() => {
+    const activity = createActivityRefresh({
+      isShown: () => isPageShown(rootRef.current as unknown as Element | null),
+      isReady: () => snapshotRef.current.mode === "calendar" && snapshotRef.current.daysStatus === "ready",
+      isReading: () => actions.isReading(),
+      lastRead: () => actions.lastRead(),
+      quietRead: () => {
+        // When the activity module took over a read caused by coming back to the page, the
+        // week follows that read when it actually starts; an event while the page stays
+        // open never rereads the week.
+        const read = actions.quietRefreshNow();
+        if (weekFollowsActivity.current) {
+          weekFollowsActivity.current = false;
+          rereadWeekQuietly();
+        }
+        return read;
+      },
+    });
+    activityRef.current = activity;
+    // The status strip already holds the page's directory subscription while it is mounted;
+    // this effect only listens to the same update stream.
+    let stopUpdates: (() => void) | null = null;
+    if (typeof agents?.subscribe === "function") {
+      try {
+        stopUpdates = agents.subscribe(update => activity.handleUpdate(update));
+      } catch {
+        // The update stream is unavailable (a disposed API or an older host): the activity
+        // refresh quietly does nothing and the rest of the page works as before.
+        stopUpdates = null;
+      }
+    }
+    return () => {
+      activityRef.current = null;
+      weekFollowsActivity.current = false;
+      activity.dispose();
+      stopUpdates?.();
+    };
+  }, [agents, actions]);
+  // The readiness picture changed (ready, permission page, error page): the activity
+  // module re-checks its pending event once, with no timer of its own while not ready.
+  React.useEffect(() => {
+    activityRef.current?.notifyState();
+  }, [snapshot.mode, snapshot.daysStatus]);
   React.useEffect(() => {
     let stopped = false;
     let timer: unknown = null;
@@ -108,27 +184,33 @@ export function MyMessagesCalendarScreen({
         arm();
       }, delay);
     };
-    const onVisible = () => {
-      const doc = (globalThis as { document?: { visibilityState?: string } }).document;
-      if (doc && doc.visibilityState === "hidden") return;
-      setDayTick(value => value + 1);
-      if (timer !== null) currentTimers().clear(timer);
-      arm();
-    };
+    const stop = installShownRefresh({
+      onShown: reason => {
+        if (reason === "visible") {
+          setDayTick(value => value + 1);
+          if (timer !== null) currentTimers().clear(timer);
+          arm();
+        }
+        // A pending activity read owns the shown refresh, so the two never read twice.
+        const activity = activityRef.current;
+        if (activity !== null) {
+          weekFollowsActivity.current = true;
+          if (activity.notifyShown()) return;
+          weekFollowsActivity.current = false;
+        }
+        // The week has its own age: a message that arrived while the window was merely out of
+        // focus has already reread the calendar, but never the week.
+        if (actions.refreshIfStale(reason) || weekIsStale()) rereadWeekQuietly();
+      },
+      getRoot: () => (rootRef.current as unknown as Element | null) ?? null,
+    });
     arm();
-    const doc = (globalThis as {
-      document?: {
-        addEventListener?: (type: string, handler: () => void) => void;
-        removeEventListener?: (type: string, handler: () => void) => void;
-      };
-    }).document;
-    doc?.addEventListener?.("visibilitychange", onVisible);
     return () => {
       stopped = true;
       if (timer !== null) currentTimers().clear(timer);
-      doc?.removeEventListener?.("visibilitychange", onVisible);
+      stop();
     };
-  }, []);
+  }, [actions]);
   const selectedDay = snapshot.selectedDay;
   const [visibleMonth, setVisibleMonth] = React.useState<MonthKey>(monthKeyOfDay(selectedDay));
   const [year, setYear] = React.useState(() => Number(monthKeyOfDay(selectedDay).slice(0, 4)));
@@ -161,21 +243,104 @@ export function MyMessagesCalendarScreen({
   const [weekState, setWeekState] = React.useState<{ today: string; load: DecisionWeekLoad } | null>(null);
   // The draft is what the field shows; the controller's state is what the daemon answered.
   const [searchDraft, setSearchDraft] = React.useState("");
+  // While searching the status strip is unmounted, so the page takes one minimal directory
+  // subscription of its own for the update stream; it releases it when the search ends or
+  // the page unmounts. The activity module is not rebuilt, so its pending event and baseline
+  // survive the search.
+  const searching = searchDraft.trim().length > 0;
+  React.useEffect(() => {
+    if (!searching || typeof agents?.subscribe !== "function" || typeof agents?.list !== "function") return;
+    let cancelled = false;
+    let release: (() => void) | null = null;
+    void Promise.resolve().then(() => agents.list({ page: { limit: 1 }, subscribe: {} })).then(first => {
+      const subscription = first?.subscription;
+      if (!subscription) return;
+      const drop = () => { void subscription.release().catch(() => {}); };
+      if (cancelled) { drop(); return; }
+      let unsubscribe: (() => void) | null = null;
+      try {
+        unsubscribe = subscription.subscribe({ snapshot() {}, update() {}, error() {} });
+      } catch {
+        drop();
+        return;
+      }
+      release = () => { unsubscribe?.(); drop(); };
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      release?.();
+    };
+  }, [agents, host.id, searching]);
   const searchState = React.useSyncExternalStore(search.subscribe, search.getState);
   // `idle` is the calendar's own state, and a host without the method never leaves it.
   const searchActive = searchState.status !== "idle" && searchState.status !== "unsupported";
   const showWeek = weekOpen && !searchActive;
   React.useEffect(() => {
+    // Any read this effect starts replaces a quiet reread that was still in flight.
+    weekQuietToken.current += 1;
     setWeekState(null);
     if (!showWeek) return;
     let live = true;
-    void loadDecisionWeek(history, weekStart, today).then(load => {
-      if (live) setWeekState({ today, load });
-    });
-    return () => { live = false; };
-  }, [showWeek, history, weekStart, today, weekReload]);
+    const readWeek = (): void => {
+      void loadDecisionWeek(history, weekStart, today).then(load => {
+        if (!live) return;
+        weekReadAt.current = nowMs();
+        setWeekState({ today, load });
+      });
+    };
+    // A refresh stores a new decision while the calendar's days call is answered, and a week
+    // read only names decisions already stored: follow that answer before reading.
+    const pending = actions.refreshDaysSettled();
+    if (pending === null) readWeek();
+    else void pending.then(() => { if (live) readWeek(); });
+    return () => {
+      live = false;
+      weekQuietToken.current += 1;
+    };
+  }, [showWeek, history, weekStart, today, weekReload, actions]);
   const weekLoad = showWeek && weekState?.today === today && weekState.load.weekStart === weekStart
     ? weekState.load : null;
+  weekSnapshot.current = { showWeek, weekStart, today, history, hasWeek: weekLoad !== null };
+
+  /**
+   * Reads the open week again without blanking it: the shown week and its counts stay until
+   * every day has answered, then the new answer is published once. A day that failed, an
+   * unsupported host or an old host without decisions keeps the shown week; a denied answer
+   * is published so the panel explains the permission instead of old rows. A late answer is
+   * dropped once the week, the day, the history or the screen itself has changed. The read
+   * waits for the calendar's days answer, because that call is what stores a new decision.
+   */
+  function rereadWeekQuietly(): void {
+    const current = weekSnapshot.current;
+    if (!current.showWeek || !current.hasWeek) return;
+    if (weekRereading.current !== 0 && weekRereading.current === weekQuietToken.current) return;
+    const token = ++weekQuietToken.current;
+    weekRereading.current = token;
+    void actions.quietDaysSettled().then(() => weekQuietToken.current === token
+      ? loadDecisionWeek(current.history, current.weekStart, current.today) : null).catch(() => null).then(load => {
+      if (weekRereading.current === token) {
+        weekRereading.current = 0;
+        if (load !== null) weekReadAt.current = nowMs();
+      }
+      if (load === null || weekQuietToken.current !== token) return;
+      const latest = weekSnapshot.current;
+      if (!latest.showWeek || latest.weekStart !== current.weekStart || latest.today !== current.today
+        || latest.history !== current.history) return;
+      if (load.denied) {
+        setWeekState({ today: current.today, load });
+        return;
+      }
+      if (load.unavailable || load.failedDays.length > 0 || load.unknownDays.length > 0) return;
+      setWeekState({ today: current.today, load });
+    });
+  }
+
+  function weekIsStale(): boolean {
+    const shown = snapshotRef.current;
+    return shown.mode === "calendar" && shown.daysStatus === "ready"
+      && nowMs() - weekReadAt.current >= SHOWN_VISIBLE_REFRESH_MS;
+  }
+
   const handoffDay = weekLoad?.unavailable === false ? weekLoad.days.find(day => day.day === today) : undefined;
   // A host that explicitly says it has no search method (an older daemon, an unknown-method
   // code) loses the box instead of showing one that can only fail.
@@ -183,7 +348,6 @@ export function MyMessagesCalendarScreen({
   // Escape must work after focus leaves the input (Copy, Quote, a date, the calendar). The
   // screen listens on the web root as well as on the input; the input path is the one a
   // native host can deliver, the root path is what an unfocused web page sees.
-  const rootRef = React.useRef<HTMLElement | null>(null);
   const searchActiveRef = React.useRef(searchActive);
   searchActiveRef.current = searchActive;
   React.useEffect(() => {
@@ -232,6 +396,7 @@ export function MyMessagesCalendarScreen({
       // The answer card's "last time" copy is cached per card open; an exclusion changes what
       // that line may say, so the next card open reads again.
       resetLastDecisionCache();
+      weekQuietToken.current += 1;
       actions.refresh();
       setWeekReload(value => value + 1);
     }
@@ -239,12 +404,15 @@ export function MyMessagesCalendarScreen({
   }
 
   function changeSearch(text: string) {
+    // Starting a search drops a quiet week reread that is still in flight.
+    weekQuietToken.current += 1;
     setSearchDraft(text);
     search.input(text);
   }
 
   /** The clear control, Escape and the date jump all return the page to the calendar. */
   function clearSearch() {
+    weekQuietToken.current += 1;
     setSearchDraft("");
     search.clear();
   }
@@ -446,8 +614,14 @@ export function MyMessagesCalendarScreen({
 
   /** Opening the week always lands on the current week; the arrows move from there. */
   function toggleWeek() {
+    weekQuietToken.current += 1;
     if (!weekOpen) setWeekStart(weekStartOf(today));
     setWeekOpen(open => !open);
+  }
+
+  function changeWeek(next: string) {
+    weekQuietToken.current += 1;
+    setWeekStart(next);
   }
 
   function goToday(keyboard = false) {
@@ -578,6 +752,7 @@ export function MyMessagesCalendarScreen({
     ? foldRepeatedMessages(listRows, { isExcluded: row => plainCardAnswers?.has(historyUtteranceKey(row)) ?? false })
     : listRows.map(row => ({ kind: "single" as const, key: `${row.agentId}:${row.at}:${row.seq}`, row })),
   [foldRepeats, listRows, plainCardAnswers]);
+  const repeatKeys = React.useMemo(() => myMessagesDisplayKeys(repeatItems), [repeatItems]);
   function toggleRepeat(text: string) {
     const key = repeatKey(text);
     setExpandedRepeats(current => {
@@ -766,6 +941,7 @@ export function MyMessagesCalendarScreen({
       wideWeb={wideWeb}
       onOpen={openSearchConversation}
       onJumpDay={jumpToSearchDay}
+      onContinue={() => search.continueSearch()}
       onCopy={hit => {
         // A decision copies like the day's decision card does: the question, the chosen
         // option and any note, not the bare "1B" message.
@@ -841,7 +1017,7 @@ export function MyMessagesCalendarScreen({
       load={weekLoad}
       today={today}
       weekStart={weekStart}
-      onWeekChange={setWeekStart}
+      onWeekChange={changeWeek}
       tokens={tokens}
       t={t}
       locale={locale}
@@ -892,7 +1068,9 @@ export function MyMessagesCalendarScreen({
         </Pressable>
       ) : null}
       {decisionControls}
-      <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
+      {detail.status !== "error" || snapshot.daysStatus !== "error" ? (
+        <Text testID="my-messages-screen-summary" style={body}>{summary}</Text>
+      ) : null}
       {detail.status === "reading" ? (
         <Text testID="my-messages-screen-progress" style={muted}>
           {detail.progress
@@ -913,9 +1091,11 @@ export function MyMessagesCalendarScreen({
       {incomplete ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
           <Text testID="my-messages-screen-incomplete" style={warning}>{t("myMessages.screenIncomplete")}</Text>
-          <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
-            <Text style={body}>{t("myMessages.retry")}</Text>
-          </Pressable>
+          {snapshot.daysStatus !== "error" ? (
+            <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
+              <Text style={body}>{t("myMessages.retry")}</Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
       {scopedUnavailable > 0 ? (
@@ -923,7 +1103,7 @@ export function MyMessagesCalendarScreen({
           {t("myMessages.calendar.unavailable", { count: scopedUnavailable })}
         </Text>
       ) : null}
-      {detail.status === "error" ? (
+      {detail.status === "error" && snapshot.daysStatus !== "error" ? (
         <Pressable testID="my-messages-screen-retry" accessibilityRole="button" style={button} onPress={actions.retry}>
           <Text style={body}>{t("myMessages.retry")}</Text>
         </Pressable>
@@ -1008,7 +1188,7 @@ export function MyMessagesCalendarScreen({
       ) : layout.compact ? (
         <View testID="my-messages-screen-list" style={{ gap: 8, paddingBottom: padding }}>
           {repeatItems.map((item, index) => (
-            <React.Fragment key={item.kind === "repeat" ? item.key : `${item.row.agentId}:${item.row.at}:${item.row.seq}:${index}`}>
+            <React.Fragment key={repeatKeys[index]}>
               {renderDisplayItem(item)}
             </React.Fragment>
           ))}
@@ -1019,7 +1199,7 @@ export function MyMessagesCalendarScreen({
           style={{ flex: 1 }}
           contentContainerStyle={{ paddingBottom: padding, gap: 8 }}
           data={repeatItems}
-          keyExtractor={(item, index) => item.kind === "repeat" ? item.key : `${item.row.agentId}:${item.row.at}:${item.row.seq}:${index}`}
+          keyExtractor={(_, index) => repeatKeys[index] ?? ""}
           renderItem={({ item }) => renderDisplayItem(item)}
         />
       )}
@@ -1102,7 +1282,7 @@ export function MyMessagesCalendarScreen({
           <Text style={body}>{t("myMessages.calendar.today")}</Text>
         </Pressable>
         <Pressable testID="my-messages-screen-refresh" accessibilityRole="button" style={touchButton}
-          onPress={() => { actions.refresh(); setWeekReload(value => value + 1); }}>
+          onPress={() => { weekQuietToken.current += 1; actions.refresh(); setWeekReload(value => value + 1); }}>
           <Text style={body}>{t("myMessages.screenRefresh")}</Text>
         </Pressable>
       </View>

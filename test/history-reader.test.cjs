@@ -841,6 +841,324 @@ test("every read-only open carries the busy timeout", t => {
   assert.equal(module.calls[0].options.timeout, 250);
 });
 
+const RARE_ROWS_SCHEMA = `
+  CREATE TABLE message_rare_rows (
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    PRIMARY KEY (session_id, kind, id)
+  ) WITHOUT ROWID;
+`;
+
+function addRareTable(entry) {
+  entry.db.exec("CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id)");
+  entry.db.exec(RARE_ROWS_SCHEMA);
+  return entry;
+}
+
+function listRareUserRows(entry, { from = 0 } = {}) {
+  const rows = entry.db.prepare("SELECT id, session_id FROM messages WHERE role = 'user' AND id >= ?").all(from);
+  const insert = entry.db.prepare("INSERT OR IGNORE INTO message_rare_rows (session_id, kind, id) VALUES (?, 'user', ?)");
+  for (const row of rows) insert.run(row.session_id, row.id);
+  return entry;
+}
+
+function markCovered(entry, covered) {
+  entry.db.prepare("DELETE FROM message_rare_rows WHERE session_id = ''").run();
+  entry.db.prepare("INSERT INTO message_rare_rows (session_id, kind, id) VALUES ('', '', ?)").run(covered);
+  return entry;
+}
+
+function addRareEntry(entry, sessionId, id, kind = "user") {
+  entry.db.prepare("INSERT OR IGNORE INTO message_rare_rows (session_id, kind, id) VALUES (?, ?, ?)").run(sessionId, kind, id);
+  return entry;
+}
+
+function fillRare(entry, covered = 0) {
+  addRareTable(entry);
+  listRareUserRows(entry, { from: covered });
+  return markCovered(entry, covered);
+}
+
+function withoutReadMs(snapshot) {
+  const { readMs: _readMs, ...rest } = snapshot;
+  return rest;
+}
+
+function mixedRows(f) {
+  const db = f.database().session("s1");
+  db.add({ at: T, text: "first words" });
+  db.add({ at: T + 1000, text: "repeated words", active: 0, compacted: 1 });
+  db.add({ at: T + 1000, text: "repeated words", active: 0, compacted: 1 });
+  db.add({ at: T + 2000, text: "archived copy", active: 0, compacted: 1 });
+  db.add({ at: T + 3000, text: "removed later", active: 0, compacted: 0 });
+  db.add({ at: T + 3000, text: "removed later", active: 1, compacted: 0 });
+  db.add({ at: T + 4000, text: "hidden from the model", modelOnly: 1 });
+  db.add({ at: T + 5000, text: "assistant reply", role: "assistant" });
+  db.add({ at: T + 6000, text: "after compaction", active: 1, compacted: 0 });
+  return db;
+}
+
+test("a completed side table answers exactly like reading every message row", t => {
+  const f = createFixture(t);
+  const db = mixedRows(f);
+  const conversations = [conversation("agent-a", "s1")];
+  const plainData = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  const plainDay = reader.readHistoryDay({ conversations, root: f.hermes, timeZone: "Asia/Tokyo", day: "2026-11-20" });
+  fillRare(db, 0);
+  const query = reader.messageQueryForTests(db.db, ["s1"], undefined, "visible");
+  assert.match(query.sql, /message_rare_rows/, "the side table must drive the query");
+  assert.match(reader.messageQueryForTests(db.db, ["s1"], undefined, "removed").sql, /message_rare_rows/);
+  const withTable = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  assert.deepEqual(withoutReadMs(withTable), withoutReadMs(plainData));
+  assert.deepEqual(
+    reader.readHistoryDay({ conversations, root: f.hermes, timeZone: "Asia/Tokyo", day: "2026-11-20" }),
+    plainDay,
+  );
+  assert.ok(plainData.messages.length > 0);
+});
+
+test("a partially backfilled side table still finds older rows in messages", t => {
+  const f = createFixture(t);
+  const db = f.database().session("s1");
+  db.add({ at: T + 1000, text: "old one" });
+  db.add({ at: T + 2000, text: "old two", active: 0, compacted: 1 });
+  db.add({ at: T + 3000, text: "old removed", active: 0, compacted: 0 });
+  const marker = db.db.prepare("SELECT MAX(id) + 1 AS next FROM messages").get().next;
+  db.add({ at: T + 4000, text: "new one" });
+  db.add({ at: T + 5000, text: "new two", active: 0, compacted: 0 });
+  const conversations = [conversation("agent-a", "s1")];
+  const plain = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  // Only rows at or above the marker were walked: older user rows exist in messages alone.
+  fillRare(db, marker);
+  const query = reader.messageQueryForTests(db.db, ["s1"], undefined, "visible");
+  assert.match(query.sql, /UNION SELECT id FROM messages INDEXED BY idx_messages_session_id/);
+  const backfilled = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  assert.deepEqual(withoutReadMs(backfilled), withoutReadMs(plain));
+  assert.deepEqual(backfilled.messages.map(row => row.text).sort(), [
+    "new one", "old one", "old two",
+  ]);
+});
+
+test("a side table without a coverage marker falls back to reading messages", t => {
+  const f = createFixture(t);
+  const db = mixedRows(f);
+  const conversations = [conversation("agent-a", "s1")];
+  const plain = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  addRareTable(db);
+  listRareUserRows(db);
+  const query = reader.messageQueryForTests(db.db, ["s1"], undefined, "visible");
+  assert.doesNotMatch(query.sql, /message_rare_rows/, "a markerless table must not be used");
+  const read = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  assert.deepEqual(withoutReadMs(read), withoutReadMs(plain));
+});
+
+test("stale side-table entries for deleted or changed rows are harmless", t => {
+  const f = createFixture(t);
+  const db = f.database().session("s1");
+  db.add({ at: T, text: "kept words" });
+  const assistantId = db.db.prepare("SELECT id FROM messages WHERE session_id = 's1'").get().id + 1;
+  db.add({ at: T + 1000, text: "now an assistant row", role: "assistant" });
+  const other = f.database("work").session("s2");
+  other.add({ at: T, text: "other session" });
+  const otherId = other.db.prepare("SELECT id FROM messages WHERE session_id = 's2'").get().id;
+  const conversations = [conversation("agent-a", "s1")];
+  const plain = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  fillRare(db, 0);
+  addRareEntry(db, "s1", 99999);
+  addRareEntry(db, "s1", assistantId);
+  addRareEntry(db, "s1", otherId);
+  addRareEntry(db, "s1", otherId, "todo");
+  const read = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  assert.deepEqual(withoutReadMs(read), withoutReadMs(plain));
+  assert.deepEqual(read.messages.map(row => row.text), ["kept words"]);
+});
+
+test("more than one session batch reads through the side table within the variable limit", t => {
+  const f = createFixture(t);
+  const db = f.database();
+  db.db.exec("BEGIN");
+  const conversations = [];
+  for (let index = 0; index < 520; index += 1) {
+    const id = `session-${String(index).padStart(3, "0")}`;
+    db.session(id);
+    conversations.push(conversation(`agent-${id}`, id));
+    db.add({ session: id, at: T + 1000, text: `kept ${index}` });
+    db.add({ session: id, at: T + 2000, text: `removed ${index}`, active: 0, compacted: 0 });
+  }
+  db.db.exec("COMMIT");
+  const plain = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  fillRare(db, 0);
+  const chunk = conversations.slice(0, 500).map(entry => entry.sessionId);
+  const query = reader.messageQueryForTests(db.db, chunk, undefined, "visible");
+  assert.match(query.sql, /message_rare_rows/);
+  assert.ok(query.parameters.length <= 503, `used ${query.parameters.length} variables`);
+  const read = reader.readHistoryData({ conversations, root: f.hermes, timeZone: "Asia/Tokyo" });
+  assert.deepEqual(withoutReadMs(read), withoutReadMs(plain));
+  assert.equal(read.slowConversationIds.length, 0);
+});
+
+test("side-table query plans use the rare table key and row ids without scanning messages", t => {
+  const f = createFixture(t);
+  const db = mixedRows(f).db;
+  const entry = { db };
+  fillRare(entry, 0);
+  function check(label) {
+    for (const kind of ["visible", "removed"]) {
+      const query = reader.messageQueryForTests(db, ["s1"], undefined, kind);
+      const details = db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).all(...query.parameters)
+        .map(row => String(row.detail));
+      const where = `${label} ${kind} all: ${details.join(" | ")}`;
+      assert.ok(details.some(d => /SEARCH message_rare_rows USING PRIMARY KEY/.test(d)), where);
+      assert.ok(details.some(d => /^SEARCH m USING INTEGER PRIMARY KEY \(rowid=\?\)/.test(d)), where);
+      for (const detail of details) {
+        assert.doesNotMatch(detail, /^SCAN (m|messages|message_rare_rows)\b/, where);
+      }
+      if (label === "fully covered") assert.doesNotMatch(query.sql, /UNION/);
+    }
+  }
+  check("fully covered");
+  db.exec("ANALYZE");
+  check("fully covered");
+  db.prepare("UPDATE message_rare_rows SET id = 4 WHERE session_id = ''").run();
+  check("partially covered");
+  const partial = reader.messageQueryForTests(db, ["s1"], undefined, "visible");
+  const details = db.prepare(`EXPLAIN QUERY PLAN ${partial.sql}`).all(...partial.parameters)
+    .map(row => String(row.detail));
+  assert.ok(details.some(d => /SEARCH messages USING INDEX idx_messages_session_id/.test(d)));
+  db.exec("ANALYZE");
+  check("partially covered");
+});
+
+test("a day-windowed read keeps the original query and the session-time index", t => {
+  const f = createFixture(t);
+  const db = mixedRows(f).db;
+  const entry = { db };
+  fillRare(entry, 0);
+  db.exec("CREATE INDEX idx_messages_session ON messages(session_id, timestamp)");
+  const scope = { fromSeconds: 0, untilSeconds: 1e12 };
+  const visibleOld = `SELECT id, session_id, content, timestamp, active, compacted FROM messages
+    WHERE role = 'user' AND (active = 1 OR compacted = 1)
+      AND COALESCE(json_extract(CASE WHEN json_valid(display_metadata) THEN display_metadata ELSE '{}' END, '$.model_only'), 0) = 0 AND timestamp >= ? AND timestamp < ?
+      AND session_id IN (?,?)
+    ORDER BY session_id, id`;
+  const removedOld = `SELECT id, session_id, content, timestamp, active, compacted FROM messages
+    WHERE role = 'user' AND active = 0 AND compacted = 0 AND timestamp >= ? AND timestamp < ?
+      AND session_id IN (?,?)
+    ORDER BY session_id, id`;
+  const sessions = ["s1", "s2"];
+  for (const analyze of [false, true]) {
+    if (analyze) db.exec("ANALYZE");
+    for (const [kind, expected] of [["visible", visibleOld], ["removed", removedOld]]) {
+      const query = reader.messageQueryForTests(db, sessions, scope, kind);
+      assert.equal(query.sql, expected, `the day query for ${kind} must match the previous query`);
+      assert.doesNotMatch(query.sql, /message_rare_rows/);
+      assert.deepEqual(query.parameters, [scope.fromSeconds, scope.untilSeconds, ...sessions]);
+      const details = db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).all(...query.parameters)
+        .map(row => String(row.detail));
+      const where = `${kind} analyze=${analyze}: ${details.join(" | ")}`;
+      assert.ok(details.some(d => /SEARCH messages USING INDEX idx_messages_session \(session_id=\? AND timestamp>\? AND timestamp<\?\)/.test(d)), where);
+      for (const detail of details) {
+        assert.doesNotMatch(detail, /message_rare_rows/, where);
+        assert.doesNotMatch(detail, /^SCAN messages\b/, where);
+      }
+    }
+  }
+});
+
+test("300 random side-table states answer exactly like the plain reader", t => {
+  assert.equal(typeof reader.messageQueryForTests, "function", "the side-table query hook must exist");
+  let seed = 20261230;
+  function next() {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  }
+  function pick(list) {
+    return list[Math.floor(next() * list.length)];
+  }
+  const root = fs.mkdtempSync(join(os.tmpdir(), "clear-chat-rare-"));
+  assert.equal(resolve(root).startsWith(`${repositoryRoot}${sep}`), false);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "state.db");
+  const base = Date.UTC(2026, 10, 20, 3, 0, 0);
+  for (let round = 0; round < 300; round += 1) {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) fs.rmSync(path + suffix, { force: true });
+    const db = new DatabaseSync(path);
+    const conversations = [];
+    const sessionCount = 1 + Math.floor(next() * 3);
+    try {
+      db.exec(SCHEMA);
+      for (let s = 0; s < sessionCount; s += 1) {
+        db.prepare("INSERT INTO sessions (id) VALUES (?)").run(`s${s}`);
+        conversations.push(conversation(`agent-${s}`, `s${s}`, s * 1000));
+        const rowCount = 4 + Math.floor(next() * 10);
+        for (let r = 0; r < rowCount; r += 1) {
+          const role = next() < 0.55 ? "user" : "assistant";
+          const active = next() < 0.7 ? 1 : 0;
+          const compacted = next() < 0.3 ? 1 : 0;
+          const modelOnly = next() < 0.15 ? 1 : 0;
+          const text = pick([
+            `words ${round}-${s}-${r}`, "", "  ", "[CONTEXT COMPACTION — REFERENCE ONLY] summary",
+            "shared words", JSON.stringify([{ type: "text", text: `part ${r}` }]),
+          ]);
+          const timestamp = (base + Math.floor(next() * 72) * 3600_000 + r * 60_000) / 1000;
+          db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+            `s${s}`, role, text, timestamp, active, compacted,
+            modelOnly ? JSON.stringify({ model_only: 1 }) : null,
+          );
+        }
+      }
+      const style = next();
+      if (style >= 0.15) {
+        db.exec("CREATE INDEX idx_messages_session_id ON messages(session_id, id)");
+        db.exec(RARE_ROWS_SCHEMA);
+        const ids = db.prepare("SELECT id, session_id, role FROM messages ORDER BY id").all();
+        const insert = db.prepare("INSERT OR IGNORE INTO message_rare_rows (session_id, kind, id) VALUES (?, 'user', ?)");
+        let covered = 0;
+        if (style < 0.5) {
+          covered = 0;
+          for (const row of ids) if (row.role === "user") insert.run(row.session_id, row.id);
+        } else if (style < 0.85) {
+          covered = ids.length ? ids[Math.floor(next() * ids.length)].id + Math.floor(next() * 2) : 1;
+          for (const row of ids) {
+            if (row.role === "user" && row.id >= covered) insert.run(row.session_id, row.id);
+          }
+          if (next() < 0.5 && ids.length) {
+            const below = ids.filter(row => row.id < covered && row.role === "user");
+            if (below.length) insert.run(below[0].session_id, below[0].id);
+          }
+          db.prepare("INSERT INTO message_rare_rows (session_id, kind, id) VALUES ('', '', ?)").run(covered);
+        }
+        // style >= 0.85: entries exist but the coverage marker is missing.
+        if (style >= 0.85) {
+          for (const row of ids) if (row.role === "user") insert.run(row.session_id, row.id);
+        }
+        if (next() < 0.3) {
+          db.prepare("INSERT OR IGNORE INTO message_rare_rows (session_id, kind, id) VALUES (?, 'user', ?)")
+            .run(`s${Math.floor(next() * sessionCount)}`, 100000 + round);
+          db.prepare("INSERT OR IGNORE INTO message_rare_rows (session_id, kind, id) VALUES (?, 'user', ?)")
+            .run(`s0`, ids.length ? ids[0].id : 1);
+        }
+      }
+    } finally {
+      db.close();
+    }
+    const timeZone = "Asia/Tokyo";
+    const day = `2026-11-${String(20 + Math.floor(next() * 2))}`;
+    const shared = reader.readHistoryData({ conversations, root, timeZone });
+    const sharedDay = reader.readHistoryDay({ conversations, root, timeZone, day });
+    const plain = (() => {
+      const drop = new DatabaseSync(path);
+      try { drop.exec("DROP TABLE IF EXISTS message_rare_rows"); } finally { drop.close(); }
+      return reader.readHistoryData({ conversations, root, timeZone });
+    })();
+    const plainDay = reader.readHistoryDay({ conversations, root, timeZone, day });
+    assert.deepEqual(withoutReadMs(shared), withoutReadMs(plain), `round ${round}`);
+    assert.deepEqual(sharedDay, plainDay, `round ${round}`);
+  }
+});
+
 test("no server module imports node:sqlite as a value, so loading the plugin never needs it", () => {
   const root = resolve(__dirname, "..");
   const files = ["index.server.ts", ...fs.readdirSync(join(root, "server")).map(name => join("server", name))];

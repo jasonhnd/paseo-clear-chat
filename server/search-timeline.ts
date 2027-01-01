@@ -74,6 +74,14 @@ export interface TimelineSearchResult {
   partial: boolean;
   /** The conversations whose older messages may be missing. */
   partialConversations: TimelinePartialConversation[];
+  /**
+   * At least one unfinished conversation can be read further back by asking again: it
+   * still holds a cursor the host has not rejected and its walk stopped only at this
+   * search's page, row or time budget. A failed page read, a rejected cursor, an older page
+   * the host gave no cursor for, and a cursor that stopped moving all mean another search
+   * reaches nothing new, so none of them sets this flag.
+   */
+  continuable: boolean;
   /** The host has no timeline API; the day page cannot show those rows either. */
   unsupported: boolean;
 }
@@ -118,6 +126,8 @@ interface Loaded {
   partial: boolean;
   /** The live timeline answered at least its tail page. */
   authoritative: boolean;
+  /** This conversation alone has more to read on a later search; see TimelineSearchResult. */
+  continuable: boolean;
 }
 
 interface ConversationLoad {
@@ -159,6 +169,17 @@ function cacheGet(agentId: string): CacheEntry | undefined {
   const entry = cache.get(agentId);
   if (entry) entry.used = ++useTick;
   return entry;
+}
+
+/**
+ * Whether the host handed back the same place to page from. A cursor is the host's
+ * `{ epoch, seq }` pair; a page that returns the cursor it was asked with while still
+ * claiming older rows would be read again forever, so such a walk ends rather than spend
+ * the rest of the page budget on the same page.
+ */
+function sameCursor(left: Cursor | null | undefined, right: Cursor | null | undefined): boolean {
+  if (!left || !right) return false;
+  return left.epoch === right.epoch && left.seq === right.seq;
 }
 
 function evict(limitConversations: number, limitMessages: number): void {
@@ -353,10 +374,12 @@ async function readFull(
   let pages = 1;
   let staleCursor = false;
   let error = false;
+  let stuck = false;
   const allowed = (): boolean => (pageOnly
     ? pages < maxPages
     : timelineBudgetLeft(rowBudget, maxPages, pages));
   while (!complete && cursor && allowed() && now() < deadline) {
+    const requested = cursor;
     const read = await readPage(timeline, cursor);
     if (!read.page) {
       if (read.staleCursor) staleCursor = true;
@@ -370,12 +393,18 @@ async function readFull(
     userInstants = mergeInstants(userInstants, pageUserInstants(page));
     cursor = page.startCursor;
     complete = !page.hasOlder;
-    if (page.hasOlder && !cursor) break;
+    // A page that keeps promising older rows at the very cursor it was asked with cannot
+    // be paged any further; stop here instead of fetching the same page for every
+    // remaining slot of the budget.
+    if (page.hasOlder && (!cursor || sameCursor(cursor, requested))) {
+      stuck = true;
+      break;
+    }
   }
   return {
     messages,
     userInstants,
-    olderCursor: complete || staleCursor ? null : cursor,
+    olderCursor: complete || staleCursor || stuck ? null : cursor,
     complete,
     pages,
     staleCursor,
@@ -416,9 +445,13 @@ async function readAppend(
       if (newerThan(message, cached.fingerprint)) collected.push(message);
     }
     if (!page.hasOlder || !page.startCursor) break;
-    const read = await readPage(timeline, page.startCursor);
+    const requested = page.startCursor;
+    const read = await readPage(timeline, requested);
     if (!read.page) return null;
     countTimelinePageRows(rowBudget, read.page);
+    // The host returned the cursor it was given while still promising older rows: walking
+    // on would only fetch this page again, so fall back to a whole read.
+    if (read.page.hasOlder && sameCursor(read.page.startCursor, requested)) return null;
     page = read.page;
     pages += 1;
   }
@@ -451,10 +484,12 @@ async function extendOlder(
   let pages = 0;
   let staleCursor = false;
   let error = false;
+  let stuck = false;
   const allowed = (): boolean => (pageOnly
     ? pagesUsed + pages < maxPages
     : timelineBudgetLeft(rowBudget, maxPages, pagesUsed + pages));
   while (!complete && cursor && allowed() && now() < deadline) {
+    const requested = cursor;
     const read = await readPage(timeline, cursor);
     if (!read.page) {
       if (read.staleCursor) staleCursor = true;
@@ -468,12 +503,15 @@ async function extendOlder(
     userInstants = mergeInstants(userInstants, pageUserInstants(page));
     cursor = page.startCursor;
     complete = !page.hasOlder;
-    if (page.hasOlder && !cursor) break;
+    if (page.hasOlder && (!cursor || sameCursor(cursor, requested))) {
+      stuck = true;
+      break;
+    }
   }
   return {
     messages,
     userInstants,
-    olderCursor: complete || staleCursor ? null : cursor,
+    olderCursor: complete || staleCursor || stuck ? null : cursor,
     complete,
     staleCursor,
     error,
@@ -496,13 +534,13 @@ async function loadConversation(
   try {
     timeline = agents.ref(conversation.id).timeline;
   } catch {
-    return { loaded: { messages: [], userInstants: [], partial: true, authoritative: false }, extend: null };
+    return { loaded: { messages: [], userInstants: [], partial: true, authoritative: false, continuable: false }, extend: null };
   }
   const tailRead = await readPage(timeline);
   if (!tailRead.page) {
     // The latest page could not be read: do not return a cache that may have outlived a
     // rewind. The conversation is named as partial instead.
-    return { loaded: { messages: [], userInstants: [], partial: true, authoritative: false }, extend: null };
+    return { loaded: { messages: [], userInstants: [], partial: true, authoritative: false, continuable: false }, extend: null };
   }
   const tail = tailRead.page;
   const rowBudget = newTimelineRowBudget();
@@ -613,7 +651,11 @@ async function loadConversation(
       messageLimit,
     );
   }
-  const loaded: Loaded = { messages, userInstants, partial: !complete, authoritative: true };
+  // The conversation can be asked about again only when older rows remain, the host gave a
+  // cursor for them, and no page read or rejected cursor ended this walk. Anything else
+  // means another search of the same query reaches nothing new for this conversation.
+  const continuableNow = (): boolean => !complete && Boolean(olderCursor) && !stoppedByError;
+  const loaded: Loaded = { messages, userInstants, partial: !complete, authoritative: true, continuable: continuableNow() };
   if (complete || !olderCursor || stoppedByError || !timelineBudgetLeft(rowBudget, maxPages, pagesUsed)) {
     return { loaded, extend: null };
   }
@@ -621,7 +663,7 @@ async function loadConversation(
   const extend = (): Promise<Loaded> => {
     if (extendPromise) return extendPromise;
     extendPromise = (async (): Promise<Loaded> => {
-      if (complete || !olderCursor) return { messages, userInstants, partial: !complete, authoritative: true };
+      if (complete || !olderCursor) return { messages, userInstants, partial: !complete, authoritative: true, continuable: false };
       const extended = await extendOlder(
         timeline, conversation.id, { messages, userInstants, olderCursor, complete },
         maxPages, pagesUsed, deadline, now, rowBudget, false,
@@ -644,7 +686,7 @@ async function loadConversation(
           messageLimit,
         );
       }
-      return { messages, userInstants, partial: !complete, authoritative: true };
+      return { messages, userInstants, partial: !complete, authoritative: true, continuable: continuableNow() };
     })();
     return extendPromise;
   };
@@ -659,7 +701,7 @@ export async function collectTimelineSearchMessages(
   const agents = paseo?.agents;
   if (!agents || typeof agents.ref !== "function") {
     return {
-      messages: [], userMessages: [], partial: false, partialConversations: [], unsupported: true,
+      messages: [], userMessages: [], partial: false, partialConversations: [], continuable: false, unsupported: true,
     };
   }
   const now = options.now ?? Date.now;
@@ -702,5 +744,8 @@ export async function collectTimelineSearchMessages(
     for (const at of item.loaded.userInstants) userMessages.push({ agentId: item.conversation.id, at });
     if (item.loaded.partial) markPartial(item.conversation);
   }
-  return { messages, userMessages, partial, partialConversations, unsupported: false };
+  // One conversation that can be paged further keeps the whole search continuable: asking
+  // again reaches its older rows. A conversation cut off by a failure never counts.
+  const continuable = loads.some(item => item.loaded.continuable);
+  return { messages, userMessages, partial, partialConversations, continuable, unsupported: false };
 }

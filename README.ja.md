@@ -13,13 +13,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.23.2.1"><img alt="バージョン 0.23.2.1" src="https://img.shields.io/badge/version-0.23.2.1-blue"></a>
+  <a href="https://github.com/jasonhnd/paseo-clear-chat/releases/tag/v0.23.3.1"><img alt="バージョン 0.23.3.1" src="https://img.shields.io/badge/version-0.23.3.1-blue"></a>
   <a href="LICENSE"><img alt="ライセンス：MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 以降 · 0.19.3 で確認、一部を 0.20.0 で再確認、この版の確認は 0.23.2 で実施" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20checked%20on%200.19.3%2C%20partly%20re--checked%20on%200.20.0%2C%20this%20release%27s%20checks%20tested%200.23.2-5b5bd6"></a>
+  <a href="https://paseo.sh"><img alt="Paseo 0.18.0 以降 · 0.19.3 で確認、一部を 0.20.0 で再確認、この版の確認は 0.23.3 で実施" src="https://img.shields.io/badge/Paseo-%3E%3D0.18.0%20%C2%B7%20checked%20on%200.19.3%2C%20partly%20re--checked%20on%200.20.0%2C%20this%20release%27s%20checks%20tested%200.23.3-5b5bd6"></a>
 </p>
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.2.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.3.1
 ```
 
 <p align="center">Paseo 0.18.0 以降が必要です。Clear Chat は回答カードと振り返りの画面を足すだけで、会話の表示は変えません。</p>
@@ -33,7 +33,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.2.1
 ## インストール
 
 ```bash
-paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.2.1
+paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.3.1
 ```
 
 1. Paseo で **Settings → Plugins → Clear Chat** を開きます。最初のカードが **回答カード** で、回答カードは既定でオンです。
@@ -43,7 +43,7 @@ paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.2.1
 あとから更新するとき（設定とデータは残ります）:
 
 ```bash
-paseo plugin update clear-chat --ref v0.23.2.1 --yes
+paseo plugin update clear-chat --ref v0.23.3.1 --yes
 ```
 
 古い Paseo、ロールバック、Beautiful Chat からの移行は[ガイド](https://github.com/jasonhnd/paseo-clear-chat/blob/main/docs/GUIDE.ja.md#インストール)にあります。
@@ -407,7 +407,7 @@ Clear Chat が通知する承認の最初の行の下に、**承認リクエス�
 
 ### 回答キューを開いているあいだ新しい質問が届く
 
-**回答キュー** を開いていてページが見えているあいだ、1 分ごとにホストへもう一度問い合わせるので、一覧を片付けている最中に届いた質問も自然に現れます。ページが隠れているあいだ（背景のタブ、またはウィンドウを隠した・最小化したとき）は時計が止まり、戻ったときにすぐ 1 回だけ確認します（次の 1 分を待ちません）。新しい行は待ち順の位置に加わり、いま答えているカードを置き換えたり、選択を変えたり、新しい質問へ移動したりはしません。走査は、カウントダウン中・送信中・予約済みのカードを読むだけで、送信も取り消しもしません。カウントダウンが終わればそのまま送信し、送信前に会話を読み直して質問がまだ待っているか確認します。同じ時刻に質問自体が差し替わった場合は、古いカードは引退します。一覧の上に `開いてから新しい質問が2件` と出て、新しい行の左に小さな点が付き、その行を開くと点は消えます。これは通知ではありません。新しい行は最大 1 分遅れ、ページを隠したままでは戻るまで表示されず、通知とサイドバーの件数はそれぞれ別の走査を使います。
+**回答キュー** を開いていてページが見えているあいだは、サイドバーの件数と同じデータに合わせて更新されるので、新しい質問、別の場所で回答した質問、アーカイブから戻した会話の質問は、通常およそ 2 秒以内に現れたり消えたりします。変化を取りこぼしたときのために、1 分ごとにホストへもう一度問い合わせます。ページが隠れているあいだ（背景のタブ、またはウィンドウを隠した・最小化したとき）は時計が止まり、戻ったときにすぐ 1 回だけ確認します（次の 1 分を待ちません）。新しい行は待ち順の位置に加わり、いま答えているカードを置き換えたり、選択を変えたり、新しい質問へ移動したりはしません。走査は、カウントダウン中・送信中・予約済みのカードを読むだけで、送信も取り消しもしません。カウントダウンが終わればそのまま送信し、送信前に会話を読み直して質問がまだ待っているか確認します。同じ時刻に質問自体が差し替わった場合は、古いカードは引退します。一覧の上に `開いてから新しい質問が2件` と出て、新しい行の左に小さな点が付き、その行を開くと点は消えます。これは通知ではありません。新しい行は通常 1～2 秒、変化を取りこぼしたときは最大 1 分遅れ、ページを隠したままでは戻るまで表示されず、通知とサイドバーの件数はそれぞれ別の走査を使います。アーカイブから戻した会話には、会話が閉じていると表示されたままのことがあります。アーカイブしたときにエージェントが止まったためです。キューから回答でき、確認が 1 回増えるだけです。
 
 <img width="800" alt="回答キューの上に「開いてから新しい質問が2件」と出て、新しい 2 行の左に小さな点が付いているところ。" src="docs/images/readme/queue-refresh.png">
 

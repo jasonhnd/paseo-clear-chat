@@ -1,5 +1,5 @@
 import React from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { decisionLetterLabel } from "../../shared/decision-ledger";
 import { formatClock, localDateKey } from "../../shared/local-day";
@@ -24,6 +24,11 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
  * under the matched snippet; it is the same utterance as its message row, so the daemon
  * returns only the decision form.
  */
+
+interface FocusNode {
+  focus?(options?: { preventScroll?: boolean }): void;
+  querySelector?(selector: string): FocusNode | null;
+}
 
 export interface MyMessagesSearchBoxProps {
   value: string;
@@ -106,10 +111,12 @@ export interface MyMessagesSearchResultsProps {
   onJumpDay(at: number): void;
   onCopy(hit: HistorySearchHit): void;
   onQuote(hit: HistorySearchHit): void;
+  /** Asks for the same query again when the timeline read was partial. */
+  onContinue?: () => void;
 }
 
 export function MyMessagesSearchResults({
-  state, tokens, t, locale, compact, wideWeb, untitled, onOpen, onJumpDay, onCopy, onQuote,
+  state, tokens, t, locale, compact, wideWeb, untitled, onOpen, onJumpDay, onCopy, onQuote, onContinue,
 }: MyMessagesSearchResultsProps) {
   const body = { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: tokens.fs(14) };
   const muted = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: tokens.fs(12) };
@@ -121,9 +128,39 @@ export function MyMessagesSearchResults({
     fontWeight: "600" as const,
   };
   const searching = state.status === "waiting" || state.status === "searching";
+  // A fresh partial answer always offers Continue: a host that just restarted may fail one
+  // read and succeed on the next try. Once a press came back still partial and said no
+  // further search reaches older rows, the button leaves while the notice and the hits stay.
+  // An answer without the field keeps the earlier behavior.
+  const continueOffered = state.status === "ready" && state.timelinePartial
+    && !(state.continued && state.timelineContinuable === false)
+    && onContinue !== undefined;
+  // A pressed Continue button disables itself while the call runs and may leave the page
+  // once the answer lands; the browser then drops focus to <body> and the screen's Escape
+  // listener on the page root never hears it. When the call settles with focus lost, put
+  // focus on the button if it is still there, otherwise on the results container (which
+  // takes focus without a ring and without moving the page or opening a phone keyboard).
+  // The root's own node, never a document-wide lookup: the host may keep an earlier copy
+  // of this page in the DOM, and its rows must not take the focus.
+  const rootRef = React.useRef<FocusNode | null>(null);
+  const wasContinuing = React.useRef(false);
+  React.useEffect(() => {
+    const before = wasContinuing.current;
+    wasContinuing.current = state.continuing;
+    if (Platform.OS !== "web" || !before || state.continuing) return;
+    if (typeof document === "undefined" || !document) return;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const root = rootRef.current;
+    if (!root) return;
+    const button = continueOffered
+      ? root.querySelector?.('[data-testid="my-messages-search-continue"]')
+      : null;
+    (button ?? root).focus?.({ preventScroll: true });
+  });
 
   return (
-    <View testID="my-messages-search-results" style={{ gap: 8 }}>
+    <View ref={rootRef as never} testID="my-messages-search-results" tabIndex={-1} style={{ gap: 8, outlineStyle: "none" } as never}>
       <Text testID="my-messages-search-summary" style={body}>
         {state.status === "ready"
           ? state.total === 0
@@ -170,6 +207,41 @@ export function MyMessagesSearchResults({
               })()
             : t("myMessages.search.timelinePartial")}
         </Text>
+      ) : null}
+      {continueOffered ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <Pressable
+            testID="my-messages-search-continue"
+            accessibilityRole="button"
+            accessibilityLabel={state.continuing
+              ? t("myMessages.search.continuing")
+              : t("myMessages.search.continue")}
+            accessibilityState={{ disabled: state.continuing }}
+            disabled={state.continuing}
+            onPress={onContinue}
+            style={{
+              paddingVertical: 6,
+              paddingHorizontal: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: tokens.border,
+              minWidth: compact ? 44 : undefined,
+              minHeight: compact ? 44 : undefined,
+              alignItems: "center",
+              justifyContent: "center",
+              ...(state.continuing ? { opacity: 0.35 } : null),
+            }}
+          >
+            <Text style={body}>
+              {state.continuing ? t("myMessages.search.continuing") : t("myMessages.search.continue")}
+            </Text>
+          </Pressable>
+          {state.continueError && !state.continuing ? (
+            <Text testID="my-messages-search-continue-error" style={warning}>
+              {t("myMessages.search.continueFailed")}
+            </Text>
+          ) : null}
+        </View>
       ) : null}
       {state.status === "ready" && state.decisionBackfillPending ? (
         <Text testID="my-messages-search-decisions-pending" style={warning}>

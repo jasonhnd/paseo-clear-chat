@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { DecisionRecord } from "../shared/decision-ledger";
 import { hasCardSendEvidence } from "../shared/history-card-answer";
@@ -27,7 +29,7 @@ import { listHistoryConversations } from "./history-conversations";
 import { normalizeProjectlessAgents } from "../shared/projectless-report";
 import { rememberProjectlessAgents } from "./projectless-report-cache";
 import { countDaysAndConversationMonths } from "./history-conversation-months";
-import { readHistoryData, zoneDayBounds, zoneDayKey } from "./history-reader";
+import { readHistoryData, zoneDayBounds, zoneDayKey, type HistoryDataSnapshot } from "./history-reader";
 
 /**
  * The history RPCs, registered only when the host accepts them.
@@ -87,6 +89,88 @@ export interface HistoryHandlerOptions {
   log?: (message: string, error?: unknown) => void;
 }
 
+/**
+ * Shares one whole-database read between simultaneous `history.days` calls.
+ *
+ * A call records its arrival before its first await. A read that started after that arrival is
+ * at least as fresh as a read the call would start itself, so the call reuses its snapshot; a
+ * read that started earlier is never reused. A snapshot lives only while a call that arrived
+ * before the read is still waiting for one; once nobody is waiting it is dropped, so this is
+ * never a cache.
+ *
+ * Two callers with different permissions cannot see each other's data through it: the key is
+ * the exact input of the read (the conversation list with its attribution, the root and the
+ * zone). The directory behind the conversation list is already filtered by the host for the
+ * caller, and the reader only adds rows for the sessions in that list, so two calls share
+ * only when their answers would be identical; a caller who sees fewer conversations has a
+ * different key and reads for itself.
+ */
+export function createHistoryReadShare(): {
+  arrive(): number;
+  read(token: number, key: string, load: () => HistoryDataSnapshot): HistoryDataSnapshot;
+  release(token: number): void;
+} {
+  let sequence = 0;
+  let nextToken = 1;
+  const waiting = new Map<number, number>();
+  const shared = new Map<string, { startedAt: number; snapshot: HistoryDataSnapshot }>();
+
+  function prune(): void {
+    for (const [key, entry] of shared) {
+      let awaited = false;
+      for (const arrival of waiting.values()) {
+        if (arrival < entry.startedAt) {
+          awaited = true;
+          break;
+        }
+      }
+      if (!awaited) shared.delete(key);
+    }
+  }
+
+  return {
+    arrive() {
+      const token = nextToken;
+      nextToken += 1;
+      waiting.set(token, sequence);
+      sequence += 1;
+      return token;
+    },
+    read(token, key, load) {
+      const arrival = waiting.get(token);
+      const existing = shared.get(key);
+      waiting.delete(token);
+      if (existing && arrival !== undefined && existing.startedAt > arrival) {
+        prune();
+        return existing.snapshot;
+      }
+      const startedAt = sequence;
+      sequence += 1;
+      const snapshot = load();
+      shared.set(key, { startedAt, snapshot });
+      prune();
+      return snapshot;
+    },
+    release(token) {
+      if (waiting.delete(token)) prune();
+    },
+  };
+}
+
+/** The exact input of a whole-database read: who is in the list, who represents a shared
+ * session, the root and the zone. */
+function historyReadKey(
+  conversations: ReadonlyArray<{ id: string; sessionId: string | null; lastActiveAt: number }>,
+  root: string,
+  timeZone: string,
+): string {
+  return JSON.stringify([
+    root,
+    timeZone,
+    conversations.map(conversation => [conversation.id, conversation.sessionId, conversation.lastActiveAt]),
+  ]);
+}
+
 export function registerHistoryHandlers(
   server: Pick<PluginServerContext, "handle"> | null | undefined,
   options: HistoryHandlerOptions = {},
@@ -102,9 +186,13 @@ export function registerHistoryHandlers(
   });
   const now = options.now ?? Date.now;
   const log = options.log ?? defaultLog;
+  const readShare = createHistoryReadShare();
+  const hermesRoot = options.root ?? join(homedir(), ".hermes");
   try {
     server.handle(historyDaysRpc, async (input, context) => {
       requireCompleteRegistration(registration);
+      const arrival = readShare.arrive();
+      try {
       rememberPaseo(context.paseo);
       // Names this call's handle for the caches the directory read keeps per caller (the
       // project-less verification); the read itself still uses context.paseo.
@@ -119,7 +207,11 @@ export function registerHistoryHandlers(
       await rememberProjectlessAgents(rawReport, {
         home: options.home, now, verified: verifiedProjectless ?? [], rejectedIds: rejectedProjectlessIds,
       });
-      const fast = readHistoryData({ conversations, root: options.root, timeZone: input.timeZone });
+      const fast = readShare.read(
+        arrival,
+        historyReadKey(conversations, hermesRoot, input.timeZone),
+        () => readHistoryData({ conversations, root: hermesRoot, timeZone: input.timeZone }),
+      );
       // A partial directory has not seen every conversation; the sessions it did not see
       // are not proof that Hermes dropped them, so only the read set is authoritative.
       const authoritative = directoryPartial ? fast.readSessions : fast.presentSessions;
@@ -163,6 +255,9 @@ export function registerHistoryHandlers(
         ),
         ...archiveFlags(merged),
       };
+      } finally {
+        readShare.release(arrival);
+      }
     });
     server.handle(historyDayRpc, async (input, context) => {
       requireCompleteRegistration(registration);

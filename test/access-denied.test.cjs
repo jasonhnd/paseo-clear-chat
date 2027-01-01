@@ -664,8 +664,8 @@ test("an old host without the history methods keeps its today page", async t => 
   assert.equal(h.nodes(tree, node => node.props.testID === "my-messages-screen-summary").length, 1);
 });
 
-function screenDeniedFixture(t, { allow = false } = {}) {
-  const state = { allow, days: 0, day: 0, gate: null };
+function screenDeniedFixture(t, { allow = false, now: nowFn } = {}) {
+  const state = { allow, days: 0, day: 0, gate: null, failure: null };
   const h = createToolHarness("web", {
     locale: "en",
     ui: { SidebarRow: props => ({ type: "SidebarRow", props }) },
@@ -679,12 +679,20 @@ function screenDeniedFixture(t, { allow = false } = {}) {
       days: async () => {
         state.days += 1;
         if (state.gate) await state.gate;
+        if (state.failure === "disconnect") throw new Error("Paseo host is disconnected: srv_1");
+        if (state.failure === "missing") {
+          throw Object.assign(new Error("Plugin clear-chat does not contribute RPC history.days"), { code: "METHOD_NOT_FOUND" });
+        }
         if (!state.allow) throw deniedError();
         return { days: [{ day: "2026-03-15", count: 1 }], firstDay: "2026-03-15", lastDay: "2026-03-15",
           fastConversations: 1, slowConversationIds: [], skippedDatabases: [], directoryPartial: false, fromCache: 0, readMs: 1 };
       },
       day: async () => {
         state.day += 1;
+        if (state.failure === "disconnect") throw new Error("Paseo host is disconnected: srv_1");
+        if (state.failure === "missing") {
+          throw Object.assign(new Error("Plugin clear-chat does not contribute RPC history.day"), { code: "METHOD_NOT_FOUND" });
+        }
         if (!state.allow) throw deniedError("clear-chat.history.day");
         return { rows: [], counted: [], directoryPartial: false, fromCache: 0, decisions: [] };
       },
@@ -693,7 +701,7 @@ function screenDeniedFixture(t, { allow = false } = {}) {
     },
   });
   const clock = h.load("client/my-messages-clock.ts");
-  clock.setMyMessagesClock(() => new Date(2026, 2, 15, 12).getTime());
+  clock.setMyMessagesClock(nowFn ?? (() => new Date(2026, 2, 15, 12).getTime()));
   const scheduled = new Map();
   let nextId = 0;
   clock.setMyMessagesTimers({
@@ -784,4 +792,198 @@ test("a normal host arms no retry timer", async t => {
   assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-summary").length, 1);
   assert.equal([...f.scheduled.values()].filter(timer => timer.ms === f.accessState.ACCESS_DENIED_RETRY_MS).length, 0);
   assert.equal(f.state.days, 1);
+});
+
+test("a refused What I said page keeps the permission page through errors and missing methods", async t => {
+  const f = screenDeniedFixture(t);
+  let tree = await f.settleDraw();
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 1);
+  assert.equal(f.state.days, 1);
+  assert.equal(f.state.day, 0, "no detail read when days was refused");
+
+  // Three disconnects in a row: still the permission page, no calendar shell, no today rows.
+  f.state.failure = "disconnect";
+  for (let i = 0; i < 3; i += 1) {
+    f.accessState.retryAccessDeniedNow();
+    tree = await f.settleDraw();
+    assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 1,
+      `retry ${i + 1} stays on the permission page`);
+    assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-summary").length, 0,
+      "no calendar after a disconnect");
+    assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-list").length, 0,
+      "no today rows after a disconnect");
+  }
+  assert.equal(f.state.days, 4, "each retry asked once, with no extra automatic try");
+  assert.equal(f.state.day, 0, "no day detail read after the refusal");
+
+  // A missing method after the refusal keeps the same page.
+  f.state.failure = "missing";
+  f.accessState.retryAccessDeniedNow();
+  tree = await f.settleDraw();
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 1);
+  assert.equal(f.state.days, 5);
+
+  // Only a days answer that succeeds leaves the permission page.
+  f.state.failure = null;
+  f.state.allow = true;
+  f.accessState.retryAccessDeniedNow();
+  tree = await f.settleDraw();
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 0);
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-summary").length, 1);
+  assert.equal(f.state.days, 6);
+});
+
+test("a remounted refused page stays on the permission page without a calendar shell", async t => {
+  const f = screenDeniedFixture(t);
+  let tree = await f.settleDraw();
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 1);
+  // The screen remounts while the host is disconnected.
+  f.state.failure = "disconnect";
+  f.h.unmount();
+  tree = await f.settleDraw();
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 1);
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-summary").length, 0);
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-list").length, 0);
+  assert.equal(f.state.days, 2);
+});
+
+test("a first disconnect on a host that never refused stays on the calendar error page", async t => {
+  const f = screenDeniedFixture(t, { allow: true });
+  f.state.failure = "disconnect";
+  const tree = await f.settleDraw();
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 0);
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-calendar-days-failed").length, 1,
+    "the calendar error page replaces the today page");
+  assert.equal(f.h.text(tree).includes("From you today"), false, "no today summary with owner rows");
+  assert.equal(f.state.days, 2, "the one automatic second try still runs");
+  assert.equal(f.state.day, 2, "the day read is retried with it");
+});
+
+test("the permission page asks again when shown after ten seconds", async t => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const listeners = new Map();
+  const doc = {
+    visibilityState: "visible",
+    addEventListener(type, handler) { listeners.set(type, handler); },
+    removeEventListener(type, handler) { if (listeners.get(type) === handler) listeners.delete(type); },
+  };
+  const winListeners = new Map();
+  const win = {
+    addEventListener(type, handler) { winListeners.set(type, handler); },
+    removeEventListener(type, handler) { if (winListeners.get(type) === handler) winListeners.delete(type); },
+  };
+  const priorDoc = globalThis.document;
+  const priorWin = globalThis.window;
+  globalThis.document = doc;
+  globalThis.window = win;
+  t.after(() => {
+    if (priorDoc === undefined) delete globalThis.document; else globalThis.document = priorDoc;
+    if (priorWin === undefined) delete globalThis.window; else globalThis.window = priorWin;
+  });
+  const f = screenDeniedFixture(t, { now: () => now });
+  let tree = await f.settleDraw();
+  assert.equal(f.state.days, 1);
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 1);
+  assert.ok(listeners.has("visibilitychange"), "the permission page listens for visibility");
+  assert.ok(winListeners.has("focus"), "the permission page listens for focus");
+  const hide = () => { doc.visibilityState = "hidden"; listeners.get("visibilitychange")(); };
+  const show = () => { doc.visibilityState = "visible"; listeners.get("visibilitychange")(); };
+  const focus = () => winListeners.get("focus")();
+
+  hide();
+  tree = await f.settleDraw(2);
+  assert.equal(f.state.days, 1, "a hidden page asks nothing");
+  show();
+  tree = await f.settleDraw(2);
+  assert.equal(f.state.days, 1, "under ten seconds the page asks nothing");
+  now += 5_000;
+  hide();
+  show();
+  tree = await f.settleDraw(2);
+  assert.equal(f.state.days, 1, "five seconds is still too soon");
+  now += 5_000;
+
+  let release;
+  f.state.gate = new Promise(resolve => { release = resolve; });
+  hide();
+  show();
+  focus();
+  for (let i = 0; i < 3; i += 1) {
+    tree = f.draw();
+    await flush();
+    assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 1,
+      "the sentence stays while asking");
+    assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-summary").length, 0,
+      "no calendar shell flashes while asking");
+  }
+  assert.equal(f.state.days, 2, "visible and focus together ask once");
+  f.accessState.retryAccessDeniedNow();
+  focus();
+  tree = await f.settleDraw(2);
+  assert.equal(f.state.days, 2, "no second ask while one is in flight");
+  release();
+  f.state.gate = null;
+  tree = await f.settleDraw();
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 1,
+    "still refused keeps the sentence");
+
+  f.accessState.retryAccessDeniedNow();
+  tree = await f.settleDraw();
+  assert.equal(f.state.days, 3, "the reconnect trigger still asks");
+  hide();
+  show();
+  tree = await f.settleDraw(2);
+  assert.equal(f.state.days, 3, "ten seconds after a fresh retry a shown page stays quiet");
+
+  f.state.allow = true;
+  now += 10_000;
+  hide();
+  show();
+  tree = await f.settleDraw();
+  assert.equal(f.state.days, 4);
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-access-denied").length, 0);
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-summary").length, 1,
+    "a successful read leaves the permission page");
+
+  f.h.unmount();
+  assert.equal(listeners.has("visibilitychange"), false, "unmount removes the visibility listener");
+  assert.equal(winListeners.has("focus"), false, "unmount removes the focus listener");
+  assert.equal([...f.scheduled.values()].filter(timer => timer.ms === f.accessState.ACCESS_DENIED_RETRY_MS).length, 0);
+});
+
+test("a normal host installs no extra shown listener and reads once", async t => {
+  const listeners = new Map();
+  const add = (map, type, handler) => {
+    const list = map.get(type) ?? [];
+    list.push(handler);
+    map.set(type, list);
+  };
+  const remove = (map, type, handler) => {
+    const list = (map.get(type) ?? []).filter(item => item !== handler);
+    if (list.length) map.set(type, list); else map.delete(type);
+  };
+  const doc = {
+    visibilityState: "visible",
+    addEventListener(type, handler) { add(listeners, type, handler); },
+    removeEventListener(type, handler) { remove(listeners, type, handler); },
+  };
+  const winListeners = new Map();
+  const win = {
+    addEventListener(type, handler) { add(winListeners, type, handler); },
+    removeEventListener(type, handler) { remove(winListeners, type, handler); },
+  };
+  const priorDoc = globalThis.document;
+  const priorWin = globalThis.window;
+  globalThis.document = doc;
+  globalThis.window = win;
+  t.after(() => {
+    if (priorDoc === undefined) delete globalThis.document; else globalThis.document = priorDoc;
+    if (priorWin === undefined) delete globalThis.window; else globalThis.window = priorWin;
+  });
+  const f = screenDeniedFixture(t, { allow: true });
+  const tree = await f.settleDraw();
+  assert.equal(f.h.nodes(tree, node => node.props.testID === "my-messages-screen-summary").length, 1);
+  assert.equal(f.state.days, 1);
+  assert.equal((listeners.get("visibilitychange") ?? []).length, 1, "only the calendar page listens");
+  assert.equal((winListeners.get("focus") ?? []).length, 1, "only the calendar page listens for focus");
 });

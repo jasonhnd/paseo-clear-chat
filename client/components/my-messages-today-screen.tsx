@@ -12,13 +12,15 @@ import {
 } from "../my-messages-screen-feed";
 import { useEnhancerPreferences } from "../preferences";
 import { isEmptyMessageText } from "../../shared/user-message-kind";
-import { foldRepeatedMessages, type MyMessagesDisplayItem } from "../my-messages-repeat-fold";
+import { foldRepeatedMessages, myMessagesDisplayKeys, type MyMessagesDisplayItem } from "../my-messages-repeat-fold";
 import { MyMessagesRow } from "./my-messages-row";
 import { MyMessagesRepeatRow } from "./my-messages-repeat-row";
 import { buildThemeTokens } from "./theme-tokens";
 import { AnswerQueueEntry } from "./answer-queue-entry";
 import { MyMessagesStatusStrip } from "./my-messages-status-strip";
 import type { MyMessagesUnansweredProps } from "./my-messages-unanswered";
+import { installShownRefresh, isPageShown } from "../page-shown-refresh";
+import { createActivityRefresh } from "../my-messages-activity-refresh";
 
 type Feed = ReturnType<typeof createMyMessagesScreenFeed>;
 
@@ -56,6 +58,7 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
     ? foldRepeatedMessages(state.rows)
     : state.rows.map(row => ({ kind: "single" as const, key: `${row.agentId}:${row.at}:${row.seq}`, row })),
   [foldRepeats, state.rows]);
+  const displayKeys = React.useMemo(() => myMessagesDisplayKeys(displayItems), [displayItems]);
   function toggleRepeat(text: string) {
     const key = repeatKey(text);
     setExpandedRepeats(current => {
@@ -66,6 +69,43 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
     });
   }
 
+  const rootRef = React.useRef<HTMLElement | null>(null);
+  const activityRef = React.useRef<ReturnType<typeof createActivityRefresh> | null>(null);
+  const stateRef = React.useRef(state);
+  stateRef.current = state;
+  // Quiet refresh when a conversation sends or finishes a turn; only while the page is
+  // shown and the list is ready. The subscription is released on unmount or host change.
+  React.useEffect(() => {
+    const activity = createActivityRefresh({
+      isShown: () => isPageShown(rootRef.current as unknown as Element | null),
+      isReady: () => stateRef.current.status !== "error",
+      isReading: () => session.current?.isReading() ?? false,
+      lastRead: () => session.current?.lastRead() ?? { finishedAt: Number.NEGATIVE_INFINITY, durationMs: 0 },
+      quietRead: () => session.current?.quietRefreshNow() ?? Promise.resolve(),
+    });
+    activityRef.current = activity;
+    // The status strip stays mounted on the today-only page and already holds the directory
+    // subscription; this effect only listens to the same update stream.
+    let stopUpdates: (() => void) | null = null;
+    if (typeof agents?.subscribe === "function") {
+      try {
+        stopUpdates = agents.subscribe(update => activity.handleUpdate(update));
+      } catch {
+        // The update stream is unavailable (a disposed API or an older host): the activity
+        // refresh quietly does nothing and the rest of the page works as before.
+        stopUpdates = null;
+      }
+    }
+    return () => {
+      activityRef.current = null;
+      activity.dispose();
+      stopUpdates?.();
+    };
+  }, [agents, feed, host.id]);
+  // The readiness picture changed (ready, error): the activity module re-checks once.
+  React.useEffect(() => {
+    activityRef.current?.notifyState();
+  }, [state.status]);
   React.useEffect(() => {
     const mounted = feed.mount({ hostId: host.id, agents: agentsRef.current, publish: setState });
     session.current = mounted;
@@ -74,6 +114,15 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
       mounted.stop();
     };
   }, [feed, host.id]);
+  // A page shown again (visibility, window focus or returning from another page) reads
+  // quietly once the last read is old enough; a hidden page listens but never reads.
+  React.useEffect(() => installShownRefresh({
+    onShown: reason => {
+      // A pending activity read owns the shown refresh, so the two never read twice.
+      if (!activityRef.current?.notifyShown()) session.current?.refreshIfStale(reason);
+    },
+    getRoot: () => (rootRef.current as unknown as Element | null) ?? null,
+  }), []);
 
   // With no clock timer, check on render and on interactions that need not otherwise render.
   const checkDay = () => observeDay(localDateKey(nowMs()));
@@ -149,7 +198,7 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
     </View>
   );
   return (
-    <View style={{ flex: 1, backgroundColor: tokens.surface0 }}>
+    <View ref={rootRef as unknown as React.Ref<View>} style={{ flex: 1, backgroundColor: tokens.surface0 }}>
       {layout.compact ? null : <>
         {statusStrip}
         {controls}
@@ -160,7 +209,7 @@ export function MyMessagesTodayScreen({ theme, layout, host, navigation, compose
         ListHeaderComponent={layout.compact ? controls : undefined}
         contentContainerStyle={{ paddingHorizontal: padding, paddingBottom: padding, gap: 8 }}
         data={displayItems}
-        keyExtractor={item => item.kind === "repeat" ? item.key : `${item.row.agentId}:${item.row.at}:${item.row.seq}`}
+        keyExtractor={(_, index) => displayKeys[index] ?? ""}
         onScroll={checkDay}
         scrollEventThrottle={250}
         renderItem={({ item }) => {

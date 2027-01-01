@@ -1168,6 +1168,548 @@ test("a full detail cache keeps the cells, summary and ranking of evicted days",
   feed.stop();
 });
 
+test("a page shown again reads the calendar quietly after ten seconds and focus after ten", async () => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let daysCalls = 0;
+  let dayCalls = 0;
+  let dayGate = null;
+  let version = "old";
+  const snapshots = [];
+  const feed = feedModule.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "host", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => { daysCalls += 1; return { status: "ready", snapshot: feedDays({ "2026-03-15": 1 }) }; },
+      day: async () => {
+        dayCalls += 1;
+        if (dayGate) await dayGate;
+        return { status: "ready", snapshot: feedDayResult([{ agentId: "a", at: now - 1000, text: version }]) };
+      },
+    },
+    initialDay: "2026-03-15",
+    publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  await feedFlush();
+  assert.equal(daysCalls, 1);
+  assert.equal(dayCalls, 1);
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "old");
+
+  now += 5_000;
+  assert.equal(session.refreshIfStale("visible"), false, "under ten seconds nothing is read");
+  await feedFlush();
+  assert.equal(daysCalls, 1, "under ten seconds nothing is read");
+  now += 5_000;
+  assert.equal(session.refreshIfStale("focus"), true, "focus at ten seconds starts a read");
+  await feedFlush();
+  assert.equal(daysCalls, 2, "focus waits ten seconds");
+  version = "old";
+  assert.equal(session.refreshIfStale("focus"), false, "focus right after a read reads nothing");
+
+  version = "new";
+  now += 10_000;
+  let release;
+  dayGate = new Promise(resolve => { release = resolve; });
+  const before = snapshots.length;
+  assert.equal(session.refreshIfStale("visible"), true);
+  assert.equal(session.refreshIfStale("visible"), false, "a read in flight is not stacked");
+  assert.equal(session.refreshIfStale("focus"), false, "focus while reading reads nothing");
+  await settle();
+  assert.equal(daysCalls, 3, "a read in flight is not stacked");
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "old", "the old day stays while the new one is read");
+  assert.equal(snapshots.slice(before).some(s => s.daysStatus === "reading" || s.detail.status === "reading"), false,
+    "a quiet read never blanks the page");
+  release();
+  dayGate = null;
+  await feedFlush();
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "new");
+  assert.equal(dayCalls, 3);
+
+  now += 9_999;
+  assert.equal(session.refreshIfStale("focus"), false, "focus under ten seconds reads nothing");
+  await feedFlush();
+  assert.equal(daysCalls, 3, "focus waits ten seconds after the last read");
+  now += 1;
+  assert.equal(session.refreshIfStale("focus"), true);
+  await feedFlush();
+  assert.equal(daysCalls, 4);
+  feed.stop();
+});
+
+test("a quiet read that fails keeps the shown day and never falls back", async () => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let mode = "ready";
+  let daysCalls = 0;
+  const snapshots = [];
+  const feed = feedModule.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "host", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => {
+        daysCalls += 1;
+        if (mode === "error") return { status: "error" };
+        return { status: "ready", snapshot: feedDays({ "2026-03-15": 1 }) };
+      },
+      day: async () => (mode === "day-error" || mode === "error"
+        ? { status: "error" }
+        : { status: "ready", snapshot: feedDayResult([{ agentId: "a", at: now - 1000, text: "shown row" }]) }),
+    },
+    initialDay: "2026-03-15",
+    publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  await feedFlush();
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "shown row");
+
+  mode = "error";
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await feedFlush();
+  assert.equal(daysCalls, 2);
+  let snap = snapshots.at(-1);
+  assert.equal(snap.mode, "calendar", "a failed quiet read stays on the calendar");
+  assert.equal(snap.daysStatus, "ready", "no error page is shown");
+  assert.equal(snap.detail.status, "ready");
+  assert.equal(snap.detail.rows[0].text, "shown row", "the shown list stays");
+
+  mode = "day-error";
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await feedFlush();
+  snap = snapshots.at(-1);
+  assert.equal(snap.mode, "calendar");
+  assert.equal(snap.detail.rows[0].text, "shown row", "a failed day read keeps the shown list");
+  assert.equal(snap.detail.status, "ready");
+  feed.stop();
+});
+
+test("changing the day or pressing Refresh during a quiet read wins over its late answer", async () => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let daysCalls = 0;
+  let daysGate = null;
+  let label = "day-15";
+  const snapshots = [];
+  const feed = feedModule.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "host", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => {
+        daysCalls += 1;
+        if (daysGate) { const gate = daysGate; daysGate = null; await gate; }
+        return { status: "ready", snapshot: feedDays({ "2026-03-14": 1, "2026-03-15": 1 }) };
+      },
+      day: async input => ({ status: "ready", snapshot: feedDayResult([
+        { agentId: "a", at: now - 1000, text: `${label} ${typeof input === "string" ? input : input.day}` },
+      ]) }),
+    },
+    initialDay: "2026-03-15",
+    publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  await feedFlush();
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "day-15 2026-03-15");
+
+  // The reader switches days while the quiet read is still waiting for its days answer.
+  let release;
+  daysGate = new Promise(resolve => { release = resolve; });
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await settle();
+  assert.equal(daysCalls, 2);
+  session.select("2026-03-14");
+  await feedFlush();
+  label = "quiet-late";
+  release();
+  daysGate = null;
+  await feedFlush();
+  assert.equal(snapshots.at(-1).selectedDay, "2026-03-14", "the reader's day wins");
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "day-15 2026-03-14",
+    "the quiet read's late answer never replaces the day the reader chose");
+
+  // A Refresh pressed while a quiet read is in flight is the one that lands, without the
+  // quiet read adding a second day read of its own.
+  const before = daysCalls;
+  const beforeDayCalls = snapshots.length;
+  daysGate = new Promise(resolve => { release = resolve; });
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await settle();
+  assert.equal(daysCalls, before + 1);
+  label = "after-refresh";
+  session.refresh();
+  await feedFlush();
+  label = "quiet-late-2";
+  release();
+  daysGate = null;
+  await feedFlush();
+  const afterSnap = snapshots.at(-1);
+  assert.equal(afterSnap.mode, "calendar");
+  assert.equal(afterSnap.detail.rows[0].text, "after-refresh 2026-03-14");
+  assert.equal(daysCalls, before + 2, "only the Refresh asked again");
+  assert.ok(snapshots.length > beforeDayCalls);
+  feed.stop();
+});
+
+test("a refused host keeps the permission page through errors and missing methods until days succeeds", async () => {
+  const fresh = createTsModules().load(join(resolve(__dirname, ".."), "client/my-messages-calendar-feed.ts"));
+  let state = "denied";
+  let daysCalls = 0;
+  let dayCalls = 0;
+  const snapshots = [];
+  const feed = fresh.createMyMessagesCalendarFeed(() => new Date(2026, 2, 15, 12).getTime());
+  const mount = () => feed.mount({
+    hostId: "shared-host", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => {
+        daysCalls += 1;
+        if (state === "denied") return { status: "denied" };
+        if (state === "error") return { status: "error" };
+        if (state === "missing") return { status: "unsupported" };
+        return { status: "ready", snapshot: feedDays({ "2026-03-15": 1 }) };
+      },
+      day: async () => {
+        dayCalls += 1;
+        if (state === "denied") return { status: "denied" };
+        if (state === "error") return { status: "error" };
+        return { status: "ready", snapshot: feedDayResult([]) };
+      },
+    },
+    initialDay: "2026-03-15",
+    publish: snapshot => snapshots.push(snapshot),
+  });
+  const session = mount();
+  await session.ready;
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "denied");
+  assert.equal(daysCalls, 1);
+
+  state = "error";
+  for (let i = 0; i < 3; i += 1) {
+    session.refresh();
+    await feedFlush();
+    assert.equal(snapshots.at(-1).mode, "denied", "a disconnect keeps the permission page");
+    assert.equal(snapshots.at(-1).daysStatus, "denied");
+    assert.equal(snapshots.at(-1).detail.status, "denied");
+  }
+  assert.equal(daysCalls, 4, "only the refreshes asked, with no automatic second try");
+  assert.equal(dayCalls, 0, "no detail read after a refusal");
+
+  state = "missing";
+  session.refresh();
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "denied", "a missing method keeps the permission page");
+
+  session.stop();
+  snapshots.length = 0;
+  state = "error";
+  const again = mount();
+  await again.ready;
+  await feedFlush();
+  assert.equal(snapshots.length > 0, true);
+  assert.equal(snapshots.every(snapshot => snapshot.mode === "denied"), true,
+    "a remount starts on the permission page and stays there");
+
+  state = "ready";
+  again.refresh();
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "calendar", "only a successful days answer leaves it");
+  assert.equal(snapshots.at(-1).daysStatus, "ready");
+  feed.stop();
+});
+
+test("a quiet read swaps days and the day list in one publication and keeps other days' extras", async () => {
+  const D14 = "2026-03-14", D15 = "2026-03-15";
+  const at14 = new Date(2026, 2, 14, 10).getTime();
+  const at15 = new Date(2026, 2, 15, 10).getTime();
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let counts = { [D14]: 1, [D15]: 1 };
+  let dayGate = null;
+  let dayCalls = 0;
+  const directory = [{ id: "s", title: "Slow", updatedAt: new Date(at15).toISOString(),
+    lastUserMessageAt: new Date(at15).toISOString(), labels: {} }];
+  const histories = new Map([["s", [
+    feedTimeline("today slow extra", at15 + 1000, 10),
+    feedTimeline("yesterday slow extra", at14 + 1000, 5),
+  ]]]);
+  const snapshots = [];
+  const feed = feedModule.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "host-extras", agents: feedAgents(() => directory, histories),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => ({ status: "ready", snapshot: feedDaysWith(counts, { slowConversationIds: ["s"] }) }),
+      day: async input => {
+        dayCalls += 1;
+        if (dayGate) await dayGate;
+        const day = typeof input === "string" ? input : input.day;
+        return { status: "ready", snapshot: feedDayResult([{ agentId: "r", at: day === D15 ? at15 : at14, text: `rpc ${day}` }]) };
+      },
+    },
+    initialDay: D15, publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  await feedFlush();
+  session.select(D14);
+  await feedFlush();
+  session.select(D15);
+  await feedFlush();
+  const before = snapshots.at(-1);
+  assert.equal(before.extraDays[D14], 1);
+  assert.equal(before.extraDays[D15], 1);
+  assert.equal(feedModule.displayedDayCount(before.days, before.extraDays, D14), 2);
+  assert.equal(feedModule.displayedDayCount(before.days, before.extraDays, D15), 2);
+
+  // Hold the day read open: nothing publishes while the days answer is held back.
+  let release;
+  dayGate = new Promise(resolve => { release = resolve; });
+  const publishedBefore = snapshots.length;
+  const dayCallsBefore = dayCalls;
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await feedFlush();
+  assert.equal(snapshots.length, publishedBefore, "nothing changes while the quiet read runs");
+  assert.equal(dayCalls, dayCallsBefore + 1, "the selected day is read again, not cached");
+  release();
+  dayGate = null;
+  await feedFlush();
+  assert.equal(snapshots.length, publishedBefore + 1, "days and the day list swap in one publication");
+  const after = snapshots.at(-1);
+  assert.equal(after.daysStatus, "ready");
+  assert.equal(after.extraDays[D14], 1, "yesterday's extra rows stay");
+  assert.equal(after.extraDays[D15], 1);
+  assert.equal(feedModule.displayedDayCount(after.days, after.extraDays, D14), 2);
+  assert.equal(feedModule.displayedDayCount(after.days, after.extraDays, D15), 2);
+  assert.equal(after.detail.rows.some(row => row.text === `rpc ${D15}`), true);
+  assert.equal(after.detail.rows.length, 2, "the RPC row and the extra row are both listed");
+
+  // Yesterday's server count changed: its old record no longer matches and is dropped.
+  counts = { [D14]: 2, [D15]: 1 };
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await feedFlush();
+  const changed = snapshots.at(-1);
+  assert.equal(changed.extraDays[D14], undefined, "a day whose count changed drops its old extra rows");
+  assert.equal(changed.extraDays[D15], 1);
+  feed.stop();
+});
+
+test("a quiet read swaps a partial answer, and leaves the whole page untouched when a conversation fails", async () => {
+  const D15 = "2026-03-15";
+  const at15 = new Date(2026, 2, 15, 10).getTime();
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let mode = "partial";
+  const directory = [{ id: "a", title: "A", updatedAt: new Date(at15).toISOString(),
+    lastUserMessageAt: new Date(at15).toISOString(), labels: {} }];
+  const snapshots = [];
+  const feed = feedModule.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "host-partial", agents: {
+      async list() { return { entries: directory.map(agent => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } }; },
+      ref() {
+        let seq = 100;
+        return { timeline: { async refetch() {
+          if (mode === "failed") throw new Error("Paseo host is disconnected");
+          seq -= 1;
+          return { entries: [], hasOlder: true, error: null, gap: false, staleCursor: false,
+            startCursor: { epoch: "e", seq } };
+        } } };
+      },
+    },
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => ({ status: "ready", snapshot: feedDaysWith({ [D15]: 1 }, { slowConversationIds: ["a"] }) }),
+      day: async () => ({ status: "ready", snapshot: feedDayResult([{ agentId: "r", at: at15, text: `rpc ${mode}` }]) }),
+    },
+    initialDay: D15, publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  await feedFlush();
+  const before = snapshots.length;
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await feedFlush();
+  assert.equal(snapshots.length, before + 1, "a partial day read still swaps in");
+  let snap = snapshots.at(-1);
+  assert.equal(snap.detail.partial.length, 1);
+  assert.equal(snap.mode, "calendar");
+
+  mode = "failed";
+  const shown = snapshots.length;
+  const rowsShown = snapshots.at(-1).detail.rows[0].text;
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await feedFlush();
+  assert.equal(snapshots.length, shown, "a failed conversation leaves the whole page as it was");
+  snap = snapshots.at(-1);
+  assert.equal(snap.mode, "calendar");
+  assert.equal(snap.detail.rows[0].text, rowsShown);
+  feed.stop();
+});
+
+test("a quiet read whose day detail is refused keeps the refusal through a remount", async () => {
+  const fresh = createTsModules().load(join(resolve(__dirname, ".."), "client/my-messages-calendar-feed.ts"));
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let daysMode = "ready";
+  let dayMode = "ready";
+  const snapshots = [];
+  const feed = fresh.createMyMessagesCalendarFeed(() => now);
+  const history = {
+    available: true, timeZone: "UTC",
+    days: async () => {
+      if (daysMode === "error") return { status: "error" };
+      if (daysMode === "denied") return { status: "denied" };
+      return { status: "ready", snapshot: feedDays({ "2026-03-15": 1 }) };
+    },
+    day: async () => {
+      if (dayMode === "error") return { status: "error" };
+      if (dayMode === "denied") return { status: "denied" };
+      return { status: "ready", snapshot: feedDayResult([{ agentId: "a", at: now - 1000, text: "shown" }]) };
+    },
+  };
+  const mount = () => feed.mount({
+    hostId: "quiet-denied-host", agents: feedAgents(() => [], new Map()), history,
+    initialDay: "2026-03-15", publish: snapshot => snapshots.push(snapshot),
+  });
+  const session = mount();
+  await session.ready;
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "calendar");
+
+  // The quiet read gets its days, but the day detail is refused.
+  dayMode = "denied";
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "denied");
+  assert.equal(fresh.historyRefusedForHost("quiet-denied-host"), true, "the refusal stays remembered");
+
+  // Disconnect and remount: still the permission page, never the older today-only page.
+  daysMode = "error";
+  dayMode = "error";
+  session.stop();
+  snapshots.length = 0;
+  const again = mount();
+  await again.ready;
+  await feedFlush();
+  assert.equal(snapshots.length > 0, true);
+  assert.equal(snapshots.every(snapshot => snapshot.mode === "denied"), true,
+    "a remount after a quiet day refusal stays on the permission page");
+  feed.stop();
+});
+
+test("a refused quiet day detail leaves the permission page once days succeeds again", async () => {
+  const fresh = createTsModules().load(join(resolve(__dirname, ".."), "client/my-messages-calendar-feed.ts"));
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let dayMode = "ready";
+  const snapshots = [];
+  const feed = fresh.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "quiet-denied-recover", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => ({ status: "ready", snapshot: feedDays({ "2026-03-15": 1 }) }),
+      day: async () => (dayMode === "denied"
+        ? { status: "denied" }
+        : { status: "ready", snapshot: feedDayResult([{ agentId: "a", at: now - 1000, text: "recovered" }]) }),
+    },
+    initialDay: "2026-03-15", publish: snapshot => snapshots.push(snapshot),
+  });
+  await session.ready;
+  await feedFlush();
+  dayMode = "denied";
+  now += 20_000;
+  session.refreshIfStale("visible");
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "denied");
+
+  dayMode = "ready";
+  session.refresh();
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "calendar", "a successful days answer leaves the permission page");
+  assert.equal(fresh.historyRefusedForHost("quiet-denied-recover"), false);
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "recovered");
+  feed.stop();
+});
+
+test("a late day refusal that a Refresh already replaced does not mark the host refused", async () => {
+  const fresh = createTsModules().load(join(resolve(__dirname, ".."), "client/my-messages-calendar-feed.ts"));
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let gate = null;
+  let denyD14 = false;
+  const snapshots = [];
+  const feed = fresh.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "late-denied-host", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => ({ status: "ready", snapshot: feedDays({ "2026-03-14": 1, "2026-03-15": 1 }) }),
+      day: async input => {
+        const day = typeof input === "string" ? input : input.day;
+        if (day === "2026-03-14" && denyD14) {
+          await gate;
+          return { status: "denied" };
+        }
+        return { status: "ready", snapshot: feedDayResult([{ agentId: "a", at: now - 1000, text: `row-${day}` }]) };
+      },
+    },
+    initialDay: "2026-03-15", publish: snapshot => snapshots.push(snapshot),
+  });
+  await session.ready;
+  await feedFlush();
+
+  // The reader opens day 14; that read will come back refused after the next Refresh.
+  denyD14 = true;
+  let release;
+  gate = new Promise(resolve => { release = resolve; });
+  session.select("2026-03-14");
+  await feedFlush();
+  denyD14 = false;
+  session.refresh();
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "calendar");
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "row-2026-03-14");
+
+  // The superseded read now answers with a refusal: the recovered calendar stays.
+  release();
+  gate = null;
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "calendar", "a stale refusal never replaces the calendar");
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "row-2026-03-14");
+  assert.equal(fresh.historyRefusedForHost("late-denied-host"), false, "a stale refusal is not remembered");
+  feed.stop();
+});
+
+test("a current day refusal enters the permission page and is remembered", async () => {
+  const fresh = createTsModules().load(join(resolve(__dirname, ".."), "client/my-messages-calendar-feed.ts"));
+  let now = new Date(2026, 2, 15, 12).getTime();
+  const snapshots = [];
+  const feed = fresh.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "current-denied-host", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => ({ status: "ready", snapshot: feedDays({ "2026-03-14": 1, "2026-03-15": 1 }) }),
+      day: async input => {
+        const day = typeof input === "string" ? input : input.day;
+        if (day === "2026-03-14") return { status: "denied" };
+        return { status: "ready", snapshot: feedDayResult([{ agentId: "a", at: now - 1000, text: `row-${day}` }]) };
+      },
+    },
+    initialDay: "2026-03-15", publish: snapshot => snapshots.push(snapshot),
+  });
+  await session.ready;
+  await feedFlush();
+  session.select("2026-03-14");
+  await feedFlush();
+  assert.equal(snapshots.at(-1).mode, "denied");
+  assert.equal(fresh.historyRefusedForHost("current-denied-host"), true);
+  feed.stop();
+});
+
 test("the open day and the just-settled day keep their detail when the cache is full", async () => {
   const dates = [];
   for (let index = 0; index < 121; index += 1) {
@@ -1222,5 +1764,85 @@ test("the open day and the just-settled day keep their detail when the cache is 
   session.select(dates[1]);
   await feedFlush();
   assert.equal(dayCalls.get(dates[1]), 2, "the oldest other day lost its detail and is read again");
+  feed.stop();
+});
+
+
+test("the activity quiet read reuses the quiet path and reports its duration", async () => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let daysCalls = 0;
+  let dayCalls = 0;
+  let dayGate = null;
+  const snapshots = [];
+  const feed = feedModule.createMyMessagesCalendarFeed(() => now);
+  const session = feed.mount({
+    hostId: "activity-host", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => { daysCalls += 1; return { status: "ready", snapshot: feedDays({ "2026-03-15": 1 }) }; },
+      day: async () => {
+        dayCalls += 1;
+        if (dayGate) await dayGate;
+        return { status: "ready", snapshot: feedDayResult([{ agentId: "a", at: now - 1000, text: "v1" }]) };
+      },
+    },
+    initialDay: "2026-03-15",
+    publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  await feedFlush();
+  assert.equal(session.isReading(), false);
+  assert.equal(session.lastRead().finishedAt, now);
+
+  let openDay;
+  dayGate = new Promise(resolve => { openDay = resolve; });
+  const pending = session.quietRefreshNow();
+  await settle();
+  assert.equal(session.isReading(), true, "a quiet read in flight is reported");
+  const blocked = session.quietRefreshNow();
+  await settle();
+  assert.equal(daysCalls, 2, "a second quiet request does not stack");
+  openDay();
+  await pending;
+  await blocked;
+  await feedFlush();
+  assert.equal(daysCalls, 2);
+  assert.equal(dayCalls, 2);
+  assert.equal(session.isReading(), false);
+  assert.equal(session.lastRead().durationMs, 0);
+  assert.equal(snapshots.slice(-1)[0].daysStatus, "ready", "nothing was blanked on the way");
+  feed.stop();
+});
+
+test("a day change during the activity quiet read wins over its late answer", async () => {
+  let now = new Date(2026, 2, 15, 12).getTime();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const feed = feedModule.createMyMessagesCalendarFeed(() => now);
+  const snapshots = [];
+  const session = feed.mount({
+    hostId: "activity-day-host", agents: feedAgents(() => [], new Map()),
+    history: {
+      available: true, timeZone: "UTC",
+      days: async () => ({ status: "ready", snapshot: feedDays({ "2026-03-15": 1, "2026-03-14": 1 }) }),
+      day: async input => {
+        const day = typeof input === "string" ? input : input.day;
+        if (day === "2026-03-15") await gate;
+        return { status: "ready", snapshot: feedDayResult([{ agentId: "a", at: now - 2000, text: day }]) };
+      },
+    },
+    initialDay: "2026-03-14",
+    publish: state => snapshots.push(state),
+  });
+  await session.ready;
+  await feedFlush();
+  const quiet = session.quietRefreshNow();
+  await settle();
+  session.select("2026-03-14");
+  release();
+  await quiet;
+  await feedFlush();
+  assert.equal(snapshots.at(-1).selectedDay, "2026-03-14");
+  assert.equal(snapshots.at(-1).detail.rows[0].text, "2026-03-14", "the reader's day is not replaced");
   feed.stop();
 });

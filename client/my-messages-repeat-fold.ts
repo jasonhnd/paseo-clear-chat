@@ -31,6 +31,33 @@ export function myMessagesRowKey(row: MyMessagesScreenRow): string {
   return `${row.agentId}:${row.at}:${row.seq}`;
 }
 
+function keysWithOccurrences(base: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  const keys: string[] = new Array(base.length);
+  for (let index = base.length - 1; index >= 0; index -= 1) {
+    const identity = base[index]!;
+    const count = seen.get(identity) ?? 0;
+    seen.set(identity, count + 1);
+    keys[index] = count === 0 ? identity : `${identity}#${count}`;
+  }
+  return keys;
+}
+
+/**
+ * Stable keys for a day's displayed items. A single row uses its identity and a folded
+ * group uses its own key; only when the same identity appears more than once does an
+ * occurrence suffix appear, counted from the oldest end. Inserting a newer row above the
+ * list therefore leaves every older key unchanged, so the list is not redrawn.
+ */
+export function myMessagesDisplayKeys(items: readonly MyMessagesDisplayItem[]): string[] {
+  return keysWithOccurrences(items.map(item => (item.kind === "repeat" ? item.key : myMessagesRowKey(item.row))));
+}
+
+/** The same rule for the rows inside one expanded folded group. */
+export function myMessagesRowKeys(rows: readonly MyMessagesScreenRow[]): string[] {
+  return keysWithOccurrences(rows.map(myMessagesRowKey));
+}
+
 function keyOfText(text: string): string {
   return `repeat:${text}`;
 }

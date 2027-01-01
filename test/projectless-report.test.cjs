@@ -190,6 +190,48 @@ function serverPaseo(entries, timelines = {}) {
   };
 }
 
+/**
+ * A daemon connection shaped like Paseo 0.23.3's plugin connection: the directory it
+ * returns includes project-less entries (`project: null`), while hidden helpers and
+ * internal agents stay out of the directory as on the real host.
+ */
+function newHostPaseo(entries, timelines = {}) {
+  const listCalls = [];
+  const timelineReads = [];
+  const byId = new Map(entries.map(entry => [entry.agent.id, entry]));
+  const visible = entries.filter(entry => entry.agent.background !== true && entry.agent.internal !== true);
+  return {
+    listCalls,
+    timelineReads,
+    agents: {
+      async list(options) {
+        listCalls.push(options);
+        return {
+          entries: visible,
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref(id) {
+        return {
+          timeline: {
+            async refetch(options) {
+              timelineReads.push({ id, options });
+              const entry = byId.get(id);
+              if (!entry) {
+                return { ...timelinePage([]), agent: null, error: `Unknown agent '${id}'` };
+              }
+              const pages = timelines[id];
+              const page = typeof pages === "function" ? pages(options) : pages;
+              const base = page ?? timelinePage([]);
+              return base.agent !== undefined ? base : { ...base, agent: entry.agent };
+            },
+          },
+        };
+      },
+    },
+  };
+}
+
 function registerHistory(options = {}) {
   const handlers = new Map();
   const server = { handle(contract, handler) { handlers.set(contract.name, handler); } };
@@ -267,6 +309,62 @@ test("reported agents join the directory; a server entry with the same id wins",
   assert.equal(reported.cwd, "/data/home/qa/home/workspaces/wks_da10ad63ac29baad");
   const without = await conversationsModule.listHistoryConversations(paseo);
   assert.deepEqual(without.conversations.map(entry => entry.id), ["server-1"]);
+});
+
+// ---------------------------------------------------------------------------
+// Paseo 0.23.3: the plugin directory lists project-less entries itself
+// ---------------------------------------------------------------------------
+
+test("a project-less directory entry keeps its mark when a report also names it", async () => {
+  const hidden = projectlessEntry();
+  const paseo = newHostPaseo([hidden]);
+  const listed = await conversationsModule.listHistoryConversations(paseo, {
+    projectlessAgents: [reportRow(hidden.agent)],
+  });
+  assert.deepEqual(listed.conversations.map(row => [row.id, row.projectless]), [["np-1", true]]);
+  assert.deepEqual(listed.verifiedProjectless, [], "the directory entry wins and the report is skipped");
+  assert.equal(paseo.timelineReads.length, 0, "the listed id is never verified again");
+});
+
+test("a project-less directory entry is marked without any report", async () => {
+  const hidden = projectlessEntry();
+  const paseo = newHostPaseo([hidden]);
+  const listed = await conversationsModule.listHistoryConversations(paseo);
+  assert.deepEqual(listed.conversations.map(row => [row.id, row.projectless]), [["np-1", true]]);
+});
+
+test("only a null project is marked; a project object, missing field and undefined are not", async () => {
+  const withProject = agentEntry("agent-1");
+  const missingField = { agent: agentEntry("agent-2").agent };
+  const undefinedProject = { agent: agentEntry("agent-3").agent, project: undefined };
+  const paseo = newHostPaseo([withProject, missingField, undefinedProject]);
+  const listed = await conversationsModule.listHistoryConversations(paseo);
+  assert.deepEqual(listed.conversations.map(row => row.id).sort(), ["agent-1", "agent-2", "agent-3"]);
+  for (const row of listed.conversations) assert.equal(row.projectless, undefined, row.id);
+});
+
+test("an old host that hides project-less entries still marks the reported one", async () => {
+  const hidden = projectlessEntry();
+  const paseo = serverPaseo([hidden]);
+  const listed = await conversationsModule.listHistoryConversations(paseo, {
+    projectlessAgents: [reportRow(hidden.agent)],
+  });
+  assert.deepEqual(listed.conversations.map(row => [row.id, row.projectless]), [["np-1", true]]);
+});
+
+test("a project-less child or hidden helper never becomes a row", async () => {
+  const child = projectlessEntry({
+    id: "np-child",
+    labels: { [conversationsModule.PARENT_AGENT_ID_LABEL]: "np-1" },
+  });
+  const helper = projectlessEntry({ id: "np-bg", background: true });
+  const internal = projectlessEntry({ id: "np-int", internal: true });
+  const paseo = newHostPaseo([child, helper, internal]);
+  const listed = await conversationsModule.listHistoryConversations(paseo, {
+    projectlessAgents: [{ id: "np-bg" }, { id: "np-int" }],
+  });
+  assert.deepEqual(listed.conversations, []);
+  assert.deepEqual(listed.verifiedProjectless, []);
 });
 
 // ---------------------------------------------------------------------------
@@ -418,6 +516,51 @@ test("background archive stores messages and decisions of a reported project-les
   ));
   assert.deepEqual(decisions.decisions.map(row => [row.agentId, row.letter, row.optionText, row.projectless]), [
     ["np-1", "A", "Basic", true],
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// Paseo 0.23.3 end to end: scan, ledger merge and the week bucket
+// ---------------------------------------------------------------------------
+
+test("a new-host project-less decision is marked, replaces its unmarked ledger row and joins the no-project bucket", async t => {
+  const home = createHome(t);
+  const hidden = projectlessEntry();
+  const timelines = {
+    "np-1": timelinePage([
+      { timestamp: iso(CARD_AT), seqStart: 1, item: { type: "assistant_message", text: REPLY, messageId: "card-1" } },
+      { timestamp: iso(ANSWER_AT), seqStart: 2, item: { type: "user_message", text: "1A", messageId: "answer-1" } },
+    ]),
+  };
+  const paseo = newHostPaseo([hidden], timelines);
+  const window = { from: CARD_AT - 3600_000, until: ANSWER_AT + 3600_000 };
+
+  // The ledger row an unmarked scan wrote before the fix: the same directory entry,
+  // read without the project-less mark.
+  const oldConversation = conversationsModule.historyConversationFromAgent(hidden.agent, {});
+  const oldScan = await scanModule.collectDecisions(paseo, { ...window, conversations: [oldConversation] });
+  assert.equal(oldScan.decisions.length, 1);
+  assert.equal(oldScan.decisions[0].projectless, undefined);
+  const archive = new archiveModule.HistoryArchive({ home });
+  await archive.mergeDecisions(oldScan.decisions);
+  assert.equal((await archive.readDecisions()).decisions.length, 1);
+
+  const scan = await scanModule.collectDecisions(paseo, window);
+  assert.equal(scan.decisions.length, 1);
+  assert.equal(scan.decisions[0].projectless, true);
+  assert.equal(scan.decisions[0].key, oldScan.decisions[0].key, "the same decision keeps its key");
+  await archive.mergeDecisions(scan.decisions);
+  const stored = await archive.readDecisions();
+  assert.equal(stored.decisions.length, 1, "the rescan replaces the row in place");
+  assert.equal(stored.decisions[0].projectless, true);
+
+  const handlers = registerHistory({ home, archive, root: join(home, "hermes"), now: () => NOW });
+  const detail = await handlers.get("history.day")({ day: DAY, timeZone: "UTC" }, { paseo });
+  assert.equal(detail.decisions.length, 1);
+  assert.equal(detail.decisions[0].projectless, true);
+  const groups = week.groupDecisionWeek([{ day: DAY, decisions: detail.decisions }], day => day);
+  assert.deepEqual(week.countDecisionWeekProjects(groups), [
+    { project: week.DECISION_WEEK_NO_PROJECT, count: 1 },
   ]);
 });
 

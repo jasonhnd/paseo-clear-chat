@@ -7,12 +7,15 @@ import { nowMs } from "../my-messages-clock";
 import {
   createMyMessagesCalendarFeed,
   emptyCalendarSnapshot,
+  historyRefusedForHost,
+  refusedCalendarSnapshot,
   type MyMessagesCalendarSnapshot,
 } from "../my-messages-calendar-feed";
 import type { createMyMessagesScreenFeed } from "../my-messages-screen-feed";
 import { createMyMessagesUnansweredFeed } from "../my-messages-unanswered-feed";
 import { messages } from "../messages";
-import { useAccessDeniedReconnect, subscribeAccessDeniedRetry } from "../access-denied-state";
+import { useAccessDeniedReconnect, subscribeAccessDeniedRetry, ACCESS_DENIED_SHOWN_RETRY_MS } from "../access-denied-state";
+import { installShownRefresh } from "../page-shown-refresh";
 import type { MyMessagesComposerHost } from "../my-messages-actions";
 import { createMyMessagesSearch } from "../my-messages-search";
 import { MyMessagesCalendarScreen } from "./my-messages-calendar-screen";
@@ -54,11 +57,17 @@ export function MyMessagesScreen(props: Props) {
   // A refused page asking again keeps the permission sentence until the answer arrives:
   // the new mount first reports a reading snapshot, which must not replace it.
   const retryPending = React.useRef(false);
+  // When the last ask finished on the feed's clock, and whether one is still running.
+  const lastAskFinishedAt = React.useRef<number>(Number.NEGATIVE_INFINITY);
+  const askInFlight = React.useRef(true);
+  const deniedRootRef = React.useRef<unknown>(null);
   const { agents } = usePaseo();
   const agentsRef = React.useRef(agents);
   agentsRef.current = agents;
   const [snapshot, setSnapshot] = React.useState<MyMessagesCalendarSnapshot>(
-    () => emptyCalendarSnapshot(localDateKey(nowMs()), history.timeZone),
+    () => (historyRefusedForHost(host.id)
+      ? refusedCalendarSnapshot(localDateKey(nowMs()), history.timeZone)
+      : emptyCalendarSnapshot(localDateKey(nowMs()), history.timeZone)),
   );
   const session = React.useRef<ReturnType<CalendarFeed["mount"]> | null>(null);
 
@@ -80,11 +89,16 @@ export function MyMessagesScreen(props: Props) {
   const publish = (next: MyMessagesCalendarSnapshot): void => {
     if (retryPending.current && next.mode === "calendar" && next.daysStatus === "reading") return;
     retryPending.current = false;
+    if (next.daysStatus !== "reading") {
+      lastAskFinishedAt.current = nowMs();
+      askInFlight.current = false;
+    }
     setSnapshot(next);
   };
 
   React.useEffect(() => {
     if (!history.available) return;
+    askInFlight.current = true;
     const mounted = calendarFeed.mount({
       hostId: host.id,
       agents: agentsRef.current,
@@ -102,6 +116,12 @@ export function MyMessagesScreen(props: Props) {
     select: (day: string) => session.current?.select(day),
     refresh: () => session.current?.refresh(),
     retry: () => session.current?.retry(),
+    refreshIfStale: (reason: "visible" | "focus") => session.current?.refreshIfStale(reason) ?? false,
+    quietRefreshNow: () => session.current?.quietRefreshNow() ?? Promise.resolve(),
+    quietDaysSettled: () => session.current?.quietDaysSettled() ?? Promise.resolve(),
+    refreshDaysSettled: () => session.current?.refreshDaysSettled() ?? null,
+    isReading: () => session.current?.isReading() ?? false,
+    lastRead: () => session.current?.lastRead() ?? { finishedAt: Number.NEGATIVE_INFINITY, durationMs: 0 },
   }), []);
 
   /** One retry of a refused page: the same as pressing Refresh, never two in flight. */
@@ -110,16 +130,33 @@ export function MyMessagesScreen(props: Props) {
     retryPending.current = true;
     setAttempt(value => value + 1);
   }, []);
-  const deniedMode = snapshot.mode === "denied";
+  // A host that refused history in this page keeps the permission sentence: a refused
+  // snapshot, or the remembered refusal before a remounted snapshot catches up, must never
+  // fall through to the older today-only page or an empty calendar shell.
+  const deniedMode = snapshot.mode === "denied" || historyRefusedForHost(host.id);
   React.useEffect(() => {
     if (!deniedMode) return;
     return subscribeAccessDeniedRetry(retryDenied);
+  }, [deniedMode, retryDenied]);
+  // Showing the permission page again asks once more when the last ask is at least ten
+  // seconds old. A retry in flight or a fresh answer keeps it quiet; the Refresh button,
+  // the five-minute timer and the reconnect trigger do not come through here.
+  React.useEffect(() => {
+    if (!deniedMode) return;
+    return installShownRefresh({
+      onShown: () => {
+        if (retryPending.current || askInFlight.current) return;
+        if (nowMs() - lastAskFinishedAt.current < ACCESS_DENIED_SHOWN_RETRY_MS) return;
+        retryDenied();
+      },
+      getRoot: () => (deniedRootRef.current as unknown as Element | null) ?? null,
+    });
   }, [deniedMode, retryDenied]);
 
   if (deniedMode) {
     return (
       <ConversationProviderCatalog hostId={host.id}>
-        <View testID="my-messages-access-denied" style={{ flex: 1, padding: 16, gap: 10 }}>
+        <View ref={deniedRootRef as unknown as React.Ref<View>} testID="my-messages-access-denied" style={{ flex: 1, padding: 16, gap: 10 }}>
           <Text testID="my-messages-access-denied-text" accessibilityRole="alert" style={{ color: props.theme?.colors?.foreground ?? "#e6edf3", fontSize: 14 }}>
             {t("accessDenied.full")}
           </Text>

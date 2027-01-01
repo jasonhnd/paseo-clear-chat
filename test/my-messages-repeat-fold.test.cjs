@@ -737,6 +737,117 @@ test("today expanding thirty rows keeps the list item and its data in place", as
   assert.equal(f.one(tree, "my-message-repeat-toggle").props.accessibilityState.expanded, false);
 });
 
+test("stable display keys survive a newer row and keep duplicate identities unique", () => {
+  const older = row({ at: at - 2000, seq: 1, text: "a" });
+  const newer = row({ at: at - 1000, seq: 2, text: "b" });
+  const beforeKeys = fold.myMessagesDisplayKeys(fold.foldRepeatedMessages([older]));
+  const afterKeys = fold.myMessagesDisplayKeys(fold.foldRepeatedMessages([newer, older]));
+  assert.deepEqual(afterKeys.slice(1), beforeKeys, "a newer row above leaves the older key unchanged");
+  assert.equal(new Set(afterKeys).size, 2);
+
+  const repeatBefore = fold.foldRepeatedMessages([row({ at: at - 3000, seq: 1 }), row({ at: at - 2000, seq: 2 })]);
+  const repeatAfter = fold.foldRepeatedMessages([
+    row({ at: at - 1000, seq: 3 }), row({ at: at - 3000, seq: 1 }), row({ at: at - 2000, seq: 2 }),
+  ]);
+  assert.equal(fold.myMessagesDisplayKeys(repeatAfter)[0], fold.myMessagesDisplayKeys(repeatBefore)[0],
+    "a folded group keeps its key when another occurrence appears");
+
+  const dup = { agentId: "a", at, seq: 1, title: null, text: "x" };
+  const dupItems = [
+    { kind: "single", key: `a:${at}:1`, row: dup },
+    { kind: "single", key: `a:${at}:1`, row: dup },
+    { kind: "single", key: `a:${at}:1`, row: dup },
+  ];
+  const dupKeys = fold.myMessagesDisplayKeys(dupItems);
+  assert.deepEqual(dupKeys, [`a:${at}:1#2`, `a:${at}:1#1`, `a:${at}:1`],
+    "the suffix counts from the oldest end");
+  assert.equal(new Set(dupKeys).size, 3);
+
+  assert.deepEqual(fold.myMessagesRowKeys([dup, dup]), [`a:${at}:1#1`, `a:${at}:1`]);
+  const groupWithNewer = fold.myMessagesRowKeys([row({ at: at + 1000, seq: 9 }), dup, dup]);
+  assert.deepEqual(groupWithNewer.slice(1), fold.myMessagesRowKeys([dup, dup]),
+    "a group's older rows keep their keys when a newer occurrence joins");
+});
+
+test("inserting a newer row at the top keeps every older row's key in the wide list", async t => {
+  const oldRows = [
+    row({ at: at - 3000, seq: 1, text: "one" }),
+    row({ at: at - 2000, seq: 2, text: "two" }),
+    row({ at: at - 1000, seq: 3, text: "three" }),
+  ];
+  const rowsByDay = { [day]: oldRows.slice() };
+  const f = calendarFixture(t, { rowsByDay, presentationHost: settingsHost() });
+  f.draw();
+  await flush();
+  const keysOf = tree => {
+    const list = f.one(tree, "my-messages-screen-list");
+    return list.props.data.map((item, index) => list.props.keyExtractor(item, index));
+  };
+  const before = keysOf(f.draw());
+  assert.equal(before.length, 3);
+  rowsByDay[day].unshift(row({ at, seq: 4, text: "newest" }));
+  f.one(f.draw(), "my-messages-screen-refresh").props.onPress();
+  await flush();
+  const after = keysOf(f.draw());
+  assert.equal(after.length, 4);
+  assert.deepEqual(after.slice(1), before, "older rows keep their keys when a row is inserted above");
+});
+
+test("inserting a newer row at the top keeps every older row's key in the compact list", async t => {
+  const oldRows = [
+    row({ at: at - 3000, seq: 1, text: "one" }),
+    row({ at: at - 2000, seq: 2, text: "two" }),
+    row({ at: at - 1000, seq: 3, text: "three" }),
+  ];
+  const rowsByDay = { [day]: oldRows.slice() };
+  const f = calendarFixture(t, { rowsByDay, presentationHost: settingsHost(), compact: true });
+  f.draw();
+  await flush();
+  const keysOf = tree => {
+    const list = f.one(tree, "my-messages-screen-list");
+    const out = [];
+    const visit = value => {
+      if (Array.isArray(value)) value.forEach(visit);
+      else if (value && typeof value === "object" && typeof value.props?.key === "string") {
+        out.push(value.props.key);
+      }
+    };
+    visit(list.props.children);
+    return out;
+  };
+  const before = keysOf(f.draw());
+  assert.equal(before.length, 3);
+  rowsByDay[day].unshift(row({ at, seq: 4, text: "newest" }));
+  f.one(f.draw(), "my-messages-screen-refresh").props.onPress();
+  await flush();
+  const after = keysOf(f.draw());
+  assert.equal(after.length, 4);
+  assert.deepEqual(after.slice(1), before, "compact rows keep their keys when a row is inserted above");
+});
+
+test("inserting a newer row at the top keeps every older row's key on the today page", async t => {
+  const oldRows = [
+    row({ at: at - 3000, seq: 1, text: "one" }),
+    row({ at: at - 2000, seq: 2, text: "two" }),
+    row({ at: at - 1000, seq: 3, text: "three" }),
+  ];
+  const f = todayFixture(t, { rows: oldRows, presentationHost: settingsHost() });
+  f.draw();
+  await flush();
+  const keysOf = tree => {
+    const list = f.one(tree, "my-messages-screen-list");
+    return list.props.data.map((item, index) => list.props.keyExtractor(item, index));
+  };
+  const before = keysOf(f.draw());
+  assert.equal(before.length, 3);
+  f.setRows([row({ at: at + 5000, seq: 4, text: "newest" }), ...oldRows]);
+  f.one(f.draw(), "my-messages-screen-refresh").props.onPress();
+  await flush();
+  const after = keysOf(f.draw());
+  assert.equal(after.length, 4);
+  assert.deepEqual(after.slice(1), before, "today rows keep their keys when a row is inserted above");
+});
+
 test("the whole message decides answer shape, so ordinary remarks still fold", () => {
   for (const text of ["1A", "1A 2B", "1A,C", "1A,C 2B", "1A (note)", "１Ａ ２Ｂ", "１Ａ，Ｃ", "1A（备注）", "1I", "1I：\n\n写好的答案", "A", "A,B"]) {
     assert.equal(fold.isAnswerShapedText(text), true, text);

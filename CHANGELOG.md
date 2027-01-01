@@ -1,3 +1,58 @@
+## [0.23.3.1] - 2027-01-02
+
+### Changed
+
+- **The version is 0.23.3.1.** The minimum host is unchanged at Paseo 0.18.0.
+
+### Added
+
+- **When a search in What I said has not covered every conversation, a Keep searching button continues it.** The search still stops after 1.5 seconds and says which conversations were not fully searched; the button is under that line. Results already shown stay while it runs and new ones are added. The button goes away once everything has been searched, or after one press when nothing further back can be read. If a try does not finish, the page says so and you can press again. Before, you had to run the same search again yourself. (575)
+
+### Fixed
+
+- **The open answer queue follows changes within about two seconds.** Before, it asked the host once a minute, so a new question, or one you had answered elsewhere, could take up to a minute to appear or leave, and an archived conversation stayed in the list. The queue now follows the same data as the sidebar counts and reads its list again when that changes, also when the sidebar counts are turned off. The check once a minute stays as a fallback. As before, a hidden page does not ask, and coming back asks once right away. (575)
+
+- **What I said reads new messages by itself when you come back to it, and This week follows.** Before, a page left open did not show what you had said meanwhile until you pressed **Refresh**. Now it reads once when the page is shown again or the window regains focus, if the last read finished at least 10 seconds ago. If **This week** is open, it is read again too. The lists change in one step, without going blank; expanded lines, the search box and search results stay as they are. If a day of the week cannot be read, the week already shown stays. (575)
+
+- **While What I said stays open in front of you, it follows your conversations by itself.** Shortly after you send a message, or an assistant finishes a turn, in any conversation, the page reads once and changes in one step. Several changes close together share one read, and reads are at least 10 seconds apart; where a read takes several seconds, they are further apart, up to two minutes. A hidden page does not read; it catches up when you come back. The open **This week** view does not follow this way: press **Refresh**, or leave the page and come back. (575)
+
+- **Pressing Refresh with This week open shows the answer you just gave.** Before, the week was read at the same time as the calendar, which is what records a new answer, so an answer given a moment earlier was missing until a later read. Now the week is read after the calendar. Excluding a decision, or putting it back, works the same way. (575)
+
+- **On a protected shared host, a collaborator without permission keeps seeing the explanation when a later read fails, and the page asks again by itself.** Before, if a retry met an error or a timeout instead of a refusal, **What I said** fell back to an older page that listed the owner's messages of the day. Now the explanation stays on that page until a read succeeds. When the page is shown again or the window regains focus, at least 10 seconds after it last asked, it asks once more, so after the owner grants the permission you do not have to press **Refresh**. (575)
+
+- **If the first read of What I said fails, the page says so and offers Try again.** Before, it fell back to a list built from the conversations themselves, which for a collaborator who had not been refused yet could show the owner's messages of the day. Now the page stays on the calendar with “The calendar could not be read right now. Some days may be missing.” and one **Try again** button, and reads no conversation until a read has succeeded. This applies to the owner too. A host that does not offer these reads at all keeps the older page with today's messages. (575)
+
+- **What I said opens faster when Hermes has a large history.** To find your messages, Clear Chat read through every message in the Hermes databases, and the plugin could answer nothing else meanwhile. It now uses the small index of user messages that current Hermes keeps, and calls that arrive at the same time share one read. On a test machine with a synthetic history of 11 GB, the four reads made together when the page opens all finished in 3.4 seconds instead of 13.4 (medians of three cold runs), with the same days and totals. With an older Hermes that has no such index, reading is not faster. (575)
+
+- **On Paseo 0.23.3, decisions made outside any project stay under No project.** Before, on that host, **This week** filed them under a workspace number instead. Records already filed that way move back to **No project** the next time they are read, without being counted twice. (575)
+
+**What this release's checks covered.** The interface under check was Simplified Chinese at 1280 wide unless noted; labels are given here as the English interface shows them. These checks ran in the web interface, with synthetic agents that did not call a real model, without better-paseo, on Paseo 0.23.3 and mostly on Paseo 0.23.2 beside it. Hiding the page, showing it again and losing window focus were simulated by the test. On the final code, on both hosts, three times each: after answering a question and pressing **Refresh** right away with **This week** open, the answer appeared after 0.16 to 0.27 seconds; on the build just before it, the answer had not appeared after 30 seconds. The other checks ran on earlier builds of this release. On both hosts: **Keep searching** finished in 0.43 seconds; a new question appeared in the open queue after about 1.4 seconds, and one answered elsewhere left it after 1.0 to 1.2 seconds; a message sent while **What I said** was hidden appeared 1.1 to 1.3 seconds after the page was shown again; with the page open and idle for 12 seconds, a message sent in a conversation appeared by itself after 2.7 to 4.2 seconds; an answer given while the page was hidden appeared in the open **This week** less than 0.1 seconds after the page was shown again; and a decision made outside any project was under **No project** and counted once. On Paseo 0.23.3 only, with the failing reads simulated: a collaborator whose first read failed saw none of the owner's messages, and after the failure ended **Try again** brought the owner's calendar back in about 0.2 seconds. Also on Paseo 0.23.3, a collaborator without permission saw only the explanation and got the calendar about 5 seconds after the owner granted the permission and restarted the host. On Paseo 0.18.0, the minimum host, an earlier build installed, and **Keep searching** went away after one press when nothing further could be read. The full suite passed 4,320 of 4,320 automated tests with no type errors.
+
+**Not checked**
+
+- A real model: the checks used synthetic agents and a synthetic Hermes history, not a real Claude, Codex or Hermes conversation.
+- Really switching browser tabs, windows or apps; hiding the page and losing focus were simulated.
+- On the final code, anything other than pressing **Refresh** with **This week** open; the other checks ran on earlier builds.
+- The final code on Paseo 0.23.1 or earlier.
+- The first read failing, and the permission page asking again by itself, on Paseo 0.23.2; on Paseo 0.23.3 the change of permission for the second of these was simulated.
+- On a real page, **This week** after excluding a decision or putting it back; only automated tests cover it.
+- How soon **What I said** follows by itself with many real conversations.
+- Whether search results already shown stay still when a new message arrives; only automated tests cover it.
+- The list jumping when the page reads by itself: it was seen once on an early build and could not be reproduced; a possible cause was removed, but no real page shows that it is fixed.
+- These changes together with better-paseo.
+- A real phone.
+- The desktop app on a real device.
+- Safari.
+- A real screen reader.
+
+### Upgrade notes
+
+- Update with `paseo plugin update clear-chat --ref v0.23.3.1 --yes`, or install with `paseo plugin install git:jasonhnd/paseo-clear-chat --ref v0.23.3.1`. The install still runs `npm ci --include=dev --ignore-scripts` on the daemon host. Both the client and the plugin server changed in this release. `paseo plugin update` stops and starts the running plugin as it installs the new version, so the new plugin server starts; if it is not running afterwards, `paseo plugin reload clear-chat` starts it again. No Paseo restart is needed. After the update, refresh the page so the new client code loads.
+
+- Clear Chat 0.23.3.1 declares a Paseo 0.18.0 minimum, the same floor as the release before it. Host checks for this release: checked on Paseo 0.23.3 in the web interface, without better-paseo, with synthetic agents that did not call a real model (readings under "What this release's checks covered" above).
+
+- This release adds no setting and no data file. Existing settings, saved drafts, the message archive and the decision ledger can still be read.
+
 ## [0.23.2.1] - 2026-12-30
 
 ### Changed
@@ -2325,6 +2380,7 @@ First release under the name Clear Chat.
 
 Based on Beautiful Chat by ABorakati.
 
+[0.23.3.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.23.2.1...v0.23.3.1
 [0.23.2.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.23.0.2...v0.23.2.1
 [0.23.0.2]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.23.0.1...v0.23.0.2
 [0.23.0.1]: https://github.com/jasonhnd/paseo-clear-chat/compare/v0.22.4.2...v0.23.0.1

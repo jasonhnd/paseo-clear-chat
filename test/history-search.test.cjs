@@ -184,6 +184,17 @@ test("the search contract names the method and rejects malformed input", () => {
   assert.equal(contracts.SEARCH_DEBOUNCE_MS, 250);
 });
 
+test("the search result schema keeps the continuation flag and leaves it absent when unsent", () => {
+  const base = {
+    total: 0, results: [], truncated: false, unreadableMonths: [], archiveError: false,
+    timelinePartial: false, countOnlyMonths: [], decisionBackfillPending: false, matchMs: 1,
+  };
+  const continuable = contracts.historySearchResultSchema.parse({ ...base, timelineContinuable: true });
+  assert.equal(continuable.timelineContinuable, true, "a sent flag survives parsing");
+  const absent = contracts.historySearchResultSchema.parse(base);
+  assert.equal(absent.timelineContinuable, undefined, "an unsent flag stays undefined");
+});
+
 test("matching is a literal substring, case-folded and NFKC-folded, in every script", () => {
   const messages = [
     { agentId: "a", at: 5, text: "Hello WORLD from the plan" },
@@ -1652,4 +1663,293 @@ test("random multi-word queries match exactly when every word is a folded substr
   assert.ok(hits > 5_000, `only ${hits} random queries hit`);
   assert.ok(misses > 1_000, `only ${misses} random queries missed`);
   assert.ok(cleanHighlights > 3_000, `only ${cleanHighlights} highlights checked`);
+});
+
+test("searching the same query again reads further back and finds the first sentence", async t => {
+  const firstAt = Date.UTC(2026, 2, 1, 0, 0, 0);
+  const at = index => firstAt + index * 60_000;
+  const state = {
+    reads: 0,
+    epoch: "e1",
+    rows: Array.from({ length: 1302 }, (_, index) => ({
+      seq: index + 1,
+      text: index === 0 ? "the first sentence the person typed" : `filler line ${index + 1}`,
+      at: at(index),
+      id: `m${index + 1}`,
+    })),
+  };
+  const paseo = pagedTimeline(state, 100);
+  const handlers = register(t, { root: createRoot(t, []), home: createHome(t) });
+
+  const first = await search(handlers, "first sentence", "UTC", paseo);
+  assert.equal(first.total, 0, "the first search stops before the oldest page");
+  assert.equal(first.timelinePartial, true);
+  assert.ok(first.timelinePartialConversations.some(item => item.agentId === "claude-agent"));
+
+  const second = await search(handlers, "first sentence", "UTC", paseo);
+  assert.equal(second.total, 1, "the next search continues from the saved cursor");
+  assert.equal(second.results[0].text, "the first sentence the person typed");
+  assert.equal(second.timelinePartial, false, "the conversation is complete after the second search");
+});
+
+/** A timeline page shaped the way the host answers refetch. */
+function hostPage(entries, { hasOlder = false, startCursor = null, staleCursor = false, error = null } = {}) {
+  return { entries, hasOlder, error, gap: false, staleCursor, startCursor };
+}
+
+/**
+ * A host whose directory lists the given conversations, each with its own timeline. The
+ * spec's `respond(cursor)` gets the cursor refetch was called with (null for the latest
+ * page) and returns the page; every call is recorded under `reads` for that conversation.
+ */
+function scriptedHost(specs) {
+  const reads = new Map(specs.map(spec => [spec.id, []]));
+  return {
+    reads,
+    paseo: {
+      agents: {
+        async list() {
+          return {
+            entries: specs.map(spec => agentEntry({
+              id: spec.id,
+              title: spec.title,
+              provider: "claude",
+              runtimeInfo: { sessionId: null },
+              updatedAt: new Date(spec.updatedAt).toISOString(),
+              lastUserMessageAt: spec.lastUserMessageAt === null ? null : new Date(spec.lastUserMessageAt).toISOString(),
+            })),
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+        ref(id) {
+          const spec = specs.find(item => item.id === id);
+          return {
+            timeline: {
+              async refetch(options) {
+                const cursor = options?.cursor ?? null;
+                reads.get(id).push(cursor);
+                return spec.respond(cursor);
+              },
+            },
+          };
+        },
+      },
+    },
+  };
+}
+
+/** A timeline over fixed rows, paged from the newest end by sequence number. */
+function pagedResponder(rows, { pageSize = 2, epoch = "e1" } = {}) {
+  const entriesOf = list => list.map(row => timelineEntry(row.text, row.at, row.seq, row.id));
+  const hasOlderThan = list => list.length > 0 && list[0].seq > 1;
+  return cursor => {
+    if (!cursor) {
+      const tail = rows.slice(-pageSize);
+      return hostPage(entriesOf(tail), {
+        hasOlder: hasOlderThan(tail),
+        startCursor: hasOlderThan(tail) ? { epoch, seq: tail[0].seq } : null,
+      });
+    }
+    if (cursor.epoch !== epoch) return hostPage([], { staleCursor: true });
+    const older = rows.filter(row => row.seq < cursor.seq).slice(-pageSize);
+    return hostPage(entriesOf(older), {
+      hasOlder: hasOlderThan(older),
+      startCursor: hasOlderThan(older) ? { epoch, seq: older[0].seq } : null,
+    });
+  };
+}
+
+test("a conversation whose latest page keeps failing cannot be continued", async t => {
+  const handlers = register(t, { root: createRoot(t, []), home: createHome(t) });
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude", runtimeInfo: { sessionId: null },
+  })];
+  const paseo = fakePaseo([directoryPage(entries)], new Map(), new Set(["claude-agent"]));
+  timelineModule.clearTimelineSearchCache();
+  const first = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(first.timelinePartial, true);
+  assert.equal(first.timelineContinuable, false, "a failed page read is not something another search gets past");
+  const second = await search(handlers, "needle", "UTC", paseo);
+  assert.equal(second.timelinePartial, true);
+  assert.equal(second.timelineContinuable, false, "asking again lands on the same failure");
+});
+
+test("a conversation whose latest page fails once is read to its beginning on the next search", async () => {
+  const at = index => Date.UTC(2026, 2, 10, 1, 0, 0) + index * 60_000;
+  let reads = 0;
+  const host = scriptedHost([{
+    id: "claude-agent", title: "Claude build", lastUserMessageAt: at(1), updatedAt: at(1),
+    respond: () => {
+      reads += 1;
+      if (reads === 1) return hostPage([], { error: "timeline unavailable" });
+      return hostPage([timelineEntry("needle read on the next try", at(0), 1, "m1")], { hasOlder: false });
+    },
+  }]);
+  const conversation = { id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at(1) };
+  timelineModule.clearTimelineSearchCache();
+  const first = await timelineModule.collectTimelineSearchMessages(host.paseo, [conversation], { maxPages: 4 });
+  assert.equal(first.partial, true);
+  assert.equal(first.continuable, false, "the failed latest page leaves nothing to page from");
+  assert.deepEqual(first.messages, []);
+
+  const second = await timelineModule.collectTimelineSearchMessages(host.paseo, [conversation], { maxPages: 4 });
+  assert.equal(second.partial, false, "the retried read reaches the conversation's beginning");
+  assert.equal(second.continuable, false, "nothing is left to read");
+  assert.deepEqual(second.messages.map(message => message.text), ["needle read on the next try"]);
+});
+
+test("a paged conversation is continuable until its oldest page is read", async () => {
+  const at = index => Date.UTC(2026, 2, 10, 1, 0, 0) + index * 60_000;
+  const state = {
+    reads: 0,
+    epoch: "e1",
+    rows: Array.from({ length: 8 }, (_, index) => ({
+      seq: index + 1, text: `needle ${index + 1}`, at: at(index), id: `m${index + 1}`,
+    })),
+  };
+  const paseo = pagedTimeline(state, 2);
+  const conversation = { id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at(7) };
+  timelineModule.clearTimelineSearchCache();
+  const first = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 2 });
+  assert.equal(first.partial, true);
+  assert.equal(first.continuable, true, "older pages are still reachable through the saved cursor");
+  const second = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 2 });
+  assert.equal(second.partial, true);
+  assert.equal(second.continuable, true, "the walk stopped at its page budget again, with a cursor left");
+  const third = await timelineModule.collectTimelineSearchMessages(paseo, [conversation], { maxPages: 2 });
+  assert.equal(third.partial, false);
+  assert.equal(third.continuable, false, "nothing is left to read");
+});
+
+test("one failing conversation does not stop a continuable one, and the search stops being continuable once that one is read", async () => {
+  const at = index => Date.UTC(2026, 2, 10, 1, 0, 0) + index * 60_000;
+  const longRows = Array.from({ length: 4 }, (_, index) => ({
+    seq: index + 1, text: `needle long ${index + 1}`, at: at(index), id: `l${index + 1}`,
+  }));
+  const host = scriptedHost([
+    {
+      id: "broken", title: "Broken", lastUserMessageAt: at(0), updatedAt: at(0),
+      respond: () => hostPage([], { error: "timeline unavailable" }),
+    },
+    {
+      id: "long", title: "Long", lastUserMessageAt: at(3), updatedAt: at(3),
+      respond: pagedResponder(longRows, { pageSize: 2 }),
+    },
+  ]);
+  const long = { id: "long", sessionId: null, title: "Long", lastActiveAt: at(3) };
+  const broken = { id: "broken", sessionId: null, title: "Broken", lastActiveAt: at(0) };
+  timelineModule.clearTimelineSearchCache();
+  const first = await timelineModule.collectTimelineSearchMessages(host.paseo, [long, broken], { maxPages: 1 });
+  assert.equal(first.partial, true);
+  assert.equal(first.continuable, true, "the long conversation still has a cursor to page from");
+  assert.deepEqual(first.partialConversations.map(item => item.agentId), ["long", "broken"]);
+
+  const second = await timelineModule.collectTimelineSearchMessages(host.paseo, [long, broken], { maxPages: 6 });
+  assert.equal(second.partial, true, "the broken conversation is still named");
+  assert.equal(second.continuable, false, "the only conversation that could go further is now read to its beginning");
+  assert.deepEqual(second.partialConversations.map(item => item.agentId), ["broken"]);
+});
+
+test("a page read that fails partway through does not leave the search continuable", async () => {
+  const at = index => Date.UTC(2026, 2, 10, 1, 0, 0) + index * 60_000;
+  const host = scriptedHost([{
+    id: "claude-agent", title: "Claude build", lastUserMessageAt: at(2), updatedAt: at(2),
+    respond: cursor => (cursor
+      ? hostPage([], { error: "page failed" })
+      : hostPage([timelineEntry("needle tail", at(2), 3, "m3")], { hasOlder: true, startCursor: { epoch: "e1", seq: 2 } })),
+  }]);
+  const conversation = { id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at(2) };
+  timelineModule.clearTimelineSearchCache();
+  const result = await timelineModule.collectTimelineSearchMessages(host.paseo, [conversation], { maxPages: 4 });
+  assert.equal(result.partial, true);
+  assert.equal(result.continuable, false, "the walk ended on a host error, not on its own budget");
+});
+
+test("a cursor the host rejects does not leave the search continuable", async () => {
+  const at = index => Date.UTC(2026, 2, 10, 1, 0, 0) + index * 60_000;
+  const host = scriptedHost([{
+    id: "claude-agent", title: "Claude build", lastUserMessageAt: at(2), updatedAt: at(2),
+    respond: cursor => (cursor
+      ? hostPage([], { staleCursor: true })
+      : hostPage([timelineEntry("needle tail", at(2), 3, "m3")], { hasOlder: true, startCursor: { epoch: "e1", seq: 2 } })),
+  }]);
+  const conversation = { id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at(2) };
+  timelineModule.clearTimelineSearchCache();
+  const result = await timelineModule.collectTimelineSearchMessages(host.paseo, [conversation], { maxPages: 4 });
+  assert.equal(result.partial, true);
+  assert.equal(result.continuable, false, "a cursor the host rejects is not one another search can page from");
+});
+
+test("a cursor that does not move ends the walk instead of spending the page budget", async () => {
+  const at = index => Date.UTC(2026, 2, 10, 1, 0, 0) + index * 60_000;
+  const same = { epoch: "e1", seq: 2 };
+  const host = scriptedHost([{
+    id: "claude-agent", title: "Claude build", lastUserMessageAt: at(2), updatedAt: at(2),
+    respond: () => hostPage(
+      [timelineEntry("needle same page", at(2), 3, "m3")],
+      { hasOlder: true, startCursor: same },
+    ),
+  }]);
+  const conversation = { id: "claude-agent", sessionId: null, title: "Claude build", lastActiveAt: at(2) };
+  timelineModule.clearTimelineSearchCache();
+  const result = await timelineModule.collectTimelineSearchMessages(host.paseo, [conversation], { maxPages: 4 });
+  assert.equal(result.partial, true);
+  assert.equal(result.continuable, false, "the host keeps handing back the cursor it was asked with");
+  assert.equal(host.reads.get("claude-agent").length, 2,
+    "one page past the tail showed the cursor did not move; the remaining budget is not spent on it");
+});
+
+test("a conversation with a coverage gap only is partial but cannot be continued", async t => {
+  const earlyAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const lateAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const entries = [agentEntry({
+    id: "claude-agent", title: "Claude build", provider: "claude",
+    runtimeInfo: { sessionId: null },
+    updatedAt: new Date(lateAt).toISOString(),
+    lastUserMessageAt: new Date(earlyAt).toISOString(),
+  })];
+  const timelines = new Map([[
+    "claude-agent",
+    [{ entries: [timelineEntry("needle latest turn", lateAt, 2, "m2")], hasOlder: false }],
+  ]]);
+  const handlers = register(t, { root: createRoot(t, []), home: createHome(t) });
+  timelineModule.clearTimelineSearchCache();
+  const result = await search(handlers, "earlyword", "UTC", fakePaseo([directoryPage(entries)], timelines));
+  assert.equal(result.total, 0);
+  assert.equal(result.timelinePartial, true, "the directory knows a message the timeline did not return");
+  assert.deepEqual(result.timelinePartialConversations, [{ agentId: "claude-agent", title: "Claude build" }]);
+  assert.equal(result.timelineContinuable, false,
+    "the timeline is read to its beginning; another search returns the same rows");
+});
+
+test("a coverage gap leaves the search continuable only while a long conversation beside it has pages left", async t => {
+  const earlyAt = Date.UTC(2026, 2, 10, 3, 0, 0);
+  const lateAt = Date.UTC(2026, 2, 12, 3, 0, 0);
+  const at = index => Date.UTC(2026, 2, 1, 0, 0, 0) + index * 60_000;
+  const longRows = Array.from({ length: 30 }, (_, index) => ({
+    seq: index + 1, text: `needle long ${index + 1}`, at: at(index), id: `l${index + 1}`,
+  }));
+  const host = scriptedHost([
+    {
+      id: "gap", title: "Gap chat", lastUserMessageAt: earlyAt, updatedAt: lateAt,
+      respond: () => hostPage([timelineEntry("needle gap turn", lateAt, 2, "g2")], { hasOlder: false }),
+    },
+    {
+      id: "long", title: "Long chat", lastUserMessageAt: at(29), updatedAt: at(29),
+      respond: pagedResponder(longRows, { pageSize: 2 }),
+    },
+  ]);
+  const handlers = register(t, { root: createRoot(t, []), home: createHome(t) });
+  timelineModule.clearTimelineSearchCache();
+  const first = await search(handlers, "needle", "UTC", host.paseo);
+  assert.equal(first.timelinePartial, true);
+  assert.deepEqual(first.timelinePartialConversations.map(item => item.agentId), ["long", "gap"],
+    "the timeline's own partial list first, then the coverage gaps");
+  assert.equal(first.timelineContinuable, true, "the long conversation was cut short by the page budget");
+
+  const second = await search(handlers, "needle", "UTC", host.paseo);
+  assert.equal(second.timelinePartial, true, "the gap conversation is still named");
+  assert.deepEqual(second.timelinePartialConversations.map(item => item.agentId), ["gap"]);
+  assert.equal(second.timelineContinuable, false,
+    "the long conversation is complete; the gap alone is not something another search gets past");
 });

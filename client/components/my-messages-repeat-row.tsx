@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { formatClock } from "../../shared/local-day";
 import { isEmptyMessageText, messagePreview } from "../../shared/user-message-kind";
 import type { MyMessagesScreenRow } from "../my-messages-screen-feed";
-import type { MyMessagesRepeatedItem } from "../my-messages-repeat-fold";
+import { myMessagesRowKeys, type MyMessagesRepeatedItem } from "../my-messages-repeat-fold";
 import type { Translate } from "../translation";
 import { MyMessagesRow } from "./my-messages-row";
 import { MyMessagesRowActions, MyMessagesRowSurface } from "./my-messages-row-actions";
@@ -29,6 +29,7 @@ export function MyMessagesRepeatRow({ item, tokens, t, compact, wideWeb, expande
   onQuote: (row: MyMessagesScreenRow) => void;
 }) {
   const { latest } = item;
+  const rowKeys = React.useMemo(() => myMessagesRowKeys(item.rows), [item.rows]);
   const title = latest.title?.trim() ? latest.title : t("myMessages.screenUntitled");
   const conversationLabel = item.conversations === 1
     ? title
@@ -80,7 +81,7 @@ export function MyMessagesRepeatRow({ item, tokens, t, compact, wideWeb, expande
     {expanded ? (
       <View style={{ gap: 8 }}>
         {item.rows.map((row, index) => (
-          <MyMessagesRow key={`${row.agentId}:${row.at}:${row.seq}:${index}`} row={row} tokens={tokens} t={t}
+          <MyMessagesRow key={rowKeys[index]} row={row} tokens={tokens} t={t}
             compact={compact} wideWeb={wideWeb}
             onOpen={onOpen ? () => onOpen(row) : undefined}
             onCopy={() => onCopy(row)}
